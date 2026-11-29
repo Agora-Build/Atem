@@ -4741,6 +4741,194 @@ fn with_the_hook_off_a_local_link_ignores_the_stations_challenge_as_main_does() 
     assert!(!rig.runtime_log().contains("host_challenge answered"));
 }
 
+// ── A fresh challenge on the same local authentication (B-1) ──
+
+/// The Station's text when it suspends the account (III.5).
+const SUSPENDED_TEXT: &str = "service suspended: account disabled at Agora.Build";
+/// The route's line for a proof whose verdict never came (`route.rs`).
+const UNANSWERED_PROOF: &str =
+    "host_route proof unanswered for 35 s; a fresh challenge is answered from 30 s after that";
+
+/// Waits, on the real clock, until `at`.
+fn sleep_until(at: Instant) {
+    std::thread::sleep(at.saturating_duration_since(Instant::now()));
+}
+
+/// B-1 through Astation's `:8080` proxy (the delegated host-work design
+/// III.5), recovered on the same local authentication (session-v1 R9.7b,
+/// agreed with Astation, #120 7237859171): the Station, the account
+/// suspended, refuses the local link's first proof `service_suspended`; a
+/// challenge it sends at once is ignored (within 30 s of that verdict).
+/// Restored, it sends a fresh challenge 30 s after the verdict on the same
+/// socket; the host answers, the proof verifies, the next page reads and
+/// the gate opens. Meanwhile no reconnect (the same socket and the same
+/// Astation authentication) and the phone's r9 channel on the link stays
+/// open. On the real clock: the route's 30 s is the monotonic clock's,
+/// which the debug host clock doesn't move.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_local_proof_refused_service_suspended_recovers_on_a_fresh_challenge_30_s_later() {
+    let rig = Rig::full(Via::Local);
+    let link = rig.link();
+    let atem_id = rig.atem_id();
+    let mut r = Router::on(&rig.astation, link);
+    let mut phone = Dev::new_via(&mut r, "direct", IDS, &rig.log, PHONE, false);
+    {
+        let mut station = rig.station();
+        station.require_proof(ASTATION, &atem_id);
+        station.suspend_at_proof(SUSPENDED_TEXT);
+        station.on_link(link);
+    }
+    // B-1: the proof verified, and the Station refused it for the account.
+    let refused = rig.proof_seen(link, 0);
+    assert_eq!(
+        refused.verdict.as_ref().map(|route| route.host_id.as_str()),
+        Ok(HOST)
+    );
+    rig.within("the suspension's line", || {
+        rig.runtime_log().contains(
+            "host_route refused through Astation's local link: service_suspended; the link stays",
+        )
+    });
+    let verdict_seen = Instant::now();
+    let generation = rig.dump()["station"]["link"]["gen"].clone();
+    // A challenge at once: ignored, never queued.
+    rig.station().challenge(link);
+    rig.within("the early challenge ignored", || {
+        rig.runtime_log().contains(
+            "host_challenge ignored: within 30 s of the verdict on this authentication's proof",
+        )
+    });
+    rig.station().serve(link);
+    assert_eq!(rig.station().proofs().len(), 1, "nothing answered early");
+    assert!(!rig.gate_open());
+    // Restored: a fresh challenge 30 s after the verdict, the same socket.
+    rig.station().restore();
+    sleep_until(verdict_seen + Duration::from_millis(30_500));
+    rig.station().challenge(link);
+    let fresh = rig.proof_seen(link, 1);
+    let route = fresh.verdict.clone().expect("the Station verified it");
+    assert_eq!(
+        (route.host_id.as_str(), route.head),
+        (HOST, rig.log.log.head())
+    );
+    rig.within("the ok's line", || {
+        rig.runtime_log().contains(&format!(
+            "host_route ok at head {} through Astation's local link",
+            route.head.seq
+        ))
+    });
+    // The next page reads and the gate opens.
+    rig.cover_and_open();
+    // No reconnect: the same socket and Astation authentication.
+    assert_eq!(rig.astation.sender().latest(), Some(link));
+    let station_link = rig.dump()["station"]["link"].clone();
+    assert_eq!(station_link["gen"], generation, "the same authentication");
+    assert_eq!(station_link["kind"], "local");
+    // The phone's channel on the link is still open.
+    phone.send(&mut r, json!({"op": "list"}));
+    phone.wait(&mut r, |v| v["op"] == "sessions");
+    assert_eq!(rig.station().proofs().len(), 2, "one proof at a time");
+}
+
+/// A lost verdict on Astation's local link (Atem's reading, for
+/// Astation's confirmation): the Station verifies the link's first proof
+/// but its verdict never reaches the host (the forwarding attempt held:
+/// the link's calls stay refused). 35 s after the proof the host counts it
+/// unanswered (one line, from the pass's own check: nothing came on the
+/// link); a fresh challenge within 30 s of that mark is ignored, and one
+/// from then is answered, its verdict comes, the next page reads and the
+/// gate opens. Never two proofs outstanding, no reconnect. On the real
+/// clock.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_local_proof_whose_verdict_is_lost_counts_as_unanswered_after_35_s() {
+    let rig = Rig::full(Via::Local);
+    let link = rig.link();
+    let atem_id = rig.atem_id();
+    let challenged = Instant::now();
+    {
+        let mut station = rig.station();
+        station.require_proof(ASTATION, &atem_id);
+        station.lose_verdicts(1);
+        station.on_link(link);
+    }
+    let first = rig.proof_seen(link, 0);
+    let proof_seen = Instant::now();
+    assert!(first.verdict.is_ok(), "{:?}", first.verdict);
+    rig.within("the proof unanswered", || {
+        rig.runtime_log().contains(UNANSWERED_PROOF)
+    });
+    assert!(
+        challenged.elapsed() >= Duration::from_secs(35),
+        "unanswered after {:?}",
+        challenged.elapsed()
+    );
+    // Within 30 s of that mark: ignored.
+    rig.station().challenge(link);
+    rig.within("the early challenge ignored", || {
+        rig.runtime_log().contains(
+            "host_challenge ignored: within 30 s of this authentication's proof counting as unanswered",
+        )
+    });
+    rig.station().serve(link);
+    assert_eq!(rig.station().proofs().len(), 1, "nothing answered early");
+    assert!(!rig.gate_open());
+    // From 30 s after the mark: answered, and this verdict comes.
+    sleep_until(proof_seen + Duration::from_millis(65_500));
+    rig.station().challenge(link);
+    let fresh = rig.proof_seen(link, 1);
+    assert!(fresh.verdict.is_ok(), "{:?}", fresh.verdict);
+    rig.cover_and_open();
+    assert_eq!(rig.station().proofs().len(), 2, "one proof at a time");
+    assert_eq!(rig.astation.sender().latest(), Some(link), "no reconnect");
+    assert_eq!(
+        rig.runtime_log().matches(UNANSWERED_PROOF).count(),
+        1,
+        "logged once"
+    );
+}
+
+/// Hook off = main, the fresh challenge included (release builds run it
+/// too): a local link answers no challenge, so none of the new rule is
+/// reachable: a Station's verdict sent anyway, a fresh challenge 30 s after
+/// it and 35 s with no verdict get no proof and no line of the local
+/// route's. Observed through the link (a round trip after each challenge).
+#[test]
+fn with_the_hook_off_a_local_link_answers_no_fresh_challenge_either() {
+    let rig = Rig::start(Via::Local, false, false);
+    let atem_id = rig.atem_id();
+    rig.station().require_proof(ASTATION, &atem_id);
+    rig.station().on_link(rig.link());
+    rig.round_trip();
+    let refused = atem_client::host_route::RelayReply::suspended(SUSPENDED_TEXT).unwrap();
+    rig.astation.send(rig.link(), refused.to_json().to_string());
+    let sent = Instant::now();
+    rig.round_trip();
+    sleep_until(sent + Duration::from_millis(30_500));
+    rig.station().challenge(rig.link());
+    rig.round_trip();
+    sleep_until(sent + Duration::from_millis(36_000));
+    rig.round_trip();
+    rig.station().serve(rig.link());
+    assert!(rig.station().proofs().is_empty(), "nothing answered");
+    let log = rig.runtime_log();
+    for never in [
+        "host_challenge answered",
+        "through Astation's local link",
+        "this authentication's proof",
+        "proof unanswered",
+    ] {
+        assert!(!log.contains(never), "{never}\n{log}");
+    }
+}
+
 // ── An identity change while Astation authenticates the link again ──
 
 /// Astation's item 15 (#120) across a re-authentication, on the relay

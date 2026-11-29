@@ -994,11 +994,12 @@ mod tests {
     /// session-v1 R9.7b, Atem's reading for a local link): the App answers
     /// the Station's challenge on its authenticated local link with the
     /// relay link's proof (for the pairing's Astation id and this host's
-    /// `atem_id`), once per authentication; none while Astation
-    /// re-authenticates the link, a fresh one after it. The Station's
-    /// verdict never makes the link routed, and a refusal keeps it: it is
-    /// owner-present Astation's (the refusal's runtime.log line is the
-    /// route's), with no reconnect.
+    /// `atem_id`), at once in each authentication (a fresh one in the same
+    /// authentication only 30 s after its proof's verdict: `route.rs`);
+    /// none while Astation re-authenticates the link, a fresh one after it.
+    /// The Station's verdict never makes the link routed, and a refusal
+    /// keeps it: it is owner-present Astation's (the refusal's runtime.log
+    /// line is the route's), with no reconnect.
     #[tokio::test]
     async fn a_local_link_answers_the_stations_challenge_per_authentication_and_keeps_a_refusal() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
