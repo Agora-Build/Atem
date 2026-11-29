@@ -3104,9 +3104,20 @@ but with a proof of the **proxy kind** (**agreed with Astation 2026-11-16,
 on Astation's native-bound forwarding connection and never as a relay
 route; the relay's verifier refuses it. Atem doesn't authenticate its local
 peer, so a proof given there must never route a relay connection as this
-host. The host answers once per authenticated link generation (a
-re-authentication on the socket answers a fresh one; a second challenge in
-one generation is ignored), never before or while Astation authenticates
+host. The host gives one proof at a time per authenticated link
+generation: its first challenge at once (a re-authentication on the socket
+is a new generation, which answers a fresh one at once), and a fresh
+challenge in the same generation only once the previous proof has its
+verdict and 30 s have passed since it, on the monotonic clock (**agreed
+with Astation, #120 7237859171**, on Atem's proposal in 7234876630: how a
+Station that refused the proof, B-1 `service_suspended` among others,
+gets a fresh proof with no reconnect; one too early is ignored with a
+line, never queued; a verdict counts once, for the generation's latest
+proof). A proof with no verdict 35 s after it was handed to the link's
+writer counts as unanswered, its late verdict ignored, and a fresh
+challenge is answered from 30 s after that mark (**Atem's reading, for
+Astation's confirmation**; session-v1 R9.7b, "Through Astation's `:8080`
+proxy"). It answers never before or while Astation authenticates
 the link (ignored with a runtime.log line), never for another room, and
 never again on a socket where the host's identity changed ("An identity
 change" below, a change before or while Astation authenticates the link
@@ -3122,7 +3133,8 @@ The verdict is informational on the host, a runtime.log line: a
 link stays an Astation-authenticated local link, never routed); a
 `host_route_refused` keeps the link (owner-present Astation), and the
 Station refuses the link's calls as it does today, so the gate stays
-closed and `atem status`'s `Control feeds:` line shows that refusal. The
+closed until a fresh proof verifies, and `atem status`'s `Control feeds:`
+line shows that refusal. The
 calls themselves (`control_sync`, `membership_fetch`, `control_ack` and
 the Station's `heads`) are unchanged. With the hook off a local link
 ignores the challenge, as before.
@@ -3190,9 +3202,11 @@ host's call on the link with exactly one of:
   it.
 - **A suspension isn't a call refusal** (the delegated host-work design
   III.5; session-v1 R9.7b "Service suspended"; **Atem's proposal, #120
-  7207832274, agreed with Astation, #120 7212501350 and 7213560895**,
-  except the B-1 refusal of a proxy proof on Astation's local link, whose
-  recovery Atem proposed in #120 7234876630). The built-in Station that
+  7207832274, agreed with Astation, #120 7212501350 and 7213560895**; the
+  B-1 refusal of a proxy proof on Astation's local link recovers on a
+  fresh challenge answered on the same local authentication generation
+  30 s after that verdict, Atem's proposal in #120 7234876630, **agreed
+  with Astation, #120 7237859171**). The built-in Station that
   doesn't serve an account (disabled at Agora.Build, or no Agora.Build
   owner at this Station) never answers that host's calls with `forbidden`:
   it refuses the host's route proof with `host_route_refused{code:

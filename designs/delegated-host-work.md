@@ -3161,11 +3161,14 @@ it (a), and the R9 accounts bound to it (b):
   wire forms (1–256 bytes of UTF-8, nonblank, no Cc, Cf, Zl or Zp: a text of nothing but White_Space is refused by
   the shared reader and builders, Astation's item 3, with its boundary vectors), the route
   proof verified before any reason is disclosed, the open-link notice after the affected channels close, the 10 s
-  close deadline, the normal 30 s retry, the status display, and the Station's two fixed nonblank texts. **Not
-  agreed yet:** B-1 on Astation's local link (the initial refusal of a proxy proof), for which Atem proposed a
-  recovery signal in #120 7234876630 (Astation's question, 7213935951). Shared core: `atem_client::host_route::RelayReply::Suspended` and
-  `atem_client::station_notice`; vectors `r9-vectors-host-route` (`relay_replies`, `service_suspended`) and
-  `r9-envelope-vectors`; tests `tests/service_suspended_binary.rs`.
+  close deadline, the normal 30 s retry, the status display, and the Station's two fixed nonblank texts. B-1 on
+  Astation's local link (the initial refusal of a proxy proof) recovers on a fresh challenge answered on the same
+  local authentication generation 30 s after that verdict (**agreed with Astation, #120 7237859171**, on Atem's
+  proposal in 7234876630, Astation's question 7213935951; a lost verdict, a proof with no verdict for 35 s, is
+  **Atem's reading, for Astation's confirmation**: session-v1 R9.7b, "Through Astation's `:8080` proxy"). Shared
+  core: `atem_client::host_route::RelayReply::Suspended` and `atem_client::station_notice`; vectors
+  `r9-vectors-host-route` (`relay_replies`, `service_suspended`) and `r9-envelope-vectors`; tests
+  `tests/service_suspended_binary.rs` and, for the local link's recovery, `tests/control_feed_binary.rs`.
 
 On the hosts, running turns continue. Queued delegated remote tasks wait behind the closed gate, since no heads
 arrive. No R9 state changes. Agora.Build gains no ability to decrypt a message or forge a record. The account's
@@ -3179,7 +3182,12 @@ enforcement are for the built-in Station only.
 
 **Re-enabling.** Service resumes only after authentication, reconnection and the gate's full sync (feeds, device list,
 mailbox). Envelopes past their expiry are dropped, ids deduplicate, and `signed_at_head` and every revocation still
-apply, so nothing stale replays and nothing bypasses a revocation.
+apply, so nothing stale replays and nothing bypasses a revocation. On Astation's local link, which the suspension
+never drops, this reads as a fresh proof verified on the forwarding association, then the full sync (**agreed with
+Astation, #120 7237859171**): Astation holds the refused association until a fresh proof on the same local
+authentication generation verifies with service restored, or until the next local authentication generation; its
+forwarder asks the fresh challenge 30 s after the refusal, and the host answers one 30 s after the verdict on its
+previous proof. There is no reconnect, no host timer that touches the link and no channel retired.
 
 **Custom Stations** are outside Agora.Build's control. They get no account-level events in this version and keep
 their own policy; the Station Builders contract says so (IV row 6).
