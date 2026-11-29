@@ -3516,19 +3516,27 @@ own Station's feed:
   and the host's resends below never stop before it. A start may be late,
   never early: `deadline_passed` says every task admitted before the
   revocation has passed its deadline (at most 24 hours after its
-  admission, design I.4.4). So (**Atem's proposal, for Astation's
-  agreement (#120 comment 7234876179)**) a Station with no authenticated
-  original time (one that starts late, a legacy row with no `revokedAt`)
-  passes none (`revoked_at_ms` `None`): the start is then the own revoke's
+  admission, design I.4.4). The Station picks the start it passes in this
+  order (**Portal #41 7235134223, agreed by Atem 7248626049**):
+  1. the integration's `revokedAt`;
+  2. when that is `null` (revoked before Portal migration 004), the `at`
+     of its first `integration_revoked` change;
+  3. when the Station has neither (for example a late start that read
+     only a cursor-0 snapshot), `None`.
+
+  All three are at or after the true revocation: late, never early. So
+  (**Atem's proposal, for Astation's agreement (#120 comment
+  7234876179)**) a Station with no authenticated original time passes
+  none (`revoked_at_ms` `None`): the start is then the own revoke's
   `issued_at`, which the Station signs only once the Portal revoked
   (I.8), so at or after the revocation; it passes nothing it can't
-  justify (never `now`, 0 or a guess). An authenticated original time it
-  learns after the record (the integration's `revokedAt`, from a
-  checkpoint or the feed) goes to `learn_revoked_at`, which only lowers
-  the start (`min(start, revoked_at_ms)`, still at most `issued_at` plus
-  an hour): an equal or later time changes nothing, so learns are
-  idempotent, and the start is the `min` of every date, so they are
-  order-free (at the same `now_ms`, two learns give the same ledger in
+  justify (never `now`, 0 or a guess). A better date it learns after the
+  record (the integration's `revokedAt`, from a checkpoint or the feed,
+  after a record made from case 2 or 3) goes to `learn_revoked_at`,
+  which only lowers the start (`min(start, revoked_at_ms)`, still at most
+  `issued_at` plus an hour): an equal or later time changes nothing, so
+  learns are idempotent, and the start is the `min` of every date, so
+  they are order-free (at the same `now_ms`, two learns give the same ledger in
   either order, byte for byte, on any replica); a date that ends the
   window makes the final at once, after the per-host reports already
   made. A learn never raises a start: a date up to an hour after

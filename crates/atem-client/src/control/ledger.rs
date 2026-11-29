@@ -764,13 +764,19 @@ impl AckLedger {
     /// but at most [`REVOCATION_START_SLACK_MS`] after the record's
     /// `issued_at`: the start kept is `min(revoked_at_ms, issued_at + 1
     /// hour)`, so the deadline never passes the host's last resend at
-    /// `issued_at` plus 25 hours), or `None` when the Station has none (a
-    /// late start, a legacy row): the start is then the record's
-    /// `issued_at`, at or after the revocation, since the Station signs its
-    /// own revoke only once the Portal revoked; a start may be late, never
-    /// early, so pass nothing you can't justify (never `now`, 0 or a guess),
-    /// and lower it later with [`AckLedger::learn_revoked_at`] (Atem's
-    /// proposal, for Astation's agreement, #120 comment 7234876179).
+    /// `issued_at` plus 25 hours), or `None` when the Station has none: the
+    /// start is then the record's `issued_at`, at or after the revocation,
+    /// since the Station signs its own revoke only once the Portal revoked.
+    /// The Station picks what it passes in this order (Portal #41
+    /// 7235134223, agreed by Atem 7248626049): the integration's
+    /// `revokedAt`; when that is `null` (revoked before Portal migration
+    /// 004), the `at` of its first `integration_revoked` change; when it has
+    /// neither (for example a late start that read only a cursor-0
+    /// snapshot), `None`. All three are at or after the true revocation: a
+    /// start may be late, never early, so pass nothing you can't justify
+    /// (never `now`, 0 or a guess), and lower it later with a better date
+    /// ([`AckLedger::learn_revoked_at`]; Atem's proposal, for Astation's
+    /// agreement, #120 comment 7234876179).
     /// `covered_hosts` are the hosts its grant covered (a set); the hosts
     /// that have it in force already (through a native revoke) are reported
     /// at once, and a revocation recorded after its own deadline is final
