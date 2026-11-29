@@ -44,8 +44,10 @@
 //!
 //! The `text` field, the disclosure order and the 10 s drop are **Atem's
 //! proposal (#120 7207832274), agreed with Astation (#120 7212501350 and
-//! 7213560895)**, except B-1 on Astation's local link, whose recovery Atem
-//! proposed in #120 7234876630.
+//! 7213560895)**. B-1 on Astation's local link recovers on a fresh
+//! challenge the link's route answers on the same authentication 30 s
+//! after the verdict (`r9/route.rs`; agreed with Astation, #120
+//! 7237859171): the link stays, and its proof accepted lifts the text.
 use super::App;
 use crate::websocket_client::{LinkVia, ServiceSuspendedError};
 use std::collections::VecDeque;

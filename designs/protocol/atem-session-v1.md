@@ -3803,10 +3803,12 @@ disclosure order and the host's 10 s drop are Atem's proposal, #120
 #211**: the text rule in both forms, the route proof verified before any
 reason is disclosed, the open-link notice after the affected channels
 close, the 10 s close deadline, the normal 30 s retry, the status display
-and the Station's two fixed nonblank texts, below; **except B-1 on
-Astation's local link**, still open: Atem proposed its recovery signal, a
-fresh challenge answered on the same local authentication generation 30 s
-after the previous verdict, in #120 7234876630, for Astation's agreement).
+and the Station's two fixed nonblank texts, below; B-1 on Astation's local
+link recovers on a fresh challenge answered on the same local
+authentication generation 30 s after the previous verdict, Atem's
+proposal in #120 7234876630, **agreed with Astation, #120 7237859171**;
+a lost verdict there is **Atem's reading, for Astation's confirmation**:
+"Through Astation's `:8080` proxy" below).
 Three forms, each from the shared core
 (`atem_client::host_route::RelayReply::Suspended`,
 `atem_client::station_notice::ServiceSuspended`):
@@ -3855,7 +3857,7 @@ What the host does:
 | event | the host |
 |---|---|
 | B-1 on a relay link (its own proof's verdict, once, as above) | the connect fails: no route, no Astation authentication on that socket (an authentication waiting for Astation's reply ends there); the text recorded; the next attempt 30 s after it, the normal connect loop's pace after a suspension, never at once; one runtime.log line per text an hour (`relay: service suspended: <text>; retrying`), at most 4 such lines an hour in all |
-| B-1 through Astation's `:8080` proxy (`host.delegated`) | as every refusal there: the link stays, the Station refuses its calls, its gate stays closed; the text recorded (**not agreed yet**: how it recovers on the same local authentication generation, Astation's question in #120 7213935951; Atem's proposal, #120 7234876630, for Astation's agreement) |
+| B-1 through Astation's `:8080` proxy (`host.delegated`) | as every refusal there: the link stays, the Station refuses its calls, its gate stays closed; the text recorded. It recovers on the same local authentication generation (**agreed with Astation, #120 7237859171**, on Atem's proposal in 7234876630, Astation's question 7213935951): once the Station serves the account again, Astation's forwarder asks a fresh challenge 30 s after the verdict, the host answers it, the proof verifies, and the host's next paced page reads and opens the gate; no reconnect, no host timer that touches the link, no channel closed. Astation holds the refused forwarding association until a fresh proof on this generation verifies with service restored, or until the next local authentication generation |
 | B-2 on a relay or routed link | the text recorded with its socket; with `host.delegated`, every live Station call on that socket retired (the control sync, the device-list fetch, the mailbox's syncs and dones, the puts; the acknowledgments sent on any connection of that socket go again on the next link), the origin's gate closed at once, nothing more asked on that socket and nothing read on it reopening the gate; if the Station hasn't closed the socket within 10 s the host drops it; the next attempt 30 s later, the normal connect loop's pace after a suspension (even when the link had been up for more than 10 s), never at once |
 | B-2 on Astation's local link | as a Station refusal of every call kind (`host.delegated`: retired, the gate closed, the 30 s backoff, acknowledgments held on that connection and mailbox dones held); the text recorded; the link (Astation's) stays; the suspended Station keeps announcing its `heads` and refuses each call, and those refusals are the suspension's (the holds stay the suspension's, and its text the gate's reason); once the Station serves the link again (the first page asked after the latest refusal's backoff that reads) or the link generation ends, the holds end, and what they held goes, once |
 | B-3 | as any router close: only that channel's attachment fenced, a runtime.log line naming the reason |
@@ -3908,7 +3910,13 @@ service.
 When service returns, the next attempt (within 30 s of the last refusal)
 gets a challenge, proves its route and is routed or authenticated, reads
 `heads`, and the gate opens only after the full sync (the feeds from their
-cursors, the device list to the head, the mailbox): nothing replays.
+cursors, the device list to the head, the mailbox): nothing replays. On
+Astation's local link the link stays up: the attempt is Astation's
+forwarder's fresh challenge on the same local authentication generation
+(30 s after the refusal, "Through Astation's `:8080` proxy" below), and
+III.5's "authentication, reconnection and the gate's full sync" reads
+there as a fresh proof verified on the forwarding association, then the
+full sync (**agreed with Astation, #120 7237859171**).
 **Pace (a flag, no change proposed):** 30 s is about 2,880 attempts a day
 per suspended host; a capped backoff would be a new rule to agree.
 
@@ -3975,10 +3983,48 @@ never promoted into host authority.
   authentication (so a long-lived local link keeps logging its answers and
   verdicts) and 32 per socket. A local link another Astation authenticated
   (the loopback bootstrap proof names any Astation id) answers none.
-- **Once per authenticated link generation.** A re-authentication on the
-  same socket is a new generation and answers a fresh challenge; a second
-  challenge in one generation is ignored, as on the relay. A verdict counts
-  only for the proof of the link's current generation, once.
+- **One proof at a time in an authenticated link generation** (**agreed
+  with Astation, #120 7237859171**, on Atem's proposal in 7234876630). A
+  generation answers its first challenge at once, and a re-authentication
+  on the same socket is a new generation, which answers a fresh challenge
+  at once. In one generation the host answers a fresh challenge only once
+  the generation's previous proof has its verdict and at least 30 s have
+  passed since that verdict, on the monotonic clock (the relay's retry
+  pace after a suspension); one that comes earlier (no verdict yet, or
+  within 30 s of it) is ignored with a line saying why, never queued. So
+  the host gives at most one proof every 30 s and never has two
+  outstanding; it starts nothing itself (no reconnect, no timer that
+  touches the link). This is how a Station that refused the generation's
+  proof (B-1, "Service suspended" above), or whose association a
+  transfer or a release cleared or whose forwarding connection was
+  established again upstream, gets a fresh proof on the same local
+  generation: Astation's forwarder asks for it (when and how often is
+  Astation's). Whoever holds the local link can already get a proof per
+  re-authentication, and a proxy proof is accepted only on Astation's
+  native-bound forwarding connection, so one answer per verdict, 30 s
+  apart, adds no reach. A verdict counts once, and only for the
+  generation's latest proof: one that comes after that proof's verdict,
+  or for an earlier generation's proof, is ignored with a line. A verdict
+  names no proof, so the first verdict after a fresh proof went is that
+  proof's.
+- **A lost verdict** (**Atem's reading, for Astation's confirmation**;
+  the contract is silent). A proof with no verdict 35 s after it was
+  handed to the link's writer (the Station calls' retirement window,
+  host-work-v1 §11.4) counts as unanswered: a verdict that comes for it
+  later is ignored (it is no longer the generation's live proof), and a
+  fresh challenge is answered once 30 s have passed since that 35 s mark,
+  so the pace stays at most one proof every 30 s. The host logs it once
+  (`host_route proof unanswered for 35 s; a fresh challenge is answered
+  from 30 s after that`), at that mark, from its own pass (no message on
+  the link needed). Astation holds the forwarding attempt after a lost
+  verdict (#120 7237859171), so a fresh challenge comes only when its
+  forwarder asks again.
+- **The lines.** Within the link's bounds (8 per authentication, 32 per
+  socket), a fresh proof's answer and outcome lines that repeat the
+  previous proof's in the same generation aren't written again: a Station
+  refusing at its 30 s pace for days spends no lines, and what changes (an
+  `ok` once service returns, another code, a proof gone unanswered) is
+  still written.
 - **The verdict is informational on the host:** it changes nothing there
   but a runtime.log line. `host_route_ok` is the Station's association for
   the Station calls on that link (host-work-v1 §11.4): the link stays an
@@ -3988,7 +4034,8 @@ never promoted into host authority.
   Astation's local link: <code>; the link stays, and the Station refuses
   its calls`); the Station refuses that link's calls as it refuses any
   caller it can't tie to a host, so the host's revocation gate for that
-  Station stays closed, and `atem status`'s `Control feeds:` line shows
+  Station stays closed until a fresh proof on the generation verifies
+  (above), and `atem status`'s `Control feeds:` line shows
   the Station's refusal (on the relay a refused proof closes the link, and
   the line says there is no Station link; neither names the proof).
 - **An identity change** (host-work-v1 §11.4). A change the host's
@@ -4008,7 +4055,8 @@ never promoted into host authority.
   socket answers under the new identity.
 
 With the hook off a local link ignores the challenge, as before (one
-runtime.log line per link).
+runtime.log line per link): it gives no proof, so no fresh challenge is
+answered either.
 
 A held, frozen or faulted host answers no challenge, so it proves no
 route and only has carrier (A): reconciling a held host (R9.3, a

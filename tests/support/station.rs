@@ -78,6 +78,12 @@
 //!   answers the verdict, and only then serves the link's calls and
 //!   announces its `heads` there; until then every call gets its typed
 //!   refusal. Off (the default) it needs no proof, as before.
+//!   [`FakeStation::challenge`] asks a fresh challenge on a link (as
+//!   Astation's forwarder does 30 s after a verdict, agreed on #120
+//!   7237859171), [`FakeStation::suspend_at_proof`] suspends the account
+//!   at the proof only (B-1, no notice: a link that never proved), and
+//!   [`FakeStation::lose_verdicts`] loses the next verdicts on their way
+//!   (none reaches the host, and the link isn't served).
 //!
 //! Host senders' mailboxes (host-work-v1 §11.5, "The mailbox calls"),
 //! read and answered with `atem_client::host_mail::mailbox`'s readers and
@@ -451,6 +457,9 @@ pub struct FakeStation {
     suspended: Option<String>,
     relay_suspension: super::astation::Suspension,
     relay: bool,
+    /// The verdicts on the host's next proofs lost on their way
+    /// ([`FakeStation::lose_verdicts`]).
+    lost_verdicts: u64,
 }
 
 impl FakeStation {
@@ -509,6 +518,7 @@ impl FakeStation {
             suspended: None,
             relay_suspension: astation.suspension(),
             relay: astation.is_relay(),
+            lost_verdicts: 0,
         }
     }
 
@@ -552,6 +562,27 @@ impl FakeStation {
             self.out.close(link);
             self.link = None;
         }
+    }
+
+    /// The account's service suspended at the route proof only (III.5,
+    /// B-1): a proof that verifies is refused `service_suspended` with
+    /// `text` and the links' calls are refused, with no notice and no link
+    /// closed: an account suspended before the link proved its host (on
+    /// Astation's local link, before its first proof). Until
+    /// [`FakeStation::restore`].
+    pub fn suspend_at_proof(&mut self, text: &str) {
+        self.suspended = Some(text.to_owned());
+        if self.relay {
+            *self.relay_suspension.lock().unwrap() = Some(text.to_owned());
+        }
+    }
+
+    /// The verdicts on the host's next `n` proofs are lost on their way: the
+    /// host gets none, and the link isn't served for them (a forwarding
+    /// attempt held). Each proof is still checked and kept
+    /// ([`FakeStation::proofs`]).
+    pub fn lose_verdicts(&mut self, n: u64) {
+        self.lost_verdicts = n;
     }
 
     /// The account's service again (III.5, "Re-enabling"): new host
@@ -1134,8 +1165,13 @@ impl FakeStation {
             (Ok(route), None) => RelayReply::ok(route),
             (Err(refusal), _) => RelayReply::refused(refusal),
         };
-        self.out.send(link, reply.to_json().to_string());
-        let verified = verdict.is_ok() && self.suspended.is_none();
+        let lost = self.lost_verdicts > 0;
+        if lost {
+            self.lost_verdicts -= 1;
+        } else {
+            self.out.send(link, reply.to_json().to_string());
+        }
+        let verified = verdict.is_ok() && self.suspended.is_none() && !lost;
         self.proofs.push(ProofSeen {
             link,
             nonce,

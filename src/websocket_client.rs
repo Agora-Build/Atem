@@ -878,8 +878,9 @@ impl AstationClient {
     /// A `host_challenge` or a verdict the Station sent through Astation's
     /// local link ([`AstationMessage::LocalRoute`]), in order with
     /// Astation's messages: a challenge is answered from the link's route
-    /// while Astation has authenticated the link (once per authentication),
-    /// a verdict checked. The verdict, when one counted.
+    /// while Astation has authenticated the link (one proof at a time: the
+    /// authentication's first at once, a fresh one 30 s after the previous
+    /// one's verdict), a verdict checked. The verdict, when one counted.
     pub(crate) fn local_route_message(
         &mut self,
         text: &str,
@@ -902,6 +903,15 @@ impl AstationClient {
     pub(crate) fn local_route_ignored(&mut self, text: &str) {
         if let Some(route) = self.local_route.as_mut() {
             route.ignore(text);
+        }
+    }
+
+    /// The local route's latest proof, with no verdict 35 s after it went,
+    /// counts as unanswered now (one runtime.log line; nothing goes on the
+    /// link): asked each pass.
+    pub(crate) fn check_local_route(&mut self) {
+        if let Some(route) = self.local_route.as_mut() {
+            route.check_unanswered();
         }
     }
 
@@ -3687,12 +3697,14 @@ mod tests {
     /// room, the pairing's Astation id, and this host's `atem_id`), in order
     /// with Astation's messages: one before Astation authenticated the link
     /// is ignored, and so are one for another room and a second one in the
-    /// same authentication; while Astation authenticates the link again none
-    /// is answered, after it a fresh one is. A refused verdict for the
-    /// link's proof is the Station's code, and the link stays.
+    /// same authentication before its proof's verdict (a fresh one 30 s
+    /// after the verdict: `route.rs`); while Astation authenticates the link
+    /// again none is answered, after it a fresh one is, at once. A refused
+    /// verdict for the link's proof is the Station's code, and the link
+    /// stays.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_local_link_answers_the_stations_challenge_once_per_authentication() {
+    async fn a_local_link_answers_the_stations_challenge_at_once_in_each_authentication() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
         use crate::session_protocol::r9::route::{self, RouteResult};
         use atem_client::host_route::{

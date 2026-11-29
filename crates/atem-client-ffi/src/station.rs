@@ -688,9 +688,13 @@ impl AckLedgerHandle {
     /// when the Portal revoked the integration, an authenticated original
     /// time (the deadline's start, but at most an hour after the record's
     /// `issued_at`: the start kept is `min(revoked_at_ms, issued_at + 1
-    /// hour)`), or none when you have none (a late start, a legacy row):
-    /// the start is then the record's `issued_at` (late, never early; never
-    /// pass `now`, 0 or a guess), and `learn_revoked_at` lowers it later.
+    /// hour)`), or none when you have none: the start is then the record's
+    /// `issued_at` (late, never early; never pass `now`, 0 or a guess), and
+    /// `learn_revoked_at` lowers it later. Pass, in this order (Portal #41
+    /// 7235134223, agreed by Atem 7248626049): the integration's
+    /// `revokedAt`; when that is `null` (revoked before Portal migration
+    /// 004), the `at` of its first `integration_revoked` change; when you
+    /// have neither (a late start that read only a cursor-0 snapshot), none.
     /// `covered_hosts` are the hosts its grant covered. For any other
     /// record `revoked_at_ms` is unused and `covered_hosts` are the hosts
     /// its re-sign alert waits for. The same record again changes nothing.

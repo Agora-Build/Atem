@@ -972,6 +972,7 @@ impl App {
             message_count += 1;
         }
         self.check_suspension_drop();
+        self.astation_client.check_local_route();
         self.check_astation_reauth_deadline();
         self.check_relay_only_drop();
         self.check_station_switch();
