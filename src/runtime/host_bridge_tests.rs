@@ -4439,7 +4439,8 @@ fn the_welcome_line_names_the_trust_generation() {
 }
 
 /// §R9.7b: the relay link answers the relay's `host_challenge` only on a
-/// host with a pinned device list that can serve, once per challenge, for
+/// host with a pinned device list that can serve, at most once per
+/// challenge and one at a time, for
 /// the link's own room; the proof verifies with the shared verifier
 /// against the host's log. Held or frozen: nothing.
 #[test]
@@ -4488,9 +4489,10 @@ fn the_host_route_is_answered_only_with_a_pinned_list_that_can_serve() {
         .unwrap();
     assert_eq!(route.host_id, DEVICE);
     assert_eq!(route.head, log.log.head());
-    // One challenge per link: a repeat or a new one is ignored.
+    // One challenge at a time: a repeat or a new one is ignored while the
+    // link's proof has no verdict.
     assert_eq!(link.answer(&text), None);
-    assert_eq!(link.answer(&challenge(ROOM)), None, "one per link");
+    assert_eq!(link.answer(&challenge(ROOM)), None, "one at a time");
     // Never for another room; a malformed one ignored.
     let mut fresh = LinkRoute::new(handle.clone(), ROOM, ATEM_ID);
     assert_eq!(fresh.answer(&challenge("another-room")), None);

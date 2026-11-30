@@ -654,15 +654,20 @@ pub struct AstationClient {
     /// upgrades it (`upgrade_routed`).
     routed: Option<String>,
     /// The link's "Astation authenticated it" flag, shared with its
-    /// reader's `LinkRoute` (no challenge is answered after it, §R9.7b).
+    /// reader's `LinkRoute` (no first challenge is answered after it,
+    /// §R9.7b).
     route_authenticated: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The link's "its route proof went out" flag, shared with its
     /// reader's `LinkRoute` (§R9.7b).
     route_proved: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// The link's "the relay's `host_route_ok` came" flag, shared with its
-    /// reader's `LinkRoute` (§R9.7b): `None` on a link that answers no
-    /// challenge (local, LAN, or not the runtime's).
+    /// The link's "the relay's `host_route_ok` for its latest proof came"
+    /// flag, shared with its reader's `LinkRoute` (§R9.7b): `None` on a
+    /// link that answers no challenge (local, LAN, or not the runtime's).
     route_ok: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The link's "this host's identity changed on its socket" flag, shared
+    /// with its reader's `LinkRoute` (§R9.7b: a relay link's fresh
+    /// challenges are answered there; `retire_route`).
+    route_retired: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// While the connect path authenticates a relay identity link after
     /// Astation's `auth_required` came first (§R9.7b): the relay's verdict
     /// on the link's proof, recorded whenever it arrives.
@@ -843,6 +848,7 @@ impl AstationClient {
             route_authenticated: None,
             route_proved: None,
             route_ok: None,
+            route_retired: None,
             route_wait: None,
             routed_auth: None,
             local_room: None,
@@ -916,10 +922,14 @@ impl AstationClient {
     }
 
     /// The host's identity changed on this socket (host-work-v1 §11.4): its
-    /// local route answers nothing more.
-    pub(crate) fn retire_local_route(&mut self) {
+    /// route answers nothing more there (a local link's, and a relay link's
+    /// fresh challenges, which its reader answers, §R9.7b).
+    pub(crate) fn retire_route(&mut self) {
         if let Some(route) = self.local_route.as_mut() {
             route.retire();
+        }
+        if let Some(flag) = &self.route_retired {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -1461,6 +1471,7 @@ impl AstationClient {
         self.route_authenticated = route.as_ref().map(|route| route.authenticated_flag());
         self.route_proved = route.as_ref().map(|route| route.proved_flag());
         self.route_ok = route.as_ref().map(|route| route.routed_ok_flag());
+        self.route_retired = route.as_ref().map(|route| route.retired_flag());
         let (ws_stream, _) = tokio::time::timeout(Duration::from_secs(5), connect_async_with_config(url, Some(link_ws_config()), false))
             .await
             .map_err(|_| anyhow!("WebSocket connection timed out after 5s"))?
@@ -1508,7 +1519,26 @@ impl AstationClient {
         self.peer_close = Some(close_code.clone());
         // Spawn task to handle incoming messages
         let reader_task = tokio::spawn(async move {
-            while let Some(message) = read.next().await {
+            loop {
+                // §R9.7b: a relay link's proof with no verdict counts as
+                // unanswered at its mark, read here (its line written then,
+                // nothing sent; a challenge or a verdict finds the same mark).
+                let due = route
+                    .as_ref()
+                    .and_then(crate::session_protocol::r9::route::LinkRoute::unanswered_at);
+                let message = match due {
+                    Some(at) => tokio::select! {
+                        message = read.next() => message,
+                        () = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {
+                            if let Some(route) = route.as_mut() {
+                                route.check_unanswered();
+                            }
+                            continue;
+                        }
+                    },
+                    None => read.next().await,
+                };
+                let Some(message) = message else { break };
                 match message {
                     Ok(Message::Text(text)) => {
                         // §R9.7a 7: channel traffic is demultiplexed first;
@@ -1565,9 +1595,12 @@ impl AstationClient {
                             None if removed_op_detail(&text).is_some() => {
                                 removed_op_detail(&text).map(|detail| AstationMessage::RemovedOp { detail: detail.into() })
                             }
-                            // §R9.7b: answered here, once; never passed on.
-                            // A local link's goes to its client, in order with
-                            // Astation's messages (design I.5.8).
+                            // §R9.7b: answered here (one proof at a time: the
+                            // first before Astation authenticated the link, a
+                            // fresh one 30 s after its proof's verdict or
+                            // unanswered mark, none once routed); never passed
+                            // on. A local link's goes to its client, in order
+                            // with Astation's messages (design I.5.8).
                             None if crate::session_protocol::r9::route::is_host_challenge(&text) => {
                                 match route.as_mut() {
                                     Some(route) => {
@@ -1862,7 +1895,8 @@ impl AstationClient {
     }
 
     /// Astation authenticated this link: a relay link's reader answers no
-    /// challenge from now on (§R9.7b); a local link's route may answer one
+    /// first challenge from now on (a fresh one after its proof's verdict or
+    /// unanswered mark still, §R9.7b); a local link's route may answer one
     /// in this authentication, when it is the paired Astation's (the room
     /// it answers for), design I.5.8.
     fn mark_route_authenticated(&mut self) {
@@ -3855,7 +3889,7 @@ mod tests {
     }
 
     /// host-work-v1 §11.4 "An identity change" on a local link: once the
-    /// host's identity changed on its socket (`retire_local_route`, the
+    /// host's identity changed on its socket (`retire_route`, the
     /// bridge's rules), nothing more is answered there, a later
     /// authentication on it included; a new socket (a new connect) answers.
     #[cfg(unix)]
@@ -3887,7 +3921,7 @@ mod tests {
         ])
         .await;
         client.connect_without_pairing(&url).await.unwrap();
-        client.retire_local_route();
+        client.retire_route();
         assert!(client.local_route_retired());
         play_app(&mut client, &server).await;
         assert_eq!(server.await.unwrap(), Vec::<String>::new(), "nothing answered");

@@ -2311,9 +2311,10 @@ impl HostBridge {
         // that socket is reconnected once, after the re-authentication, so
         // the next link is authenticated, and proves its route, under the
         // new identity. Only the App's socket now: one already gone needs
-        // nothing. On a local link its route proof (design I.5.8) answers
-        // nothing more on that socket meanwhile, and one that found another
-        // identity on its socket itself is reconnected the same way.
+        // nothing. Its route proof (on a local link, design I.5.8; on the
+        // relay, a fresh challenge, §R9.7b) answers nothing more on that
+        // socket meanwhile, and a local route that found another identity on
+        // its socket itself is reconnected the same way.
         self.station_identity();
         let socket = app.astation_client.socket_id();
         let moved = self
@@ -2322,7 +2323,7 @@ impl HostBridge {
             .and_then(|station| station.feed.moved_socket())
             .filter(|moved| *moved == socket);
         if moved.is_some() {
-            app.astation_client.retire_local_route();
+            app.astation_client.retire_route();
         }
         let retired = app.astation_client.local_route_retired().then_some(socket);
         if let Some(socket) = moved.or(retired)
