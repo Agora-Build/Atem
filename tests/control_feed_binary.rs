@@ -4534,6 +4534,81 @@ fn with_the_hook_off_a_reverify_keeps_the_link_as_main_does() {
     );
 }
 
+/// A relay route that retires itself reconnects its link once, with the
+/// hook off too (session-v1 R9.7b, a fresh challenge on the same
+/// connection; relay routes are release behaviour, #217's review L2): the
+/// relay link's first proof gets no verdict while Astation, in the room,
+/// authenticates the link, and a re-verify on the live link pins the list
+/// grown with the host's new `host_channel_key`, the link kept (as main
+/// does). 65 s after the proof the relay challenges again on the same
+/// socket: the route finds another identity than its first proof's, answers
+/// nothing (one line) and retires itself, and the runtime drops that link
+/// once. The new connection proves its route under the new key (its proof
+/// verifies against the grown list; the old one no longer does), and
+/// nothing reconnects again. On the real clock (the route's times are the
+/// monotonic clock's): about 70 s.
+#[test]
+fn a_fresh_relay_challenge_under_a_new_host_channel_key_reconnects_once() {
+    let mut rig = Rig::start(Via::Relay, false, false);
+    let old_link = rig.link();
+    let connections = rig.astation.sender();
+    let old_proof = proof_on(&rig, old_link);
+    let proved = Instant::now();
+    let verify = start_reverify(&rig);
+    finish_reverify(&mut rig);
+    end_reverify(&rig, verify, old_link);
+    // The Station's fresh challenge 65 s after the proof, on the same
+    // socket (nothing reconnected before it).
+    sleep_until(proved + Duration::from_millis(65_500));
+    assert_eq!(connections.latest(), Some(old_link), "the same socket");
+    rig.astation.send(
+        old_link,
+        atem_client::host_route::HostChallenge::new(ASTATION)
+            .to_json()
+            .to_string(),
+    );
+    let new_link = rig.next_link(old_link);
+    assert_eq!(new_link, old_link + 1, "no other connection between");
+    let new_proof = proof_on(&rig, new_link);
+    assert_eq!(
+        route_head(&rig.log, &new_proof),
+        Ok(rig.log.log.head().seq),
+        "under the new key"
+    );
+    assert_eq!(
+        route_head(&rig.log, &old_proof),
+        Err(atem_client::host_route::HostRouteRefusal::BadSignature),
+        "the old link's proof isn't the host's now"
+    );
+    let log = rig.runtime_log();
+    assert_eq!(
+        log.matches("host_challenge not answered: this host's identity changed on this link")
+            .count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(
+        log.matches("this host's identity changed on its Astation link; reconnecting")
+            .count(),
+        1,
+        "{log}"
+    );
+    // Once: no third connection.
+    let quiet = Instant::now() + Duration::from_secs(3);
+    while let Ok(event) = rig
+        .astation
+        .events
+        .recv_timeout(quiet.saturating_duration_since(Instant::now()))
+    {
+        assert!(
+            !matches!(event, Event::Authenticated(n) if n > new_link),
+            "reconnected again\n{}",
+            rig.runtime_log()
+        );
+    }
+    assert_eq!(connections.latest(), Some(new_link));
+}
+
 // ── Which host is calling, through Astation's local proxy (design I.5.8) ──
 
 /// The runtime.log line of a local link's challenge ignored once the

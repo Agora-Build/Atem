@@ -952,6 +952,16 @@ impl AstationClient {
             .is_some_and(crate::session_protocol::r9::route::LinkRoute::retired)
     }
 
+    /// The relay link's route, in its reader, answers nothing more on this
+    /// socket: retired (`retire_route`), or a fresh challenge under another
+    /// route identity than its first proof's (a re-verify's
+    /// `host_channel_key`, §R9.7b), in every build.
+    pub(crate) fn relay_route_retired(&self) -> bool {
+        self.route_retired
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     /// The hostname and `atem_id` a link of this client is opened with: the
     /// relay link's URL and the route proof of both the relay link and a
     /// local link (one source).
@@ -1262,6 +1272,24 @@ impl AstationClient {
         self.connected_astation_id = Some(room.to_owned());
         self.local_route = Some(crate::session_protocol::r9::route::LinkRoute::local(handle, room, "atem-test"));
         self.mark_route_authenticated();
+    }
+
+    /// Pretend this socket is a relay identity link whose reader answers
+    /// the relay's challenges for `room` from `handle` (`connect_raw`'s):
+    /// the route, for the test to play the reader with, its flags the
+    /// client's.
+    #[cfg(test)]
+    pub(crate) fn relay_route_for_test(
+        &mut self,
+        handle: crate::session_protocol::r9::route::RouteHandle,
+        room: &str,
+    ) -> crate::session_protocol::r9::route::LinkRoute {
+        let route = crate::session_protocol::r9::route::LinkRoute::new(handle, room, "atem-test");
+        self.route_authenticated = Some(route.authenticated_flag());
+        self.route_proved = Some(route.proved_flag());
+        self.route_ok = Some(route.routed_ok_flag());
+        self.route_retired = Some(route.retired_flag());
+        route
     }
 
     /// Pretend Astation began authenticating this local link again, as

@@ -488,6 +488,68 @@ fn a_local_route_retired_by_another_identity_reconnects_its_socket() {
     });
 }
 
+/// A relay link's route that found another route identity at a fresh
+/// challenge (a re-verify's `host_channel_key`, session-v1 R9.7b) has the
+/// App reconnect that socket once, as a local route's does, with the hook
+/// off too: relay routes are release behaviour (#217's review L2). Here the
+/// rig has no Station link (the hook off) and the test plays the link's
+/// reader.
+#[test]
+fn a_relay_route_retired_by_another_identity_reconnects_its_socket_with_the_hook_off() {
+    use crate::session_protocol::membership::r9log::{TestLog, secret};
+    use crate::session_protocol::r9::route::{self, RouteIdentity, RouteState};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        assert!(rig.bridge.station.is_none(), "the hook off");
+        rig.app.astation_connected = true;
+        rig.app.astation_client.socket_id_for_test(41);
+        let mut log = TestLog::genesis("acct-rv", &secret("rv astation"));
+        log.add_host("host-rv", 1, &secret("rv host 1"));
+        let state = |log: &TestLog, seed: &str| RouteState::Ready {
+            id: RouteIdentity {
+                account_id: "acct-rv".into(),
+                genesis_hash: log.log.genesis_hash(),
+                host_id: "host-rv".into(),
+                head: log.log.head(),
+                chain: std::sync::Arc::new(log.log.entries().iter().map(|e| e.hash()).collect()),
+            },
+            key: std::sync::Arc::new(crate::session_protocol::r9::HostKey::new(&secret(seed))),
+        };
+        // The route's own handle: the rig's bridge, with no device list,
+        // keeps the App's at "no device list".
+        let handle = route::new_handle();
+        route::set(&handle, state(&log, "rv host 1"));
+        let mut reader = rig
+            .app
+            .astation_client
+            .relay_route_for_test(handle.clone(), "room");
+        let challenge = || {
+            atem_client::host_route::HostChallenge::new("room")
+                .to_json()
+                .to_string()
+        };
+        let proved = std::time::Instant::now();
+        assert!(reader.answer_at(&challenge(), proved).is_some());
+        passes(&mut rig, 1);
+        assert_eq!(rig.app.identity_reconnect, None);
+        // The Station's fresh challenge 65 s later, under a re-verify's key.
+        log.add_host("host-rv", 2, &secret("rv host 2"));
+        route::set(&handle, state(&log, "rv host 2"));
+        let fresh = proved + std::time::Duration::from_secs(65);
+        assert_eq!(reader.answer_at(&challenge(), fresh), None);
+        assert!(reader.retired(), "found itself");
+        passes(&mut rig, 1);
+        assert_eq!(
+            rig.app.identity_reconnect.map(|(_, socket)| socket),
+            Some(41)
+        );
+        assert!(rig.app.identity_reconnect_due(false, false));
+        assert_eq!(rig.app.identity_reconnect, None);
+        passes(&mut rig, 1);
+        assert_eq!(rig.app.identity_reconnect, None, "once");
+    });
+}
+
 /// The rig's link up as Astation's authenticated link, not routed (`local`:
 /// Astation's `:8080` link, else the relay identity link), on socket
 /// `socket`, link generation `link_gen`, and the bridge's Station link with

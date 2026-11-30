@@ -32,7 +32,8 @@
 //! proofs speak for the route identity of the link's first: one under
 //! another identity, or on a socket the bridge retired
 //! (`AstationClient::retire_route`, through [`LinkRoute::retired_flag`]),
-//! isn't answered.
+//! isn't answered; a route that retires itself so has the App reconnect
+//! the link once, in every build (`AstationClient::relay_route_retired`).
 //!
 //! Astation's local link (`:8080`) carries the same challenge from the
 //! selected Station, forwarded unchanged by Astation's proxy, so the Station

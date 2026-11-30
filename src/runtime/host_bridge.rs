@@ -2313,8 +2313,10 @@ impl HostBridge {
         // new identity. Only the App's socket now: one already gone needs
         // nothing. Its route proof (on a local link, design I.5.8; on the
         // relay, a fresh challenge, §R9.7b) answers nothing more on that
-        // socket meanwhile, and a local route that found another identity on
-        // its socket itself is reconnected the same way.
+        // socket meanwhile, and a route that found another identity on its
+        // socket itself is reconnected the same way: a local route's, and a
+        // relay link's reader's at a fresh challenge, which is release
+        // behaviour (hook off too).
         self.station_identity();
         let socket = app.astation_client.socket_id();
         let moved = self
@@ -2325,7 +2327,9 @@ impl HostBridge {
         if moved.is_some() {
             app.astation_client.retire_route();
         }
-        let retired = app.astation_client.local_route_retired().then_some(socket);
+        let retired = (app.astation_client.local_route_retired()
+            || app.astation_client.relay_route_retired())
+        .then_some(socket);
         if let Some(socket) = moved.or(retired)
             && app.identity_reconnect.is_none_or(|(_, s)| s != socket)
         {
