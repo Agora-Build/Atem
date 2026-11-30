@@ -4929,6 +4929,94 @@ fn with_the_hook_off_a_local_link_answers_no_fresh_challenge_either() {
     }
 }
 
+// ── A fresh challenge on the same relay connection ──
+
+/// A lost verdict on the relay (session-v1 R9.7b, agreed with Astation,
+/// #120 7273981239; the Station's side, Astation PR #268): the relay
+/// link's first proof gets no verdict (the Station's admission
+/// temporarily unavailable) while Astation, in the room, authenticates
+/// the link, and the Station, which serves a link only once a relay proof
+/// verified on it, announces nothing: the gate stays closed. 35 s after
+/// the proof the host counts it unanswered (one line, from the link's
+/// reader: nothing came on the link); a challenge within 30 s of that mark
+/// is ignored. 65 s after the proof the Station challenges again on the
+/// same socket: the host answers with a relay proof, which verifies; its
+/// `host_route_ok` is taken, the Station announces its heads, the host
+/// reads the feed and the gate opens. No reconnect (one connection, the
+/// same link generation, still Astation's), and the phone's r9 channel on
+/// the link stays open. On the real clock (the route's times are the
+/// monotonic clock's, which the debug host clock doesn't move): about 70 s.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_relay_proof_whose_verdict_is_lost_recovers_on_a_fresh_challenge_and_the_gate_opens() {
+    let rig = Rig::full(Via::Relay);
+    let link = rig.link();
+    let first = proof_on(&rig, link);
+    let proved = Instant::now();
+    let head = rig.log.log.head();
+    assert_eq!(route_head(&rig.log, &first), Ok(head.seq));
+    let atem_id = rig.atem_id();
+    assert_eq!(first.2, atem_id);
+    let mut r = Router::on(&rig.astation, link);
+    let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
+    {
+        let mut station = rig.station();
+        station.require_relay_proof(ASTATION, &atem_id);
+        station.on_link(link);
+    }
+    let generation =
+        rig.until_station("the Station link", |s| !s["link"].is_null())["link"]["gen"].clone();
+    rig.within("the proof unanswered", || {
+        rig.runtime_log().contains(UNANSWERED_PROOF)
+    });
+    assert!(
+        proved.elapsed() >= Duration::from_secs(30),
+        "unanswered after {:?}",
+        proved.elapsed()
+    );
+    // Within 30 s of that mark: ignored, never queued.
+    rig.station().challenge(link);
+    rig.within("the early challenge ignored", || {
+        rig.runtime_log().contains(
+            "host_challenge ignored: within 30 s of this link's proof counting as unanswered",
+        )
+    });
+    rig.station().serve(link);
+    assert!(rig.station().proofs().is_empty(), "nothing answered early");
+    assert!(rig.station().sent().is_empty(), "no call before a proof");
+    assert!(!rig.gate_open());
+    // 65 s after the proof: a fresh challenge on the same socket, answered
+    // with a relay proof, which verifies.
+    sleep_until(proved + Duration::from_millis(65_500));
+    rig.station().challenge(link);
+    let fresh = rig.proof_seen(link, 0);
+    let route = fresh.verdict.clone().expect("the Station verified it");
+    assert_eq!((route.host_id.as_str(), route.head), (HOST, head));
+    rig.within("the ok's line", || {
+        rig.runtime_log()
+            .contains(&format!("host_route ok at head {}", head.seq))
+    });
+    // The Station serves the link: the feed read, the gate open.
+    rig.cover_and_open();
+    // No reconnect: the same socket and link generation, still Astation's.
+    assert_eq!(rig.astation.sender().latest(), Some(link));
+    let station_link = rig.dump()["station"]["link"].clone();
+    assert_eq!(station_link["gen"], generation, "the same link generation");
+    assert_eq!(station_link["kind"], "relay");
+    // The phone's channel on the link is still open.
+    phone.send(&mut r, json!({"op": "list"}));
+    phone.wait(&mut r, |v| v["op"] == "sessions");
+    assert_eq!(rig.station().proofs().len(), 1, "one fresh proof");
+    assert_eq!(
+        rig.runtime_log().matches(UNANSWERED_PROOF).count(),
+        1,
+        "logged once"
+    );
+}
+
 // ── An identity change while Astation authenticates the link again ──
 
 /// Astation's item 15 (#120) across a re-authentication, on the relay

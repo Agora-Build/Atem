@@ -84,6 +84,11 @@
 //!   at the proof only (B-1, no notice: a link that never proved), and
 //!   [`FakeStation::lose_verdicts`] loses the next verdicts on their way
 //!   (none reaches the host, and the link isn't served).
+//!   [`FakeStation::require_relay_proof`] is the same on a relay link, for
+//!   a relay proof: the link's first challenge is the relay's own at
+//!   connect (its verdict lost: the Station's admission unavailable), and
+//!   the Station challenges again on the same socket only when the test
+//!   says (session-v1 R9.7b's fresh challenge, Astation PR #268).
 //!
 //! Host senders' mailboxes (host-work-v1 §11.5, "The mailbox calls"),
 //! read and answered with `atem_client::host_mail::mailbox`'s readers and
@@ -275,10 +280,13 @@ pub struct ProofSeen {
     pub verdict: Result<HostRoute, HostRouteRefusal>,
 }
 
-/// What a link's proof must name ([`FakeStation::require_proof`]).
+/// What a link's proof must name ([`FakeStation::require_proof`]), and
+/// its kind: the proxy kind through Astation's local link, the relay kind
+/// on a relay link ([`FakeStation::require_relay_proof`]).
 struct ProofRule {
     room: String,
     atem_id: String,
+    kind: RouteKind,
 }
 
 /// One account at this Station: its device list and its one control feed
@@ -607,6 +615,24 @@ impl FakeStation {
         self.proof = Some(ProofRule {
             room: room.to_owned(),
             atem_id: atem_id.to_owned(),
+            kind: RouteKind::Proxy,
+        });
+    }
+
+    /// On a relay fake: from now on a link's calls are served, and its
+    /// `heads` announced, only once a relay proof for `room` and `atem_id`
+    /// verified on it (session-v1 R9.7b). The link's first challenge is the
+    /// relay's own, at connect, whose proof the relay fake's plan answers
+    /// (`Reply::AstationFirst { ok: None, .. }`: no verdict, the Station's
+    /// admission unavailable); the Station asks a fresh one only when the
+    /// test says ([`FakeStation::challenge`], as the Station does 65 s after
+    /// the failed attempt, Astation PR #268), checks its proof with the
+    /// relay's verifier and answers the verdict.
+    pub fn require_relay_proof(&mut self, room: &str, atem_id: &str) {
+        self.proof = Some(ProofRule {
+            room: room.to_owned(),
+            atem_id: atem_id.to_owned(),
+            kind: RouteKind::Relay,
         });
     }
 
@@ -1101,7 +1127,11 @@ impl FakeStation {
         if self.link != Some(link) {
             self.link = Some(link);
             self.last_heads = None;
-            if self.proof.is_some()
+            // A relay link's first challenge was the relay's, at connect.
+            if self
+                .proof
+                .as_ref()
+                .is_some_and(|rule| rule.kind == RouteKind::Proxy)
                 && !self.proved.contains(&link)
                 && !self.challenges.contains_key(&link)
             {
@@ -1141,15 +1171,16 @@ impl FakeStation {
     }
 
     /// The host's `host_route` on `link`, checked against the Station's own
-    /// device list (the shared verifier, the challenge's nonce and the
-    /// required room and `atem_id`) and answered with the verdict; a proof
+    /// device list (the shared verifier of the required kind, the
+    /// challenge's nonce and the required room and `atem_id`) and answered
+    /// with the verdict; a proof
     /// that verifies lets the link's calls be served, and its `heads` go
     /// at once (unless silenced). A challenge takes one proof.
     fn on_proof(&mut self, link: u64, message: String) {
         let nonce = self.challenges.remove(&link);
         let verdict = match (&self.proof, nonce) {
             (Some(rule), Some(nonce)) => verify_host_route_message_as(
-                RouteKind::Proxy,
+                rule.kind,
                 &self.own.membership,
                 message.as_bytes(),
                 &nonce,
