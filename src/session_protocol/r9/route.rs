@@ -59,7 +59,9 @@
 //! messages, never the reader, so a challenge Astation forwards right after
 //! its authentication reply is judged after that reply; one that comes
 //! before, or too early for a fresh proof, is ignored with a line, never
-//! queued. Its verdict is informational: a runtime.log line.
+//! queued. Its verdict is informational: a runtime.log line; an `ok`
+//! naming another head than the latest proof's is an earlier proof's,
+//! ignored (a refusal names none, so a late one still counts).
 use super::HostKey;
 use atem_client::encoding::Hash32;
 use atem_client::host_route::{
@@ -71,9 +73,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// runtime.log lines about challenges on one link at most: a relay link
-/// once (its connection), a local link per authentication (each
-/// re-authentication on its socket has its own allowance, so a long-lived
-/// local link keeps logging its answers and verdicts) ...
+/// per proof (its first, then each fresh one on its connection), a local
+/// link per authentication (each re-authentication on its socket has its
+/// own allowance), so a long-lived link keeps logging its answers and
+/// verdicts ...
 const MAX_LINES_PER_LINK: u32 = 8;
 /// ... under this cap for the whole socket.
 const MAX_LINES_PER_SOCKET: u32 = 32;
@@ -247,11 +250,14 @@ struct LocalAuth {
 }
 
 /// A link's proof: the local authentication generation it was answered in
-/// (0 on a relay link, whose proofs are all its connection's), when it
-/// was handed to the link's writer, and its end, once it has one.
+/// (0 on a relay link, whose proofs are all its connection's), the head it
+/// was signed at (a local link's `ok` names it: one naming another is an
+/// earlier proof's), when it was handed to the link's writer, and its end,
+/// once it has one.
 #[derive(Debug, Clone, Copy)]
 struct Proof {
     generation: u64,
+    head: Head,
     sent: Instant,
     end: Option<ProofEnd>,
 }
@@ -301,12 +307,15 @@ pub struct LinkRoute {
     /// answered on it (set by the link's client, from the bridge's identity
     /// rules, or here, at a challenge under another identity).
     retired: Arc<AtomicBool>,
-    /// The runtime.log lines of the previous proof (its answer and its
-    /// outcome), and of the latest, in a local link's authentication (a
-    /// relay link's: its connection): a fresh proof's that repeat the
-    /// previous one's aren't written again, so a Station retrying at its
-    /// pace while it refuses, or while its verdicts are lost, never spends
-    /// the link's lines.
+    /// The runtime.log lines of the previous proof (its answer, its
+    /// outcome and the challenges left unanswered after it), and of the
+    /// latest, in a local link's authentication (a relay link's: its
+    /// connection): a fresh proof's that repeat the previous one's aren't
+    /// written again, nor a challenge's that either holds, so a Station
+    /// retrying at its pace while it refuses, while its verdicts are lost,
+    /// while the device list can't serve, or too early, never spends the
+    /// link's lines. A challenge's line is kept once (bounded by the
+    /// distinct lines).
     lines_before: Vec<String>,
     lines_now: Vec<String>,
     /// [`Carrier::Local`] only.
@@ -471,7 +480,8 @@ impl LinkRoute {
 
     /// When the link's live proof counts as unanswered unless its verdict
     /// comes first (a relay link's reader wakes then, so its line is
-    /// written at that mark); `None` with no proof outstanding.
+    /// written at that mark); `None` with no proof outstanding, or once the
+    /// link is retired.
     pub fn unanswered_at(&self) -> Option<Instant> {
         let proof = self.latest()?;
         (proof.end.is_none() && !self.retired()).then_some(proof.sent + UNANSWERED_AFTER)
@@ -500,6 +510,20 @@ impl LinkRoute {
         if self.lines_before.contains(&line) {
             return;
         }
+        self.write(line);
+    }
+
+    /// A line about a challenge the link didn't answer (the device list
+    /// can't serve, or it came too early for a fresh proof): not written
+    /// when the latest proof's lines or the previous proof's hold it (in a
+    /// local link's authentication; on a relay link, the connection's), so
+    /// a Station that keeps asking while nothing changes writes nothing.
+    fn challenge_line(&mut self, line: &str) {
+        let line = format!("host_challenge {line}");
+        if self.lines_now.contains(&line) || self.lines_before.contains(&line) {
+            return;
+        }
+        self.lines_now.push(line.clone());
         self.write(line);
     }
 
@@ -560,11 +584,11 @@ impl LinkRoute {
         let (id, key) = match state {
             RouteState::Ready { id, key } => (id, key),
             RouteState::Off(why) => {
-                self.log(&format!("not answered: {why}"));
+                self.challenge_line(&format!("not answered: {why}"));
                 return None;
             }
             RouteState::Starting => {
-                self.log("not answered: the device list isn't open yet");
+                self.challenge_line("not answered: the device list isn't open yet");
                 return None;
             }
         };
@@ -583,10 +607,16 @@ impl LinkRoute {
                 // reader as it read the challenge, a local link's client in
                 // its pass). The lines so far are the previous proof's
                 // (none for a link's first, or for an authentication's
-                // first: `authenticated_under`).
+                // first: `authenticated_under`). A relay link's fresh proof
+                // gets an allowance of its own (a local link's renews at
+                // each authentication), under the socket's cap.
+                if self.carrier == Carrier::Relay && self.proof.is_some() {
+                    self.lines = 0;
+                }
                 self.lines_before = std::mem::take(&mut self.lines_now);
                 self.proof = Some(Proof {
                     generation: self.local.generation,
+                    head: body.head,
                     sent: now,
                     end: None,
                 });
@@ -595,7 +625,7 @@ impl LinkRoute {
                 Some(host_route_message(&proof).to_string())
             }
             Err(e) => {
-                self.log(&format!("not answered: {}", e.code()));
+                self.challenge_line(&format!("not answered: {}", e.code()));
                 None
             }
         }
@@ -610,7 +640,8 @@ impl LinkRoute {
     /// authenticated it (as when a relay link answered one challenge only).
     /// A fresh one only from [`FRESH_AFTER`] after the end of the previous
     /// proof (its verdict, or the mark where it counted as unanswered).
-    /// Otherwise logged, never queued.
+    /// Otherwise logged (one too early: once while it repeats,
+    /// [`LinkRoute::challenge_line`]), never queued.
     fn may_answer(&mut self, now: Instant) -> bool {
         match self.carrier {
             Carrier::Local => {
@@ -643,11 +674,11 @@ impl LinkRoute {
         let whose = self.whose();
         match proof.end {
             None => {
-                self.log(&format!("ignored: {whose} proof has no verdict yet"));
+                self.challenge_line(&format!("ignored: {whose} proof has no verdict yet"));
                 false
             }
             Some(end) if now < end.at() + FRESH_AFTER => {
-                self.log(&match end {
+                self.challenge_line(&match end {
                     ProofEnd::Verdict(_) => {
                         format!("ignored: within 30 s of the verdict on {whose} proof")
                     }
@@ -775,7 +806,8 @@ impl LinkRoute {
     /// The relay's reply to this link's proof, or `None` when `text` isn't
     /// one or is ignored (logged): malformed, before any proof went out,
     /// for a proof that has its verdict (or, on a local link, counted as
-    /// unanswered), naming another host, or a head this host doesn't hold.
+    /// unanswered), naming another host, or a head this host doesn't hold
+    /// (or, on a local link, another head than its latest proof's).
     pub fn on_reply(&mut self, text: &str) -> Option<RouteResult> {
         self.on_reply_at(text, Instant::now())
     }
@@ -866,6 +898,16 @@ impl LinkRoute {
             .is_some_and(|hash| *hash == head.hash);
         if !known {
             self.log_reply("ok ignored: a head this host doesn't hold");
+            return None;
+        }
+        // A local link's `ok` names its proof's head (R9.7b, step 3): one
+        // naming another is an earlier proof's, held back past the latest
+        // proof's answer (Astation's forwarder gives no ordering), and the
+        // latest proof still waits for its own. A refusal names nothing, so
+        // a late one still counts for the latest proof. On the relay the
+        // Station sends no earlier attempt's verdict (ruling R72).
+        if self.carrier == Carrier::Local && self.latest().is_some_and(|proof| proof.head != head) {
+            self.log_reply("ok ignored: a verdict for an earlier proof");
             return None;
         }
         self.judged(now);
@@ -1795,7 +1837,8 @@ mod tests {
     /// Station that refuses for days at its 30 s pace leaves the link's
     /// lines for what changes (here the recovery's `ok`), within 8 lines
     /// per authentication and 32 per socket. A flood of early challenges
-    /// is bounded as before, and so are lost verdicts in a loop.
+    /// writes one line, one of malformed ones is bounded as before, and so
+    /// are lost verdicts in a loop.
     #[test]
     fn a_local_retry_loop_keeps_within_the_line_bounds_and_logs_the_recovery() {
         let mut log = TestLog::genesis("acct-1", &secret("route astation"));
@@ -1833,9 +1876,20 @@ mod tests {
             )
         );
         assert_eq!(link.socket_lines(), 3);
-        // A flood of early challenges: within the authentication's lines.
+        // A flood of early challenges: one line. A flood of malformed ones:
+        // within the authentication's lines.
         for _ in 0..100 {
             assert_eq!(link.answer_at(&challenge_for(ROOM).1, at(t + 200)), None);
+        }
+        assert_eq!(link.socket_lines(), 4);
+        for _ in 0..100 {
+            assert_eq!(
+                link.answer_at(
+                    r#"{"type":"relay","op":"host_challenge","v":1}"#,
+                    at(t + 200)
+                ),
+                None
+            );
         }
         assert_eq!(link.socket_lines(), MAX_LINES_PER_LINK);
         // Lost verdicts in a loop: the first retirement's line, then quiet.
@@ -2039,10 +2093,12 @@ mod tests {
     /// The Station never sends an earlier attempt's verdict once it issued
     /// the next challenge (#120 7273981239), so a verdict always answers the
     /// link's latest proof: with no fresh challenge, an `ok` 40 s after the
-    /// proof (a slow admission that succeeded) still routes the link, here
-    /// one Astation never authenticated (the Mac off); once, a duplicate
-    /// ignored; a routed link answers no fresh challenge. A late refusal
-    /// counts the same.
+    /// proof (a slow admission that succeeded) still counts for that proof
+    /// and routes the link; once, a duplicate ignored; a routed link answers
+    /// no fresh challenge. A late refusal counts the same. This exercises
+    /// the route alone: the link that reads such a verdict is one Astation
+    /// authenticated, or still authenticates (a link with neither Astation
+    /// nor a verdict within 10 s is dropped and retried before, as ever).
     #[test]
     fn a_late_relay_ok_with_no_fresh_challenge_still_routes_the_link() {
         let mut log = TestLog::genesis("acct-1", &secret("route astation"));
@@ -2294,8 +2350,9 @@ mod tests {
     /// spends them: a fresh proof's lines that repeat the previous proof's
     /// on the link aren't written again, so lost verdicts at the Station's
     /// 65 s pace for days (or a relay refusing on an open link at the 30 s
-    /// pace) leave the link's 8 lines for what changes (the recovery's
-    /// `ok`). A flood of challenges after that stays within the bound.
+    /// pace) leave the link's lines for what changes (the recovery's
+    /// `ok`). A flood of challenges after that stays within the bound: the
+    /// recovery's proof's 8 lines (each fresh proof's allowance).
     #[test]
     fn a_relay_retry_loop_keeps_within_the_line_bounds_and_logs_the_recovery() {
         let mut log = TestLog::genesis("acct-1", &secret("route astation"));
@@ -2330,11 +2387,12 @@ mod tests {
             format!("host_route ok at head {}", head.seq)
         );
         assert_eq!(link.socket_lines(), 3);
-        // A flood of challenges on the routed link: within the bound.
+        // A flood of challenges on the routed link: within the bound (the
+        // fresh proof's own allowance, its `ok` the first of its lines).
         for _ in 0..100 {
             assert_eq!(link.answer_at(&challenge_for(ROOM).1, at(t + 200)), None);
         }
-        assert_eq!(link.socket_lines(), MAX_LINES_PER_LINK);
+        assert_eq!(link.socket_lines(), 2 + MAX_LINES_PER_LINK);
         // Refusals on an open link at the 30 s pace: the first cycle's.
         let refused = RelayReply::refused(&HostRouteRefusal::StaleLog)
             .to_json()
@@ -2354,6 +2412,229 @@ mod tests {
             refusing.written,
             [answered, "host_route refused: stale_log".to_owned()]
         );
+    }
+
+    /// The quiet-repeat rule covers a challenge's own lines too: a `not
+    /// answered` or early-challenge line already written for the link's
+    /// latest proof or its previous one (in a local link's authentication;
+    /// on a relay link, its connection) isn't written again. So a Station
+    /// that keeps asking while the device list can't serve, or a run of
+    /// early challenges, leaves the lines for what changes: the proof gone
+    /// unanswered and the recovery's `ok`, here within one authentication's
+    /// 8 lines.
+    #[test]
+    fn a_retry_loop_of_unanswered_or_early_challenges_leaves_the_lines_for_the_recovery() {
+        let mut log = TestLog::genesis("acct-1", &secret("route astation"));
+        log.add_host("host-1", 1, &secret("route host"));
+        let head = log.log.head();
+        let t0 = Instant::now();
+        let at = |ms| after(t0, ms);
+        let handle = ready(&log);
+        let mut link = LinkRoute::local(handle.clone(), ROOM, "atem-x");
+        link.authenticated();
+        assert!(link.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        assert!(link.on_reply_at(&suspended(), at(100)).is_some());
+        // The device list held: a challenge every 30 s, none answered.
+        set(&handle, RouteState::Off("device list held"));
+        let mut t = 30_100;
+        for _ in 0..50 {
+            assert_eq!(link.answer_at(&challenge_for(ROOM).1, at(t)), None);
+            t += 30_000;
+        }
+        // Reconciled: answered (its line the previous proof's), and its
+        // verdict lost. Early challenges before the 35 s mark, then within
+        // 30 s of it.
+        set(&handle, ready_with(&log, "route host"));
+        let proved = t;
+        assert!(link.answer_at(&challenge_for(ROOM).1, at(proved)).is_some());
+        for i in 1..50 {
+            assert_eq!(
+                link.answer_at(&challenge_for(ROOM).1, at(proved + i * 500)),
+                None
+            );
+        }
+        link.check_unanswered_at(at(proved + 35_000));
+        for i in 0..50 {
+            assert_eq!(
+                link.answer_at(&challenge_for(ROOM).1, at(proved + 35_000 + i * 500)),
+                None
+            );
+        }
+        // The recovery.
+        assert!(
+            link.answer_at(&challenge_for(ROOM).1, at(proved + 65_000))
+                .is_some()
+        );
+        assert!(
+            link.on_reply_at(&ok("host-1", head), at(proved + 65_100))
+                .is_some()
+        );
+        assert_eq!(
+            link.written,
+            [
+                format!("host_challenge answered at head {}", head.seq),
+                "host_route refused through Astation's local link: service_suspended; the link stays, and the Station refuses its calls".to_owned(),
+                "host_challenge not answered: device list held".to_owned(),
+                "host_challenge ignored: this authentication's proof has no verdict yet".to_owned(),
+                UNANSWERED.to_owned(),
+                "host_challenge ignored: within 30 s of this authentication's proof counting as unanswered".to_owned(),
+                format!("host_route ok at head {} through Astation's local link", head.seq),
+            ]
+        );
+        // A new authentication writes them again, once.
+        link.unauthenticated();
+        link.authenticated();
+        let t = proved + 100_000;
+        assert!(link.answer_at(&challenge_for(ROOM).1, at(t)).is_some());
+        for i in 1..50 {
+            assert_eq!(
+                link.answer_at(&challenge_for(ROOM).1, at(t + i * 100)),
+                None
+            );
+        }
+        assert_eq!(
+            count(
+                &link,
+                "host_challenge ignored: this authentication's proof has no verdict yet"
+            ),
+            2
+        );
+        // On the relay the same, for its connection.
+        let mut relay = LinkRoute::new(ready(&log), ROOM, "atem-x");
+        assert!(relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        relay.authenticated_flag().store(true, Ordering::SeqCst);
+        for i in 1..50 {
+            assert_eq!(relay.answer_at(&challenge_for(ROOM).1, at(i * 500)), None);
+        }
+        relay.check_unanswered_at(at(35_000));
+        assert!(
+            relay
+                .answer_at(&challenge_for(ROOM).1, at(65_000))
+                .is_some()
+        );
+        assert!(relay.on_reply_at(&ok("host-1", head), at(65_100)).is_some());
+        assert_eq!(
+            relay.written,
+            [
+                format!("host_challenge answered at head {}", head.seq),
+                "host_challenge ignored: this link's proof has no verdict yet".to_owned(),
+                UNANSWERED.to_owned(),
+                format!("host_route ok at head {}", head.seq),
+            ]
+        );
+    }
+
+    /// A local link's `ok` names its proof's head (R9.7b, step 3): one that
+    /// names another head the host holds is an earlier proof's, held back
+    /// past the next proof's answer, and is ignored with a line, the latest
+    /// proof still waiting for its own verdict, which then counts. A
+    /// refusal names no head, so a late one still counts for the latest
+    /// proof (the documented limit). On the relay, where the Station never
+    /// sends an earlier attempt's verdict once it challenged again (ruling
+    /// R72), an `ok` at an ancestor still routes the link.
+    #[test]
+    fn a_local_ok_naming_an_earlier_proofs_head_is_ignored() {
+        let mut log = TestLog::genesis("acct-1", &secret("route astation"));
+        log.add_host("host-1", 1, &secret("route host"));
+        let t0 = Instant::now();
+        let at = |ms| after(t0, ms);
+        let handle = ready(&log);
+        let mut link = LinkRoute::local(handle.clone(), ROOM, "atem-x");
+        link.authenticated();
+        let first = log.log.head();
+        assert!(link.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        // The first proof's verdict held back; the list moves on.
+        link.check_unanswered_at(at(35_000));
+        log.add_native("dev-phone", &["control", "view"]);
+        set(&handle, ready_with(&log, "route host"));
+        let second = log.log.head();
+        assert!(link.answer_at(&challenge_for(ROOM).1, at(65_000)).is_some());
+        // The first proof's `ok`, late: not the latest proof's.
+        assert_eq!(link.on_reply_at(&ok("host-1", first), at(66_000)), None);
+        assert_eq!(
+            last_line(&link),
+            "host_route ok ignored: a verdict for an earlier proof"
+        );
+        // The latest proof's own `ok` counts.
+        assert_eq!(
+            link.on_reply_at(&ok("host-1", second), at(67_000)),
+            Some(RouteResult::Routed {
+                host_id: "host-1".into(),
+                head: second
+            })
+        );
+        // A refusal names nothing: a late one counts for the latest proof.
+        let mut refused = LinkRoute::local(handle.clone(), ROOM, "atem-x");
+        refused.authenticated();
+        assert!(refused.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        refused.check_unanswered_at(at(35_000));
+        assert!(
+            refused
+                .answer_at(&challenge_for(ROOM).1, at(65_000))
+                .is_some()
+        );
+        assert_eq!(
+            refused.on_reply_at(&suspended(), at(66_000)),
+            Some(RouteResult::Suspended(TEXT.into()))
+        );
+        // The relay: an ancestor still routes.
+        let mut relay = LinkRoute::new(handle.clone(), ROOM, "atem-x");
+        assert!(relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        assert!(matches!(
+            relay.on_reply_at(&ok("host-1", first), at(1_000)),
+            Some(RouteResult::Routed { .. })
+        ));
+    }
+
+    /// A relay link's line allowance renews at each fresh proof (a local
+    /// link's at each authentication), under the socket's cap: a long-lived
+    /// link whose 8 lines are spent still logs a fresh proof's answer at a
+    /// head that moved and its `ok`, the line a joint check looks for.
+    #[test]
+    fn a_relay_links_lines_renew_at_each_fresh_proof_within_the_sockets_cap() {
+        let mut log = TestLog::genesis("acct-1", &secret("route astation"));
+        log.add_host("host-1", 1, &secret("route host"));
+        let t0 = Instant::now();
+        let at = |ms| after(t0, ms);
+        let handle = ready(&log);
+        let mut link = LinkRoute::new(handle.clone(), ROOM, "atem-x");
+        assert!(link.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        link.authenticated_flag().store(true, Ordering::SeqCst);
+        // Lines that never repeat-quiet: the allowance spent.
+        for _ in 0..20 {
+            assert_eq!(
+                link.on_reply_at(&ok("host-2", log.log.head()), at(1_000)),
+                None
+            );
+        }
+        assert_eq!(link.socket_lines(), MAX_LINES_PER_LINK);
+        // A fresh proof at a new head: its lines written.
+        log.add_native("dev-phone", &["control", "view"]);
+        set(&handle, ready_with(&log, "route host"));
+        let head = log.log.head();
+        assert!(link.answer_at(&challenge_for(ROOM).1, at(65_000)).is_some());
+        assert!(link.on_reply_at(&ok("host-1", head), at(65_100)).is_some());
+        assert_eq!(
+            link.written[link.written.len() - 2..],
+            [
+                format!("host_challenge answered at head {}", head.seq),
+                format!("host_route ok at head {}", head.seq),
+            ]
+        );
+        // Under the socket's cap: a link whose every fresh proof spends its
+        // allowance stops at 32 lines.
+        let mut busy = LinkRoute::new(ready(&log), ROOM, "atem-x");
+        let mut t = 0;
+        for _ in 0..20 {
+            assert!(busy.answer_at(&challenge_for(ROOM).1, at(t)).is_some());
+            busy.authenticated_flag().store(true, Ordering::SeqCst);
+            for _ in 0..20 {
+                busy.on_reply_at(&ok("host-2", log.log.head()), at(t + 100));
+            }
+            busy.check_unanswered_at(at(t + 35_000));
+            t += 65_000;
+        }
+        assert_eq!(busy.socket_lines(), MAX_LINES_PER_SOCKET);
     }
 
     /// The pace's two times are the link's other timers': 30 s, the
