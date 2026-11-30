@@ -25,9 +25,14 @@
 //! 7273981239: how the Station recovers a temporary admission failure, a
 //! fresh nonce 65 s after the failed attempt, Astation PR #268, with no
 //! reconnect). The reader counts the proof unanswered at that mark itself
-//! ([`LinkRoute::unanswered_at`]); a late verdict for it is ignored. The
-//! fresh proofs speak for the route identity of the link's first: one under
-//! another identity, or on a socket the bridge retired, isn't answered.
+//! ([`LinkRoute::unanswered_at`]); that mark only enables the fresh
+//! challenge: a verdict counts for the link's latest proof whenever it
+//! comes, since the Station never sends an earlier attempt's verdict once it
+//! challenged again (ruling R72), and a duplicate is ignored. The fresh
+//! proofs speak for the route identity of the link's first: one under
+//! another identity, or on a socket the bridge retired
+//! (`AstationClient::retire_route`, through [`LinkRoute::retired_flag`]),
+//! isn't answered.
 //!
 //! Astation's local link (`:8080`) carries the same challenge from the
 //! selected Station, forwarded unchanged by Astation's proxy, so the Station
@@ -81,12 +86,14 @@ const MAX_LINES_PER_SOCKET: u32 = 32;
 const FRESH_AFTER: Duration = Duration::from_secs(30);
 /// A link's proof with no verdict this long after it was handed to the
 /// link's writer counts as unanswered (the Station calls' retirement
-/// window, `delegated::sync::SYNC_TIMEOUT_MS`): its verdict, if one comes,
-/// is ignored, and a fresh challenge is answered [`FRESH_AFTER`] after
-/// this mark (on a local link Atem's reading, for Astation's confirmation;
-/// on a relay link agreed with Astation, #120 7273981239, which extends the
-/// local rule: the Station challenges a relay link again 65 s after its
-/// failed attempt, so 35 + 30 s).
+/// window, `delegated::sync::SYNC_TIMEOUT_MS`): a fresh challenge is
+/// answered [`FRESH_AFTER`] after this mark. On a local link its verdict,
+/// if one comes, is ignored (Atem's reading, for Astation's confirmation);
+/// on a relay link it still counts (ruling R72: the Station never sends an
+/// earlier attempt's verdict once it challenged again), so the mark only
+/// enables the fresh challenge (agreed with Astation, #120 7273981239,
+/// which extends the local rule: the Station challenges a relay link again
+/// 65 s after its failed attempt, so 35 + 30 s).
 const UNANSWERED_AFTER: Duration = Duration::from_secs(35);
 /// How long a challenge that arrives while the runtime is still opening its
 /// device list waits for it (the link connects while the broker starts).
@@ -767,8 +774,8 @@ impl LinkRoute {
 impl LinkRoute {
     /// The relay's reply to this link's proof, or `None` when `text` isn't
     /// one or is ignored (logged): malformed, before any proof went out,
-    /// for a proof that has its verdict or counted as unanswered, naming
-    /// another host, or a head this host doesn't hold.
+    /// for a proof that has its verdict (or, on a local link, counted as
+    /// unanswered), naming another host, or a head this host doesn't hold.
     pub fn on_reply(&mut self, text: &str) -> Option<RouteResult> {
         self.on_reply_at(text, Instant::now())
     }
@@ -783,8 +790,12 @@ impl LinkRoute {
             }
         };
         // A verdict counts only for the link's latest proof (a local
-        // link's: its current authentication's), once, while that proof
-        // hasn't counted as unanswered.
+        // link's: its current authentication's), once. On a local link only
+        // while that proof hasn't counted as unanswered; on the relay
+        // whenever it comes (ruling R72): the Station never sends an earlier
+        // attempt's verdict once it issued the next challenge (#120
+        // 7273981239), so the 35 s mark only lets a fresh challenge be
+        // answered.
         let what = match &reply {
             RelayReply::Ok { .. } => "ok",
             RelayReply::Refused { .. } | RelayReply::Suspended { .. } => "refused",
@@ -805,14 +816,13 @@ impl LinkRoute {
                 self.log_reply(&format!("{what} ignored: this proof already has a verdict"));
                 return None;
             }
-            Some(Some(ProofEnd::Unanswered(_))) => {
-                let whose = self.whose();
+            Some(Some(ProofEnd::Unanswered(_))) if self.carrier == Carrier::Local => {
                 self.log_reply(&format!(
-                    "{what} ignored: {whose} latest proof counted as unanswered"
+                    "{what} ignored: this authentication's latest proof counted as unanswered"
                 ));
                 return None;
             }
-            Some(None) => {}
+            Some(None) | Some(Some(ProofEnd::Unanswered(_))) => {}
         }
         let (host_id, head) = match reply {
             RelayReply::Refused { code } => {
@@ -2024,15 +2034,72 @@ mod tests {
         assert_eq!(count(&link, UNANSWERED), 0);
     }
 
-    /// A verdict counts once, only for the link's latest proof: one for a
-    /// proof that counted as unanswered (late) is ignored with a line and
-    /// routes nothing; the fresh proof's `ok` then routes the link. A
-    /// verdict names no proof, so the first after the fresh proof went is
-    /// that proof's (the Station never sends an earlier attempt's verdict
-    /// once it challenged again, #120 7273981239).
+    /// A late verdict on the relay (ruling R72): the 35 s mark only lets a
+    /// fresh challenge be answered, it never retires the proof's verdict.
+    /// The Station never sends an earlier attempt's verdict once it issued
+    /// the next challenge (#120 7273981239), so a verdict always answers the
+    /// link's latest proof: with no fresh challenge, an `ok` 40 s after the
+    /// proof (a slow admission that succeeded) still routes the link, here
+    /// one Astation never authenticated (the Mac off); once, a duplicate
+    /// ignored; a routed link answers no fresh challenge. A late refusal
+    /// counts the same.
     #[test]
-    fn a_late_verdict_for_a_retired_relay_proof_is_ignored_and_the_fresh_proofs_ok_routes_the_link()
-    {
+    fn a_late_relay_ok_with_no_fresh_challenge_still_routes_the_link() {
+        let mut log = TestLog::genesis("acct-1", &secret("route astation"));
+        log.add_host("host-1", 1, &secret("route host"));
+        let head = log.log.head();
+        let t0 = Instant::now();
+        let at = |ms| after(t0, ms);
+        let mut link = LinkRoute::new(ready(&log), ROOM, "atem-x");
+        assert!(link.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        link.check_unanswered_at(at(35_000));
+        assert_eq!(last_line(&link), UNANSWERED);
+        assert_eq!(
+            link.on_reply_at(&ok("host-1", head), at(40_000)),
+            Some(RouteResult::Routed {
+                host_id: "host-1".into(),
+                head
+            })
+        );
+        assert!(link.routed_ok_flag().load(Ordering::SeqCst), "routed");
+        assert_eq!(
+            last_line(&link),
+            format!("host_route ok at head {}", head.seq)
+        );
+        assert_eq!(link.on_reply_at(&ok("host-1", head), at(41_000)), None);
+        assert_eq!(
+            last_line(&link),
+            "host_route ok ignored: this proof already has a verdict"
+        );
+        assert_eq!(link.answer_at(&challenge_for(ROOM).1, at(70_000)), None);
+        assert_eq!(
+            last_line(&link),
+            "host_challenge ignored: the link is already routed or authenticated"
+        );
+        // Found by the verdict itself (the reader's timer never ran): the
+        // mark, then the verdict counts.
+        let refused = RelayReply::refused(&HostRouteRefusal::StaleLog)
+            .to_json()
+            .to_string();
+        let mut late = LinkRoute::new(ready(&log), ROOM, "atem-x");
+        assert!(late.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        assert_eq!(
+            late.on_reply_at(&refused, at(40_000)),
+            Some(RouteResult::Refused("stale_log".into()))
+        );
+        assert_eq!(count(&late, UNANSWERED), 1);
+        assert!(!late.routed_ok_flag().load(Ordering::SeqCst));
+    }
+
+    /// After a fresh proof (the latest proof counted unanswered, a fresh
+    /// challenge answered at 35 + 30 s), the next verdict counts for the
+    /// fresh proof (a verdict names no proof; the Station sends none for the
+    /// earlier attempt once it challenged again, #120 7273981239): a
+    /// refusal is its verdict, a duplicate is ignored, and the next fresh
+    /// challenge is paced from that verdict; that one's `ok` routes the
+    /// link.
+    #[test]
+    fn a_relay_verdict_after_a_fresh_proof_counts_for_the_fresh_one() {
         let mut log = TestLog::genesis("acct-1", &secret("route astation"));
         log.add_host("host-1", 1, &secret("route host"));
         let head = log.log.head();
@@ -2044,20 +2111,32 @@ mod tests {
         let mut link = LinkRoute::new(ready(&log), ROOM, "atem-x");
         assert!(link.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
         link.authenticated_flag().store(true, Ordering::SeqCst);
-        assert_eq!(link.on_reply_at(&ok("host-1", head), at(40_000)), None);
-        assert_eq!(
-            last_line(&link),
-            "host_route ok ignored: this link's latest proof counted as unanswered"
-        );
-        assert!(!link.routed_ok_flag().load(Ordering::SeqCst));
-        assert_eq!(link.on_reply_at(&refused, at(41_000)), None);
-        assert_eq!(
-            last_line(&link),
-            "host_route refused ignored: this link's latest proof counted as unanswered"
-        );
         assert!(link.answer_at(&challenge_for(ROOM).1, at(65_000)).is_some());
+        assert_eq!(link.unanswered_at(), Some(at(100_000)), "the fresh proof's");
         assert_eq!(
-            link.on_reply_at(&ok("host-1", head), at(66_000)),
+            link.on_reply_at(&refused, at(66_000)),
+            Some(RouteResult::Refused("stale_log".into()))
+        );
+        assert_eq!(
+            link.unanswered_at(),
+            None,
+            "the fresh proof has its verdict"
+        );
+        assert_eq!(link.on_reply_at(&refused, at(67_000)), None);
+        assert_eq!(
+            last_line(&link),
+            "host_route refused ignored: this proof already has a verdict"
+        );
+        // Paced from the fresh proof's verdict (a relay that left the link
+        // open).
+        assert_eq!(link.answer_at(&challenge_for(ROOM).1, at(95_999)), None);
+        assert_eq!(
+            last_line(&link),
+            "host_challenge ignored: within 30 s of the verdict on this link's proof"
+        );
+        assert!(link.answer_at(&challenge_for(ROOM).1, at(96_000)).is_some());
+        assert_eq!(
+            link.on_reply_at(&ok("host-1", head), at(97_000)),
             Some(RouteResult::Routed {
                 host_id: "host-1".into(),
                 head

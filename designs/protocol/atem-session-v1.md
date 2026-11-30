@@ -3780,10 +3780,11 @@ verdict or of a failed Astation authentication reconnects after the usual
 30 s, never at once (no connect/prove/close loop). A verdict counts only for this link's latest proof,
 once: a `host_route_ok` or `host_route_refused` that is malformed,
 unsolicited (no proof sent on this link, e.g. a late one on a retried
-link, or any on a host without a list), a second one, one for a proof
-that counted as unanswered ("A fresh challenge on the same connection"
-below), an `ok` for another host or for a head the host doesn't hold is
-ignored with a log line and holds or drops nothing. A valid `host_route_refused`, a closed socket, or
+link, or any on a host without a list), a second one for the same proof,
+an `ok` for another host or for a head the host doesn't hold is ignored
+with a log line and holds or drops nothing. A verdict for the link's
+latest proof counts however late it comes ("A fresh challenge on the
+same connection" below). A valid `host_route_refused`, a closed socket, or
 neither Astation's
 `auth_required` nor a valid `host_route_ok` within 10 s: dropped and
 retried as before (a `service_suspended` refusal, or the Station's
@@ -3949,26 +3950,42 @@ relay that sends no challenge changes nothing.
   answers a fresh challenge once its latest proof has a verdict, or has
   had none for 35 s, and at least 30 s have passed since that verdict or
   that 35 s mark. A proof with no verdict 35 s after it went counts as
-  unanswered: a verdict that comes for it later is ignored with a line,
-  and the host logs it once (`host_route proof unanswered for 35 s; a
-  fresh challenge is answered from 30 s after that`), at that mark, from
-  the link's reader (nothing need come on the link). Every interval is on
+  unanswered, and the host logs it once (`host_route proof unanswered for
+  35 s; a fresh challenge is answered from 30 s after that`), at that
+  mark, from the link's reader (nothing need come on the link). The mark
+  only enables a fresh challenge: on the relay a verdict counts for the
+  link's latest proof whenever it comes, 35 s after it or later (the
+  Station never sends an earlier attempt's verdict once it issued the next
+  challenge: its socket reader serializes admission and challenge
+  emission, #120 7273981239), so a late `host_route_ok` before any fresh
+  proof (a slow admission that succeeded) still routes the link, the Mac
+  offline included, and after a fresh proof a verdict answers the fresh
+  one. (A local link's verdict for a proof that counted as unanswered is
+  ignored, below: Astation's forwarder gives no such ordering.) Every interval is on
   the monotonic clock, from when the link's reader read the challenge or
   the verdict (the reader answers the challenge itself), so the Station's
   challenge 65 s after the proof is answered; one earlier is ignored with
   a line saying why, never queued. So at most one proof every 30 s, never
   two outstanding. A verdict counts once, only for the link's latest
-  proof (a duplicate is ignored; a verdict names no proof, so the first
-  after a fresh proof went is that proof's). The fresh proof's
+  proof (a duplicate for the same proof is ignored; a verdict names no
+  proof, so the first after a fresh proof went is that proof's). The fresh proof's
   `host_route_ok` routes the link as a first proof's does (the link
   proved its route, the Station's association for its calls; on a link
   Astation authenticated, the link stays Astation's), with no reconnect;
   `host_route_refused` is handled as before. A routed link answers no
   challenge. The fresh proofs are of the same kind (relay), for the same
   room and `atem_id`, and speak for the route identity of the link's
-  first proof: a challenge under another one (a re-verify's
-  `host_channel_key`), or on a socket the host's identity rules retired
-  (host-work-v1 §11.4, "An identity change"), isn't answered. A held or
+  first proof (its account, genesis, host and `host_channel_key`; before
+  this rule a relay socket gave one proof, so it was one identity's by
+  construction): a challenge under another one (a re-verify's
+  `host_channel_key`) isn't answered and retires the link's route, and so
+  is one on a socket the host's identity rules retired (host-work-v1
+  §11.4, "An identity change": the bridge's `retire_route`, which retires
+  a local link's route and a relay link's reader's alike; it was
+  `retire_local_route`). A relay link's route takes no trust generation of
+  its own (a proof names none, and its reader holds no capture): a trust
+  generation moving alone with the same key is caught only through the
+  bridge's rules, with `host.delegated` on. A held or
   unpinned host answers nothing, as before. The lines stay within the
   link's bound (8), and a fresh proof's answer and outcome lines that
   repeat the previous proof's on the connection aren't written again, so
