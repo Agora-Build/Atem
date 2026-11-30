@@ -3543,13 +3543,15 @@ fn a_cancelled_or_failed_rerun_keeps_the_old_verification_and_no_list() {
                 crate::status::VerifyStart::Verify { rerun: true, .. }
             ));
             // Still no list: r8 is served, as today. Cancelled before any
-            // pin, the session host is still in its generation on this
-            // link (it takes the next one at the link's next connection,
-            // as the note says).
+            // pin, the session host takes the rebind's generation only at
+            // the link's next connection (as the note says), which a slow
+            // pass may already have made (the 5 s pairing check), so it
+            // reads either, never another.
             let welcome = peer.hello().await;
             assert_eq!(welcome["op"], "welcome", "refuse {refuse}: {welcome}");
             if refuse {
-                assert_eq!(welcome["host_trust_gen"], start, "{welcome}");
+                let generation = welcome["host_trust_gen"].as_u64().unwrap();
+                assert!(generation == start || generation == start + 1, "{welcome}");
             }
             rt.shutdown().await;
         });
