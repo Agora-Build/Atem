@@ -661,9 +661,8 @@ pub struct AstationClient {
     /// reader's `LinkRoute` (§R9.7b).
     route_proved: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The link's "the relay's `host_route_ok` for its latest proof came"
-    /// flag, shared with its
-    /// reader's `LinkRoute` (§R9.7b): `None` on a link that answers no
-    /// challenge (local, LAN, or not the runtime's).
+    /// flag, shared with its reader's `LinkRoute` (§R9.7b): `None` on a
+    /// link that answers no challenge (local, LAN, or not the runtime's).
     route_ok: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The link's "this host's identity changed on its socket" flag, shared
     /// with its reader's `LinkRoute` (§R9.7b: a relay link's fresh

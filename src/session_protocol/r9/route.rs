@@ -67,9 +67,8 @@ use std::time::{Duration, Instant};
 
 /// runtime.log lines about challenges on one link at most: a relay link
 /// once (its connection), a local link per authentication (each
-/// re-authentication on its
-/// socket has its own allowance, so a long-lived local link keeps logging
-/// its answers and verdicts) ...
+/// re-authentication on its socket has its own allowance, so a long-lived
+/// local link keeps logging its answers and verdicts) ...
 const MAX_LINES_PER_LINK: u32 = 8;
 /// ... under this cap for the whole socket.
 const MAX_LINES_PER_SOCKET: u32 = 32;
