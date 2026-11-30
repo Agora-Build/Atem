@@ -170,13 +170,13 @@ impl App {
     /// Astation's, never routed); a refusal keeps the link, which is
     /// owner-present Astation's, and the Station refuses the link's calls
     /// as it does today, so its gate stays closed.
-    pub(super) fn local_route_message(&mut self, text: &str) {
+    pub(super) fn local_route_message(&mut self, text: &str, read_at: Instant) {
         if !self.astation_connected || self.astation_reauth.is_some() {
             // Not authenticated now: ignored, with the route's line.
             self.astation_client.local_route_ignored(text);
             return;
         }
-        let verdict = self.astation_client.local_route_message(text);
+        let verdict = self.astation_client.local_route_message(text, read_at);
         self.local_route_verdict(verdict);
     }
 

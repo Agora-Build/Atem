@@ -465,7 +465,9 @@ fn a_local_route_retired_by_another_identity_reconnects_its_socket() {
             .to_json()
             .to_string();
         assert_eq!(
-            rig.app.astation_client.local_route_message(&challenge),
+            rig.app
+                .astation_client
+                .local_route_message(&challenge, std::time::Instant::now()),
             None
         );
         assert!(
@@ -550,7 +552,9 @@ fn rv_challenge(rig: &mut LocalRig) {
         .to_json()
         .to_string();
     assert_eq!(
-        rig.app.astation_client.local_route_message(&challenge),
+        rig.app
+            .astation_client
+            .local_route_message(&challenge, std::time::Instant::now()),
         None
     );
 }

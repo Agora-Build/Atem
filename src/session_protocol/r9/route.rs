@@ -59,7 +59,10 @@
 //! messages, never the reader, so a challenge Astation forwards right after
 //! its authentication reply is judged after that reply; one that comes
 //! before, or too early for a fresh proof, is ignored with a line, never
-//! queued. Its verdict is informational: a runtime.log line; an `ok`
+//! queued. Its times are still the reader's (when it read the challenge or
+//! the verdict, [`LinkRoute::answer_under_at`], [`LinkRoute::on_reply_at`]),
+//! so a fresh challenge's 30 s run from the verdict's read, however late a
+//! pass handles it. Its verdict is informational: a runtime.log line; an `ok`
 //! naming another head than the latest proof's is an earlier proof's,
 //! ignored (a refusal names none, so a late one still counts).
 use super::HostKey;
@@ -536,11 +539,24 @@ impl LinkRoute {
         }
     }
 
-    /// A local link's [`LinkRoute::answer`] under the pairing's host trust
-    /// generation now (`trust_gen`, the client's capture; `None`: not
-    /// known): one other than the socket's retires the link, unanswered
-    /// (`atem pair verify` rebound the pairing on the live link).
+    /// [`LinkRoute::answer_under_at`] now.
+    #[cfg(test)]
     pub fn answer_under(&mut self, text: &str, trust_gen: Option<u64>) -> Option<String> {
+        self.answer_under_at(text, trust_gen, Instant::now())
+    }
+
+    /// A local link's [`LinkRoute::answer_at`] under the pairing's host
+    /// trust generation now (`trust_gen`, the client's capture; `None`: not
+    /// known): one other than the socket's retires the link, unanswered
+    /// (`atem pair verify` rebound the pairing on the live link). `now` is
+    /// when the link's reader read the challenge (its client answers it in
+    /// a later pass).
+    pub fn answer_under_at(
+        &mut self,
+        text: &str,
+        trust_gen: Option<u64>,
+        now: Instant,
+    ) -> Option<String> {
         // Retired now: logged once; one retired before is `answer`'s line.
         if self.carrier == Carrier::Local
             && !self.retired()
@@ -548,7 +564,7 @@ impl LinkRoute {
         {
             return None;
         }
-        self.answer(text)
+        self.answer_at(text, now)
     }
 
     /// The `host_route` answer to `text` (a `{"type":"relay","op":
@@ -557,8 +573,11 @@ impl LinkRoute {
         self.answer_at(text, Instant::now())
     }
 
-    /// [`LinkRoute::answer`] at `now`.
-    fn answer_at(&mut self, text: &str, now: Instant) -> Option<String> {
+    /// [`LinkRoute::answer`] at `now`: the route's times are the link
+    /// reader's (when it read the challenge or the verdict), so a fresh
+    /// challenge's 30 s run from the verdict's read, whenever a pass
+    /// handles it.
+    pub fn answer_at(&mut self, text: &str, now: Instant) -> Option<String> {
         let challenge = match HostChallenge::parse(text.as_bytes()) {
             Ok(challenge) => challenge,
             Err(refusal) => {
@@ -812,8 +831,8 @@ impl LinkRoute {
         self.on_reply_at(text, Instant::now())
     }
 
-    /// [`LinkRoute::on_reply`] at `now`.
-    fn on_reply_at(&mut self, text: &str, now: Instant) -> Option<RouteResult> {
+    /// [`LinkRoute::on_reply`] at `now`, when the link's reader read it.
+    pub fn on_reply_at(&mut self, text: &str, now: Instant) -> Option<RouteResult> {
         let reply = match RelayReply::parse(text.as_bytes())? {
             Ok(reply) => reply,
             Err(refusal) => {
@@ -823,11 +842,11 @@ impl LinkRoute {
         };
         // A verdict counts only for the link's latest proof (a local
         // link's: its current authentication's), once. On a local link only
-        // while that proof hasn't counted as unanswered; on the relay
-        // whenever it comes (ruling R72): the Station never sends an earlier
-        // attempt's verdict once it issued the next challenge (#120
-        // 7273981239), so the 35 s mark only lets a fresh challenge be
-        // answered.
+        // when read before that proof's 35 s mark (a pass may have found the
+        // mark first); on the relay whenever it comes (ruling R72): the
+        // Station never sends an earlier attempt's verdict once it issued
+        // the next challenge (#120 7273981239), so the 35 s mark only lets a
+        // fresh challenge be answered.
         let what = match &reply {
             RelayReply::Ok { .. } => "ok",
             RelayReply::Refused { .. } | RelayReply::Suspended { .. } => "refused",
@@ -848,7 +867,9 @@ impl LinkRoute {
                 self.log_reply(&format!("{what} ignored: this proof already has a verdict"));
                 return None;
             }
-            Some(Some(ProofEnd::Unanswered(_))) if self.carrier == Carrier::Local => {
+            Some(Some(ProofEnd::Unanswered(mark)))
+                if self.carrier == Carrier::Local && now >= mark =>
+            {
                 self.log_reply(&format!(
                     "{what} ignored: this authentication's latest proof counted as unanswered"
                 ));

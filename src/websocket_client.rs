@@ -283,11 +283,12 @@ pub enum AstationMessage {
 
     /// A `host_challenge`, `host_route_ok` or `host_route_refused` the
     /// Station sent through Astation's local link (`:8080`), as its raw
-    /// JSON text (`host.delegated` only; the delegated host-work design
-    /// I.5.8, session-v1 §R9.7b): for the link's local route, in order with
-    /// Astation's messages ([`AstationClient::local_route_message`]).
+    /// JSON text, and when the link's reader read it (`host.delegated`
+    /// only; the delegated host-work design I.5.8, session-v1 §R9.7b): for
+    /// the link's local route, in order with Astation's messages
+    /// ([`AstationClient::local_route_message`]), its times the reader's.
     #[serde(skip)]
-    LocalRoute(String),
+    LocalRoute(String, std::time::Instant),
 
     #[serde(rename = "terminal")]
     Terminal(crate::terminal_share::Envelope),
@@ -882,24 +883,26 @@ impl AstationClient {
     }
 
     /// A `host_challenge` or a verdict the Station sent through Astation's
-    /// local link ([`AstationMessage::LocalRoute`]), in order with
-    /// Astation's messages: a challenge is answered from the link's route
-    /// while Astation has authenticated the link (one proof at a time: the
-    /// authentication's first at once, a fresh one 30 s after the previous
-    /// one's verdict), a verdict checked. The verdict, when one counted.
+    /// local link ([`AstationMessage::LocalRoute`]), read by the link's
+    /// reader at `read_at`, in order with Astation's messages: a challenge
+    /// is answered from the link's route while Astation has authenticated
+    /// the link (one proof at a time: the authentication's first at once, a
+    /// fresh one 30 s after the previous one's verdict), a verdict checked.
+    /// The verdict, when one counted.
     pub(crate) fn local_route_message(
         &mut self,
         text: &str,
+        read_at: std::time::Instant,
     ) -> Option<crate::session_protocol::r9::route::RouteResult> {
         let trust_gen = self.capture_trust_gen();
         let route = self.local_route.as_mut()?;
         if crate::session_protocol::r9::route::is_host_challenge(text) {
-            if let Some(answer) = route.answer_under(text, trust_gen) {
+            if let Some(answer) = route.answer_under_at(text, trust_gen, read_at) {
                 let _ = self.try_send_wire(answer, false);
             }
             return None;
         }
-        route.on_reply(text)
+        route.on_reply_at(text, read_at)
     }
 
     /// A `host_challenge` or a verdict the Station sent through Astation's
@@ -1609,7 +1612,7 @@ impl AstationClient {
                                         }
                                     }
                                     None if local_link => {
-                                        if tx.send(AstationMessage::LocalRoute(text)).await.is_err() {
+                                        if tx.send(AstationMessage::LocalRoute(text, std::time::Instant::now())).await.is_err() {
                                             break;
                                         }
                                     }
@@ -1653,7 +1656,7 @@ impl AstationClient {
                                 // The Station's verdict on a local link's proof:
                                 // its client checks it, in order.
                                 None if local_link && atem_client::host_route::RelayReply::parse(text.as_bytes()).is_some() => {
-                                    Some(AstationMessage::LocalRoute(text))
+                                    Some(AstationMessage::LocalRoute(text, std::time::Instant::now()))
                                 }
                                 _ => Some(AstationMessage::Relay(text)),
                             },
@@ -2360,7 +2363,7 @@ impl AstationClient {
         while let Some(msg) = self.recv_message_async().await {
             // A Station's message through Astation's proxy before Astation
             // accepted this link: ignored, with a line (design I.5.8).
-            if let AstationMessage::LocalRoute(text) = &msg {
+            if let AstationMessage::LocalRoute(text, _) = &msg {
                 self.local_route_ignored(text);
                 continue;
             }
@@ -2426,7 +2429,7 @@ impl AstationClient {
             // Only the authentication waits use this: a Station's message
             // through Astation's proxy before Astation accepted the link is
             // ignored, with a line (design I.5.8).
-            if let AstationMessage::LocalRoute(text) = &msg {
+            if let AstationMessage::LocalRoute(text, _) = &msg {
                 self.local_route_ignored(text);
             }
             // The Station's suspension (III.5) is the connect's, never
@@ -3707,8 +3710,8 @@ mod tests {
         let mut others = Vec::new();
         while let Some(message) = next_message(client, server).await {
             match &message {
-                AstationMessage::LocalRoute(text) => {
-                    verdicts.extend(client.local_route_message(text));
+                AstationMessage::LocalRoute(text, read_at) => {
+                    verdicts.extend(client.local_route_message(text, *read_at));
                     continue;
                 }
                 AstationMessage::StatusUpdate { status, .. } if status == "auth_required" => {
@@ -3847,7 +3850,7 @@ mod tests {
         assert!(
             !others
                 .iter()
-                .any(|m| matches!(m, AstationMessage::LocalRoute(_) | AstationMessage::Relay(_))),
+                .any(|m| matches!(m, AstationMessage::LocalRoute(..) | AstationMessage::Relay(_))),
             "never passed on"
         );
     }
@@ -3940,6 +3943,51 @@ mod tests {
         assert_eq!(server.await.unwrap().len(), 1);
     }
 
+    /// The local route's times are its link reader's (#215's review L2): a
+    /// verdict a pass handles later counts from when the reader read it, so
+    /// a fresh challenge read exactly 30 s after that is answered (Astation's
+    /// forwarder starts its 30 s when it wrote the verdict) and one read a
+    /// millisecond earlier isn't; a verdict read before its proof's 35 s
+    /// mark counts even when a pass found the mark first.
+    #[test]
+    fn the_local_routes_times_are_its_readers() {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::r9::route::{self, RouteResult};
+        use atem_client::host_route::{HostChallenge, RelayReply};
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        let handle = route::new_handle();
+        route::set(&handle, route_ready(&log, "ws host"));
+        let state = tempfile::tempdir().unwrap();
+        let _profile = crate::test_profile::use_dir(state.path());
+        let mut client = local_client(state.path());
+        client.local_route_for_test(handle, "mac-local");
+        let mut sent = client.capture_sent_for_test();
+        let challenge = || HostChallenge::new("mac-local").to_json().to_string();
+        let suspended = RelayReply::suspended("service suspended: account disabled at Agora.Build")
+            .unwrap()
+            .to_json()
+            .to_string();
+        // Everything read two minutes ago, handled now.
+        let read = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(120))
+            .expect("two minutes of uptime");
+        let at = |ms| read + Duration::from_millis(ms);
+        assert_eq!(client.local_route_message(&challenge(), at(0)), None);
+        assert_eq!(sent.texts().len(), 1, "the authentication's first proof");
+        // A pass finds the proof's 35 s mark before its verdict, read at 34 s.
+        client.check_local_route();
+        assert!(matches!(
+            client.local_route_message(&suspended, at(34_000)),
+            Some(RouteResult::Suspended(_))
+        ));
+        // 30 s after the verdict's read, not before.
+        assert_eq!(client.local_route_message(&challenge(), at(63_999)), None);
+        assert!(sent.texts().is_empty(), "29.999 s after the verdict's read");
+        assert_eq!(client.local_route_message(&challenge(), at(64_000)), None);
+        assert_eq!(sent.texts().len(), 1, "30 s after the verdict's read");
+    }
+
     /// host-work-v1 §11.4 "An identity change" on a local link, the trust
     /// generation alone: a route proof names no trust generation, so the
     /// route's own identity (account, genesis, host and key) can't tell. The
@@ -3994,8 +4042,8 @@ mod tests {
         let mut rebound = None;
         while let Some(message) = next_message(&mut client, &server).await {
             match &message {
-                AstationMessage::LocalRoute(text) => {
-                    client.local_route_message(text);
+                AstationMessage::LocalRoute(text, read_at) => {
+                    client.local_route_message(text, *read_at);
                 }
                 AstationMessage::StatusUpdate { status, .. } if status == "auth_required" => {
                     // The connect path answered the first one.

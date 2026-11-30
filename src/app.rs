@@ -879,8 +879,8 @@ impl App {
             AstationMessage::Relay(text) => {
                 self.relay_message(text);
             }
-            AstationMessage::LocalRoute(text) => {
-                self.local_route_message(&text);
+            AstationMessage::LocalRoute(text, read_at) => {
+                self.local_route_message(&text, read_at);
             }
             AstationMessage::RelayTooLarge(bytes) => {
                 self.relay_dropped(bytes);

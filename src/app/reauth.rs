@@ -37,7 +37,7 @@ impl App {
         // A Station's message through Astation's proxy while Astation
         // authenticates the local link again: ignored, with the route's
         // runtime.log line (design I.5.8).
-        if let AstationMessage::LocalRoute(text) = message {
+        if let AstationMessage::LocalRoute(text, _) = message {
             self.astation_client.local_route_ignored(text);
             return true;
         }
