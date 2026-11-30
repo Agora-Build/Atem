@@ -162,7 +162,8 @@ Astation can pick the Station for this Atem. This is station-route v1, released 
 ## Routed links (host route proof, §R9.7b)
 
 - The relay challenges every host connection: `{"type":"relay","op":"host_challenge","v":1,"nonce","room"}`.
-- A host with a pinned device list that can serve (not held, frozen or faulted; journal not halted) answers once, from the link's reader, before Astation authenticates. The answer is `host_route{proof}`, signed by `host_channel_key` at the list's head for the link's `atem_id` and room. Any other host sends nothing.
+- A host with a pinned device list that can serve (not held, frozen or faulted; journal not halted) answers the first challenge from the link's reader, before Astation authenticates. The answer is `host_route{proof}`, signed by `host_channel_key` at the list's head for the link's `atem_id` and room. Any other host sends nothing.
+- One proof at a time. A proof with no verdict for 35 s counts as unanswered (one runtime.log line from the reader; a late verdict for it is ignored). The link then answers a fresh challenge on the same connection 30 s after that mark (or 30 s after a verdict that left it unrouted), even once Astation authenticated it; never once routed, and never under another identity. The Station sends one with a fresh nonce 65 s after a failed admission, so a stalled admission recovers with no reconnect (agreed with Astation, #120 7273981239; Astation PR #268). The fresh proof's `host_route_ok` counts as a first proof's does.
 - The relay checks the proof against its own copy of the log and answers `host_route_ok` or `host_route_refused{code}`. A refusal drops the link, and Atem retries.
 - Carrier (A), owner-present: the Mac is in the room and authenticates the link as above. Pairing, first verification and a held host's reconciliation use it.
 - Carrier (B), the proved route: the relay creates or holds the room without the Mac. A held or unpinned host only has (A).
