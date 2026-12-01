@@ -3812,7 +3812,7 @@ and the Station's two fixed nonblank texts, below; B-1 on Astation's local
 link recovers on a fresh challenge answered on the same local
 authentication generation 30 s after the previous verdict, Atem's
 proposal in #120 7234876630, **agreed with Astation, #120 7237859171**;
-a lost verdict there is **Atem's reading, for Astation's confirmation**:
+a lost verdict there is Atem's reading, **confirmed by Astation, #120 7250396716**:
 "Through Astation's `:8080` proxy" below).
 Three forms, each from the shared core
 (`atem_client::host_route::RelayReply::Suspended`,
@@ -4087,8 +4087,8 @@ never promoted into host authority.
   after a fresh proof went is that proof's, and so is an earlier proof's
   `ok` at the same head: the limit (full correlation would need the
   Station to echo the nonce).
-- **A lost verdict** (**Atem's reading, for Astation's confirmation**; the
-  contract is silent). A proof with no verdict 35 s after the link's
+- **A lost verdict** (Atem's reading, **confirmed by Astation, #120
+  7250396716**). A proof with no verdict 35 s after the link's
   reader read its challenge (the host's client hands the proof to the
   link's writer in the pass that takes it; the Station calls' retirement
   window, host-work-v1 §11.4) counts as unanswered: a verdict the link's

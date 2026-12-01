@@ -1717,7 +1717,7 @@ mod tests {
         );
     }
 
-    /// A lost verdict (Atem's reading, for Astation's confirmation): a
+    /// A lost verdict (Atem's reading, confirmed by Astation, #120 7250396716): a
     /// local proof with no verdict 35 s after it was answered counts as
     /// unanswered, logged once (found by the pass's check or by the next
     /// challenge or verdict, whichever comes first); a fresh challenge is
