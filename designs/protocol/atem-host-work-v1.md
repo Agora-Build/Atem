@@ -3116,9 +3116,9 @@ line, never queued; a verdict counts once, for the generation's latest
 proof, an `ok` naming another head than that proof's being an earlier
 proof's; the 30 s run between the link reader's reads of the verdict and
 the challenge). A proof with no verdict 35 s after the link's reader read
-its challenge (the host answers it in that pass) counts as unanswered, its
-late verdict ignored, and a fresh
-challenge is answered from 30 s after that mark (**Atem's reading, for
+its challenge (the host answers it in the pass that takes it) counts as
+unanswered, its late verdict ignored, and a fresh challenge is answered
+from 30 s after that mark (**Atem's reading, for
 Astation's confirmation**; session-v1 R9.7b, "Through Astation's `:8080`
 proxy"). It answers never before or while Astation authenticates
 the link (ignored with a runtime.log line), never for another room, and
@@ -4011,9 +4011,10 @@ naming the new feed, a duplicate from the host that read the old feed and
 applied from the one that didn't; its counts shown, `expect_counts`, and
 its re-sign alert ended once both hosts have each effect in force), and
 `r9-control-ack-late-start` (**Atem's proposal (#120 comment 7234876179),
-agreed with Astation, #120 7237859171**: an own revoke recorded with no authenticated
-original time, its final at its `issued_at` plus 24 hours and nothing 1 ms
-before; a learn before any own revoke refused `unknown_revocation`; a
+agreed with Astation, #120 7237859171**: an own revoke recorded with no
+authenticated original time, its final at its `issued_at` plus 24 hours and
+nothing 1 ms before; a learn before any own revoke refused
+`unknown_revocation`; a
 restart between the record and the learn; a later date and the same
 date twice changing nothing; a date 2 hours earlier moving the deadline 2
 hours earlier with nothing at once; two learns the same ledger in either

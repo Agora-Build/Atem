@@ -4000,8 +4000,9 @@ relay that sends no challenge changes nothing.
   socket); a fresh proof's answer and outcome lines that repeat the
   previous proof's on the connection aren't written again, nor a
   challenge's `not answered` or early line that the latest proof's or the
-  previous proof's lines already hold, so lost verdicts at the Station's
-  pace, or challenges while the device list can't serve, spend no lines.
+  previous proof's lines already hold (each carried to the next proof), so
+  lost verdicts at the Station's pace, or challenges while the device list
+  can't serve, spend no lines.
 
 A local (loopback/LAN) link never answers the relay's challenge (it gets
 none); with `host.delegated` on it answers a Station's that Astation's
@@ -4090,25 +4091,26 @@ never promoted into host authority.
   contract is silent). A proof with no verdict 35 s after the link's
   reader read its challenge (the host's client hands the proof to the
   link's writer in the pass that takes it; the Station calls' retirement
-  window, host-work-v1 §11.4) counts as unanswered: a verdict the link's reader reads for it
-  later is ignored (it is no longer the generation's live proof; one read
-  before the mark counts, even when the host's pass found the mark first),
-  and a fresh challenge is answered once 30 s have passed since that 35 s
-  mark, so the pace stays at most one proof every 30 s. The host logs it
-  once (`host_route proof unanswered for 35 s; a fresh challenge is
-  answered from 30 s after that`), at that mark, from its own pass (no
-  message on the link needed). Astation holds the forwarding attempt after
-  a lost verdict (#120 7237859171), so a fresh challenge comes only when
-  its forwarder asks again.
+  window, host-work-v1 §11.4) counts as unanswered: a verdict the link's
+  reader reads for it later is ignored (it is no longer the generation's
+  live proof; one read before the mark counts, even when the host's pass
+  found the mark first), and a fresh challenge is answered once 30 s have
+  passed since that 35 s mark, so the pace stays at most one proof every
+  30 s. The host logs it once (`host_route proof unanswered for 35 s; a
+  fresh challenge is answered from 30 s after that`), at that mark, from
+  its own pass (no message on the link needed). Astation holds the
+  forwarding attempt after a lost verdict (#120 7237859171), so a fresh
+  challenge comes only when its forwarder asks again.
 - **The lines.** Within the link's bounds (8 per authentication, 32 per
   socket), a fresh proof's answer and outcome lines that repeat the
   previous proof's in the same generation aren't written again, nor a
   challenge's `not answered` or early line (`ignored: … no verdict yet`,
   `ignored: within 30 s …`) that the latest proof's or the previous
-  proof's lines already hold: a Station refusing at its 30 s pace for
-  days, asking while the device list is held, or asking early in a loop
-  spends no lines, and what changes (an `ok` once service returns, another
-  code, a proof gone unanswered) is still written.
+  proof's lines already hold (each carried to the next proof): a Station
+  refusing at its 30 s pace for days, asking while the device list is
+  held, or asking early in a loop spends no lines, and what changes (an
+  `ok` once service returns, another code, a proof gone unanswered) is
+  still written.
 - **The verdict is informational on the host:** it changes nothing there
   but a runtime.log line. `host_route_ok` is the Station's association for
   the Station calls on that link (host-work-v1 §11.4): the link stays an

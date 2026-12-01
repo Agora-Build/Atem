@@ -474,7 +474,10 @@ impl LinkRoute {
     /// it went, counts as unanswered now (one runtime.log line). A local
     /// link's client calls it each pass, a relay link's reader at
     /// [`LinkRoute::unanswered_at`]; it touches no link, and a challenge or
-    /// a verdict finds the same mark without it.
+    /// a verdict finds the same mark without it. On a local link the mark
+    /// is provisional until every message read before it was handled: a
+    /// verdict read before the mark still counts (its line notwithstanding),
+    /// and the next proof is paced from that verdict.
     pub fn check_unanswered(&mut self) {
         self.check_unanswered_at(Instant::now());
     }
@@ -520,17 +523,21 @@ impl LinkRoute {
     }
 
     /// A line about a challenge the link didn't answer (the device list
-    /// can't serve, or it came too early for a fresh proof): not written
-    /// when the latest proof's lines or the previous proof's hold it (in a
-    /// local link's authentication; on a relay link, the connection's), so
-    /// a Station that keeps asking while nothing changes writes nothing.
+    /// can't serve, or it came too early for a fresh proof): kept once with
+    /// the latest proof's lines, so it is carried to the next proof as a
+    /// proof's own lines are, and not written when the previous proof's
+    /// hold it (in a local link's authentication; on a relay link, the
+    /// connection's): a Station that keeps asking while nothing changes, or
+    /// early in every proof cycle, writes it once.
     fn challenge_line(&mut self, line: &str) {
         let line = format!("host_challenge {line}");
-        if self.lines_now.contains(&line) || self.lines_before.contains(&line) {
+        if self.lines_now.contains(&line) {
             return;
         }
         self.lines_now.push(line.clone());
-        self.write(line);
+        if !self.lines_before.contains(&line) {
+            self.write(line);
+        }
     }
 
     /// `line` to runtime.log, within the link's bounds.
@@ -2610,6 +2617,62 @@ mod tests {
             relay.on_reply_at(&ok("host-1", first), at(1_000)),
             Some(RouteResult::Routed { .. })
         ));
+    }
+
+    /// A challenge's line is carried from proof to proof as a proof's own
+    /// lines are: a peer that asks early in every proof cycle (an answer,
+    /// an early challenge, the 35 s mark, a fresh proof 65 s on) writes
+    /// that line once, however many cycles, on a local link and on a relay
+    /// link, so the recovery's `ok` is still written after them.
+    #[test]
+    fn an_early_challenge_in_every_cycle_is_written_once_and_the_recovery_still_logs() {
+        let mut log = TestLog::genesis("acct-1", &secret("route astation"));
+        log.add_host("host-1", 1, &secret("route host"));
+        let head = log.log.head();
+        let t0 = Instant::now();
+        let at = |ms| after(t0, ms);
+        let answered = format!("host_challenge answered at head {}", head.seq);
+        let cycles = |link: &mut LinkRoute, n: u64| {
+            let mut t = 0;
+            for cycle in 0..n {
+                assert!(
+                    link.answer_at(&challenge_for(ROOM).1, at(t)).is_some(),
+                    "cycle {cycle}"
+                );
+                link.authenticated_flag().store(true, Ordering::SeqCst);
+                assert_eq!(link.answer_at(&challenge_for(ROOM).1, at(t + 1_000)), None);
+                link.check_unanswered_at(at(t + 35_000));
+                t += 65_000;
+            }
+            assert!(link.answer_at(&challenge_for(ROOM).1, at(t)).is_some());
+            assert!(link.on_reply_at(&ok("host-1", head), at(t + 100)).is_some());
+        };
+        let mut local = LinkRoute::local(ready(&log), ROOM, "atem-x");
+        local.authenticated();
+        cycles(&mut local, 30);
+        assert_eq!(
+            local.written,
+            [
+                answered.clone(),
+                "host_challenge ignored: this authentication's proof has no verdict yet".to_owned(),
+                UNANSWERED.to_owned(),
+                format!(
+                    "host_route ok at head {} through Astation's local link",
+                    head.seq
+                ),
+            ]
+        );
+        let mut relay = LinkRoute::new(ready(&log), ROOM, "atem-x");
+        cycles(&mut relay, 100);
+        assert_eq!(
+            relay.written,
+            [
+                answered,
+                "host_challenge ignored: this link's proof has no verdict yet".to_owned(),
+                UNANSWERED.to_owned(),
+                format!("host_route ok at head {}", head.seq),
+            ]
+        );
     }
 
     /// A relay link's line allowance renews at each fresh proof (a local

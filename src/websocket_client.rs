@@ -917,7 +917,9 @@ impl AstationClient {
 
     /// The local route's latest proof, with no verdict 35 s after it went,
     /// counts as unanswered now (one runtime.log line; nothing goes on the
-    /// link): asked each pass.
+    /// link): asked each pass. The mark is provisional until every message
+    /// the reader read before it was handled: a verdict read before the
+    /// mark still counts, pacing the next proof from itself.
     pub(crate) fn check_local_route(&mut self) {
         if let Some(route) = self.local_route.as_mut() {
             route.check_unanswered();
@@ -3996,10 +3998,12 @@ mod tests {
             .unwrap()
             .to_json()
             .to_string();
-        // Everything read two minutes ago, handled now.
+        // The first challenge read 40 s ago, so its proof's 35 s mark has
+        // passed by the pass's check now; every read time is the reader's,
+        // whenever the client handles it.
         let read = std::time::Instant::now()
-            .checked_sub(Duration::from_secs(120))
-            .expect("two minutes of uptime");
+            .checked_sub(Duration::from_secs(40))
+            .expect("40 s of uptime");
         let at = |ms| read + Duration::from_millis(ms);
         assert_eq!(client.local_route_message(&challenge(), at(0)), None);
         assert_eq!(sent.texts().len(), 1, "the authentication's first proof");
