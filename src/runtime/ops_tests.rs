@@ -1611,7 +1611,13 @@ fn first_pairing(leftover: Option<&str>) {
             !peer.seen.iter().any(|m| m["type"] == "pairing"),
             "no bootstrap on a local link"
         );
-        assert!(!op.printed.iter().any(|l| l.contains("SSO")));
+        // No credentials line: the messages that would name SSO, never the
+        // bare letters, which a base32 safety code can spell.
+        assert!(
+            !op.printed
+                .iter()
+                .any(|l| l.contains("SSO credentials") || l.contains("(SSO"))
+        );
 
         let src = crate::profile::Sources::in_dir(&rt.profile);
         let binding = crate::pairing::load(&src).unwrap().binding.unwrap();
