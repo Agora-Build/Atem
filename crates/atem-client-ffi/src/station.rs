@@ -694,7 +694,8 @@ impl AckLedgerHandle {
     /// 7235134223, agreed by Atem 7248626049): the integration's
     /// `revokedAt`; when that is `null` (revoked before Portal migration
     /// 004), the `at` of its first `integration_revoked` change; when you
-    /// have neither (a late start that read only a cursor-0 snapshot), none.
+    /// have neither (for example, a late start that read only a cursor-0
+    /// snapshot), none.
     /// `covered_hosts` are the hosts its grant covered. For any other
     /// record `revoked_at_ms` is unused and `covered_hosts` are the hosts
     /// its re-sign alert waits for. The same record again changes nothing.

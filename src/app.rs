@@ -118,9 +118,11 @@ pub struct App {
     pub route_reconnect: Option<Instant>,
     /// With `host.delegated` on, the host's identity changed while its link
     /// was up (a re-verify on the live link, a new trust generation,
-    /// account or genesis): that link's socket is reconnected once, so the
-    /// next one is authenticated, and proves its route, under the new
-    /// identity (host-work-v1 §11.4, "An identity change";
+    /// account or genesis), or, in every build, the relay link's route
+    /// found another route identity at a fresh challenge (§R9.7b): that
+    /// link's socket is reconnected once, so the next one is
+    /// authenticated, and proves its route, under the new identity
+    /// (host-work-v1 §11.4, "An identity change";
     /// `hosted::App::identity_reconnect_due`): when that happened, and the
     /// socket (`AstationClient::socket_id`).
     pub identity_reconnect: Option<(Instant, u64)>,
@@ -879,8 +881,8 @@ impl App {
             AstationMessage::Relay(text) => {
                 self.relay_message(text);
             }
-            AstationMessage::LocalRoute(text) => {
-                self.local_route_message(&text);
+            AstationMessage::LocalRoute(text, read_at) => {
+                self.local_route_message(&text, read_at);
             }
             AstationMessage::RelayTooLarge(bytes) => {
                 self.relay_dropped(bytes);

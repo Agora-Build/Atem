@@ -412,8 +412,9 @@ the Station sends at each `expect_report` (and that each report it
 confirms or fails is sendable), and each `expect_start`,
 `expect_refused`, `expect_dropped` and `expect_stopped` (a revocation's
 start from its own revoke's `revoked_at_ms` or `issued_at`, lowered by
-every learn; the deadline 24 hours after it). `r9-control-ack-late-start` (**Atem's proposal, for Astation's
-agreement, #120 comment 7234876179**): an own revoke recorded with no
+every learn; the deadline 24 hours after it).
+`r9-control-ack-late-start` (**Atem's proposal, #120 comment 7234876179,
+agreed with Astation, #120 7237859171**): an own revoke recorded with no
 authenticated original time and the original time learned later, which
 only lowers the start (after the final too, where no report changes and
 none is sent twice). `r9-control-ack-replacement-feed`

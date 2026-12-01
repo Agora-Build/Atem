@@ -170,13 +170,13 @@ impl App {
     /// Astation's, never routed); a refusal keeps the link, which is
     /// owner-present Astation's, and the Station refuses the link's calls
     /// as it does today, so its gate stays closed.
-    pub(super) fn local_route_message(&mut self, text: &str) {
+    pub(super) fn local_route_message(&mut self, text: &str, read_at: Instant) {
         if !self.astation_connected || self.astation_reauth.is_some() {
             // Not authenticated now: ignored, with the route's line.
             self.astation_client.local_route_ignored(text);
             return;
         }
-        let verdict = self.astation_client.local_route_message(text);
+        let verdict = self.astation_client.local_route_message(text, read_at);
         self.local_route_verdict(verdict);
     }
 
@@ -335,12 +335,14 @@ impl App {
     }
 
     /// host-work-v1 §11.4 "An identity change" (Astation's item 15 on
-    /// #120; `host.delegated` only: the broker asks only then,
-    /// `identity_reconnect`): the host's identity moved while its link was
-    /// up, or while Astation authenticated it again (the same socket), so
-    /// that socket's association (Astation's authentication of it, and on
-    /// the relay the route proof its challenge got) is the old identity's,
-    /// and the host never relabels it the new one's. Once nothing is in
+    /// #120; the broker asks with `host.delegated` on, and in every build
+    /// when a relay link's route found another route identity at a fresh
+    /// challenge, §R9.7b: `identity_reconnect`): the host's identity moved
+    /// while its link was up, or while Astation authenticated it again (the
+    /// same socket), so that socket's association (Astation's
+    /// authentication of it, and on the relay the route proof its challenge
+    /// got) is the old identity's, and the host never relabels it the new
+    /// one's. Once nothing is in
     /// flight (the waits of the route reconnect, above: the re-verify's own
     /// operation first, and a re-authentication until Astation answered,
     /// then the link is up again), the link is dropped and the normal
