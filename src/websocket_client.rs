@@ -3973,10 +3973,10 @@ mod tests {
 
     /// The local route's times are its link reader's (#215's review L2): a
     /// verdict a pass handles later counts from when the reader read it, so
-    /// a fresh challenge read exactly 30 s after that is answered (Astation's
-    /// forwarder starts its 30 s when it wrote the verdict) and one read a
-    /// millisecond earlier isn't; a verdict read before its proof's 35 s
-    /// mark counts even when a pass found the mark first.
+    /// a fresh challenge read exactly 30 s after that is answered
+    /// (Astation's forwarder starts its 30 s when it wrote the verdict) and
+    /// one read a millisecond earlier isn't; a verdict read before its
+    /// proof's 35 s mark counts even when a pass found the mark first.
     #[test]
     fn the_local_routes_times_are_its_readers() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
@@ -4003,7 +4003,8 @@ mod tests {
         let at = |ms| read + Duration::from_millis(ms);
         assert_eq!(client.local_route_message(&challenge(), at(0)), None);
         assert_eq!(sent.texts().len(), 1, "the authentication's first proof");
-        // A pass finds the proof's 35 s mark before its verdict, read at 34 s.
+        // A pass finds the proof's 35 s mark before its verdict, read at
+        // 34 s.
         client.check_local_route();
         assert!(matches!(
             client.local_route_message(&suspended, at(34_000)),

@@ -36,36 +36,37 @@
 //! the link once, in every build (`AstationClient::relay_route_retired`).
 //!
 //! Astation's local link (`:8080`) carries the same challenge from the
-//! selected Station, forwarded unchanged by Astation's proxy, so the Station
-//! can tell which host calls it (the delegated host-work design I.5.8,
-//! "Which host is calling"; `host.delegated` only, [`Carrier::Local`]). It
-//! is answered through the same code, for the same room and `atem_id` as
-//! the relay link, with a proof of the proxy kind (`atem-host-route-proxy`,
-//! [`RouteKind::Proxy`]; agreed with Astation 2026-11-16, #174), which no
-//! relay verifier takes for a route: Atem doesn't authenticate its local
-//! peer, so whoever holds the local link may get a proof for a nonce it
-//! chose, and must not route a relay connection as this host with it. The
-//! rules are a local link's: only while Astation has authenticated the link
-//! (as the paired Astation); one proof at a time in an authenticated
-//! generation, the first at once (a re-authentication on the socket is a
-//! new generation) and a fresh one only [`FRESH_AFTER`] after the verdict
-//! on the generation's previous proof (agreed with Astation, #120
-//! 7237859171: how a Station recovers B-1, a `service_suspended` refusal,
-//! with no reconnect), or after that proof counted as unanswered, with no
-//! verdict [`UNANSWERED_AFTER`] after it went (Atem's reading, for
-//! Astation's confirmation); and never again on the socket once this host's
-//! identity changed on it (host-work-v1 §11.4, "An identity change":
-//! retired by the bridge, or found by the route at a challenge or an
-//! authentication). The link's client answers it in order with Astation's
-//! messages, never the reader, so a challenge Astation forwards right after
-//! its authentication reply is judged after that reply; one that comes
-//! before, or too early for a fresh proof, is ignored with a line, never
-//! queued. Its times are still the reader's (when it read the challenge or
-//! the verdict, [`LinkRoute::answer_under_at`], [`LinkRoute::on_reply_at`]),
-//! so a fresh challenge's 30 s run from the verdict's read, however late a
-//! pass handles it. Its verdict is informational: a runtime.log line; an `ok`
-//! naming another head than the latest proof's is an earlier proof's,
-//! ignored (a refusal names none, so a late one still counts).
+//! selected Station, forwarded unchanged by Astation's proxy, so the
+//! Station can tell which host calls it (the delegated host-work design
+//! I.5.8, "Which host is calling"; `host.delegated` only,
+//! [`Carrier::Local`]). It is answered through the same code, for the same
+//! room and `atem_id` as the relay link, with a proof of the proxy kind
+//! (`atem-host-route-proxy`, [`RouteKind::Proxy`]; agreed with Astation
+//! 2026-11-16, #174), which no relay verifier takes for a route: Atem
+//! doesn't authenticate its local peer, so whoever holds the local link may
+//! get a proof for a nonce it chose, and must not route a relay connection
+//! as this host with it. The rules are a local link's: only while Astation
+//! has authenticated the link (as the paired Astation); one proof at a time
+//! in an authenticated generation, the first at once (a re-authentication
+//! on the socket is a new generation) and a fresh one only [`FRESH_AFTER`]
+//! after the verdict on the generation's previous proof (agreed with
+//! Astation, #120 7237859171: how a Station recovers B-1, a
+//! `service_suspended` refusal, with no reconnect), or after that proof
+//! counted as unanswered, with no verdict [`UNANSWERED_AFTER`] after it
+//! went (Atem's reading, for Astation's confirmation); and never again on
+//! the socket once this host's identity changed on it (host-work-v1 §11.4,
+//! "An identity change": retired by the bridge, or found by the route at a
+//! challenge or an authentication). The link's client answers it in order
+//! with Astation's messages, never the reader, so a challenge Astation
+//! forwards right after its authentication reply is judged after that
+//! reply; one that comes before, or too early for a fresh proof, is ignored
+//! with a line, never queued. Its times are still the reader's (when it
+//! read the challenge or the verdict, [`LinkRoute::answer_under_at`],
+//! [`LinkRoute::on_reply_at`]), so a fresh challenge's 30 s run from the
+//! verdict's read, however late a pass handles it. Its verdict is
+//! informational: a runtime.log line; an `ok` naming another head than the
+//! latest proof's is an earlier proof's, ignored (a refusal names none, so
+//! a late one still counts).
 use super::HostKey;
 use atem_client::encoding::Hash32;
 use atem_client::host_route::{
@@ -91,16 +92,17 @@ const MAX_LINES_PER_SOCKET: u32 = 32;
 /// and for a relay link #120 7273981239), or after that proof counted as
 /// unanswered ([`UNANSWERED_AFTER`]).
 const FRESH_AFTER: Duration = Duration::from_secs(30);
-/// A link's proof with no verdict this long after it was handed to the
-/// link's writer counts as unanswered (the Station calls' retirement
-/// window, `delegated::sync::SYNC_TIMEOUT_MS`): a fresh challenge is
-/// answered [`FRESH_AFTER`] after this mark. On a local link its verdict,
-/// if one comes, is ignored (Atem's reading, for Astation's confirmation);
-/// on a relay link it still counts (ruling R72: the Station never sends an
-/// earlier attempt's verdict once it challenged again), so the mark only
-/// enables the fresh challenge (agreed with Astation, #120 7273981239,
-/// which extends the local rule: the Station challenges a relay link again
-/// 65 s after its failed attempt, so 35 + 30 s).
+/// A link's proof with no verdict this long after it was answered (a local
+/// link's: after its reader read the challenge, which its client answers in
+/// the pass that takes it) counts as unanswered (the Station calls'
+/// retirement window, `delegated::sync::SYNC_TIMEOUT_MS`): a fresh
+/// challenge is answered [`FRESH_AFTER`] after this mark. On a local link
+/// its verdict, if one comes, is ignored (Atem's reading, for Astation's
+/// confirmation); on a relay link it still counts (ruling R72: the Station
+/// never sends an earlier attempt's verdict once it challenged again), so
+/// the mark only enables the fresh challenge (agreed with Astation, #120
+/// 7273981239, which extends the local rule: the Station challenges a relay
+/// link again 65 s after its failed attempt, so 35 + 30 s).
 const UNANSWERED_AFTER: Duration = Duration::from_secs(35);
 /// How long a challenge that arrives while the runtime is still opening its
 /// device list waits for it (the link connects while the broker starts).
@@ -256,8 +258,8 @@ struct LocalAuth {
 /// A link's proof: the local authentication generation it was answered in
 /// (0 on a relay link, whose proofs are all its connection's), the head it
 /// was signed at (a local link's `ok` names it: one naming another is an
-/// earlier proof's), when it was handed to the link's writer, and its end,
-/// once it has one.
+/// earlier proof's), when it was answered (a local link's: when its reader
+/// read the challenge), and its end, once it has one.
 #[derive(Debug, Clone, Copy)]
 struct Proof {
     generation: u64,
@@ -625,7 +627,8 @@ impl LinkRoute {
             Ok(proof) => {
                 // The link hands it to its writer at once (a relay link's
                 // reader as it read the challenge, a local link's client in
-                // its pass). The lines so far are the previous proof's
+                // its pass, `now` its reader's read). The lines so far are
+                // the previous proof's
                 // (none for a link's first, or for an authentication's
                 // first: `authenticated_under`). A relay link's fresh proof
                 // gets an allowance of its own (a local link's renews at
@@ -1666,8 +1669,9 @@ mod tests {
     /// one that comes after that proof's verdict (a late or a repeated one,
     /// for an earlier proof) is ignored with a line, before and after a
     /// fresh proof went, and so is one for the previous authentication's
-    /// proof. (A verdict names no proof: the first after a fresh proof went
-    /// is that proof's.)
+    /// proof. (A refusal names no proof: the first after a fresh proof went
+    /// is that proof's; an `ok` names its proof's head,
+    /// `a_local_ok_naming_an_earlier_proofs_head_is_ignored`.)
     #[test]
     fn a_late_verdict_for_an_earlier_local_proof_is_ignored() {
         let mut log = TestLog::genesis("acct-1", &secret("route astation"));
@@ -1707,12 +1711,12 @@ mod tests {
     }
 
     /// A lost verdict (Atem's reading, for Astation's confirmation): a
-    /// local proof with no verdict 35 s after it was handed to the link's
-    /// writer counts as unanswered, logged once (found by the pass's check
-    /// or by the next challenge or verdict, whichever comes first); a fresh
-    /// challenge is answered from 30 s after that mark and not before, so
-    /// there is at most one proof every 30 s and never two outstanding; a
-    /// verdict that comes for the retired proof is ignored.
+    /// local proof with no verdict 35 s after it was answered counts as
+    /// unanswered, logged once (found by the pass's check or by the next
+    /// challenge or verdict, whichever comes first); a fresh challenge is
+    /// answered from 30 s after that mark and not before, so there is at
+    /// most one proof every 30 s and never two outstanding; a verdict that
+    /// comes for the retired proof is ignored.
     #[test]
     fn a_local_proof_with_no_verdict_for_35_s_counts_as_unanswered() {
         const RETIRED: &str = "host_route proof unanswered for 35 s; a fresh challenge is answered from 30 s after that";

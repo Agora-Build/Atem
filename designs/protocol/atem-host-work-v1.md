@@ -3113,8 +3113,11 @@ with Astation, #120 7237859171**, on Atem's proposal in 7234876630: how a
 Station that refused the proof, B-1 `service_suspended` among others,
 gets a fresh proof with no reconnect; one too early is ignored with a
 line, never queued; a verdict counts once, for the generation's latest
-proof). A proof with no verdict 35 s after it was handed to the link's
-writer counts as unanswered, its late verdict ignored, and a fresh
+proof, an `ok` naming another head than that proof's being an earlier
+proof's; the 30 s run between the link reader's reads of the verdict and
+the challenge). A proof with no verdict 35 s after the link's reader read
+its challenge (the host answers it in that pass) counts as unanswered, its
+late verdict ignored, and a fresh
 challenge is answered from 30 s after that mark (**Atem's reading, for
 Astation's confirmation**; session-v1 R9.7b, "Through Astation's `:8080`
 proxy"). It answers never before or while Astation authenticates
@@ -3539,8 +3542,8 @@ own Station's feed:
      only a cursor-0 snapshot), `None`.
 
   All three are at or after the true revocation: late, never early. So
-  (**Atem's proposal, for Astation's agreement (#120 comment
-  7234876179)**) a Station with no authenticated original time passes
+  (**Atem's proposal (#120 comment 7234876179), agreed with Astation,
+  #120 7237859171**) a Station with no authenticated original time passes
   none (`revoked_at_ms` `None`): the start is then the own revoke's
   `issued_at`, which the Station signs only once the Portal revoked
   (I.8), so at or after the revocation; it passes nothing it can't
@@ -3807,10 +3810,10 @@ revocation is complete (**agreed with Auth/Portal (2026-11-11, #148 comment 6803
   `all_applied` when every covered host already has the revocation in
   force (through a native revoke), else `deadline_passed`; a learned time
   that ends the window makes the final at once too, after the per-host
-  reports already made (**Atem's proposal, for Astation's agreement (#120
-  comment 7234876179)**). The reports and their `reportId`s don't
-  change with a learned time: only the final's time moves, and only
-  earlier.
+  reports already made (**Atem's proposal (#120 comment 7234876179),
+  agreed with Astation, #120 7237859171**). The reports and their
+  `reportId`s don't change with a learned time: only the final's time
+  moves, and only earlier.
 - **Order.** Reports of one principal go to the Portal in the order they
   were made, one at a time: a report is sent only once every report of
   the same principal made before it is settled (done, final or dropped),
@@ -4007,8 +4010,8 @@ a fresh ledger, with no carried settlement, counting it per host from acks
 naming the new feed, a duplicate from the host that read the old feed and
 applied from the one that didn't; its counts shown, `expect_counts`, and
 its re-sign alert ended once both hosts have each effect in force), and
-`r9-control-ack-late-start` (**Atem's proposal, for Astation's agreement
-(#120 comment 7234876179)**: an own revoke recorded with no authenticated
+`r9-control-ack-late-start` (**Atem's proposal (#120 comment 7234876179),
+agreed with Astation, #120 7237859171**: an own revoke recorded with no authenticated
 original time, its final at its `issued_at` plus 24 hours and nothing 1 ms
 before; a learn before any own revoke refused `unknown_revocation`; a
 restart between the record and the learn; a later date and the same

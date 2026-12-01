@@ -108,12 +108,12 @@
 //!   own revoke's `issued_at` (signed only once the Portal revoked); one
 //!   it learns later only lowers the start
 //!   ([`AckLedger::learn_revoked_at`]: after the final too, where no report
-//!   changes and none is sent twice; Atem's proposal, for Astation's
-//!   agreement, #120 comment 7234876179). An ack, a record or a learned
-//!   date is applied after any deadline its `now_ms` has passed, so the
-//!   outcome depends on time, never on when the Station ticked; an own
-//!   revoke recorded after its own deadline, or a date that ends the
-//!   window, is final at once.
+//!   changes and none is sent twice; Atem's proposal, #120 comment
+//!   7234876179, agreed with Astation, #120 7237859171). An ack, a record
+//!   or a learned date is applied after any deadline its `now_ms` has
+//!   passed, so the outcome depends on time, never on when the Station
+//!   ticked; an own revoke recorded after its own deadline, or a date that
+//!   ends the window, is final at once.
 //!
 //! **Report ids** come from the report's identity, never from time, order
 //! or a counter: `<kind>:<hex SHA-256 of enc([STATION_REPORT_ID, kind,
@@ -775,8 +775,8 @@ impl AckLedger {
     /// snapshot), `None`. All three are at or after the true revocation: a
     /// start may be late, never early, so pass nothing you can't justify
     /// (never `now`, 0 or a guess), and lower it later with a better date
-    /// ([`AckLedger::learn_revoked_at`]; Atem's proposal, for Astation's
-    /// agreement, #120 comment 7234876179).
+    /// ([`AckLedger::learn_revoked_at`]; Atem's proposal, #120 comment
+    /// 7234876179, agreed with Astation, #120 7237859171).
     /// `covered_hosts` are the hosts its grant covered (a set); the hosts
     /// that have it in force already (through a native revoke) are reported
     /// at once, and a revocation recorded after its own deadline is final
@@ -905,8 +905,8 @@ impl AckLedger {
     /// as an ack just before or just after a deadline doesn't: either
     /// order gives true reports. What is reported doesn't change: the same
     /// reports, with the same `report_id`s; only the final's time moves, and
-    /// only earlier (Atem's proposal, for Astation's agreement, #120 comment
-    /// 7234876179). Refused: a value above 2^53 − 1
+    /// only earlier (Atem's proposal, #120 comment 7234876179, agreed with
+    /// Astation, #120 7237859171). Refused: a value above 2^53 − 1
     /// ([`LearnRefusal::Malformed`], checked first) and a principal with no
     /// own revoke recorded ([`LearnRefusal::UnknownRevocation`]: keep the
     /// date, and pass it to `record`, or learn it again once the own revoke

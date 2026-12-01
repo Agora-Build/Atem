@@ -721,7 +721,8 @@ fn an_unanswered_proof_is_answered_again_on_a_fresh_challenge_65_s_later() {
     );
 }
 
-/// M1: a later `host_challenge` on a routed link is ignored (one per link).
+/// M1: a later `host_challenge` on a routed link is ignored (a routed link
+/// answers none).
 #[test]
 fn a_routed_link_answers_no_second_challenge() {
     let rig = Rig::start(false, ok);

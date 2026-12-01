@@ -3634,7 +3634,9 @@ answers no challenge, so it only ever has carrier (A).
 **Wire.**
 
 1. Challenge (relay → host), on every new host connection, before
-   anything is routed over (B):
+   anything is routed over (B), and, after a temporary admission failure,
+   again on the same connection with a fresh nonce (below, "A fresh
+   challenge on the same connection"):
    `{"type":"relay","op":"host_challenge","v":1,"nonce":"<b64u, 32 random bytes>","room":"<room code>"}`
 2. Proof (host → relay), at most once per challenge, only by a host with
    a pinned device list:
@@ -3794,7 +3796,8 @@ below). A new link (a new route) fences the old one's channels
 as any link loss does. `atem status` shows `Authorization: r9 routed (no
 Astation)` and `Relay: routed via relay (<relay host> as <atem_id>; no
 Astation)`; runtime.log gets one line per verdict (`host_route ok at head
-N`, `host_route refused: <code>`).
+N`, `host_route refused: <code>`; one that repeats the previous proof's on
+the connection isn't written again).
 
 **Service suspended** (the delegated host-work design III.5: the built-in
 Station refuses relay service to the hosts of an account disabled at
@@ -3940,8 +3943,8 @@ relay that sends no challenge changes nothing.
 
 - **A fresh challenge on the same connection** (**agreed with Astation,
   #120 7273981239**, on Atem's proposal 7273963031, option 1; the
-  Station's side, Astation PR #268: after a temporary admission failure
-  it sends a fresh `host_challenge`, with a fresh nonce, on the same
+  Station's side, Astation PR #268: after a temporary admission failure it
+  sends a fresh `host_challenge`, with a fresh nonce, on the same
   connection 65 s after the failed attempt, retires its retries after a
   proof, a suspension, a definitive rejection or a disconnect, and never
   sends an earlier attempt's verdict once it issued the next challenge).
@@ -3958,38 +3961,47 @@ relay that sends no challenge changes nothing.
   Station never sends an earlier attempt's verdict once it issued the next
   challenge: its socket reader serializes admission and challenge
   emission, #120 7273981239), so a late `host_route_ok` before any fresh
-  proof (a slow admission that succeeded) still routes the link, the Mac
-  offline included, and after a fresh proof a verdict answers the fresh
-  one. (A local link's verdict for a proof that counted as unanswered is
-  ignored, below: Astation's forwarder gives no such ordering.) Every interval is on
-  the monotonic clock, from when the link's reader read the challenge or
-  the verdict (the reader answers the challenge itself), so the Station's
-  challenge 65 s after the proof is answered; one earlier is ignored with
-  a line saying why, never queued. So at most one proof every 30 s, never
-  two outstanding. A verdict counts once, only for the link's latest
-  proof (a duplicate for the same proof is ignored; a verdict names no
-  proof, so the first after a fresh proof went is that proof's). The fresh proof's
-  `host_route_ok` routes the link as a first proof's does (the link
-  proved its route, the Station's association for its calls; on a link
-  Astation authenticated, the link stays Astation's), with no reconnect;
-  `host_route_refused` is handled as before. A routed link answers no
-  challenge. The fresh proofs are of the same kind (relay), for the same
-  room and `atem_id`, and speak for the route identity of the link's
-  first proof (its account, genesis, host and `host_channel_key`; before
-  this rule a relay socket gave one proof, so it was one identity's by
-  construction): a challenge under another one (a re-verify's
-  `host_channel_key`) isn't answered and retires the link's route, and so
-  is one on a socket the host's identity rules retired (host-work-v1
-  §11.4, "An identity change": the bridge's `retire_route`, which retires
-  a local link's route and a relay link's reader's alike; it was
-  `retire_local_route`). A relay link's route takes no trust generation of
-  its own (a proof names none, and its reader holds no capture): a trust
-  generation moving alone with the same key is caught only through the
-  bridge's rules, with `host.delegated` on. A held or
-  unpinned host answers nothing, as before. The lines stay within the
-  link's bound (8), and a fresh proof's answer and outcome lines that
-  repeat the previous proof's on the connection aren't written again, so
-  lost verdicts at the Station's pace spend no lines.
+  proof (a slow admission that succeeded) still counts for that proof, on
+  a link Astation authenticated or while Astation still authenticates it
+  (a link with neither Astation nor a verdict within 10 s is dropped and
+  retried before, as above), and after a fresh proof a verdict answers the
+  fresh one. (A local link's verdict for a proof that counted as
+  unanswered is ignored, below: Astation's forwarder gives no such
+  ordering.) Every interval is on the monotonic clock, from when the
+  link's reader answered the challenge (the reader answers it itself,
+  after the at most 5 s wait for the device list at startup), or read the
+  verdict, so the Station's challenge 65 s after the proof is answered;
+  one earlier is ignored with a line saying why, never queued. So at most
+  one proof every 30 s, never two outstanding. A verdict counts once, only
+  for the link's latest proof (a duplicate for the same proof is ignored;
+  a verdict names no proof, so the first after a fresh proof went is that
+  proof's). The fresh proof's `host_route_ok` routes the link as a first
+  proof's does (the link proved its route, the Station's association for
+  its calls; on a link Astation authenticated, the link stays Astation's),
+  with no reconnect; `host_route_refused` is handled as before. A routed
+  link answers no challenge. The fresh proofs are of the same kind
+  (relay), for the same room and `atem_id`, and speak for the route
+  identity of the link's first proof (its account, genesis, host and
+  `host_channel_key`; before this rule a relay socket gave one proof, so
+  it was one identity's by construction): a challenge under another one (a
+  re-verify's `host_channel_key`) isn't answered and retires the link's
+  route, and so is one on a socket the host's identity rules retired
+  (host-work-v1 §11.4, "An identity change": the bridge's `retire_route`,
+  which retires a local link's route and a relay link's reader's alike). A
+  route that retires itself so has the host reconnect that link once, in
+  every build, as §11.4's identity change does (after any running Astation
+  operation, and only while it is still the current socket), so the new
+  connection proves its route under the new identity. A relay link's route
+  takes no trust generation of its own (a proof names none, and its reader
+  holds no capture): a trust generation moving alone with the same key is
+  caught only through the bridge's rules, with `host.delegated` on. A held
+  or unpinned host answers nothing, as before. The lines stay within the
+  link's bounds (8 per proof, its first and each fresh one, and 32 per
+  socket); a fresh proof's answer and outcome lines that repeat the
+  previous proof's on the connection aren't written again, nor a
+  challenge's `not answered` or early line that the latest proof's or the
+  previous proof's lines already hold, so lost verdicts at the Station's
+  pace, or challenges while the device list can't serve, spend no lines.
 
 A local (loopback/LAN) link never answers the relay's challenge (it gets
 none); with `host.delegated` on it answers a Station's that Astation's
@@ -4048,41 +4060,55 @@ never promoted into host authority.
   at once. In one generation the host answers a fresh challenge only once
   the generation's previous proof has its verdict and at least 30 s have
   passed since that verdict, on the monotonic clock (the relay's retry
-  pace after a suspension); one that comes earlier (no verdict yet, or
-  within 30 s of it) is ignored with a line saying why, never queued. So
-  the host gives at most one proof every 30 s and never has two
-  outstanding; it starts nothing itself (no reconnect, no timer that
-  touches the link). This is how a Station that refused the generation's
-  proof (B-1, "Service suspended" above), or whose association a
-  transfer or a release cleared or whose forwarding connection was
-  established again upstream, gets a fresh proof on the same local
-  generation: Astation's forwarder asks for it (when and how often is
-  Astation's). Whoever holds the local link can already get a proof per
-  re-authentication, and a proxy proof is accepted only on Astation's
-  native-bound forwarding connection, so one answer per verdict, 30 s
-  apart, adds no reach. A verdict counts once, and only for the
-  generation's latest proof: one that comes after that proof's verdict,
-  or for an earlier generation's proof, is ignored with a line. A verdict
-  names no proof, so the first verdict after a fresh proof went is that
-  proof's.
-- **A lost verdict** (**Atem's reading, for Astation's confirmation**;
-  the contract is silent). A proof with no verdict 35 s after it was
-  handed to the link's writer (the Station calls' retirement window,
-  host-work-v1 §11.4) counts as unanswered: a verdict that comes for it
-  later is ignored (it is no longer the generation's live proof), and a
-  fresh challenge is answered once 30 s have passed since that 35 s mark,
-  so the pace stays at most one proof every 30 s. The host logs it once
-  (`host_route proof unanswered for 35 s; a fresh challenge is answered
-  from 30 s after that`), at that mark, from its own pass (no message on
-  the link needed). Astation holds the forwarding attempt after a lost
-  verdict (#120 7237859171), so a fresh challenge comes only when its
-  forwarder asks again.
+  pace after a suspension), measured between when the link's reader read
+  the verdict and the challenge (the host's client takes both in a later
+  pass, with those times, so a pass that handles the verdict late never
+  makes the forwarder's next challenge early); one that comes earlier (no
+  verdict yet, or within 30 s of it) is ignored with a line saying why,
+  never queued. So in a generation the host gives at most one proof every
+  30 s and never has two outstanding; it starts nothing itself (no
+  reconnect, no timer that touches the link). This is how a Station that
+  refused the generation's proof (B-1, "Service suspended" above), or
+  whose association a transfer or a release cleared or whose forwarding
+  connection was established again upstream, gets a fresh proof on the
+  same local generation: Astation's forwarder asks for it (when and how
+  often is Astation's). Whoever holds the local link can already get a
+  proof per re-authentication, and a proxy proof is accepted only on
+  Astation's native-bound forwarding connection, so one answer per
+  verdict, 30 s apart, adds no reach. A verdict counts once, and only for
+  the generation's latest proof: one that comes after that proof's
+  verdict, or for an earlier generation's proof, is ignored with a line.
+  An `ok` names its proof's head (step 3 above), so one naming another
+  head than the generation's latest proof's is an earlier proof's, held
+  back past the latest proof's answer: ignored with a line (`host_route ok
+  ignored: a verdict for an earlier proof`), the latest proof still
+  waiting for its own. A refusal names no proof, so the first refusal
+  after a fresh proof went is that proof's, and so is an earlier proof's
+  `ok` at the same head: the limit (full correlation would need the
+  Station to echo the nonce).
+- **A lost verdict** (**Atem's reading, for Astation's confirmation**; the
+  contract is silent). A proof with no verdict 35 s after the link's
+  reader read its challenge (the host's client hands the proof to the
+  link's writer in the pass that takes it; the Station calls' retirement
+  window, host-work-v1 §11.4) counts as unanswered: a verdict the link's reader reads for it
+  later is ignored (it is no longer the generation's live proof; one read
+  before the mark counts, even when the host's pass found the mark first),
+  and a fresh challenge is answered once 30 s have passed since that 35 s
+  mark, so the pace stays at most one proof every 30 s. The host logs it
+  once (`host_route proof unanswered for 35 s; a fresh challenge is
+  answered from 30 s after that`), at that mark, from its own pass (no
+  message on the link needed). Astation holds the forwarding attempt after
+  a lost verdict (#120 7237859171), so a fresh challenge comes only when
+  its forwarder asks again.
 - **The lines.** Within the link's bounds (8 per authentication, 32 per
   socket), a fresh proof's answer and outcome lines that repeat the
-  previous proof's in the same generation aren't written again: a Station
-  refusing at its 30 s pace for days spends no lines, and what changes (an
-  `ok` once service returns, another code, a proof gone unanswered) is
-  still written.
+  previous proof's in the same generation aren't written again, nor a
+  challenge's `not answered` or early line (`ignored: … no verdict yet`,
+  `ignored: within 30 s …`) that the latest proof's or the previous
+  proof's lines already hold: a Station refusing at its 30 s pace for
+  days, asking while the device list is held, or asking early in a loop
+  spends no lines, and what changes (an `ok` once service returns, another
+  code, a proof gone unanswered) is still written.
 - **The verdict is informational on the host:** it changes nothing there
   but a runtime.log line. `host_route_ok` is the Station's association for
   the Station calls on that link (host-work-v1 §11.4): the link stays an
@@ -4959,9 +4985,9 @@ amended for step 4: typed reasons, host-work-v1 §11.4 wire rule 10)
 comment 7082464868, items 2 and 6)**: a replacement feed after a
 Station's rollback, a current manager's original stop carried unchanged,
 a fresh ledger's counts) `r9-control-ack-replacement-feed`, and (**Atem's
-proposal, for Astation's agreement (#120 comment 7234876179)**: a
-revocation's start unknown at intake and lowered later by a learned
-original time) `r9-control-ack-late-start`.
+proposal (#120 comment 7234876179), agreed with Astation, #120
+7237859171**: a revocation's start unknown at intake and lowered later by
+a learned original time) `r9-control-ack-late-start`.
 
 ### R9.13 Open questions for Astation
 
