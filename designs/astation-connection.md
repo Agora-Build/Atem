@@ -126,7 +126,7 @@ Now:
 - Every host refuses an r8 `hello` on the link (`unsupported_version`, `revision: 9`; any other session-family message too, on the Astation-authenticated link; a routed link drops them unanswered). The link has no session attachment, principal or 24 h authorization of its own.
 - A host without a pinned list serves no remote client until one is pinned. Local agents, the terminal and the Astation operations (`atem pair`, `atem pair verify`, `atem cred …`, `credentialSync`, Station selection) are unaffected.
 - `atem pair verify` pins the list (see [Pairing](#pairing); `atem unpair`, then `atem pair`, also works).
-- `atem status` shows `Authorization: not authorized (no device list pinned; Atem serves remote sessions only over r9: run atem pair verify)`, or `r9 only (each client's channel is authorized by the device list)` with a list. runtime.log gets a line at start and when a list goes away (`atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair verify)`), and one per refused `hello`.
+- `atem status` shows `Authorization: not authorized (no device list pinned; Atem serves remote sessions only over r9: run atem pair verify)`, `r9 only (each client's channel is authorized by the device list)` with a list, or `not authorized (the device list failed to open; see Device list)` with one that failed to open. On a paired host runtime.log gets a line at start and when a list goes away (`atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair verify)`; an unpaired host says nothing: `atem pair` comes first), and one per refused `hello`.
 - The clear relay push messages (`push_approval`, `push_resolved`) are gone; the sealed hints of r9 stay.
 - No Station change. Astation's apps already use r9. An Astation that still reached a host over r8 stops working with this release.
 
@@ -178,9 +178,9 @@ Astation can pick the Station for this Atem. This is station-route v1, released 
 ## Re-authentication
 
 - Astation sends `auth_required` on an already-authenticated socket when it alone reconnected to the relay (`app/reauth.rs`).
-- Atem shows `Astation ✗` and ignores every other Astation request. r9 channels on the link are not Astation's and are unaffected.
+- Atem shows `Astation ✗` and ignores every other Astation request. The link's r9 channels end: the router gets each one's `close{closed}` (a routed link keeps its channels while Astation authenticates it).
 - It answers only the pinned Astation, non-interactively, with the connect path's proof (`AstationClient::answer_auth_required`, the shared `auth_proof`).
-- Success restores the link as a new link generation (the host re-reads the pairing's identity); the link gets no attachment.
+- Success restores the link as a new link generation (the host re-reads the pairing's identity); the link gets no attachment. Clients open new channels on it (a routed link's channels end then, with its old generation).
 - Denial, expiry, another `astation_id`, or no answer within 15 s leaves a notice and closes the socket for the normal reconnect. It never pairs.
 - The link has no lifetime of its own (the 24 h r8 attachment authorization is gone); each r9 channel has its own.
 

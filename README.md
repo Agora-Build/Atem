@@ -105,7 +105,8 @@ within half a second; it never starts either, never writes and never uses the
 network). From the runtime it shows the session authorization
 (`r9 only (each client's channel is authorized by the device list)`,
 `not authorized (no device list pinned; Atem serves remote sessions only over
-r9: run atem pair verify)`, `paused (journal halted; …)`), the
+r9: run atem pair verify)`, `not authorized (the device list failed to open;
+see Device list)`, `paused (journal halted; …)`), the
 Astation link (`connected via relay (<relay> as <atem id>)`, `connected
 locally`, `not connected (retrying)`) and the local agents (`2 running
 (claude ready, codex working)`); without a runtime all three say `no runtime
@@ -257,8 +258,8 @@ Astation, your phone and approved services reach it over end-to-end
 encrypted channels checked against your account's signed device list. Keep
 Atem and Astation up to date together: an older Astation is refused until
 it is updated. No host accepts the old
-session protocol (r8) on its Astation link any more (removed in v0.9.0, #128,
-); a host verified before device lists were pinned serves no remote
+session protocol (r8) on its Astation link any more (removed in v0.9.0,
+#128); a host verified before device lists were pinned serves no remote
 client until `atem pair verify` pins a device list.
 
 Atem's own keys start with a prefix, Ctrl+] by default. Press it, then:

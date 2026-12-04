@@ -155,8 +155,8 @@ Notes:
   the debug-hook step).
 - What the real runtime can't express is printed with its reason and runs
   in the core runner or atem-client's tests instead. For r8 that is mostly
-  scenarios with more than one attachment (the runtime holds one Astation
-  link), journal faults and history eviction; an r8 scenario on that list
+  scenarios with more than one attachment (the r8 runner opens one native
+  r9 channel), journal faults and history eviction; an r8 scenario on that list
   that starts passing fails the test until it is taken off. For r9 it is a
   few items (fixed handshake bytes, a stalled link writer, a host outside
   the vectors).

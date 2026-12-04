@@ -69,7 +69,9 @@ Clarified the same day (no new field): a `completed` `prompt` receipt's
 r7.1 (2026-10-17) lets a second `hello` on a welcomed attachment
 replace it instead of refusing it `unauthorized` (§3):
 after a client reset (e.g. the Mac slept) the client says `hello` again on
-the same authenticated transport (today an r9 channel) and gets a new attachment, with no lease
+the same authenticated transport (the r8 link, gone since v0.9.0, #128; an
+r9 client opens a new channel instead, and a `hello` inside an open channel
+is refused `invalid_request`, R9.8) and gets a new attachment, with no lease
 carried over and the old `attachment_gen` `stale_target`; at most one
 replacement a second (`busy`). New fixture:
 `second-hello-replaces-the-attachment`.
@@ -992,8 +994,11 @@ the refusal is explicit at admission rather than a silent misreading later.
   `hello` without `revision`, and `acquire` on an approval answer (r7 §6a;
   in the payload or beside it, §G).
 - An r8 `hello` on the Astation link is refused by every host, with or
-  without a device list (v0.9.0, #128). §A–§I keep their force
-  inside an r9 channel (appendix "r9", "No r8 admission").
+  without a device list (v0.9.0, #128). Inside an r9 channel the channel's
+  own `hello` (`revision: 9`, R9.8) is the admission, its `welcome` naming
+  `revision: 9` and these features with r9's; §A's feature rule and removed
+  forms and §B–§I keep their force there (appendix "r9", "No r8
+  admission").
 
 ### B. History pages in the ordered conversation stream
 
@@ -1820,10 +1825,13 @@ What it does now:
   `atem pair`, also works.
 - **Atem says why.** `atem status` shows `Authorization: not authorized (no
   device list pinned; Atem serves remote sessions only over r9: run atem pair
-  verify)`, or `r9 only (each client's channel is authorized by the device
-  list)` with a list. runtime.log gets one line at start and again when a
-  list goes away (`atem runtime: no device list pinned; remote sessions are
-  served only over r9 (run atem pair verify)`), and one per refused `hello`.
+  verify)`, `r9 only (each client's channel is authorized by the device
+  list)` with a list, or `not authorized (the device list failed to open;
+  see Device list)` with one that failed to open. On a paired host
+  runtime.log gets one line at start and again when a list goes away
+  (`atem runtime: no device list pinned; remote sessions are served only
+  over r9 (run atem pair verify)`; an unpaired host says nothing: `atem
+  pair` comes first), and one per refused `hello`.
 - **The clear relay push** (`push_approval`, `push_resolved`, sent by r8 hosts
   only) is gone; the sealed `push_hint` and `seen` of R9.9 stay.
 - **r8's wire contract stays.** §A–§I are the inner protocol r9 carries
@@ -3502,8 +3510,8 @@ id only, distinct from the cryptographic `channel_id = hex(th4[0..16])`
 7. Dispatch order on Atem: an incoming message whose `type` is
    `channel` is demultiplexed before any other handling of the link's
    messages. Once a device list exists (R9.3), r8 admission is refused
-   (`hello` → `unsupported_version`, `revision: 9`), and since v0.9.0 (#128,
-) whether or not a list exists: neither the link itself nor
+   (`hello` → `unsupported_version`, `revision: 9`), and since v0.9.0
+   (#128) whether or not a list exists: neither the link itself nor
    routing possession bypasses r9 admission.
 
 **Bounds** (each exceeded bound closes the channel, or refuses a new
@@ -4200,6 +4208,11 @@ and key). The relay replies and the notices are checked by
 - A `hello` without `revision: 9` gets `error{code:"unsupported_version",
   revision: 9}` and nothing else (as §A). Any session message outside a
   channel, or before `welcome`, is refused as before `welcome`.
+- Inside an admitted channel a session `hello` is no request: it is
+  refused `invalid_request` and nothing else happens (no new attachment,
+  the channel and its attachment as they were). A client that wants a fresh
+  attachment opens a new channel; §3's second-`hello` replacement (r7.1)
+  isn't r9's.
 - `features`: the nine r8 features plus `membership.carry`,
   `push.sealed`, `approval.seen`, `grant.revoke`, `recovery.wait`,
   `host.policy`.
