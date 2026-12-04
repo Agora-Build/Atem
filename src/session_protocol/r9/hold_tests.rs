@@ -467,3 +467,111 @@ fn natives_and_browser_grants_are_never_held() {
     rig.connect("browser-2", Identity::browser(grant, key).unwrap());
     rig.attached("browser-2");
 }
+
+/// session-v1 §0: a request of a retired family inside a channel is answered
+/// with a session `error` (`unsupported_version`, `removed in atem-session
+/// r6`, `re` the request's id) the client's session reader decodes, and has
+/// no effect.
+#[test]
+fn a_retired_family_gets_a_decodable_unsupported_version() {
+    let mut rig = Rig::new();
+    rig.link_up();
+    rig.connect("phone", phone());
+    rig.attached("phone");
+    let attachments = rig.engine.status().attachments;
+    let gens = rig.rt.host.control_gens();
+    for family in atem_client::session::wire::REMOVED_FAMILIES {
+        let id = uuid::Uuid::new_v4().to_string();
+        rig.send(
+            "phone",
+            &json!({"type": family, "data": {"v": 1, "op": "text", "id": id, "text": "x"}}),
+        );
+        let events = rig.events("phone");
+        let err = events
+            .iter()
+            .find_map(|e| match e {
+                CEvent::Error(e) => Some(e.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{family}: no session error: {events:?}"));
+        assert_eq!(err.code, "unsupported_version", "{family}");
+        assert_eq!(
+            err.detail.as_deref(),
+            Some("removed in atem-session r6"),
+            "{family}"
+        );
+        assert_eq!(err.re.as_deref(), Some(id.as_str()), "{family}");
+    }
+    assert_eq!(rig.engine.status().attachments, attachments);
+    assert_eq!(rig.rt.host.control_gens(), gens);
+}
+
+/// The hold's refusal stays first: a held service asking a retired family
+/// is `busy`, `paused`.
+#[test]
+fn a_held_service_is_refused_paused_before_a_retired_family_check() {
+    let mut rig = ctl_rig();
+    rig.link_up();
+    rig.connect("ctl-1", ctl());
+    rig.attached("ctl-1");
+    let held = set(&[CTL]);
+    let _fenced = rig.with_parts(|e, p| e.set_held_services(held, p));
+    rig.send(
+        "ctl-1",
+        &json!({"type": "agentInput", "data": {"v": 1, "id": "r1", "text": "x"}}),
+    );
+    let events = rig.events("ctl-1");
+    assert_eq!(Rig::last_error(&events), Some(paused()), "{events:?}");
+}
+
+/// A terminal-v1 refusal keeps its own shape.
+#[test]
+fn a_terminal_refusal_keeps_its_family_shape() {
+    let mut rig = Rig::new();
+    rig.link_up();
+    rig.connect("phone", phone());
+    rig.attached("phone");
+    rig.send(
+        "phone",
+        &json!({"type": "terminal", "data": {"v": 1, "op": "bogus", "terminal_id": SID}}),
+    );
+    let events = rig.events("phone");
+    let f = events
+        .iter()
+        .find_map(|e| match e {
+            CEvent::Family(f) => Some(f.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no family error: {events:?}"));
+    assert_eq!(f.family, "terminal");
+    let d = f.data.unwrap();
+    assert_eq!(d["op"], "error");
+    assert_eq!(d["terminal_id"], SID);
+}
+
+/// The other removed forms (§0), inside a channel: terminal-v1 `control`
+/// and chat-v1 `submit` without a binding get the same session error, and
+/// nothing runs.
+#[test]
+fn removed_forms_of_live_families_get_unsupported_version() {
+    let mut rig = Rig::new();
+    rig.link_up();
+    rig.connect("phone", phone());
+    rig.attached("phone");
+    let msgs = [
+        json!({"type": "terminal", "data": {"v": 1, "op": "control", "id": "c1",
+            "terminal_id": SID, "generation": PGEN, "stream_id": "s", "take": true}}),
+        json!({"type": "agentChat", "data": {"v": 1, "op": "submit", "id": "c2",
+            "conversationId": "c", "agentId": SID, "generation": PGEN,
+            "requestId": uuid::Uuid::new_v4().to_string(), "text": "hi"}}),
+    ];
+    for m in &msgs {
+        rig.send("phone", m);
+        let events = rig.events("phone");
+        let e = Rig::last_error(&events).unwrap_or_else(|| panic!("{m}: {events:?}"));
+        assert_eq!(e.0, "unsupported_version", "{m}: {events:?}");
+    }
+    for counter in ["dispatches", "pty_writes_remote", "resizes", "stops"] {
+        assert_eq!(rig.rt.counter(counter).unwrap(), json!(0), "{counter}");
+    }
+}

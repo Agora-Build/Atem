@@ -144,6 +144,10 @@ pub const DETAIL_UNCHECKED: &str = "revocations not yet checked";
 /// check's text for its held tasks (host-work-v1 §11.6).
 pub const DETAIL_PAUSED: &str = "paused";
 
+/// The detail of the refusal of a form session-v1 §0 removed (equal to
+/// `app::hosted::REMOVED_OP`, which the r8 link answers with).
+const REMOVED_OP_DETAIL: &str = "removed in atem-session r6";
+
 /// What the pairing directory vouches for, for the revoked grants (§R9.6).
 pub struct PairingVouch {
     /// `pairing/revoked_floor`: a copy of the revoked grants' bound
@@ -2204,7 +2208,14 @@ impl R9Host {
         let re = data.get("id").and_then(Value::as_str).map(str::to_owned);
         let refuse = |me: &mut Self, code: &str, detail: Option<&str>| {
             let bytes = match family.as_str() {
-                "session" | "" => error(code, re.as_deref(), detail).to_bytes(),
+                // A retired family has no shape of its own (§0): the
+                // session `error` the client's reader takes.
+                f if f.is_empty()
+                    || f == "session"
+                    || atem_client::session::wire::REMOVED_FAMILIES.contains(&f) =>
+                {
+                    error(code, re.as_deref(), detail).to_bytes()
+                }
                 _ => family_error(&family, &data, code),
             };
             me.seal_to(att, &bytes, mono);
@@ -2223,6 +2234,22 @@ impl R9Host {
         let need = match Need::of_request(&family, &data) {
             Ok(need) => need,
             Err(denied) => {
+                // A form session-v1 §0 removed (a retired family, terminal-v1's
+                // `control`, ...) is answered as the r8 link answers it: a
+                // session `error`, `unsupported_version`, nothing run. The
+                // shared decoder's own classification, asked only here (the
+                // op is unknown to the authority check, so no right is
+                // spent); the hold's refusal above stays first.
+                if atem_client::session::wire::decode(plain).is_err_and(|e| e.removed.is_some()) {
+                    let bytes = error(
+                        code::UNSUPPORTED_VERSION,
+                        re.as_deref(),
+                        Some(REMOVED_OP_DETAIL),
+                    )
+                    .to_bytes();
+                    self.seal_to(att, &bytes, mono);
+                    return Vec::new();
+                }
                 refuse(self, denied.code(), None);
                 return Vec::new();
             }
