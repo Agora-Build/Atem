@@ -37,7 +37,9 @@ fn restart(
     drop(std::mem::replace(&mut rig.bridge, scratch));
     let mut bridge =
         HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
-    bridge.host.set_refuse_r8(true);
+    bridge
+        .host
+        .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
     bridge.list_pinned_in_test = true;
     bridge.features = features;
     bridge.work.config = config;

@@ -309,8 +309,8 @@ struct Window {
     suppressed: u64,
 }
 
-/// The rate limit, per link generation (one link's attachments share it,
-/// so a client that says `hello` again can't escape it).
+/// The rate limit, per link generation (a client that keeps sending on
+/// the link can't escape it).
 #[derive(Debug, Default)]
 pub struct RefusalLog {
     windows: HashMap<u64, Window>,

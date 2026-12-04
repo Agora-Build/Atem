@@ -3081,9 +3081,11 @@ mod local_tests {
             let app = App::new();
             let mut bridge =
                 HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
-            // A host with a pinned device list, which refuses r8: collaboration
-            // runs nowhere else.
-            bridge.host.set_refuse_r8(true);
+            // A host with a pinned device list (as such a host refuses r8):
+            // collaboration runs nowhere else.
+            bridge
+                .host
+                .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
             bridge.list_pinned_in_test = true;
             let cwd = root.join("project");
             std::fs::create_dir_all(&cwd).unwrap();
@@ -5110,10 +5112,9 @@ principals = ["local"]
         });
     }
 
-    /// A host whose session host still serves r8 (no pinned device list)
-    /// runs no collaboration: `local` loses its authority, so a queued local
-    /// task fails and is never dispatched, and a new send is refused with the
-    /// fix.
+    /// A host whose device list goes away runs no collaboration: `local`
+    /// loses its authority, so a queued local task fails and is never
+    /// dispatched, and a new send is refused with the fix.
     #[test]
     fn collaboration_needs_a_pinned_device_list() {
         local_test(async |root| {
@@ -5125,7 +5126,7 @@ principals = ["local"]
             let mut second = rig.message();
             second.text = "QUEUED_BEHIND_THE_FIRST".into();
             rig.publish(&second);
-            rig.bridge.host.set_refuse_r8(false);
+            rig.bridge.host.set_r8_refusal(None);
             rig.bridge.list_pinned_in_test = false;
             rig.until(|r| r.work(&second).status.state == WorkState::Failed)
                 .await;
@@ -5156,14 +5157,16 @@ principals = ["local"]
         });
     }
 
-    /// The gates read the list, not the r8 flag: a host with no list that
-    /// refuses r8 anyway still has no collaboration.
+    /// The gates read the list, not the session host's r8 refusal: a host
+    /// with no list whose refusal names one still has no collaboration.
     #[test]
     fn the_pinned_list_gate_ignores_the_r8_flag() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             rig.bridge.list_pinned_in_test = false;
-            rig.bridge.host.set_refuse_r8(true);
+            rig.bridge
+                .host
+                .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
             assert!(!rig.bridge.list_pinned());
             assert!(!rig.bridge.local_authorized());
             let error = rig
@@ -6927,8 +6930,10 @@ principals = ["browser:b"]
             let mut bridge =
                 HostBridge::open(&dir.path().join("runtime/journal"), None, Clock::default())
                     .unwrap();
-            // A host with a pinned device list (it refuses r8).
-            bridge.host.set_refuse_r8(true);
+            // A host with a pinned device list (it refuses r8 naming it).
+            bridge
+                .host
+                .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
             bridge.list_pinned_in_test = true;
             let identity = Identity {
                 account_id: "acct-local".into(),
@@ -6942,7 +6947,7 @@ principals = ["browser:b"]
             let attachment = bridge.local_attachment().to_string();
             assert!(!attachment.is_empty());
             assert_eq!(bridge.host.attachment_principal(&attachment), Some("local"));
-            bridge.sync_link(None, &mut cx);
+            bridge.sync_identity(None, &mut cx);
             assert_eq!(bridge.local_attachment(), attachment);
             let mut other = identity;
             other.host_trust_gen += 1;
@@ -6978,8 +6983,10 @@ principals = ["browser:b"]
             let mut bridge =
                 HostBridge::open(&dir.path().join("runtime/journal"), None, Clock::default())
                     .unwrap();
-            // A host with a pinned device list (it refuses r8).
-            bridge.host.set_refuse_r8(true);
+            // A host with a pinned device list (it refuses r8 naming it).
+            bridge
+                .host
+                .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
             bridge.list_pinned_in_test = true;
             let identity = Identity {
                 account_id: "acct-local".into(),

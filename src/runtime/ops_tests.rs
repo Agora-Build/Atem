@@ -879,8 +879,14 @@ fn pair_verify_runs_on_the_runtimes_link_and_sessions_stay_attached() {
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
         let mut frontend = rt.client().await;
         let session = rt.attached_session(&mut frontend).await;
-        // An unverified link gets no session attachment.
-        assert_eq!(peer.hello().await["op"], "error");
+        // No list yet: the link's r8 hello is refused, naming the missing pin.
+        let refused = peer.hello().await;
+        assert_eq!(refused["code"], "unsupported_version", "{refused}");
+        assert_eq!(
+            refused["detail"],
+            crate::session_protocol::host::R8_REFUSED_NO_PIN,
+            "{refused}"
+        );
 
         let (mut op, question, certificate, verifier) =
             verify_until_the_question(&rt, &mut peer, "acct-op").await;
@@ -3400,7 +3406,14 @@ fn a_rerun_is_confirmed_before_anything_moves() {
                     assert!(error.contains("Nothing changed"), "{answer:?}: {error}");
                 }
             }
-            peer.drain(Duration::from_millis(300)).await;
+            // The link is still served (its r8 hello refused, no list): what
+            // the rerun sent came before that answer.
+            let refused = peer.hello().await;
+            assert_eq!(
+                refused["detail"],
+                crate::session_protocol::host::R8_REFUSED_NO_PIN,
+                "{answer:?}: {refused}"
+            );
             assert!(
                 !peer.seen.iter().any(|m| m["type"] == "verifyCommit"),
                 "{answer:?}"
@@ -3502,6 +3515,13 @@ fn a_cancelled_or_failed_rerun_keeps_the_old_verification_and_no_list() {
                 verify_start_of(&profile),
                 crate::status::VerifyStart::Verify { rerun: true, .. }
             ));
+            // The link is still served: its r8 hello refused, no list.
+            let refused = peer.hello().await;
+            assert_eq!(
+                refused["detail"],
+                crate::session_protocol::host::R8_REFUSED_NO_PIN,
+                "refuse {refuse}: {refused}"
+            );
             rt.shutdown().await;
         });
     }

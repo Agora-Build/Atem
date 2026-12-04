@@ -1668,7 +1668,6 @@ impl Server {
             Some(LinkVia::Relay { label }) => (Some(Transport::Relay), Some(label.clone())),
             None => (None, None),
         };
-        let link = self.bridge.as_ref().map(HostBridge::link_status);
         let host_error = self
             .host_error
             .clone()
@@ -1688,10 +1687,12 @@ impl Server {
                     connected && matches!(app.astation_client.via(), Some(LinkVia::Local)),
                 )
             }),
-            attachment: link.as_ref().is_some_and(|l| l.attachment),
-            welcomed: link.as_ref().and_then(|l| l.welcomed.clone()),
-            refused: link.as_ref().and_then(|l| l.refused.clone()),
-            journal_halted: link.as_ref().is_some_and(|l| l.journal_halted),
+            // The link carries no session on any host (session-v1 "No r8
+            // admission"): no attachment, welcome or refused `hello` to report.
+            attachment: false,
+            welcomed: None,
+            refused: None,
+            journal_halted: self.bridge.as_ref().is_some_and(HostBridge::journal_halted),
             host_error,
             adopting: self.adopting,
             sessions: self.order.iter().map(|sid| self.summary(sid)).collect(),
@@ -1849,17 +1850,6 @@ impl Server {
                         && let Some(bridge) = self.bridge.as_mut()
                     {
                         bridge.check_list();
-                    }
-                    // A verification makes the link a verified pairing: the
-                    // host may attach it now.
-                    if ok
-                        && matches!(
-                            kind,
-                            super::protocol::OpKind::Pair | super::protocol::OpKind::PairVerify
-                        )
-                        && let Some(bridge) = self.bridge.as_mut()
-                    {
-                        bridge.reconsider();
                     }
                 }
             }

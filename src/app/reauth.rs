@@ -131,9 +131,9 @@ impl App {
     }
 
     /// The socket is open but no longer authenticated: offline, so the
-    /// session host fences this link's attachment (its leases stop renewing
-    /// and its streams and conversations end). The local agent PTY and
-    /// anything typed into it are left alone.
+    /// link's r9 channels end (their leases stop renewing and their streams
+    /// and conversations end; a routed link keeps them). The local agent PTY
+    /// and anything typed into it are left alone.
     pub(super) fn suspend_astation(&mut self) {
         self.astation_connected = false;
         self.rebuild_menu();
@@ -437,7 +437,7 @@ mod tests {
         peer.send.send(auth_required(ASTATION, &challenge)).unwrap();
 
         let proof = next_auth(&mut app, &mut peer).await;
-        // Offline: the session host fences this link's attachment.
+        // Offline: the link's r9 channels end.
         assert!(!app.astation_connected, "status bar must show Astation ✗");
         assert_eq!(app.astation_link_gen, link);
         assert_eq!(proof["session_id"], SESSION_ID);

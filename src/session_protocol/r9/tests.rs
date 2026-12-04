@@ -164,7 +164,8 @@ impl Rig {
         });
         let file_journal = FileJournal::open(&journal).unwrap();
         let mut rt = FakeRuntime::from_json_with(setup, HostConfig::default(), file_journal);
-        rt.host.set_refuse_r8(true);
+        rt.host
+            .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
         rt.set_now(now.mono);
         let mut fences = HostFences::new(&mut rt.host);
         let opened = MembershipHost::open(&profile.pairing, &journal, 1, &now.host, &mut fences)
@@ -970,6 +971,10 @@ fn an_r8_hello_is_refused_once_a_list_exists() {
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["data"]["code"], "unsupported_version");
     assert_eq!(sent[0]["data"]["revision"], 9);
+    assert_eq!(
+        sent[0]["data"]["detail"],
+        crate::session_protocol::host::R8_REFUSED
+    );
     assert_eq!(rig.rt.host.welcomed_attachments(), 0);
 }
 
