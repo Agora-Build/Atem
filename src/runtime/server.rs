@@ -1654,7 +1654,7 @@ impl Server {
         }
     }
 
-    /// What `status` reports: the link, the attachment, the journal, the
+    /// What `status` reports: the link, the device list pin, the journal, the
     /// sessions, the device list and the delegated clock.
     fn status(&self) -> super::protocol::RuntimeStatus {
         use super::protocol::{RuntimeStatus, Transport};
@@ -1687,11 +1687,7 @@ impl Server {
                     connected && matches!(app.astation_client.via(), Some(LinkVia::Local)),
                 )
             }),
-            // The link carries no session on any host (session-v1 "No r8
-            // admission"): no attachment, welcome or refused `hello` to report.
-            attachment: false,
-            welcomed: None,
-            refused: None,
+            list_pinned: self.bridge.as_ref().is_some_and(HostBridge::list_pinned),
             journal_halted: self.bridge.as_ref().is_some_and(HostBridge::journal_halted),
             host_error,
             adopting: self.adopting,

@@ -4169,6 +4169,41 @@ async fn status(client: &mut RuntimeClient) -> crate::runtime::protocol::Runtime
     .await
 }
 
+/// What the server's `status` reply carries about authorization: whether a
+/// device list is pinned (`list_pinned`, from the bridge) and whether the
+/// journal halted. No attachment, welcome or refusal is reported.
+#[test]
+fn the_status_reply_reports_the_pin_and_the_journal() {
+    local(async {
+        let mut rt = Runtime::start(true).await;
+        let mut client = rt.client().await;
+        let s = status(&mut client).await;
+        assert!(!s.list_pinned);
+        assert!(!s.journal_halted);
+        assert!(s.host_error.is_none());
+        rt.shutdown().await;
+
+        let mut rt = Runtime::start_prepared(true, |profile| {
+            let paths = crate::paths::ProfilePaths::in_dir(profile);
+            test_r9::pin_list(&paths, ACCOUNT, DEVICE, TRUST_GEN);
+        })
+        .await;
+        let mut client = rt.client().await;
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            let s = status(&mut client).await;
+            if s.list_pinned {
+                assert!(!s.journal_halted);
+                assert!(s.host_error.is_none());
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "list never pinned");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        rt.shutdown().await;
+    });
+}
+
 /// r9 §R9.3: a device list that can't be opened is a typed state (Task 7
 /// refuses r9 admission on it), distinct from "no device list", and leaves
 /// r8 alone (no `host_error`).
