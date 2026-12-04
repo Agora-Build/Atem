@@ -33,6 +33,8 @@ pub mod worker_protocol;
 mod ops_tests;
 #[cfg(test)]
 mod server_tests;
+#[cfg(test)]
+mod test_r9;
 
 use crate::daemon::{self, DaemonFiles};
 use anyhow::Result;

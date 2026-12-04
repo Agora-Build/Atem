@@ -20,9 +20,9 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 const ASTATION: &str = "astation-host-test";
-const ACCOUNT: &str = "acct-1";
-const DEVICE: &str = "device-1";
-const TRUST_GEN: u64 = 3;
+pub(in crate::runtime) const ACCOUNT: &str = "acct-1";
+pub(in crate::runtime) const DEVICE: &str = "device-1";
+pub(in crate::runtime) const TRUST_GEN: u64 = 3;
 /// The longest a "wait until" helper waits. A passing run never gets near it;
 /// a slow runner (the Intel macOS CI one takes ~340 s for ~45 s of tests) needs
 /// the slack, and a hung test still ends.
@@ -92,7 +92,7 @@ impl Drop for HookSweep {
 }
 
 /// `body` on a current-thread runtime with a `LocalSet` (the App stays on one task).
-fn local<F: std::future::Future>(body: F) -> F::Output {
+pub(in crate::runtime) fn local<F: std::future::Future>(body: F) -> F::Output {
     // Dropped after the runtime (and its workers).
     let _sweep = HookSweep;
     // Never the user's profile (src/test_profile.rs).
@@ -213,10 +213,10 @@ fn profile(dir: &Path, verified: bool) {
 }
 
 /// The Astation end of the link.
-struct Peer {
-    to_atem: mpsc::UnboundedSender<String>,
-    from_atem: mpsc::UnboundedReceiver<Value>,
-    seen: Vec<Value>,
+pub(in crate::runtime) struct Peer {
+    pub(in crate::runtime) to_atem: mpsc::UnboundedSender<String>,
+    pub(in crate::runtime) from_atem: mpsc::UnboundedReceiver<Value>,
+    pub(in crate::runtime) seen: Vec<Value>,
     attachment: String,
     /// The viewer: frames applied up to `view_at`.
     view: vt100::Parser,
@@ -365,19 +365,19 @@ fn is_terminal(v: &Value, op: &str) -> bool {
     v["type"] == "terminal" && v["data"]["op"] == op
 }
 
-struct Runtime {
-    dir: Rc<tempfile::TempDir>,
+pub(in crate::runtime) struct Runtime {
+    pub(in crate::runtime) dir: Rc<tempfile::TempDir>,
     socket: PathBuf,
     clock: Clock,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     server: tokio::task::JoinHandle<anyhow::Result<()>>,
-    peer: Peer,
+    pub(in crate::runtime) peer: Peer,
 }
 
 impl Runtime {
     /// A broker in a fresh dir, linked to a fake Astation; `verified`: the
     /// profile is verified with it.
-    async fn start(verified: bool) -> Self {
+    pub(in crate::runtime) async fn start(verified: bool) -> Self {
         let dir = Rc::new(short_dir());
         profile(&dir.path().join("profile"), verified);
         Self::start_in(dir, "rt.sock").await
@@ -472,7 +472,7 @@ impl Runtime {
         RuntimeClient::connect_at(&self.socket).await.unwrap()
     }
 
-    async fn shutdown(mut self) -> Rc<tempfile::TempDir> {
+    pub(in crate::runtime) async fn shutdown(mut self) -> Rc<tempfile::TempDir> {
         let _ = self.stop.take().unwrap().send(());
         tokio::time::timeout(WAIT, &mut self.server)
             .await

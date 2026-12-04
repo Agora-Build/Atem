@@ -5892,4 +5892,4 @@ pub fn refuse_all(app: &mut App) {
 
 #[cfg(test)]
 #[path = "host_bridge_tests.rs"]
-mod tests;
+pub(in crate::runtime) mod tests;
