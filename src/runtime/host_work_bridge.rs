@@ -3084,6 +3084,7 @@ mod local_tests {
             // A host with a pinned device list, which refuses r8: collaboration
             // runs nowhere else.
             bridge.host.set_refuse_r8(true);
+            bridge.list_pinned_in_test = true;
             let cwd = root.join("project");
             std::fs::create_dir_all(&cwd).unwrap();
             let fake = root.join("fake");
@@ -5125,6 +5126,7 @@ principals = ["local"]
             second.text = "QUEUED_BEHIND_THE_FIRST".into();
             rig.publish(&second);
             rig.bridge.host.set_refuse_r8(false);
+            rig.bridge.list_pinned_in_test = false;
             rig.until(|r| r.work(&second).status.state == WorkState::Failed)
                 .await;
             assert_eq!(
@@ -5150,6 +5152,33 @@ principals = ["local"]
                 !std::fs::read_to_string(rig.fake.join("input"))
                     .unwrap_or_default()
                     .contains("QUEUED_BEHIND_THE_FIRST")
+            );
+        });
+    }
+
+    /// The gates read the list, not the r8 flag: a host with no list that
+    /// refuses r8 anyway still has no collaboration.
+    #[test]
+    fn the_pinned_list_gate_ignores_the_r8_flag() {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            rig.bridge.list_pinned_in_test = false;
+            rig.bridge.host.set_refuse_r8(true);
+            assert!(!rig.bridge.list_pinned());
+            assert!(!rig.bridge.local_authorized());
+            let error = rig
+                .bridge
+                .collab_send(
+                    "atem-host",
+                    &rig.sid,
+                    send_request(&["tag:ok"]),
+                    &rig.sessions,
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "collaboration unavailable: collaboration needs a pinned device list: \
+                 run `atem pair verify`"
             );
         });
     }
@@ -6867,6 +6896,7 @@ principals = ["browser:b"]
                     .unwrap();
             // A host with a pinned device list (it refuses r8).
             bridge.host.set_refuse_r8(true);
+            bridge.list_pinned_in_test = true;
             let identity = Identity {
                 account_id: "acct-local".into(),
                 atem_device_id: "host-local".into(),
@@ -6917,6 +6947,7 @@ principals = ["browser:b"]
                     .unwrap();
             // A host with a pinned device list (it refuses r8).
             bridge.host.set_refuse_r8(true);
+            bridge.list_pinned_in_test = true;
             let identity = Identity {
                 account_id: "acct-local".into(),
                 atem_device_id: "host-local".into(),

@@ -720,6 +720,9 @@ pub struct HostBridge {
     membership: Option<MembershipHost>,
     /// Why the device list couldn't be opened (remote sessions disabled).
     membership_error: Option<String>,
+    /// Test rigs with no real list: stands in for a pinned one.
+    #[cfg(test)]
+    pub(super) list_pinned_in_test: bool,
     /// Fence effects of the device list's start, for the first pass.
     membership_effects: Vec<Effect>,
     /// The last `hello` refused for its revision (`atem status`): the
@@ -1064,6 +1067,8 @@ impl HostBridge {
             close_reason: None,
             membership,
             membership_error,
+            #[cfg(test)]
+            list_pinned_in_test: false,
             membership_effects,
             last_refusal: None,
         })
@@ -2666,6 +2671,15 @@ impl HostBridge {
         self.local.as_ref().map_or("", |(attachment, _)| attachment)
     }
 
+    /// A device list is pinned and usable to open (held or frozen counts).
+    pub(super) fn list_pinned(&self) -> bool {
+        #[cfg(test)]
+        if self.list_pinned_in_test {
+            return true;
+        }
+        self.membership.is_some() && self.membership_error.is_none()
+    }
+
     /// `local` still has the authority of a verified host: paired, a pinned
     /// device list (so r8 is refused) that is neither frozen nor faulted, a
     /// usable session journal.
@@ -2677,7 +2691,7 @@ impl HostBridge {
     /// The switches in `runtime.toml` are not part of it (`collab_paused`).
     pub(super) fn local_authorized(&self) -> bool {
         self.host.context().account_id != UNPAIRED
-            && self.host.refuses_r8()
+            && self.list_pinned()
             && !self.host.journal_halted()
             && self.membership_error.is_none()
             && self

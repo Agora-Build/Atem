@@ -1239,7 +1239,7 @@ impl HostBridge {
             missing.push("pair and verify this device with Astation (`atem pair`)".into());
         } else if let Some(error) = &self.membership_error {
             missing.push(format!("the device list is unusable ({error})"));
-        } else if !self.host.refuses_r8() {
+        } else if !self.list_pinned() {
             missing.push("collaboration needs a pinned device list: run `atem pair verify`".into());
         } else if let Some(m) = &self.membership {
             if m.is_frozen() {

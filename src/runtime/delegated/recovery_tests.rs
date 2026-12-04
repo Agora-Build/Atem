@@ -38,6 +38,7 @@ fn restart(
     let mut bridge =
         HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
     bridge.host.set_refuse_r8(true);
+    bridge.list_pinned_in_test = true;
     bridge.features = features;
     bridge.work.config = config;
     bridge.work.store = Some(Store::open(&root.join("runtime")).unwrap());
