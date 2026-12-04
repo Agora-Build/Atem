@@ -104,7 +104,7 @@ are in git history.
   `host.attachments`). r8's
   operations run unchanged inside the channel. Atem and Astation passed joint
   live tests before the release.
-- **v0.9.0 (2026-12-04, #128, PR #R8PR).** No r8 admission: every host refuses
+- **v0.9.0 (2026-12-04, #128, PR #221).** No r8 admission: every host refuses
   an r8 `hello` on the Astation link, so Atem serves remote sessions only over
   r9; a host without a pinned device list serves none until `atem pair
   verify` pins one. The clear `push_approval`/`push_resolved` relay messages

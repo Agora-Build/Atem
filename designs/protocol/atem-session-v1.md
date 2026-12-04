@@ -1771,7 +1771,7 @@ Mac is the genesis member using the same channel as every other client
 channel envelope of R9.7a). Its link stays for pairing,
 `cred unlock`, `credentialSync`, key grants and relay messages.
 
-**No r8 admission.** *Built in v0.9.0 (#128, PR #R8PR); the owner decided it
+**No r8 admission.** *Built in v0.9.0 (#128, PR #221); the owner decided it
 2026-11-08 and Astation agreed the timing on #128 (comment 7397698916,
 2026-12-04).* Atem serves remote sessions only over r9.
 

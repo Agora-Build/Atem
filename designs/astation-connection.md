@@ -114,7 +114,7 @@ Transport security:
 
 ## Remote sessions need r9
 
-Built in v0.9.0 (#128, PR #R8PR; owner decision 2026-11-08, Astation agreed the timing on #128, 2026-12-04). Atem serves remote sessions only over r9 (`atem-ch1`).
+Built in v0.9.0 (#128, PR #221; owner decision 2026-11-08, Astation agreed the timing on #128, 2026-12-04). Atem serves remote sessions only over r9 (`atem-ch1`).
 
 Before:
 
