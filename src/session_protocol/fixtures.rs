@@ -15,12 +15,16 @@
 //! admits no r8 `hello` (session-v1 "No r8 admission"), so the scenarios of
 //! that admission itself are reported as not run (`ADMISSION_NOT_RUN`), with
 //! the reasons the real-runtime runner gives (tests/runtime_fixtures_binary.rs).
+//! The client machines have no r8 revision admission either (an r9 client
+//! reads the channel's welcome, `atem_client::connect`): a client scenario's
+//! `hello` starts a new attachment, its `welcome` is that attachment's, and
+//! the client admission scenarios are not run too.
 //!
 //! Unknown actions, unknown assertion keys and unknown `setup` fields fail the
 //! scenario instead of being ignored.
 
-use super::client::{AdmissionClient, ChatClient, LeaseClient, LeaseRequest, RegistryClient};
-use super::revision::{self, CHAT_COVERAGE, CHAT_LOOKUP};
+use super::client::{ChatClient, LeaseClient, LeaseRequest, RegistryClient};
+use super::revision;
 use super::wire::{
     self, AlwaysRule, ApprovalCloseReason, ClientKind, DecodeError, Envelope, Op, Permission,
 };
@@ -313,10 +317,11 @@ pub struct Report {
     pub failed: Vec<(String, String)>,
 }
 
-/// The host scenarios of r8's link admission (a `hello` welcomed, refused or
-/// replacing an attachment), which the session host no longer has
-/// (session-v1 "No r8 admission"): reported as not run, with the reasons
-/// the real-runtime runner gives (tests/runtime_fixtures_binary.rs).
+/// The scenarios of r8's admission, which neither side has any more
+/// (session-v1 "No r8 admission"): the host's link admission (a `hello`
+/// welcomed, refused or replacing an attachment; the reasons the
+/// real-runtime runner gives, tests/runtime_fixtures_binary.rs) and the
+/// client's (the retired `AdmissionClient`). Reported as not run.
 pub const ADMISSION_NOT_RUN: &[(&str, &str)] = &[
     (
         "r8-hello-without-revision-8-is-refused-before-any-attachment",
@@ -325,6 +330,14 @@ pub const ADMISSION_NOT_RUN: &[(&str, &str)] = &[
     (
         "second-hello-replaces-the-attachment",
         "r8 replaces an attachment with a second hello; r9 opens a new channel",
+    ),
+    (
+        "r8-client-refuses-a-host-without-revision-8",
+        "r8 client admission is retired; an r9 client checks the channel's revision 9 welcome (atem_client::connect)",
+    ),
+    (
+        "r8-client-enables-only-advertised-features",
+        "r8 client admission is retired; an r9 client reads the channel welcome's features (atem_client::connect)",
     ),
 ];
 
@@ -497,11 +510,12 @@ struct ClientMachines {
     lists_requested: u64,
     authorization_deadline: Option<u64>,
     attachment_gen: String,
-    /// r8 revision admission. A client scenario starts welcomed (with this
-    /// host's features) unless it sends `hello`, which starts a handshake.
-    admission: AdmissionClient,
-    /// Messages the client machines sent on their own (`client_try`s they
-    /// allowed, chat resyncs) since the last `sent` check.
+    /// The features of the attachment's welcome: a client scenario starts
+    /// welcomed with this host's (`revision::FEATURES`); each `welcome`
+    /// delivered names its own.
+    features: Vec<String>,
+    /// Messages the client machines sent on their own (chat resyncs) since
+    /// the last `sent` check.
     sent: Vec<Value>,
     /// r8 chat conversations (`client_open_chat`).
     chat: ChatClient,
@@ -521,10 +535,6 @@ struct Runner {
     /// r8 `drop`: the next matching host message is lost in transit.
     drops: Vec<(String, String)>,
     clients: HashMap<String, ClientMachines>,
-}
-
-fn env_of(msg: &wire::SessionMessage) -> Envelope {
-    Envelope::Session(msg.clone())
 }
 
 /// Decodes `msg` strictly, as the receiving side would.
@@ -601,7 +611,7 @@ impl Runner {
                         lists_requested: 0,
                         authorization_deadline: None,
                         attachment_gen: c.attachment_gen.clone(),
-                        admission: AdmissionClient::admitted(revision::FEATURES),
+                        features: revision::FEATURES.iter().map(|f| f.to_string()).collect(),
                         sent: Vec::new(),
                         chat: ChatClient::default(),
                     };
@@ -665,7 +675,6 @@ impl Runner {
             ("hold", &[]),
             ("deliver", &[]),
             ("deliver_to_client", &["json"]),
-            ("client_try", &["json", "refused"]),
             ("disconnect", &[]),
             ("resume", &["attachment_gen"]),
             ("reconnect", &["attachment_gen"]),
@@ -769,11 +778,6 @@ impl Runner {
                 self.client_deliver(&client, take(&step, "json")?)
             }
             ("assert_client", Side::Client) => self.assert_client(arg),
-            ("client_try", Side::Client) => {
-                let client = self.client(arg)?.to_string();
-                let refused = as_str(take(&step, "refused")?, "refused")?;
-                self.client_try(&client, take(&step, "json")?, refused)
-            }
             ("expect", Side::Host) => {
                 let client = self.client(arg)?.to_string();
                 let empty = Value::Object(Map::new());
@@ -871,7 +875,7 @@ impl Runner {
                 let conversation = as_str(take(&step, "conversation")?, "conversation")?;
                 let session = as_str(take(&step, "session_id")?, "session_id")?;
                 let m = self.clients.get_mut(&client).unwrap();
-                if !m.admission.enabled(revision::CHAT_HISTORY_END) {
+                if !m.features.iter().any(|f| f == revision::CHAT_HISTORY_END) {
                     return Err("the client can't open a chat without chat.history_end".into());
                 }
                 m.chat.open(conversation, session);
@@ -880,7 +884,7 @@ impl Runner {
             (_, Side::Host)
                 if !matches!(
                     *action,
-                    "deliver_to_client" | "assert_client" | "client_try" | "client_open_chat"
+                    "deliver_to_client" | "assert_client" | "client_open_chat"
                 ) =>
             {
                 let event = self.event(action, arg, &step)?;
@@ -1302,16 +1306,9 @@ impl Runner {
         };
         let now = self.now;
         let m = self.clients.get_mut(client).unwrap();
-        if let Op::Hello { revision, .. } = &msg.op
-            && *revision != Some(revision::REVISION)
-        {
-            return Err("an r8 client's hello carries revision 8".into());
-        }
-        // A `hello` starts a new handshake inside `check_send`.
-        m.admission
-            .check_send(&env_of(&msg))
-            .map_err(|e| format!("client refused to send: {e}"))?;
         if matches!(msg.op, Op::Hello { .. }) {
+            // A new attachment's handshake (on r9, a fresh channel's): the
+            // machines go on at its `welcome`.
             return Ok(());
         }
         let (kind, binding) = match &msg.op {
@@ -1357,9 +1354,7 @@ impl Runner {
             Envelope::Session(msg) => msg,
             Envelope::Family(f) if f.family == "agentChat" => {
                 let m = self.clients.get_mut(client).unwrap();
-                if m.admission.applies()
-                    && let Some(answer) = m.chat.on_message(f.data.as_ref().unwrap_or(&Value::Null))
-                {
+                if let Some(answer) = m.chat.on_message(f.data.as_ref().unwrap_or(&Value::Null)) {
                     m.sent.push(answer);
                 }
                 return Ok(());
@@ -1368,18 +1363,6 @@ impl Runner {
         };
         let now = self.now;
         let m = self.clients.get_mut(client).unwrap();
-        if let Op::Welcome {
-            revision, features, ..
-        } = &msg.op
-            && !m.admission.on_welcome(*revision, features.as_deref())
-        {
-            // An older host (or one already refused): nothing is applied.
-            return Ok(());
-        }
-        if !m.admission.applies() {
-            // Refused or not welcomed: the client applies nothing.
-            return Ok(());
-        }
         match &msg.op {
             Op::Lease { .. } | Op::LeaseReleased {} | Op::Error { .. } | Op::Receipt(_) => {
                 // Routed by `re`; a reply nobody is waiting for is dropped (rule 1).
@@ -1423,11 +1406,13 @@ impl Runner {
             Op::Welcome {
                 authorization_ms_left,
                 attachment_gen,
+                features,
                 ..
             } => {
                 // A new attachment: its registry `seq` starts over, and it
                 // holds no lease; replies to requests sent on the old one are
                 // never applied (r8 §F rule (a)).
+                m.features = features.clone().unwrap_or_default();
                 m.registry.new_attachment();
                 if *attachment_gen != m.attachment_gen {
                     m.attachment_gen = attachment_gen.clone();
@@ -1499,14 +1484,6 @@ impl Runner {
                 "runtime_epoch" => m.registry.runtime_epoch().map_or(Value::Null, Value::from),
                 "seq" => m.registry.seq().map_or(Value::Null, Value::from),
                 "sent_list" => Value::Bool(m.lists_requested > 0),
-                "admitted" => Value::Bool(m.admission.is_admitted()),
-                "revision" => m.admission.revision().map_or(Value::Null, Value::from),
-                "features_enabled" => Value::from(m.admission.features_enabled().to_vec()),
-                "lookup_enabled" => Value::Bool(m.admission.enabled(CHAT_LOOKUP)),
-                "coverage_enabled" => Value::Bool(m.admission.enabled(CHAT_COVERAGE)),
-                // Chat needs an admitted attachment (per-session chat-v1
-                // comes from the descriptor's capabilities).
-                "chat_enabled" => Value::Bool(m.admission.is_admitted()),
                 "sent" => Value::from(m.sent.clone()),
                 "chat_loaded" => Value::Bool(m.chat.only().is_some_and(|c| c.loaded)),
                 "chat_truncated" => Value::Bool(m.chat.only().is_some_and(|c| c.truncated)),
@@ -1526,22 +1503,6 @@ impl Runner {
         }
         Ok(())
     }
-
-    /// The client is asked to send `json` and must refuse it locally with
-    /// exactly `refused` (nothing is sent).
-    fn client_try(&mut self, client: &str, json: &Value, refused: &str) -> Result<(), String> {
-        let env =
-            decode_value(json).map_err(|e| format!("client request does not decode: {e:?}"))?;
-        let m = self.clients.get_mut(client).unwrap();
-        match m.admission.check_send(&env) {
-            Err(reason) if reason == refused => Ok(()),
-            Err(reason) => Err(format!("refused with {reason:?}, expected {refused:?}")),
-            Ok(()) => {
-                m.sent.push(wire::to_value(&env));
-                Err(format!("the client sent it; expected refusal {refused:?}"))
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1551,7 +1512,7 @@ mod tests {
 
     /// The scenarios this runner runs now: every r7.x one, and the `r8-*`
     /// ones whose host work is implemented (`revision::R8_FIXTURE_NEEDS`),
-    /// but those of r8's link admission (`ADMISSION_NOT_RUN`).
+    /// but those of r8's admission (`ADMISSION_NOT_RUN`).
     fn scenario_files() -> Vec<(String, Value)> {
         scenario_paths(&fixtures_dir())
             .into_iter()
@@ -1568,8 +1529,7 @@ mod tests {
             .collect()
     }
 
-    /// The reason `name` isn't run, when it is a scenario of r8's link
-    /// admission.
+    /// The reason `name` isn't run, when it is a scenario of r8's admission.
     fn admission_reason(name: &str) -> Option<&'static str> {
         ADMISSION_NOT_RUN
             .iter()
@@ -1642,8 +1602,8 @@ mod tests {
             .collect();
         assert_eq!(r8_not_run, waiting);
         for name in [
-            "r8-client-refuses-a-host-without-revision-8",
-            "r8-client-enables-only-advertised-features",
+            "r8-client-shows-truncation-and-resyncs-only-on-a-sequence-gap",
+            "r8-client-delayed-send-reply-never-restores-control",
         ] {
             assert!(report.passed.iter().any(|p| p == name), "{name} passes");
         }
@@ -1791,44 +1751,16 @@ mod tests {
             mutate_assert(&mut f, key, &from, to);
             assert!(run_scenario(&f, None).is_err(), "{key}");
         }
-        let refuses = "r8-client-refuses-a-host-without-revision-8";
-        let mut f = fixture(refuses);
-        mutate_assert(&mut f, "admitted", &json!(false), json!(true));
-        assert!(run_scenario(&f, None).is_err());
-        let mut f = fixture(refuses);
-        mutate_assert(&mut f, "registry", &json!([]), json!(["ses-aaaaaaaaaaaa"]));
-        assert!(run_scenario(&f, None).is_err());
-        // An older host's welcome followed by a correct one stays refused.
-        let mut f = fixture(refuses);
-        f["steps"][5]["json"]["data"]["revision"] = json!(8);
-        assert!(run_scenario(&f, None).is_ok());
-
-        let enables = "r8-client-enables-only-advertised-features";
-        let mut f = fixture(enables);
-        mutate_assert(&mut f, "lookup_enabled", &json!(false), json!(true));
-        assert!(run_scenario(&f, None).is_err());
-        let mut f = fixture(enables);
-        let try_step = f["steps"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|s| s.get("client_try").is_some())
-            .unwrap();
-        try_step["refused"] = json!("feature chat.history not advertised");
-        assert!(run_scenario(&f, None).is_err());
-        // Advertised, the lookup is sent, not refused.
-        let mut f = fixture(enables);
-        f["steps"][1]["json"]["data"]["features"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!("chat.lookup"));
-        f["steps"][2]["assert_client"]["features_enabled"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!("chat.lookup"));
-        f["steps"][2]["assert_client"]["lookup_enabled"] = json!(true);
-        let err = run_scenario(&f, None).unwrap_err();
-        assert!(err.contains("the client sent it"), "{err}");
+        let delayed = "r8-client-delayed-send-reply-never-restores-control";
+        assert_eq!(run_scenario(&fixture(delayed), None), Ok(Outcome::Passed));
+        for (key, from, to) in [
+            ("deadline_ms", json!(35000), json!(35001)),
+            ("controls", json!(false), json!(true)),
+        ] {
+            let mut f = fixture(delayed);
+            mutate_assert(&mut f, key, &from, to);
+            assert!(run_scenario(&f, None).is_err(), "{key}");
+        }
     }
 
     fn fake_runtime(setup: &Setup) -> Result<Box<dyn HostUnderTest>, String> {

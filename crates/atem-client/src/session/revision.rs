@@ -19,8 +19,7 @@ pub const APPROVAL_CARD_REASON: &str = "approval.card_reason";
 pub const CHAT_SEND_ACQUIRE: &str = "chat.send_acquire";
 pub const APPROVAL_LEASE_FREE: &str = "approval.lease_free";
 
-/// Every feature the r8 contract names (§A). A client enables only these,
-/// and only when the host advertised them; other names are ignored.
+/// Every feature the r8 contract names (§A).
 pub const KNOWN_FEATURES: &[&str] = &[
     CHAT_HISTORY_END,
     CHAT_HISTORY,
