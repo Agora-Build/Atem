@@ -415,6 +415,13 @@ fn held_frozen_and_failed_lists_refuse_r9_and_say_so() {
     );
     let status = rig.status();
     assert!(status.contains("Device list:    failed ("), "{status}");
+    // No missing pin: the list is there and failed to open.
+    assert!(
+        status.contains(
+            "Authorization:  not authorized (the device list failed to open; see Device list)"
+        ),
+        "{status}"
+    );
     let (list, _, _) = rig.sandbox.atem(&["agent", "list"]);
     assert!(list.contains("Device list: failed"), "{list}");
     drop(router);
@@ -541,10 +548,15 @@ fn a_pending_recovery_shows_in_the_welcome_and_atem_status() {
 }
 
 /// A device list pinned while the runtime runs is picked up: before it,
-/// r9 is refused (`stale_target`: nothing pinned) and r8 still welcomes the
-/// link; after it, the phone is admitted and the link's r8 hello refused.
+/// r9 is refused (`stale_target`: nothing pinned) and the link's r8 hello
+/// too, naming the missing pin (every host refuses r8; runtime.log said so
+/// at the start); after it, the phone is admitted and the link's r8 hello
+/// refused naming the list.
 #[test]
 fn a_pin_while_the_runtime_runs_is_picked_up() {
+    const NO_PIN: &str =
+        "no device list pinned: Atem serves remote sessions only over r9 (run atem pair verify)";
+    const NO_PIN_LINE: &str = "atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair verify)";
     let mut rig = Rig::new(false, |_| {});
     rig.start();
     let mut router = Router::new(&rig.astation);
@@ -560,7 +572,12 @@ fn a_pin_while_the_runtime_runs_is_picked_up() {
             "id": "aaaaaaaa-0000-4000-8000-0000000000b1", "revision": 8}})
         .to_string(),
     );
-    assert_eq!(session_reply(&mut router)["data"]["op"], "welcome");
+    let refused = session_reply(&mut router);
+    assert_eq!(refused["data"]["code"], "unsupported_version", "{refused}");
+    assert_eq!(refused["data"]["revision"], 9, "{refused}");
+    assert_eq!(refused["data"]["detail"], NO_PIN, "{refused}");
+    let log = rig.runtime_log();
+    assert_eq!(log.matches(NO_PIN_LINE).count(), 1, "{log}");
     write_pin(&rig.sandbox.config(), &rig.log, HOST, 1, &rig.host_seed);
     // The very first connect after the pin is served: the pin is seen
     // before the envelopes of that pass, which are never dropped. (Spaced
@@ -592,6 +609,11 @@ fn a_pin_while_the_runtime_runs_is_picked_up() {
         }
     };
     assert_eq!(refused["data"]["code"], "unsupported_version", "{refused}");
+    assert_eq!(
+        refused["data"]["detail"],
+        "this host has a device list: connect with atem-session revision 9",
+        "{refused}"
+    );
     // A re-pin (another list, same host and generation) ends the live
     // channel: the router gets its close.
     let mut other = TestLog::genesis(ACCOUNT, &secret("another astation"));

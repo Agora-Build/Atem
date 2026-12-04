@@ -317,12 +317,11 @@ approval requests. Notification delivery and lease ownership are independent:
 
 1. Every approval opens a card for all devices with `control` — no lease needed
    to receive it.
-2. Atem asks the relay (over its authenticated link) to push it: on an r8
-   host `push_approval{approval_id, atem_device_id, session_id, tool, summary,
-   expires_at}`; on a host with a device list a host-signed `push_hint` per
+2. Atem asks the relay (over its authenticated link) to push it: a
+   host-signed `push_hint` per
    member with `control`, tool and summary HPKE-sealed to its `enc_key`
-   (§R9.9). **Planned (owner decision 2026-11-08), not implemented:** the r8
-   form goes with r8 hosts. The relay delivers via **APNs (iOS) / FCM (Android)** to every
+   (§R9.9). The clear r8 form (`push_approval`) was removed in v0.9.0
+   (#128). The relay delivers via **APNs (iOS) / FCM (Android)** to every
    device on the account with `control`, online or not. Astation owns the push
    credentials, device token registration and the notification UI.
 3. The notification shows "Claude on Genie wants to run `npm test`" (tool +
@@ -332,8 +331,7 @@ approval requests. Notification delivery and lease ownership are independent:
    receives the pending approval; Allow once / Always allow (Claude) / Deny.
 5. The answer needs `control` and the exact pending request, never the lease
    (r8 §G): it doesn't take, renew or move the lease, and `acquire` is refused.
-6. Answered elsewhere, expired or closed → `push_resolved{approval_id}` (r9: a
-   resolved `push_hint`) replaces
+6. Answered elsewhere, expired or closed → a resolved `push_hint` replaces
    the notification everywhere (collapse-id / FCM tag = approval_id); a late tap
    says "already answered".
 7. Hook waits: Claude 600 s (dialog stays visible; first answer wins), Codex

@@ -1165,8 +1165,8 @@ mod tests {
     /// M1: one challenge at a time on a relay link (a second is ignored
     /// while its proof has no verdict: the fresh challenge's rule,
     /// `a_relay_proof_unanswered_for_35_s_answers_a_fresh_challenge_30_s_later`),
-    /// and no first one once Astation authenticated the link; M2: an r8 host
-    /// (no list, no proof) ignores an unsolicited refusal.
+    /// and no first one once Astation authenticated the link; M2: a host
+    /// with no device list (no proof) ignores an unsolicited refusal.
     #[test]
     fn one_challenge_at_a_time_and_no_verdict_without_a_proof() {
         let mut log = TestLog::genesis("acct-1", &secret("route astation"));
@@ -1179,15 +1179,15 @@ mod tests {
         let mut authed = LinkRoute::new(ready(&log), ROOM, "atem-x");
         authed.authenticated_flag().store(true, Ordering::SeqCst);
         assert_eq!(authed.answer(&challenge()), None);
-        // An r8 host: no list, so no proof; a refusal is not its verdict.
+        // A host with no device list: no proof; a refusal is not its verdict.
         let off = new_handle();
         set(&off, RouteState::Off("no device list"));
-        let mut r8 = LinkRoute::new(off, ROOM, "atem-x");
-        assert_eq!(r8.answer(&challenge()), None);
+        let mut unlisted = LinkRoute::new(off, ROOM, "atem-x");
+        assert_eq!(unlisted.answer(&challenge()), None);
         let refused = RelayReply::refused(&HostRouteRefusal::UnknownHost)
             .to_json()
             .to_string();
-        assert_eq!(r8.on_reply(&refused), None);
+        assert_eq!(unlisted.on_reply(&refused), None);
     }
 
     /// The delegated host-work design III.5 (Atem's proposal, #120
@@ -2307,7 +2307,7 @@ mod tests {
         let (fresh, text) = challenge_for(ROOM);
         let answer = link.answer_at(&text, at(66_000)).expect("reconciled");
         assert!(relay_verified(&log, &answer, &fresh.nonce).is_ok());
-        // No device list (an r8 host): nothing, ever.
+        // A host with no device list: nothing, ever.
         let off = new_handle();
         set(&off, RouteState::Off("no device list"));
         let mut r8 = LinkRoute::new(off, ROOM, "atem-x");

@@ -103,16 +103,16 @@ which sets the revoked keys aside, then `atem pair`). `atem status` reads
 local files and asks an already running cred agent and `atem runtime` (each
 within half a second; it never starts either, never writes and never uses the
 network). From the runtime it shows the session authorization
-(`authorized (r8, since 18:25, 23 h left)`, `not authorized (…)`, `refused
-(Astation sent revision 7; needs r8)`, `paused (journal halted; …)`), the
+(`r9 only (each client's channel is authorized by the device list)`,
+`not authorized (no device list pinned; Atem serves remote sessions only over
+r9: run atem pair verify)`, `not authorized (the device list failed to open;
+see Device list)`, `paused (journal halted; …)`), the
 Astation link (`connected via relay (<relay> as <atem id>)`, `connected
 locally`, `not connected (retrying)`) and the local agents (`2 running
 (claude ready, codex working)`); without a runtime all three say `no runtime
-running`. **Planned (owner decision 2026-11-08), not implemented:** Atem
-serves remote sessions only over r9, so a pairing verified before device lists
-were pinned serves none until the device list is pinned (`atem pair verify`
-pins it today), and `Authorization` will say `not authorized (no device list
-pinned; …)`.
+running`. Atem serves remote sessions only over r9 (r8 admission was removed in
+v0.9.0, #128), so a pairing verified before device lists were pinned
+serves none until `atem pair verify` pins one.
 
 ### Device keys (`atem cred`)
 
@@ -257,12 +257,10 @@ Every remote request names the exact session. On a verified host,
 Astation, your phone and approved services reach it over end-to-end
 encrypted channels checked against your account's signed device list. Keep
 Atem and Astation up to date together: an older Astation is refused until
-it is updated. A host verified before device lists were pinned still accepts
-the old session protocol (r8) from its Astation link, which is not end to end
-and does not authenticate Astation to Atem. **Planned (owner decision
-2026-11-08), not implemented:** no host serves r8; such a host serves no
-remote client until `atem pair verify` pins a device list (which it does
-today).
+it is updated. No host accepts the old
+session protocol (r8) on its Astation link any more (removed in v0.9.0,
+#128); a host verified before device lists were pinned serves no remote
+client until `atem pair verify` pins a device list.
 
 Atem's own keys start with a prefix, Ctrl+] by default. Press it, then:
 
@@ -394,11 +392,10 @@ device list (devices, services, and browser grants your devices issue) reach
 your agents, and locally only your own user's processes; each request is bound
 to its sender and checked against the sender's current permission when it is
 accepted and again before it runs; host work travels only in end-to-end
-encrypted r9 channels the Station can't read or alter. That holds on hosts with
-a pinned device list. A host verified by an earlier build that never pinned one
-still serves r8 sessions to the paired Astation over a link that is neither end
-to end nor authenticated at Atem's end; agent collaboration refuses to run
-there until `atem pair verify` pins a list. In every prompt Atem builds
+encrypted r9 channels the Station can't read or alter. A host with no pinned
+device list serves no remote client at all (r8 admission was removed in v0.9.0,
+#128); agent collaboration refuses to run there until `atem pair
+verify` pins a list. In every prompt Atem builds
 around a sender's text, each of Atem's own lines starts with a tag drawn at
 random for that prompt once the sender's text is fixed, and the sender's text
 sits in counted blocks. The tag is the guarantee: a line without it, or

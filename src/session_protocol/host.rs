@@ -1,6 +1,8 @@
-//! The host authority for atem-session v1 (contract r8, compatibility
-//! mode): revision admission (r8 §A: only `hello{revision: 8}` is
-//! welcomed, `welcome` names the revision and `revision::FEATURES`; ops of
+//! The host authority for atem-session v1 (contract r8, the inner protocol
+//! of r9's channels): revision admission (r8 §A: only `hello{revision: 8}`
+//! is welcomed, `welcome` names the revision and `revision::FEATURES`, and
+//! only where no r8 refusal is set: the runtime refuses every r8 `hello`,
+//! `set_r8_refusal`, and welcomes r9 channels with `welcome_r9`; ops of
 //! unadvertised features and the forms r8 removed are `unsupported_version`),
 //! attachments and hello/welcome (§3), the session registry with a
 //! per-attachment `seq` (§4), control leases with input-epoch fencing (§5),
@@ -192,6 +194,10 @@ pub const DETAIL_REPAIR: &str = "host counters exhausted; pair again";
 pub const DETAIL_TURN_DONE: &str = "done";
 /// An r8 `hello` on a host with a device list (r9 "No compatibility").
 pub const R8_REFUSED: &str = "this host has a device list: connect with atem-session revision 9";
+/// An r8 `hello` on a host with no device list (session-v1 "No r8
+/// admission"): no remote client is served until one is pinned.
+pub const R8_REFUSED_NO_PIN: &str =
+    "no device list pinned: Atem serves remote sessions only over r9 (run atem pair verify)";
 pub const DETAIL_TURN_INTERRUPTED: &str = "interrupted";
 /// A `host-work` request its start check refused, or host-work withdrew
 /// (session-v1 R9.14 items 3, 4): `rejected` before any effect.
@@ -298,9 +304,9 @@ pub enum Effect {
         attachment: String,
     },
     /// A second `hello` on the welcomed attachment `old` fenced it and
-    /// replaced it with `new` on the same transport (compatibility mode,
-    /// r7.1): route that transport's messages to `new` from now on. Comes
-    /// before anything sent to `new`.
+    /// replaced it with `new` on the same transport (r7.1; only where r8
+    /// `hello`s are welcomed, never in the runtime): route that transport's
+    /// messages to `new` from now on. Comes before anything sent to `new`.
     Replaced {
         old: String,
         new: String,
@@ -891,10 +897,12 @@ pub struct SessionHost<J: Journal> {
     /// How the request being refused is answered beyond its code.
     refused: Refused,
     out: Vec<Effect>,
-    /// r9 (§R9.7a 7, "No compatibility"): a device list exists, so an r8
-    /// `hello` is refused (`unsupported_version`, `revision: 9`) and no
-    /// attachment is welcomed outside the channel.
-    refuse_r8: bool,
+    /// An r8 `hello` is refused (`unsupported_version`, `revision: 9`) with
+    /// this detail, and nothing is welcomed outside the channel: the
+    /// runtime refuses every one (session-v1 "No r8 admission"; r9 §R9.7a
+    /// 7, "No compatibility"). `None`, the default: welcomed as r8 §A says
+    /// (the in-process harnesses).
+    r8_refusal: Option<&'static str>,
     /// The provenance of the `host-work` submit being admitted
     /// (`submit_host_work`, session-v1 R9.14 item 2), recorded with its
     /// `accepted`; `None` for every other request.
@@ -974,7 +982,7 @@ impl<J: Journal> SessionHost<J> {
             waiting: BTreeSet::new(),
             refused: Refused::default(),
             out: Vec::new(),
-            refuse_r8: false,
+            r8_refusal: None,
             admitting: None,
             start_check: None,
             listed: HashMap::new(),
@@ -2849,8 +2857,12 @@ impl<J: Journal> SessionHost<J> {
             return self.take();
         }
         match msg {
-            // Removed ops (§0) and invalid representations: no effect.
-            Err(e) if e.hello => self.refuse_hello(attachment, e.id),
+            // Removed ops (§0) and invalid representations: no effect. A
+            // `hello` that doesn't decode is refused as any `hello` is.
+            Err(e) if e.hello => match self.r8_refusal {
+                Some(detail) => self.refuse_r8_hello(attachment, e.id, detail),
+                None => self.refuse_hello(attachment, e.id),
+            },
             Err(e) => self.error(attachment, e.id, e.code, None),
             Ok(Envelope::Session(m)) => self.on_session(attachment, m),
             Ok(Envelope::Family(f)) => self.on_family(attachment, f),
@@ -3136,9 +3148,10 @@ impl<J: Journal> SessionHost<J> {
         self.send(att, re, op);
     }
 
-    /// r8 §A: a `hello` without `revision: 8` (absent, another number or not
-    /// an integer) gets `unsupported_version` naming the host's revision,
-    /// and nothing else happens: no attachment is welcomed or replaced.
+    /// r8 §A, where no r8 refusal is set (the in-process harnesses): a
+    /// `hello` without `revision: 8` (absent, another number or not an
+    /// integer) gets `unsupported_version` naming the host's revision, and
+    /// nothing else happens: no attachment is welcomed or replaced.
     fn refuse_hello(&mut self, attachment: &str, re: Option<String>) {
         let op = Op::Error {
             code: ErrorCode::UnsupportedVersion,
@@ -3149,27 +3162,26 @@ impl<J: Journal> SessionHost<J> {
         self.send(attachment, re, op);
     }
 
-    /// r9 "No compatibility": once a device list exists, an r8 `hello` (any
-    /// revision) is `unsupported_version` naming revision 9, and nothing
-    /// else happens: r9 clients come through `atem-ch1` (§R9.7a).
-    fn refuse_r8_hello(&mut self, attachment: &str, re: Option<String>) {
+    /// An r8 `hello` (any revision, or one that doesn't decode) on a host
+    /// that refuses them is `unsupported_version` naming revision 9, with
+    /// `detail` (why), and nothing else happens: r9 clients come through
+    /// `atem-ch1` (§R9.7a).
+    fn refuse_r8_hello(&mut self, attachment: &str, re: Option<String>, detail: &str) {
         let op = Op::Error {
             code: ErrorCode::UnsupportedVersion,
-            detail: Some(R8_REFUSED.to_string()),
+            detail: Some(detail.to_string()),
             revision: Some(atem_client::session::r9::REVISION),
             controller: None,
         };
         self.send(attachment, re, op);
     }
 
-    /// r9: refuse (true) or allow r8 admission (a device list appeared or
-    /// went away while the runtime runs).
-    pub fn set_refuse_r8(&mut self, refuse: bool) {
-        self.refuse_r8 = refuse;
-    }
-
-    pub fn refuses_r8(&self) -> bool {
-        self.refuse_r8
+    /// Refuses every r8 `hello` (one that doesn't decode included) with
+    /// `detail` ([`R8_REFUSED`] on a host with a device list,
+    /// [`R8_REFUSED_NO_PIN`] without one), or (`None`) welcomes them as r8
+    /// §A says: the in-process harnesses only.
+    pub fn set_r8_refusal(&mut self, detail: Option<&'static str>) {
+        self.r8_refusal = detail;
     }
 
     /// r9 (§R9.8): welcomes the connected attachment `att` admitted through
@@ -3241,8 +3253,9 @@ impl<J: Journal> SessionHost<J> {
             Op::Hello { .. } if is_host_work(&self.attachments[att].principal) => {
                 Err(ErrorCode::Unauthorized)
             }
-            Op::Hello { .. } if self.refuse_r8 => {
-                self.refuse_r8_hello(att, re);
+            Op::Hello { .. } if self.r8_refusal.is_some() => {
+                let detail = self.r8_refusal.unwrap_or_default();
+                self.refuse_r8_hello(att, re, detail);
                 return;
             }
             Op::Hello { revision, .. } if revision != Some(REVISION) => {

@@ -1,23 +1,23 @@
-//! The session host inside `atem runtime` (designs/protocol/atem-session-v1.md,
-//! compatibility mode): the broker owns `SessionHost` over a `FileJournal`
+//! The session host inside `atem runtime` (designs/protocol/atem-session-v1.md
+//! and its r9 appendix): the broker owns `SessionHost` over a `FileJournal`
 //! and performs its effects on the workers.
 //!
-//! Attachment: the App's authenticated Astation link (direct or relay; the
-//! App holds one at a time) is one attachment, created when the link becomes
-//! authenticated (`App::astation_link_gen` counts those) and fenced when it
-//! drops or Astation re-authenticates it. A second `hello` on the link (a
-//! client reset, e.g. after sleep) replaces it: the host fences the old
-//! attachment and the link's messages go to the new one (`Effect::Replaced`;
-//! r7.1). Each `hello`'s outcome is one line in runtime.log. Only the Astation this profile is
-//! paired with (the pairing binding the link captured) and verified with
-//! (`cred/state.json`) gets one, with `view` and `control`; any
-//! other link — unpaired, unverified, or another Astation — gets no
-//! attachment at all, so its session-family messages are answered
-//! `unauthorized`. `welcome` names the verified account (`data_account`), this
-//! device's id from its verification, and the host trust generation from
+//! Attachments: remote clients reach the host only through r9 `atem-ch1`
+//! channels on the App's link (`R9Host`, one attachment per channel), plus
+//! the runtime's internal ones (`local`, `host-work`). The authenticated
+//! Astation link itself (direct or relay; the App holds one at a time)
+//! carries no session (session-v1 "No r8 admission"): every r8 `hello` on
+//! it is refused `unsupported_version`, `revision: 9`, naming why (a device
+//! list, or none pinned), and every other session-family message
+//! `unsupported_version`, each with one runtime.log line (`receive`). The
+//! link's verified pairing still names the host's identity
+//! (`sync_identity`): the verified account (`data_account`), this device's
+//! id from its verification, and the host trust generation from
 //! `pairing/trust_gen`; a new identity (a pairing verified after the broker
 //! started) restarts the host over the same journal with a new runtime
-//! generation and epoch.
+//! generation and epoch. runtime.log says once at the start, and again when
+//! a pinned list goes away, that a host with no device list serves no
+//! remote session.
 //!
 //! Writes: every byte the host lets through reaches the worker tagged with
 //! the worker's current input epoch. When the host's input epoch for a
@@ -34,15 +34,14 @@
 //! accepted it (`ChatSession::submit`); its receipt completes when the chat
 //! reports that turn's end. An interrupt writes Esc and completes when a turn
 //! ends (or at once when none runs). A stop stops the agent; its exit
-//! completes it. Duplicate session messages (same `id`) within 60 s are
-//! handled once, whatever link they came on.
+//! completes it.
 //!
 //! Approvals (§6a): a worker's `approval_request` opens an approval in the
 //! host (whoever holds the lease); the host's effects become `approval_request`
 //! for attachments with `control`, a chat-v1 card in the session's
-//! conversations, and push requests for the relay (`push_approval`, then
-//! `push_resolved` when it stops being pending), sent over the verified link
-//! and kept (latest state per approval, bounded) while it is down. The
+//! conversations, and, on a host with a device list, R9.9's sealed push
+//! hints (the clear `push_approval`/`push_resolved` of r8 hosts no longer
+//! go out: the link carries no session to send them on). The
 //! host's hand-off goes to the worker as `approval_decision`, a release as
 //! `release_approval`; the worker's `approval_closed`/`approval_applied`
 //! finish them (`not_delivered` → the hand-off failed with no effect). An
@@ -84,7 +83,8 @@ use crate::session_protocol::file_journal::FileJournal;
 use crate::session_protocol::host::{
     AdoptedChat, Attach, ChatReply, DETAIL_TURN_DONE, DETAIL_TURN_INTERRUPTED, DispatchReport,
     Effect, HostConfig, HostContext, HostInterrupt, LEASE_EPOCH_BLOCK, LEASE_MS, Origin,
-    RECONCILE_MS, Reconciled, SessionHost, SessionSpec, random_ids, reconcile_turn,
+    R8_REFUSED, R8_REFUSED_NO_PIN, RECONCILE_MS, Reconciled, SessionHost, SessionSpec, random_ids,
+    reconcile_turn,
 };
 use crate::session_protocol::journal::TurnIds;
 use crate::session_protocol::membership::{
@@ -120,14 +120,6 @@ const ADVANCE_EVERY: u64 = 100;
 const HOST_WORK_RENEW_MS: u64 = 5_000;
 /// The client name of the `host-work` principal's internal attachment.
 const HOST_WORK_CLIENT: &str = "atem-internal-host-work";
-/// Identical session messages within this window are handled once.
-const DEDUP_MS: u64 = 60_000;
-/// The authorization of an authenticated link (compatibility mode has no
-/// freshness proof yet): at its end the attachment is fenced and the link
-/// dropped; the reconnect authenticates it again and gets a new attachment.
-pub(super) const LINK_AUTHORIZATION_MS: u64 = 24 * 60 * 60 * 1000;
-/// Terminal messages waiting for the transport before streams are dropped.
-const TERMINAL_BACKLOG: usize = 128;
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const RESTARTED: &str = "the agent was restarted; reopen the chat";
 const NOT_AVAILABLE: &str = "chat is not available for this agent";
@@ -152,26 +144,20 @@ const UNPAIRED: &str = "unpaired";
 const RUNTIME_EPOCH_FILE: &str = "runtime_epoch";
 /// How often the link's pairing capture is checked against the pairing.
 const CAPTURE_CHECK: Duration = Duration::from_secs(5);
-/// Why the link was dropped: a carriage fenced its attachment.
-const DEVICE_LIST_DROP: &str =
-    "Remote access to this host changed (device list); the link was dropped";
-/// Why the link was dropped: a refusal couldn't be recorded.
-const REFUSAL_DROP: &str = "The session journal couldn't record a refusal; the link was dropped";
-/// Session messages remembered for duplicate detection, at most.
-const MAX_SEEN: usize = 4096;
 /// An r9 channel's terminal frames wait while this much is queued for it.
 const R9_FRAME_BACKLOG: usize = 512 * 1024;
-/// Why the link was dropped: a device list was pinned while it ran.
-const DEVICE_LIST_PINNED: &str =
-    "A device list was pinned; remote clients connect with atem-session r9";
+/// runtime.log's line for a paired host with no device list (session-v1
+/// "No r8 admission"): once at the runtime's start, and again when a pinned
+/// list goes away while the host is still paired. An unpaired host says
+/// nothing: it has no remote session to explain, and `atem pair verify`
+/// would answer "Not paired".
+const NO_LIST_LINE: &str = "atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair verify)";
 
-/// The broker's monotonic clock in milliseconds, and wall time (tests move
-/// either forward).
+/// The broker's monotonic clock in milliseconds (tests move it forward).
 #[derive(Clone, Debug)]
 pub struct Clock {
     origin: Instant,
     skew: Arc<AtomicU64>,
-    wall_skew: Arc<AtomicU64>,
     /// Tests (`Clock::manual`): the monotonic clock moves only with
     /// `skip`, never in real time.
     #[cfg(test)]
@@ -183,7 +169,6 @@ impl Default for Clock {
         Self {
             origin: Instant::now(),
             skew: Arc::new(AtomicU64::new(0)),
-            wall_skew: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             manual: false,
         }
@@ -212,23 +197,10 @@ impl Clock {
         base + self.skew.load(Ordering::SeqCst)
     }
 
-    /// Wall-clock milliseconds since the Unix epoch. Unlike `now`, it moves
-    /// while the machine is suspended.
-    pub fn wall(&self) -> u64 {
-        wall_ms() + self.wall_skew.load(Ordering::SeqCst)
-    }
-
     /// Moves the clock `ms` forward (tests).
     #[cfg(test)]
     pub fn skip(&self, ms: u64) {
         self.skew.fetch_add(ms, Ordering::SeqCst);
-    }
-
-    /// Moves wall time `ms` forward, the monotonic clock standing still (a
-    /// suspend; tests).
-    #[cfg(test)]
-    pub fn skip_wall(&self, ms: u64) {
-        self.wall_skew.fetch_add(ms, Ordering::SeqCst);
     }
 }
 
@@ -286,8 +258,8 @@ fn start_identity(src: &crate::profile::Sources) -> Identity {
         })
 }
 
-/// The identity an authenticated link may attach under: the paired Astation
-/// it authenticated with, verified. `None` for any other link.
+/// The identity of an authenticated link's pairing: the paired Astation it
+/// authenticated with, verified. `None` for any other link.
 fn link_identity(client: &AstationClient) -> Option<Identity> {
     let astation_id = client.connected_astation_id()?;
     let capture = client.capture()?;
@@ -297,25 +269,6 @@ fn link_identity(client: &AstationClient) -> Option<Identity> {
         .as_ref()
         .filter(|b| b.astation_id == astation_id)?;
     verified_identity(capture.sources(), astation_id, capture.state.host_trust_gen)
-}
-
-/// The principal a verified link speaks for (r8 §H, compatibility mode):
-/// the paired Astation, within the verified account. One per link today;
-/// with account trust each device with a grant becomes its own. Ids that
-/// can't form an opaque id are named by their digest instead (the same
-/// pair always gives the same principal); no Astation id, no principal.
-fn link_principal(identity: &Identity, astation_id: &str) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    if astation_id.is_empty() {
-        return None;
-    }
-    let principal = format!("astation:{}:{astation_id}", identity.account_id);
-    if wire::is_opaque_id(&principal) {
-        return Some(principal);
-    }
-    let digest = Sha256::digest(format!("{}\n{astation_id}", identity.account_id));
-    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
-    Some(format!("astation:{hex}"))
 }
 
 /// The previous run's runtime epoch, before this run takes the next one.
@@ -599,18 +552,6 @@ struct OpenApproval {
     card: Option<ApprovalCard>,
 }
 
-struct Link {
-    link_gen: u64,
-    attachment: String,
-    /// The attachment's authorization ends at whichever comes first: this
-    /// monotonic ms, or this wall-clock ms (the monotonic clock stands still
-    /// while the machine is suspended).
-    deadline: u64,
-    wall_deadline: u64,
-    /// When its attachment was last welcomed (wall ms), for `atem status`.
-    welcomed_at: Option<u64>,
-}
-
 pub struct HostBridge {
     local: Option<(String, Identity)>,
     /// The delegated host-work features this runtime runs, read once at its
@@ -629,9 +570,9 @@ pub struct HostBridge {
     host: SessionHost<FileJournal>,
     dir: std::path::PathBuf,
     clock: Clock,
-    /// The link generation last considered (attached or refused).
+    /// The link generation whose identity was last considered
+    /// (`sync_identity`); its session-family messages are answered.
     considered: Option<u64>,
-    link: Option<Link>,
     last_advance: u64,
     /// The device list is read again in the next pass, whatever its
     /// 100 ms cadence (`check_list`).
@@ -643,8 +584,6 @@ pub struct HostBridge {
     /// When the link's pairing capture was last checked.
     capture_checked: Instant,
     recovered: bool,
-    seen: HashMap<String, u64>,
-    seen_order: VecDeque<(u64, String)>,
     per: BTreeMap<String, PerSession>,
     /// Adopted sessions to register with `restore_session`.
     restore: HashSet<String>,
@@ -697,34 +636,27 @@ pub struct HostBridge {
     /// test says otherwise.
     #[cfg(debug_assertions)]
     drive_go: Arc<std::sync::atomic::AtomicBool>,
-    /// terminal-v1 messages in order (frames, acks, errors) waiting for the
-    /// bounded terminal queue.
-    terminal_out: VecDeque<Queued>,
     /// approval_id → open approvals.
     approvals: HashMap<String, OpenApproval>,
     /// Rule revocations sent to a worker: request id → (session, rule id).
     revokes: HashMap<String, (String, String)>,
-    /// Push requests for the relay (`push_queue`).
-    pushes: super::push_queue::PushQueue,
-    /// runtime.log lines for refused requests, rate-limited per link.
+    /// runtime.log lines for the link's refused requests, rate-limited per
+    /// link.
     refusal_log: RefusalLog,
-    /// The request being handled (its link and what a refusal line says
-    /// about it): error replies while it is set are logged.
-    refusing: Option<(u64, Request, Option<String>)>,
-    /// The host closed the link's attachment: drop the link after this pass.
-    close_link: bool,
-    /// Why the link is dropped, when not a refusal that couldn't be recorded.
-    close_reason: Option<&'static str>,
+    /// The detail an r8 `hello` is refused with (`R8_REFUSED`, or
+    /// `R8_REFUSED_NO_PIN` with no device list), as the session host was
+    /// last told (`sync_r8_refusal`).
+    r8_refusal: &'static str,
     /// The r9 device list (§R9.3; `session_protocol::membership`), when this
     /// host has one.
     membership: Option<MembershipHost>,
     /// Why the device list couldn't be opened (remote sessions disabled).
     membership_error: Option<String>,
+    /// Test rigs with no real list: stands in for a pinned one.
+    #[cfg(test)]
+    pub(super) list_pinned_in_test: bool,
     /// Fence effects of the device list's start, for the first pass.
     membership_effects: Vec<Effect>,
-    /// The last `hello` refused for its revision (`atem status`): the
-    /// revision it named and when (wall ms). A welcome clears it.
-    last_refusal: Option<(Option<u64>, u64)>,
     /// r9 admission over the link's channel envelopes (§R9.7a).
     r9: R9Host,
     /// The link generation the r9 host runs on, and the socket it runs on.
@@ -747,6 +679,8 @@ pub struct HostBridge {
     /// Fetch results not carried because an entry didn't read back (never
     /// expected: they came from the strict reader).
     unconverted_fetches: u64,
+    /// The profile (whether it is paired, for `NO_LIST_LINE`).
+    profile: Option<crate::profile::Sources>,
     /// The profile's pairing files (the device list is reopened from them).
     pairing: Option<crate::paths::PairingPaths>,
     /// The pinned host's `host_channel_key`; r9 can't serve without it.
@@ -766,16 +700,6 @@ pub struct HostBridge {
     projects: ProjectScopes,
     /// Sessions whose worker record (and launch project) wasn't read yet.
     project_unread: HashMap<String, Instant>,
-}
-
-/// What `atem status` shows of the link's session attachment.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LinkStatus {
-    /// The link has a session attachment (a verified pairing).
-    pub attachment: bool,
-    pub welcomed: Option<crate::runtime::protocol::Welcomed>,
-    pub refused: Option<crate::runtime::protocol::Refusal>,
-    pub journal_halted: bool,
 }
 
 /// Where effects go: the link's client and the broker's sessions.
@@ -957,9 +881,14 @@ impl HostBridge {
                 m.set_commit_watch(host_work_bridge::commit_watch(&start_view));
             }
         }
-        // r9 "No compatibility": a device list (even one that failed to
-        // open) refuses r8 admission.
-        host.set_refuse_r8(membership.is_some() || membership_error.is_some());
+        // Every r8 `hello` is refused (session-v1 "No r8 admission"), naming
+        // a device list (even one that failed to open) or the missing pin;
+        // with none on a paired host, runtime.log says why once now.
+        let r8_refusal = r8_refusal_for(membership.is_some() || membership_error.is_some());
+        host.set_r8_refusal(Some(r8_refusal));
+        if r8_refusal == R8_REFUSED_NO_PIN && profile.is_some_and(paired) {
+            say_no_list();
+        }
         // §R9.5: the previous run's clean checkpoint names its epoch.
         let checkpoint_clean = membership
             .as_ref()
@@ -1013,6 +942,7 @@ impl HostBridge {
             suspension_applied: 0,
             suspension_pending: None,
             unconverted_fetches: 0,
+            profile: profile.cloned(),
             pairing,
             host_key,
             host_pub,
@@ -1024,14 +954,11 @@ impl HostBridge {
             dir: dir.to_path_buf(),
             clock,
             considered: None,
-            link: None,
             last_advance: 0,
             list_due: false,
             last_host: (0, 0),
             capture_checked: Instant::now(),
             recovered: false,
-            seen: HashMap::new(),
-            seen_order: VecDeque::new(),
             per: BTreeMap::new(),
             restore: HashSet::new(),
             streams: HashMap::new(),
@@ -1054,46 +981,22 @@ impl HostBridge {
             reconciling: BTreeMap::new(),
             #[cfg(debug_assertions)]
             drive_go: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            terminal_out: VecDeque::new(),
             approvals: HashMap::new(),
             revokes: HashMap::new(),
-            pushes: Default::default(),
             refusal_log: RefusalLog::default(),
-            refusing: None,
-            close_link: false,
-            close_reason: None,
+            r8_refusal,
             membership,
             membership_error,
+            #[cfg(test)]
+            list_pinned_in_test: false,
             membership_effects,
-            last_refusal: None,
         })
     }
 
-    /// The link's attachment, its welcome and authorization, the last
-    /// refused `hello` and the journal, for `atem status`.
-    pub fn link_status(&self) -> LinkStatus {
-        use crate::runtime::protocol::{Refusal, Welcomed};
-        let (now, wall) = (self.clock.now(), self.clock.wall());
-        let welcomed = self.link.as_ref().and_then(|link| {
-            Some(Welcomed {
-                revision: crate::session_protocol::revision::REVISION,
-                at_ms: link.welcomed_at?,
-                ms_left: link
-                    .deadline
-                    .saturating_sub(now)
-                    .min(link.wall_deadline.saturating_sub(wall)),
-            })
-        });
-        LinkStatus {
-            attachment: self.link.is_some(),
-            refused: self.last_refusal.map(|(revision, at_ms)| Refusal {
-                revision,
-                needs: crate::session_protocol::revision::REVISION,
-                at_ms,
-            }),
-            welcomed,
-            journal_halted: self.host.journal_halted(),
-        }
+    /// A session-journal write failed: nothing is admitted until a restart
+    /// (`atem status`).
+    pub fn journal_halted(&self) -> bool {
+        self.host.journal_halted()
     }
 
     fn build(
@@ -1169,9 +1072,7 @@ impl HostBridge {
         let mut fences = HostFences::new(&mut self.host);
         let result = membership.apply_carriage(carried, &host_now(), &mut fences);
         let effects = fences.effects;
-        let closing = self.close_link;
         self.exec(effects, cx);
-        self.carriage_closed(closing);
         self.sync_all(cx);
         Some(result)
     }
@@ -1231,7 +1132,7 @@ impl HostBridge {
             self.host_key = None;
             self.host_pub = None;
             self.restart_channels(cx);
-            self.sync_refuse_r8(cx);
+            self.sync_r8_refusal();
         }
         let Some(membership) = self.membership.as_mut() else {
             return;
@@ -1286,7 +1187,8 @@ impl HostBridge {
 
     /// The device list for `atem status`, `atem agent list` and the status
     /// row: `None` without one. Failed is shown too (`host_error` doesn't
-    /// report it: r8 sessions are unaffected without a list).
+    /// report it: the session host still runs for local agents, and
+    /// `atem status`'s Authorization line points to this one).
     pub fn device_list_status(&self) -> Option<crate::runtime::protocol::DeviceListStatus> {
         let now = host_now();
         let mut status = device_list_status_of(
@@ -1526,8 +1428,7 @@ impl HostBridge {
     }
 
     /// The broker's side of a closed r9 attachment: its streams,
-    /// conversations and remote writes go (the link's terminal queue isn't
-    /// its).
+    /// conversations and remote writes go.
     fn forget_r9(&mut self, attachment: &str) {
         self.streams.retain(|(att, _), _| att != attachment);
         for chats in self.chats.values_mut() {
@@ -1826,9 +1727,9 @@ impl HostBridge {
 
     /// The device list changed on disk while the runtime runs (a pairing
     /// pinned one, `atem unpair` removed it, a re-pin replaced it): it is
-    /// opened again, the session host takes the pin's identity, r8 is
-    /// refused from then on, and every channel and the link's r8
-    /// attachment start over.
+    /// opened again, the session host takes the pin's identity, an r8
+    /// `hello` is refused naming the list as it now is, and every channel
+    /// starts over.
     fn reopen_list_if_changed(&mut self, cx: &mut Cx) {
         let Some(pairing) = self.pairing.clone() else {
             return;
@@ -1969,30 +1870,22 @@ impl HostBridge {
         // The stamp stays the one read before opening: a pin still being
         // written (its key and applied head first, the list last) changes
         // it again, and the next pass opens the finished list.
-        self.sync_refuse_r8(cx);
+        self.sync_r8_refusal();
     }
 
-    /// r9 "No compatibility": r8 admission is refused while a device list
-    /// exists (open or failed). When one appears, the link's r8 attachment
-    /// (possibly welcomed) goes; the link gets a new, unwelcomed one.
-    fn sync_refuse_r8(&mut self, cx: &mut Cx) {
-        let refuse = self.membership.is_some() || self.membership_error.is_some();
-        if refuse == self.host.refuses_r8() {
+    /// Every r8 `hello` is refused (session-v1 "No r8 admission"), naming
+    /// the device list (open or failed) while one exists and the missing
+    /// pin otherwise; when a list goes away while the host is still paired,
+    /// runtime.log says why again.
+    fn sync_r8_refusal(&mut self) {
+        let refusal = r8_refusal_for(self.membership.is_some() || self.membership_error.is_some());
+        if refusal == self.r8_refusal {
             return;
         }
-        self.host.set_refuse_r8(refuse);
-        if refuse {
-            // r9 (§R9.9): nothing in clear to the relay from now on, not
-            // even what was queued before the pin.
-            self.pushes = Default::default();
-        }
-        if refuse && let Some(link) = self.link.take() {
-            eprintln!("atem runtime: {DEVICE_LIST_PINNED}");
-            let want = self.considered;
-            self.drop_attachment(&link.attachment, cx);
-            // At once a new, unwelcomed attachment: its r8 hello is refused.
-            self.considered = None;
-            self.sync_link(want, cx);
+        self.r8_refusal = refusal;
+        self.host.set_r8_refusal(Some(refusal));
+        if refusal == R8_REFUSED_NO_PIN && self.profile.as_ref().is_some_and(paired) {
+            say_no_list();
         }
     }
 
@@ -2006,14 +1899,6 @@ impl HostBridge {
     /// state that pass leaves is the new list's (§R9.7b).
     pub fn check_list(&mut self) {
         self.list_due = true;
-    }
-
-    /// The link may attach now (its pairing was just verified): it is
-    /// considered again at the next pass, unless it is attached already.
-    pub fn reconsider(&mut self) {
-        if self.link.is_none() {
-            self.considered = None;
-        }
     }
 
     /// The attachment holding `session_id`'s lease.
@@ -2111,23 +1996,11 @@ impl HostBridge {
         if let Some(hold) = super::test_hooks::hold_dispatch() {
             self.host.hold_dispatch(hold);
         }
-        // An r9 host (r8 refused, §R9) never welcomes the link's attachment
-        // and its link carries no session authority: its end would only
-        // close every r9 channel on the link daily (each channel has its
-        // own lifetime, §R9.7a). An r8 host's link ends as before.
-        let r8 = !self.host.refuses_r8();
-        if self.link.as_ref().is_some_and(|l| {
-            r8 && (self.clock.now() >= l.deadline || self.clock.wall() >= l.wall_deadline)
-        }) {
-            // Its authorization ended: the attachment is fenced and the link
-            // dropped, so the normal reconnect authenticates it again.
-            app.drop_astation_link("Astation link authorization expired; reconnecting".into());
-        }
         if self.capture_checked.elapsed() >= CAPTURE_CHECK {
             self.capture_checked = Instant::now();
             // `atem unpair` (or a new pairing) changed the pairing this link
             // authenticated under, even if no `reload` reached the runtime:
-            // drop the link with its attachment.
+            // drop the link.
             let stale = (app.astation_connected || app.astation_routed)
                 && app
                     .astation_client
@@ -2144,7 +2017,7 @@ impl HostBridge {
         self.station_suspension(app);
         let client = &app.astation_client;
         let mut cx = Cx { client, sessions };
-        self.sync_link(app_link(app), &mut cx);
+        self.sync_identity(app_link(app), &mut cx);
         self.sync_sessions(&mut cx);
         self.load_prompt_tags(&cx);
         self.sync_local(&mut cx);
@@ -2185,8 +2058,8 @@ impl HostBridge {
                 .is_some_and(|h| !h.inbox.is_empty() || !h.channels.is_empty())
         {
             // A pin made just now (by a pairing in this runtime) is seen by
-            // the very next request, never after it: an r8 hello is never
-            // welcomed on a host that has a device list.
+            // the very next request, never after it: the next channel finds
+            // the list, and an r8 hello's refusal names it.
             self.reopen_list_if_changed(&mut cx);
         }
         if !adopting && let Some(hosted) = app.hosted.as_mut() {
@@ -2273,7 +2146,6 @@ impl HostBridge {
         self.view_pause_pass(&cx);
         self.frames(&mut cx);
         self.heartbeats(&mut cx);
-        self.flush_pushes(&mut cx);
         let effects = self.r9_call(|r9, parts| r9.reap(parts));
         self.r9_exec(effects, &mut cx);
         // Only for the state dump (PR 5 review M9).
@@ -2342,9 +2214,6 @@ impl HostBridge {
             app.relay_only_receipt(receipt);
         }
         self.r9.set_refuse_opens(app.relay_only_drop_pending());
-        if let Some(reason) = self.take_close() {
-            app.drop_astation_link(reason.into());
-        }
         #[cfg(debug_assertions)]
         self.dump_state(chats);
     }
@@ -2461,75 +2330,22 @@ impl HostBridge {
         }
     }
 
-    /// After a carriage's effects: the device-list reason goes with this
-    /// carriage's own link drop only (`closing`: a drop was already due).
-    fn carriage_closed(&mut self, closing: bool) {
-        if !closing && self.close_link {
-            self.close_reason = Some(DEVICE_LIST_DROP);
-        }
-    }
-
-    /// The link drop due after this pass, with its reason; the reason never
-    /// outlives the pass.
-    fn take_close(&mut self) -> Option<&'static str> {
-        let reason = self.close_reason.take();
-        std::mem::take(&mut self.close_link).then(|| reason.unwrap_or(REFUSAL_DROP))
-    }
-
     // ── The link ──
 
-    fn sync_link(&mut self, want: Option<u64>, cx: &mut Cx) {
+    /// A new authenticated link (generation `want`): its verified pairing
+    /// names the host's identity (`adopt_identity`: a later trust
+    /// generation, another account or device). The link itself gets no
+    /// session attachment (session-v1 "No r8 admission").
+    fn sync_identity(&mut self, want: Option<u64>, cx: &mut Cx) {
         if want == self.considered {
             return;
-        }
-        if let Some(link) = self.link.take() {
-            self.drop_attachment(&link.attachment, cx);
         }
         self.considered = want;
         if want.is_none() {
             return;
         }
-        let Some(identity) = link_identity(cx.client) else {
-            eprintln!(
-                "atem runtime: the Astation link is not a verified pairing; no session attachment"
-            );
-            return;
-        };
-        if !self.adopt_identity(&identity, cx) {
-            return;
-        }
-        let astation_id = cx
-            .client
-            .connected_astation_id()
-            .unwrap_or_default()
-            .to_string();
-        let Some(principal) = link_principal(&identity, &astation_id) else {
-            eprintln!(
-                "atem runtime: the Astation id can't name a principal; no session attachment"
-            );
-            return;
-        };
-        let attachment = uuid::Uuid::new_v4().to_string();
-        let attach = Attach {
-            client: astation_id,
-            principal,
-            attachment_gen: attachment.clone(),
-            permissions: link_permissions(),
-            client_kind: ClientKind::Native,
-            authorization_ms: LINK_AUTHORIZATION_MS,
-        };
-        match self.host.connect(attach) {
-            Ok(effects) => {
-                self.link = Some(Link {
-                    link_gen: want.unwrap_or_default(),
-                    attachment,
-                    deadline: self.clock.now().saturating_add(LINK_AUTHORIZATION_MS),
-                    wall_deadline: self.clock.wall().saturating_add(LINK_AUTHORIZATION_MS),
-                    welcomed_at: None,
-                });
-                self.exec(effects, cx);
-            }
-            Err(error) => eprintln!("atem runtime: session attachment refused: {error}"),
+        if let Some(identity) = link_identity(cx.client) {
+            self.adopt_identity(&identity, cx);
         }
     }
 
@@ -2613,36 +2429,10 @@ impl HostBridge {
         }
     }
 
-    fn drop_attachment(&mut self, attachment: &str, cx: &mut Cx) {
-        let effects = self.host.disconnect(attachment);
-        self.exec(effects, cx);
-        self.forget_attachment(attachment);
-    }
-
-    /// The broker's side of a fenced attachment: its frame streams, chat
-    /// conversations, queued terminal messages and remote writes go.
-    fn forget_attachment(&mut self, attachment: &str) {
-        self.streams.retain(|(att, _), _| att != attachment);
-        for chats in self.chats.values_mut() {
-            chats.map.retain(|_, c| c.attachment != attachment);
-        }
-        self.terminal_out.clear();
-        for per in self.per.values_mut() {
-            per.remote.retain(|w| w.attachment != attachment);
-        }
-    }
-
-    fn current(&self, attachment: &str) -> bool {
-        self.link
-            .as_ref()
-            .is_some_and(|l| l.attachment == attachment)
-    }
-
-    /// The attachment is the link's own or an r9 channel's: its messages
-    /// have somewhere to go.
+    /// The attachment is an r9 channel's (or `local`'s): its messages have
+    /// somewhere to go.
     fn reachable(&self, attachment: &str) -> bool {
-        self.current(attachment)
-            || self.r9.owns(attachment)
+        self.r9.owns(attachment)
             || (!attachment.is_empty() && attachment == self.local_attachment())
     }
 
@@ -2654,21 +2444,22 @@ impl HostBridge {
             .filter(|att| self.host.attachment_principal(att) == Some(wire::HOST_WORK_PRINCIPAL))
     }
 
-    /// One of the runtime's internal attachments (`local`'s, `host-work`'s):
-    /// nothing addressed to it leaves the host.
-    fn internal(&self, attachment: &str) -> bool {
-        !attachment.is_empty()
-            && (attachment == self.local_attachment()
-                || self.host_work.as_deref() == Some(attachment))
-    }
-
     pub(super) fn local_attachment(&self) -> &str {
         self.local.as_ref().map_or("", |(attachment, _)| attachment)
     }
 
+    /// A device list is pinned and usable to open (held or frozen counts).
+    pub(super) fn list_pinned(&self) -> bool {
+        #[cfg(test)]
+        let listed = self.membership.is_some() || self.list_pinned_in_test;
+        #[cfg(not(test))]
+        let listed = self.membership.is_some();
+        listed && self.membership_error.is_none()
+    }
+
     /// `local` still has the authority of a verified host: paired, a pinned
-    /// device list (so r8 is refused) that is neither frozen nor faulted, a
-    /// usable session journal.
+    /// device list (read from the list itself, `list_pinned`) that is neither
+    /// frozen nor faulted, a usable session journal.
     /// Without it `sync_local` fences `local`. A new host identity, an
     /// unpairing or a device list that went unusable is a real change of
     /// authority; a plain session-journal halt fences `local` in memory
@@ -2677,7 +2468,7 @@ impl HostBridge {
     /// The switches in `runtime.toml` are not part of it (`collab_paused`).
     pub(super) fn local_authorized(&self) -> bool {
         self.host.context().account_id != UNPAIRED
-            && self.host.refuses_r8()
+            && self.list_pinned()
             && !self.host.journal_halted()
             && self.membership_error.is_none()
             && self
@@ -2827,89 +2618,52 @@ impl HostBridge {
 
     // ── Messages ──
 
+    /// A session-family message on the Astation link (`App::session_wire`).
+    /// The link carries no session on any host (session-v1 "No r8
+    /// admission"): a `hello` (any revision, or one that doesn't decode) is
+    /// answered `unsupported_version` naming revision 9 and why (a device
+    /// list, or none pinned), anything else `unsupported_version` alone
+    /// (its `re` when it has an id). Each refusal is one runtime.log line
+    /// (rate-limited per link), never with the request's content. Messages
+    /// of a link generation that isn't the current one are dropped.
     fn receive(&mut self, link_gen: u64, text: &str, cx: &mut Cx) {
-        let decoded = wire::decode(text.as_bytes());
-        let (hello, hello_revision) = match &decoded {
-            Ok(Envelope::Session(m)) => match &m.op {
-                wire::Op::Hello { revision, .. } => (Some(m.id.clone()), *revision),
-                _ => (None, None),
-            },
-            _ => (None, None),
-        };
-        let Some(attachment) = self
-            .link
-            .as_ref()
-            .filter(|l| l.link_gen == link_gen)
-            .map(|l| l.attachment.clone())
-        else {
-            // No attachment for this link (not a verified pairing, or gone).
-            if self.considered == Some(link_gen) {
-                let re = match &decoded {
-                    Ok(Envelope::Session(m)) => Some(m.id.clone()),
-                    Ok(Envelope::Family(_)) => None,
-                    Err(e) => e.id.clone(),
-                };
-                let _ = cx.client.try_send_wire(unauthorized(re), false);
-                if hello.is_some() {
-                    log_handshake("refused unauthorized (no attachment on this link)");
-                } else {
-                    let request = Request::of(&decoded, text);
-                    let line = refusal_log::line(&request, "unauthorized", Some("no attachment"));
-                    self.log_refusal(link_gen, line);
-                }
-            }
+        use crate::session_protocol::wire::{ErrorCode, Op, SessionMessage};
+        if self.considered != Some(link_gen) {
             return;
+        }
+        let decoded = wire::decode(text.as_bytes());
+        let (re, hello) = match &decoded {
+            Ok(Envelope::Session(m)) => (Some(m.id.clone()), matches!(m.op, Op::Hello { .. })),
+            Ok(Envelope::Family(_)) => (None, false),
+            Err(e) => (e.id.clone(), e.hello),
         };
-        let now = self.clock.now();
-        if let Ok(Envelope::Session(m)) = &decoded {
-            // The same message on this attachment again (e.g. over both
-            // transports): same id and same content. Another content under
-            // the id, or a retry on a new attachment, is handled.
-            use sha2::Digest;
-            let digest = sha2::Sha256::digest(text.as_bytes());
-            let key = format!("{attachment} {} {digest:x}", m.id);
-            if self.duplicate(&key, now) {
-                return;
-            }
-        }
-        // `hello` outcomes have their own line (`log_hello`).
-        if hello.is_none() {
-            let reason = decoded.as_ref().err().map(refusal_log::decode_reason);
-            self.refusing = Some((link_gen, Request::of(&decoded, text), reason));
-        }
-        let effects = self.host.receive_decoded(&attachment, decoded, now);
-        let outcome = hello.as_deref().and_then(|id| log_hello(id, &effects));
-        self.exec(effects, cx);
-        self.refusing = None;
-        let wall = self.clock.wall();
-        match outcome {
-            Some(HelloOutcome::Welcomed) => {
-                if let Some(link) = self.link.as_mut() {
-                    link.welcomed_at = Some(wall);
-                }
-                self.last_refusal = None;
-            }
-            Some(HelloOutcome::Refused(code)) if code == "unsupported_version" => {
-                self.last_refusal = Some((hello_revision, wall));
-            }
-            _ => {}
-        }
+        let reply = Envelope::Session(SessionMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            re,
+            op: Op::Error {
+                code: ErrorCode::UnsupportedVersion,
+                detail: hello.then(|| self.r8_refusal.to_string()),
+                revision: hello.then_some(atem_client::session::r9::REVISION),
+                controller: None,
+            },
+        });
+        let answer = String::from_utf8(wire::encode(&reply)).expect("wire JSON is UTF-8");
+        let _ = cx.client.try_send_wire(answer, false);
+        let reason = match &decoded {
+            Err(e) => refusal_log::decode_reason(e),
+            Ok(_) if !hello => "no session on the link".into(),
+            Ok(_) if self.r8_refusal == R8_REFUSED_NO_PIN => "no device list pinned".into(),
+            Ok(_) => "r9 channels only".into(),
+        };
+        let request = Request::of(&decoded, text);
+        let line = refusal_log::line(&request, "unsupported_version", Some(&reason));
+        self.log_refusal(link_gen, line);
     }
 
     /// Writes `line` unless the link's refusal lines are suppressed.
     fn log_refusal(&mut self, link_gen: u64, line: String) {
         let now = self.clock.now();
         refusal_log::write(self.refusal_log.record(link_gen, now, line));
-    }
-
-    /// An error reply (`code`) to the request being handled: logged once
-    /// per reply, never with its content.
-    fn refused(&mut self, code: &str) {
-        let Some((link_gen, request, reason)) = self.refusing.clone() else {
-            return;
-        };
-        let line = refusal_log::line(&request, code, reason.as_deref());
-        self.log_refusal(link_gen, line);
     }
 
     /// Refusals the App answered itself (oversize, a full inbox).
@@ -2925,38 +2679,9 @@ impl HostBridge {
         refusal_log::write(self.refusal_log.flush(now));
     }
 
-    /// The same session message (attachment, `id`, content) was handled
-    /// within the window.
-    fn duplicate(&mut self, id: &str, now: u64) -> bool {
-        while let Some((at, old)) = self.seen_order.front() {
-            if now.saturating_sub(*at) < DEDUP_MS {
-                break;
-            }
-            if self.seen.get(old) == Some(at) {
-                self.seen.remove(old);
-            }
-            self.seen_order.pop_front();
-        }
-        if self.seen.contains_key(id) {
-            return true;
-        }
-        self.seen.insert(id.to_string(), now);
-        self.seen_order.push_back((now, id.to_string()));
-        // Bounded: beyond `MAX_SEEN` the oldest are forgotten early.
-        while self.seen_order.len() > MAX_SEEN {
-            if let Some((at, old)) = self.seen_order.pop_front()
-                && self.seen.get(&old) == Some(&at)
-            {
-                self.seen.remove(&old);
-            }
-        }
-        false
-    }
-
-    fn send(&mut self, attachment: &str, message: &Envelope, cx: &mut Cx) {
-        if self.internal(attachment) {
-            return;
-        }
+    /// `message` to `attachment`: into its r9 channel (the only remote
+    /// attachments there are); nothing leaves for an internal one.
+    fn send(&mut self, attachment: &str, message: &Envelope) {
         if self.r9.owns(attachment) {
             let host_id = self.host.context().atem_device_id.clone();
             self.r9.deliver(
@@ -2966,44 +2691,13 @@ impl HostBridge {
                 &host_id,
                 host_now().mono_ms,
             );
-            return;
-        }
-        if !self.current(attachment) {
-            return;
-        }
-        if self.refusing.is_some()
-            && let Some(code) = error_code(message)
-        {
-            self.refused(&code);
-        }
-        let text = String::from_utf8(wire::encode(message)).expect("wire JSON is UTF-8");
-        let terminal = matches!(message, Envelope::Family(f) if f.family == "terminal");
-        if terminal {
-            self.terminal_out.push_back(Queued::Other(text));
-            self.flush_terminal(cx);
-        } else {
-            let _ = cx.client.try_send_wire(text, false);
         }
     }
 
-    fn flush_terminal(&mut self, cx: &mut Cx) {
-        while let Some(queued) = self.terminal_out.front() {
-            let (Queued::Frame(text) | Queued::Other(text)) = queued;
-            if cx.client.try_send_wire(text.clone(), true).is_err() {
-                break;
-            }
-            self.terminal_out.pop_front();
-        }
-    }
-
+    /// A chat-v1 envelope to `attachment`'s r9 channel.
     fn send_chat(&mut self, attachment: &str, env: ChatEnvelope, cx: &mut Cx) {
-        if self.internal(attachment) {
+        if !self.r9.owns(attachment) {
             return;
-        }
-        if env.op == "error"
-            && let Some(code) = env.body.get("code").and_then(Value::as_str)
-        {
-            self.refused(code);
         }
         let sid = env.agent_id.clone();
         let mut text = serde_json::to_string(&AstationMessage::AgentChat(env))
@@ -3022,22 +2716,15 @@ impl HostBridge {
                 text = redacted;
             }
         }
-        if self.r9.owns(attachment) {
-            let host_id = self.host.context().atem_device_id.clone();
-            self.r9.deliver_family(
-                attachment,
-                &sid,
-                &text,
-                &self.projects,
-                &host_id,
-                host_now().mono_ms,
-            );
-            return;
-        }
-        if !self.current(attachment) {
-            return;
-        }
-        let _ = cx.client.try_send_wire(text, false);
+        let host_id = self.host.context().atem_device_id.clone();
+        self.r9.deliver_family(
+            attachment,
+            &sid,
+            &text,
+            &self.projects,
+            &host_id,
+            host_now().mono_ms,
+        );
     }
 
     // ── Effects ──
@@ -3060,14 +2747,11 @@ impl HostBridge {
                                 )
                             })
                     });
-                    self.send(&attachment, &message, cx)
+                    self.send(&attachment, &message)
                 }
-                // A fenced attachment of this link's client: already gone.
-                // The host closed the link's own attachment without a reply
-                // (r8 §I.4: a refusal it couldn't record): the link drops at
-                // the end of the pass, so the client treats the request's
-                // delivery as uncertain. Other attachments it closes are
-                // already gone from the link.
+                // A fenced attachment: an r9 channel's closes (also with no
+                // reply, r8 §I.4: a refusal the host couldn't record), an
+                // internal one is gone. The link has none to close.
                 Effect::Close { attachment } => {
                     if !attachment.is_empty() && attachment == self.local_attachment() {
                         self.local = None;
@@ -3080,27 +2764,11 @@ impl HostBridge {
                     if self.r9.owns(&attachment) {
                         self.r9.close_attachment(&attachment, host_now().mono_ms);
                         self.forget_r9(&attachment);
-                    } else if self.current(&attachment) && self.host.refuses_r8() {
-                        // With a device list the link is the r9 clients'
-                        // transport: an r8 fence (a freeze fences every
-                        // remote principal) never drops it. Its unwelcomed
-                        // attachment goes; the next pass makes a new one.
-                        let want = self.considered;
-                        self.link = None;
-                        self.considered = None;
-                        self.sync_link(want, cx);
-                    } else if self.current(&attachment) {
-                        self.close_link = true;
                     }
                 }
-                // A second `hello` on the link: the link's attachment is now
-                // `new`; what belonged to `old` goes (the host fenced it).
-                Effect::Replaced { old, new } => {
-                    if let Some(link) = self.link.as_mut().filter(|l| l.attachment == old) {
-                        link.attachment = new;
-                        self.forget_attachment(&old);
-                    }
-                }
+                // Only a welcomed r8 `hello` replaces an attachment, and this
+                // host refuses every one (`set_r8_refusal`).
+                Effect::Replaced { .. } => {}
                 Effect::PtyWrite {
                     session_id,
                     bytes,
@@ -3973,13 +3641,12 @@ impl HostBridge {
                     &write.stream_id,
                     write.sequence,
                     Some(error),
-                    cx,
                 );
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// A terminal-v1 `written` ack of a remote input, into its r9 channel.
     fn written(
         &mut self,
         attachment: &str,
@@ -3988,9 +3655,8 @@ impl HostBridge {
         stream_id: &str,
         sequence: u64,
         error: Option<String>,
-        cx: &mut Cx,
     ) {
-        if !self.reachable(attachment) {
+        if !self.r9.owns(attachment) {
             return;
         }
         let message = TerminalMessage::Written {
@@ -4000,32 +3666,17 @@ impl HostBridge {
             sequence,
             error,
         };
-        self.queue_terminal(attachment, sid, message, cx);
-    }
-
-    fn queue_terminal(
-        &mut self,
-        attachment: &str,
-        sid: &str,
-        message: TerminalMessage,
-        cx: &mut Cx,
-    ) {
         let text = serde_json::to_string(&AstationMessage::Terminal(message.into()))
             .expect("terminal messages serialize");
-        if self.r9.owns(attachment) {
-            let host_id = self.host.context().atem_device_id.clone();
-            self.r9.deliver_family(
-                attachment,
-                sid,
-                &text,
-                &self.projects,
-                &host_id,
-                host_now().mono_ms,
-            );
-            return;
-        }
-        self.terminal_out.push_back(Queued::Other(text));
-        self.flush_terminal(cx);
+        let host_id = self.host.context().atem_device_id.clone();
+        self.r9.deliver_family(
+            attachment,
+            sid,
+            &text,
+            &self.projects,
+            &host_id,
+            host_now().mono_ms,
+        );
     }
 
     /// What the workers answered and the chat sessions produced.
@@ -4068,15 +3719,7 @@ impl HostBridge {
                 } else {
                     None
                 };
-                self.written(
-                    &attachment,
-                    sid,
-                    &process_gen,
-                    &stream_id,
-                    sequence,
-                    error,
-                    cx,
-                );
+                self.written(&attachment, sid, &process_gen, &stream_id, sequence, error);
             }
             Pending::Prompt(request_id) => {
                 // It only handed a waiting Codex approval to Codex's dialog,
@@ -4455,7 +4098,7 @@ impl HostBridge {
     }
 
     /// A new pending approval: its card in the session's conversations, and
-    /// a push request for the relay.
+    /// on an r9 host its sealed push hints (§R9.9).
     fn approval_opened(&mut self, request: ApprovalRequest, cx: &mut Cx) {
         let sid = request.session_id.clone();
         let codex = session_of(cx, &sid).is_some_and(|s| s.provider == Provider::Codex.as_str());
@@ -4464,7 +4107,6 @@ impl HostBridge {
         } else {
             crate::chat::approvals::CLAUDE_TIMEOUT
         };
-        let expires_at = request.created_at.saturating_add(timeout * 1000);
         let chat = self
             .host
             .descriptor_of(&sid)
@@ -4488,32 +4130,17 @@ impl HostBridge {
                 cx,
             );
         }
-        if self.host.refuses_r8() {
+        if self.list_pinned() {
             // r9 (§R9.9): never the tool or summary in clear to the relay,
             // only hints sealed per control device, signed with the host
             // channel key (`r9::push`).
             let wait_ms = timeout * 1000;
             self.r9_call(|r9, parts| r9.approval_opened(&request, wait_ms, parts));
-            return;
         }
-        let data = json!({
-            "v": 1,
-            "op": "push_approval",
-            "approval_id": request.approval_id,
-            "atem_device_id": self.host.context().atem_device_id,
-            "session_id": sid,
-            "tool": request.tool,
-            "summary": request.summary,
-            "expires_at": expires_at,
-        });
-        let wall = self.clock.wall();
-        self.pushes
-            .open(&request.approval_id, data, expires_at, wall);
-        self.flush_pushes(cx);
     }
 
     /// No longer pending: the card says how it ended (a remote answer: its
-    /// decision, set at the hand-off) and the push is resolved.
+    /// decision, set at the hand-off) and, on an r9 host, its hint is resolved.
     fn approval_resolved(&mut self, approval_id: &str, reason: ApprovalCloseReason, cx: &mut Cx) {
         self.card_reason(approval_id, reason);
         let state = match reason {
@@ -4525,25 +4152,10 @@ impl HostBridge {
         if let Some(state) = state {
             self.card_state(approval_id, state, cx);
         }
-        // An r9 host sends no clear push at all (not even a resolve of one
-        // pushed before its pin; that entry went at the pin): its resolved
-        // hint (§R9.9).
-        if self.host.refuses_r8() {
+        // No clear push on any host: an r9 host's resolved hint (§R9.9).
+        if self.list_pinned() {
             self.r9_call(|r9, parts| r9.approval_resolved(approval_id, reason, parts));
-        } else {
-            self.pushes.resolve(approval_id, reason);
         }
-        self.flush_pushes(cx);
-    }
-
-    /// Sends the due push requests over the verified link (`push_queue`).
-    fn flush_pushes(&mut self, cx: &mut Cx) {
-        let link_up = self.link.is_some();
-        let wall = self.clock.wall();
-        let client = cx.client;
-        self.pushes.flush(link_up, wall, &mut |text| {
-            client.try_send_wire(text, false).is_ok()
-        });
     }
 
     /// r8 `approval.card_reason`: the card's final states carry why its
@@ -4736,60 +4348,14 @@ impl HostBridge {
         true
     }
 
+    /// Terminal frames for the streams: each r9 channel's into it
+    /// (`r9_frames`); no other attachment streams.
     fn frames(&mut self, cx: &mut Cx) {
-        self.flush_terminal(cx);
-        if !self.terminal_out.is_empty() {
-            if self.terminal_out.len() > TERMINAL_BACKLOG {
-                self.congested(cx);
-            }
-            return;
-        }
         let keys: Vec<(String, String)> = self.streams.keys().cloned().collect();
-        let mut failed = Vec::new();
         for key in keys {
             if self.r9.owns(&key.0) {
                 self.r9_frames(&key, cx);
-                continue;
             }
-            if !self.current(&key.0) {
-                continue;
-            }
-            if self.frames_held(&key) {
-                continue;
-            }
-            let Some(session) = session_of(cx, &key.1) else {
-                continue;
-            };
-            if !session.synced() {
-                continue;
-            }
-            let exit = (session.state != BrokerState::Running).then(|| {
-                session
-                    .exit_status
-                    .clone()
-                    .unwrap_or_else(|| "exited".into())
-            });
-            let stream = self.streams.get_mut(&key).expect("listed");
-            match stream.frames(session.screen(), exit.as_deref()) {
-                Ok(messages) => {
-                    for message in messages {
-                        let text =
-                            serde_json::to_string(&AstationMessage::Terminal(message.into()))
-                                .expect("terminal messages serialize");
-                        self.terminal_out.push_back(Queued::Frame(text));
-                    }
-                }
-                Err(error) => failed.push((key, error)),
-            }
-        }
-        for (key, error) in failed {
-            if let Some(stream) = self.streams.remove(&key) {
-                self.terminal_error(&key.0, &key.1, Some(&stream.stream_id), "busy", &error, cx);
-            }
-        }
-        self.flush_terminal(cx);
-        if self.terminal_out.len() > TERMINAL_BACKLOG {
-            self.congested(cx);
         }
     }
 
@@ -4832,47 +4398,14 @@ impl HostBridge {
             }
             Err(error) => {
                 if let Some(stream) = self.streams.remove(key) {
-                    self.terminal_error(
-                        &key.0,
-                        &key.1,
-                        Some(&stream.stream_id),
-                        "busy",
-                        &error,
-                        cx,
-                    );
+                    self.terminal_error(&key.0, &key.1, Some(&stream.stream_id), "busy", &error);
                 }
             }
         }
     }
 
-    /// The terminal transport fell behind: the frames waiting go and every
-    /// stream ends (viewers subscribe again); `written` acks and errors stay
-    /// queued, in order. r9 channels' streams aren't on that transport.
-    fn congested(&mut self, cx: &mut Cx) {
-        drop_frames(&mut self.terminal_out);
-        let link_streams: Vec<(String, String)> = self
-            .streams
-            .keys()
-            .filter(|(att, _)| !self.r9.owns(att))
-            .cloned()
-            .collect();
-        let streams: Vec<((String, String), FrameStream)> = link_streams
-            .into_iter()
-            .filter_map(|k| self.streams.remove(&k).map(|s| (k, s)))
-            .collect();
-        for ((att, sid), stream) in streams {
-            self.terminal_error(
-                &att,
-                &sid,
-                Some(&stream.stream_id),
-                "busy",
-                "Terminal transport congested; subscribe again",
-                cx,
-            );
-        }
-    }
-
-    /// A terminal-v1 `error`, on the terminal stream (after what is queued).
+    /// A terminal-v1 `error` on the terminal stream, into the attachment's
+    /// r9 channel (after what is queued there).
     fn terminal_error(
         &mut self,
         attachment: &str,
@@ -4880,9 +4413,10 @@ impl HostBridge {
         stream_id: Option<&str>,
         code: &str,
         message: &str,
-        cx: &mut Cx,
     ) {
-        self.refused(code);
+        if !self.r9.owns(attachment) {
+            return;
+        }
         let mut data = json!({
             "v": 1, "op": "error", "terminal_id": sid, "code": code, "message": message,
         });
@@ -4890,20 +4424,15 @@ impl HostBridge {
             data["stream_id"] = Value::String(stream_id.into());
         }
         let text = json!({"type": "terminal", "data": data}).to_string();
-        if self.r9.owns(attachment) {
-            let host_id = self.host.context().atem_device_id.clone();
-            self.r9.deliver_family(
-                attachment,
-                sid,
-                &text,
-                &self.projects,
-                &host_id,
-                host_now().mono_ms,
-            );
-            return;
-        }
-        self.terminal_out.push_back(Queued::Other(text));
-        self.flush_terminal(cx);
+        let host_id = self.host.context().atem_device_id.clone();
+        self.r9.deliver_family(
+            attachment,
+            sid,
+            &text,
+            &self.projects,
+            &host_id,
+            host_now().mono_ms,
+        );
     }
 
     // ── chat-v1 ──
@@ -4927,7 +4456,6 @@ impl HostBridge {
                         Some(&stream_id),
                         "stale_target",
                         "Invalid terminal acknowledgement; subscribe again",
-                        cx,
                     );
                 }
             }
@@ -5336,21 +4864,34 @@ impl HostBridge {
     }
 }
 
-/// The link the App holds now: its generation while authenticated.
-/// What the link's attachment may do: `view` and `control` (tests can make
-/// it view-only).
-fn link_permissions() -> Vec<Permission> {
-    #[cfg(test)]
-    if VIEW_ONLY_LINK.with(std::cell::Cell::get) {
-        return vec![Permission::View];
+/// Why an r8 `hello` is refused: this host has a device list (`listed`:
+/// open, or one that failed to open), or none is pinned.
+fn r8_refusal_for(listed: bool) -> &'static str {
+    if listed {
+        R8_REFUSED
+    } else {
+        R8_REFUSED_NO_PIN
     }
-    vec![Permission::View, Permission::Control]
+}
+
+/// Whether `src` is paired: a pairing with its current binding, what `atem
+/// pair verify` needs (`NO_LIST_LINE` advises it only then).
+fn paired(src: &crate::profile::Sources) -> bool {
+    crate::pairing::load(src).is_ok_and(|state| state.binding.is_some())
+}
+
+/// runtime.log: this host has no device list, so it serves no remote
+/// session (`NO_LIST_LINE`).
+fn say_no_list() {
+    eprintln!("{NO_LIST_LINE}");
+    #[cfg(test)]
+    NO_LIST_SAID.with(|said| said.set(said.get() + 1));
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Tests: the next link attaches view-only.
-    pub(super) static VIEW_ONLY_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: how often this thread's runtime said it has no device list.
+    pub(super) static NO_LIST_SAID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The text of the `error` before a `close` with `reason`.
@@ -5508,6 +5049,7 @@ fn station_link_kind(app: &App) -> LinkKind {
     }
 }
 
+/// The link the App holds now: its generation while authenticated.
 fn app_link(app: &App) -> Option<u64> {
     (app.astation_connected
         && !app.station_direct_blocked()
@@ -5618,17 +5160,6 @@ pub(super) fn classify(result: &WriteOutcome) -> Option<DispatchReport> {
     }
 }
 
-/// A terminal message waiting for the transport.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Queued {
-    Frame(String),
-    Other(String),
-}
-
-pub(super) fn drop_frames(queue: &mut VecDeque<Queued>) {
-    queue.retain(|q| matches!(q, Queued::Other(_)));
-}
-
 pub(super) fn complete_envelope(
     conversation: &str,
     sid: &str,
@@ -5728,85 +5259,6 @@ fn chat_error(
     chat_envelope(conversation, sid, "error", head, body)
 }
 
-/// One line in runtime.log per session handshake outcome of the `hello`
-/// `id`: welcomed, replaced (and welcomed) or refused with its code. Never a
-/// payload; attachments by their first 8 characters.
-fn log_hello(id: &str, effects: &[Effect]) -> Option<HelloOutcome> {
-    use crate::session_protocol::wire::{Op, SessionMessage};
-    let short = |a: &str| a.chars().take(8).collect::<String>();
-    let mut replaced = None;
-    for effect in effects {
-        match effect {
-            Effect::Replaced { old, new } => replaced = Some((short(old), short(new))),
-            Effect::Send {
-                message:
-                    Envelope::Session(SessionMessage {
-                        re: Some(re), op, ..
-                    }),
-                ..
-            } if re == id => match op {
-                Op::Welcome {
-                    attachment_gen,
-                    host_trust_gen,
-                    ..
-                } => {
-                    let replaced = replaced
-                        .as_ref()
-                        .map(|(old, new)| (old.as_str(), new.as_str()));
-                    log_handshake(&welcome_line(
-                        replaced,
-                        &short(attachment_gen),
-                        *host_trust_gen,
-                    ));
-                    return Some(HelloOutcome::Welcomed);
-                }
-                Op::Error { code, .. } => {
-                    let code = serde_json::to_value(code)
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_string))
-                        .unwrap_or_default();
-                    log_handshake(&format!("refused {code}"));
-                    return Some(HelloOutcome::Refused(code));
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-    None
-}
-
-/// runtime.log's welcome line: the attachment (or the one it replaced) and
-/// the host trust generation the welcome carried.
-fn welcome_line(replaced: Option<(&str, &str)>, attachment: &str, trust_gen: u64) -> String {
-    match replaced {
-        Some((old, new)) => {
-            format!("replaced attachment {old} with {new}; welcome (trust gen {trust_gen})")
-        }
-        None => format!("welcome (attachment {attachment}, trust gen {trust_gen})"),
-    }
-}
-
-/// What became of a session `hello`.
-enum HelloOutcome {
-    Welcomed,
-    /// Refused with this error code.
-    Refused(String),
-}
-
-fn log_handshake(what: &str) {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-        % 86_400;
-    eprintln!(
-        "{:02}:{:02}:{:02} atem runtime: session hello: {what}",
-        secs / 3600,
-        secs / 60 % 60,
-        secs % 60
-    );
-}
-
 /// runtime.log's line for a request allowed by a session rule: the session,
 /// the tool and the rule, never the command or its summary.
 pub(super) fn auto_allowed_line(sid: &str, tool: &str, rule_id: &str) -> String {
@@ -5821,42 +5273,6 @@ pub(super) fn rule_revoked_line(sid: &str, rule_id: &str, ok: bool) -> String {
     } else {
         format!("atem runtime: {sid}: session rule {rule_id} not revoked (no longer active)")
     }
-}
-
-/// The code of an error reply: a session `error`, a terminal-v1 `error`, or
-/// a `rejected` receipt.
-fn error_code(message: &Envelope) -> Option<String> {
-    use crate::session_protocol::wire::{Op, ReceiptState};
-    match message {
-        Envelope::Session(m) => match &m.op {
-            Op::Error { code, .. } => serde_json::to_value(code)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string)),
-            Op::Receipt(r) if r.state == ReceiptState::Rejected => Some("rejected".into()),
-            _ => None,
-        },
-        Envelope::Family(f) if f.family == "terminal" => {
-            let data = f.data.as_ref()?;
-            (data["op"] == "error").then(|| data["code"].as_str().unwrap_or("?").to_string())
-        }
-        Envelope::Family(_) => None,
-    }
-}
-
-/// A session `error{code:"unauthorized"}` for a link without an attachment.
-fn unauthorized(re: Option<String>) -> String {
-    use crate::session_protocol::wire::{ErrorCode, Op, SessionMessage};
-    let message = Envelope::Session(SessionMessage {
-        id: uuid::Uuid::new_v4().to_string(),
-        re,
-        op: Op::Error {
-            code: ErrorCode::Unauthorized,
-            detail: None,
-            revision: None,
-            controller: None,
-        },
-    });
-    String::from_utf8(wire::encode(&message)).expect("wire JSON is UTF-8")
 }
 
 /// Without a session host (its journal could not be opened), session-family
@@ -5878,4 +5294,4 @@ pub fn refuse_all(app: &mut App) {
 
 #[cfg(test)]
 #[path = "host_bridge_tests.rs"]
-mod tests;
+pub(in crate::runtime) mod tests;

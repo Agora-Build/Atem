@@ -82,7 +82,7 @@ impl Rig {
         Self::start_full(verified, held, true, AuthReply::Authenticated, plan)
     }
 
-    /// [`Rig::start_with`]; `pinned: false`: no device list (an r8 host);
+    /// [`Rig::start_with`]; `pinned: false`: a host with no device list;
     /// `auth`: how Astation answers Atem's `auth` from the first link on.
     fn start_full(
         verified: bool,
@@ -421,8 +421,8 @@ fn an_ok_after_auth_required_then_a_grant_authenticates_the_link() {
     assert!(rig.event(Duration::from_secs(2)).is_none(), "same link");
 }
 
-/// Carrier (A), (c): a host without a device list (an r8 host, as at
-/// pairing and first verification) answers no challenge, sends no proof
+/// Carrier (A), (c): a host with no device list (as at pairing and first
+/// verification) answers no challenge, sends no proof
 /// and authenticates to its Astation in the room as before (its saved
 /// session; the pairing ceremony itself is `astation_op_binary`'s).
 #[test]

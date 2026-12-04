@@ -41,6 +41,14 @@ const OLDER_RUNTIME_NOTE: &str = " (started by another atem build, and Atem's ru
 /// Authorization, relay and local agents without a running runtime.
 pub const NO_RUNTIME: &str = "no runtime running";
 
+/// The Authorization line of a host with no device list pinned (session-v1
+/// "No r8 admission").
+const NO_PIN_LINE: &str = "not authorized (no device list pinned; Atem serves remote sessions only over r9: run atem pair verify)";
+/// The Authorization line of a host whose device list failed to open: the
+/// `Device list:` line says why. No missing pin: the runtime's refusal names
+/// a device list, and `atem pair verify` never verifies over one.
+const LIST_FAILED_LINE: &str = "not authorized (the device list failed to open; see Device list)";
+
 /// `atem pair verify` on a device the Astation revoked.
 pub fn revoked_message(astation_id: &str) -> String {
     format!(
@@ -375,7 +383,7 @@ pub fn gather_full(
         if welcome.build != crate::memory::cred_agent::build_id());
     let (credentials, mut notes) = credentials_line(&src.paths.cred, agent, runtime_differs);
     let unlocked = matches!(agent, Some(Ok(status)) if status.unlocked);
-    let (authorization, relay, local_agents) = runtime_lines(runtime, local_hhmm);
+    let (authorization, relay, local_agents) = runtime_lines(runtime);
     let device_list = match runtime {
         Look::Running { .. } => device_list_line(runtime, local_datetime),
         // No runtime: what the files say (read only).
@@ -545,16 +553,6 @@ pub fn gather(src: &Sources) -> StatusReport {
     gather_full(src, agent.as_ref(), &runtime)
 }
 
-/// `HH:MM` of the Unix ms `at` in the local time zone.
-fn local_hhmm(at: u64) -> String {
-    let t = (at / 1000) as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
-        return "?".into();
-    }
-    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
-}
-
 /// A Unix ms time as local `YYYY-MM-DD HH:MM`.
 pub(crate) fn local_datetime(at: u64) -> String {
     let t = (at / 1000) as libc::time_t;
@@ -572,19 +570,24 @@ pub(crate) fn local_datetime(at: u64) -> String {
     )
 }
 
-/// What is left of an authorization: `23 h left`, `5 min left`.
-fn time_left(ms: u64) -> String {
-    let minutes = ms / 60_000;
-    if minutes >= 60 {
-        format!("{} h left", minutes / 60)
-    } else {
-        format!("{minutes} min left")
-    }
+/// Whether a device list is pinned, as `HostBridge::list_pinned` says (a list
+/// that is there and opened: `open`, `held`, `frozen` or `paused`; `failed`
+/// and no `device_list` at all are not). A reply from a runtime of an older
+/// build has no `list_pinned` (it reads as false), so the same reply's
+/// `device_list` decides too: otherwise right after an upgrade this line
+/// would say "no device list pinned" beside a `Device list:` line that shows
+/// one.
+fn list_is_pinned(status: &crate::runtime::protocol::RuntimeStatus) -> bool {
+    status.list_pinned
+        || status
+            .device_list
+            .as_ref()
+            .is_some_and(|list| list.state != "failed")
 }
 
 /// The Authorization, Relay and Local agents lines from a passive look at
-/// the runtime (`hhmm` formats a Unix ms time of day).
-pub fn runtime_lines(look: &Look, hhmm: impl Fn(u64) -> String) -> (Line, Line, Line) {
+/// the runtime.
+pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
     use crate::runtime::protocol::Transport;
     let status = match look {
         Look::NotRunning => {
@@ -631,28 +634,16 @@ pub fn runtime_lines(look: &Look, hhmm: impl Fn(u64) -> String) -> (Line, Line, 
         "r9 routed (no Astation)".into()
     } else if !status.astation {
         "not authorized (Astation not connected)".into()
-    } else if !status.attachment {
-        "not authorized (the Astation link isn't a verified pairing; run atem pair verify)".into()
-    } else if let Some(welcomed) = &status.welcomed {
-        format!(
-            "authorized (r{}, since {}, {})",
-            welcomed.revision,
-            hhmm(welcomed.at_ms),
-            time_left(welcomed.ms_left)
-        )
-    } else if let Some(refused) = &status.refused {
-        match refused.revision {
-            Some(revision) => format!(
-                "refused (Astation sent revision {revision}; needs r{})",
-                refused.needs
-            ),
-            None => format!(
-                "refused (Astation sent no revision; needs r{})",
-                refused.needs
-            ),
-        }
+    } else if status
+        .device_list
+        .as_ref()
+        .is_some_and(|list| list.state == "failed")
+    {
+        LIST_FAILED_LINE.into()
+    } else if !list_is_pinned(status) {
+        NO_PIN_LINE.into()
     } else {
-        "not authorized (Astation connected but no session hello yet)".into()
+        "r9 only (each client's channel is authorized by the device list)".into()
     };
     // The Station's suspension of this host's service (the delegated
     // host-work design III.5), as the runtime shows it.
@@ -1109,7 +1100,9 @@ pub(crate) mod tests {
             pairing: Line::new("paired (astation-1)"),
             verification: Line::new("verified (safety code MN3H-A74N-FJE4)"),
             credentials: Line::new("locked"),
-            authorization: Line::new("authorized (r8, since 18:25, 23 h left)"),
+            authorization: Line::new(
+                "r9 only (each client's channel is authorized by the device list)",
+            ),
             relay: Line::new("connected locally"),
             local_agents: Line::new("2 running (claude ready, codex ready)"),
             device_list: None,
@@ -1125,7 +1118,7 @@ pub(crate) mod tests {
              Pairing:        paired (astation-1)\n\
              Verification:   verified (safety code MN3H-A74N-FJE4)\n\
              Credentials:    locked\n\
-             Authorization:  authorized (r8, since 18:25, 23 h left)\n\
+             Authorization:  r9 only (each client's channel is authorized by the device list)\n\
              Relay:          connected locally\n\
              Local agents:   2 running (claude ready, codex ready)\n"
         );
@@ -1951,9 +1944,7 @@ pub(crate) mod tests {
     // ── The runtime's lines ──
 
     use crate::runtime::client::{Locator, Welcome, look};
-    use crate::runtime::protocol::{
-        Refusal, RuntimeMsg, RuntimeStatus, SessionSummary, Transport, Welcomed,
-    };
+    use crate::runtime::protocol::{RuntimeMsg, RuntimeStatus, SessionSummary, Transport};
 
     fn welcome(build: &str) -> Welcome {
         Welcome {
@@ -1993,9 +1984,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The three lines' values for `look`, with times shown as `@<ms>`.
+    /// The three lines' values for `look`.
     fn lines(look: &Look) -> [String; 3] {
-        let (a, r, l) = runtime_lines(look, |ms| format!("@{ms}"));
+        let (a, r, l) = runtime_lines(look);
         [a.value, r.value, l.value]
     }
 
@@ -2005,19 +1996,17 @@ pub(crate) mod tests {
             transport: Some(transport),
             relay: (transport == Transport::Relay)
                 .then(|| "station.agora.build as Genie-dc1649f-956631ec".into()),
-            attachment: true,
             ..Default::default()
         }
     }
 
+    const NO_PIN: &str = "not authorized (no device list pinned; Atem serves remote sessions only over r9: run atem pair verify)";
+    const PINNED: &str = "r9 only (each client's channel is authorized by the device list)";
+    const LIST_FAILED: &str = "not authorized (the device list failed to open; see Device list)";
+
     #[test]
-    fn a_welcomed_link_is_authorized_with_its_revision_time_and_what_is_left() {
+    fn an_unpinned_host_says_r9_only_and_how_to_pin() {
         let status = RuntimeStatus {
-            welcomed: Some(Welcomed {
-                revision: 8,
-                at_ms: 1_000,
-                ms_left: 23 * 3_600_000 + 59 * 60_000,
-            }),
             sessions: vec![
                 session("claude", "running", "ready"),
                 session("codex", "running", "working"),
@@ -2028,55 +2017,111 @@ pub(crate) mod tests {
         assert_eq!(
             lines(&running(status)),
             [
-                "authorized (r8, since @1000, 23 h left)",
+                NO_PIN,
                 "connected via relay (station.agora.build as Genie-dc1649f-956631ec)",
                 "2 running (claude ready, codex working); 1 exited",
             ]
         );
+        assert_eq!(lines(&running(connected(Transport::Local)))[0], NO_PIN);
+    }
+
+    #[test]
+    fn a_pinned_host_says_its_clients_are_authorized_by_the_list() {
         let status = RuntimeStatus {
-            welcomed: Some(Welcomed {
-                revision: 8,
-                at_ms: 5,
-                ms_left: 5 * 60_000,
-            }),
+            list_pinned: true,
             ..connected(Transport::Local)
         };
         let [authorization, relay, agents] = lines(&running(status));
-        assert_eq!(authorization, "authorized (r8, since @5, 5 min left)");
+        assert_eq!(authorization, PINNED);
         assert_eq!(relay, "connected locally");
         assert_eq!(agents, "none running");
     }
 
+    /// A reply from an older runtime has no `list_pinned`: its `device_list`
+    /// decides, as `HostBridge::list_pinned` would.
     #[test]
-    fn a_connected_link_without_a_welcome_says_why() {
-        let [authorization, ..] = lines(&running(connected(Transport::Local)));
-        assert_eq!(
-            authorization,
-            "not authorized (Astation connected but no session hello yet)"
-        );
-        // The last refused hello, by revision.
-        let refused = |revision| RuntimeStatus {
-            refused: Some(Refusal {
-                revision,
-                needs: 8,
-                at_ms: 1,
+    fn an_older_runtimes_reply_still_shows_a_pinned_list_as_r9_only() {
+        use crate::runtime::protocol::DeviceListStatus;
+        let with = |state: &str| RuntimeStatus {
+            device_list: Some(DeviceListStatus {
+                state: state.into(),
+                ..Default::default()
             }),
             ..connected(Transport::Local)
         };
-        assert_eq!(
-            lines(&running(refused(Some(7))))[0],
-            "refused (Astation sent revision 7; needs r8)"
-        );
-        assert_eq!(
-            lines(&running(refused(None)))[0],
-            "refused (Astation sent no revision; needs r8)"
-        );
-        // A link that isn't a verified pairing gets no attachment.
-        let unverified = RuntimeStatus {
-            attachment: false,
-            ..connected(Transport::Local)
+        for state in ["open", "held", "frozen", "paused"] {
+            assert_eq!(lines(&running(with(state)))[0], PINNED, "{state}");
+        }
+        assert_eq!(lines(&running(with("failed")))[0], LIST_FAILED);
+        assert_eq!(lines(&running(connected(Transport::Local)))[0], NO_PIN);
+    }
+
+    /// A device list that failed to open is no missing pin: the runtime
+    /// refuses an r8 `hello` naming a device list, and `atem pair verify`
+    /// doesn't verify over one, so the line points to `Device list:`
+    /// instead (this build's reply: not pinned, the list `failed`). The
+    /// earlier lines keep their precedence over it.
+    #[test]
+    fn a_list_that_failed_to_open_points_to_the_device_list_line() {
+        use crate::runtime::protocol::DeviceListStatus;
+        let failed = |status: RuntimeStatus| RuntimeStatus {
+            list_pinned: false,
+            device_list: Some(DeviceListStatus {
+                state: "failed".into(),
+                text: "failed (unreadable); remote access is off".into(),
+                ..Default::default()
+            }),
+            ..status
         };
-        assert!(lines(&running(unverified))[0].contains("isn't a verified pairing"));
+        for transport in [Transport::Local, Transport::Relay] {
+            assert_eq!(
+                lines(&running(failed(connected(transport))))[0],
+                LIST_FAILED
+            );
+        }
+        let offline = failed(RuntimeStatus::default());
+        assert_eq!(
+            lines(&running(offline))[0],
+            "not authorized (Astation not connected)"
+        );
+        let halted = failed(RuntimeStatus {
+            journal_halted: true,
+            ..connected(Transport::Local)
+        });
+        assert_eq!(
+            lines(&running(halted))[0],
+            "paused (journal halted; run atem runtime restart)"
+        );
+    }
+
+    /// The earlier lines keep their precedence over the pin text.
+    #[test]
+    fn the_earlier_authorization_lines_keep_their_precedence() {
+        let pinned = |status: RuntimeStatus| RuntimeStatus {
+            list_pinned: true,
+            ..status
+        };
+        let halted = pinned(RuntimeStatus {
+            journal_halted: true,
+            ..connected(Transport::Local)
+        });
+        assert_eq!(
+            lines(&running(halted))[0],
+            "paused (journal halted; run atem runtime restart)"
+        );
+        let down = pinned(RuntimeStatus::default());
+        assert_eq!(
+            lines(&running(down))[0],
+            "not authorized (Astation not connected)"
+        );
+        let reauth = pinned(RuntimeStatus {
+            reauthenticating: true,
+            ..connected(Transport::Local)
+        });
+        assert_eq!(
+            lines(&running(reauth))[0],
+            "not authorized (Astation is authenticating the link again)"
+        );
     }
 
     /// §R9.7b: a relay link routed for r9 only, no Astation.
@@ -2084,7 +2129,6 @@ pub(crate) mod tests {
     fn a_routed_link_says_so() {
         let routed = RuntimeStatus {
             astation: false,
-            attachment: false,
             routed: true,
             ..connected(Transport::Relay)
         };
@@ -2144,7 +2188,6 @@ pub(crate) mod tests {
         );
         let routed = RuntimeStatus {
             astation: false,
-            attachment: false,
             routed: true,
             suspended: Some(TEXT.into()),
             ..connected(Transport::Relay)
@@ -2260,10 +2303,7 @@ pub(crate) mod tests {
         let mut src = Sources::in_dir(dir.path());
         src.runtime = Some(locator);
         let report = gather(&src);
-        assert_eq!(
-            report.authorization.value,
-            "not authorized (Astation connected but no session hello yet)"
-        );
+        assert_eq!(report.authorization.value, NO_PIN);
         assert_eq!(report.relay.value, "connected locally");
         assert_eq!(report.local_agents.value, "1 running (claude ready)");
     }

@@ -48,7 +48,7 @@ hosts, so it comes with host senders instead (§11.5, agreed with Astation
 | `host.attachments` | `attachment_put` |
 
 A host lists all five in r9 `welcome.features` when hosting is enabled and
-healthy and its work database is open, else none; an r8 host never does.
+healthy and its work database is open, else none; a host without a pinned list serves no remote client at all.
 Three more, `host.delegated`, `host.alerts` and `host.senders`, belong to
 delegated work (§11, planned): no host lists them in this version.
 Clients check the feature before sending. When hosting turns off under an open

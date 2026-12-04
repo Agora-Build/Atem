@@ -379,27 +379,6 @@ pub enum Transport {
     Relay,
 }
 
-/// The link's session attachment was welcomed (session-v1 `hello`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Welcomed {
-    /// The atem-session revision it was welcomed under.
-    pub revision: u64,
-    /// When (wall clock, Unix ms).
-    pub at_ms: u64,
-    /// What is left of the link's authorization.
-    pub ms_left: u64,
-}
-
-/// The last `hello` the runtime refused for its revision.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Refusal {
-    /// The revision that `hello` named (`None`: none).
-    pub revision: Option<u64>,
-    /// The revision the runtime needs.
-    pub needs: u64,
-    pub at_ms: u64,
-}
-
 /// The r9 device list of the runtime (atem-session-v1.md §R9.3, §R9.5), as
 /// `atem status`, `atem agent list` and the terminal's status row show it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,13 +446,10 @@ pub struct RuntimeStatus {
     /// design III.5, `app/suspension.rs`), until it is lifted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspended: Option<String>,
-    /// The link has a session attachment (a verified pairing).
+    /// A device list is pinned and usable (`HostBridge::list_pinned`): the
+    /// only way remote sessions are served, over r9 channels.
     #[serde(default)]
-    pub attachment: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub welcomed: Option<Welcomed>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refused: Option<Refusal>,
+    pub list_pinned: bool,
     /// A journal write failed: nothing is admitted until a restart.
     #[serde(default)]
     pub journal_halted: bool,

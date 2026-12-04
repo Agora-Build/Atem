@@ -15,7 +15,11 @@ use crate::runtime::protocol::{
     SessionSummary,
 };
 use crate::runtime::server::{Options, serve};
+use crate::runtime::test_r9::{ChannelPeer, Link, Next, client_ms, mac_identity, pin_list};
+use crate::session_protocol::membership::r9log::TestLog;
+use crate::session_protocol::wire::Op as SessionOp;
 use crate::websocket_client::{AstationClient, AstationMessage};
+use atem_client::connect::Event;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -99,19 +103,6 @@ struct Peer {
     from_atem: mpsc::UnboundedReceiver<Value>,
     seen: Vec<Value>,
     closed: bool,
-    /// From the session-v1 welcome.
-    welcome: Value,
-    /// The viewer's screen: frames applied up to `view_at`.
-    view: vt100::Parser,
-    view_at: usize,
-    /// r9: per channel handle, the index in `seen` read up to.
-    channel_at: std::collections::HashMap<String, usize>,
-}
-
-/// A client's monotonic ms (its own clock).
-fn client_ms() -> u64 {
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 impl Peer {
@@ -163,92 +154,8 @@ impl Peer {
             from_atem,
             seen: Vec::new(),
             closed: false,
-            welcome: Value::Null,
-            view: vt100::Parser::new(24, 80, 0),
-            view_at: 0,
-            channel_at: Default::default(),
         };
         (format!("ws://{address}/ws"), peer)
-    }
-
-    /// r9 (§R9.7a): the next `frame` Atem sends on `handle` (its inner
-    /// frame's bytes), or `Err(reason)` for its `close`.
-    async fn channel_next(&mut self, handle: &str) -> Result<Vec<u8>, Option<String>> {
-        let from = self.channel_at.get(handle).copied().unwrap_or(0);
-        let h = handle.to_string();
-        let at = self
-            .wait_from(from, |v| {
-                v["type"] == "channel" && v["channel"] == h.as_str()
-            })
-            .await;
-        self.channel_at.insert(handle.to_string(), at + 1);
-        let v = self.seen[at].clone();
-        match v["event"].as_str() {
-            Some("frame") => Ok(serde_json::to_vec(&v["frame"]).unwrap()),
-            _ => Err(v["reason"].as_str().map(str::to_string)),
-        }
-    }
-
-    /// The router side: one client frame on `handle`.
-    fn channel_send(&self, handle: &str, frame: &[u8]) {
-        self.to_atem
-            .send(crate::session_protocol::r9::envelope::frame(handle, frame))
-            .unwrap();
-    }
-
-    /// Opens `handle` and runs a full `atem-ch1` handshake for `identity`
-    /// with `log`'s keys; the attachment, or the refusal's code and detail.
-    async fn r9_connect(
-        &mut self,
-        handle: &str,
-        log: &crate::session_protocol::membership::r9log::TestLog,
-        host_id: &str,
-        identity: atem_client::connect::Identity,
-    ) -> Result<atem_client::connect::Attached, (String, Option<String>)> {
-        use crate::session_protocol::r9::envelope;
-        self.to_atem
-            .send(envelope::open(handle, envelope::Transport::Direct))
-            .unwrap();
-        let (connecting, init) = atem_client::connect::Connector::new(host_id)
-            .start(&log.log, client_ms())
-            .map_err(|e| (format!("{e:?}"), None))?;
-        self.channel_send(handle, &init);
-        let accept = self
-            .channel_next(handle)
-            .await
-            .map_err(|r| ("closed".into(), r))?;
-        if let Ok(atem_client::channel::wire::Frame::Error { code }) =
-            atem_client::channel::wire::parse_frame(&accept)
-        {
-            return Err((code, None));
-        }
-        let (welcoming, finish) = connecting
-            .on_accept(&accept, &log.log, &log.keys, &identity, client_ms())
-            .map_err(|e| (format!("{e:?}"), None))?;
-        self.channel_send(handle, &finish);
-        let first = self
-            .channel_next(handle)
-            .await
-            .map_err(|r| ("closed".into(), r))?;
-        match welcoming.on_frame(&first, &log.log, client_ms()) {
-            Ok(attached) => Ok(attached),
-            Err(atem_client::connect::ConnectError::Refused { error, .. }) => {
-                Err((error.code.clone(), error.detail.clone()))
-            }
-            Err(e) => Err((format!("{e:?}"), None)),
-        }
-    }
-
-    /// Sends `frame` on `handle` and returns the events of Atem's next record.
-    async fn r9_round(
-        &mut self,
-        handle: &str,
-        attached: &mut atem_client::connect::Attached,
-        frame: &[u8],
-    ) -> Vec<atem_client::connect::Event> {
-        self.channel_send(handle, frame);
-        let reply = self.channel_next(handle).await.expect("a record");
-        attached.on_frame(&reply, client_ms()).unwrap()
     }
 
     fn send(&self, message: &AstationMessage) {
@@ -332,64 +239,129 @@ impl Peer {
     /// session-v1 hello; the welcome (or the error).
     async fn hello(&mut self) -> Value {
         let id = self.request("hello", json!({"revision": 8}));
-        let reply = self.reply(&id).await;
-        if reply["op"] == "welcome" {
-            self.welcome = reply.clone();
+        self.reply(&id).await
+    }
+}
+
+/// Astation's viewer on a pinned profile: the Mac's r9 channel on the
+/// peer's link, listing the sessions and viewing one's terminal (the
+/// session-v1 attachment that stays across an operation).
+struct Viewer {
+    channels: ChannelPeer,
+    attached: atem_client::connect::Attached,
+    handle: &'static str,
+    view: vt100::Parser,
+}
+
+impl Viewer {
+    /// Opens the Mac's channel `handle` on `peer`'s link.
+    async fn open(peer: &mut Peer, log: &TestLog, host_id: &str, handle: &'static str) -> Self {
+        let mut channels = ChannelPeer::default();
+        let mut link = Link::new(&peer.to_atem, &mut peer.from_atem, &mut peer.seen);
+        let attached = channels
+            .open(&mut link, handle, log, host_id, mac_identity())
+            .await
+            .unwrap_or_else(|e| panic!("refused: {e:?}"));
+        Self {
+            channels,
+            attached,
+            handle,
+            view: vt100::Parser::new(24, 80, 0),
         }
-        reply
+    }
+
+    /// Lists the sessions until `sid` is in the registry.
+    async fn list_until(&mut self, peer: &mut Peer, sid: &str) {
+        let mut link = Link::new(&peer.to_atem, &mut peer.from_atem, &mut peer.seen);
+        let (_, frame) = self.attached.list(client_ms()).unwrap();
+        self.channels.send_sealed(&link, self.handle, &frame);
+        tokio::time::timeout(WAIT, async {
+            loop {
+                match self
+                    .channels
+                    .next(&mut link, self.handle, &mut self.attached, WAIT)
+                    .await
+                {
+                    Next::Events(events) => {
+                        if events.iter().any(|e| {
+                            matches!(e, Event::Session(m)
+                                if matches!(&m.op, SessionOp::Sessions { sessions, .. }
+                                    if sessions.iter().any(|d| d.session_id == sid)))
+                        }) {
+                            return;
+                        }
+                    }
+                    other => panic!("no sessions: {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the session never listed"));
     }
 
     fn binding(&self, sid: &str, process_gen: &str) -> Value {
+        let w = self.attached.welcome();
         json!({
-            "target": {"account_id": self.welcome["account_id"],
-                       "atem_device_id": self.welcome["atem_device_id"],
-                       "host_trust_gen": self.welcome["host_trust_gen"],
+            "target": {"account_id": w.account_id,
+                       "atem_device_id": w.atem_device_id,
+                       "host_trust_gen": w.host_trust_gen,
                        "session_id": sid, "process_gen": process_gen},
-            "attachment_gen": self.welcome["attachment_gen"],
+            "attachment_gen": w.attachment_gen,
         })
     }
 
     /// Subscribes to `sid`'s terminal and waits until its screen shows `text`.
-    async fn subscribe_until(&mut self, sid: &str, process_gen: &str, text: &str) {
-        self.send_json(json!({"type": "terminal", "data": {
+    async fn subscribe_until(&mut self, peer: &mut Peer, sid: &str, process_gen: &str, text: &str) {
+        let message = json!({"type": "terminal", "data": {
             "v": 1, "op": "subscribe", "terminal_id": sid, "generation": process_gen,
-            "binding": self.binding(sid, process_gen)}}));
-        self.frames_until(sid, text).await;
+            "binding": self.binding(sid, process_gen)}});
+        let link = Link::new(&peer.to_atem, &mut peer.from_atem, &mut peer.seen);
+        self.channels
+            .send(&link, self.handle, &mut self.attached, &message);
+        drop(link);
+        self.frames_until(peer, sid, text).await;
     }
 
     /// Applies `sid`'s frames (acknowledging each) until the viewer's
     /// screen shows `text`.
-    async fn frames_until(&mut self, sid: &str, text: &str) {
+    async fn frames_until(&mut self, peer: &mut Peer, sid: &str, text: &str) {
         tokio::time::timeout(WAIT, async {
-            loop {
-                if self.view.screen().contents().contains(text) {
-                    return;
+            let mut link = Link::new(&peer.to_atem, &mut peer.from_atem, &mut peer.seen);
+            while !self.view.screen().contents().contains(text) {
+                let events = match self
+                    .channels
+                    .next(&mut link, self.handle, &mut self.attached, WAIT)
+                    .await
+                {
+                    Next::Events(events) => events,
+                    other => panic!("no frame: {other:?}"),
+                };
+                for event in events {
+                    let Event::Family(family) = event else {
+                        continue;
+                    };
+                    let Some(frame) = family.data else { continue };
+                    if frame["op"] != "frame" || frame["terminal_id"] != sid {
+                        continue;
+                    }
+                    if frame["reset"] == true {
+                        self.view = vt100::Parser::new(
+                            frame["rows"].as_u64().unwrap() as u16,
+                            frame["cols"].as_u64().unwrap() as u16,
+                            0,
+                        );
+                    }
+                    let bytes = STANDARD.decode(frame["bytes"].as_str().unwrap()).unwrap();
+                    self.view.process(&bytes);
+                    let offset = frame["offset"].as_u64().unwrap() + bytes.len() as u64;
+                    let process_gen = frame["generation"].as_str().unwrap_or_default();
+                    let ack = json!({"type": "terminal", "data": {
+                        "v": 1, "op": "ack", "terminal_id": sid, "generation": process_gen,
+                        "binding": self.binding(sid, process_gen),
+                        "stream_id": frame["stream_id"], "offset": offset}});
+                    self.channels
+                        .send(&link, self.handle, &mut self.attached, &ack);
                 }
-                let at = self
-                    .wait_from(self.view_at, |v| {
-                        v["type"] == "terminal"
-                            && v["data"]["op"] == "frame"
-                            && v["data"]["terminal_id"] == sid
-                    })
-                    .await;
-                let frame = self.seen[at]["data"].clone();
-                self.view_at = at + 1;
-                if frame["reset"] == true {
-                    self.view = vt100::Parser::new(
-                        frame["rows"].as_u64().unwrap() as u16,
-                        frame["cols"].as_u64().unwrap() as u16,
-                        0,
-                    );
-                }
-                let bytes = STANDARD.decode(frame["bytes"].as_str().unwrap()).unwrap();
-                self.view.process(&bytes);
-                let offset = frame["offset"].as_u64().unwrap() + bytes.len() as u64;
-                let generation = frame["generation"].clone();
-                let process_gen = generation.as_str().unwrap_or_default().to_string();
-                self.send_json(json!({"type": "terminal", "data": {
-                    "v": 1, "op": "ack", "terminal_id": sid, "generation": process_gen,
-                    "binding": self.binding(sid, &process_gen),
-                    "stream_id": frame["stream_id"], "offset": offset}}));
             }
         })
         .await
@@ -907,8 +879,14 @@ fn pair_verify_runs_on_the_runtimes_link_and_sessions_stay_attached() {
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
         let mut frontend = rt.client().await;
         let session = rt.attached_session(&mut frontend).await;
-        // An unverified link gets no session attachment.
-        assert_eq!(peer.hello().await["op"], "error");
+        // No list yet: the link's r8 hello is refused, naming the missing pin.
+        let refused = peer.hello().await;
+        assert_eq!(refused["code"], "unsupported_version", "{refused}");
+        assert_eq!(
+            refused["detail"],
+            crate::session_protocol::host::R8_REFUSED_NO_PIN,
+            "{refused}"
+        );
 
         let (mut op, question, certificate, verifier) =
             verify_until_the_question(&rt, &mut peer, "acct-op").await;
@@ -956,8 +934,10 @@ fn pair_verify_runs_on_the_runtimes_link_and_sessions_stay_attached() {
             ),
         );
         let log = verifier.log.into_inner();
-        let mut attached = peer
-            .r9_connect("mac-1", &log, ATEM_ID, mac)
+        let mut channels = ChannelPeer::default();
+        let mut link = Link::new(&peer.to_atem, &mut peer.from_atem, &mut peer.seen);
+        let mut attached = channels
+            .open(&mut link, "mac-1", &log, ATEM_ID, mac)
             .await
             .unwrap_or_else(|e| panic!("refused: {e:?}"));
         let w = attached.welcome().clone();
@@ -966,7 +946,11 @@ fn pair_verify_runs_on_the_runtimes_link_and_sessions_stay_attached() {
         assert_eq!(w.principal, "member:dev-mac");
         assert_eq!(w.head, log.log.head());
         let (_, frame) = attached.list(client_ms()).unwrap();
-        let events = peer.r9_round("mac-1", &mut attached, &frame).await;
+        channels.send_sealed(&link, "mac-1", &frame);
+        let Next::Events(events) = channels.next(&mut link, "mac-1", &mut attached, WAIT).await
+        else {
+            panic!("no record");
+        };
         assert!(
             events
                 .iter()
@@ -1408,14 +1392,28 @@ fn cred_unlock_runs_on_the_runtimes_link_while_sessions_stay_attached() {
         paired(&profile);
         let (keys, mut server, _) = sealed_device(&profile, "0a1b2c3d");
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
+        // Verified, with its device list pinned: Astation views the session
+        // through the Mac's r9 channel.
+        let log = pin_list(
+            &crate::paths::ProfilePaths::in_dir(&profile),
+            crate::memory::fake_astation::ACCOUNT,
+            crate::memory::fake_astation::DEVICE_ID,
+            trust_gen(&profile),
+        );
         let (url, mut peer) = Peer::listen().await;
         let rt = Runtime::start(dir, Some(&url), agent.clone()).await;
         let mut frontend = rt.client().await;
         let session = rt.attached_session(&mut frontend).await;
-        // Verified: the link attaches and views the session.
-        let welcome = peer.hello().await;
-        assert_eq!(welcome["op"], "welcome", "{welcome}");
-        peer.subscribe_until(&session.id, &session.generation, "READY")
+        let mut viewer = Viewer::open(
+            &mut peer,
+            &log,
+            crate::memory::fake_astation::DEVICE_ID,
+            "mac-1",
+        )
+        .await;
+        viewer.list_until(&mut peer, &session.id).await;
+        viewer
+            .subscribe_until(&mut peer, &session.id, &session.generation, "READY")
             .await;
 
         let mut op = Op::start(rt.client().await, OpKind::CredUnlock, OpOptions::default()).await;
@@ -1455,7 +1453,9 @@ fn cred_unlock_runs_on_the_runtimes_link_while_sessions_stay_attached() {
             .await
             .unwrap();
         shows(&mut frontend, "UNLOCKED").await;
-        peer.frames_until(&session.id, "UNLOCKED").await;
+        viewer
+            .frames_until(&mut peer, &session.id, "UNLOCKED")
+            .await;
         rt.shutdown().await;
     });
 }
@@ -1805,11 +1805,24 @@ fn unpair_then_reload_drops_the_link_and_its_attachment() {
         let profile = dir.path().join("profile");
         paired(&profile);
         let (keys, _, _) = sealed_device(&profile, "0a1b2c3d");
+        let log = pin_list(
+            &crate::paths::ProfilePaths::in_dir(&profile),
+            crate::memory::fake_astation::ACCOUNT,
+            crate::memory::fake_astation::DEVICE_ID,
+            trust_gen(&profile),
+        );
         let (url, mut peer) = Peer::listen().await;
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
         let mut frontend = rt.client().await;
         let session = rt.attached_session(&mut frontend).await;
-        assert_eq!(peer.hello().await["op"], "welcome");
+        let mut viewer = Viewer::open(
+            &mut peer,
+            &log,
+            crate::memory::fake_astation::DEVICE_ID,
+            "mac-1",
+        )
+        .await;
+        viewer.list_until(&mut peer, &session.id).await;
         // A reload without a change keeps the link.
         let mut client = rt.client().await;
         client.send(&ClientMsg::Reload).await.unwrap();
@@ -2042,9 +2055,11 @@ fn the_link_leaves_a_migration_to_the_operation_running_one() {
         link.connect_raw(&url).await.unwrap();
         link.pin_astation_for_test(ASTATION);
         // An operation (or another finish) is running one.
-        let running = crate::websocket_client::migration_lock(&crate::paths::ProfilePaths::in_dir(&profile).cred)
-            .lock_owned()
-            .await;
+        let running = crate::websocket_client::migration_lock(
+            &crate::paths::ProfilePaths::in_dir(&profile).cred,
+        )
+        .lock_owned()
+        .await;
         let status = link.finish_pending_migration(ASTATION).await.unwrap();
         assert_eq!(
             status.as_deref(),
@@ -3235,49 +3250,13 @@ async fn rerun_until_continue(rt: &Runtime) -> (Op, u64) {
     (op, question)
 }
 
-/// Astation's r8 lease on an echo agent session of `rt` (attached by the
-/// local frontend returned): the session, its process generation and the
-/// lease epoch.
-async fn r8_lease(rt: &Runtime, peer: &mut Peer) -> (RuntimeClient, String, String, u64) {
-    let mut frontend = rt.client().await;
-    let session = rt.attached_session(&mut frontend).await;
-    let welcome = peer.hello().await;
-    assert_eq!(welcome["op"], "welcome", "no list: r8 is served: {welcome}");
-    let id = peer.request(
-        "acquire",
-        json!({"binding": peer.binding(&session.id, &session.generation), "takeover": false}),
-    );
-    let lease = peer.reply(&id).await;
-    assert_eq!(lease["op"], "lease", "{lease}");
-    let epoch = lease["binding"]["lease_epoch"].as_u64().unwrap();
-    (frontend, session.id, session.generation, epoch)
-}
-
-/// Astation renews its r8 lease: the reply's `op` (`lease` while it holds).
-async fn renew(peer: &mut Peer, sid: &str, process_gen: &str, epoch: u64) -> Value {
-    let mut binding = peer.binding(sid, process_gen);
-    binding["lease_epoch"] = epoch.into();
-    let id = peer.request("renew", json!({ "binding": binding }));
-    peer.reply(&id).await
-}
-
-/// Whether Astation was told its lease was revoked (what it got so far).
-fn lease_revoked(peer: &Peer) -> bool {
-    peer.seen.iter().any(|m| {
-        m["type"] == "session"
-            && m["data"]["op"] == "lease_changed"
-            && m["data"]["reason"] == "revoked"
-    })
-}
-
 /// Owner decision 2026-11-08 (#128): a host verified before device lists
 /// were pinned has none, and `atem pair verify` runs the ceremony again
 /// (its note says why and what starting does; nothing moves until `y`) in
 /// the next host trust generation, pinning the list the certificate
-/// carries. The pin ends Astation's r8 lease, as the note says. The same
-/// Astation's pin is updated (a new safety code) over the same device
-/// keys, the pairing and its session stay, and the host, which served r8
-/// while it had no list, now refuses r8 as every pinned host does.
+/// carries. The same Astation's pin is updated (a new safety code) over
+/// the same device keys, the pairing and its session stay, and the Mac is
+/// admitted through an r9 channel on the same link once the list is pinned.
 #[test]
 fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
     local(async {
@@ -3297,18 +3276,14 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
         );
         let (url, mut peer) = Peer::listen().await;
         let rt = Runtime::start(dir.clone(), Some(&url), agent).await;
-        // No list: Astation controls a session over r8, as today.
-        let (_frontend, sid, process_gen, epoch) = r8_lease(&rt, &mut peer).await;
+        let mut frontend = rt.client().await;
+        let agent_session = rt.attached_session(&mut frontend).await;
 
         let (mut op, question) = rerun_until_continue(&rt).await;
         // Nothing moved before the answer.
         peer.drain(Duration::from_millis(200)).await;
         assert!(!peer.seen.iter().any(|m| m["type"] == "verifyCommit"));
         assert_eq!(trust_gen(&profile), start);
-        assert_eq!(
-            renew(&mut peer, &sid, &process_gen, epoch).await["op"],
-            "lease"
-        );
         op.answer(question, AnswerValue::Text("y".into())).await;
         let verifier = verifier.again(&mut peer).await;
         assert_eq!(verifier.advertised, start + 1, "the next trust generation");
@@ -3317,12 +3292,6 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
         let (question, _, _) = op.ask().await;
         op.answer(question, AnswerValue::Yes).await;
         op.printed("Waiting for your Mac").await;
-        // Astation's lease holds until the list is pinned.
-        assert_eq!(
-            renew(&mut peer, &sid, &process_gen, epoch).await["op"],
-            "lease"
-        );
-        assert!(!lease_revoked(&peer));
         peer.send(&certificate);
         // The first escrow Astation refused is offered again, as after
         // any verification of a device whose storage key it doesn't hold.
@@ -3376,20 +3345,21 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
             !notes.iter().any(|n| n.contains("to pin a device list")),
             "{notes:?}"
         );
-        // Pinned: Astation's session control ended, as the note said (the
-        // host took the next trust generation and dropped the link's r8
-        // attachment, in either order as the pin's files land), and r8 is
-        // refused, as on every host with a list.
+        // Pinned: the link stays, r8 is refused as on every host with a
+        // list, and the Mac is admitted through a channel on that link and
+        // sees the session in the host's new trust generation.
         assert!(
             !peer.drain(Duration::from_millis(300)).await,
             "the link stays"
         );
-        let renewed = renew(&mut peer, &sid, &process_gen, epoch).await;
-        assert_eq!(renewed["op"], "error", "{renewed}");
         let refused = peer.hello().await;
         assert_eq!(refused["op"], "error", "{refused}");
         assert_eq!(refused["code"], "unsupported_version");
         assert_eq!(refused["revision"], 9);
+        let log = verifier.log.into_inner();
+        let mut viewer = Viewer::open(&mut peer, &log, ATEM_ID, "mac-1").await;
+        assert_eq!(viewer.attached.welcome().host_trust_gen, start + 1);
+        viewer.list_until(&mut peer, &agent_session.id).await;
         rt.shutdown().await;
     });
 }
@@ -3397,8 +3367,7 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
 /// The rerun's confirmation comes before anything moves: anything but `y`
 /// cancels it, and no terminal to ask on (or no answer) refuses it, as the
 /// ceremony does. Either way nothing changed: no rebind, no `verifyCommit`,
-/// the verification as it was, no list, and the session host still in its
-/// generation, serving Astation over r8.
+/// the verification as it was, and no list.
 #[test]
 fn a_rerun_is_confirmed_before_anything_moves() {
     // Every other answer: `rerun_reads_only_y_as_yes`.
@@ -3423,8 +3392,6 @@ fn a_rerun_is_confirmed_before_anything_moves() {
             let start = trust_gen(&profile);
             let (url, mut peer) = Peer::listen().await;
             let rt = Runtime::start(dir.clone(), Some(&url), agent).await;
-            let welcome = peer.hello().await;
-            assert_eq!(welcome["host_trust_gen"], start, "{welcome}");
             let (mut op, question) = rerun_until_continue(&rt).await;
             op.answer(question, answer.clone()).await;
             let result = op.done().await;
@@ -3439,7 +3406,14 @@ fn a_rerun_is_confirmed_before_anything_moves() {
                     assert!(error.contains("Nothing changed"), "{answer:?}: {error}");
                 }
             }
-            peer.drain(Duration::from_millis(300)).await;
+            // The link is still served (its r8 hello refused, no list): what
+            // the rerun sent came before that answer.
+            let refused = peer.hello().await;
+            assert_eq!(
+                refused["detail"],
+                crate::session_protocol::host::R8_REFUSED_NO_PIN,
+                "{answer:?}: {refused}"
+            );
             assert!(
                 !peer.seen.iter().any(|m| m["type"] == "verifyCommit"),
                 "{answer:?}"
@@ -3450,13 +3424,6 @@ fn a_rerun_is_confirmed_before_anything_moves() {
             assert!(!crate::session_protocol::membership::has_device_list_files(
                 &pairing
             ));
-            // The session host stays in its generation: Astation's r8
-            // control goes on (a new `hello`, a second later, is welcomed
-            // in it).
-            tokio::time::sleep(Duration::from_millis(1100)).await;
-            let welcome = peer.hello().await;
-            assert_eq!(welcome["op"], "welcome", "{answer:?}: {welcome}");
-            assert_eq!(welcome["host_trust_gen"], start, "{answer:?}");
             rt.shutdown().await;
         });
     }
@@ -3489,7 +3456,7 @@ fn rerun_reads_only_y_as_yes() {
 
 /// A rerun that is cancelled (the codes refused) or fails after its pin (a
 /// certificate for another attempt: the pin is taken back) keeps the old
-/// verification and pins nothing: the host still serves r8, `atem pair
+/// verification and pins nothing: `atem pair
 /// verify` can run again, and its last line says the device stays
 /// verified.
 #[test]
@@ -3548,17 +3515,13 @@ fn a_cancelled_or_failed_rerun_keeps_the_old_verification_and_no_list() {
                 verify_start_of(&profile),
                 crate::status::VerifyStart::Verify { rerun: true, .. }
             ));
-            // Still no list: r8 is served, as today. Cancelled before any
-            // pin, the session host takes the rebind's generation only at
-            // the link's next connection (as the note says), which a slow
-            // pass may already have made (the 5 s pairing check), so it
-            // reads either, never another.
-            let welcome = peer.hello().await;
-            assert_eq!(welcome["op"], "welcome", "refuse {refuse}: {welcome}");
-            if refuse {
-                let generation = welcome["host_trust_gen"].as_u64().unwrap();
-                assert!(generation == start || generation == start + 1, "{welcome}");
-            }
+            // The link is still served: its r8 hello refused, no list.
+            let refused = peer.hello().await;
+            assert_eq!(
+                refused["detail"],
+                crate::session_protocol::host::R8_REFUSED_NO_PIN,
+                "refuse {refuse}: {refused}"
+            );
             rt.shutdown().await;
         });
     }

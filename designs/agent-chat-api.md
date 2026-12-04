@@ -8,7 +8,7 @@ This is a guide, not the contract. Contracts: `designs/protocol/atem-session-v1.
 (r8, its appendix authoritative: revision admission, history pages and
 coverage, receipt results, chat Send that acquires the lease, lease-free
 approval answers; plus sessions, leases, receipts, approvals and Atem session
-rules from r7.x; on a host with a device list, r9: the same messages
+rules from r7.x; r9 on every host: the same messages
 inside an end-to-end `atem-ch1` channel, appendix "r9"), `designs/agent-chat-host.md`
 (chat-v1 host side) and `designs/protocol/README.md` (the protocols and where
 their tests run). Field names below were checked against `src/chat/wire.rs`,
@@ -22,7 +22,8 @@ agent process (claude / codex, in an atem worker)
    └─ session  ses-xxxxxxxxxxxx      the original agent process and its conversation
         ├─ terminal-v1               canonical screen (not covered here)
         └─ chat-v1 conversations     up to 8 views of the same session
-Atem runtime (host) ── authenticated Astation link ── relay ── your client
+Atem runtime (host) ── Atem's link ── relay or Astation :8080 ── your client
+                       (your atem-ch1 channel, end to end, rides it)
 ```
 
 - **Session** = one original agent process the user launched with
@@ -41,8 +42,9 @@ Atem runtime (host) ── authenticated Astation link ── relay ── your 
   `requestId`).
 - Content comes from the agent's own session log (Claude transcript, Codex
   rollout), never from the screen. Atem never infers "done" from silence.
-- Chat rides the session-v1 attachment. The link is authenticated by the
-  paired Astation; your client hears about it only through the relay/Astation.
+- Chat rides your channel's session-v1 attachment. The channel is end to end
+  (`atem-ch1`, authorized by the account's device list); the relay or
+  Astation's :8080 only routes its envelopes over Atem's one outbound link.
 
 Envelopes:
 
@@ -57,23 +59,33 @@ Unknown fields are ignorable everywhere; new fields are always optional.
 
 ### 2.1 Attach and discover
 
-1. `hello` (with `"revision": 8`, required) -> `welcome`. A `hello` without
-   it (or with another number) gets `error{code:"unsupported_version",
-   revision: 8}` and no attachment. In compatibility mode (today) every
-   `hello` gets a new `controller_session` and `attachment_gen` and holds no
-   lease. `welcome` has `revision: 8`, `features` (Atem advertises all nine
-   r8 features: `chat.history_end`, `chat.history`, `chat.lookup`,
-   `chat.coverage`, `receipt.result`, `approval.session_rules`,
-   `approval.card_reason`, `chat.send_acquire`, `approval.lease_free`; use
-   only what is listed), `account_id`, `atem_device_id`, `host_trust_gen`,
-   `runtime_gen`, `controller_session`, `attachment_gen`, `client_kind`,
-   `permissions` (`view`, `control`), `authorization_ms_left`,
-   `server_time`. Refuse a `welcome` without `revision: 8`.
+1. Open your `atem-ch1` channel (session-v1 R9.7, R9.8; `atem-client` does
+   it for you): its `hello` is the handshake's `finish` and carries
+   `"revision": 9`, its proof and the device-list carriage. A `hello`
+   without `revision: 9` gets `error{code:"unsupported_version", revision: 9}`
+   as the channel's first record and no attachment. No host welcomes a
+   clear `hello` on Atem's link, outside any channel (v0.9.0, #128): on a
+   link Astation authenticated it gets `error{code:"unsupported_version",
+   revision: 9}`; on a link that has only proved its route (R9.7b) it is
+   dropped with no reply, so don't wait for one. A host with no device list
+   pinned admits no channel at all. Each channel gets its own attachment
+   (`attachment_gen`) and `controller_session`, and holds no lease.
+   `welcome` (the first record) has `revision: 9`, `features` (r8's nine:
+   `chat.history_end`, `chat.history`, `chat.lookup`, `chat.coverage`,
+   `receipt.result`, `approval.session_rules`, `approval.card_reason`,
+   `chat.send_acquire`, `approval.lease_free`; r9's `membership.carry`,
+   `push.sealed`, `approval.seen`, `grant.revoke`, `recovery.wait`,
+   `host.policy`; and host work's while hosting is on; use only what is
+   listed), `account_id`, `atem_device_id`, `host_trust_gen`, `runtime_gen`,
+   `controller_session`, `attachment_gen`, `principal`, `client_kind`
+   (`native`, `service`, `browser`), `permissions` (`view`, `control`),
+   `scope` (a service's or browser's), `head`, `pending_recovery`,
+   `channel_id`, `authorization_ms_left`, `server_time` and `verifier`.
+   Refuse a `welcome` without `revision: 9` (`atem-client` does).
    Only an attachment with `control` can submit, answer approvals or see
-   approval cards. **Planned (owner decision 2026-11-08), not implemented:**
-   the clear `hello` on the Astation link is refused by every host
-   (`unsupported_version`, `revision: 9`); only the r9 `hello` inside an
-   `atem-ch1` channel is welcomed, and r8's messages run unchanged inside it.
+   approval cards. r8's messages run unchanged inside the channel; a
+   `hello` there is no request (`error{code:"invalid_request"}`, nothing
+   else): to start over, open a new channel.
 2. `list` -> `sessions`, then `session_changed` events (`seq` per attachment;
    a gap or lower `runtime_epoch` rules are in session-v1 section 4).
 
@@ -241,8 +253,8 @@ marks the cut). Text and summaries pass the credential redactor.
 | Event | What you get | What to do |
 |---|---|---|
 | You send `close` (with or without `binding`; without it, your attachment's own conversation of that id closes) | nothing | -- |
-| Your attachment drops or re-authenticates, or a second `hello` replaces it (r7.1) | all your conversations close, leases end, pending replies are dropped | `hello`, `list`, `open` again |
-| Second `hello` on a welcomed attachment | `welcome` with new `attachment_gen` and `controller_session`; same permissions; authorization deadline not renewed; more than once a second is `busy`; the old `attachment_gen` is `stale_target` | rebuild every binding |
+| Your channel ends (Atem's link drops or Astation re-authenticates it, its lifetime ends, or a fence ends it) | all your conversations close, leases end, pending replies are dropped | a new channel, `list`, `open` again |
+| A `hello` inside your open channel | `error{code:"invalid_request"}`, nothing else (the channel and its attachment stay as they were) | none; to start over, open a new channel |
 | Link/broker restart (new `runtime_gen`) | all attachments and leases invalid | same; receipts stay queryable |
 | Agent restarted | `error` "the agent was restarted; reopen the chat", then `close{reason:"restarted"}`; new `generation` | open again, expect new history |
 | Another session resumed inside the agent (`/resume`, Codex `/new`) | `error` "the conversation was switched; reopen the chat", `close{reason:"switched"}`; same `generation` | open again; the earlier turns are history only |
@@ -419,7 +431,8 @@ Session-v1 `submit` with `kind:"interrupt"` or `kind:"stop"` and `payload: {}`
 ## 5. Approvals
 
 When the agent asks for permission, Atem opens an approval for every
-attachment with `control` (whoever holds the lease), and asks the relay to push it.
+attachment with `control` (whoever holds the lease), and sends each native
+member holding `control` a sealed push hint through the relay (session-v1 R9.9).
 Answering needs `control`, never the lease (r8 `approval.lease_free`).
 
 ### 5.1 Cards in chat and session-v1
@@ -491,22 +504,13 @@ The final card carries the reason as `reason`.
 
 ### 5.4 Notifications
 
-Over the verified link an r8 host sends the relay (not you) the messages
-below; a host with a device list (r9) sends sealed `push_hint`/`push_seen`
-instead (appendix "r9", §R9.9). The r8 messages:
-
-```json
-{"type":"relay","data":{"v":1,"op":"push_approval","approval_id":"88888888-…","atem_device_id":"host-a",
- "session_id":"ses-aaaaaaaaaaaa","tool":"Bash","summary":"npm test","expires_at":1760500600000}}
-{"type":"relay","data":{"v":1,"op":"push_resolved","approval_id":"88888888-…","reason":"answered_terminal"}}
-```
-
-Relays and apps use them for push notifications; collapse by `approval_id`.
-**Planned (owner decision 2026-11-08), not implemented:** these clear messages
-go with r8 hosts; only the sealed hints remain.
-`expires_at` is when the agent gives up (Claude 600 s, Codex 300 s). Best effort:
-approvals pending across a broker restart are released without
-`push_resolved`, so a notification may linger and a tap returns `stale_target`.
+The host sends the relay (not you) sealed `push_hint`/`push_seen` messages
+(appendix "r9", §R9.9); relays and apps use them for push notifications. The
+clear `push_approval` and `push_resolved` messages of r8 hosts were removed in
+v0.9.0 (#128). A hint's `expires_at` is when the agent gives up
+(Claude 600 s, Codex 300 s). Best effort: approvals pending across a broker
+restart are released without a resolved hint, so a notification may linger and
+a tap returns `stale_target`.
 
 ### 5.5 Differences and work in progress
 
@@ -575,12 +579,12 @@ Common rules for every client:
    a gap or a different `generation` reopen (`open`) and replace your cache.
 3. Ignore unknown fields, ops, part kinds, `unavailable` names and card states.
 4. Cache by `messageId`/part `id`; later messages with the same id replace.
-5. After any reconnect: `hello`, `list`, `open`. A conversation does not survive
-   its attachment.
+5. After any reconnect: a new channel (its `hello`), `list`, `open`. A
+   conversation does not survive its attachment.
 
 ### (a) A mobile chat screen
 
-Ops: `hello` (`revision: 8`), `list` (session picker, activity dot), `open`,
+Ops: the channel's `hello` (`revision: 9`), `list` (session picker, activity dot), `open`,
 `history` (`before`/`next` for scroll-back, `request_id` to recover a reply),
 `submit` (chat form, `acquire:true` to send without a separate Take
 Control), `renew`/`release`, `close`, `receipt_query` on resume, approval
@@ -603,7 +607,7 @@ answers (no lease).
 
 ### (b) A Discord bridge
 
-Ops: `hello`, `list`, `open`, chat `submit`, `acquire`/`renew`/`release`,
+Ops: the channel's `hello` (`revision: 9`), `list`, `open`, chat `submit`, `acquire`/`renew`/`release`,
 approval answers, `receipt_query`, `close`. One bot attachment, one `conversationId`
 per Discord channel or thread, a mapping channel/thread <-> `ses-...` kept by
 the bot.
@@ -642,7 +646,7 @@ the bot.
 
 ### (c) A headless API/CLI client
 
-Ops: `hello`, `list`, chat `open`/`submit` or session-v1 `submit`
+Ops: the channel's `hello` (`revision: 9`), `list`, chat `open`/`submit` or session-v1 `submit`
 (`kind:"prompt"`, `acquire:true`), `receipt_query`, `history{request_id}`,
 `release`.
 
@@ -667,11 +671,9 @@ Ops: `hello`, `list`, chat `open`/`submit` or session-v1 `submit`
 - **Not implemented:** attachments or images in chat prompts (task screenshots
   reach agents through directed work since v0.8.2,
   [host work v1](protocol/atem-host-work-v1.md#6-attachments-and-mark)).
-- An r8 host has one native Astation link; compatibility mode has no resume
-  (`hello` with `resume` is `unauthorized`), an attachment is authorized for
-  24 h, then fenced and reconnected, and chat content is readable by the
-  relay. (**Planned (owner decision 2026-11-08), not implemented:** no r8
-  host; a host without a pinned device list serves no chat at all.) A host with a device list (r9, v0.8.0; `designs/account-trust.md`)
+- There is no r8 host any more (v0.9.0, #128): a host without a
+  pinned device list serves no chat at all. A host with a device list (r9,
+  v0.8.0; `designs/account-trust.md`)
   admits several devices, services and browsers at once, each in its own
   end-to-end `atem-ch1` channel the relay can't read.
 - Remote session launch (v0.8.2) only from launch profiles the host approved

@@ -490,7 +490,7 @@ pub(crate) const PIN_LEFT: &str = "The device list couldn't be taken back after 
 /// host trust generation, durably, whatever follows; the session host takes
 /// it at the pin (`reopen_list_if_changed`) or, after a cancelled or failed
 /// rerun, when the link is next considered (a reconnect or
-/// re-authentication, `sync_link`) or the runtime starts:
+/// re-authentication, `sync_identity`) or the runtime starts:
 /// `SessionHost::change_trust_gen`.
 pub(crate) const RERUN_NOTE: [&str; 3] = [
     "This device was verified before device lists were pinned; verifying again pins one.",

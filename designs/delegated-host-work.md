@@ -2850,9 +2850,10 @@ exports change.
   to its session by the peer's PID, start time and process ancestry (collaboration §6).
 - **Only on r9 hosts.** `host.delegated` and `host.senders` need a pinned device list: a host without one has no
   host-work features at all (hosting §1; host-work-v1 §1).
-- **A separate, pre-existing gap, out of this design's scope.** A host without a pinned device list serves r8 sessions
-  over the paired Astation link. Through the Station that link is encrypted only to the relay, not end to end
-  (session-v1 §0: compatibility mode makes "no claim of relay confidentiality"). It is tracked separately.
+- **A separate, pre-existing gap, closed (v0.9.0, #128).** A host without a pinned device list used to serve
+  r8 sessions over the paired Astation link, encrypted through the Station only to the relay, not end to end
+  (session-v1 §0: compatibility mode made "no claim of relay confidentiality"). No host admits r8 now: such a host
+  serves no remote client.
 - **Two authorities** (III.4). Native managers alone hold R9 authorization; a Station's operator decides only whether
   that Station serves, and a service restriction is never an R9 revocation.
 
@@ -3430,7 +3431,7 @@ Nothing is merged or deployed before step 1.
   A copied disk can sign as the host until it is re-verified (a new `host_key`) or removed, and read its mail until its
   `host_enc_key` is rotated (with `retire_previous`) or it is removed. A revoke as a sender stops only its envelopes
   being accepted (II.2.1). **Changed after review 4.**
-- **The pre-existing r8 gap** (III.3) stays until hosts without a pinned device list are gone or covered.
+- **The pre-existing r8 gap** (III.3) is closed: no host admits r8 since v0.9.0 (#128).
 
 ## VII. Acceptance tests (joint dev checks)
 
@@ -4090,7 +4091,7 @@ Each question has **Auth/Portal's position (2026-11-07)** and, **changed after A
 - Pausing a running turn: a turn is either left running or interrupted.
 - Atomic write-and-notify of context in the Station (collaboration §8).
 - The agent sandbox (planned, collaboration §17).
-- The r8 relay-confidentiality gap of hosts without a pinned device list (III.3).
+- (The r8 relay-confidentiality gap of hosts without a pinned device list (III.3) is closed since v0.9.0, #128.)
 - Work on behalf of another account; content leaving the account (collaboration §16).
 - **Changed for host senders:** the source left the Station mailbox and signed projects out of scope (its section 16);
   they are in scope here (Part II).

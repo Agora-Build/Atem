@@ -55,7 +55,7 @@ no `chat-v1` capability.
   dialog. `[claude] approvals_hook = false` in Atem's config.toml (default
   on, never asked) turns the hook off for later launches; the chat hooks
   stay. Approvals pending before a broker restart or adoption are released
-  without `push_resolved`: a phone notification may linger until its
+  without a resolved hint: a phone notification may linger until its
   `expires_at`, and a tap gets `stale_target` ("already answered").
 - **Atem session rules for Codex** (since 2026-10-17, contract §6a r7.2).
   Codex's hook can't take a persistent rule, so a Codex card offers one
@@ -625,13 +625,13 @@ on the existing authenticated Astation connection.
 - Outgoing text and tool summaries pass Atem's credential detector
   (`src/memory/secrets.rs`); matches become `[redacted]`. Thinking, tool output
   and file contents are never sent.
-- Transport: on a host with a device list (r9, Atem v0.8.0) chat-v1 runs
-  inside the end-to-end `atem-ch1` channel, so the relay can't read it. On an
-  r8 host it travels over the TLS connection through the relay, which can
-  read chat content. **Planned (owner decision 2026-11-08), not implemented:**
-  no r8 host: chat-v1 is served only inside `atem-ch1` channels (see
+- Transport: on every host (r9, Atem v0.8.0; the only way since v0.9.0) chat-v1 runs
+  inside the end-to-end `atem-ch1` channel, so the relay can't read it. Since
+  v0.9.0 (#128) there is no r8 host: chat-v1 is served only inside
+  `atem-ch1` channels (see
   [protocol/atem-session-v1.md](protocol/atem-session-v1.md), "No r8
-  admission").
+  admission"); before, an r8 host sent it over the TLS connection through the
+  relay, which could read chat content.
 
 ## Failure handling
 
