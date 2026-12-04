@@ -566,6 +566,21 @@ pub(crate) fn local_datetime(at: u64) -> String {
     )
 }
 
+/// Whether a device list is pinned, as `HostBridge::list_pinned` says (a list
+/// that is there and opened: `open`, `held`, `frozen` or `paused`; `failed`
+/// and no `device_list` at all are not). A reply from a runtime of an older
+/// build has no `list_pinned` (it reads as false), so the same reply's
+/// `device_list` decides too: otherwise right after an upgrade this line
+/// would say "no device list pinned" beside a `Device list:` line that shows
+/// one.
+fn list_is_pinned(status: &crate::runtime::protocol::RuntimeStatus) -> bool {
+    status.list_pinned
+        || status
+            .device_list
+            .as_ref()
+            .is_some_and(|list| list.state != "failed")
+}
+
 /// The Authorization, Relay and Local agents lines from a passive look at
 /// the runtime.
 pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
@@ -615,7 +630,7 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
         "r9 routed (no Astation)".into()
     } else if !status.astation {
         "not authorized (Astation not connected)".into()
-    } else if !status.list_pinned {
+    } else if !list_is_pinned(status) {
         NO_PIN_LINE.into()
     } else {
         "r9 only (each client's channel is authorized by the device list)".into()
@@ -2009,6 +2024,25 @@ pub(crate) mod tests {
         assert_eq!(authorization, PINNED);
         assert_eq!(relay, "connected locally");
         assert_eq!(agents, "none running");
+    }
+
+    /// A reply from an older runtime has no `list_pinned`: its `device_list`
+    /// decides, as `HostBridge::list_pinned` would.
+    #[test]
+    fn an_older_runtimes_reply_still_shows_a_pinned_list_as_r9_only() {
+        use crate::runtime::protocol::DeviceListStatus;
+        let with = |state: &str| RuntimeStatus {
+            device_list: Some(DeviceListStatus {
+                state: state.into(),
+                ..Default::default()
+            }),
+            ..connected(Transport::Local)
+        };
+        for state in ["open", "held", "frozen", "paused"] {
+            assert_eq!(lines(&running(with(state)))[0], PINNED, "{state}");
+        }
+        assert_eq!(lines(&running(with("failed")))[0], NO_PIN);
+        assert_eq!(lines(&running(connected(Transport::Local)))[0], NO_PIN);
     }
 
     /// The earlier lines keep their precedence over the pin text.
