@@ -157,7 +157,6 @@ const NO_LIST_LINE: &str = "atem runtime: no device list pinned; remote sessions
 pub struct Clock {
     origin: Instant,
     skew: Arc<AtomicU64>,
-    wall_skew: Arc<AtomicU64>,
     /// Tests (`Clock::manual`): the monotonic clock moves only with
     /// `skip`, never in real time.
     #[cfg(test)]
@@ -169,7 +168,6 @@ impl Default for Clock {
         Self {
             origin: Instant::now(),
             skew: Arc::new(AtomicU64::new(0)),
-            wall_skew: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             manual: false,
         }
@@ -198,23 +196,10 @@ impl Clock {
         base + self.skew.load(Ordering::SeqCst)
     }
 
-    /// Wall-clock milliseconds since the Unix epoch. Unlike `now`, it moves
-    /// while the machine is suspended.
-    pub fn wall(&self) -> u64 {
-        wall_ms() + self.wall_skew.load(Ordering::SeqCst)
-    }
-
     /// Moves the clock `ms` forward (tests).
     #[cfg(test)]
     pub fn skip(&self, ms: u64) {
         self.skew.fetch_add(ms, Ordering::SeqCst);
-    }
-
-    /// Moves wall time `ms` forward, the monotonic clock standing still (a
-    /// suspend; tests).
-    #[cfg(test)]
-    pub fn skip_wall(&self, ms: u64) {
-        self.wall_skew.fetch_add(ms, Ordering::SeqCst);
     }
 }
 
@@ -654,8 +639,6 @@ pub struct HostBridge {
     approvals: HashMap<String, OpenApproval>,
     /// Rule revocations sent to a worker: request id → (session, rule id).
     revokes: HashMap<String, (String, String)>,
-    /// Push requests for the relay (`push_queue`).
-    pushes: super::push_queue::PushQueue,
     /// runtime.log lines for the link's refused requests, rate-limited per
     /// link.
     refusal_log: RefusalLog,
@@ -996,7 +979,6 @@ impl HostBridge {
             drive_go: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             approvals: HashMap::new(),
             revokes: HashMap::new(),
-            pushes: Default::default(),
             refusal_log: RefusalLog::default(),
             r8_refusal,
             membership,
@@ -1898,10 +1880,6 @@ impl HostBridge {
         self.host.set_r8_refusal(Some(refusal));
         if refusal == R8_REFUSED_NO_PIN {
             say_no_list();
-        } else {
-            // r9 (§R9.9): nothing in clear to the relay from now on, not
-            // even what was queued before the pin.
-            self.pushes = Default::default();
         }
     }
 
@@ -2162,7 +2140,6 @@ impl HostBridge {
         self.view_pause_pass(&cx);
         self.frames(&mut cx);
         self.heartbeats(&mut cx);
-        self.flush_pushes(&mut cx);
         let effects = self.r9_call(|r9, parts| r9.reap(parts));
         self.r9_exec(effects, &mut cx);
         // Only for the state dump (PR 5 review M9).
@@ -4115,7 +4092,7 @@ impl HostBridge {
     }
 
     /// A new pending approval: its card in the session's conversations, and
-    /// a push request for the relay.
+    /// on an r9 host its sealed push hints (§R9.9).
     fn approval_opened(&mut self, request: ApprovalRequest, cx: &mut Cx) {
         let sid = request.session_id.clone();
         let codex = session_of(cx, &sid).is_some_and(|s| s.provider == Provider::Codex.as_str());
@@ -4124,7 +4101,6 @@ impl HostBridge {
         } else {
             crate::chat::approvals::CLAUDE_TIMEOUT
         };
-        let expires_at = request.created_at.saturating_add(timeout * 1000);
         let chat = self
             .host
             .descriptor_of(&sid)
@@ -4154,26 +4130,11 @@ impl HostBridge {
             // channel key (`r9::push`).
             let wait_ms = timeout * 1000;
             self.r9_call(|r9, parts| r9.approval_opened(&request, wait_ms, parts));
-            return;
         }
-        let data = json!({
-            "v": 1,
-            "op": "push_approval",
-            "approval_id": request.approval_id,
-            "atem_device_id": self.host.context().atem_device_id,
-            "session_id": sid,
-            "tool": request.tool,
-            "summary": request.summary,
-            "expires_at": expires_at,
-        });
-        let wall = self.clock.wall();
-        self.pushes
-            .open(&request.approval_id, data, expires_at, wall);
-        self.flush_pushes(cx);
     }
 
     /// No longer pending: the card says how it ended (a remote answer: its
-    /// decision, set at the hand-off) and the push is resolved.
+    /// decision, set at the hand-off) and, on an r9 host, its hint is resolved.
     fn approval_resolved(&mut self, approval_id: &str, reason: ApprovalCloseReason, cx: &mut Cx) {
         self.card_reason(approval_id, reason);
         let state = match reason {
@@ -4185,27 +4146,10 @@ impl HostBridge {
         if let Some(state) = state {
             self.card_state(approval_id, state, cx);
         }
-        // An r9 host sends no clear push at all (not even a resolve of one
-        // pushed before its pin; that entry went at the pin): its resolved
-        // hint (§R9.9).
+        // No clear push on any host: an r9 host's resolved hint (§R9.9).
         if self.list_pinned() {
             self.r9_call(|r9, parts| r9.approval_resolved(approval_id, reason, parts));
-        } else {
-            self.pushes.resolve(approval_id, reason);
         }
-        self.flush_pushes(cx);
-    }
-
-    /// The clear push requests (`push_queue`) go nowhere any more: the link
-    /// carries no session on any host (session-v1 "No r8 admission"), so the
-    /// queue only expires them.
-    fn flush_pushes(&mut self, cx: &mut Cx) {
-        let link_up = false;
-        let wall = self.clock.wall();
-        let client = cx.client;
-        self.pushes.flush(link_up, wall, &mut |text| {
-            client.try_send_wire(text, false).is_ok()
-        });
     }
 
     /// r8 `approval.card_reason`: the card's final states carry why its

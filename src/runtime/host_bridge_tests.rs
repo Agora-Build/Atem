@@ -1947,7 +1947,7 @@ fn the_runtime_says_why_once_at_start() {
 }
 
 /// The link carries no session authority on any host (session-v1 "No r8
-/// admission"): 24 h on either clock never drops it, a host without a
+/// admission"): 24 h on the monotonic clock never drops it, a host without a
 /// device list included (each r9 channel has its own lifetime, §R9.7a).
 #[test]
 fn the_link_has_no_authorization_deadline() {
@@ -1958,7 +1958,6 @@ fn the_link_has_no_authorization_deadline() {
         assert_eq!(refused["code"], "unsupported_version", "{refused}");
         let day = 24 * 60 * 60 * 1000;
         rt.clock.skip(day + 1);
-        rt.clock.skip_wall(day + 1);
         let closed = tokio::time::timeout(Duration::from_millis(1_500), async {
             while rt.peer.from_atem.recv().await.is_some() {}
         })
@@ -4220,6 +4219,44 @@ fn no_host_sends_a_clear_push() {
         assert!(
             !peer.seen.iter().any(|v| v["type"] == "relay"),
             "nothing in clear to the relay: {:#?}",
+            peer.seen
+        );
+        rt.shutdown().await;
+    });
+    // A pinned host: the broker demonstrably opened the approval and ended
+    // it (R9.9's sealed hints, open then resolved), and still nothing in
+    // clear went with them.
+    local(async {
+        let mut rt = Runtime::start_pinned().await;
+        let mut client = rt.client().await;
+        let fake = rt.dir.path().join("fake");
+        let session = rt.launch_approval_agent(&mut client, "codex", &fake).await;
+        let sid = session.id.clone();
+        let peer = &mut rt.peer;
+        peer.hello().await;
+        listed(peer, &sid).await;
+        ask(
+            &fake,
+            1,
+            json!({"tool_name": "shell", "tool_input": {"command": "cargo build"}}),
+        );
+        let hint = peer.wait(is_hint).await;
+        let aid = hint["hints"][0]["body"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        attach_client(&mut client, &sid, 24, 80).await;
+        client.send(&ClientMsg::input(&sid, b"L")).await.unwrap();
+        agent_event(&fake, "answer 1 none ").await;
+        let peer = &mut rt.peer;
+        hint_state(peer, &aid, "resolved").await;
+        peer.drain(Duration::from_millis(500)).await;
+        assert!(
+            !peer.seen.iter().any(|v| {
+                v["type"] == "relay"
+                    && matches!(v["op"].as_str(), Some("push_approval" | "push_resolved"))
+            }),
+            "nothing in clear: {:#?}",
             peer.seen
         );
         rt.shutdown().await;
