@@ -605,7 +605,7 @@ answers (no lease).
 
 ### (b) A Discord bridge
 
-Ops: `hello`, `list`, `open`, chat `submit`, `acquire`/`renew`/`release`,
+Ops: the channel's `hello` (`revision: 9`), `list`, `open`, chat `submit`, `acquire`/`renew`/`release`,
 approval answers, `receipt_query`, `close`. One bot attachment, one `conversationId`
 per Discord channel or thread, a mapping channel/thread <-> `ses-...` kept by
 the bot.
@@ -644,7 +644,7 @@ the bot.
 
 ### (c) A headless API/CLI client
 
-Ops: `hello`, `list`, chat `open`/`submit` or session-v1 `submit`
+Ops: the channel's `hello` (`revision: 9`), `list`, chat `open`/`submit` or session-v1 `submit`
 (`kind:"prompt"`, `acquire:true`), `receipt_query`, `history{request_id}`,
 `release`.
 

@@ -997,7 +997,8 @@ the refusal is explicit at admission rather than a silent misreading later.
   without a device list (v0.9.0, #128). Inside an r9 channel the channel's
   own `hello` (`revision: 9`, R9.8) is the admission, its `welcome` naming
   `revision: 9` and these features with r9's; §A's feature rule and removed
-  forms and §B–§I keep their force there (appendix "r9", "No r8
+  forms (a `hello` excepted: inside the channel it is `invalid_request`,
+  R9.8) and §B–§I keep their force there (appendix "r9", "No r8
   admission").
 
 ### B. History pages in the ordered conversation stream
