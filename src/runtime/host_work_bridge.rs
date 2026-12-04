@@ -3081,11 +3081,8 @@ mod local_tests {
             let app = App::new();
             let mut bridge =
                 HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
-            // A host with a pinned device list (as such a host refuses r8):
-            // collaboration runs nowhere else.
-            bridge
-                .host
-                .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
+            // A host with a pinned device list: collaboration runs nowhere
+            // else.
             bridge.list_pinned_in_test = true;
             let cwd = root.join("project");
             std::fs::create_dir_all(&cwd).unwrap();
@@ -5156,35 +5153,6 @@ principals = ["local"]
         });
     }
 
-    /// The gates read the list, not the session host's r8 refusal: a host
-    /// with no list whose refusal names one still has no collaboration.
-    #[test]
-    fn the_pinned_list_gate_ignores_the_r8_flag() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            rig.bridge.list_pinned_in_test = false;
-            rig.bridge
-                .host
-                .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
-            assert!(!rig.bridge.list_pinned());
-            assert!(!rig.bridge.local_authorized());
-            let error = rig
-                .bridge
-                .collab_send(
-                    "atem-host",
-                    &rig.sid,
-                    send_request(&["tag:ok"]),
-                    &rig.sessions,
-                )
-                .unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "collaboration unavailable: collaboration needs a pinned device list: \
-                 run `atem pair verify`"
-            );
-        });
-    }
-
     /// `list_pinned` is true for a real pinned list and false once the
     /// list failed to open.
     #[test]
@@ -6929,10 +6897,7 @@ principals = ["browser:b"]
             let mut bridge =
                 HostBridge::open(&dir.path().join("runtime/journal"), None, Clock::default())
                     .unwrap();
-            // A host with a pinned device list (it refuses r8 naming it).
-            bridge
-                .host
-                .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
+            // A host with a pinned device list.
             bridge.list_pinned_in_test = true;
             let identity = Identity {
                 account_id: "acct-local".into(),
@@ -6982,10 +6947,7 @@ principals = ["browser:b"]
             let mut bridge =
                 HostBridge::open(&dir.path().join("runtime/journal"), None, Clock::default())
                     .unwrap();
-            // A host with a pinned device list (it refuses r8 naming it).
-            bridge
-                .host
-                .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
+            // A host with a pinned device list.
             bridge.list_pinned_in_test = true;
             let identity = Identity {
                 account_id: "acct-local".into(),

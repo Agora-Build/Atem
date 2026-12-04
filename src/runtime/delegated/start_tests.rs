@@ -514,16 +514,12 @@ fn setup() -> FakeRuntime {
         "clients": [],
     });
     let mut rt = FakeRuntime::from_json(setup, HostConfig::default());
-    rt.connect_only(
+    rt.connect_welcomed(
         wire::HOST_WORK_PRINCIPAL,
         HW,
         vec![Permission::View, Permission::Control],
         AUTHORIZATION_MS,
     );
-    let now = rt.now();
-    rt.host.welcome_r9(HW, now).unwrap();
-    let fx = rt.host.take_effects();
-    rt.apply(fx);
     rt
 }
 

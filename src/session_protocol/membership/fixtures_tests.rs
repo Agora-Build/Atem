@@ -568,8 +568,6 @@ impl Runner {
             let journal = FileJournal::open(&rig.journal).unwrap();
             let mut rt = FakeRuntime::from_json_with(r8, HostConfig::default(), journal);
             rt.host.hold_dispatch(hold_dispatch);
-            rt.host
-                .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
             // As the real runtime's fake agent: each pasted prompt a turn.
             rt.agent_turns = true;
             let epoch = spec["runtime_epoch"].as_u64().unwrap();

@@ -884,7 +884,7 @@ fn pair_verify_runs_on_the_runtimes_link_and_sessions_stay_attached() {
         assert_eq!(refused["code"], "unsupported_version", "{refused}");
         assert_eq!(
             refused["detail"],
-            crate::session_protocol::host::R8_REFUSED_NO_PIN,
+            crate::runtime::host_bridge::R8_REFUSED_NO_PIN,
             "{refused}"
         );
 
@@ -3411,7 +3411,7 @@ fn a_rerun_is_confirmed_before_anything_moves() {
             let refused = peer.hello().await;
             assert_eq!(
                 refused["detail"],
-                crate::session_protocol::host::R8_REFUSED_NO_PIN,
+                crate::runtime::host_bridge::R8_REFUSED_NO_PIN,
                 "{answer:?}: {refused}"
             );
             assert!(
@@ -3519,7 +3519,7 @@ fn a_cancelled_or_failed_rerun_keeps_the_old_verification_and_no_list() {
             let refused = peer.hello().await;
             assert_eq!(
                 refused["detail"],
-                crate::session_protocol::host::R8_REFUSED_NO_PIN,
+                crate::runtime::host_bridge::R8_REFUSED_NO_PIN,
                 "refuse {refuse}: {refused}"
             );
             rt.shutdown().await;

@@ -10,6 +10,12 @@
 //! scenarios as skipped, by name; the fixture test runs them all and asserts
 //! that nothing was skipped.
 //!
+//! The harness attaches each host scenario's clients as the runtime attaches
+//! an admitted r9 channel (`connect`, then `welcome_r9`): the session host
+//! admits no r8 `hello` (session-v1 "No r8 admission"), so the scenarios of
+//! that admission itself are reported as not run (`ADMISSION_NOT_RUN`), with
+//! the reasons the real-runtime runner gives (tests/runtime_fixtures_binary.rs).
+//!
 //! Unknown actions, unknown assertion keys and unknown `setup` fields fail the
 //! scenario instead of being ignored.
 
@@ -53,7 +59,8 @@ pub struct ClientSetup {
     pub client_kind: ClientKind,
     #[serde(default)]
     pub holds_lease_epoch: Option<u64>,
-    /// r8: `false` leaves the client without the harness's `hello`.
+    /// `false`: the harness connects the client and never welcomes it
+    /// (nothing it sends is a request; no `hello` welcomes it).
     #[serde(default)]
     pub welcome: Option<bool>,
 }
@@ -306,6 +313,21 @@ pub struct Report {
     pub failed: Vec<(String, String)>,
 }
 
+/// The host scenarios of r8's link admission (a `hello` welcomed, refused or
+/// replacing an attachment), which the session host no longer has
+/// (session-v1 "No r8 admission"): reported as not run, with the reasons
+/// the real-runtime runner gives (tests/runtime_fixtures_binary.rs).
+pub const ADMISSION_NOT_RUN: &[(&str, &str)] = &[
+    (
+        "r8-hello-without-revision-8-is-refused-before-any-attachment",
+        "r8 link admission; r9 revision is checked in r9-hello-needs-revision-9-inside-the-channel",
+    ),
+    (
+        "second-hello-replaces-the-attachment",
+        "r8 replaces an attachment with a second hello; r9 opens a new channel",
+    ),
+];
+
 pub fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("designs/protocol/fixtures")
 }
@@ -387,6 +409,9 @@ pub fn run_scenario(file: &Value, host: Option<HostFactory>) -> Result<Outcome, 
                 scenario.name
             ));
         }
+    }
+    if let Some((_, why)) = ADMISSION_NOT_RUN.iter().find(|(n, _)| *n == scenario.name) {
+        return Ok(Outcome::NotRun(why.to_string()));
     }
     let mut runner = match scenario.side {
         Side::Host => match host {
@@ -1525,7 +1550,8 @@ mod tests {
     use serde_json::json;
 
     /// The scenarios this runner runs now: every r7.x one, and the `r8-*`
-    /// ones whose host work is implemented (`revision::R8_FIXTURE_NEEDS`).
+    /// ones whose host work is implemented (`revision::R8_FIXTURE_NEEDS`),
+    /// but those of r8's link admission (`ADMISSION_NOT_RUN`).
     fn scenario_files() -> Vec<(String, Value)> {
         scenario_paths(&fixtures_dir())
             .into_iter()
@@ -1536,9 +1562,23 @@ mod tests {
             .filter(|(_, v)| {
                 let name = v["name"].as_str().unwrap();
                 !revision::is_r9_fixture(name)
+                    && !admission(name)
                     && (!name.starts_with("r8-") || revision::r8_fixture_runnable(name).is_ok())
             })
             .collect()
+    }
+
+    /// The reason `name` isn't run, when it is a scenario of r8's link
+    /// admission.
+    fn admission_reason(name: &str) -> Option<&'static str> {
+        ADMISSION_NOT_RUN
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, why)| *why)
+    }
+
+    fn admission(name: &str) -> bool {
+        admission_reason(name).is_some()
     }
 
     /// Every `r8-*` fixture is listed with the work it needs; the ones whose
@@ -1561,6 +1601,14 @@ mod tests {
             assert_eq!(s.requires.as_deref(), Some("r8"), "{}", s.name);
             names.push(s.name.clone());
             match revision::r8_fixture_runnable(&s.name) {
+                Ok(()) if admission(&s.name) => {
+                    let why = admission_reason(&s.name).unwrap().to_string();
+                    assert_eq!(
+                        run_scenario(&v, Some(&fake_runtime)),
+                        Ok(Outcome::NotRun(why.clone()))
+                    );
+                    waiting.push((s.name, why));
+                }
                 Ok(()) => {
                     assert_eq!(
                         run_scenario(&v, Some(&fake_runtime)),
@@ -1655,49 +1703,34 @@ mod tests {
         assert_eq!(not_run.len(), names.len());
     }
 
-    /// The admission scenario's welcome names every r8 feature in the
-    /// appendix's order (this host's list): it passes, and fails on a
-    /// changed expectation (another feature list, revision, code, or a
-    /// leftover attachment).
+    /// The scenarios of r8's link admission are not run, with or without a
+    /// host, each with the real-runtime runner's reason; no host scenario
+    /// this runner runs sends a `hello` (the session host refuses every one).
     #[test]
-    fn hello_admission_names_this_hosts_features() {
-        let name = "r8-hello-without-revision-8-is-refused-before-any-attachment";
-        let f = fixture(name);
-        assert_eq!(run_scenario(&f, Some(&fake_runtime)), Ok(Outcome::Passed));
-        let welcome = |g: &mut Value| -> Value {
-            g["steps"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|s| s["match"]["op"] == "welcome")
-                .unwrap()["match"]["features"]
-                .clone()
-        };
-        assert_eq!(welcome(&mut f.clone()), json!(revision::FEATURES));
-        let mut g = f.clone();
-        let step = g["steps"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|s| s["match"]["op"] == "welcome")
-            .unwrap();
-        step["match"]["features"].as_array_mut().unwrap().pop();
-        assert!(run_scenario(&g, Some(&fake_runtime)).is_err());
-        for (path, to) in [("revision", json!(7)), ("code", json!("unauthorized"))] {
-            let mut g = f.clone();
-            let step = g["steps"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|s| s["match"].get(path).is_some())
-                .unwrap();
-            step["match"][path] = to;
-            assert!(run_scenario(&g, Some(&fake_runtime)).is_err(), "{path}");
+    fn admission_scenarios_are_not_run() {
+        for (name, why) in ADMISSION_NOT_RUN {
+            let f = fixture(name);
+            for host in [Some(&fake_runtime as HostFactory), None] {
+                assert_eq!(
+                    run_scenario(&f, host),
+                    Ok(Outcome::NotRun(why.to_string())),
+                    "{name}"
+                );
+            }
         }
-        let mut g = f.clone();
-        let last = g["steps"].as_array_mut().unwrap().last_mut().unwrap();
-        last["assert"]["attachments"] = json!(0);
-        assert!(run_scenario(&g, Some(&fake_runtime)).is_err());
+        for (_, v) in scenario_files() {
+            if v.get("side").is_some_and(|s| s != "host") {
+                continue;
+            }
+            let steps = v["steps"].as_array().unwrap();
+            assert!(
+                !steps
+                    .iter()
+                    .any(|s| s.get("send").is_some() && s["json"]["data"]["op"] == "hello"),
+                "{}: sends a hello",
+                v["name"]
+            );
+        }
     }
 
     /// `recover` and `expect_live` fail when what they check changes: the

@@ -5,7 +5,7 @@
 //! cover the main scenarios; these cover the edges.
 
 use super::client::{RegistryClient, RegistryOutcome};
-use super::fake_runtime::FakeRuntime;
+use super::fake_runtime::{FakeRuntime, connect_welcomed};
 use super::host::*;
 use super::journal::{MemJournal, Record};
 use super::wire::{
@@ -869,20 +869,17 @@ fn unstarted_answer_after_restart(clean: bool) {
     let mut fx = host.recover();
     if clean {
         assert_eq!(host.receipt(&rid(1)).unwrap().state, ReceiptState::Accepted);
-        fx.extend(
-            host.connect(Attach {
-                client: "c1".into(),
-                principal: "c1".into(),
-                attachment_gen: C1.into(),
-                permissions: vec![Permission::View, Permission::Control],
-                client_kind: ClientKind::Native,
-                authorization_ms: 60_000,
-            })
-            .unwrap(),
-        );
-        let hello = json!({"type": "session", "data": {"v": 1, "op": "hello",
-            "id": "11111111-1111-4111-8111-000000000009", "revision": 8}});
-        fx.extend(host.receive(C1, &serde_json::to_vec(&hello).unwrap(), 0));
+        let attach = Attach {
+            client: "c1".into(),
+            principal: "c1".into(),
+            attachment_gen: C1.into(),
+            permissions: vec![Permission::View, Permission::Control],
+            client_kind: ClientKind::Native,
+            authorization_ms: 60_000,
+        };
+        let (welcomed, refused) = connect_welcomed(&mut host, attach, 0).unwrap();
+        assert_eq!(refused, None);
+        fx.extend(welcomed);
     }
     assert!(!fx.iter().any(|e| matches!(e, Effect::Approval { .. })));
     let r = host.receipt(&rid(1)).unwrap();
@@ -1076,16 +1073,15 @@ fn a_takeover_keeps_the_pending_approval_for_the_new_holder() {
     let e1 = list_and_hold(&mut rt, "c1");
     let id = open(&mut rt, vec![]);
     let c2 = "66666666-6666-4666-8666-666666666666";
-    rt.connect_only(
+    rt.connect_welcomed(
         "c2",
         c2,
         vec![wire::Permission::View, wire::Permission::Control],
         1_000_000,
     );
-    rt.send("c2", &msg("hello", json!({"revision": 8})));
     rt.send("c2", &msg("list", json!({})));
     let caught = got(&mut rt, "c2");
-    assert_eq!(ops(&caught), ["welcome", "sessions", "approval_request"]);
+    assert_eq!(ops(&caught), ["sessions", "approval_request"]);
     let m = msg(
         "acquire",
         json!({"binding": binding(&rt, "c2", None), "takeover": true}),

@@ -71,8 +71,8 @@ fn target() -> Value {
 
 /// The runtime's internal attachment of the `host-work` principal, made
 /// as the runtime makes it: connected with `view` and `control`, welcomed
-/// through the internal path (never an r8 `hello`), with a start check
-/// that lets every request start (R9.14 item 3: without one, none does).
+/// through the internal path (`welcome_r9`), with a start check that lets
+/// every request start (R9.14 item 3: without one, none does).
 fn host_work<J: Journal + super::fake_runtime::FailFsync>(rt: &mut FakeRuntime<J>, att: &str) {
     connect_host_work(rt, att);
     rt.host.set_start_check(Box::new(StartVerdict::Go));
@@ -83,16 +83,12 @@ fn connect_host_work<J: Journal + super::fake_runtime::FailFsync>(
     rt: &mut FakeRuntime<J>,
     att: &str,
 ) {
-    rt.connect_only(
+    rt.connect_welcomed(
         HOST_WORK_PRINCIPAL,
         att,
         vec![Permission::View, Permission::Control],
         AUTHORIZATION_MS,
     );
-    let now = rt.now();
-    rt.host.welcome_r9(att, now).unwrap();
-    let fx = rt.host.take_effects();
-    rt.apply(fx);
 }
 
 fn provenance(task_id: &str, sender: &str) -> Provenance {
