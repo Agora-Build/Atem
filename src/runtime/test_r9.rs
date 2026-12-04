@@ -53,6 +53,29 @@ pub(super) fn pin_list_with(
     log
 }
 
+/// Pins a new genesis list for `host_id` over a running host's state: as
+/// `pin_list`, but the pin also resets the runtime's journal at
+/// `journal_dir` (a pairing's new identity), as a verification does.
+pub(super) fn repin_list(
+    profile: &ProfilePaths,
+    journal_dir: &std::path::Path,
+    account: &str,
+    host_id: &str,
+    trust_gen: u64,
+) -> TestLog {
+    use crate::session_protocol::membership::{HostPin, MembershipHost};
+    let mut log = TestLog::genesis(account, &r9log::secret("test-r9 astation"));
+    let seed = r9log::secret("test-r9 host");
+    log.add_host(host_id, trust_gen, &seed);
+    let pin = HostPin {
+        host_id: host_id.to_string(),
+        host_trust_gen: trust_gen,
+    };
+    MembershipHost::pin(&profile.pairing, journal_dir, &pin, &log.log, &seed)
+        .expect("the list pins");
+    log
+}
+
 /// A peer's end of its link, borrowed for one call: its sender, its
 /// receiver and its received-messages buffer (shared with the peer's own
 /// waits, so channel traffic and `Peer` helpers interleave).

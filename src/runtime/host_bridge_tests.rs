@@ -232,6 +232,8 @@ pub(in crate::runtime) struct Peer {
     /// The device `hello` opens the channel for (the Mac unless a test
     /// says otherwise).
     who: &'static str,
+    /// The host's device id on that list.
+    host: &'static str,
     channels: ChannelPeer,
     chan: Option<Chan>,
 }
@@ -384,7 +386,7 @@ impl Peer {
         let mut link = Link::new(&self.to_atem, &mut self.from_atem, &mut self.seen);
         let attached = self
             .channels
-            .open(&mut link, &handle, log, DEVICE, identity)
+            .open(&mut link, &handle, log, self.host, identity)
             .await
             .unwrap_or_else(|e| panic!("the channel was refused: {e:?}"));
         let w = attached.welcome();
@@ -623,6 +625,7 @@ impl Runtime {
                 view_at: 0,
                 pinned: None,
                 who: r9log::MAC,
+                host: DEVICE,
                 channels: ChannelPeer::default(),
                 chan: None,
             },
@@ -2383,6 +2386,21 @@ fn is_relay(v: &Value, op: &str, approval_id: &str) -> bool {
     v["type"] == "relay" && v["data"]["op"] == op && v["data"]["approval_id"] == approval_id
 }
 
+/// An r9 sealed push hint (§R9.9) to the relay: `{"type":"relay","op":"push_hint",
+/// "hints":[…]}`. What the hints say is sealed to each device; a test here
+/// counts them and checks nothing readable leaks (`push_tests.rs` opens them).
+fn is_hint(v: &Value) -> bool {
+    v["type"] == "relay" && v["op"] == "push_hint"
+}
+
+/// Waits until `n` sealed hints came in all.
+async fn hints_reach(peer: &mut Peer, n: usize) {
+    let mut from = 0;
+    for _ in 0..n {
+        from = peer.wait_from(from, is_hint).await + 1;
+    }
+}
+
 /// The chat-v1 card of `approval_id` in `state`.
 fn is_card(v: &Value, approval_id: &str, state: &str) -> bool {
     is_chat(v, "message")
@@ -2453,7 +2471,7 @@ impl Runtime {
 #[test]
 fn an_approval_without_a_lease_holder_is_carded_pushed_and_answered_from_chat() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let fake = rt.dir.path().join("fake");
         let session = rt.launch_approval_agent(&mut client, "claude", &fake).await;
@@ -2473,20 +2491,18 @@ fn an_approval_without_a_lease_holder_is_carded_pushed_and_answered_from_chat() 
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0]["label"], "Allow Bash(npm test:*)");
         let aid = request["approval_id"].as_str().unwrap().to_string();
-        // Pushed to the account's devices over the link: redacted only.
-        let at = peer
-            .wait_from(0, |v| is_relay(v, "push_approval", &aid))
-            .await;
-        let push = peer.seen[at]["data"].clone();
-        assert_eq!(push["atem_device_id"], DEVICE);
-        assert_eq!(push["session_id"], sid.as_str());
-        assert_eq!(push["tool"], "Bash");
-        assert_eq!(push["summary"], "npm test");
-        assert_eq!(
-            push["expires_at"].as_u64().unwrap(),
-            request["created_at"].as_u64().unwrap() + 600_000
+        // One sealed hint goes to the account's devices over the link: the
+        // tool and summary are in it only sealed (the clear push is gone).
+        let at = peer.wait_from(0, is_hint).await;
+        let hint = peer.seen[at].to_string();
+        assert!(
+            !hint.contains("npm test") && !hint.contains("npm run lint"),
+            "{hint}"
         );
-        assert!(!push.to_string().contains("npm run lint"), "{push}");
+        let body = &peer.seen[at]["hints"][0]["body"];
+        assert_eq!(body["approval_id"], aid.as_str());
+        assert_eq!(body["state"], "open");
+        assert_eq!(body["recipient"]["device_id"], r9log::MAC);
         // The chat card, pending.
         let at = peer.wait_from(0, |v| is_card(v, &aid, "pending")).await;
         let card = peer.seen[at]["data"]["parts"][0].clone();
@@ -2538,10 +2554,8 @@ fn an_approval_without_a_lease_holder_is_carded_pushed_and_answered_from_chat() 
             peer.seen[at]["data"]["parts"][0]["reason"],
             "answered_remote"
         );
-        let at = peer
-            .wait_from(0, |v| is_relay(v, "push_resolved", &aid))
-            .await;
-        assert_eq!(peer.seen[at]["data"]["reason"], "answered_remote");
+        // The resolution is a second sealed hint.
+        peer.wait_from(at + 1, is_hint).await;
         let closed = peer
             .seen
             .iter()
@@ -2556,7 +2570,7 @@ fn an_approval_without_a_lease_holder_is_carded_pushed_and_answered_from_chat() 
 #[test]
 fn a_denial_carries_the_message_and_a_terminal_answer_resolves_the_push() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let fake = rt.dir.path().join("fake");
         let session = rt.launch_approval_agent(&mut client, "claude", &fake).await;
@@ -2629,10 +2643,8 @@ fn a_denial_carries_the_message_and_a_terminal_answer_resolves_the_push() {
             })
             .await;
         assert_eq!(closed["data"]["reason"], "answered_terminal");
-        let at = peer
-            .wait_from(0, |v| is_relay(v, "push_resolved", &aid))
-            .await;
-        assert_eq!(peer.seen[at]["data"]["reason"], "answered_terminal");
+        // Two approvals, each opened and resolved: four sealed hints.
+        hints_reach(peer, 4).await;
         let at = peer
             .wait_from(0, |v| is_card(v, &aid, "answered_terminal"))
             .await;
@@ -2656,7 +2668,7 @@ fn a_denial_carries_the_message_and_a_terminal_answer_resolves_the_push() {
 #[test]
 fn input_to_codex_releases_its_waiting_hooks_first() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let fake = rt.dir.path().join("fake");
         let session = rt.launch_approval_agent(&mut client, "codex", &fake).await;
@@ -2680,13 +2692,8 @@ fn input_to_codex_releases_its_waiting_hooks_first() {
             json!([]),
             "Codex offers none"
         );
-        let at = peer
-            .wait_from(0, |v| is_relay(v, "push_approval", &aid))
-            .await;
-        assert_eq!(
-            peer.seen[at]["data"]["expires_at"].as_u64().unwrap(),
-            request["data"]["created_at"].as_u64().unwrap() + 300_000
-        );
+        // The sealed hint carries the expiry (300 s for Codex), sealed.
+        hints_reach(peer, 1).await;
         attach_client(&mut client, &sid, 24, 80).await;
         client.send(&ClientMsg::input(&sid, b"L")).await.unwrap();
         let peer = &mut rt.peer;
@@ -2698,10 +2705,7 @@ fn input_to_codex_releases_its_waiting_hooks_first() {
             .await;
         assert_eq!(closed["data"]["reason"], "released");
         agent_event(&fake, "answer 1 none ").await;
-        let at = peer
-            .wait_from(0, |v| is_relay(v, "push_resolved", &aid))
-            .await;
-        assert_eq!(peer.seen[at]["data"]["reason"], "released");
+        hints_reach(peer, 2).await;
         expect(&mut client, |m| match m {
             RuntimeMsg::Notice { text }
                 if text == crate::runtime::worker_protocol::APPROVAL_HANDED_NOTICE =>
@@ -2879,7 +2883,7 @@ async fn adoption_tells_the_worker_which_approvals_the_broker_knows() {
 #[test]
 fn a_retry_answered_in_the_terminal_closes_when_the_person_says_so() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let fake = rt.dir.path().join("fake");
         let session = rt
@@ -2931,8 +2935,12 @@ fn a_retry_answered_in_the_terminal_closes_when_the_person_says_so() {
 #[test]
 fn a_view_only_link_gets_no_approval_requests_and_no_cards() {
     local(async {
-        super::VIEW_ONLY_LINK.with(|v| v.set(true));
-        let mut rt = Runtime::start(true).await;
+        // A native holding only `view` beside the Mac.
+        let mut rt = Runtime::start_pinned_with(|log| {
+            log.add_native("dev-view", &["view"]);
+        })
+        .await;
+        rt.peer.who = "dev-view";
         let mut client = rt.client().await;
         let fake = rt.dir.path().join("fake");
         let session = rt.launch_approval_agent(&mut client, "claude", &fake).await;
@@ -2943,10 +2951,14 @@ fn a_view_only_link_gets_no_approval_requests_and_no_cards() {
         listed(peer, &sid).await;
         open_chat(peer, "conv-1", &sid, &pg).await;
         ask(&fake, 1, npm_test());
-        // The push still goes out (the account's devices with control).
-        let push = peer.wait(|v| v["type"] == "relay").await;
-        assert_eq!(push["data"]["op"], "push_approval");
-        let aid = push["data"]["approval_id"].as_str().unwrap().to_string();
+        // The sealed hint still goes out (to the account's devices with
+        // control: the Mac, not this one).
+        let push = peer.wait(is_hint).await;
+        assert_eq!(push["hints"].as_array().unwrap().len(), 1, "{push}");
+        let aid = push["hints"][0]["body"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         peer.drain(Duration::from_millis(800)).await;
         assert!(
             !peer.seen.iter().any(|v| is_session(v, "approval_request")),
@@ -2963,7 +2975,6 @@ fn a_view_only_link_gets_no_approval_requests_and_no_cards() {
                 .iter()
                 .any(|v| v.to_string().contains(&format!("approval-{aid}")))
         );
-        super::VIEW_ONLY_LINK.with(|v| v.set(false));
         rt.shutdown().await;
     });
 }
@@ -2971,7 +2982,7 @@ fn a_view_only_link_gets_no_approval_requests_and_no_cards() {
 #[test]
 fn a_hand_off_the_agent_never_confirms_closes_its_card_at_the_deadline() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let fake = rt.dir.path().join("fake");
         let session = rt.launch_approval_agent(&mut client, "claude", &fake).await;
@@ -3094,7 +3105,7 @@ async fn activity_until(peer: &mut Peer, sid: &str, activity: &str) {
 #[test]
 fn codex_chat_first_prompt_local_then_remote_prompts_an_interrupt_and_an_approval() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let fake = rt.dir.path().join("fake");
         let session = rt
@@ -3334,7 +3345,7 @@ fn codex_chat_first_prompt_local_then_remote_prompts_an_interrupt_and_an_approva
 #[test]
 fn codex_stays_waiting_at_its_own_dialog_after_a_release() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let fake = rt.dir.path().join("fake");
         let session = rt
@@ -3389,7 +3400,7 @@ fn codex_stays_waiting_at_its_own_dialog_after_a_release() {
 #[test]
 fn codex_behind_a_wrapper_keeps_chat_and_approvals_across_new() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let fake = rt.dir.path().join("fake");
         let session = rt
@@ -3526,7 +3537,7 @@ async fn open_chat_any(peer: &mut Peer, conversation: &str, sid: &str, pg: &str)
 #[test]
 fn codex_session_rules_allow_the_same_command_until_revoked() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let fake = rt.dir.path().join("fake");
         let session = rt
@@ -3725,7 +3736,7 @@ fn adopted_session_rules_of_another_identity_or_trust_are_dropped() {
 }
 
 async fn adopted_rules_dropped_after(change: &str) {
-    let mut rt = Runtime::start(true).await;
+    let mut rt = Runtime::start_pinned().await;
     let mut client = rt.client().await;
     let fake = rt.dir.path().join("fake");
     let session = rt
@@ -3791,7 +3802,21 @@ async fn adopted_rules_dropped_after(change: &str) {
             std::fs::write(&path, state.to_string()).unwrap();
         }
     }
+    // The list is the new identity's: pinned again, as its verification would.
+    let (account, device, trust_gen) = match change {
+        "trust" => (ACCOUNT, DEVICE, TRUST_GEN + 1),
+        _ => ("account-other", "device-other", TRUST_GEN),
+    };
+    let pinned = test_r9::repin_list(
+        &crate::paths::ProfilePaths::in_dir(&profile),
+        &dir.path().join("state").join("journal"),
+        account,
+        device,
+        trust_gen,
+    );
     let mut rt = Runtime::start_in(dir, "rt2.sock").await;
+    rt.peer.pinned = Some(pinned);
+    rt.peer.host = device;
     let peer = &mut rt.peer;
     let welcome = peer.hello().await;
     match change {
