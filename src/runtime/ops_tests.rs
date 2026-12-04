@@ -15,7 +15,7 @@ use crate::runtime::protocol::{
     SessionSummary,
 };
 use crate::runtime::server::{Options, serve};
-use crate::runtime::test_r9::{ChannelPeer, client_ms};
+use crate::runtime::test_r9::{ChannelPeer, Link, Next, client_ms};
 use crate::websocket_client::{AstationClient, AstationMessage};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
@@ -868,9 +868,10 @@ fn pair_verify_runs_on_the_runtimes_link_and_sessions_stay_attached() {
             ),
         );
         let log = verifier.log.into_inner();
-        let mut channel = ChannelPeer::new(&peer.to_atem, &mut peer.from_atem, &mut peer.seen);
-        let mut attached = channel
-            .open("mac-1", &log, ATEM_ID, mac)
+        let mut channels = ChannelPeer::default();
+        let mut link = Link::new(&peer.to_atem, &mut peer.from_atem, &mut peer.seen);
+        let mut attached = channels
+            .open(&mut link, "mac-1", &log, ATEM_ID, mac)
             .await
             .unwrap_or_else(|e| panic!("refused: {e:?}"));
         let w = attached.welcome().clone();
@@ -879,8 +880,11 @@ fn pair_verify_runs_on_the_runtimes_link_and_sessions_stay_attached() {
         assert_eq!(w.principal, "member:dev-mac");
         assert_eq!(w.head, log.log.head());
         let (_, frame) = attached.list(client_ms()).unwrap();
-        channel.send_sealed(&frame);
-        let events = channel.next(&mut attached, WAIT).await.expect("a record");
+        channels.send_sealed(&link, "mac-1", &frame);
+        let Next::Events(events) = channels.next(&mut link, "mac-1", &mut attached, WAIT).await
+        else {
+            panic!("no record");
+        };
         assert!(
             events
                 .iter()

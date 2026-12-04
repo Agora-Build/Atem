@@ -378,8 +378,18 @@ impl Runtime {
     /// A broker in a fresh dir, linked to a fake Astation; `verified`: the
     /// profile is verified with it.
     pub(in crate::runtime) async fn start(verified: bool) -> Self {
+        Self::start_prepared(verified, |_| {}).await
+    }
+
+    /// `start`, with `prepare` run on the profile dir before the broker
+    /// starts (e.g. to pin a device list).
+    pub(in crate::runtime) async fn start_prepared(
+        verified: bool,
+        prepare: impl FnOnce(&Path),
+    ) -> Self {
         let dir = Rc::new(short_dir());
         profile(&dir.path().join("profile"), verified);
+        prepare(&dir.path().join("profile"));
         Self::start_in(dir, "rt.sock").await
     }
 
