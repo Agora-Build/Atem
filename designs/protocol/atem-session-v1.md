@@ -1804,7 +1804,8 @@ What it does now:
   compatibility mode (§0, §3) is gone. `SessionHost` admits no `hello`
   either, the conformance harness's included: it welcomes an attachment
   only as an r9 channel (R9.8) and answers any `hello` it reads
-  `unsupported_version`, `revision: 9`; an inner `hello` inside a channel
+  `unsupported_version`, `revision: 9` (on the internal `host-work`
+  attachment, `unauthorized`, R9.14); an inner `hello` inside a channel
   is refused `invalid_request` before it (R9.8).
 - **A host without a pinned list serves no remote client** until one is
   pinned: r9 channels need the list, and r8 is gone. Local agents, the

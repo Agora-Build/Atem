@@ -660,6 +660,9 @@ fn welcome_features_unchanged() {
     rig.advance(1000);
     rig.connect("ch-bot", bot());
     let before = welcome(&mut rig, "ch-phone").features;
+    // r8's nine features come first, in order, then r9's.
+    let r8 = crate::session_protocol::revision::FEATURES;
+    assert_eq!(&before[..r8.len()], r8);
     assert!(before.iter().any(|f| f == "membership.carry"));
     for feature in NEVER {
         assert!(!before.iter().any(|f| f == feature), "{feature}");
