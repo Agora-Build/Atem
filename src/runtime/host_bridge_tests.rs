@@ -4455,6 +4455,74 @@ fn a_pinned_host_sends_no_clear_push_even_for_an_earlier_approval() {
     });
 }
 
+/// What a pinned host's bare Astation link answers today with no session
+/// (characterization, #128): an r8 `hello`, a revision 9 one, one with no
+/// revision, a `list` before any hello, a terminal-v1 `subscribe` and a
+/// chat-v1 `open`.
+#[test]
+fn a_pinned_hosts_link_answers_without_a_session() {
+    local(async {
+        let mut rt = Runtime::start_pinned().await;
+        let peer = &mut rt.peer;
+        // Never `hello`: the link stays bare, no channel.
+        let sent = [
+            peer.request("hello", json!({"revision": 8})),
+            peer.request("hello", json!({"revision": 9})),
+            peer.request("hello", json!({})),
+            peer.request("list", json!({})),
+        ];
+        let detail = "this host has a device list: connect with atem-session revision 9";
+        // A hello (any revision, or none): `unsupported_version`, revision 9.
+        for (n, id) in sent[..3].iter().enumerate() {
+            let r = peer.reply(id).await;
+            assert_eq!(
+                (r["op"].as_str(), r["code"].as_str()),
+                (Some("error"), Some("unsupported_version")),
+                "hello {n}: {r}"
+            );
+            assert_eq!(r["revision"], 9, "hello {n}: {r}");
+            assert_eq!(r["detail"], detail, "hello {n}: {r}");
+            assert_eq!(r["re"], id.as_str());
+        }
+        // A `list` before any hello: the same code, but no revision or detail.
+        let r = peer.reply(&sent[3]).await;
+        assert_eq!(
+            (r["op"].as_str(), r["code"].as_str()),
+            (Some("error"), Some("unsupported_version")),
+            "list: {r}"
+        );
+        assert!(
+            r.get("revision").is_none() && r.get("detail").is_none(),
+            "list: {r}"
+        );
+        assert_eq!(r["re"], sent[3].as_str());
+        // A terminal `subscribe` and a chat `open` (they carry no request id,
+        // so no `re`): a session `error` `unsupported_version`, nothing more,
+        // in the order sent.
+        peer.send(json!({"type": "terminal", "data": {
+            "v": 1, "op": "subscribe", "terminal_id": "ses-aaaaaaaaaaaa"}}));
+        peer.send(json!({"type": "agentChat", "data": {
+            "v": 1, "op": "open", "conversationId": "c1", "agentId": "ses-aaaaaaaaaaaa"}}));
+        let from = peer.seen.len();
+        peer.drain(Duration::from_millis(800)).await;
+        let later: Vec<&Value> = peer.seen[from..].iter().collect();
+        assert_eq!(later.len(), 2, "{later:#?}");
+        for r in later {
+            assert_eq!(r["type"], "session", "{r}");
+            let d = &r["data"];
+            assert_eq!(
+                (d["op"].as_str(), d["code"].as_str()),
+                (Some("error"), Some("unsupported_version")),
+                "{r}"
+            );
+            for absent in ["re", "revision", "detail"] {
+                assert!(d.get(absent).is_none(), "{absent} in {r}");
+            }
+        }
+        rt.shutdown().await;
+    });
+}
+
 /// M-b (66ea556): a pin seen half written (its key and applied head, the
 /// list not yet) is opened once it is finished, even when the list lands
 /// right after the reopen read the files: the stamp kept is the one read
