@@ -68,7 +68,7 @@ from the agents' permission hooks.
 `allow_always` creates: the real-runtime runner (whose agent is Claude)
 lists it as not run.
 
-## r8 fixtures
+## r8 fixture rules and r9 transport
 
 `r8-*.json` scenarios carry `"requires": "r8"` and exercise r8 in
 `../atem-session-v1.md` (appendix "r8"). Both runners
@@ -80,15 +80,19 @@ runner reports the ones it can't express as NOT RUN with the reason (more
 than one client, journal faults, `chat_evict`, `worker_gap`, …); see
 `../README.md` for where they run.
 
-- In an r8 scenario the harness's setup `hello` carries `"revision": 8` and
-  the `welcome` must echo `revision: 8` and carry `features`.
-- `clients[].welcome: false`: the harness sends no `hello` for that client
-  (the steps do).
-- Each client `name` is one authenticated principal (§H): `reconnect`,
-  `resume`, `set_permissions` and a second `hello` keep it; its
-  `attachment_gen`s change. (Today's host has one principal, the paired
-  Astation; the harness gives each client its own so the per-principal
-  rules can be checked.) After `restart_runtime`, `crash_runtime` or
+- The in-process core harness models historical admission. Its setup
+  `hello` carries `"revision": 8` and checks the welcome's revision and
+  features. With `clients[].welcome: false`, the steps drive admission.
+- The v0.9.0 real-runtime runner pins a device list and opens one native
+  `atem-ch1` channel. Its handshake and welcome use revision 9. The r8
+  session, terminal and chat operations travel inside that channel. The
+  runner reports the link-admission and second-`hello` replacement
+  scenarios as `NOT RUN`. A fresh attachment requires a fresh channel.
+- Each client `name` models one authenticated principal (§H). In the
+  core harness, `reconnect`, `resume`, `set_permissions` and a second
+  `hello` preserve that principal across changes of `attachment_gen`.
+  On a live host the channel's authenticated identity supplies the principal.
+  After `restart_runtime`, `crash_runtime` or
   `crash_after_accepted` the host's start is the current clock (§H's 60 s
   confirmation window).
 - In an r8 scenario `restart_runtime` is an orderly stop and start: the
@@ -136,6 +140,12 @@ client knows and enabled), `lookup_enabled`, `coverage_enabled`,
 `chat_enabled`, `chat_loaded` (a `history_end` arrived), `chat_truncated`,
 `chat_messages` (ids in timeline order), `chat_reopens` (opens the client
 sent after the first), `sent` (messages sent since the last check).
+
+The `pushes` assertions in historical approval fixtures describe the core
+model's approval and resolution effects. The real-runtime runner reports
+those assertions individually as `NOT EXPRESSIBLE` and checks the other
+steps in each runnable scenario. For delivery of sealed approval hints
+on a live host, see the R9.9 push fixtures.
 
 The r8 scenarios:
 
@@ -185,7 +195,7 @@ The r8 scenarios:
 | `r8-approval-answer-to-a-closed-request-is-stale-target` | host | terminal-answered, timed-out and already-answered requests → `stale_target` |
 | `r8-approval-opens-without-a-lease-holder` | host | §G (replaces r7 `approval-opens-without-a-lease-holder`): opened and pushed with nobody holding the lease; answered without it, nothing granted, push resolved |
 | `r8-approval-stays-pending-when-the-lease-ends` | host | §G (replaces the r7 fixture of that name): expiry closes nothing; an answer with the expired epoch is admitted (the epoch is ignored), nothing granted |
-| `r8-approval-late-answer-after-push-resolved-is-stale-target` | host | §G (replaces the r7 fixture of that name): after `push_resolved{answered_terminal}` a late answer without the lease is `stale_target`, nothing recorded |
+| `r8-approval-late-answer-after-push-resolved-is-stale-target` | host | §G: after the terminal answers the approval, a late answer without the lease gets `stale_target` and records no receipt. The core fixture also checks the historical `push_resolved{answered_terminal}` effect. |
 | `r8-approval-survives-takeover` | host | §G (replaces r7 `approval-survives-takeover`): a takeover keeps the approval pending; the old holder's stale-epoch answer is admitted and wins, the new holder's is `stale_target`, the lease stays the new holder's |
 | `r8-approval-card-carries-the-close-reason` | host | `approval.card_reason`: a pending card has no `reason`; the final card carries the `approval_closed` reason: remote answer (`allowed`, `answered_remote`), the agent's own dialog (`answered_terminal`), an interrupt (`closed`, `interrupted`) |
 
