@@ -1,9 +1,9 @@
 # Atem runtime: one owner for every agent session and the Astation connection
 
 Status: **current design, implemented and released in Atem v0.8.0
-(2026-10-31)**. The host served atem-session r8 on the Astation link, and r9 on a host with a
-device list. Since v0.9.0 (#128, PR #R8PR) it is r9 only: no host welcomes an
-r8 `hello` on the link (see
+(2026-10-31)**. The host served atem-session r8 on the Astation link, and r9
+on a host with a device list. Since v0.9.0 (#128) it is r9 only: no host
+welcomes an r8 `hello` on the link (see
 [protocol/atem-session-v1.md](protocol/atem-session-v1.md), "No r8
 admission"). "Product decisions" are the approved rules; "Implementation
 status" says what was built and where it differs from the design text after
@@ -94,15 +94,16 @@ differ:
   boundary. Local input revokes any remote lease first. A remote write also
   carries its lease's deadline (`not_after`, on CLOCK_MONOTONIC), and the
   worker drops it there once that has passed.
-- **Session host.** The broker runs atem-session (r6.2 when built; r8's rules are the inner protocol of r9 channels, which are the only way in;
-  `designs/protocol/atem-session-v1.md`) over a `FileJournal` in
-  `<config>/runtime/journal/`; the runtime's Astation link gets no attachment
-  and no principal, and every host refuses an r8 `hello` on it. Terminal-v1 and chat-v1 are bound to session-v1
+- **Session host.** The broker runs atem-session (r6.2 when built; r8's rules are the inner protocol of r9 channels,
+  which are the only way in; `designs/protocol/atem-session-v1.md`) over a
+  `FileJournal` in `<config>/runtime/journal/`; the runtime's Astation link
+  gets no attachment and no principal, and every host refuses an r8 `hello`
+  on it. Terminal-v1 and chat-v1 are bound to session-v1
   (bindings and leases); `agentInput`, `agentPrompt`, voice, `userCommand`,
   terminal-v1 `control`/`list`, provider-name terminal ids and the agent list
   are removed with no compatibility. A host without a pinned device list
   serves no remote client until `atem pair verify` pins one; `atem status` and
-  runtime.log say why (removed in v0.9.0, #128, PR #R8PR: r8 admission).
+  runtime.log say why (since v0.9.0, #128: no r8 admission).
 - **Operations.** `atem pair`, `atem pair verify`, `atem cred unlock|projects`
   and the paired-token refresh run in the broker on its link, as described
   below; `atem unpair` and `atem logout` tell a running runtime, which drops the link of a changed pairing.

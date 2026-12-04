@@ -29,7 +29,7 @@ The local protocols run over same-user Unix sockets.
 | Cred agent socket | `atem` commands ↔ `atem cred-agent`, which holds the unlocked keys | v2 | [../e2e-encryption.md](../e2e-encryption.md) "Keys on disk (atem)"; `src/memory/agent_socket.rs` |
 
 The clear `push_approval` and `push_resolved` relay messages an r8 host sent
-were removed in v0.9.0 (#128, PR #R8PR); a phone is told only by sealed hints.
+were removed in v0.9.0 (#128); a phone is told only by sealed hints.
 The other
 messages on the Astation link (authentication, `credentialSync`, device
 verification, key grants, unlock) carry no version number; they

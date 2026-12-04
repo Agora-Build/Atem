@@ -262,19 +262,15 @@ exception follows them):
    while the account's encryption is on and its entries are sealed end to end
    (what the relay can still do then is in section 17, "Known limits").
 
-**The exception: hosts that still serve r8.** A host verified by an earlier
-build that never pinned a device list (its session host doesn't refuse r8)
-still serves r8 session-v1, chat-v1 and terminal-v1 requests, approval
-answers included, to the paired Astation over its Astation link. That link is
-neither end to end (WSS through the relay ends at the relay; a direct LAN link
-is plain `ws://`) nor authenticated at Atem's end: Atem proves itself to
-Astation but takes Astation's word for being authenticated, so whoever ends
-the socket can act as the paired Astation there. The three properties hold for
-r9 hosts only. Collaboration refuses to run on such a host: sends, replies,
-completions and cancels are refused with "collaboration needs a pinned device
-list: run `atem pair verify`", and `local` has no authority there, so no local
-task is dispatched (one already queued fails, "sender's authority changed").
-`atem pair verify` pins a list; from then on the host refuses r8.
+**Hosts without a pinned list.** Since v0.9.0 (#128) no host serves r8 on its
+Astation link, so such a host serves no remote client. Collaboration still
+refuses to run on it, because it has no signed member list to authorize
+senders against: sends, replies, completions and cancels are refused with
+"collaboration needs a pinned device list: run `atem pair verify`", and
+`local` has no authority there, so no local task is dispatched (one already
+queued fails, "sender's authority changed"). `atem pair verify` pins a list.
+(Earlier builds served r8 to the paired Astation over a link that was neither
+end to end nor authenticated at Atem's end; that gap is closed.)
 
 **What a principal that may reach an agent can do.** Through the agent it acts
 with the local user's permissions on this host; Atem doesn't track who
@@ -1340,12 +1336,10 @@ Stage 1 ships with these limits.
   included, in place of the one named: the associated data binds the vault and
   the field, not the entry number or version, until e2e build step 3 binds
   them ([e2e-encryption.md](e2e-encryption.md), "What gets encrypted").
-- **Hosts that still serve r8.** Section 6's properties hold for r9 hosts. A
-  host without a pinned device list still serves r8 over a link that is
-  neither end to end nor authenticated at Atem's end (section 6, "The
-  exception"); collaboration refuses to run there until `atem pair verify` pins
-  a list. Requiring r9 everywhere, so no host serves r8, is the fix and is
-  outside this branch.
+- **Hosts without a pinned list.** No host serves r8 since v0.9.0 (#128); a
+  host without a pinned device list serves no remote client, and
+  collaboration refuses to run there until `atem pair verify` pins a list
+  (section 6).
 - **Scaling.** A 100 ms pass where nothing relevant changed reads no task
   awaiting its result or of unknown outcome and no return grant: it reads
   the tasks that hold or wait for a queue place (at most 256), deadlines and

@@ -12,7 +12,7 @@ How Atem reaches Astation: the link, its order, authentication, pairing, the rel
 - A link is one WebSocket: local (`astation_ws`) or the paired Astation's identity room on a Station (the one Astation selected, else `astation_relay_url`; see [Station selection](#station-selection)).
 - Astation authenticates the link. The relay only routes it, except for the r9 host route proof.
 - session-v1, terminal-v1 and chat-v1 run only inside `atem-ch1` channels (r9) carried on the link; the link itself carries no session attachment. See the r9 appendix of [atem-session-v1.md](protocol/atem-session-v1.md).
-- No host serves r8 on the link (removed in v0.9.0, #128, PR #R8PR). See [Remote sessions need r9](#remote-sessions-need-r9).
+- No host serves r8 on the link (removed in v0.9.0, #128). See [Remote sessions need r9](#remote-sessions-need-r9).
 
 ## Identity
 
@@ -123,7 +123,7 @@ Before:
 
 Now:
 
-- Every host refuses an r8 `hello` on the link (`unsupported_version`, `revision: 9`; any other session-family message too). The link has no session attachment, principal or 24 h authorization of its own.
+- Every host refuses an r8 `hello` on the link (`unsupported_version`, `revision: 9`; any other session-family message too, on the Astation-authenticated link; a routed link drops them unanswered). The link has no session attachment, principal or 24 h authorization of its own.
 - A host without a pinned list serves no remote client until one is pinned. Local agents, the terminal and the Astation operations (`atem pair`, `atem pair verify`, `atem cred …`, `credentialSync`, Station selection) are unaffected.
 - `atem pair verify` pins the list (see [Pairing](#pairing); `atem unpair`, then `atem pair`, also works).
 - `atem status` shows `Authorization: not authorized (no device list pinned; Atem serves remote sessions only over r9: run atem pair verify)`, or `r9 only (each client's channel is authorized by the device list)` with a list. runtime.log gets a line at start and when a list goes away (`atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair verify)`), and one per refused `hello`.

@@ -1,8 +1,9 @@
 # atem-session v1: sessions, control leases, receipts and approvals (r8: revision admission, chat history pages, receipt results, chat Send acquire, lease-free approvals)
 
 Status: **r8 and r9 are implemented in Atem and released in Atem v0.8.0 (2026-10-31)**; r9
-(the appendix "r9") is authoritative on a host with a device list, which
-refuses r8; r8 (2026-10-18) stays for hosts without one. The
+(the appendix "r9") is authoritative for remote clients. r8 (2026-10-18)
+is the inner protocol of `atem-ch1`: no host admits r8 on its Astation link
+since v0.9.0 (#128). The
 appendix "r8" at the end is the contract wherever it differs from the r7.3
 text above it: required `hello.revision: 8` and `welcome.features` (§A),
 history pages in the sequenced stream with bounded selectors and coverage
@@ -11,7 +12,7 @@ chat Send that acquires the lease with the prompt (`chat.send_acquire`, §F),
 lease-free approval answers (`approval.lease_free`, §G), the submitter
 principal and its durable control fence (§H) and one admission persistence
 rule (§I, which removes §6's double-I/O exception). No host speaks r8
-on the Astation link (removed in v0.9.0, #128, PR #R8PR; owner decision
+on the Astation link (removed in v0.9.0, #128; owner decision
 2026-11-08, Astation agreed the timing on #128, 2026-12-04): remote sessions
 are served only over r9 (appendix "r9", "No r8 admission"), and r8's rules
 are the inner protocol the channel carries.
@@ -107,7 +108,7 @@ accept it and the fixtures in `fixtures/` pass in Rust, Swift and the browser.
 
 - Direct and relay are thin transports; messages are identical on both and the
   host deduplicates across them.
-- **Compatibility mode** (removed in v0.9.0, #128, PR #R8PR): the messages
+- **Compatibility mode** (removed in v0.9.0, #128): the messages
   once ran inside the authenticated Astation socket for isolated tests and
   for the one Astation already verified with this host, with no resume (§3),
   no browser clients, no account-wide native access and no claim of relay
@@ -548,7 +549,7 @@ refused.
   (`session_id`, `process_gen`).
 - **Push (host → relay).** The clear relay messages `push_approval` and
   `push_resolved` (redacted `tool`/`summary`, sent by r8 hosts over the
-  Astation link) were removed in v0.9.0 (#128, PR #R8PR). A device that is
+  Astation link) were removed in v0.9.0 (#128). A device that is
   offline is told only by the sealed hints of R9.9 (`push_hint`, `seen`),
   one per native member with `control`; the relay and Astation own
   credentials, device tokens, delivery and the notification UI. A push never
@@ -991,7 +992,7 @@ the refusal is explicit at admission rather than a silent misreading later.
   `hello` without `revision`, and `acquire` on an approval answer (r7 §6a;
   in the payload or beside it, §G).
 - An r8 `hello` on the Astation link is refused by every host, with or
-  without a device list (v0.9.0, #128, PR #R8PR). §A–§I keep their force
+  without a device list (v0.9.0, #128). §A–§I keep their force
   inside an r9 channel (appendix "r9", "No r8 admission").
 
 ### B. History pages in the ordered conversation stream
@@ -1466,7 +1467,7 @@ authority it was accepted under only while that principal keeps `control`.
   and never from the relay (relay labels are display only). The link
   principal of earlier builds (`astation:<account>:<astation id>`, the one
   paired Astation under the current `host_trust_gen`) was removed in v0.9.0
-  (#128, PR #R8PR). With account trust (`../account-trust.md` §3.3) each
+  (#128). With account trust (`../account-trust.md` §3.3) each
   device with a signed grant on the account is its own principal (its
   verified device id); Astation's native and API callers stay inside
   Astation's principal, and Astation arbitrates them (§F). `attachment_gen`
@@ -1735,7 +1736,7 @@ crash before the grant: no lease, and after the restart `rejected`
 Status: **implemented by Atem and released in v0.8.0** (2026-10-31:
 `crates/atem-client`, its bindings and the runtime host; PR #89). No host
 admits r8 on the Astation link, and a host without a pinned list serves no
-remote client ("No r8 admission", below; built in v0.9.0, #128, PR #R8PR).
+remote client ("No r8 admission", below; built in v0.9.0, #128).
 r9 adds remote clients that reach Atem independently of the Mac: native
 members (Mac, iPhone, iPad, Android), scoped bots (`service`) and short
 browser grants, all over one end-to-end channel (`atem-ch1`) whose
@@ -1788,7 +1789,9 @@ What it does now:
   device list: connect with atem-session revision 9` when a list is pinned
   and `no device list pinned: Atem serves remote sessions only over r9 (run
   atem pair verify)` when none is. Every other session-family message on the
-  link gets `unsupported_version` too (with `re` when it has an id). The link
+  Astation-authenticated link gets `unsupported_version` too (with `re` when
+  it has an id); on a routed link, which no Astation authenticated, they are
+  dropped unanswered (R9.7b). The link
   has no session authority of its own: no attachment, no link principal
   (`astation:<account>:<astation id>`, §H) and no 24 h authorization;
   compatibility mode (§0, §3) is gone. `SessionHost` keeps an in-process r8
@@ -3500,7 +3503,7 @@ id only, distinct from the cryptographic `channel_id = hex(th4[0..16])`
    `channel` is demultiplexed before any other handling of the link's
    messages. Once a device list exists (R9.3), r8 admission is refused
    (`hello` → `unsupported_version`, `revision: 9`), and since v0.9.0 (#128,
-   PR #R8PR) whether or not a list exists: neither the link itself nor
+) whether or not a list exists: neither the link itself nor
    routing possession bypasses r9 admission.
 
 **Bounds** (each exceeded bound closes the channel, or refuses a new

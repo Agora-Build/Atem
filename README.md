@@ -110,7 +110,7 @@ Astation link (`connected via relay (<relay> as <atem id>)`, `connected
 locally`, `not connected (retrying)`) and the local agents (`2 running
 (claude ready, codex working)`); without a runtime all three say `no runtime
 running`. Atem serves remote sessions only over r9 (r8 admission was removed in
-v0.9.0, #128, PR #R8PR), so a pairing verified before device lists were pinned
+v0.9.0, #128), so a pairing verified before device lists were pinned
 serves none until `atem pair verify` pins one.
 
 ### Device keys (`atem cred`)
@@ -258,7 +258,7 @@ encrypted channels checked against your account's signed device list. Keep
 Atem and Astation up to date together: an older Astation is refused until
 it is updated. No host accepts the old
 session protocol (r8) on its Astation link any more (removed in v0.9.0, #128,
-PR #R8PR); a host verified before device lists were pinned serves no remote
+); a host verified before device lists were pinned serves no remote
 client until `atem pair verify` pins a device list.
 
 Atem's own keys start with a prefix, Ctrl+] by default. Press it, then:
@@ -393,7 +393,7 @@ to its sender and checked against the sender's current permission when it is
 accepted and again before it runs; host work travels only in end-to-end
 encrypted r9 channels the Station can't read or alter. A host with no pinned
 device list serves no remote client at all (r8 admission was removed in v0.9.0,
-#128, PR #R8PR); agent collaboration refuses to run there until `atem pair
+#128); agent collaboration refuses to run there until `atem pair
 verify` pins a list. In every prompt Atem builds
 around a sender's text, each of Atem's own lines starts with a tag drawn at
 random for that prompt once the sender's text is fixed, and the sender's text

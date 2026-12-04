@@ -321,7 +321,7 @@ approval requests. Notification delivery and lease ownership are independent:
    host-signed `push_hint` per
    member with `control`, tool and summary HPKE-sealed to its `enc_key`
    (§R9.9). The clear r8 form (`push_approval`) was removed in v0.9.0 (#128,
-   PR #R8PR). The relay delivers via **APNs (iOS) / FCM (Android)** to every
+). The relay delivers via **APNs (iOS) / FCM (Android)** to every
    device on the account with `control`, online or not. Astation owns the push
    credentials, device token registration and the notification UI.
 3. The notification shows "Claude on Genie wants to run `npm test`" (tool +

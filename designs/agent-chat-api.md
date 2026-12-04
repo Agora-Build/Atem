@@ -62,7 +62,7 @@ Unknown fields are ignorable everywhere; new fields are always optional.
    it (or with another number) gets `error{code:"unsupported_version",
    revision: 8}` and no attachment. A clear `hello` on the Astation link,
    not in a channel, gets `error{code:"unsupported_version", revision: 9}`
-   from every host (v0.9.0, #128, PR #R8PR). Every `hello` gets a new
+   from every host (v0.9.0, #128). Every `hello` gets a new
    `controller_session` and `attachment_gen` and holds no
    lease. `welcome` has `revision: 8`, `features` (Atem advertises all nine
    r8 features: `chat.history_end`, `chat.history`, `chat.lookup`,
@@ -495,7 +495,7 @@ The final card carries the reason as `reason`.
 The host sends the relay (not you) sealed `push_hint`/`push_seen` messages
 (appendix "r9", §R9.9); relays and apps use them for push notifications. The
 clear `push_approval` and `push_resolved` messages of r8 hosts were removed in
-v0.9.0 (#128, PR #R8PR). A hint's `expires_at` is when the agent gives up
+v0.9.0 (#128). A hint's `expires_at` is when the agent gives up
 (Claude 600 s, Codex 300 s). Best effort: approvals pending across a broker
 restart are released without a resolved hint, so a notification may linger and
 a tap returns `stale_target`.
@@ -659,7 +659,7 @@ Ops: `hello`, `list`, chat `open`/`submit` or session-v1 `submit`
 - **Not implemented:** attachments or images in chat prompts (task screenshots
   reach agents through directed work since v0.8.2,
   [host work v1](protocol/atem-host-work-v1.md#6-attachments-and-mark)).
-- There is no r8 host any more (v0.9.0, #128, PR #R8PR): a host without a
+- There is no r8 host any more (v0.9.0, #128): a host without a
   pinned device list serves no chat at all. A host with a device list (r9,
   v0.8.0; `designs/account-trust.md`)
   admits several devices, services and browsers at once, each in its own
