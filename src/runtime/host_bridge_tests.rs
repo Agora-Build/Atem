@@ -2393,12 +2393,22 @@ fn is_hint(v: &Value) -> bool {
     v["type"] == "relay" && v["op"] == "push_hint"
 }
 
-/// Waits until `n` sealed hints came in all.
-async fn hints_reach(peer: &mut Peer, n: usize) {
-    let mut from = 0;
-    for _ in 0..n {
-        from = peer.wait_from(from, is_hint).await + 1;
-    }
+/// A sealed hint of `approval_id` in `state` (`open` or `resolved`): its
+/// signed body is plain, the tool and summary are sealed. Hints are resent
+/// until acked, so waits name the state, never a count.
+fn is_hint_of(v: &Value, approval_id: &str, state: &str) -> bool {
+    is_hint(v)
+        && v["hints"].as_array().is_some_and(|hints| {
+            hints
+                .iter()
+                .any(|h| h["body"]["approval_id"] == approval_id && h["body"]["state"] == state)
+        })
+}
+
+/// The index of the first such hint.
+async fn hint_state(peer: &mut Peer, approval_id: &str, state: &str) -> usize {
+    peer.wait_from(0, |v| is_hint_of(v, approval_id, state))
+        .await
 }
 
 /// The chat-v1 card of `approval_id` in `state`.
@@ -2555,7 +2565,7 @@ fn an_approval_without_a_lease_holder_is_carded_pushed_and_answered_from_chat() 
             "answered_remote"
         );
         // The resolution is a second sealed hint.
-        peer.wait_from(at + 1, is_hint).await;
+        hint_state(peer, &aid, "resolved").await;
         let closed = peer
             .seen
             .iter()
@@ -2643,8 +2653,7 @@ fn a_denial_carries_the_message_and_a_terminal_answer_resolves_the_push() {
             })
             .await;
         assert_eq!(closed["data"]["reason"], "answered_terminal");
-        // Two approvals, each opened and resolved: four sealed hints.
-        hints_reach(peer, 4).await;
+        hint_state(peer, &aid, "resolved").await;
         let at = peer
             .wait_from(0, |v| is_card(v, &aid, "answered_terminal"))
             .await;
@@ -2692,8 +2701,13 @@ fn input_to_codex_releases_its_waiting_hooks_first() {
             json!([]),
             "Codex offers none"
         );
-        // The sealed hint carries the expiry (300 s for Codex), sealed.
-        hints_reach(peer, 1).await;
+        // The open hint's signed body carries the expiry (300 s for Codex).
+        let at = hint_state(peer, &aid, "open").await;
+        let body = &peer.seen[at]["hints"][0]["body"];
+        assert_eq!(
+            body["expires_at"].as_u64().unwrap() - body["created_at"].as_u64().unwrap(),
+            300_000
+        );
         attach_client(&mut client, &sid, 24, 80).await;
         client.send(&ClientMsg::input(&sid, b"L")).await.unwrap();
         let peer = &mut rt.peer;
@@ -2705,7 +2719,7 @@ fn input_to_codex_releases_its_waiting_hooks_first() {
             .await;
         assert_eq!(closed["data"]["reason"], "released");
         agent_event(&fake, "answer 1 none ").await;
-        hints_reach(peer, 2).await;
+        hint_state(peer, &aid, "resolved").await;
         expect(&mut client, |m| match m {
             RuntimeMsg::Notice { text }
                 if text == crate::runtime::worker_protocol::APPROVAL_HANDED_NOTICE =>
