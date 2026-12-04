@@ -42,7 +42,7 @@ no shell command a client sends.
 Hosting needs:
 
 - A verified pairing with a pinned device list (r9). The host-work features
-  exist only in r9's `welcome`; an r8 host has none.
+  exist only in r9's `welcome`; a host without a pinned list serves no remote client.
 - `atem runtime` running, with `enabled = true` in `runtime.toml` and no
   configuration or database error.
 - The selected CLI installed and set up on this machine.
@@ -284,13 +284,11 @@ owner's local consent in `runtime.toml`.
   `local`), Memory, skills and the vault. Atem doesn't track who prompted an
   agent, so listing a principal, or granting it `control`, lets it act as you
   through your agents. The agent's own tool approvals still apply to each
-  command (agent collaboration, section 6). This holds for r9 hosts. A host
-  verified by an earlier build that never pinned a device list still serves
-  r8 sessions to the paired Astation over its Astation link, which is neither
-  end to end nor authenticated at Atem's end (Atem takes Astation's word for
-  being authenticated), so whoever ends that socket can act as the paired
-  Astation there; agent collaboration refuses to run on such a host until
-  `atem pair verify` pins a list. Atem's own lines in a rendered prompt are
+  command (agent collaboration, section 6). This holds on every host: since v0.9.0
+  (#128, PR #R8PR) a host without a pinned device list serves no remote
+  client (earlier builds served r8 sessions to the paired Astation over a link
+  that is neither end to end nor authenticated at Atem's end), and agent
+  collaboration refuses to run there until `atem pair verify` pins a list. Atem's own lines in a rendered prompt are
   framed (a tag per prompt, counted blocks, look-alikes of its marker escaped;
   the delegated host-work design, III.2, and host-work v1 §4 "Rendering"), so
   sender text can't imitate them; a principal with `control` can still write

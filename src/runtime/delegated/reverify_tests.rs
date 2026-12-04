@@ -632,7 +632,7 @@ fn rv_proofs(texts: &[String]) -> usize {
 }
 
 /// The host's trust generation moves on to `host_trust_gen` alone (the
-/// same account, device, device list and key): what the pass's `sync_link`
+/// same account, device, device list and key): what the pass's `HostBridge::sync_identity`
 /// takes from a new link generation whose pairing `atem pair verify` rebound
 /// to its next trust generation (`OpCall::Rebind`).
 fn rv_trust_gen(rig: &mut LocalRig, host_trust_gen: u64) {
@@ -653,7 +653,7 @@ fn rv_trust_gen(rig: &mut LocalRig, host_trust_gen: u64) {
 /// the live link again and the host's trust generation alone moves (the
 /// same account, device, device list and key): before the window, on the
 /// live link, while its reconnect waits (the re-verify's own operation still
-/// runs); in the window; or as it ends (the pass's `sync_link` takes it from
+/// runs); in the window; or as it ends (the pass's `HostBridge::sync_identity` takes it from
 /// the new link generation, just before the Station link comes back on the
 /// same socket). The old association is never relabelled the new
 /// identity's: the call

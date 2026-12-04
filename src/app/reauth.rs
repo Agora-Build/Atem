@@ -174,8 +174,10 @@ impl App {
         self.status_message = Some(advice);
     }
 
-    /// Back online, as a new link: the session host gives it a new
-    /// attachment (clients `hello` again); no lease or input is resumed.
+    /// Back online, as a new link generation: the session host re-reads the
+    /// link's pairing for the host's identity (it gives the link no
+    /// attachment); r9 channels on it are unaffected, and no lease or input
+    /// is resumed.
     async fn finish_astation_reauth(&mut self) {
         // A routed link (§R9.7b) is Astation's from now on.
         self.astation_client.upgrade_routed();
@@ -481,8 +483,8 @@ mod tests {
         assert!(app.astation_connected);
         assert!(app.astation_reauth.is_none());
         assert_eq!(app.status_message.as_deref(), Some("Astation reconnected"));
-        // A new link: the session host gives it a new attachment, so clients
-        // `hello` again; no lease or input resumes.
+        // A new link generation: the session host re-reads the pairing's
+        // identity (the link gets no attachment); no lease or input resumes.
         assert_eq!(app.astation_link_gen, link + 1);
         // The existing pairing's session is refreshed.
         assert!(last_activity() > before);

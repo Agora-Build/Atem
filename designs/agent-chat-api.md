@@ -57,10 +57,13 @@ Unknown fields are ignorable everywhere; new fields are always optional.
 
 ### 2.1 Attach and discover
 
-1. `hello` (with `"revision": 8`, required) -> `welcome`. A `hello` without
+1. `hello` (with `"revision": 8`, required) inside your `atem-ch1` channel
+   -> `welcome`. A `hello` without
    it (or with another number) gets `error{code:"unsupported_version",
-   revision: 8}` and no attachment. In compatibility mode (today) every
-   `hello` gets a new `controller_session` and `attachment_gen` and holds no
+   revision: 8}` and no attachment. A clear `hello` on the Astation link,
+   not in a channel, gets `error{code:"unsupported_version", revision: 9}`
+   from every host (v0.9.0, #128, PR #R8PR). Every `hello` gets a new
+   `controller_session` and `attachment_gen` and holds no
    lease. `welcome` has `revision: 8`, `features` (Atem advertises all nine
    r8 features: `chat.history_end`, `chat.history`, `chat.lookup`,
    `chat.coverage`, `receipt.result`, `approval.session_rules`,
@@ -70,10 +73,8 @@ Unknown fields are ignorable everywhere; new fields are always optional.
    `permissions` (`view`, `control`), `authorization_ms_left`,
    `server_time`. Refuse a `welcome` without `revision: 8`.
    Only an attachment with `control` can submit, answer approvals or see
-   approval cards. **Planned (owner decision 2026-11-08), not implemented:**
-   the clear `hello` on the Astation link is refused by every host
-   (`unsupported_version`, `revision: 9`); only the r9 `hello` inside an
-   `atem-ch1` channel is welcomed, and r8's messages run unchanged inside it.
+   approval cards. Only the `hello` inside an `atem-ch1` channel is
+   welcomed, and r8's messages run unchanged inside it.
 2. `list` -> `sessions`, then `session_changed` events (`seq` per attachment;
    a gap or lower `runtime_epoch` rules are in session-v1 section 4).
 
@@ -491,22 +492,13 @@ The final card carries the reason as `reason`.
 
 ### 5.4 Notifications
 
-Over the verified link an r8 host sends the relay (not you) the messages
-below; a host with a device list (r9) sends sealed `push_hint`/`push_seen`
-instead (appendix "r9", §R9.9). The r8 messages:
-
-```json
-{"type":"relay","data":{"v":1,"op":"push_approval","approval_id":"88888888-…","atem_device_id":"host-a",
- "session_id":"ses-aaaaaaaaaaaa","tool":"Bash","summary":"npm test","expires_at":1760500600000}}
-{"type":"relay","data":{"v":1,"op":"push_resolved","approval_id":"88888888-…","reason":"answered_terminal"}}
-```
-
-Relays and apps use them for push notifications; collapse by `approval_id`.
-**Planned (owner decision 2026-11-08), not implemented:** these clear messages
-go with r8 hosts; only the sealed hints remain.
-`expires_at` is when the agent gives up (Claude 600 s, Codex 300 s). Best effort:
-approvals pending across a broker restart are released without
-`push_resolved`, so a notification may linger and a tap returns `stale_target`.
+The host sends the relay (not you) sealed `push_hint`/`push_seen` messages
+(appendix "r9", §R9.9); relays and apps use them for push notifications. The
+clear `push_approval` and `push_resolved` messages of r8 hosts were removed in
+v0.9.0 (#128, PR #R8PR). A hint's `expires_at` is when the agent gives up
+(Claude 600 s, Codex 300 s). Best effort: approvals pending across a broker
+restart are released without a resolved hint, so a notification may linger and
+a tap returns `stale_target`.
 
 ### 5.5 Differences and work in progress
 
@@ -667,11 +659,9 @@ Ops: `hello`, `list`, chat `open`/`submit` or session-v1 `submit`
 - **Not implemented:** attachments or images in chat prompts (task screenshots
   reach agents through directed work since v0.8.2,
   [host work v1](protocol/atem-host-work-v1.md#6-attachments-and-mark)).
-- An r8 host has one native Astation link; compatibility mode has no resume
-  (`hello` with `resume` is `unauthorized`), an attachment is authorized for
-  24 h, then fenced and reconnected, and chat content is readable by the
-  relay. (**Planned (owner decision 2026-11-08), not implemented:** no r8
-  host; a host without a pinned device list serves no chat at all.) A host with a device list (r9, v0.8.0; `designs/account-trust.md`)
+- There is no r8 host any more (v0.9.0, #128, PR #R8PR): a host without a
+  pinned device list serves no chat at all. A host with a device list (r9,
+  v0.8.0; `designs/account-trust.md`)
   admits several devices, services and browsers at once, each in its own
   end-to-end `atem-ch1` channel the relay can't read.
 - Remote session launch (v0.8.2) only from launch profiles the host approved

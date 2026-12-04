@@ -10,12 +10,11 @@ history pages in the sequenced stream with bounded selectors and coverage
 chat Send that acquires the lease with the prompt (`chat.send_acquire`, §F),
 lease-free approval answers (`approval.lease_free`, §G), the submitter
 principal and its durable control fence (§H) and one admission persistence
-rule (§I, which removes §6's double-I/O exception). Without a device list
-Atem's host speaks only r8: a `hello` without `revision: 8` is refused.
-**Planned (owner decision 2026-11-08), not implemented:** no host speaks r8
-on the Astation link. Remote sessions are served only over r9 (appendix "r9",
-"No r8 admission"), and r8's rules stay as the inner protocol the channel
-carries.
+rule (§I, which removes §6's double-I/O exception). No host speaks r8
+on the Astation link (removed in v0.9.0, #128, PR #R8PR; owner decision
+2026-11-08, Astation agreed the timing on #128, 2026-12-04): remote sessions
+are served only over r9 (appendix "r9", "No r8 admission"), and r8's rules
+are the inner protocol the channel carries.
 The shared fixtures and where they run: [README.md](README.md).
 **r9 (signed off 2026-10-19; implemented by Atem 2026-10-20, PR #89, merged
 into `main` and released in v0.8.0 on 2026-10-31; joint live tests with
@@ -67,9 +66,9 @@ submission. New fixture: `approval-rule-revoke-needs-the-lease-and-an-active-rul
 Clarified the same day (no new field): a `completed` `prompt` receipt's
 `detail` is its turn's outcome, `"done"` or `"interrupted"` (§6, §7).
 r7.1 (2026-10-17) lets a second `hello` on a welcomed attachment
-replace it instead of refusing it `unauthorized` (§3, compatibility mode):
+replace it instead of refusing it `unauthorized` (§3):
 after a client reset (e.g. the Mac slept) the client says `hello` again on
-the same authenticated transport and gets a new attachment, with no lease
+the same authenticated transport (today an r9 channel) and gets a new attachment, with no lease
 carried over and the old `attachment_gen` `stale_target`; at most one
 replacement a second (`busy`). New fixture:
 `second-hello-replaces-the-attachment`.
@@ -108,14 +107,12 @@ accept it and the fixtures in `fixtures/` pass in Rust, Swift and the browser.
 
 - Direct and relay are thin transports; messages are identical on both and the
   host deduplicates across them.
-- **Compatibility mode** (until §9 is implemented): the messages run inside
-  today's authenticated Astation socket for isolated tests and for the one
-  Astation already verified with this host. In this mode: no resume (§3), no
-  browser clients, no account-wide native access, and no claim of relay
-  confidentiality. Admission fails closed; no placeholder trust decision is
-  exposed as production authorization. **Planned (owner decision 2026-11-08),
-  not implemented:** compatibility mode is removed with r8 admission (appendix
-  "r9", "No r8 admission").
+- **Compatibility mode** (removed in v0.9.0, #128, PR #R8PR): the messages
+  once ran inside the authenticated Astation socket for isolated tests and
+  for the one Astation already verified with this host, with no resume (§3),
+  no browser clients, no account-wide native access and no claim of relay
+  confidentiality. No host admits r8 on the link any more (appendix "r9",
+  "No r8 admission"); the messages run only inside an r9 `atem-ch1` channel.
 - **One session authority, no legacy paths** (r6). Atem and Astation are
   updated together; there is no backward compatibility. Every remote mutation
   of a session — terminal input/resize/stop, chat submit, interrupt — is a
@@ -219,7 +216,8 @@ Every request that targets a session carries one **binding** object:
   `attachment_gen`; the host fences the old attachment (closes it and rejects
   anything still arriving on it) before accepting mutations on the new one.
   Resume never re-acquires a lease and never revives an expired one.
-- Compatibility mode: no `challenge`/`resume_proof`; every `hello` gets a new
+- Compatibility mode (removed with r8 admission, v0.9.0; the rule is kept
+  for the in-process conformance harness): no `challenge`/`resume_proof`; every `hello` gets a new
   `controller_session` and `attachment_gen` and holds no lease. A `hello`
   with `resume`, and any `resume_proof`, is refused `unauthorized`. A second
   `hello` (without `resume`) on an attachment that was already welcomed
@@ -512,8 +510,6 @@ refused.
 | `approval_request` | H→C | `approval_id` (UUID), `session_id`, `process_gen`, `tool`, `summary`, `created_at`, `always_rules: [{rule_id, label, scope}]` |
 | `approval_closed` | H→C | `approval_id`, `reason`: `answered_remote`, `answered_terminal`, `interrupted`, `timed_out`, `released`, `process_ended` |
 | `submit` | C→H | §6 with `kind:"approval"`, `payload: {approval_id, decision, rule_id?, message?, acquire?}` |
-| `push_approval` | H→relay | `approval_id`, `atem_device_id`, `session_id`, `tool`, `summary`, `expires_at` |
-| `push_resolved` | H→relay | `approval_id`, `reason` (an `approval_closed` reason) |
 | `approval_rules` | H→C | `session_id`, `process_gen`, `rules: [{rule_id, label, scope}]` (r7.2; ≤ 32) |
 | `submit` | C→H | §6 with `kind:"approval_rule_revoke"`, `payload: {rule_id}` (r7.2); `control` only, `lease_epoch` optional and ignored (r7.3) |
 
@@ -528,10 +524,6 @@ refused.
 {"type":"session","data":{"v":1,"op":"submit","id":"…","binding":{…},
   "request_id":"45454545-…","kind":"approval",
   "payload":{"approval_id":"88888888-…","decision":"allow_once","acquire":true}}}
-{"type":"relay","data":{"v":1,"op":"push_approval","approval_id":"88888888-…",
-  "atem_device_id":"host-a","session_id":"ses-aaaaaaaaaaaa","tool":"Bash","summary":"npm test",
-  "expires_at":1760500600000}}
-{"type":"relay","data":{"v":1,"op":"push_resolved","approval_id":"88888888-…","reason":"answered_terminal"}}
 ```
 
 - **Opening.** The host opens an approval for the session's current process
@@ -554,25 +546,13 @@ refused.
   in conversations of attachments with `control`, live and in history — the
   same audience the push targets. An approval belongs to one
   (`session_id`, `process_gen`).
-- **Push (host → relay).** On opening, the host asks the relay over its own
-  authenticated Astation link to push the approval to every device on the
-  account with `control`, online or not (APNs/FCM; the relay and Astation
-  own credentials, device tokens, delivery and the notification UI):
-  `{"type":"relay","data":{"v":1,"op":"push_approval",…}}` with the redacted
-  `tool`/`summary` only (never full inputs), this host's `atem_device_id`
-  and `expires_at` (wall ms when the agent's hook gives up: Claude 600 s,
-  Codex 300 s). When it stops being pending — answered here or in the
-  terminal, interrupted, timed out, released, the process ended — the host
-  sends `push_resolved{approval_id, reason}`; the relay replaces the
-  notification (collapse id / FCM tag = `approval_id`). Best effort: a push
-  never blocks or changes an approval. Only a verified pairing's link carries
-  them; while it is down the host keeps the latest state per approval
-  (bounded) and on reconnect sends `push_approval` only for approvals still
-  pending and `push_resolved` only for ones whose `push_approval` went out.
-  Beyond 64 kept entries an unsent one is dropped (an expired one first,
-  else the oldest); one already pushed is never dropped, so its
-  `push_resolved` still goes out. Relay messages are not session messages:
-  no `id`, no reply.
+- **Push (host → relay).** The clear relay messages `push_approval` and
+  `push_resolved` (redacted `tool`/`summary`, sent by r8 hosts over the
+  Astation link) were removed in v0.9.0 (#128, PR #R8PR). A device that is
+  offline is told only by the sealed hints of R9.9 (`push_hint`, `seen`),
+  one per native member with `control`; the relay and Astation own
+  credentials, device tokens, delivery and the notification UI. A push never
+  blocks or changes an approval.
 - **Payload** (strict; anything else is `unsupported_version`): `approval_id`
   a UUID; `decision` one of `allow_once`, `allow_always`, `deny`; `rule_id`
   present iff `allow_always` (an opaque id); `message` only with `deny` (≤ 512
@@ -810,7 +790,7 @@ receipt query scoped to target. r7 adds approvals (§6a): allow once, allow
 always with an offered and an unknown rule, deny with a message, the terminal
 answering first, an approval staying pending when the lease ends, one opened
 with no lease holder and answered with `acquire`, an answer with `acquire`
-taking control from the holder, a late answer after `push_resolved`, a
+taking control from the holder, a late answer after the approval closed, a
 view-only attachment, a duplicate answer, and pending approvals after `list`
 on a new attachment. r7.1 adds a second `hello` replacing the attachment (old
 lease gone, old `attachment_gen` → `stale_target`, the receipt still
@@ -1010,10 +990,9 @@ the refusal is explicit at admission rather than a silent misreading later.
   one opens), the `status.page` marker (replaced by `history_end`), a
   `hello` without `revision`, and `acquire` on an approval answer (r7 §6a;
   in the payload or beside it, §G).
-- **Planned (owner decision 2026-11-08), not implemented:** an r8 `hello` on
-  the Astation link is refused by every host, with or without a device list.
-  §A–§I keep their force inside an r9 channel (appendix "r9", "No r8
-  admission").
+- An r8 `hello` on the Astation link is refused by every host, with or
+  without a device list (v0.9.0, #128, PR #R8PR). §A–§I keep their force
+  inside an r9 channel (appendix "r9", "No r8 admission").
 
 ### B. History pages in the ordered conversation stream
 
@@ -1366,9 +1345,9 @@ principal that loses `control` is fenced durably (§H): leases held by any
 of its attachments are revoked (`lease_changed{revoked}`), and its
 `accepted` work not yet `executing`, from any of its attachments, live or
 gone, is rejected (`detail:"control revoked"`), now or at dispatch after a
-restart; executing work isn't cancelled. In compatibility mode this
-happens when the link re-authenticates with fewer permissions, before the
-new attachment is welcomed.
+restart; executing work isn't cancelled. On an r9
+host this happens when the principal's grant is removed or lapses, before a
+new attachment of it is welcomed.
 
 Fixtures: `r8-send-acquires-an-unowned-session`,
 `r8-send-under-the-own-lease-checks-the-epoch`,
@@ -1483,11 +1462,11 @@ authenticated principal, not of an attachment, and accepted work keeps the
 authority it was accepted under only while that principal keeps `control`.
 
 - **Principal.** The authenticated identity an attachment speaks for, set
-  by the host from the link's authentication, never from message fields
-  and never from the relay (relay labels are display only). Today
-  (compatibility mode) there is exactly one: the paired Astation the link
-  captured and `cred/state.json` verified, under the current
-  `host_trust_gen`. With account trust (`../account-trust.md` §3.3) each
+  by the host from the channel's authentication, never from message fields
+  and never from the relay (relay labels are display only). The link
+  principal of earlier builds (`astation:<account>:<astation id>`, the one
+  paired Astation under the current `host_trust_gen`) was removed in v0.9.0
+  (#128, PR #R8PR). With account trust (`../account-trust.md` §3.3) each
   device with a signed grant on the account is its own principal (its
   verified device id); Astation's native and API callers stay inside
   Astation's principal, and Astation arbitrates them (§F). `attachment_gen`
@@ -1505,8 +1484,7 @@ authority it was accepted under only while that principal keeps `control`.
   immutable request (§6), so duplicates and `request_id_reused` are
   unchanged (a duplicate needs only view).
 - **Revocation is a durable fence.** When the host learns that a principal
-  lost `control` (today: its link re-authenticates with fewer permissions;
-  with account trust also: its grant is removed or lapses,
+  lost `control` (its grant is removed or lapses,
   `../account-trust.md` §3.4), it does in one step of the pass:
   1. write the fence `control_revoked{principal, control_gen}` (the raised
      value) durably (fsync);
@@ -1755,11 +1733,9 @@ crash before the grant: no lease, and after the restart `rejected`
 ## Appendix: r9 (signed off 2026-10-19; implemented by Atem 2026-10-20)
 
 Status: **implemented by Atem and released in v0.8.0** (2026-10-31:
-`crates/atem-client`, its bindings and the runtime host; PR #89). A host
-with a pinned device list speaks r9 and refuses r8; one without speaks r8
-(above). **Planned (owner decision 2026-11-08), not implemented:** every host
-refuses r8, and a host without a pinned list serves no remote client
-("No r8 admission", below).
+`crates/atem-client`, its bindings and the runtime host; PR #89). No host
+admits r8 on the Astation link, and a host without a pinned list serves no
+remote client ("No r8 admission", below; built in v0.9.0, #128, PR #R8PR).
 r9 adds remote clients that reach Atem independently of the Mac: native
 members (Mac, iPhone, iPad, Android), scoped bots (`service`) and short
 browser grants, all over one end-to-end channel (`atem-ch1`) whose
@@ -1788,64 +1764,71 @@ Mac is the genesis member using the same channel as every other client
 channel envelope of R9.7a). Its link stays for pairing,
 `cred unlock`, `credentialSync`, key grants and relay messages.
 
-**No r8 admission.** *Planned (owner decision 2026-11-08), not implemented,
-except `atem pair verify` pinning a list (built, below).*
-Atem will serve remote sessions only over r9.
+**No r8 admission.** *Built in v0.9.0 (#128, PR #R8PR); the owner decided it
+2026-11-08 and Astation agreed the timing on #128 (comment 7397698916,
+2026-12-04).* Atem serves remote sessions only over r9.
 
-Today a host with no pinned device list (a pairing verified before device
-lists were pinned and not verified since) still welcomes an r8 `hello` on the
+Before, a host with no pinned device list (a pairing verified before device
+lists were pinned and not verified since) welcomed an r8 `hello` on the
 Astation link: one attachment for the paired Astation (`link_principal`), with
 `view` and `control` (`link_permissions`), authorized for 24 h. That link is
 not end to end through the relay, and Atem doesn't authenticate Astation on
-it. Atem answers the challenge and then accepts `authenticated` or
+it: Atem answers the challenge and then accepts `authenticated` or
 `auth{granted}` with no proof in return (`auth_response_saving`), and takes the
 challenge's `transport` on the peer's word. So the relay operator, an active
 attacker on a direct `ws://` link, or another local listener on
-`127.0.0.1:8080` can pose as the paired Astation for session-v1, terminal-v1
-and chat-v1. Hosts with a device list are not exposed this way: their clients
-come through `atem-ch1`, which authenticates both ends.
+`127.0.0.1:8080` could pose as the paired Astation for session-v1, terminal-v1
+and chat-v1. Hosts with a device list were not exposed this way: their clients
+come through `atem-ch1`, which authenticates both ends. That gap is closed.
 
-Planned:
+What it does now:
 
-- **Every host refuses an r8 `hello`**, as a host with a device list does
-  today (`unsupported_version`, `revision: 9`), with a `detail` that names a
-  missing pin where there is none. The link then has no session authority of
-  its own, so §H's link principal (`astation:<account>:<astation id>`) and
-  the 24 h link attachment go. Compatibility mode (§0, §3) goes with them.
+- **Every host refuses an r8 `hello` on the link**: session `error`
+  `unsupported_version`, `revision: 9`, with the `detail` `this host has a
+  device list: connect with atem-session revision 9` when a list is pinned
+  and `no device list pinned: Atem serves remote sessions only over r9 (run
+  atem pair verify)` when none is. Every other session-family message on the
+  link gets `unsupported_version` too (with `re` when it has an id). The link
+  has no session authority of its own: no attachment, no link principal
+  (`astation:<account>:<astation id>`, §H) and no 24 h authorization;
+  compatibility mode (§0, §3) is gone. `SessionHost` keeps an in-process r8
+  `hello` for the conformance harness only, and refuses an inner `hello`
+  inside a channel as before.
 - **A host without a pinned list serves no remote client** until one is
   pinned: r9 channels need the list, and r8 is gone. Local agents, the
   terminal and the Astation operations (`atem pair`, `atem pair verify`,
   `atem cred …`) are unaffected.
-- **`atem pair verify` pins one.** *Built.* On a verified pairing with no
+- **`atem pair verify` pins one.** On a verified pairing with no
   device-list file at all it says why and what starting does, then asks
   `Continue? [y/N]` before anything moves: starting moves the host to its
-  next trust generation even if cancelled, so the paired Astation's r8
+  next trust generation even if cancelled, so the paired Astation's earlier
   sessions on it end (leases revoked, queued work not started rejected,
   session rules dropped) when the list is pinned or, after a cancelled or
   failed rerun, at the link's next connection. Then the ceremony:
   commit-then-reveal, the same
   Astation's pin updated over the device's sealed keys (the cred agent
   unlocked, checked before anything moves; never fresh keys), and the list
-  the certificate carries pinned (R9.2 "Pairing"). From then on the host
-  refuses r8 as every host with a list does. A list in any state (frozen,
-  held, damaged) is never verified over, a host that froze on a list before
-  is refused offline, a `verifyCommit` unanswered within 15 s fails, and a
-  failed rerun keeps the earlier verification with no list. `atem status`
-  says what such a pairing needs first (`atem pair verify`, or `atem cred
-  unlock` then `atem pair verify`, or the reset). `atem unpair`, then `atem
-  pair`, also works.
+  the certificate carries pinned (R9.2 "Pairing"). A list in any state
+  (frozen, held, damaged) is never verified over, a host that froze on a list
+  before is refused offline, a `verifyCommit` unanswered within 15 s fails,
+  and a failed rerun keeps the earlier verification with no list. `atem
+  status` says what such a pairing needs first (`atem pair verify`, or `atem
+  cred unlock` then `atem pair verify`, or the reset). `atem unpair`, then
+  `atem pair`, also works.
 - **Atem says why.** `atem status` shows `Authorization: not authorized (no
   device list pinned; Atem serves remote sessions only over r9: run atem pair
-  verify)`, and runtime.log gets one line when the runtime starts (it already
-  has one per `hello`, welcomed or refused).
+  verify)`, or `r9 only (each client's channel is authorized by the device
+  list)` with a list. runtime.log gets one line at start and again when a
+  list goes away (`atem runtime: no device list pinned; remote sessions are
+  served only over r9 (run atem pair verify)`), and one per refused `hello`.
 - **The clear relay push** (`push_approval`, `push_resolved`, sent by r8 hosts
-  only) goes with r8; the sealed `push_hint` and `seen` of R9.9 stay.
+  only) is gone; the sealed `push_hint` and `seen` of R9.9 stay.
 - **r8's wire contract stays.** §A–§I are the inner protocol r9 carries
   inside the channel (R9 "What r9 keeps"); only the admission of an r8 `hello`
-  on the link goes.
+  on the link went.
 - **No Station change.** Astation's apps already reach hosts over r9 channels.
-  The timing needs Astation's agreement: an Astation that still reaches such
-  a host over r8 stops working when it ships.
+  An Astation that still reached a host over r8 stops working with this
+  release (v0.9.0 is a breaking release).
 
 ### R9.1 Encodings and signed objects
 
@@ -3516,10 +3499,9 @@ id only, distinct from the cryptographic `channel_id = hex(th4[0..16])`
 7. Dispatch order on Atem: an incoming message whose `type` is
    `channel` is demultiplexed before any other handling of the link's
    messages. Once a device list exists (R9.3), r8 admission is refused
-   (`hello` → `unsupported_version`, `revision: 9`): neither the link
-   itself nor routing possession bypasses r9 admission. **Planned (owner
-   decision 2026-11-08), not implemented:** it is refused whether or not a
-   list exists.
+   (`hello` → `unsupported_version`, `revision: 9`), and since v0.9.0 (#128,
+   PR #R8PR) whether or not a list exists: neither the link itself nor
+   routing possession bypasses r9 admission.
 
 **Bounds** (each exceeded bound closes the channel, or refuses a new
 one, with a `close` naming the reason; records are never silently
@@ -4419,7 +4401,7 @@ Other results never confirm:
 ### R9.9 Push hints, seen, and the relay's schedule
 
 Atem never sends tool or summary in clear (the r8 `push_approval` and
-`push_resolved` are removed). For each approval Atem sends the relay,
+`push_resolved` were removed in v0.9.0, #128). For each approval Atem sends the relay,
 over its link, `{"type":"relay","op":"push_hint","hints":[…]}`: one
 **open** envelope per recipient — every native member with `control` at
 Atem's head (each has an `enc_key`) — and later one **resolved** hint.
