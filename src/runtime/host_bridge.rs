@@ -2674,15 +2674,15 @@ impl HostBridge {
     /// A device list is pinned and usable to open (held or frozen counts).
     pub(super) fn list_pinned(&self) -> bool {
         #[cfg(test)]
-        if self.list_pinned_in_test {
-            return true;
-        }
-        self.membership.is_some() && self.membership_error.is_none()
+        let listed = self.membership.is_some() || self.list_pinned_in_test;
+        #[cfg(not(test))]
+        let listed = self.membership.is_some();
+        listed && self.membership_error.is_none()
     }
 
     /// `local` still has the authority of a verified host: paired, a pinned
-    /// device list (so r8 is refused) that is neither frozen nor faulted, a
-    /// usable session journal.
+    /// device list (read from the list itself, `list_pinned`) that is neither
+    /// frozen nor faulted, a usable session journal.
     /// Without it `sync_local` fences `local`. A new host identity, an
     /// unpairing or a device list that went unusable is a real change of
     /// authority; a plain session-journal halt fences `local` in memory

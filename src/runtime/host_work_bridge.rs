@@ -5183,6 +5183,39 @@ principals = ["local"]
         });
     }
 
+    /// `list_pinned` is true for a real pinned list and false once the
+    /// list failed to open.
+    #[test]
+    fn list_pinned_reads_the_real_list_and_its_error() {
+        use crate::session_protocol::membership::r9log::{TestLog, host_now, secret};
+        use crate::session_protocol::membership::{HostFences, HostPin, MembershipHost};
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            rig.bridge.list_pinned_in_test = false;
+            assert!(!rig.bridge.list_pinned());
+            let pairing = crate::paths::ProfilePaths::in_dir(root).pairing;
+            let journal = root.join("runtime/journal");
+            let mut log = TestLog::genesis("acct", &secret("rig astation"));
+            log.add_host("host", 1, &secret("rig host"));
+            let pin = HostPin {
+                host_id: "host".into(),
+                host_trust_gen: 1,
+            };
+            MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("rig host")).unwrap();
+            let mut fences = HostFences::new(&mut rig.bridge.host);
+            let (m, _) = MembershipHost::open(&pairing, &journal, 1, &host_now(), &mut fences)
+                .unwrap()
+                .unwrap();
+            rig.bridge.membership = Some(m);
+            assert!(rig.bridge.list_pinned());
+            rig.bridge.membership_error = Some("damaged".into());
+            assert!(!rig.bridge.list_pinned());
+            // The seam never hides an error.
+            rig.bridge.list_pinned_in_test = true;
+            assert!(!rig.bridge.list_pinned());
+        });
+    }
+
     /// `runtime.toml` text of a launch route `q` (Claude, `tag:q`,
     /// `launch = "on_message"`) whose directory runs no session.
     fn launch_toml(cwd: &Path, route_revision: u64) -> String {

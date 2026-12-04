@@ -1229,10 +1229,10 @@ impl HostBridge {
     }
 
     /// What `local` lacks of a verified host's authority, in the owner's
-    /// words: the pairing, the device list, the session journal. A host
-    /// without a pinned device list still serves r8 sessions over a link that
-    /// is neither end to end nor authenticated at Atem's end (design section
-    /// 6), so collaboration doesn't run there.
+    /// words: the pairing, the device list, the session journal. The
+    /// pinned device list is read from the list itself (`list_pinned`): a
+    /// host without one serves no end-to-end authenticated link (design
+    /// section 6), so collaboration doesn't run there.
     fn collab_unauthorized(&self) -> Vec<String> {
         let mut missing = Vec::new();
         if self.host.context().account_id == UNPAIRED {
