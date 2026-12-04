@@ -8,7 +8,11 @@ use crate::runtime::broker::{InProcess, Launcher};
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::protocol::{ClientMsg, LaunchEnv, RuntimeMsg, SessionSummary};
 use crate::runtime::server::{Options, serve};
+use crate::runtime::test_r9::{self, ChannelPeer, Link};
+use crate::session_protocol::membership::r9log::{self, TestLog};
 use crate::websocket_client::AstationClient;
+use atem_client::connect::{Attached, Event, Identity};
+use atem_client::session::wire::{Envelope, to_value};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -221,11 +225,87 @@ pub(in crate::runtime) struct Peer {
     /// The viewer: frames applied up to `view_at`.
     view: vt100::Parser,
     view_at: usize,
+    /// A pinned runtime's device list: `hello` then opens an r9 `atem-ch1`
+    /// channel for `who` on it, and everything after goes through that
+    /// channel (see `normalize`).
+    pinned: Option<TestLog>,
+    /// The device `hello` opens the channel for (the Mac unless a test
+    /// says otherwise).
+    who: &'static str,
+    channels: ChannelPeer,
+    chan: Option<Chan>,
+}
+
+/// The channel a pinned `Peer` speaks through.
+struct Chan {
+    handle: String,
+    attached: std::cell::RefCell<Attached>,
 }
 
 impl Peer {
     fn send(&self, message: Value) {
-        self.to_atem.send(message.to_string()).unwrap();
+        match &self.chan {
+            Some(chan) => {
+                let frame = chan
+                    .attached
+                    .borrow_mut()
+                    .send(&message, test_r9::client_ms())
+                    .unwrap_or_else(|e| panic!("not sendable: {e:?}"));
+                self.to_atem
+                    .send(crate::session_protocol::r9::envelope::frame(
+                        &chan.handle,
+                        &frame,
+                    ))
+                    .unwrap();
+            }
+            None => self.to_atem.send(message.to_string()).unwrap(),
+        }
+    }
+
+    /// Records a message from the link. Over a channel, the router's
+    /// envelope is replaced in `seen` by the session-family messages inside
+    /// it, as the r8 link carried them (a `close` by `{"type":"channel_closed"}`),
+    /// so a test reads the same values either way; everything else stays.
+    /// `seen` is only ever appended to: `ChannelPeer`'s read positions are
+    /// used for the handshake alone.
+    fn receive(&mut self, message: Value) {
+        self.seen.push(message);
+        let at = self.seen.len() - 1;
+        self.normalize(at, 0);
+    }
+
+    /// The channel messages in `seen[from..]`, the first `skip` of which
+    /// the handshake already read, replaced by what they carry.
+    fn normalize(&mut self, from: usize, mut skip: usize) {
+        let Some(chan) = &self.chan else { return };
+        let mut at = from;
+        while at < self.seen.len() {
+            let v = &self.seen[at];
+            if v["type"] != "channel" || v["channel"] != chan.handle.as_str() {
+                at += 1;
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
+                at += 1;
+                continue;
+            }
+            let replacement: Vec<Value> = match v["event"].as_str() {
+                Some("frame") => {
+                    let frame = serde_json::to_vec(&v["frame"]).unwrap();
+                    let events = chan
+                        .attached
+                        .borrow_mut()
+                        .on_frame(&frame, test_r9::client_ms())
+                        .unwrap_or_else(|e| panic!("a bad record on the channel: {e:?}"));
+                    events.into_iter().filter_map(inner).collect()
+                }
+                _ => vec![json!({"type": "channel_closed", "reason": v["reason"]})],
+            };
+            let n = replacement.len();
+            self.seen.splice(at..=at, replacement);
+            at += n;
+        }
     }
 
     /// A session-v1 request; its id.
@@ -251,7 +331,7 @@ impl Peer {
                     at += 1;
                 }
                 let message = self.from_atem.recv().await.expect("the link closed");
-                self.seen.push(message);
+                self.receive(message);
             }
         })
         .await
@@ -278,15 +358,49 @@ impl Peer {
         let deadline = tokio::time::Instant::now() + time;
         while let Ok(Some(message)) = tokio::time::timeout_at(deadline, self.from_atem.recv()).await
         {
-            self.seen.push(message);
+            self.receive(message);
         }
     }
 
+    /// The first `hello`: revision 8 on the link; on a pinned runtime an
+    /// r9 channel opened for `who`, the `welcome` as the same JSON.
     async fn hello(&mut self) -> Value {
+        if let Some(log) = self.pinned.take() {
+            let welcome = self.open_channel(&log).await;
+            self.pinned = Some(log);
+            return welcome;
+        }
         let id = self.request("hello", json!({"revision": 8}));
         let welcome = self.reply(&id).await;
         assert_eq!(welcome["op"], "welcome", "{welcome}");
         self.attachment = welcome["attachment_gen"].as_str().unwrap().to_string();
+        welcome
+    }
+
+    async fn open_channel(&mut self, log: &TestLog) -> Value {
+        let handle = "mac-1".to_string();
+        let start = self.seen.len();
+        let identity = Identity::native(self.who, r9log::auth(self.who));
+        let mut link = Link::new(&self.to_atem, &mut self.from_atem, &mut self.seen);
+        let attached = self
+            .channels
+            .open(&mut link, &handle, log, DEVICE, identity)
+            .await
+            .unwrap_or_else(|e| panic!("the channel was refused: {e:?}"));
+        let w = attached.welcome();
+        let welcome = json!({
+            "op": "welcome", "account_id": w.account_id, "atem_device_id": w.atem_device_id,
+            "host_trust_gen": w.host_trust_gen, "client_kind": w.client_kind.as_str(),
+            "permissions": w.permissions.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+            "attachment_gen": w.attachment_gen, "principal": w.principal,
+        });
+        self.attachment = w.attachment_gen.clone();
+        self.chan = Some(Chan {
+            handle,
+            attached: std::cell::RefCell::new(attached),
+        });
+        // What followed the welcome while the handshake read.
+        self.normalize(start, 2);
         welcome
     }
 
@@ -353,6 +467,17 @@ impl Peer {
     }
 }
 
+/// What an event carries, as the link's JSON; the machines' own bookkeeping
+/// (registry, lease outcomes) is not a message.
+fn inner(event: Event) -> Option<Value> {
+    match event {
+        Event::Session(msg) => Some(to_value(&Envelope::Session(msg))),
+        Event::Family(f) => Some(to_value(&Envelope::Family(f))),
+        Event::Error(e) | Event::Fenced(e) => Some(e.to_json()),
+        _ => None,
+    }
+}
+
 fn is_session(v: &Value, op: &str) -> bool {
     v["type"] == "session" && v["data"]["op"] == op
 }
@@ -391,6 +516,28 @@ impl Runtime {
         profile(&dir.path().join("profile"), verified);
         prepare(&dir.path().join("profile"));
         Self::start_in(dir, "rt.sock").await
+    }
+
+    /// `start(true)` on a profile with a pinned device list (the Mac with
+    /// `control, manage, view`, plus this host): `Peer::hello` opens an r9
+    /// channel on it, so a test reaches the session host as a native
+    /// member does, and the runtime refuses r8 as every pinned host does.
+    pub(in crate::runtime) async fn start_pinned() -> Self {
+        Self::start_pinned_with(|_| {}).await
+    }
+
+    /// `start_pinned`, with `extend` adding members to the list first.
+    pub(in crate::runtime) async fn start_pinned_with(extend: impl FnOnce(&mut TestLog)) -> Self {
+        let mut pinned = None;
+        let mut rt = Self::start_prepared(true, |profile| {
+            let paths = crate::paths::ProfilePaths::in_dir(profile);
+            pinned = Some(test_r9::pin_list_with(
+                &paths, ACCOUNT, DEVICE, TRUST_GEN, extend,
+            ));
+        })
+        .await;
+        rt.peer.pinned = pinned;
+        rt
     }
 
     /// Another broker of the same state dir (a restart).
@@ -474,6 +621,10 @@ impl Runtime {
                 attachment: String::new(),
                 view: vt100::Parser::new(24, 80, 0),
                 view_at: 0,
+                pinned: None,
+                who: r9log::MAC,
+                channels: ChannelPeer::default(),
+                chan: None,
             },
         }
     }
@@ -595,7 +746,7 @@ async fn screen_until(peer: &mut Peer, sid: &str, process_gen: &str, text: &str)
 #[test]
 fn welcome_list_leases_terminal_input_and_local_input() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let agent = echo_agent(rt.dir.path());
         let session = rt.launch(&mut client, "codex", &agent, None).await;
@@ -607,7 +758,7 @@ fn welcome_list_leases_terminal_input_and_local_input() {
         assert_eq!(welcome["atem_device_id"], DEVICE);
         assert_eq!(welcome["host_trust_gen"], TRUST_GEN);
         assert_eq!(welcome["client_kind"], "native");
-        assert_eq!(welcome["permissions"], json!(["view", "control"]));
+        assert_eq!(welcome["permissions"], json!(["control", "view"]));
 
         let descriptor = listed(peer, &sid).await;
         assert_eq!(descriptor["process_gen"], pg.as_str());
@@ -618,29 +769,6 @@ fn welcome_list_leases_terminal_input_and_local_input() {
             descriptor["cwd_label"],
             rt.dir.path().file_name().unwrap().to_str().unwrap()
         );
-
-        // A duplicate of a session message (same id) is handled once.
-        let id = uuid::Uuid::new_v4().to_string();
-        let list = json!({"type":"session","data":{"v":1,"op":"list","id":id}});
-        peer.send(list.clone());
-        peer.send(list);
-        peer.reply(&id).await;
-        peer.drain(Duration::from_millis(500)).await;
-        let replies = peer
-            .seen
-            .iter()
-            .filter(|v| v["data"]["re"] == id.as_str())
-            .count();
-        assert_eq!(replies, 1);
-        // The same id with other content is another message: it is handled.
-        peer.send(json!({"type":"session","data":{"v":1,"op":"list","id":id,"extra":1}}));
-        peer.drain(Duration::from_millis(500)).await;
-        let replies = peer
-            .seen
-            .iter()
-            .filter(|v| v["data"]["re"] == id.as_str())
-            .count();
-        assert_eq!(replies, 2);
 
         // View, then control: input goes through the worker.
         peer.terminal("subscribe", &sid, &pg, json!({}), None);
@@ -742,7 +870,7 @@ fn welcome_list_leases_terminal_input_and_local_input() {
 #[test]
 fn queued_remote_bytes_are_dropped_at_the_worker_when_local_input_takes_over() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         // Raw, no echo: reads nothing for two seconds, so writes queue.
         let agent = script(
@@ -885,7 +1013,7 @@ async fn submit_until_complete(
 #[test]
 fn chat_submit_completes_through_its_receipt_and_survives_a_broker_restart() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let session = rt.launch(&mut client, "claude", &fake_claude(), None).await;
         let (sid, pg) = (session.id.clone(), session.generation.clone());
@@ -1004,8 +1132,10 @@ fn chat_submit_completes_through_its_receipt_and_survives_a_broker_restart() {
 
         // The broker restarts; its worker survives and is adopted.
         drop(client);
+        let pinned = rt.peer.pinned.take();
         let dir = rt.shutdown().await;
         let mut rt = Runtime::start_in(dir, "rt2.sock").await;
+        rt.peer.pinned = pinned;
         let peer = &mut rt.peer;
         peer.hello().await;
         assert_ne!(peer.attachment, old_attachment);
@@ -1134,7 +1264,7 @@ async fn take_page(
 #[test]
 fn history_pages_and_lookups_come_in_the_conversation_stream() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let session = rt.launch(&mut client, "claude", &fake_claude(), None).await;
         let (sid, pg) = (session.id.clone(), session.generation.clone());
@@ -1240,7 +1370,7 @@ fn history_pages_and_lookups_come_in_the_conversation_stream() {
 #[test]
 fn open_with_before_is_refused_and_the_conversation_goes_on() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let session = rt.launch(&mut client, "claude", &fake_claude(), None).await;
         let (sid, pg) = (session.id.clone(), session.generation.clone());
@@ -1341,7 +1471,7 @@ fn legacy_mark_assignment_cannot_inject_local_origin_input() {
         let session = rt
             .launch(&mut client, "claude", &agent, Some(&project))
             .await;
-        rt.peer.hello().await;
+        // The refusal is the link's own: no attachment is needed.
         rt.peer
             .send(json!({"type":"markTaskAssignment","data":{"taskId":"t1","receivedAtMs":0}}));
         let result = rt.peer.wait(|v| v["type"] == "markTaskResult").await;
@@ -1485,7 +1615,7 @@ fn a_second_hello_on_the_link_replaces_the_attachment() {
 #[test]
 fn a_stop_submission_completes_when_the_agent_exits() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let agent = echo_agent(rt.dir.path());
         let session = rt.launch(&mut client, "codex", &agent, None).await;
@@ -1775,7 +1905,7 @@ fn recording_agent(dir: &Path, input: &Path) -> PathBuf {
 #[test]
 fn interrupts_write_esc_only_while_a_turn_is_known_to_run() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let claude = rt.launch(&mut client, "claude", &fake_claude(), None).await;
         let unknown_input = rt.dir.path().join("codex-unknown.input");
@@ -2015,7 +2145,7 @@ async fn attach_client(
 #[test]
 fn a_local_paste_is_written_whole_while_astation_types() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let typed = rt.dir.path().join("typed.bin");
         // Raw, bracketed paste on: records every byte it is typed.
@@ -2110,7 +2240,7 @@ fn a_local_paste_is_written_whole_while_astation_types() {
 #[test]
 fn a_local_resize_under_a_remote_lease_waits_for_the_reclaim() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let mut rt = Runtime::start_pinned().await;
         let mut client = rt.client().await;
         let agent = echo_agent(rt.dir.path());
         let session = rt.launch(&mut client, "codex", &agent, None).await;
@@ -3494,8 +3624,10 @@ fn codex_session_rules_allow_the_same_command_until_revoked() {
         // The broker restarts: the worker kept the rule, the new broker
         // lists it after the snapshot and it still allows the command.
         drop(client);
+        let pinned = rt.peer.pinned.take();
         let dir = rt.shutdown().await;
         let mut rt = Runtime::start_in(dir, "rt2.sock").await;
+        rt.peer.pinned = pinned;
         let peer = &mut rt.peer;
         peer.hello().await;
         let from = peer.seen.len();

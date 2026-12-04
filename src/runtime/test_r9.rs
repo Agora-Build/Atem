@@ -32,7 +32,20 @@ pub(super) fn pin_list(
     host_id: &str,
     trust_gen: u64,
 ) -> TestLog {
+    pin_list_with(profile, account, host_id, trust_gen, |_| {})
+}
+
+/// `pin_list`, with `extend` adding members (a view-only native, say)
+/// before this host's `add_host`, which stays the head.
+pub(super) fn pin_list_with(
+    profile: &ProfilePaths,
+    account: &str,
+    host_id: &str,
+    trust_gen: u64,
+    extend: impl FnOnce(&mut TestLog),
+) -> TestLog {
     let mut log = TestLog::genesis(account, &r9log::secret("test-r9 astation"));
+    extend(&mut log);
     let seed = r9log::secret("test-r9 host");
     log.add_host(host_id, trust_gen, &seed);
     pin_at_pairing_locked(&profile.pairing, &log.log, host_id, trust_gen, &seed, false)
