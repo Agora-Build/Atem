@@ -1902,13 +1902,14 @@ fn an_unpinned_host_refuses_r8_and_names_the_missing_pin() {
     });
 }
 
-/// runtime.log says why a host serves no remote session: once when the
-/// runtime starts with no device list (not again at every pass or refused
-/// `hello`), never on a host with a list, and once more when that list goes
-/// away (`atem unpair` while the runtime runs).
+/// runtime.log says why a paired host serves no remote session: once when
+/// the runtime starts with no device list (not again at every pass or
+/// refused `hello`), never on a host with a list, once more when that list
+/// goes away while the host is still paired, and never on a host that isn't
+/// paired (`atem pair verify` would answer "Not paired").
 #[test]
 fn the_runtime_says_why_once_at_start() {
-    use crate::session_protocol::host::R8_REFUSED;
+    use crate::session_protocol::host::{R8_REFUSED, R8_REFUSED_NO_PIN};
     let said = || super::NO_LIST_SAID.with(std::cell::Cell::get);
     local(async {
         super::NO_LIST_SAID.with(|n| n.set(0));
@@ -1927,12 +1928,12 @@ fn the_runtime_says_why_once_at_start() {
         let id = rt.peer.request("hello", json!({"revision": 8}));
         assert_eq!(rt.peer.reply(&id).await["detail"], R8_REFUSED);
         assert_eq!(said(), 0, "a host with a list");
-        // `atem unpair` removes the list (and, in a real profile, the
-        // runtime journal's mirror of its applied head, which this
-        // sandbox keeps elsewhere: removed first, as unpair would).
+        // The list goes away, the pairing stays: its files removed as
+        // `atem unpair` removes them (the runtime journal's mirror of its
+        // applied head, which this sandbox keeps elsewhere, first).
         std::fs::remove_file(rt.dir.path().join("state/journal/membership_applied")).unwrap();
-        let profile = crate::profile::Sources::in_dir(&rt.dir.path().join("profile"));
-        crate::pairing::unpair(&profile).unwrap();
+        let profile = crate::paths::ProfilePaths::in_dir(&rt.dir.path().join("profile"));
+        crate::session_protocol::membership::forget_on_unpair(&profile.pairing).unwrap();
         tokio::time::timeout(WAIT, async {
             while said() == 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1940,8 +1941,23 @@ fn the_runtime_says_why_once_at_start() {
         })
         .await
         .expect("the list went away unsaid");
+        let id = rt.peer.request("hello", json!({"revision": 8}));
+        assert_eq!(rt.peer.reply(&id).await["detail"], R8_REFUSED_NO_PIN);
         rt.peer.drain(Duration::from_millis(500)).await;
         assert_eq!(said(), 1, "once when the list went away");
+        rt.shutdown().await;
+    });
+    local(async {
+        super::NO_LIST_SAID.with(|n| n.set(0));
+        // Not paired: no pairing record (unpaired before the start), no list.
+        let rt = Runtime::start_prepared(true, |profile| {
+            crate::pairing::unpair(&crate::profile::Sources::in_dir(profile)).unwrap();
+        })
+        .await;
+        // The runtime is up (its welcome), its start long past.
+        let _client = rt.client().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(said(), 0, "an unpaired host");
         rt.shutdown().await;
     });
 }
@@ -1963,6 +1979,74 @@ fn the_link_has_no_authorization_deadline() {
         })
         .await;
         assert!(closed.is_err(), "the link was dropped at 24 h");
+        rt.shutdown().await;
+    });
+}
+
+/// Astation's re-authentication of the link (`auth_required` on the open
+/// socket) ends every r9 channel on it: the router gets the channel's
+/// `close{closed}` while Atem waits for Astation. Once Astation
+/// authenticates the link again (a new link generation), a fresh channel
+/// opens on it.
+#[test]
+fn re_authentication_ends_the_links_channels() {
+    use crate::runtime::test_r9::Next;
+    use crate::websocket_client::AstationMessage;
+    let status = |status: &str, data: &[(&str, &str)]| {
+        serde_json::to_string(&AstationMessage::StatusUpdate {
+            status: status.into(),
+            data: data
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        })
+        .unwrap()
+    };
+    local(async {
+        let mut rt = Runtime::start_pinned().await;
+        let log = rt.peer.pinned.take().unwrap();
+        let peer = &mut rt.peer;
+        let mut channels = ChannelPeer::default();
+        let mut link = Link::new(&peer.to_atem, &mut peer.from_atem, &mut peer.seen);
+        let mut attached = channels
+            .open(&mut link, "mac-1", &log, DEVICE, test_r9::mac_identity())
+            .await
+            .unwrap_or_else(|e| panic!("refused: {e:?}"));
+        // Astation challenges the open socket again.
+        let challenge = "b".repeat(64);
+        peer.to_atem
+            .send(status(
+                "auth_required",
+                &[
+                    ("astation_id", ASTATION),
+                    ("challenge", &challenge),
+                    ("transport", "relay"),
+                    ("protocol", "2"),
+                ],
+            ))
+            .unwrap();
+        match channels.next(&mut link, "mac-1", &mut attached, WAIT).await {
+            Next::Closed(reason) => assert_eq!(reason.as_deref(), Some("closed")),
+            other => panic!("the channel outlived the re-authentication: {other:?}"),
+        }
+        // Astation authenticates the link again: a new generation, whose
+        // channels open as on any link.
+        peer.to_atem
+            .send(status("authenticated", &[("method", "session_proof")]))
+            .unwrap();
+        let attached = channels
+            .open(&mut link, "mac-2", &log, DEVICE, test_r9::mac_identity())
+            .await
+            .unwrap_or_else(|e| panic!("refused after the re-authentication: {e:?}"));
+        assert_eq!(attached.welcome().principal, "member:dev-mac");
+        // Atem answered the challenge with the saved session's proof.
+        assert!(
+            peer.seen.iter().any(|v| v["type"] == "statusUpdate"
+                && v["data"]["status"] == "auth"
+                && v["data"]["data"]["session_id"] == "session-1"),
+            "{:#?}",
+            peer.seen
+        );
         rt.shutdown().await;
     });
 }
@@ -4206,7 +4290,7 @@ fn the_status_reply_reports_the_pin_and_the_journal() {
 
 /// r9 §R9.3: a device list that can't be opened is a typed state (Task 7
 /// refuses r9 admission on it), distinct from "no device list", and leaves
-/// r8 alone (no `host_error`).
+/// the session host up (no `host_error`).
 #[test]
 fn a_device_list_that_cant_be_opened_is_reported_apart_from_none() {
     use crate::session_protocol::membership::DeviceList;
@@ -4222,7 +4306,10 @@ fn a_device_list_that_cant_be_opened_is_reported_apart_from_none() {
     std::fs::write(&pairing.membership, b"{damaged").unwrap();
     let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
     assert!(matches!(bridge.device_list(), DeviceList::Failed));
-    assert!(bridge.host_error().is_none(), "r8 is unaffected");
+    assert!(
+        bridge.host_error().is_none(),
+        "the session host is unaffected"
+    );
 }
 
 /// No host sends a clear push (`push_approval`, `push_resolved`): the link

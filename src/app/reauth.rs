@@ -176,8 +176,9 @@ impl App {
 
     /// Back online, as a new link generation: the session host re-reads the
     /// link's pairing for the host's identity (it gives the link no
-    /// attachment); r9 channels on it are unaffected, and no lease or input
-    /// is resumed.
+    /// attachment). The link's r9 channels ended when the re-authentication
+    /// began (`suspend_astation`; a routed link's end now, with its
+    /// generation): clients open new ones, and no lease or input is resumed.
     async fn finish_astation_reauth(&mut self) {
         // A routed link (§R9.7b) is Astation's from now on.
         self.astation_client.upgrade_routed();

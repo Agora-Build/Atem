@@ -44,6 +44,10 @@ pub const NO_RUNTIME: &str = "no runtime running";
 /// The Authorization line of a host with no device list pinned (session-v1
 /// "No r8 admission").
 const NO_PIN_LINE: &str = "not authorized (no device list pinned; Atem serves remote sessions only over r9: run atem pair verify)";
+/// The Authorization line of a host whose device list failed to open: the
+/// `Device list:` line says why. No missing pin: the runtime's refusal names
+/// a device list, and `atem pair verify` never verifies over one.
+const LIST_FAILED_LINE: &str = "not authorized (the device list failed to open; see Device list)";
 
 /// `atem pair verify` on a device the Astation revoked.
 pub fn revoked_message(astation_id: &str) -> String {
@@ -630,6 +634,12 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
         "r9 routed (no Astation)".into()
     } else if !status.astation {
         "not authorized (Astation not connected)".into()
+    } else if status
+        .device_list
+        .as_ref()
+        .is_some_and(|list| list.state == "failed")
+    {
+        LIST_FAILED_LINE.into()
     } else if !list_is_pinned(status) {
         NO_PIN_LINE.into()
     } else {
@@ -1974,7 +1984,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The three lines' values for `look`, with times shown as `@<ms>`.
+    /// The three lines' values for `look`.
     fn lines(look: &Look) -> [String; 3] {
         let (a, r, l) = runtime_lines(look);
         [a.value, r.value, l.value]
@@ -1992,6 +2002,7 @@ pub(crate) mod tests {
 
     const NO_PIN: &str = "not authorized (no device list pinned; Atem serves remote sessions only over r9: run atem pair verify)";
     const PINNED: &str = "r9 only (each client's channel is authorized by the device list)";
+    const LIST_FAILED: &str = "not authorized (the device list failed to open; see Device list)";
 
     #[test]
     fn an_unpinned_host_says_r9_only_and_how_to_pin() {
@@ -2041,8 +2052,46 @@ pub(crate) mod tests {
         for state in ["open", "held", "frozen", "paused"] {
             assert_eq!(lines(&running(with(state)))[0], PINNED, "{state}");
         }
-        assert_eq!(lines(&running(with("failed")))[0], NO_PIN);
+        assert_eq!(lines(&running(with("failed")))[0], LIST_FAILED);
         assert_eq!(lines(&running(connected(Transport::Local)))[0], NO_PIN);
+    }
+
+    /// A device list that failed to open is no missing pin: the runtime
+    /// refuses an r8 `hello` naming a device list, and `atem pair verify`
+    /// doesn't verify over one, so the line points to `Device list:`
+    /// instead (this build's reply: not pinned, the list `failed`). The
+    /// earlier lines keep their precedence over it.
+    #[test]
+    fn a_list_that_failed_to_open_points_to_the_device_list_line() {
+        use crate::runtime::protocol::DeviceListStatus;
+        let failed = |status: RuntimeStatus| RuntimeStatus {
+            list_pinned: false,
+            device_list: Some(DeviceListStatus {
+                state: "failed".into(),
+                text: "failed (unreadable); remote access is off".into(),
+                ..Default::default()
+            }),
+            ..status
+        };
+        for transport in [Transport::Local, Transport::Relay] {
+            assert_eq!(
+                lines(&running(failed(connected(transport))))[0],
+                LIST_FAILED
+            );
+        }
+        let offline = failed(RuntimeStatus::default());
+        assert_eq!(
+            lines(&running(offline))[0],
+            "not authorized (Astation not connected)"
+        );
+        let halted = failed(RuntimeStatus {
+            journal_halted: true,
+            ..connected(Transport::Local)
+        });
+        assert_eq!(
+            lines(&running(halted))[0],
+            "paused (journal halted; run atem runtime restart)"
+        );
     }
 
     /// The earlier lines keep their precedence over the pin text.

@@ -146,13 +146,14 @@ const RUNTIME_EPOCH_FILE: &str = "runtime_epoch";
 const CAPTURE_CHECK: Duration = Duration::from_secs(5);
 /// An r9 channel's terminal frames wait while this much is queued for it.
 const R9_FRAME_BACKLOG: usize = 512 * 1024;
-/// runtime.log's line for a host with no device list (session-v1 "No r8
-/// admission"): once at the runtime's start, and again when a pinned list
-/// goes away.
+/// runtime.log's line for a paired host with no device list (session-v1
+/// "No r8 admission"): once at the runtime's start, and again when a pinned
+/// list goes away while the host is still paired. An unpaired host says
+/// nothing: it has no remote session to explain, and `atem pair verify`
+/// would answer "Not paired".
 const NO_LIST_LINE: &str = "atem runtime: no device list pinned; remote sessions are served only over r9 (run atem pair verify)";
 
-/// The broker's monotonic clock in milliseconds, and wall time (tests move
-/// either forward).
+/// The broker's monotonic clock in milliseconds (tests move it forward).
 #[derive(Clone, Debug)]
 pub struct Clock {
     origin: Instant,
@@ -678,6 +679,8 @@ pub struct HostBridge {
     /// Fetch results not carried because an entry didn't read back (never
     /// expected: they came from the strict reader).
     unconverted_fetches: u64,
+    /// The profile (whether it is paired, for `NO_LIST_LINE`).
+    profile: Option<crate::profile::Sources>,
     /// The profile's pairing files (the device list is reopened from them).
     pairing: Option<crate::paths::PairingPaths>,
     /// The pinned host's `host_channel_key`; r9 can't serve without it.
@@ -880,10 +883,10 @@ impl HostBridge {
         }
         // Every r8 `hello` is refused (session-v1 "No r8 admission"), naming
         // a device list (even one that failed to open) or the missing pin;
-        // with none, runtime.log says why once now.
+        // with none on a paired host, runtime.log says why once now.
         let r8_refusal = r8_refusal_for(membership.is_some() || membership_error.is_some());
         host.set_r8_refusal(Some(r8_refusal));
-        if r8_refusal == R8_REFUSED_NO_PIN {
+        if r8_refusal == R8_REFUSED_NO_PIN && profile.is_some_and(paired) {
             say_no_list();
         }
         // §R9.5: the previous run's clean checkpoint names its epoch.
@@ -939,6 +942,7 @@ impl HostBridge {
             suspension_applied: 0,
             suspension_pending: None,
             unconverted_fetches: 0,
+            profile: profile.cloned(),
             pairing,
             host_key,
             host_pub,
@@ -1183,7 +1187,8 @@ impl HostBridge {
 
     /// The device list for `atem status`, `atem agent list` and the status
     /// row: `None` without one. Failed is shown too (`host_error` doesn't
-    /// report it: r8 sessions are unaffected without a list).
+    /// report it: the session host still runs for local agents, and
+    /// `atem status`'s Authorization line points to this one).
     pub fn device_list_status(&self) -> Option<crate::runtime::protocol::DeviceListStatus> {
         let now = host_now();
         let mut status = device_list_status_of(
@@ -1870,7 +1875,8 @@ impl HostBridge {
 
     /// Every r8 `hello` is refused (session-v1 "No r8 admission"), naming
     /// the device list (open or failed) while one exists and the missing
-    /// pin otherwise; when a list goes away, runtime.log says why again.
+    /// pin otherwise; when a list goes away while the host is still paired,
+    /// runtime.log says why again.
     fn sync_r8_refusal(&mut self) {
         let refusal = r8_refusal_for(self.membership.is_some() || self.membership_error.is_some());
         if refusal == self.r8_refusal {
@@ -1878,7 +1884,7 @@ impl HostBridge {
         }
         self.r8_refusal = refusal;
         self.host.set_r8_refusal(Some(refusal));
-        if refusal == R8_REFUSED_NO_PIN {
+        if refusal == R8_REFUSED_NO_PIN && self.profile.as_ref().is_some_and(paired) {
             say_no_list();
         }
     }
@@ -4866,6 +4872,12 @@ fn r8_refusal_for(listed: bool) -> &'static str {
     } else {
         R8_REFUSED_NO_PIN
     }
+}
+
+/// Whether `src` is paired: a pairing with its current binding, what `atem
+/// pair verify` needs (`NO_LIST_LINE` advises it only then).
+fn paired(src: &crate::profile::Sources) -> bool {
+    crate::pairing::load(src).is_ok_and(|state| state.binding.is_some())
 }
 
 /// runtime.log: this host has no device list, so it serves no remote

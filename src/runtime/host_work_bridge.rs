@@ -5126,7 +5126,6 @@ principals = ["local"]
             let mut second = rig.message();
             second.text = "QUEUED_BEHIND_THE_FIRST".into();
             rig.publish(&second);
-            rig.bridge.host.set_r8_refusal(None);
             rig.bridge.list_pinned_in_test = false;
             rig.until(|r| r.work(&second).status.state == WorkState::Failed)
                 .await;

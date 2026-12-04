@@ -415,6 +415,13 @@ fn held_frozen_and_failed_lists_refuse_r9_and_say_so() {
     );
     let status = rig.status();
     assert!(status.contains("Device list:    failed ("), "{status}");
+    // No missing pin: the list is there and failed to open.
+    assert!(
+        status.contains(
+            "Authorization:  not authorized (the device list failed to open; see Device list)"
+        ),
+        "{status}"
+    );
     let (list, _, _) = rig.sandbox.atem(&["agent", "list"]);
     assert!(list.contains("Device list: failed"), "{list}");
     drop(router);

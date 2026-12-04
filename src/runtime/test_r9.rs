@@ -105,7 +105,6 @@ pub(super) enum Next {
     /// A record, run through the client's machines.
     Events(Vec<Event>),
     /// The router closed the channel (`close{reason}`).
-    #[allow(dead_code)] // read by the bridge tests that follow
     Closed(Option<String>),
     /// Nothing within the wait.
     Timeout,

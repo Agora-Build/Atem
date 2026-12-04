@@ -940,7 +940,9 @@ fn a_removal_carried_in_a_hello_fences_before_admission() {
     assert_eq!(rig.m.as_ref().unwrap().head(), client_log.head());
 }
 
-/// An r8 `hello` is refused once a device list exists (no compatibility).
+/// An r8 `hello` is refused once a device list exists (no compatibility),
+/// one that doesn't decode (here a `revision` that isn't an integer) too:
+/// `unsupported_version`, revision 9, the refusal's detail, never r8 §A's.
 #[test]
 fn an_r8_hello_is_refused_once_a_list_exists() {
     let mut rig = Rig::new();
@@ -954,27 +956,33 @@ fn an_r8_hello_is_refused_once_a_list_exists() {
     };
     let fx = rig.rt.host.connect(attach).unwrap();
     rig.rt.apply(fx);
-    let hello = json!({"type": "session", "data": {"v": 1, "op": "hello",
-        "id": "aaaaaaaa-0000-4000-8000-000000000001", "revision": 8}});
-    let fx = rig.rt.host.receive(
-        "44444444-4444-4444-8444-444444444444",
-        hello.to_string().as_bytes(),
-        rig.now.mono,
-    );
-    let sent: Vec<Value> = fx
-        .iter()
-        .filter_map(|e| match e {
-            Effect::Send { message, .. } => Some(r8::to_value(message)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!(sent[0]["data"]["code"], "unsupported_version");
-    assert_eq!(sent[0]["data"]["revision"], 9);
-    assert_eq!(
-        sent[0]["data"]["detail"],
-        crate::session_protocol::host::R8_REFUSED
-    );
+    for (id, revision) in [
+        ("aaaaaaaa-0000-4000-8000-000000000001", json!(8)),
+        ("aaaaaaaa-0000-4000-8000-000000000002", json!("8")),
+    ] {
+        let hello = json!({"type": "session", "data": {"v": 1, "op": "hello",
+            "id": id, "revision": revision}});
+        let fx = rig.rt.host.receive(
+            "44444444-4444-4444-8444-444444444444",
+            hello.to_string().as_bytes(),
+            rig.now.mono,
+        );
+        let sent: Vec<Value> = fx
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Send { message, .. } => Some(r8::to_value(message)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["data"]["re"], id, "{sent:?}");
+        assert_eq!(sent[0]["data"]["code"], "unsupported_version");
+        assert_eq!(sent[0]["data"]["revision"], 9);
+        assert_eq!(
+            sent[0]["data"]["detail"],
+            crate::session_protocol::host::R8_REFUSED
+        );
+    }
     assert_eq!(rig.rt.host.welcomed_attachments(), 0);
 }
 

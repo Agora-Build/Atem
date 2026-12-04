@@ -2857,8 +2857,12 @@ impl<J: Journal> SessionHost<J> {
             return self.take();
         }
         match msg {
-            // Removed ops (§0) and invalid representations: no effect.
-            Err(e) if e.hello => self.refuse_hello(attachment, e.id),
+            // Removed ops (§0) and invalid representations: no effect. A
+            // `hello` that doesn't decode is refused as any `hello` is.
+            Err(e) if e.hello => match self.r8_refusal {
+                Some(detail) => self.refuse_r8_hello(attachment, e.id, detail),
+                None => self.refuse_hello(attachment, e.id),
+            },
             Err(e) => self.error(attachment, e.id, e.code, None),
             Ok(Envelope::Session(m)) => self.on_session(attachment, m),
             Ok(Envelope::Family(f)) => self.on_family(attachment, f),
@@ -3144,9 +3148,10 @@ impl<J: Journal> SessionHost<J> {
         self.send(att, re, op);
     }
 
-    /// r8 §A: a `hello` without `revision: 8` (absent, another number or not
-    /// an integer) gets `unsupported_version` naming the host's revision,
-    /// and nothing else happens: no attachment is welcomed or replaced.
+    /// r8 §A, where no r8 refusal is set (the in-process harnesses): a
+    /// `hello` without `revision: 8` (absent, another number or not an
+    /// integer) gets `unsupported_version` naming the host's revision, and
+    /// nothing else happens: no attachment is welcomed or replaced.
     fn refuse_hello(&mut self, attachment: &str, re: Option<String>) {
         let op = Op::Error {
             code: ErrorCode::UnsupportedVersion,
@@ -3157,9 +3162,10 @@ impl<J: Journal> SessionHost<J> {
         self.send(attachment, re, op);
     }
 
-    /// An r8 `hello` (any revision) on a host that refuses them is
-    /// `unsupported_version` naming revision 9, with `detail` (why), and
-    /// nothing else happens: r9 clients come through `atem-ch1` (§R9.7a).
+    /// An r8 `hello` (any revision, or one that doesn't decode) on a host
+    /// that refuses them is `unsupported_version` naming revision 9, with
+    /// `detail` (why), and nothing else happens: r9 clients come through
+    /// `atem-ch1` (§R9.7a).
     fn refuse_r8_hello(&mut self, attachment: &str, re: Option<String>, detail: &str) {
         let op = Op::Error {
             code: ErrorCode::UnsupportedVersion,
@@ -3170,9 +3176,10 @@ impl<J: Journal> SessionHost<J> {
         self.send(attachment, re, op);
     }
 
-    /// Refuses every r8 `hello` with `detail` ([`R8_REFUSED`] on a host
-    /// with a device list, [`R8_REFUSED_NO_PIN`] without one), or (`None`)
-    /// welcomes them as r8 §A says: the in-process harnesses only.
+    /// Refuses every r8 `hello` (one that doesn't decode included) with
+    /// `detail` ([`R8_REFUSED`] on a host with a device list,
+    /// [`R8_REFUSED_NO_PIN`] without one), or (`None`) welcomes them as r8
+    /// §A says: the in-process harnesses only.
     pub fn set_r8_refusal(&mut self, detail: Option<&'static str>) {
         self.r8_refusal = detail;
     }
