@@ -63,9 +63,11 @@ Unknown fields are ignorable everywhere; new fields are always optional.
    it for you): its `hello` is the handshake's `finish` and carries
    `"revision": 9`, its proof and the device-list carriage. A `hello`
    without `revision: 9` gets `error{code:"unsupported_version", revision: 9}`
-   as the channel's first record and no attachment. A clear `hello` on
-   Atem's link, outside any channel, gets `error{code:"unsupported_version",
-   revision: 9}` from every host (v0.9.0, #128); a host with no device list
+   as the channel's first record and no attachment. No host welcomes a
+   clear `hello` on Atem's link, outside any channel (v0.9.0, #128): on a
+   link Astation authenticated it gets `error{code:"unsupported_version",
+   revision: 9}`; on a link that has only proved its route (R9.7b) it is
+   dropped with no reply, so don't wait for one. A host with no device list
    pinned admits no channel at all. Each channel gets its own attachment
    (`attachment_gen`) and `controller_session`, and holds no lease.
    `welcome` (the first record) has `revision: 9`, `features` (r8's nine:

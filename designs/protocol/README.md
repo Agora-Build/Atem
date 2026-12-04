@@ -162,7 +162,7 @@ Notes:
   the vectors).
 - With r8 admission removed (v0.9.0, #128), the real-runtime r8 runner no
   longer sends a clear `hello` on the link of a host with no device list (no
-  host answers one); its scenarios run inside r9 channels, as the r9
+  host welcomes one); its scenarios run inside r9 channels, as the r9
   runner's do.
 - The `r9-delegated-*` host scenarios (session-v1 R9.14) run in the two
   host runners above only. No client-side runner (atem-client, the
