@@ -181,15 +181,15 @@ section opens with what of it is built; in short:
 
 Two real hosts run it end to end against a fake Station (`tests/host_senders_binary.rs`); VII.B, "Covered by Atem's
 tests (fake Station)", maps the joint tests onto Atem's. **Not built:** a Station's side of the mailbox and the native
-app's part (Astation's, the five device-list actions signed only behind the signing gate, still closed); the host
-encryption key in the ceremony (Atem's side is draft PR #176, held for Astation's, II.4.1); a later answer on its
+app's part (Astation's, the five device-list actions signed only behind the signing gate, still closed), and Astation's
+side of the host encryption key in the ceremony (the host's side is built in every build, II.4.1); a later answer on its
 channel for a carried record left `pending` (II.3.1); the directory (II.6). Astation agreed the wire on 2026-11-16 (#120
 comment 6903887341), the receiving host's mailbox readings on 2026-11-17 (#120 comment 6938206284) and the rest of
-Atem's host-sender readings on 2026-11-20 (#120 comment 7028723996), each marked where it is written; project
-narrowing is judged per entry, as Astation asked, by the owner's decision of 2026-11-22. What is still open is listed
-in host-work-v1 §11.5, "Readings waiting for Astation". Activation is a later owner
-decision, after VII.A's and VII.B's joint checks; a dev host turns host senders on as
-[agent-hosting.md](agent-hosting.md) section 14 says ("Host senders on a dev host").
+Atem's host-sender readings on 2026-11-20 (#120 comment 7028723996), each marked where it is written; project narrowing
+is judged per entry, as Astation asked, by the owner's decision of 2026-11-22. What is still open is listed in
+host-work-v1 §11.5, "Readings waiting for Astation". Activation is a later owner decision, after VII.A's and VII.B's
+joint checks; a dev host turns host senders on as [agent-hosting.md](agent-hosting.md) section 14 says ("Host senders on
+a dev host").
 
 **Record of the agreed text.** This file is the proposal as agreed. Its text is
 `proposals/delegated-host-work/delegated-host-work-and-host-senders.md` (outside this repository, frozen; SHA-256
@@ -2049,22 +2049,23 @@ gives all of that.
 ### II.4.1 The host encryption key
 
 **Built:** the `host_enc_key` entry in the shared core's verifier, `enc_sig` and its check (step 3); behind the
-debug-only hook (`host.senders`), the host's key, `pairing/host_enc_key`, made with the device list's pin and at a
-start of a pinned host that holds none for its generation, the record of the key ids it made
-(`pairing/host_enc_generated`, written before a key is handed out), and `host_enc_key_get` (session-v1 R9.14 item 8);
-and the routine rotation (agreed with Astation on 2026-11-23, #120 comment 7089435308): a manager's
+debug-only hook (`host.senders`), the host's key, `pairing/host_enc_key`, made at a start of a pinned host that holds
+none for its generation (the ceremony's key, below, is kept with the pin in every build), the record of the key ids it
+made (`pairing/host_enc_generated`, written before a key is handed out), and `host_enc_key_get` (session-v1 R9.14 item
+8); and the routine rotation (agreed with Astation on 2026-11-23, #120 comment 7089435308): a manager's
 `host_enc_key_new` gets the same key on a retry under its `request_id`, else the one key no entry has set (the host's
-current key while unset, else a pending one), made durable before the answer; the host stamps when it applied each
-entry that makes a key it holds the previous one, its key file follows the committed list entry by entry (a key no
-entry has set is never erased), it keeps the old key 24 h on the delegated clock and at most 24 h of the boot-time
-counter on its boot, a reboot ending it (erased at once with `retire_previous`, when that time can't be established,
-or after a repair, a lowering or a fresh start of that clock), records every
-retired key so none comes back, and accepts only the keys its committed list holds (host-work-v1 §11.5, "The routine
-rotation of a host's key"; session-v1 R9.13 item 8, R9.14 item 8); `check_change_advisories` reports
-`previous_key_window` before a second rotation within 24 h of the first.
-**Not built:** the key in the ceremony (the amendment below): Atem's side is draft PR #176, held until Astation's
-native ceremony is ready (#120 comment 6938206284), so a key gets its entry only through `host_enc_key_get` or
-`host_enc_key_new` and a manager's own fresh confirmation. Signing the entry is Astation's, behind the signing gate.
+current key while unset, else a pending one), made durable before the answer; the host stamps when it applied each entry
+that makes a key it holds the previous one, its key file follows the committed list entry by entry (a key no entry has
+set is never erased), it keeps the old key 24 h on the delegated clock and at most 24 h of the boot-time counter on its
+boot, a reboot ending it (erased at once with `retire_previous`, when that time can't be established, or after a repair,
+a lowering or a fresh start of that clock), records every retired key so none comes back, and accepts only the keys its
+committed list holds (host-work-v1 §11.5, "The routine rotation of a host's key"; session-v1 R9.13 item 8, R9.14 item
+8); `check_change_advisories` reports `previous_key_window` before a second rotation within 24 h of the first. **Built
+in every build:** the host's side of the key in the ceremony (the amendment below; "Built on the host"): the key made
+and its id recorded before the reveal, kept with the pin as the key file's current key; from then on the routine
+rotation applies unchanged. **Not built:** Astation's side of the ceremony; signing the entry is Astation's, behind the
+signing gate, and until its ceremony signs it a key gets its entry through `host_enc_key_get` or `host_enc_key_new` and
+a manager's own fresh confirmation.
 
 **No host key can receive HPKE today** (session-v1 R9.2, R9.3, R9.6; account-trust §2 lists only the native
 devices' keys):
@@ -3295,8 +3296,9 @@ Nothing is merged or deployed before step 1.
    Atem's side, behind the debug-only hook (2026-11-17):** both hosts' sides of every item, run end to end by two real
    hosts against a fake Station (the status block, "Part II built on Atem's side"; VII.B, "Covered by Atem's tests").
    **Not built:** Astation's side (the Station's mailbox, the signing of the five actions behind the gate, the native
-   app's parts), and the host encryption key in the ceremony on both sides (Atem's is draft PR #176, held); Atem's
-   report of a host sender's revoke as applied is built too (2026-11-23). The joint check (VII.B) follows VII.A's.
+   app's parts), and Astation's side of the host encryption key in the ceremony (the host's side is built, in every
+   build); Atem's report of a host sender's revoke as applied is built too (2026-11-23). The joint check (VII.B)
+   follows VII.A's.
 10. **Disabled-account enforcement:** Auth/Portal and Astation define III.5 jointly; it is built only once that design
     is agreed, then checked (VII.D). **Changed after Astation's review:** first Astation builds the service-owner
     lookup and the ownership lifecycle and migrates existing rooms (VII.E, tests 46 and 47); only then does
@@ -3682,12 +3684,16 @@ real Station and Astation can show.
 - **37.** `mail::per_workflow_bounds_a_host_senders_messages`, `senders::per_workflow_bounds_a_chain_across_hosts`;
   the mailbox quotas only on the fake Station (`mail::the_fake_mailbox_follows_the_put_rules`,
   `mail::the_fake_mailbox_charges_the_wire_bytes_and_limits_the_account`). Joint: the real Station's quotas.
-- **37a to 37l.** 37a and 37b: not built (draft PR #176). 37c: `senders::a_launch_on_message_starts_an_agent_on_the_other_host`
-  and host_launch_tests.rs (no launch without every condition). 37d: send_plan_tests.rs and
-  admit_tests.rs (no binary sends a `project:` fan-out). 37e, 37i to 37k: the shared core's vectors and the reference
-  mailbox's scenarios. 37f: `mail::an_object_over_the_pending_limits_is_marked_done`. 37g: `mail::`'s reset, lost-done
-  and late-page tests. 37h: `mail::without_host_senders_heads_mailbox_is_refused_and_no_mailbox_table_is_made`. 37l:
-  send_plan_tests.rs and the shared core. Joint for each: the real Station and Astation's app.
+- **37a to 37l.** 37a and 37b, the host's side: `tests/astation_op_binary.rs`'s
+  `pair_verify_keeps_the_encryption_key_it_revealed` (entries ending at the key entry and at the `add_host`, the key
+  kept either way), runtime/ops_tests.rs and membership/pairing_tests.rs (anything else after the `add_host` refused);
+  joint: Astation's ceremony, its append and the signing gate. 37c:
+  `senders::a_launch_on_message_starts_an_agent_on_the_other_host` and host_launch_tests.rs (no launch without every
+  condition). 37d: send_plan_tests.rs and admit_tests.rs (no binary sends a `project:` fan-out). 37e, 37i to 37k: the
+  shared core's vectors and the reference mailbox's scenarios. 37f:
+  `mail::an_object_over_the_pending_limits_is_marked_done`. 37g: `mail::`'s reset, lost-done and late-page tests. 37h:
+  `mail::without_host_senders_heads_mailbox_is_refused_and_no_mailbox_table_is_made`. 37l: send_plan_tests.rs and the
+  shared core. Joint for each: the real Station and Astation's app.
 - **37m, 37n.** The host's side only: mailbox_tests.rs's `a_page_beyond_the_announced_head_is_no_reset`, and
   `mail::`'s reset tests (a new `mailbox_id`, the same one gone back). Joint only: the Station's replicas.
 
