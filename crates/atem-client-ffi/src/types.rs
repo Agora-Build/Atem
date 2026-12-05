@@ -84,17 +84,65 @@ unit_enum! {
         /// Host-only signatures (`sig_h`, push hints, seens, a host's
         /// `enc_sig`): never asked of a phone or a desktop client.
         HostSigning,
+        /// A member's signed verifier report (`atem-verifier-report`,
+        /// session-v1 R9.2 "How a verifier reports itself"; agreed for
+        /// implementation on Astation #101): read-only reporting of the
+        /// verifier this app's core runs, for a minter's challenge. **Never
+        /// prompts**: sign only when the key can sign with no interaction
+        /// (R9.6 rule 3's live window included), else return
+        /// `ProviderError::Cancelled` and the slot stays unconfirmed. Before
+        /// signing without a prompt, check that `label` is
+        /// `atem-verifier-report-v1` (and `input` is `enc([label,
+        /// body_json])`); never sign another label without its own prompt.
+        /// The core never creates, rekeys or enrolls a key for it, and
+        /// builds the body itself (`body_json` shows it).
+        VerifierReport,
+        /// A native manager's signed report of its control-record signing
+        /// journal (`atem-signer-report`, host-work-v1 §11.1 "The signer
+        /// report"; agreed with Astation, #114 comment 7089435073), for a
+        /// Station recovering from a rollback. A fresh confirmation of the
+        /// exact body, never in the background or a notification
+        /// extension: show the plan (the recovery's `generation`, `plan_id`
+        /// and `candidate_feed_id`), the Station (`challenge.origin`), the
+        /// counts (`journal.records`, `journal.drafts`), and that this
+        /// device's recovery barrier holds its stops of the plan (a
+        /// service's `revoke` or `interrupt_running` at that origin, and
+        /// every host sender's `interrupt_running`) until the plan ends.
+        /// The core builds the body from the journal's own bodies
+        /// (`body_json` shows it); the barrier itself is the app's.
+        SignerReport,
+        /// A native manager's Station binding proof
+        /// (`atem-station-binding`, delegated host-work III.5 (b); Atem's
+        /// answer on #120 comment 7207827118): it decides which Agora.Build
+        /// account's state controls whether a Station serves this R9
+        /// account's hosts. **A fresh confirmation every time**: never the
+        /// 5-minute reuse, never in the background or a notification
+        /// extension, never reused for another body. Show the Station
+        /// (`origin`), the action (`bind`, `transfer`, `unbind`), the R9
+        /// account (`account_id`), the Agora.Build account in `subject`
+        /// (for a transfer, the old owner too, `expected_binding.owner`), and
+        /// one line: "This decides which Agora.Build account's state
+        /// controls whether <Station> serves this account's hosts." For a
+        /// bind, also say that rooms of other Agora.Build accounts move only
+        /// with their owners' consent (the body names no rooms; **Atem's
+        /// request (#120 7234876387 point 2), for Astation's agreement**).
+        /// The body is the Station's challenge, exactly (`body_json` shows
+        /// it); the core checks every field before it asks.
+        StationBinding,
     }
 }
 
 impl SigningPurpose {
     /// Whether R9.6 rule 4 asks for a fresh confirmation (everything but the
-    /// channel signature, host signing and a service key's own control
-    /// records).
+    /// channel signature, host signing, a service key's own control records
+    /// and a verifier report, which never prompts).
     pub fn needs_fresh_confirmation(self) -> bool {
         !matches!(
             self,
-            SigningPurpose::Channel | SigningPurpose::HostSigning | SigningPurpose::ServiceControl
+            SigningPurpose::Channel
+                | SigningPurpose::HostSigning
+                | SigningPurpose::ServiceControl
+                | SigningPurpose::VerifierReport
         )
     }
 }
@@ -112,6 +160,15 @@ unit_enum! {
         /// `atem-host-work-control-v1`: control records (delegated host
         /// work I.5.3).
         HostWorkControl,
+        /// `atem-verifier-report-v1`: a member's verifier report
+        /// (`verify_verifier_report`).
+        VerifierReport,
+        /// `atem-signer-report-v2`: a native manager's signer report
+        /// (`verify_signer_report`; v2, its process roster: v1 is refused).
+        SignerReport,
+        /// `atem-station-binding-v1`: a native manager's Station binding
+        /// proof (`verify_station_binding`).
+        StationBinding,
     }
 }
 
@@ -296,6 +353,308 @@ impl From<&atem_client::membership::VerifierInventory> for VerifierInventory {
     }
 }
 
+unit_enum! {
+    /// Which kind of member signed a verifier report.
+    pub enum ReportSignerKind {
+        /// `member:<device_id>`: a native member, with its `auth_key`.
+        Native,
+        /// `service:<device_id>`: a service, with its own key.
+        Service,
+    }
+}
+
+record! {
+    /// A verifier report's challenge as the minter issues and stores it
+    /// (`verifier_report_challenge`, `parse_verifier_report_challenge`):
+    /// `signer` (`member:<id>` or `service:<id>`), `slot`, `origin` (the
+    /// Station, exact as `normalize_relay` writes it), `connection` (the
+    /// slot's generation, 1 to 2^53 − 1), `nonce` (32 bytes, base64url),
+    /// and the lease `0 < expires_at − issued_at ≤ 30000` ms.
+    pub struct VerifierReportChallenge {
+        pub signer: String,
+        pub slot: String,
+        pub origin: String,
+        pub connection: u64,
+        pub nonce: String,
+        pub issued_at: u64,
+        pub expires_at: u64,
+    }
+}
+
+record! {
+    /// A verified report (`verify_verifier_report`): who signed it and as
+    /// which kind, in which slot and process (base64url, 16 bytes), for
+    /// which `connection`, at which head of the reporter's list (`at_head`
+    /// when it is the verifier's own head, false at an ancestor: the
+    /// consumer decides whether that suffices), its verifier `inventory`
+    /// (read for its shape only) and the challenge's `expires_at`.
+    pub struct VerifiedReport {
+        pub signer: String,
+        pub kind: ReportSignerKind,
+        pub slot: String,
+        pub process: String,
+        pub connection: u64,
+        pub head: LogHead,
+        pub at_head: bool,
+        pub inventory: VerifierInventory,
+        pub expires_at: u64,
+    }
+}
+
+record! {
+    /// The recovery a signer report is for (`signer_report_challenge`,
+    /// `parse_signer_report_challenge`, `VerifiedSignerReport`): the
+    /// Station's recovery `generation` (a canonical decimal string, 1 to
+    /// 2^63 − 1: no sign, no leading zero; a string because it may exceed
+    /// 2^53), the plan (`plan_id`) and its candidate feed
+    /// (`candidate_feed_id`), both UUID v4, and the commitments the
+    /// collection is based on (`source_hash`, `evidence_hash`, lowercase hex
+    /// SHA-256).
+    pub struct SignerReportRecovery {
+        pub generation: String,
+        pub plan_id: String,
+        pub candidate_feed_id: String,
+        pub source_hash: String,
+        pub evidence_hash: String,
+    }
+}
+
+record! {
+    /// A signer report's challenge as the minter issues and stores it
+    /// (`signer_report_challenge`, `parse_signer_report_challenge`): the
+    /// verifier report's fields (`signer` a native member,
+    /// `member:<device_id>`; `nonce` base64url) and the `recovery`.
+    pub struct SignerReportChallenge {
+        pub signer: String,
+        pub slot: String,
+        pub origin: String,
+        pub connection: u64,
+        pub nonce: String,
+        pub issued_at: u64,
+        pub expires_at: u64,
+        pub recovery: SignerReportRecovery,
+    }
+}
+
+record! {
+    /// What a native manager's signing journal holds for the plan, as the
+    /// app's adapter hands it to `SignerReportRequest` under its journal
+    /// lock: the journal's `id` (16 random bytes made with the journal,
+    /// base64url), `since` (the device-list `seq` at its creation, at least
+    /// 1), `revision` (the count of every append ever made), and the
+    /// bodies themselves (each a control record's body as JSON): `records`,
+    /// the plan's records it put into `signing` or `signed` (a body in
+    /// `signing` with no saved signature included), and `drafts`, its
+    /// unsigned drafts of the plan's records. The core counts and hashes
+    /// them; the app supplies no hash. `processes` is the journal's
+    /// process roster: every process generation attached to this journal
+    /// (each 16 bytes, base64url as a report writes `process`, at most
+    /// 4,096), this loaded core's own (`verifier_report_process()`) among
+    /// them: your adapter durably appends `attach{process}` the first time
+    /// a process takes the journal's lock, before that process can append
+    /// any `signing` entry (B6).
+    pub struct SignerJournalView {
+        pub id: String,
+        pub since: u64,
+        pub revision: u64,
+        pub records: Vec<String>,
+        pub drafts: Vec<String>,
+        pub processes: Vec<String>,
+    }
+}
+
+data_enum! {
+    /// `signer_report_plan_record`'s answer: whether a control record's
+    /// body is one of a signer report's plan's records for a member and an
+    /// origin (B2), by the rule `SignerReportRequest` reads a journal's
+    /// bodies with.
+    pub enum SignerPlanRecord {
+        /// One of the plan's records: the request takes it in `records` or
+        /// `drafts`; while the plan's barrier holds, your adapter refuses
+        /// to draft or sign it.
+        InPlan,
+        /// Not one of the plan's records: leave it out of this plan's
+        /// report (handed to the request it is `Report{malformed}`); this
+        /// plan's barrier doesn't hold it. `reason`, in the order checked:
+        /// `another_account`, `another_genesis`, `another_signer` (another
+        /// member, or the principal's own key), `another_origin` (a
+        /// service's `revoke` or `interrupt_running` naming another
+        /// origin). These reasons and their order are Atem's reading,
+        /// agreed with Astation (Astation #114 comment 7209301522).
+        NotInPlan { reason: String },
+    }
+}
+
+record! {
+    /// A signer report's `journal` as signed: the journal's `id`
+    /// (base64url), `since` and `revision`, and each set's count and hash
+    /// (`records_hash`, `drafts_hash`, `processes_hash`: lowercase hex), its
+    /// process roster's among them.
+    pub struct SignerReportJournal {
+        pub id: String,
+        pub since: u64,
+        pub revision: u64,
+        pub records: u64,
+        pub records_hash: String,
+        pub drafts: u64,
+        pub drafts_hash: String,
+        pub processes: u64,
+        pub processes_hash: String,
+    }
+}
+
+record! {
+    /// A verified signer report (`verify_signer_report`): who signed it
+    /// (`member:<device_id>`), in which slot and process (base64url, 16
+    /// bytes), for which `connection`, at which head of the reporter's list
+    /// (`at_head` false at an ancestor), the `recovery` and `journal` it
+    /// signed, `records`, the exported records it verified (canonical
+    /// JSON, in the order given): exactly the report's records, and
+    /// `processes`, the exported roster it verified (base64url, sorted by
+    /// bytes): exactly the report's, `process` among them. It proves the
+    /// report's signature and that the export matches it; consistency only,
+    /// never completeness of anything outside the journal. `processes` says
+    /// the signer attested that these processes attached to journal `id`:
+    /// your adapter's word under B6, exactly as strong as `records`, never
+    /// evidence about a process absent from the set nor about another
+    /// journal. A displaced process P of member M is accounted for by a
+    /// verified report R iff R's signer is M and P is in R's `processes`;
+    /// comparing journals and generations is the Station's.
+    pub struct VerifiedSignerReport {
+        pub signer: String,
+        pub slot: String,
+        pub process: String,
+        pub connection: u64,
+        pub head: LogHead,
+        pub at_head: bool,
+        pub recovery: SignerReportRecovery,
+        pub journal: SignerReportJournal,
+        pub records: Vec<String>,
+        pub processes: Vec<String>,
+    }
+}
+
+unit_enum! {
+    /// What a Station binding proof does (`atem-station-binding`,
+    /// delegated host-work III.5 (b)): `Bind` a never-bound, unbound or
+    /// released R9 account to `subject`; `Transfer` a bound one to
+    /// `subject`, the intended new owner; `Unbind` a bound one, `subject`
+    /// its current owner (the same proof as a bind: owner decision
+    /// 2026-11-27; agreed by Auth/Portal, owner-approved, Portal #41
+    /// comment 7212286584).
+    pub enum BindingAction {
+        Bind,
+        Transfer,
+        Unbind,
+    }
+}
+
+data_enum! {
+    /// The service-ownership record a Station binding names
+    /// (`expected_binding`): none yet (`NeverBound`), or the record in its
+    /// state with its `binding_id` (1–128 bytes of `[A-Za-z0-9._:-]`),
+    /// `version` (1 to 2^53 − 1) and `owner`, the exact `sub` of the
+    /// Agora.Build account it names (the owner, or the owner let go). A `Bind`
+    /// names `NeverBound`, `Unbound` or `Released`; a `Transfer` and an
+    /// `Unbind` name `Bound`. `owner` in every recorded state: Atem's proposal,
+    /// agreed with Astation (Atem #210 comment 7209922243). In JS: `{type:
+    /// "never_bound"}` or `{type: "bound" | "unbound" | "released", bindingId,
+    /// version, owner}`.
+    pub enum ExpectedBinding {
+        NeverBound,
+        Bound {
+            binding_id: String,
+            version: u64,
+            owner: String,
+        },
+        Unbound {
+            binding_id: String,
+            version: u64,
+            owner: String,
+        },
+        Released {
+            binding_id: String,
+            version: u64,
+            owner: String,
+        },
+    }
+}
+
+record! {
+    /// The Agora.Build sign-in a Station binding names, from the token the
+    /// Station verified: its exact `iss` (`issuer`) and `sub` (`subject`),
+    /// 1–256 bytes of printable ASCII, and its `auth_time` in Unix
+    /// **seconds**. The app hands `StationBindingRequest` what it was told:
+    /// always its own login's, for a transfer too, since the new owner's
+    /// authenticated session makes a transfer request (Atem's proposal,
+    /// agreed with Astation, Atem #210 comment 7209922243; Astation's
+    /// answer, #120 comments 7210632733 and 7234537291). **Never fill it
+    /// from the challenge or anything the Station sent**; else
+    /// `binding_mismatch` can never fire.
+    pub struct AuthClaims {
+        pub issuer: String,
+        pub subject: String,
+        pub auth_time: u64,
+    }
+}
+
+record! {
+    /// A Station binding's challenge as the Station mints and stores it, and
+    /// the body the manager signs (`station_binding_challenge`,
+    /// `parse_station_binding_challenge`): its fields but `type` and `v`
+    /// (`nonce` base64url, `genesis_hash` and `head.hash` lowercase hex,
+    /// times in ms, `auth_time` in seconds).
+    pub struct StationBindingChallenge {
+        pub action: BindingAction,
+        pub origin: String,
+        pub issuer: String,
+        pub subject: String,
+        pub auth_time: u64,
+        pub account_id: String,
+        pub genesis_hash: String,
+        pub head: LogHead,
+        pub signer: String,
+        pub expected_binding: ExpectedBinding,
+        pub nonce: String,
+        pub issued_at: u64,
+        pub expires_at: u64,
+    }
+}
+
+record! {
+    /// A verified Station binding proof (`verify_station_binding`): what it
+    /// does, who signed it (`member:<device_id>`, holding `manage` at the
+    /// verifier's head), at which head of its list (`at_head` false at an
+    /// ancestor: **the Station requires `at_head`**), for which R9 account,
+    /// which Agora.Build sign-in (`issuer`, `subject`, `auth_time`) and
+    /// which record (`expected_binding`), its `nonce` (base64url, for the
+    /// Station's single use) and `expires_at`.
+    pub struct VerifiedStationBinding {
+        pub action: BindingAction,
+        pub signer: String,
+        pub head: LogHead,
+        pub at_head: bool,
+        pub account_id: String,
+        pub genesis_hash: String,
+        pub issuer: String,
+        pub subject: String,
+        pub auth_time: u64,
+        pub expected_binding: ExpectedBinding,
+        pub nonce: String,
+        pub expires_at: u64,
+    }
+}
+
+record! {
+    /// The exact action and minimum reported verifier version required before
+    /// signing this membership body. The caller authenticates and enumerates
+    /// every verifier; this result alone never authorizes a signature.
+    pub struct VerifierRequirement {
+        pub action: String,
+        pub minimum_version: u32,
+    }
+}
+
 data_enum! {
     /// Why a signer shouldn't draft a change now
     /// (`MembershipLog::check_change`; advisory, the verifier still accepts
@@ -322,6 +681,44 @@ data_enum! {
         /// newest `add_host` (current, previous, retired or no longer
         /// kept): ask the host for a new key.
         EncKeyReused,
+    }
+}
+
+data_enum! {
+    /// What a signer should be told about a change `check_change` lets
+    /// through (`MembershipLog::change_advisories`): never a refusal. Show
+    /// it and ask for an explicit confirmation; it bypasses neither
+    /// `check_change`'s refusals nor the signing gate.
+    pub enum ChangeAdvisoryInfo {
+        /// A `host_enc_key` for a host whose previous key isn't retired,
+        /// replaced by an entry signed less than 24 h before this one
+        /// (approximate, optimistic: the signers' clocks stand in for the
+        /// host's application, which comes later, so a window the host
+        /// opened late can still be open unreported): the list keeps one previous key only, so this rotation (routine
+        /// or `retire_previous`) ends the window in which the host still
+        /// opens mail sealed to `previous_enc_kid` (24 h on the host's own
+        /// clock from when it applied the entry at `replaced_at_seq`), and
+        /// mail still in flight to it is refused. A routine early second
+        /// rotation needs the owner's explicit confirmation that it
+        /// shortens that window; a compromise rotation stays possible.
+        PreviousKeyWindow {
+            host_id: String,
+            /// 16 lowercase hex characters.
+            previous_enc_kid: String,
+            replaced_at_seq: u64,
+            /// That entry's `signed_at` (its signer's clock: display only).
+            replaced_signed_at: u64,
+        },
+    }
+}
+
+record! {
+    /// `MembershipLog::change_advisories`: `check_change`'s refusal, if
+    /// any (then no advisory: the refusal stands), and the advisories of a
+    /// change it lets through. A UI reading only this sees a refusal too.
+    pub struct ChangeReviewInfo {
+        pub refusal: Option<ChangeRefusalInfo>,
+        pub advisories: Vec<ChangeAdvisoryInfo>,
     }
 }
 
@@ -918,6 +1315,24 @@ record! {
     }
 }
 
+record! {
+    /// A current manager's re-signed copy that discharges its original
+    /// (`check_resigned_copy`; host-work-v1 §11.1, condition (c)): the two
+    /// records' ids, the copy's signer (`member:<device_id>`, a current
+    /// native manager), the principal, the stop (`revoke` or
+    /// `interrupt_running`), and which feed a service's copy names:
+    /// `original` (the original's) or `candidate` (the plan's candidate
+    /// feed); `None` for a host principal's record, which names no feed.
+    pub struct ResignedCopy {
+        pub original_record_id: String,
+        pub copy_record_id: String,
+        pub signer: String,
+        pub principal: String,
+        pub action: String,
+        pub feed: Option<String>,
+    }
+}
+
 data_enum! {
     /// A record against a device list (`verify_control_record`, I.5.4).
     pub enum ControlCheckInfo {
@@ -1175,6 +1590,64 @@ data_enum! {
         ReportsDropped {
             client_id: String,
             dropped: Vec<String>,
+        },
+    }
+}
+
+record! {
+    /// A service principal's mark for `check_control_snapshot_consistency`:
+    /// a record the service's own key signs anew in the snapshot is
+    /// issued strictly after `mark_ms` (`U_p`, or the mark the Station
+    /// signs above; ms since the epoch). A retained stop carried unchanged
+    /// needs no mark.
+    pub struct ControlSnapshotMark {
+        /// `service:<id>`.
+        pub principal: String,
+        pub mark_ms: u64,
+    }
+}
+
+data_enum! {
+    /// `check_control_snapshot_consistency`'s answer. **Consistency only:**
+    /// `Consistent` says that nothing handed in (the records the restored
+    /// Station retained, the marks, the covered set) contradicts the
+    /// snapshot, never that the retained records are the whole history,
+    /// that a mark bounds every time the old deployment signed or
+    /// reserved, or that every author's stops reached the Station.
+    pub enum ControlSnapshotConsistency {
+        /// Nothing handed in contradicts the snapshot.
+        Consistent,
+        /// The first check that failed. `code`, in the order the checks
+        /// run: `invalid_retained` (a retained record that isn't valid at
+        /// the head, but a removed manager's stop; `reason`: the
+        /// verifier's code; `index`: its position in the retained
+        /// records: verify them at a head that includes them, or drop what
+        /// doesn't verify, never re-sign it), `invalid_record` (`reason`:
+        /// the verifier's pending or refusal code), `wrong_origin`,
+        /// `not_signed_anew`, `not_candidate_feed`, `cover_not_first`,
+        /// `uncovered_cover`, `not_above_mark`, then `coverage_dropped` (a
+        /// provisioned service neither covered, nor revoked by the
+        /// snapshot, nor removed at the head; no `record_id`; Atem's
+        /// reading, for Astation's agreement: a provisioned service the
+        /// list doesn't hold at the head is neither, so it fails closed:
+        /// leave it out of `provisioned` until its `service_add` is in the
+        /// list), then `stop_lost` or `stop_not_resigned` (a removed
+        /// manager's retained stop, `reason` `removed_manager`: a current
+        /// manager signs it again; `effect`: `revocation` or `interrupt`;
+        /// `revoke_seq`: a host principal's interrupt). `index` is
+        /// otherwise the snapshot record's position (from 0), or the
+        /// snapshot's length for what only the whole snapshot shows (a
+        /// covered principal with no cover, `coverage_dropped`, a retained
+        /// stop's effect not kept). `record_id` is that snapshot record's,
+        /// or the retained record's.
+        Inconsistent {
+            index: u64,
+            code: String,
+            principal: String,
+            record_id: Option<String>,
+            reason: Option<String>,
+            effect: Option<String>,
+            revoke_seq: Option<u64>,
         },
     }
 }

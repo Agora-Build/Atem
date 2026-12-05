@@ -1,14 +1,15 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
-// framing-size-v1.json) and the host-work result_id vectors
-// (fixtures/host-work/requests-v1.json) run through the Kotlin binding
-// (UniFFI + JNA), the same checks as the WASM (bindings/js/conformance.mjs)
-// and Swift runs. Usage:
+// framing-size-v1.json) and the host-work request, result_id, answers and
+// reply result vectors (fixtures/host-work/requests-v1.json) run through the
+// Kotlin binding (UniFFI + JNA), the same checks as the WASM
+// (bindings/js/conformance.mjs) and Swift runs. Usage:
 //   java -Djna.library.path=<dir of libatem_client_ffi.so> -cp … \
 //     atem.bindings.test.ConformanceKt <fixtures dir>
 package atem.bindings.test
 
 import java.io.File
+import java.math.BigInteger
 import java.security.MessageDigest
 import java.util.Base64
 import uniffi.atem_client_ffi.*
@@ -38,6 +39,7 @@ fun AtemException.codeOf(): String = when (this) {
     is AtemException.Publish -> code
     is AtemException.Push -> code
     is AtemException.Stored -> code
+    is AtemException.Report -> code
     is AtemException.BadWelcome -> "bad_welcome"
     is AtemException.Request -> "request"
     is AtemException.State -> "state"
@@ -52,6 +54,7 @@ fun AtemException.detailOf(): String? = when (this) {
     is AtemException.Publish -> detail
     is AtemException.Push -> detail
     is AtemException.Stored -> detail
+    is AtemException.Report -> detail
     is AtemException.BadWelcome -> check
     is AtemException.Request -> detail
     is AtemException.State -> detail
@@ -98,7 +101,10 @@ fun main(args: Array<String>) {
     val genesis = mlog["genesis_hash"].s()
     val vectors = mlog["log"].arr() + mlog["others"].arr()
     val byLabel = vectors.associateBy { it["label"].s() }
-    fun entry(label: String) = Json.write(byLabel.getValue(label)["entry"])
+    // Entries a vector file carries itself (the control vectors' SO7),
+    // resolved by label in its chains as L's are.
+    val carried = mutableMapOf<String, Any?>()
+    fun entry(label: String) = Json.write((byLabel[label] ?: carried.getValue(label))["entry"])
     val l = mlog["log"].arr().map { Json.write(it["entry"]) }
     val now = HostClock(1793264001000uL, 1000uL, "boot-1")
     fun logL() = MembershipLog.verify(account, genesis, l, now)
@@ -495,8 +501,9 @@ fun main(args: Array<String>) {
             (body["action"] == "host_sender_revoke" && body["interrupt_running"] !is Boolean) ||
             v.obj()["reason"] in setOf<Any?>("unknown_field", "array_not_canonical")
     }
-    check("device-list actions: the builders reproduce the vectors; check_change advises on a redundant revoke or readmit and a reused key") {
+    check("device-list actions: the builders reproduce the vectors; check_change advises on a redundant revoke or readmit and a reused key; change_advisories on an early second rotation") {
         var built = 0
+        var advised = 0
         for (v in delegated.filter { fiveActions.contains(it["entry"]["body"]["action"].s()) }) {
             val label = v["label"].s()
             val body = v["entry"]["body"]
@@ -519,8 +526,19 @@ fun main(args: Array<String>) {
                 else -> null
             }
             eq(log.checkChange(action, signedAt), want, "$label check_change")
+            // change_advisories: check_change's refusal, else
+            // previous_key_window for a host_enc_key of a host whose previous
+            // key isn't retired and was replaced by an entry signed less
+            // than 24 h before.
+            val hostId = body.obj()["host_id"] as? String
+            val previous = if (body["action"].s() == "host_enc_key" && want == null && hostId != null) log.hostEncKey(hostId)?.previous?.takeIf { !it.retired } else null
+            val replacedAt = previous?.let { p -> (mlog["log"].arr().map { it["label"].s() } + strs(v["chain"])).map { byLabel.getValue(it)["entry"]["body"] }.first { it["seq"].l().toULong() == p.replacedAtSeq }["signed_at"].l().toULong() }
+            val window = if (previous != null && signedAt < replacedAt!! + 86_400_000uL) listOf(ChangeAdvisoryInfo.PreviousKeyWindow(hostId!!, previous.key.encKid, previous.replacedAtSeq, replacedAt)) else emptyList()
+            eq(log.changeAdvisories(action, signedAt), ChangeReviewInfo(want, window), "$label change_advisories")
+            advised += window.size
         }
         check(built >= 38) { "$built built" }
+        check(advised >= 1) { "$advised advised" }
     }
     check("device-list actions: shapes the verifier refuses by itself") {
         val two = listOf("host-a", "host-b")
@@ -588,6 +606,545 @@ fun main(args: Array<String>) {
             if (a !in ours.actions) throw AssertionError("$a isn't listed")
         }
     }
+    // The signing gate's requirement of each unsigned body (session-v1 R9.2
+    // "How the signing gate uses it"; Atem's proposal, for Astation's
+    // agreement): r9-vectors-required-verifier's requirement, or its refusal
+    // as Membership(membership_invalid, the case's reason).
+    val requirements = load("r9-vectors-required-verifier")["cases"].arr()
+    check("required verifier: the cases") { eq(requirements.size, 56) }
+    for (value in requirements) {
+        check("required verifier: ${value["label"].s()}") {
+            if (value.obj()["reject"] == true) {
+                try {
+                    membershipRequiredVersion(value["body_json"].s())
+                    throw AssertionError("invalid body accepted")
+                } catch (e: AtemException.Membership) {
+                    eq(e.code, "membership_invalid", "code")
+                    eq(e.detail, value["reason"].s(), "reason")
+                    eq(e.index, null, "index")
+                }
+            } else {
+                val actual = membershipRequiredVersion(value["body_json"].s())
+                val expected = value.obj()["requirement"]
+                eq(actual, if (expected == null) null else VerifierRequirement(
+                    expected["action"].s(), expected["minimum_version"].l().toUInt()))
+            }
+        }
+    }
+    // A member's verifier report (session-v1 R9.2 "How a verifier reports
+    // itself"; agreed for implementation on Astation #101): each challenge
+    // read or refused; each report verified, or refused as Report(code);
+    // each builder case as a VerifierReportRequest (its body but the
+    // process, which is this core's); the immutable request's finishes,
+    // signed here with the JDK (another body, another member: refused); and
+    // the synchronous signer through the app's provider.
+    val vrep = load("r9-vectors-verifier-report")
+    val p256N = BigInteger("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", 16)
+    // A P-256 r||s with S low, as a report carries it.
+    fun lowS(sig: ByteArray): ByteArray {
+        val s = BigInteger(1, sig.copyOfRange(32, 64))
+        if (s <= p256N.shiftRight(1)) return sig
+        val t = p256N.subtract(s).toByteArray().let { it.copyOfRange(maxOf(0, it.size - 32), it.size) }
+        return sig.copyOfRange(0, 32) + ByteArray(32 - t.size) + t
+    }
+    val reporters = JdkKeys()
+    for (name in listOf("dev-phone", "dev-mac", "dev-desk", "svc-discord")) {
+        val k = keys[name]["auth"]
+        if (k["alg"].s() == "p256") reporters.addP256("$name/auth", unhex(k["secret_hex"].s()), unhex(k["pub_hex"].s()))
+        else reporters.addEd25519("$name/auth", unhex(k["secret_hex"].s()), unhex(k["pub_hex"].s()))
+    }
+    fun vrepLog(c: Any?): MembershipLog {
+        val at = HostClock(c["now_ms"].l().toULong(), 1000uL, "boot-1")
+        val chain = c["chain"].arr().map { label -> Json.write(vrep["entries"].arr().first { it["label"] == label }["entry"]) }
+        val log = MembershipLog.verify(account, genesis, l + chain, at)
+        c.obj()["freeze"]?.let { log.extend(listOf(entry(it.s())), at) }
+        return log
+    }
+    fun reportError(code: String, f: () -> Unit) {
+        try {
+            f()
+        } catch (e: AtemException.Report) {
+            eq(e.code, code, "code")
+            return
+        }
+        throw AssertionError("expected Report($code), nothing thrown")
+    }
+    fun vrepOut(v: VerifiedReport): Map<String, Any?> = mapOf(
+        "signer" to v.signer,
+        "kind" to v.kind.name.lowercase(),
+        "slot" to v.slot,
+        "process" to v.process,
+        "connection" to v.connection.toLong(),
+        "head" to mapOf("seq" to v.head.seq.toLong(), "hash" to v.head.hash),
+        "at_head" to v.atHead,
+        "inventory" to mapOf("version" to v.inventory.version.toLong(), "actions" to v.inventory.actions),
+        "expires_at" to v.expiresAt.toLong(),
+    )
+    fun vrepRequest(log: MembershipLog, c: Any?, challenge: Any?, slot: String, key: String) =
+        VerifierReportRequest(log, Json.write(challenge), c["signer"].s(), slot, c["station"].s(), key, c["now_ms"].l().toULong())
+    check("verifier report: challenges") {
+        for (c in vrep["challenges"].arr()) {
+            val fields = c.obj()["fields"]
+            if (fields == null) {
+                reportError(c["code"].s()) { parseVerifierReportChallenge(c["text"].s()) }
+                continue
+            }
+            val r = parseVerifierReportChallenge(c["text"].s())
+            eq(mapOf("signer" to r.signer, "slot" to r.slot, "origin" to r.origin, "connection" to r.connection.toLong(),
+                "nonce" to r.nonce, "issued_at" to r.issuedAt.toLong(), "expires_at" to r.expiresAt.toLong()), fields, c["label"].s())
+        }
+        fun fresh(origin: String) = parseVerifierReportChallenge(
+            verifierReportChallenge("member:dev-phone", "astation-ios", origin, 3uL, 1793264000000uL, 1793264030000uL))
+        val one = fresh("https://Station-Dev.agora.build/")
+        eq(one.origin, "https://station-dev.agora.build", "the Station normalized")
+        if (one.nonce == fresh("https://station-dev.agora.build").nonce) throw AssertionError("a fresh nonce each time")
+        reportError("malformed") {
+            verifierReportChallenge("member:dev-phone", "astation-ios", "https://station-dev.agora.build", 3uL, 1793264000000uL, 1793264030001uL)
+        }
+    }
+    check("verifier report: reports") {
+        for (c in vrep["valid"].arr() + vrep["invalid"].arr()) {
+            val verify = { verifyVerifierReport(vrepLog(c), c["report"].s(), Json.write(c["challenge"]), c["now_ms"].l().toULong()) }
+            val expect = c.obj()["expect"]
+            if (expect != null) eq(vrepOut(verify()), expect, c["label"].s())
+            else reportError(c["code"].s()) { verify() }
+        }
+        // Among them: a native whose roles changed, a recovery still
+        // waiting, and a high-S P-256 signature.
+        val byCase = (vrep["valid"].arr() + vrep["invalid"].arr()).associateBy { it["label"].s() }
+        eq(byCase.getValue("native_after_set_roles")["expect"]["at_head"], false, "native_after_set_roles")
+        eq(byCase.getValue("pending_recovery_subject")["code"], "unknown_signer", "pending_recovery_subject")
+        eq(byCase.getValue("high_s_signature")["code"], "bad_signature", "high_s_signature")
+    }
+    check("verifier report: the builder") {
+        for (c in vrep["builder"].arr() + vrep["request"].arr()) {
+            val build = { vrepRequest(vrepLog(c), c, c["challenge"], c["slot"].s(), "key") }
+            val want = c.obj()["body_but_process"]
+            if (want == null) {
+                reportError(c["code"].s()) { build() }
+                continue
+            }
+            val body = LinkedHashMap(Json.parse(build().bodyJson()).obj())
+            eq(body.remove("process"), verifierReportProcess(), "${c["label"].s()}: this core's process")
+            eq(body, want, c["label"].s())
+        }
+    }
+    check("verifier report: the immutable request") {
+        for (c in vrep["request"].arr()) {
+            val log = vrepLog(c)
+            val key = c["key"].s()
+            val held = vrepRequest(log, c, c["challenge"], c["slot"].s(), key)
+            val body = held.bodyJson()
+            val sr = held.signRequest()
+            eq(sr.purpose, SigningPurpose.VERIFIER_REPORT, "purpose")
+            eq(sr.freshConfirmation, false, "no confirmation")
+            eq(sr.label, c["sign_request"]["label"].s(), "label")
+            eq(sr.keyId, key, "key")
+            eq(sr.bodyJson, body, "the held body shown")
+            eq(hex(sr.input), hex(encodeFields(listOf(utf8(sr.label), utf8(body)))), "input")
+            for (f in c["finishes"].arr()) {
+                val input = if (f["over"] == "held") sr.input else {
+                    val slot = f["over"]["slot"].s()
+                    val other = LinkedHashMap(c["challenge"].obj()).also { it["slot"] = slot }
+                    vrepRequest(log, c, other, slot, key).signRequest().input
+                }
+                val signer = f["signed_with"].s()
+                val raw = reporters.sign(SignRequest(signer, SigningPurpose.VERIFIER_REPORT, false, sr.label, input, null))
+                val sig = if (reporters.publicKey(signer).alg == KeyAlg.P256) lowS(raw) else raw
+                val code = f.obj()["code"]
+                if (code == null) {
+                    val b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(sig)
+                    eq(held.finish(sig), "{\"body\":$body,\"sig\":\"$b64\"}", "${c["label"].s()} ${f["label"].s()}")
+                } else reportError(code.s()) { held.finish(sig) }
+            }
+            eq(held.bodyJson(), body, "the held body never changes")
+        }
+    }
+    check("verifier report: the synchronous signer, through the app's provider") {
+        val c = vrep["request"][0]
+        val log = vrepLog(c)
+        val keysUsed = JdkKeys()
+        val k = keys["dev-phone"]["auth"]
+        keysUsed.addP256("dev-phone/auth", unhex(k["secret_hex"].s()), unhex(k["pub_hex"].s()))
+        val report = signVerifierReport(keysUsed, log, Json.write(c["challenge"]), c["signer"].s(), c["slot"].s(), c["station"].s(), "dev-phone/auth", c["now_ms"].l().toULong())
+        val v = verifyVerifierReport(log, report, Json.write(c["challenge"]), c["now_ms"].l().toULong())
+        eq(v.process, verifierReportProcess(), "process")
+        eq(keysUsed.requests.single().purpose, SigningPurpose.VERIFIER_REPORT, "purpose")
+        eq(keysUsed.requests.single().freshConfirmation, false, "no confirmation")
+        reportError("bad_signature") {
+            signVerifierReport(reporters, log, Json.write(c["challenge"]), c["signer"].s(), c["slot"].s(), c["station"].s(), "dev-mac/auth", c["now_ms"].l().toULong())
+        }
+    }
+    // A manager's signer report (host-work-v1 §11.1 "The signer report";
+    // Astation #114 item 4): each challenge read or refused; each report
+    // verified with its exported records and roster (v2), or refused as
+    // Report(code); each builder case as a SignerReportRequest (its body but
+    // the process and the roster's hash, which are this core's: the hash
+    // recomputed here over the case's roster and this core's process); the
+    // immutable request's finishes, signed here with the JDK (another body,
+    // another member: refused); and the synchronous signer through the app's
+    // provider.
+    val srep = load("r9-vectors-signer-report")
+    fun srepLog(c: Any?): MembershipLog {
+        val at = HostClock(c["now_ms"].l().toULong(), 1000uL, "boot-1")
+        val chain = c["chain"].arr().map { label -> Json.write(srep["entries"].arr().first { it["label"] == label }["entry"]) }
+        val log = MembershipLog.verify(account, genesis, l + chain, at)
+        c.obj()["freeze"]?.let { log.extend(listOf(entry(it.s())), at) }
+        return log
+    }
+    fun recoveryOut(r: SignerReportRecovery): Map<String, Any?> = mapOf(
+        "generation" to r.generation,
+        "plan_id" to r.planId,
+        "candidate_feed_id" to r.candidateFeedId,
+        "source_hash" to r.sourceHash,
+        "evidence_hash" to r.evidenceHash,
+    )
+    fun recoveryIn(r: Any?) = SignerReportRecovery(
+        r["generation"].s(), r["plan_id"].s(), r["candidate_feed_id"].s(), r["source_hash"].s(), r["evidence_hash"].s(),
+    )
+    // A builder case's journal: its roster the file's ids, then this core's
+    // own process when the case's own_process says so.
+    fun journalIn(c: Any?): SignerJournalView {
+        val j = c["journal"]
+        val own = if (c["own_process"] == true) listOf(verifierReportProcess()) else emptyList()
+        return SignerJournalView(
+            j["id"].s(), j["since"].l().toULong(), j["revision"].l().toULong(),
+            j["records"].arr().map { it.s() }, j["drafts"].arr().map { it.s() },
+            j["processes"].arr().map { it.s() } + own,
+        )
+    }
+    // SHA-256(enc(["atem-signer-report-processes-v1", p1…pn])) over the raw
+    // ids sorted by bytes.
+    fun processesHash(ids: List<String>): String {
+        val raw = ids.map { Base64.getUrlDecoder().decode(it) }.sortedWith { a, b -> java.util.Arrays.compareUnsigned(a, b) }
+        return hex(MessageDigest.getInstance("SHA-256").digest(encodeFields(listOf(utf8("atem-signer-report-processes-v1")) + raw)))
+    }
+    fun srepOut(v: VerifiedSignerReport): Map<String, Any?> = mapOf(
+        "signer" to v.signer,
+        "slot" to v.slot,
+        "process" to v.process,
+        "connection" to v.connection.toLong(),
+        "head" to mapOf("seq" to v.head.seq.toLong(), "hash" to v.head.hash),
+        "at_head" to v.atHead,
+        "recovery" to recoveryOut(v.recovery),
+        "journal" to mapOf(
+            "id" to v.journal.id, "since" to v.journal.since.toLong(), "revision" to v.journal.revision.toLong(),
+            "records" to v.journal.records.toLong(), "records_hash" to v.journal.recordsHash,
+            "drafts" to v.journal.drafts.toLong(), "drafts_hash" to v.journal.draftsHash,
+            "processes" to v.journal.processes.toLong(), "processes_hash" to v.journal.processesHash,
+        ),
+        "records" to v.records,
+        "processes" to v.processes,
+    )
+    fun srepRequest(log: MembershipLog, c: Any?, challenge: Any?, slot: String, key: String) =
+        SignerReportRequest(log, Json.write(challenge), c["signer"].s(), slot, c["station"].s(), journalIn(c), key, c["now_ms"].l().toULong())
+    check("signer report: challenges") {
+        for (c in srep["challenges"].arr()) {
+            val fields = c.obj()["fields"]
+            if (fields == null) {
+                reportError(c["code"].s()) { parseSignerReportChallenge(c["text"].s()) }
+                continue
+            }
+            val r = parseSignerReportChallenge(c["text"].s())
+            eq(mapOf("signer" to r.signer, "slot" to r.slot, "origin" to r.origin, "connection" to r.connection.toLong(),
+                "nonce" to r.nonce, "issued_at" to r.issuedAt.toLong(), "expires_at" to r.expiresAt.toLong(),
+                "recovery" to recoveryOut(r.recovery)), fields, c["label"].s())
+        }
+        val recovery = recoveryIn(srep["challenges"][0]["fields"]["recovery"])
+        fun fresh(origin: String) = parseSignerReportChallenge(
+            signerReportChallenge("member:dev-phone", "astation-ios", origin, 3uL, 1793264000000uL, 1793264030000uL, recovery))
+        val one = fresh("https://Station-Dev.agora.build/")
+        eq(one.origin, "https://station-dev.agora.build", "the Station normalized")
+        eq(one.recovery, recovery, "the recovery echoed")
+        if (one.nonce == fresh("https://station-dev.agora.build").nonce) throw AssertionError("a fresh nonce each time")
+        reportError("malformed") {
+            signerReportChallenge("member:dev-phone", "astation-ios", "https://station-dev.agora.build", 3uL, 1793264000000uL, 1793264030000uL,
+                recovery.copy(generation = "07"))
+        }
+        reportError("malformed") {
+            signerReportChallenge("service:svc-discord", "astation-ios", "https://station-dev.agora.build", 3uL, 1793264000000uL, 1793264030000uL, recovery)
+        }
+    }
+    check("signer report: reports") {
+        for (c in srep["valid"].arr() + srep["invalid"].arr()) {
+            val verify = {
+                verifySignerReport(srepLog(c), c["report"].s(), Json.write(c["challenge"]), c["exported"].arr().map { it.s() },
+                    c["exported_processes"].arr().map { it.s() }, c["now_ms"].l().toULong())
+            }
+            val expect = c.obj()["expect"]
+            if (expect != null) eq(srepOut(verify()), expect, c["label"].s())
+            else reportError(c["code"].s()) { verify() }
+        }
+        // Among them: a body in signing with no saved signature, a native
+        // that never held manage, and a high-S P-256 signature.
+        val byCase = (srep["valid"].arr() + srep["invalid"].arr()).associateBy { it["label"].s() }
+        eq(byCase.getValue("records_possibly_signed")["code"], "records_mismatch", "records_possibly_signed")
+        eq(byCase.getValue("not_a_manager")["code"], "not_a_manager", "not_a_manager")
+        eq(byCase.getValue("high_s_signature")["code"], "bad_signature", "high_s_signature")
+        eq(byCase.getValue("processes_own_absent")["code"], "processes_mismatch", "processes_own_absent")
+        eq(byCase.getValue("v1_report")["code"], "malformed", "v1_report")
+    }
+    check("signer report: the builder") {
+        for (c in srep["builder"].arr() + srep["request"].arr()) {
+            val build = { srepRequest(srepLog(c), c, c["challenge"], c["slot"].s(), "key") }
+            val want = c.obj()["body_but_process"]
+            if (want == null) {
+                reportError(c["code"].s()) { build() }
+                continue
+            }
+            val body = LinkedHashMap(Json.parse(build().bodyJson()).obj())
+            eq(body.remove("process"), verifierReportProcess(), "${c["label"].s()}: this core's process")
+            val journal = LinkedHashMap(body.getValue("journal").obj())
+            eq(journal.remove("processes_hash"), processesHash(journalIn(c).processes), "${c["label"].s()}: the roster's hash")
+            body["journal"] = journal
+            eq(body, want, c["label"].s())
+        }
+    }
+    check("signer report: the plan predicate") {
+        // signerReportPlanRecord: InPlan or NotInPlan(reason), or
+        // Report(code); every reason among them.
+        val reasons = sortedSetOf<String>()
+        for (c in srep["plan_predicate"].arr()) {
+            val judge = { signerReportPlanRecord(srepLog(c), c["body"].s(), c["member"].s(), c["origin"].s()) }
+            val code = c.obj()["code"]
+            if (code != null) {
+                reportError(code.s()) { judge() }
+                continue
+            }
+            val want = if (c["in_plan"] == true) SignerPlanRecord.InPlan else SignerPlanRecord.NotInPlan(c["reason"].s())
+            eq(judge(), want, c["label"].s())
+            if (c["in_plan"] != true) reasons.add(c["reason"].s())
+        }
+        eq(reasons.toList(), listOf("another_account", "another_genesis", "another_origin", "another_signer"), "every reason")
+    }
+    check("signer report: the immutable request") {
+        for (c in srep["request"].arr()) {
+            val log = srepLog(c)
+            val key = c["key"].s()
+            val held = srepRequest(log, c, c["challenge"], c["slot"].s(), key)
+            val body = held.bodyJson()
+            val sr = held.signRequest()
+            eq(sr.purpose, SigningPurpose.SIGNER_REPORT, "purpose")
+            eq(sr.freshConfirmation, true, "a fresh confirmation")
+            eq(sr.label, c["sign_request"]["label"].s(), "label")
+            eq(sr.keyId, key, "key")
+            eq(sr.bodyJson, body, "the held body shown")
+            eq(hex(sr.input), hex(encodeFields(listOf(utf8(sr.label), utf8(body)))), "input")
+            for (f in c["finishes"].arr()) {
+                val input = if (f["over"] == "held") sr.input else {
+                    val slot = f["over"]["slot"].s()
+                    val other = LinkedHashMap(c["challenge"].obj()).also { it["slot"] = slot }
+                    srepRequest(log, c, other, slot, key).signRequest().input
+                }
+                val signer = f["signed_with"].s()
+                val raw = reporters.sign(SignRequest(signer, SigningPurpose.SIGNER_REPORT, true, sr.label, input, null))
+                val sig = if (reporters.publicKey(signer).alg == KeyAlg.P256) lowS(raw) else raw
+                val code = f.obj()["code"]
+                if (code == null) {
+                    val b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(sig)
+                    eq(held.finish(sig), "{\"body\":$body,\"sig\":\"$b64\"}", "${c["label"].s()} ${f["label"].s()}")
+                } else reportError(code.s()) { held.finish(sig) }
+            }
+            eq(held.bodyJson(), body, "the held body never changes")
+        }
+    }
+    check("signer report: the synchronous signer, through the app's provider") {
+        val c = srep["request"][0]
+        val log = srepLog(c)
+        val keysUsed = JdkKeys()
+        val k = keys["dev-phone"]["auth"]
+        keysUsed.addP256("dev-phone/auth", unhex(k["secret_hex"].s()), unhex(k["pub_hex"].s()))
+        val report = signSignerReport(keysUsed, log, Json.write(c["challenge"]), c["signer"].s(), c["slot"].s(), c["station"].s(),
+            journalIn(c), "dev-phone/auth", c["now_ms"].l().toULong())
+        val records = listOf("phone_revoke", "phone_interrupt", "phone_host_interrupt").map { label ->
+            canonicalJson(Json.write(srep["records"].arr().first { it["label"] == label }["record"]))
+        }
+        val roster = journalIn(c).processes
+        val v = verifySignerReport(log, report, Json.write(c["challenge"]), records, roster, c["now_ms"].l().toULong())
+        eq(v.process, verifierReportProcess(), "process")
+        eq(v.journal.records, 3uL, "records")
+        eq(v.journal.processes, roster.size.toULong(), "processes")
+        eq(v.processes.contains(verifierReportProcess()), true, "its own process in the verified roster")
+        reportError("processes_mismatch") {
+            verifySignerReport(log, report, Json.write(c["challenge"]), records, listOf(verifierReportProcess()), c["now_ms"].l().toULong())
+        }
+        eq(keysUsed.requests.single().purpose, SigningPurpose.SIGNER_REPORT, "purpose")
+        eq(keysUsed.requests.single().freshConfirmation, true, "a fresh confirmation")
+        reportError("bad_signature") {
+            signSignerReport(reporters, log, Json.write(c["challenge"]), c["signer"].s(), c["slot"].s(), c["station"].s(),
+                journalIn(c), "dev-mac/auth", c["now_ms"].l().toULong())
+        }
+    }
+    // A manager's Station binding proof (delegated host-work III.5 (b);
+    // Atem's answer on #120 comment 7207827118): Astation's three posted
+    // examples through the encoding exports (each challenge read, its
+    // digest, both signatures); each challenge read or refused, and a
+    // Station's fresh one; each proof verified, or refused as Report(code);
+    // each builder case as a StationBindingRequest (its body the challenge);
+    // the immutable request's finishes, signed here with the JDK (another
+    // body, another member: refused); and the synchronous signer through the
+    // app's provider.
+    val sbind = load("r9-vectors-station-binding")
+    fun sbindLog(c: Any?): MembershipLog {
+        val at = HostClock(c["now_ms"].l().toULong(), 1000uL, "boot-1")
+        val chain = c["chain"].arr().map { label -> Json.write(sbind["entries"].arr().first { it["label"] == label }["entry"]) }
+        val log = MembershipLog.verify(account, genesis, l + chain, at)
+        c.obj()["freeze"]?.let { log.extend(listOf(entry(it.s())), at) }
+        return log
+    }
+    fun sbindExpected(e: ExpectedBinding): Map<String, Any?> = when (e) {
+        is ExpectedBinding.NeverBound -> mapOf("state" to "never_bound")
+        is ExpectedBinding.Bound -> mapOf("state" to "bound", "binding_id" to e.bindingId, "version" to e.version.toLong(), "owner" to e.owner)
+        is ExpectedBinding.Unbound -> mapOf("state" to "unbound", "binding_id" to e.bindingId, "version" to e.version.toLong(), "owner" to e.owner)
+        is ExpectedBinding.Released -> mapOf("state" to "released", "binding_id" to e.bindingId, "version" to e.version.toLong(), "owner" to e.owner)
+    }
+    fun sbindChallenge(c: StationBindingChallenge): Map<String, Any?> = mapOf(
+        "type" to "atem-station-binding",
+        "v" to 1L,
+        "action" to c.action.name.lowercase(),
+        "origin" to c.origin,
+        "issuer" to c.issuer,
+        "subject" to c.subject,
+        "auth_time" to c.authTime.toLong(),
+        "account_id" to c.accountId,
+        "genesis_hash" to c.genesisHash,
+        "head" to mapOf("seq" to c.head.seq.toLong(), "hash" to c.head.hash),
+        "signer" to c.signer,
+        "expected_binding" to sbindExpected(c.expectedBinding),
+        "nonce" to c.nonce,
+        "issued_at" to c.issuedAt.toLong(),
+        "expires_at" to c.expiresAt.toLong(),
+    )
+    fun sbindOut(v: VerifiedStationBinding): Map<String, Any?> = mapOf(
+        "action" to v.action.name.lowercase(),
+        "signer" to v.signer,
+        "head" to mapOf("seq" to v.head.seq.toLong(), "hash" to v.head.hash),
+        "at_head" to v.atHead,
+        "account_id" to v.accountId,
+        "genesis_hash" to v.genesisHash,
+        "issuer" to v.issuer,
+        "subject" to v.subject,
+        "auth_time" to v.authTime.toLong(),
+        "expected_binding" to sbindExpected(v.expectedBinding),
+        "nonce" to v.nonce,
+        "expires_at" to v.expiresAt.toLong(),
+    )
+    fun sbindClaims(e: Any?) = AuthClaims(e["issuer"].s(), e["subject"].s(), e["auth_time"].l().toULong())
+    fun sbindRequest(log: MembershipLog, c: Any?, challenge: Any?, key: String) =
+        StationBindingRequest(log, Json.write(challenge), c["signer"].s(), c["station"].s(), sbindClaims(c["expected"]), key, c["now_ms"].l().toULong())
+    check("station binding: Astation's examples") {
+        for (c in sbind["external"]["cases"].arr()) {
+            eq(sbindChallenge(parseStationBindingChallenge(Json.write(c["challenge"]))), c["challenge"], c["challenge"]["action"].s())
+            val body = utf8(canonicalJson(Json.write(c["challenge"])))
+            val digest = hex(MessageDigest.getInstance("SHA-256").digest(signingInput(SignLabelKind.STATION_BINDING, body)))
+            eq(digest, c["signing_input_sha256"].s(), "digest")
+            for (k in sbind["external"]["public_keys"].arr()) {
+                val alg = k["alg"].s()
+                val key = PublicKeyData(if (alg == "ed25519") KeyAlg.ED25519 else KeyAlg.P256, b64u(k["pub"].s()))
+                val sig = b64u(c["${alg}_sig"].s())
+                verifySignature(key, SignLabelKind.STATION_BINDING, body, sig)
+                throwsCode("bad_signature") { verifySignature(key, SignLabelKind.SIGNER_REPORT, body, sig) }
+            }
+        }
+    }
+    check("station binding: challenges") {
+        for (c in sbind["challenges"].arr()) {
+            val fields = c.obj()["fields"]
+            if (fields == null) reportError(c["code"].s()) { parseStationBindingChallenge(c["text"].s()) }
+            else eq(sbindChallenge(parseStationBindingChallenge(c["text"].s())), fields, c["label"].s())
+        }
+        val g = sbind["valid"][0]["challenge"]
+        val head = LogHead(g["head"]["seq"].l().toULong(), g["head"]["hash"].s())
+        fun fresh(origin: String, action: BindingAction, expected: ExpectedBinding, expiresAt: ULong) = stationBindingChallenge(
+            action, origin, sbindClaims(g), g["account_id"].s(), g["genesis_hash"].s(), head, g["signer"].s(), expected,
+            g["issued_at"].l().toULong(), expiresAt)
+        val expires = g["expires_at"].l().toULong()
+        val one = fresh("https://Station-Dev.agora.build/", BindingAction.BIND, ExpectedBinding.NeverBound, expires)
+        eq(canonicalJson(one), one, "canonical JSON")
+        val a = parseStationBindingChallenge(one)
+        eq(a.origin, "https://station-dev.agora.build", "the Station normalized")
+        if (a.nonce == parseStationBindingChallenge(fresh(g["origin"].s(), BindingAction.BIND, ExpectedBinding.NeverBound, expires)).nonce) {
+            throw AssertionError("a fresh nonce each time")
+        }
+        eq(LinkedHashMap(sbindChallenge(a)).also { it["nonce"] = g["nonce"] }, g, "the vectors' bind but its nonce")
+        reportError("malformed") { fresh(g["origin"].s(), BindingAction.BIND, ExpectedBinding.NeverBound, expires + 1uL) }
+        reportError("malformed") { fresh(g["origin"].s(), BindingAction.TRANSFER, ExpectedBinding.NeverBound, expires) }
+        reportError("malformed") {
+            fresh(g["origin"].s(), BindingAction.UNBIND, ExpectedBinding.Bound("bind-0001", 1uL, "ab00000000000000000000000009"), expires)
+        }
+    }
+    check("station binding: proofs") {
+        for (c in sbind["valid"].arr() + sbind["invalid"].arr()) {
+            val verify = { verifyStationBinding(sbindLog(c), c["proof"].s(), Json.write(c["challenge"]), c["now_ms"].l().toULong()) }
+            val expect = c.obj()["expect"]
+            if (expect != null) eq(sbindOut(verify()), expect, c["label"].s())
+            else reportError(c["code"].s()) { verify() }
+        }
+        val byCase = (sbind["valid"].arr() + sbind["invalid"].arr()).associateBy { it["label"].s() }
+        eq(byCase.getValue("demoted_manager")["code"], "not_a_manager", "demoted_manager")
+        eq(byCase.getValue("high_s_signature")["code"], "bad_signature", "high_s_signature")
+        eq(byCase.getValue("unbind_p256")["expect"]["action"], "unbind", "unbind_p256")
+    }
+    check("station binding: the builder") {
+        for (c in sbind["builder"].arr() + sbind["request"].arr()) {
+            val build = { sbindRequest(sbindLog(c), c, c["challenge"], "key") }
+            val want = c.obj()["body_json"]
+            if (want == null) {
+                reportError(c["code"].s()) { build() }
+                continue
+            }
+            val request = build()
+            eq(request.bodyJson(), want, c["label"].s())
+            eq(sbindChallenge(request.challenge()), c["challenge"], "${c["label"].s()}: the challenge shown")
+        }
+    }
+    check("station binding: the immutable request") {
+        for (c in sbind["request"].arr()) {
+            val log = sbindLog(c)
+            val key = c["key"].s()
+            val held = sbindRequest(log, c, c["challenge"], key)
+            val body = held.bodyJson()
+            val sr = held.signRequest()
+            eq(sr.purpose, SigningPurpose.STATION_BINDING, "purpose")
+            eq(sr.freshConfirmation, true, "a fresh confirmation")
+            eq(sr.label, c["sign_request"]["label"].s(), "label")
+            eq(sr.keyId, key, "key")
+            eq(sr.bodyJson, body, "the held body shown")
+            eq(hex(sr.input), hex(encodeFields(listOf(utf8(sr.label), utf8(body)))), "input")
+            for (f in c["finishes"].arr()) {
+                val input = if (f["over"] == "held") sr.input else {
+                    val other = LinkedHashMap(c["challenge"].obj()).also { it["nonce"] = f["over"]["nonce"] }
+                    sbindRequest(log, c, other, key).signRequest().input
+                }
+                val signer = f["signed_with"].s()
+                val raw = reporters.sign(SignRequest(signer, SigningPurpose.STATION_BINDING, true, sr.label, input, null))
+                val sig = if (reporters.publicKey(signer).alg == KeyAlg.P256) lowS(raw) else raw
+                val code = f.obj()["code"]
+                if (code == null) {
+                    val b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(sig)
+                    eq(held.finish(sig), "{\"body\":$body,\"sig\":\"$b64\"}", "${c["label"].s()} ${f["label"].s()}")
+                } else reportError(code.s()) { held.finish(sig) }
+            }
+            eq(held.bodyJson(), body, "the held body never changes")
+        }
+    }
+    check("station binding: the synchronous signer, through the app's provider") {
+        val c = sbind["request"][0]
+        val log = sbindLog(c)
+        val keysUsed = JdkKeys()
+        val k = keys["dev-phone"]["auth"]
+        keysUsed.addP256("dev-phone/auth", unhex(k["secret_hex"].s()), unhex(k["pub_hex"].s()))
+        val proof = signStationBinding(keysUsed, log, Json.write(c["challenge"]), c["signer"].s(), c["station"].s(),
+            sbindClaims(c["expected"]), "dev-phone/auth", c["now_ms"].l().toULong())
+        val v = verifyStationBinding(log, proof, Json.write(c["challenge"]), c["now_ms"].l().toULong())
+        eq(v.atHead, true, "at the head")
+        eq(keysUsed.requests.single().purpose, SigningPurpose.STATION_BINDING, "purpose")
+        eq(keysUsed.requests.single().freshConfirmation, true, "a fresh confirmation")
+        reportError("bad_signature") {
+            signStationBinding(reporters, log, Json.write(c["challenge"]), c["signer"].s(), c["station"].s(),
+                sbindClaims(c["expected"]), "dev-mac/auth", c["now_ms"].l().toULong())
+        }
+    }
     check("device-list actions: a manager signs each under a purpose that names it (R9.6 rule 4)") {
         val mac = JdkKeys()
         mac.addP256("dev-mac/auth", unhex(keys["dev-mac"]["auth"]["secret_hex"].s()), unhex(keys["dev-mac"]["auth"]["pub_hex"].s()))
@@ -635,6 +1192,7 @@ fun main(args: Array<String>) {
     // commit loses no effect); and a provider is asked under the purpose
     // the record's signer gives.
     val ctl = load("r9-vectors-host-work-control")
+    for (e in ctl["entries"].arr()) carried[e["label"].s()] = e
     val ctlRecords = ctl["records"].arr()
     val ctlByLabel = ctlRecords.associateBy { it["label"].s() }
     val controlFields = setOf("type", "v", "account_id", "genesis_hash", "origin", "feed_id", "principal", "principal_key",
@@ -673,7 +1231,13 @@ fun main(args: Array<String>) {
     }
     check("control records: every record parses and verifies on its chains as the vectors say") {
         var verdicts = 0
-        val svc = ctl["services"]["svc-discord"]["auth_key"]
+        // A service's auth_key: the file's `services` (svc-discord), else the
+        // service_add among its own entries (svc-other, SO7).
+        fun serviceKey(principal: String): Any? {
+            val id = principal.removePrefix("service:")
+            return ctl["services"].obj()[id]?.get("auth_key")
+                ?: ctl["entries"].arr().map { it["entry"]["body"]["member"] }.first { it != null && it["device_id"] == id }["auth_key"]
+        }
         for (r in ctlRecords) {
             val label = r["label"].s()
             val json = Json.write(r["record"])
@@ -689,6 +1253,7 @@ fun main(args: Array<String>) {
             eq(hex(info.signingInput), r["signing_input_hex"], label)
             eq(hex(signingInput(SignLabelKind.HOST_WORK_CONTROL, utf8(r["jcs"].s()))), r["signing_input_hex"], label)
             if (r.obj().containsKey("r9_svc")) {
+                val svc = serviceKey(r["record"]["body"]["principal"].s())
                 eq(serviceKeyFingerprint(PublicKeyData(KeyAlg.ED25519, b64u(svc["pub"].s()))), r["r9_svc"], label)
                 eq(r["record"]["body"]["principal_key"] == r["r9_svc"], r["checks"][0]["reason"] != "key_mismatch", "$label principal_key")
             }
@@ -895,7 +1460,7 @@ fun main(args: Array<String>) {
     val ackNames = dir.list()!!.filter { it.startsWith("r9-control-ack-") && it.endsWith(".json") }
         .map { it.removeSuffix(".json") }.sorted()
     for (name in ackNames) check("Station acks: $name through AckLedgerHandle") {
-        eq(ackNames.size, 6, "the acknowledgment fixtures")
+        eq(ackNames.size, 8, "the acknowledgment fixtures")
         val f = load(name)
         val setup = f["setup"]
         val st = setup["station"]
@@ -906,8 +1471,16 @@ fun main(args: Array<String>) {
         fun input(on: AckLedgerHandle, step: Any?): AckTransition? {
             val o = step.obj()
             return when {
+                // No revoked_at_ms: no authenticated original time.
                 "control_record" in o -> on.record(ctlRecord(o["control_record"].s()),
-                    o["revoked_at_ms"]?.l()?.toULong() ?: now, strs(o["covered_hosts"]), now)
+                    o["revoked_at_ms"]?.l()?.toULong(), strs(o["covered_hosts"]), now)
+                "learn_revoked_at" in o -> {
+                    val at = o["revoked_at_ms"].l().toULong()
+                    if ("refused" in o) {
+                        throwsCode(o["refused"].s()) { on.learnRevokedAt(o["learn_revoked_at"].s(), at, now) }
+                        null
+                    } else on.learnRevokedAt(o["learn_revoked_at"].s(), at, now)
+                }
                 "control_ack" in o -> {
                     val link = linkOf(setup["links"][o["link"].s()])
                     val ack = Json.write(o["control_ack"])
@@ -931,10 +1504,18 @@ fun main(args: Array<String>) {
         fun sendable(id: String) {
             if (ledger.pendingReports().none { it.reportId == id }) throw AssertionError("$id is not sendable")
         }
-        for (step in f["steps"].arr()) {
+        // A branch is another history from the committed state, kept apart:
+        // its steps between a save and a restore of the Station.
+        fun flat(steps: List<Any?>): List<Any?> = steps.flatMap { s ->
+            val inner = s.obj()["branch"]
+            if (inner == null) listOf(s)
+            else listOf(mapOf("branch_start" to true)) + flat(inner.arr()) + listOf(mapOf("branch_end" to true))
+        }
+        val saved = ArrayList<List<Any?>>()
+        for (step in flat(f["steps"].arr())) {
             val o = step.obj()
             when {
-                "control_record" in o || "control_ack" in o || "tick" in o -> {
+                "control_record" in o || "control_ack" in o || "learn_revoked_at" in o || "tick" in o -> {
                     val t = input(ledger, step)
                     if (t != null) {
                         made(t, step)
@@ -951,6 +1532,37 @@ fun main(args: Array<String>) {
                     commit(t1)
                     eq(input(AckLedgerHandle.fromJson(committed), inner)!!.made, emptyList<ReportIntentInfo>(), "$name the replica that lost")
                 }
+                "either_order" in o -> {
+                    // Two Stations take the two inputs in either order: the
+                    // same next state and the same reports; the first commits.
+                    fun both(x: Any?, y: Any?): Pair<AckLedgerHandle, List<String>> {
+                        val t1 = input(AckLedgerHandle.fromJson(committed), x)!!
+                        val t2 = input(t1.next, y)!!
+                        return t2.next to (t1.made + t2.made).map { it.reportId }
+                    }
+                    val (x, y) = o["either_order"].arr()
+                    val (n1, m1) = both(x, y)
+                    val (n2, m2) = both(y, x)
+                    eq(n1.toJson(), n2.toJson(), "$name either order's states")
+                    eq(m1, m2, "$name either order's reports")
+                    eq(m1, strs(o["made"]), "$name made")
+                    committed = n1.toJson()
+                    ledger = n1
+                }
+                "branch_start" in o -> {
+                    saved.add(listOf(ledger, committed, now, clientId))
+                    ledger = AckLedgerHandle.fromJson(committed)
+                }
+                "branch_end" in o -> {
+                    val back = saved.removeAt(saved.size - 1)
+                    ledger = back[0] as AckLedgerHandle
+                    committed = back[1] as String
+                    now = back[2] as ULong
+                    clientId = back[3] as String?
+                }
+                // Each revocation's start, as the state keeps it.
+                "expect_start" in o -> eq(canon(Json.parse(ledger.toJson())["revocations"].obj().mapValues { it.value["revoked_at_ms"] }),
+                    canon(o["expect_start"]), "$name starts")
                 "advance_ms" in o -> now += o["advance_ms"].l().toULong()
                 "restart" in o -> {
                     ledger = AckLedgerHandle.fromJson(committed)
@@ -978,6 +1590,8 @@ fun main(args: Array<String>) {
                 }
                 "expect_resign_alerts" in o -> eq(ledger.resignAlerts(),
                     strs(o["expect_resign_alerts"]).map { ctlByLabel.getValue(it)["record"]["body"]["record_id"].s() }.sorted(), "$name resign alerts")
+                // The ledger's counts, as its state writes them (`done`).
+                "expect_counts" in o -> eq(canon(Json.parse(ledger.toJson())["done"]), canon(o["expect_counts"]), "$name counts")
                 "expect_refused" in o -> eq(ledger.refusedReports(), strs(o["expect_refused"]), "$name refused")
                 "expect_dropped" in o -> eq(ledger.droppedReports(), strs(o["expect_dropped"]), "$name dropped")
                 "resume_reporting" in o -> {
@@ -994,6 +1608,115 @@ fun main(args: Array<String>) {
                 "expect_portal" in o -> {} // the Portal's side: no Portal model here
                 else -> throw AssertionError("unknown step ${Json.write(step)}")
             }
+        }
+    }
+    // The snapshot checker (Astation #114, items 2 and 6): every case of the
+    // control vectors' `snapshots` through checkControlSnapshotConsistency,
+    // and its input refused outside its grammar.
+    fun snapshotOut(a: ControlSnapshotConsistency): Map<String, Any?> = when (a) {
+        is ControlSnapshotConsistency.Consistent -> mapOf("consistent" to true)
+        is ControlSnapshotConsistency.Inconsistent -> linkedMapOf<String, Any?>("consistent" to false,
+            "index" to a.index.toLong(), "code" to a.code, "principal" to a.principal).also { v ->
+            a.recordId?.let { v["record_id"] = it }
+            a.reason?.let { v["reason"] = it }
+            a.effect?.let { v["effect"] = it }
+            a.revokeSeq?.let { v["revoke_seq"] = it.toLong() }
+        }
+    }
+    fun snapshotRun(c: Any?, origin: String = c["origin"].s(), candidate: String = c["candidate_feed_id"].s(),
+                    snapshot: List<String> = strs(c["snapshot"]).map { ctlRecord(it) },
+                    marks: List<ControlSnapshotMark> = c["marks"].obj().map { (p, m) -> ControlSnapshotMark(p, m.l().toULong()) },
+                    covered: List<String> = strs(c["covered"]), provisioned: List<String> = strs(c["provisioned"])) =
+        checkControlSnapshotConsistency(logAfter(strs(c["chain"])), origin, candidate,
+            strs(c["retained"]).map { ctlRecord(it) }, snapshot, marks, covered, provisioned)
+    check("control snapshots: every case through checkControlSnapshotConsistency") {
+        val cases = ctl["snapshots"].arr()
+        eq(cases.size >= 8, true, "snapshot cases")
+        for (c in cases) eq(canon(snapshotOut(snapshotRun(c))), canon(c["expect"]), c["label"].s())
+        eq(cases.any { it["expect"].obj()["code"] == "coverage_dropped" }, true, "a coverage_dropped case")
+        val n1 = cases.first { it["label"] == "N1_retained_native_revoke" }
+        val mark = ControlSnapshotMark("service:svc-discord", n1["marks"]["service:svc-discord"].l().toULong())
+        throwsCode("unknown_field") { snapshotRun(n1, snapshot = listOf(ctlRecord("A2_cover"), ctlRecord("P4_unknown_field"))) }
+        throwsCode("malformed") { snapshotRun(n1, origin = n1["origin"].s() + "/") }
+        throwsCode("malformed") { snapshotRun(n1, candidate = n1["candidate_feed_id"].s().uppercase()) }
+        throwsCode("malformed") { snapshotRun(n1, marks = listOf(mark, mark)) }
+        throwsCode("malformed") { snapshotRun(n1, marks = listOf(ControlSnapshotMark("member:dev-mac", 1uL))) }
+        throwsCode("malformed") { snapshotRun(n1, covered = listOf("service:svc-discord", "service:svc-discord")) }
+        throwsCode("malformed") { snapshotRun(n1, provisioned = listOf("host:host-a")) }
+        throwsCode("malformed") { snapshotRun(n1, provisioned = listOf("service:svc-discord", "service:svc-discord")) }
+    }
+    // A current manager's re-signed copy of a former manager's stop
+    // (r9-vectors-resigned-copy; host-work-v1 §11.1, condition (c)): each
+    // case through checkResignedCopy (the copy, or Invalid with the copy
+    // check's code and detail), and the snapshots the effect-only checker
+    // passes whose stop the copy check refuses.
+    val rcopy = load("r9-vectors-resigned-copy")
+    fun rcopyLog(c: Any?): MembershipLog {
+        val at = HostClock(c["now_ms"].l().toULong(), 1000uL, "boot-1")
+        val chain = c["chain"].arr().map { label -> Json.write(rcopy["entries"].arr().first { it["label"] == label }["entry"]) }
+        val log = MembershipLog.verify(account, genesis, l + chain, at)
+        c.obj()["freeze"]?.let { log.extend(listOf(entry(it.s())), at) }
+        return log
+    }
+    fun rcopyRecord(label: Any?) = Json.write(rcopy["records"].arr().first { it["label"] == label }["record"])
+    fun copyRefusal(f: () -> Unit): Map<String, Any?> {
+        try {
+            f()
+        } catch (e: AtemException.Invalid) {
+            return linkedMapOf<String, Any?>("code" to e.code).also { if (e.detail.isNotEmpty()) it["detail"] = e.detail }
+        }
+        throw AssertionError("expected a refusal, nothing thrown")
+    }
+    check("resigned copy: every record verifies on its chains as `checks` says") {
+        var verdicts = 0
+        val at = mapOf("now_ms" to rcopy["cases"][0]["now_ms"])
+        for (r in rcopy["records"].arr()) {
+            val label = r["label"].s()
+            val json = Json.write(r["record"])
+            val parseError = r.obj()["parse_error"]
+            if (parseError != null) {
+                throwsCode(parseError.s()) { verifyControlRecord(logL(), json) }
+                continue
+            }
+            for (c in r["checks"].arr()) {
+                // The file's verdicts name the signer only (no key_seq).
+                val got = verdictOf(c["chain"], verifyControlRecord(rcopyLog(at + ("chain" to c["chain"])), json)) - "key_seq"
+                eq(got, c.obj(), "$label on ${c["chain"]}")
+                verdicts++
+            }
+        }
+        check(verdicts >= 100) { "$verdicts verdicts" }
+    }
+    check("resigned copy: every case through checkResignedCopy") {
+        eq(resignedCopyCodes(), strs(rcopy["codes"]), "codes")
+        val codes = sortedSetOf<String>()
+        for (c in rcopy["cases"].arr()) {
+            val judge = { checkResignedCopy(rcopyLog(c), c["original_json"].s(), c["copy_json"].s(), c["candidate_feed_id"].s()) }
+            val expect = c.obj()["expect"]
+            if (expect == null) {
+                val got = copyRefusal { judge() }
+                val want = linkedMapOf<String, Any?>("code" to c["code"]).also { w -> c.obj()["detail"]?.let { w["detail"] = it } }
+                eq(canon(got), canon(want), c["label"].s())
+                codes.add(got.getValue("code") as String)
+                continue
+            }
+            val v = judge()
+            val out = linkedMapOf<String, Any?>("original_record_id" to v.originalRecordId, "copy_record_id" to v.copyRecordId,
+                "signer" to v.signer, "principal" to v.principal, "action" to v.action).also { o -> v.feed?.let { o["feed"] = it } }
+            eq(canon(out), canon(expect), c["label"].s())
+        }
+        eq(codes.toList(), strs(rcopy["codes"]).sorted(), "every code")
+    }
+    check("resigned copy: the snapshot checker passes what the copy check refuses") {
+        for (p in rcopy["checker_passes"].arr()) {
+            val snap = p["snapshot"]
+            val marks = snap["marks"].obj().map { (k, m) -> ControlSnapshotMark(k, m.l().toULong()) }
+            val a = checkControlSnapshotConsistency(rcopyLog(p), snap["origin"].s(), snap["candidate_feed_id"].s(),
+                snap["retained"].arr().map { rcopyRecord(it) }, snap["snapshot"].arr().map { rcopyRecord(it) }, marks, strs(snap["covered"]),
+                strs(snap["provisioned"]))
+            eq(canon(snapshotOut(a)), canon(snap["expect"]), "${p["label"].s()}: consistent")
+            val got = copyRefusal { checkResignedCopy(rcopyLog(p), rcopyRecord(p["original"]), rcopyRecord(p["copy"]), p["candidate_feed_id"].s()) }
+            eq(canon(got), canon(mapOf("code" to p["code"], "detail" to p["detail"])), "${p["label"].s()}: refused as a copy")
         }
     }
     check("Station acks: a call never changes its handle; the state loads only as written") {
@@ -1036,6 +1759,8 @@ fun main(args: Array<String>) {
         throwsCode("incomplete_link") { l.ack(linkB.copy(connectionId = ""), ack, nowMs) }
         throwsCode("not_the_link") { l.ack(linkB, ack.replace("host-b", "host-c"), nowMs) }
         throwsCode("unknown_field") { l.record(ctlRecord("P4_unknown_field"), 0uL, emptyList(), nowMs) }
+        throwsCode("malformed") { l.learnRevokedAt("service:svc-discord", 9007199254740992uL, nowMs) }
+        throwsCode("unknown_revocation") { l.learnRevokedAt("service:svc-other", 0uL, nowMs) }
     }
     check("Station calls: fixture acks read and write back; pages, heads and fetches round-trip; builders refuse what readers refuse") {
         for (name in ackNames) for (step in load(name)["steps"].arr()) {
@@ -1427,7 +2152,7 @@ fun main(args: Array<String>) {
             mailExpect(c, verdict, plain)
             n++
         }
-        check(n >= 44) { "$n checks" }
+        check(n >= 60) { "$n checks" }
         // Through a platform provider (the JDK's crypto, as an app's
         // Keystore would): the request opens, and the re-signed copy's seal
         // doesn't (ProviderException.OpenFailed), so it is refused
@@ -1460,7 +2185,7 @@ fun main(args: Array<String>) {
             mailExpect(c, verdict, plain)
             n++
         }
-        check(n >= 9) { "$n checks" }
+        check(n >= 20) { "$n checks" }
     }
 
     // ------------------------------------------------------------ recovery
@@ -1707,10 +2432,12 @@ fun main(args: Array<String>) {
     // The prompt framing (delegated host-work design III.2) over
     // designs/protocol/fixtures/host-work/: the escaping and the marker
     // check, the Unicode version they are pinned to, the preflight size check
-    // and (a test-vectors build only) the rendering, byte for byte.
+    // and (a test-vectors build only) the rendering, byte for byte, the
+    // host-result header's included (framing-host-result-v1.json).
     fun loadWork(name: String) = Json.parse(File(File(dir, "host-work"), "$name.json").readText())
     val framing = loadWork("prompt-framing-v1")
     val framingSize = loadWork("framing-size-v1")
+    val framingHost = loadWork("framing-host-result-v1")
     fun snapshot(kind: String, id: String, version: Long, text: String): Map<String, Any?> =
         linkedMapOf("kind" to kind, "id" to id, "version" to version, "digest" to sha256Hex(text), "text" to text)
     // framingCheckedLen of a text, an optional mark (a host-work MarkTask
@@ -1774,6 +2501,47 @@ fun main(args: Array<String>) {
         val headless = LinkedHashMap(input)
         headless.remove("header")
         throwsCode("malformed") { framingRenderForVectors(Json.write(headless), 1uL) }
+    }
+    check("framing: the host-result header's prompts byte for byte, its refusals and its size (vectors only)") {
+        // Another host's reply names that host and no session; the file's
+        // tag, rule line and Unicode version are prompt-framing-v1.json's.
+        for (key in listOf("tag", "rule", "unicode_version")) eq(framingHost[key], framing[key], key)
+        val tag = framingHost["tag"].s()
+        val bits = tagBitsOf(tag)
+        val prompts = framingHost["prompts"].arr()
+        eq(prompts.size, 4)
+        fun outer(rendered: String): Long {
+            val lines = rendered.split('\n')
+            return (utf8(lines.first()).size + 1 + utf8(lines.last()).size + 1).toLong()
+        }
+        for (p in prompts) {
+            val name = p["name"].s()
+            val h = p["input"]["header"]
+            eq(h["kind"], "host_result", name)
+            eq(h.obj().containsKey("session"), false, "$name: no session")
+            val rendered = framingRenderForVectors(Json.write(p["input"]), bits)
+            eq(rendered, p["rendered"].s(), name)
+            eq(utf8(rendered).size.toLong(), p["bytes"].l(), "$name: bytes")
+            // The agreed first line, from the input's own verified fields.
+            val first = framingHost["first_line"].s()
+                .replace("<task_id>", h["task_id"].s())
+                .replace("host:<host_id>", h["sender"].s())
+            eq(rendered.split('\n').first(), "[atem $tag] $first", "$name: first line")
+        }
+        // What is never rendered: a host result naming a session, a sender
+        // that isn't a host principal, and anything but another host's reply
+        // as the runtime delivers it (a context read back, another closing,
+        // a mark, a screenshot).
+        val refused = framingHost["refused"].arr()
+        eq(refused.size, 14)
+        for (r in refused) throwsCode(r["code"].s()) { framingRenderForVectors(Json.write(r["input"]), bits) }
+        // The longest first and last lines are within the worst case the
+        // size checks count, which is prompt-framing-v1.json's: the bound
+        // doesn't move.
+        val size = framingHost["size"]
+        eq(size["worst_case_lines"].l(), framing["size"]["worst_case_lines"].l(), "the worst case")
+        eq(prompts.maxOf { outer(it["rendered"].s()) }, size["longest_host_result_lines"].l(), "the longest lines")
+        eq(size["longest_host_result_lines"].l() < size["worst_case_lines"].l(), true, "within the worst case")
     }
     check("framing: the size section (typical, worst, worst with a mark, at the bound)") {
         val size = framing["size"]
@@ -1840,13 +2608,121 @@ fun main(args: Array<String>) {
         val known = requests["result_ids"].arr()
         eq(known.size, 2)
         for (c in known) eq(hostWorkResultId(c["task_id"].s()), c["result_id"].s(), c["name"].s())
-        val answers = requests["answers"].arr()
-        eq(answers.size, 3)
-        for (c in answers) {
+        val replies = requests["answers"].arr().filter {
+            it["result"]["result"]["kind"] == "reply" && it["request"]["data"]["op"] == "reply_query"
+        }
+        eq(replies.size, 9)
+        for (c in replies) {
             val reply = c["result"]["result"]["reply"]
             val ok = reply == null || reply["result_id"].s() == hostWorkResultId(c["request"]["data"]["task_id"].s())
             eq(ok, c["answers"] as Boolean, c["name"].s())
         }
+    }
+    // Every request case read as the core reads it (what sendJson seals):
+    // the owner's work_query, reply_query, work_interrupt and work_resolve
+    // name a host sender's selector task (its UUID v5, host-work-v1 §11.2,
+    // §11.5), read as strictly as a UUID v4; the other task ops keep a UUID
+    // v4. And every answers case correlated as the connection correlates a
+    // result it reads.
+    check("host work: request vectors and result correlation (§11.2, §11.5)") {
+        val cases = requests["cases"].arr()
+        for (c in cases) {
+            val text = if (c.obj().containsKey("raw")) c["raw"].s() else Json.write(c["message"])
+            eq(hostWorkRequestValid(text), c["valid"] as Boolean, c["name"].s())
+        }
+        for (name in listOf("work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task")) {
+            eq(cases.any { it["name"] == name && it["valid"] == true }, true, name)
+        }
+        eq(hostWorkRequestValid("not json"), false)
+        val answers = requests["answers"].arr()
+        eq(answers.size, 13)
+        for (c in answers) {
+            eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), c["answers"] as Boolean, c["name"].s())
+        }
+        // Read as strictly as the connection reads a record: a duplicate key
+        // (here a wrong `re` before the right one) is no result.
+        val answering = answers.first { it["answers"] == true }
+        val doubled = "{\"re\":\"99999999-9999-4999-8999-999999999999\"," + Json.write(answering["result"]).substring(1)
+        eq(hostWorkResultAnswers(Json.write(answering["request"]), doubled), false, "a duplicate key")
+    }
+
+    // The owner's reply_query of a host sender's selector task (host-work-v1
+    // §11.2; Astation's ask, #120 comment 7082465179): the request reads and
+    // its uppercase, version 3 and variant forms don't; no reply yet and a
+    // reply in each state answer it, each with the selector task's own
+    // result_id; another task's reply, the same reply to a work_query and a
+    // status to the reply_query answer nothing.
+    check("host work: the owner's reply_query of a selector task (§11.2)") {
+        fun named(list: String, name: String) =
+            requests[list].arr().firstOrNull { it["name"] == name } ?: throw AssertionError("$name missing")
+        for ((name, valid) in listOf(
+            "reply_query_selector_task" to true,
+            "reply_query_selector_task_upper_case" to false,
+            "reply_query_task_id_version_3" to false,
+            "reply_query_task_id_variant" to false,
+        )) {
+            eq(named("cases", name)["valid"], valid, name)
+            eq(hostWorkRequestValid(Json.write(named("cases", name)["message"])), valid, name)
+        }
+        val selector = named("cases", "reply_query_selector_task")["message"]["data"]["task_id"].s()
+        for ((name, state) in listOf(
+            "null_reply_answers_its_selector_task" to null,
+            "reply_publishing_answers_its_selector_task" to "publishing",
+            "reply_submitted_answers_its_selector_task" to "submitted",
+            "reply_refused_answers_its_selector_task" to "refused",
+            "reply_dropped_answers_its_selector_task" to "submitted",
+        )) {
+            val c = named("answers", name)
+            eq(c["request"]["data"]["op"], "reply_query", name)
+            eq(c["request"]["data"]["task_id"], selector, name)
+            val reply = c["result"]["result"]["reply"]
+            if (state == null) {
+                eq(reply, null, name)
+            } else {
+                eq(reply["state"], state, name)
+                eq(reply["result_id"], hostWorkResultId(selector), name)
+            }
+            eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), true, name)
+        }
+        eq(named("answers", "reply_dropped_answers_its_selector_task")["result"]["result"]["reply"]["dropped"], true)
+        for (name in listOf(
+            "another_tasks_reply_does_not_answer_a_selector_task",
+            "a_reply_does_not_answer_a_work_query",
+            "a_work_status_does_not_answer_a_reply_query",
+        )) {
+            val c = named("answers", name)
+            eq(c["request"]["data"]["task_id"], selector, name)
+            eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), false, name)
+        }
+    }
+
+    // Every reply result of the vectors (results, host-work-v1 §4 "Reply")
+    // through hostWorkResultAnswers, as the answer to the owner's reply_query
+    // of the selector task (reply_query_selector_task, whose id and host every
+    // result names): as written, a case answers exactly when it is valid and
+    // its result_id is the selector task's (reply_submitted's and
+    // reply_dropped's name no task, so they don't); moved to the selector
+    // task's result_id (each case whose own is a lowercase UUID v5: not the two
+    // about the id's form), exactly when it is valid.
+    check("host work: reply results read as the core reads them (§4, §11.2)") {
+        val request = requests["cases"].arr().first { it["name"] == "reply_query_selector_task" }["message"]
+        val derived = hostWorkResultId(request["data"]["task_id"].s())
+        val replies = requests["results"].arr().filter { it["result"]["result"]["kind"] == "reply" }
+        eq(replies.size, 15)
+        val lowercaseV5 = Regex("[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+        var moved = 0
+        for (c in replies) {
+            val valid = c["valid"] as Boolean
+            val id = c["result"]["result"]["reply"]["result_id"].s()
+            eq(hostWorkResultAnswers(Json.write(request), Json.write(c["result"])), valid && id == derived, c["name"].s())
+            if (lowercaseV5.matches(id)) {
+                val text = Json.write(c["result"]).replace("\"result_id\":\"$id\"", "\"result_id\":\"$derived\"")
+                eq(text.contains("\"result_id\":\"$derived\""), true, c["name"].s())
+                eq(hostWorkResultAnswers(Json.write(request), text), valid, "${c["name"].s()}: as the selector task's")
+                moved++
+            }
+        }
+        eq(moved, 13)
     }
 
     println("kotlin conformance: $passed passed, ${failures.size} failed")

@@ -127,6 +127,26 @@ impl Rig {
         host_seed: [u8; 32],
         sessions: Value,
     ) -> Rig {
+        Self::build_at(
+            dir,
+            log,
+            host_id,
+            host_trust_gen,
+            host_seed,
+            sessions,
+            now_at(r9log::host_now().wall_ms, 1_000),
+        )
+    }
+
+    pub fn build_at(
+        dir: tempfile::TempDir,
+        log: TestLog,
+        host_id: &str,
+        host_trust_gen: u64,
+        host_seed: [u8; 32],
+        sessions: Value,
+        now: Now,
+    ) -> Rig {
         let profile = crate::paths::ProfilePaths::in_dir(dir.path());
         let journal = dir.path().join("runtime").join("journal");
         store::private_dir(&journal).unwrap();
@@ -143,9 +163,9 @@ impl Rig {
             "clients": [],
         });
         let file_journal = FileJournal::open(&journal).unwrap();
-        let now = now_at(r9log::host_now().wall_ms, 1_000);
         let mut rt = FakeRuntime::from_json_with(setup, HostConfig::default(), file_journal);
-        rt.host.set_refuse_r8(true);
+        rt.host
+            .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
         rt.set_now(now.mono);
         let mut fences = HostFences::new(&mut rt.host);
         let opened = MembershipHost::open(&profile.pairing, &journal, 1, &now.host, &mut fences)
@@ -920,7 +940,9 @@ fn a_removal_carried_in_a_hello_fences_before_admission() {
     assert_eq!(rig.m.as_ref().unwrap().head(), client_log.head());
 }
 
-/// An r8 `hello` is refused once a device list exists (no compatibility).
+/// An r8 `hello` is refused once a device list exists (no compatibility),
+/// one that doesn't decode (here a `revision` that isn't an integer) too:
+/// `unsupported_version`, revision 9, the refusal's detail, never r8 §A's.
 #[test]
 fn an_r8_hello_is_refused_once_a_list_exists() {
     let mut rig = Rig::new();
@@ -934,23 +956,33 @@ fn an_r8_hello_is_refused_once_a_list_exists() {
     };
     let fx = rig.rt.host.connect(attach).unwrap();
     rig.rt.apply(fx);
-    let hello = json!({"type": "session", "data": {"v": 1, "op": "hello",
-        "id": "aaaaaaaa-0000-4000-8000-000000000001", "revision": 8}});
-    let fx = rig.rt.host.receive(
-        "44444444-4444-4444-8444-444444444444",
-        hello.to_string().as_bytes(),
-        rig.now.mono,
-    );
-    let sent: Vec<Value> = fx
-        .iter()
-        .filter_map(|e| match e {
-            Effect::Send { message, .. } => Some(r8::to_value(message)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!(sent[0]["data"]["code"], "unsupported_version");
-    assert_eq!(sent[0]["data"]["revision"], 9);
+    for (id, revision) in [
+        ("aaaaaaaa-0000-4000-8000-000000000001", json!(8)),
+        ("aaaaaaaa-0000-4000-8000-000000000002", json!("8")),
+    ] {
+        let hello = json!({"type": "session", "data": {"v": 1, "op": "hello",
+            "id": id, "revision": revision}});
+        let fx = rig.rt.host.receive(
+            "44444444-4444-4444-8444-444444444444",
+            hello.to_string().as_bytes(),
+            rig.now.mono,
+        );
+        let sent: Vec<Value> = fx
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Send { message, .. } => Some(r8::to_value(message)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["data"]["re"], id, "{sent:?}");
+        assert_eq!(sent[0]["data"]["code"], "unsupported_version");
+        assert_eq!(sent[0]["data"]["revision"], 9);
+        assert_eq!(
+            sent[0]["data"]["detail"],
+            crate::session_protocol::host::R8_REFUSED
+        );
+    }
     assert_eq!(rig.rt.host.welcomed_attachments(), 0);
 }
 
@@ -1119,6 +1151,39 @@ fn attachments_are_fenced_alone_and_a_principal_together() {
     assert_eq!(rig.engine.status().attachments, 1);
     assert!(rig.rt.host.control_gen("service:svc-bot") >= 2);
     assert_eq!(rig.list("phone").len(), 2);
+}
+
+/// The built-in Station closing every channel routed to a host whose
+/// account's service it suspended (the delegated host-work design III.5:
+/// `close{reason:"service_suspended"}`, R9.7a's router reasons; Atem's
+/// proposal, #120 7207832274, agreed with Astation, #120 7212501350 and
+/// 7213560895): as any router close, only that channel's attachment is
+/// fenced, with one runtime.log line naming the reason; the other channel
+/// and the host's state stay.
+#[test]
+fn a_router_close_for_a_suspended_service_fences_only_its_channel() {
+    let mut rig = Rig::new();
+    rig.link_up();
+    rig.connect("phone", phone());
+    rig.advance(1000);
+    rig.connect("bot-1", bot());
+    let lines = rig.engine.input_lines_written();
+    let gens = rig.rt.host.control_gens();
+    rig.envelope_in(&envelope::close(
+        "phone",
+        Some(envelope::reason::SERVICE_SUSPENDED),
+    ));
+    assert_eq!(rig.engine.status().attachments, 1);
+    assert_eq!(rig.list("bot-1"), vec![SID.to_string()]);
+    assert_eq!(rig.engine.input_lines_written(), lines + 1);
+    // Nothing else moved: no principal fenced.
+    assert_eq!(rig.rt.host.control_gens(), gens);
+    rig.advance(1000);
+    rig.connect("phone-2", phone());
+    assert_eq!(rig.list("phone-2").len(), 2);
+    // A plain router close names nothing (no line).
+    rig.envelope_in(&envelope::close("phone-2", Some("client_gone")));
+    assert_eq!(rig.engine.input_lines_written(), lines + 1);
 }
 
 /// A service a control record revoked (delegated host-work design I.5.5
@@ -4611,6 +4676,42 @@ fn a_station_page_that_isnt_strict_still_reaches_the_station_link() {
     rig.engine.relay_message(&deep);
     rig.engine.relay_message(twice);
     assert_eq!(rig.engine.take_station_messages(), [deep.as_str(), twice]);
+}
+
+/// host-work-v1 §11.5: the Station's mailbox messages to this host (a
+/// page that isn't strict JSON included) go to the Station link only with
+/// `host.senders` on (and `host.delegated`); off, they don't (as on main).
+/// The host's own calls never do.
+#[test]
+fn mailbox_messages_go_to_the_station_link_only_with_host_senders() {
+    let mut rig = Rig::new();
+    rig.link_up();
+    rig.engine.set_delegated_features(true, false);
+    let mailbox = [
+        r#"{"type":"relay","op":"mailbox_sync_result","objects":[]}"#,
+        r#"{"type":"relay","op":"mailbox_done_result"}"#,
+        r#"{"type":"relay","op":"mailbox_stored"}"#,
+        r#"{"type":"relay","op":"mailbox_put_refused"}"#,
+        r#"{"type":"relay","op":"mailbox_sync_refused","code":"forbidden"}"#,
+        r#"{"type":"relay","op":"mailbox_done_refused","code":"forbidden"}"#,
+        r#"{"type":"relay","op":"mailbox_sync_result","mailbox_id":"\ud800"}"#,
+    ];
+    for text in mailbox {
+        rig.engine.relay_message(text);
+    }
+    assert!(rig.engine.take_station_messages().is_empty());
+    rig.engine.set_senders_feature(true);
+    for text in mailbox {
+        rig.engine.relay_message(text);
+    }
+    for text in [
+        r#"{"type":"relay","op":"mailbox_sync","after":0}"#,
+        r#"{"type":"relay","op":"mailbox_done","position":1}"#,
+        r#"{"type":"relay","op":"mailbox_put"}"#,
+    ] {
+        rig.engine.relay_message(text);
+    }
+    assert_eq!(rig.engine.take_station_messages(), mailbox);
 }
 
 /// Ruling T33c, N1: with `host.delegated` off (as on main, and in every

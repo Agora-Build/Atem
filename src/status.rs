@@ -41,12 +41,31 @@ const OLDER_RUNTIME_NOTE: &str = " (started by another atem build, and Atem's ru
 /// Authorization, relay and local agents without a running runtime.
 pub const NO_RUNTIME: &str = "no runtime running";
 
+/// The Authorization line of a host with no device list pinned (session-v1
+/// "No r8 admission").
+const NO_PIN_LINE: &str = "not authorized (no device list pinned; Atem serves remote sessions only over r9: run atem pair verify)";
+/// The Authorization line of a host whose device list failed to open: the
+/// `Device list:` line says why. No missing pin: the runtime's refusal names
+/// a device list, and `atem pair verify` never verifies over one.
+const LIST_FAILED_LINE: &str = "not authorized (the device list failed to open; see Device list)";
+
 /// `atem pair verify` on a device the Astation revoked.
 pub fn revoked_message(astation_id: &str) -> String {
     format!(
         "This device was revoked by Astation {astation_id}. Run atem unpair, then atem pair, to set it up again."
     )
 }
+
+/// After the block on a verified pairing with no device list pinned, its
+/// keys unlocked (`verification::rerun_keys`).
+pub const PIN_LIST_HINT: &str =
+    "Run `atem pair verify` to pin a device list (needed for remote sessions over r9).";
+/// The same while its sealed keys are locked: the rerun needs them first.
+pub const PIN_LIST_UNLOCK_HINT: &str = "Run `atem cred unlock`, then `atem pair verify`, to pin a device list (needed for remote sessions over r9).";
+/// `atem pair verify` on a verified pairing with no device list, on a host
+/// that froze on a device list before (`frozen_genesis`, kept by `atem
+/// unpair`): the ceremony would refuse that list only after Touch ID.
+pub const FROZEN_RERUN: &str = "This host froze on a device list before, so verifying again can't pin one here: pair from a new device list, or remove pairing/frozen_genesis and runtime/journal/frozen_genesis in Atem's config directory (~/.config/atem by default) to forget every frozen device list.";
 
 /// `atem pair verify` when the paired Astation already verified this device.
 pub fn already_verified_message(safety_code: &str) -> String {
@@ -90,6 +109,11 @@ pub struct StatusReport {
     /// The runtime's delegated tasks (`Delegated:`, host-work-v1 §11.6 "On
     /// the host"): only while something is delegated.
     pub delegated: Option<Line>,
+    /// Host senders' encryption key (`Host key:`, host-work-v1 §11.5; the
+    /// debug-only hook's `host.senders`): from the key file, the current
+    /// key's id, a pending one and the previous one with its deadline on
+    /// the delegated clock. Only while the file exists.
+    pub host_key: Option<Line>,
     /// Printed after the block (e.g. the reset steps for broken key files).
     pub notes: Vec<String>,
 }
@@ -327,6 +351,25 @@ pub fn gather_with(src: &Sources, agent: Option<&dyn CredAgentApi>) -> StatusRep
     gather_full(src, agent.as_ref(), &Look::NotRunning)
 }
 
+/// Whether this profile has a device list, in any state: any device-list
+/// file (`membership::passive_status`'s test, so a frozen, held or damaged
+/// list, or list files without the list, count). Read only.
+fn has_device_list(src: &Sources) -> bool {
+    crate::session_protocol::membership::has_device_list_files(&src.paths.pairing)
+}
+
+/// Whether this host froze on a device list before: `frozen_genesis` or
+/// its mirror exists (in any state). Read only.
+fn frozen_genesis_present(src: &Sources) -> bool {
+    let pairing = &src.paths.pairing;
+    [
+        pairing.frozen_genesis.clone(),
+        crate::session_protocol::membership::frozen_genesis_mirror(pairing),
+    ]
+    .iter()
+    .any(|path| path.symlink_metadata().is_ok())
+}
+
 /// The status from `src`, with what the running cred agent answered (if
 /// one runs) and what a passive look at the runtime found.
 pub fn gather_full(
@@ -339,7 +382,8 @@ pub fn gather_full(
     let runtime_differs = matches!(runtime, Look::Running { welcome, .. }
         if welcome.build != crate::memory::cred_agent::build_id());
     let (credentials, mut notes) = credentials_line(&src.paths.cred, agent, runtime_differs);
-    let (authorization, relay, local_agents) = runtime_lines(runtime, local_hhmm);
+    let unlocked = matches!(agent, Some(Ok(status)) if status.unlocked);
+    let (authorization, relay, local_agents) = runtime_lines(runtime);
     let device_list = match runtime {
         Look::Running { .. } => device_list_line(runtime, local_datetime),
         // No runtime: what the files say (read only).
@@ -371,6 +415,27 @@ pub fn gather_full(
     if paired.as_ref().is_some_and(|p| p.relay_only) && !connected {
         notes.push(RELAY_ONLY_NOTE.into());
     }
+    // Verified before device lists were pinned: `atem pair verify` pins one,
+    // with what it needs first, the rerun's own rule (`rerun_keys`). The
+    // reset's steps (`atem unpair`, then `atem pair`) pin one too.
+    let unpinned = paired.as_ref().is_some_and(|p| {
+        bound(src, &p.astation_id)
+            && matches!(
+                verification(&src.paths.cred, &p.astation_id),
+                Verification::Verified { .. }
+            )
+    }) && !has_device_list(src)
+        && !frozen_genesis_present(src);
+    if unpinned {
+        use crate::memory::verification::{RerunKeys, rerun_keys};
+        let reset = crate::memory::cred_agent::RESET;
+        match rerun_keys(&src.paths.cred, unlocked) {
+            RerunKeys::Ready => notes.push(PIN_LIST_HINT.into()),
+            RerunKeys::Unlock => notes.push(PIN_LIST_UNLOCK_HINT.into()),
+            RerunKeys::Reset(_) if notes.iter().any(|n| n == reset) => {}
+            RerunKeys::Reset(_) => notes.push(reset.into()),
+        }
+    }
     StatusReport {
         account: account_line(src, crate::credentials::now_secs()),
         pairing: pairing_line,
@@ -383,6 +448,11 @@ pub fn gather_full(
         clock,
         feeds,
         delegated,
+        host_key: crate::session_protocol::r9::host_enc::status_text(
+            &src.paths.pairing,
+            crate::runtime::host_clock::status_reading,
+        )
+        .map(Line::new),
         notes,
     }
 }
@@ -483,16 +553,6 @@ pub fn gather(src: &Sources) -> StatusReport {
     gather_full(src, agent.as_ref(), &runtime)
 }
 
-/// `HH:MM` of the Unix ms `at` in the local time zone.
-fn local_hhmm(at: u64) -> String {
-    let t = (at / 1000) as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
-        return "?".into();
-    }
-    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
-}
-
 /// A Unix ms time as local `YYYY-MM-DD HH:MM`.
 pub(crate) fn local_datetime(at: u64) -> String {
     let t = (at / 1000) as libc::time_t;
@@ -510,19 +570,24 @@ pub(crate) fn local_datetime(at: u64) -> String {
     )
 }
 
-/// What is left of an authorization: `23 h left`, `5 min left`.
-fn time_left(ms: u64) -> String {
-    let minutes = ms / 60_000;
-    if minutes >= 60 {
-        format!("{} h left", minutes / 60)
-    } else {
-        format!("{minutes} min left")
-    }
+/// Whether a device list is pinned, as `HostBridge::list_pinned` says (a list
+/// that is there and opened: `open`, `held`, `frozen` or `paused`; `failed`
+/// and no `device_list` at all are not). A reply from a runtime of an older
+/// build has no `list_pinned` (it reads as false), so the same reply's
+/// `device_list` decides too: otherwise right after an upgrade this line
+/// would say "no device list pinned" beside a `Device list:` line that shows
+/// one.
+fn list_is_pinned(status: &crate::runtime::protocol::RuntimeStatus) -> bool {
+    status.list_pinned
+        || status
+            .device_list
+            .as_ref()
+            .is_some_and(|list| list.state != "failed")
 }
 
 /// The Authorization, Relay and Local agents lines from a passive look at
-/// the runtime (`hhmm` formats a Unix ms time of day).
-pub fn runtime_lines(look: &Look, hhmm: impl Fn(u64) -> String) -> (Line, Line, Line) {
+/// the runtime.
+pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
     use crate::runtime::protocol::Transport;
     let status = match look {
         Look::NotRunning => {
@@ -569,42 +634,43 @@ pub fn runtime_lines(look: &Look, hhmm: impl Fn(u64) -> String) -> (Line, Line, 
         "r9 routed (no Astation)".into()
     } else if !status.astation {
         "not authorized (Astation not connected)".into()
-    } else if !status.attachment {
-        "not authorized (the Astation link isn't a verified pairing; run atem pair verify)".into()
-    } else if let Some(welcomed) = &status.welcomed {
-        format!(
-            "authorized (r{}, since {}, {})",
-            welcomed.revision,
-            hhmm(welcomed.at_ms),
-            time_left(welcomed.ms_left)
-        )
-    } else if let Some(refused) = &status.refused {
-        match refused.revision {
-            Some(revision) => format!(
-                "refused (Astation sent revision {revision}; needs r{})",
-                refused.needs
-            ),
-            None => format!(
-                "refused (Astation sent no revision; needs r{})",
-                refused.needs
-            ),
-        }
+    } else if status
+        .device_list
+        .as_ref()
+        .is_some_and(|list| list.state == "failed")
+    {
+        LIST_FAILED_LINE.into()
+    } else if !list_is_pinned(status) {
+        NO_PIN_LINE.into()
     } else {
-        "not authorized (Astation connected but no session hello yet)".into()
+        "r9 only (each client's channel is authorized by the device list)".into()
+    };
+    // The Station's suspension of this host's service (the delegated
+    // host-work design III.5), as the runtime shows it.
+    let suspended = status.suspended.as_deref();
+    let note = |parts: &[Option<&str>]| {
+        let parts: Vec<&str> = parts.iter().flatten().copied().collect();
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", parts.join("; "))
+        }
     };
     let relay = match (status.astation || status.reauthenticating, status.transport) {
-        (false, Some(Transport::Relay)) if status.routed => match &status.relay {
-            Some(label) => format!("routed via relay ({label}; no Astation)"),
-            None => "routed via relay (no Astation)".into(),
-        },
-        (true, Some(Transport::Relay)) => match &status.relay {
-            Some(label) => format!("connected via relay ({label})"),
-            None => "connected via relay".into(),
-        },
-        (true, Some(Transport::Local)) => "connected locally".into(),
-        (true, None) => "connected".into(),
-        (false, _) if status.retrying => "not connected (retrying)".into(),
-        (false, _) => "not connected".into(),
+        (false, Some(Transport::Relay)) if status.routed => format!(
+            "routed via relay{}",
+            note(&[status.relay.as_deref(), Some("no Astation"), suspended])
+        ),
+        (true, Some(Transport::Relay)) => format!(
+            "connected via relay{}",
+            note(&[status.relay.as_deref(), suspended])
+        ),
+        (true, Some(Transport::Local)) => format!("connected locally{}", note(&[suspended])),
+        (true, None) => format!("connected{}", note(&[suspended])),
+        (false, _) if status.retrying => {
+            format!("not connected{}", note(&[suspended, Some("retrying")]))
+        }
+        (false, _) => format!("not connected{}", note(&[suspended])),
     };
     (
         Line::new(authorization),
@@ -665,6 +731,9 @@ pub fn render(report: &StatusReport) -> String {
     if let Some(line) = &report.delegated {
         out.push_str(&format!("{:<16}{}\n", "Delegated:", line.value));
     }
+    if let Some(line) = &report.host_key {
+        out.push_str(&format!("{:<16}{}\n", "Host key:", line.value));
+    }
     for note in &report.notes {
         out.push_str(note);
         out.push('\n');
@@ -692,24 +761,42 @@ pub fn already_paired(src: &Sources) -> Option<String> {
 pub enum VerifyStart {
     /// Nothing to do: print this.
     AlreadyVerified(String),
-    /// Run the verification with this Astation.
-    Verify(String),
+    /// Run the verification with this Astation; `rerun`: a device already
+    /// verified verifies again to pin a device list (warned and confirmed
+    /// first, `pair_verify::RERUN_NOTE`).
+    Verify { astation_id: String, rerun: bool },
 }
 
 /// `atem pair verify`'s offline checks: an existing pairing, not revoked,
-/// not already verified with the paired Astation.
+/// not already verified with the paired Astation, unless that verification
+/// pinned no device list (it was made before lists were pinned): then it
+/// verifies again, and the ceremony pins one (owner decision 2026-11-08,
+/// #128), except on a host that froze on a list before (`FROZEN_RERUN`).
+/// A list that exists in any state is never verified over.
 pub fn verify_start(src: &Sources) -> Result<VerifyStart> {
     let pairing = pairing(src)
         .filter(|pairing| bound(src, &pairing.astation_id))
         .ok_or_else(|| anyhow!(NOT_PAIRED))?;
     let astation_id = pairing.astation_id;
     match verification(&src.paths.cred, &astation_id) {
+        Verification::Verified { .. } if !has_device_list(src) => {
+            if frozen_genesis_present(src) {
+                return Err(anyhow!(FROZEN_RERUN));
+            }
+            Ok(VerifyStart::Verify {
+                astation_id,
+                rerun: true,
+            })
+        }
         Verification::Verified { safety_code } => Ok(VerifyStart::AlreadyVerified(
             already_verified_message(&safety_code),
         )),
         Verification::Revoked { by } => Err(anyhow!(revoked_message(&by))),
         Verification::Unknown(error) => Err(anyhow!(error)),
-        Verification::NotVerified => Ok(VerifyStart::Verify(astation_id)),
+        Verification::NotVerified => Ok(VerifyStart::Verify {
+            astation_id,
+            rerun: false,
+        }),
     }
 }
 
@@ -869,6 +956,7 @@ pub(crate) mod tests {
             clock: None,
             feeds: None,
             delegated: None,
+            host_key: None,
             notes: Vec::new(),
         };
         assert!(render(&report).contains("\nDevice list:    held ("));
@@ -1012,13 +1100,16 @@ pub(crate) mod tests {
             pairing: Line::new("paired (astation-1)"),
             verification: Line::new("verified (safety code MN3H-A74N-FJE4)"),
             credentials: Line::new("locked"),
-            authorization: Line::new("authorized (r8, since 18:25, 23 h left)"),
+            authorization: Line::new(
+                "r9 only (each client's channel is authorized by the device list)",
+            ),
             relay: Line::new("connected locally"),
             local_agents: Line::new("2 running (claude ready, codex ready)"),
             device_list: None,
             clock: None,
             feeds: None,
             delegated: None,
+            host_key: None,
             notes: Vec::new(),
         };
         assert_eq!(
@@ -1027,7 +1118,7 @@ pub(crate) mod tests {
              Pairing:        paired (astation-1)\n\
              Verification:   verified (safety code MN3H-A74N-FJE4)\n\
              Credentials:    locked\n\
-             Authorization:  authorized (r8, since 18:25, 23 h left)\n\
+             Authorization:  r9 only (each client's channel is authorized by the device list)\n\
              Relay:          connected locally\n\
              Local agents:   2 running (claude ready, codex ready)\n"
         );
@@ -1229,6 +1320,46 @@ pub(crate) mod tests {
         }
     }
 
+    /// `Host key:` (host senders' encryption key and its routine rotation,
+    /// host-work-v1 §11.5): read from the key file the debug-only hook
+    /// made, the current key's id, a pending one and the previous one with
+    /// its deadline; no line without a key file, and only the line is
+    /// added.
+    #[test]
+    fn the_host_key_line_reads_the_key_file() {
+        use atem_client::encoding::b64u;
+        let dir = tempfile::tempdir().unwrap();
+        let quiet = report(dir.path());
+        assert_eq!(quiet.host_key, None);
+        assert!(!render(&quiet).contains("Host key"));
+        let src = Sources::in_dir(dir.path());
+        let secret = [7u8; 32];
+        let public =
+            *x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret)).as_bytes();
+        let kid = atem_client::keys::enc_kid(
+            &atem_client::PublicKey::new(atem_client::Alg::X25519, &public).unwrap(),
+        )
+        .unwrap();
+        crate::paths::write_test_file(
+            &src.paths.pairing.host_enc_key,
+            serde_json::json!({"v": 1, "host_trust_gen": 1, "secret": b64u(&secret),
+                "pub": b64u(&public)})
+            .to_string(),
+        );
+        let text = format!("enc_kid {kid} (current)");
+        let got = report(dir.path());
+        assert_eq!(got.host_key, Some(Line::new(text.clone())));
+        let rendered = render(&got);
+        assert!(
+            rendered.ends_with(&format!("\nHost key:       {text}\n")),
+            "{rendered}"
+        );
+        assert_eq!(
+            rendered.replace(&format!("Host key:       {text}\n"), ""),
+            render(&quiet)
+        );
+    }
+
     #[test]
     fn paired_and_verified_shows_the_safety_code_and_lock_state() {
         let dir = tempfile::tempdir().unwrap();
@@ -1407,21 +1538,168 @@ pub(crate) mod tests {
         assert_eq!(error.to_string(), "Not paired. Run atem pair first.");
     }
 
+    /// A device list pinned for this host (`membership.json`, the host
+    /// channel key and the applied head), as a verification leaves it.
+    pub(crate) fn pin_list(dir: &Path) {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::membership::{HostPin, MembershipHost};
+        let mut log = TestLog::genesis("acct-s", &secret("s astation"));
+        log.add_host("host-s", 1, &secret("s host"));
+        let journal = crate::runtime::state_dir(dir).join("journal");
+        crate::session_protocol::membership::store::private_dir(&journal).unwrap();
+        let pin = HostPin {
+            host_id: "host-s".into(),
+            host_trust_gen: 1,
+        };
+        let pairing = ProfilePaths::in_dir(dir).pairing;
+        MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("s host")).unwrap();
+    }
+
     #[test]
     fn pair_verify_does_nothing_when_already_verified() {
         let dir = tempfile::tempdir().unwrap();
         write_paired(dir.path(), ASTATION, later());
         write_trust(dir.path(), Some(ASTATION), None);
+        pin_list(dir.path());
         assert_eq!(
             verify_start(&Sources::in_dir(dir.path())).unwrap(),
             VerifyStart::AlreadyVerified("Already verified (safety code MN3H-A74N-FJE4).".into())
         );
     }
 
+    /// Owner decision 2026-11-08 (#128): a pairing verified before device
+    /// lists were pinned (no device-list file at all) verifies again (a
+    /// rerun), so the ceremony pins one.
+    #[test]
+    fn pair_verify_verifies_again_to_pin_a_device_list() {
+        let dir = tempfile::tempdir().unwrap();
+        write_paired(dir.path(), ASTATION, later());
+        write_trust(dir.path(), Some(ASTATION), None);
+        let src = Sources::in_dir(dir.path());
+        assert_eq!(
+            verify_start(&src).unwrap(),
+            VerifyStart::Verify {
+                astation_id: ASTATION.into(),
+                rerun: true,
+            }
+        );
+        // Read only: nothing is written to decide.
+        let before = snapshot(dir.path());
+        verify_start(&src).unwrap();
+        assert_eq!(snapshot(dir.path()), before);
+    }
+
+    /// A host that froze on a device list before (`frozen_genesis`, or its
+    /// mirror in the journal's directory, which `atem unpair` keeps) can't
+    /// pin this account's list again: the rerun is refused offline with
+    /// the frozen-list guidance (never after Touch ID), and `atem status`
+    /// gives no hint.
+    #[test]
+    fn a_frozen_genesis_refuses_the_rerun_offline_and_gives_no_hint() {
+        for mirror in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            write_paired(dir.path(), ASTATION, later());
+            write_trust(dir.path(), Some(ASTATION), None);
+            let pairing = ProfilePaths::in_dir(dir.path()).pairing;
+            let frozen = if mirror {
+                crate::session_protocol::membership::frozen_genesis_mirror(&pairing)
+            } else {
+                pairing.frozen_genesis.clone()
+            };
+            std::fs::create_dir_all(frozen.parent().unwrap()).unwrap();
+            std::fs::write(&frozen, format!(r#"{{"genesis":["{}"]}}"#, "ab".repeat(32))).unwrap();
+            let src = Sources::in_dir(dir.path());
+            let error = verify_start(&src).unwrap_err();
+            assert_eq!(error.to_string(), FROZEN_RERUN, "mirror {mirror}");
+            assert!(
+                FROZEN_RERUN.contains("pair from a new device list")
+                    && FROZEN_RERUN.contains(
+                        "remove pairing/frozen_genesis and runtime/journal/frozen_genesis"
+                    ),
+                "{FROZEN_RERUN}"
+            );
+            let shown = gather_with(&src, Some(&StubAgent::new(true)));
+            assert!(
+                !shown.notes.iter().any(|n| n.contains("atem pair verify")),
+                "mirror {mirror}: {:?}",
+                shown.notes
+            );
+            // A first verification isn't refused for it (its ceremony
+            // checks the account's genesis against the list).
+            write_trust(dir.path(), Some("astation-9"), None);
+            assert!(matches!(
+                verify_start(&src).unwrap(),
+                VerifyStart::Verify { rerun: false, .. }
+            ));
+        }
+    }
+
+    /// A device list that exists in any state is never verified over: a
+    /// frozen, held or damaged list, or list files without the list (one in
+    /// the journal's directory too), keep `Already verified`.
+    #[test]
+    fn a_device_list_in_any_state_is_not_verified_over() {
+        // Each case's profile change.
+        type Make = fn(&Path);
+        let cases: [(&str, Make); 5] = [
+            ("frozen", |dir| {
+                pin_list(dir);
+                std::fs::write(ProfilePaths::in_dir(dir).pairing.freeze, b"{}").unwrap();
+            }),
+            ("held", |dir| {
+                pin_list(dir);
+                std::fs::write(ProfilePaths::in_dir(dir).pairing.fault, b"{}").unwrap();
+            }),
+            ("unreadable", |dir| {
+                crate::paths::write_test_file(
+                    &ProfilePaths::in_dir(dir).pairing.membership,
+                    b"{not json",
+                );
+            }),
+            ("a key without its list", |dir| {
+                crate::paths::write_test_file(
+                    &ProfilePaths::in_dir(dir).pairing.host_channel_key,
+                    b"{}",
+                );
+            }),
+            ("a fault mirror without its list", |dir| {
+                let journal = crate::runtime::state_dir(dir).join("journal");
+                std::fs::create_dir_all(&journal).unwrap();
+                std::fs::write(journal.join("membership_fault"), b"{}").unwrap();
+            }),
+        ];
+        for (case, make) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            write_paired(dir.path(), ASTATION, later());
+            write_trust(dir.path(), Some(ASTATION), None);
+            make(dir.path());
+            let src = Sources::in_dir(dir.path());
+            assert!(
+                crate::session_protocol::membership::passive_status(&src.paths.pairing).is_some(),
+                "{case}: a device list as `atem status` reads it"
+            );
+            assert_eq!(
+                verify_start(&src).unwrap(),
+                VerifyStart::AlreadyVerified(
+                    "Already verified (safety code MN3H-A74N-FJE4).".into()
+                ),
+                "{case}"
+            );
+            assert!(
+                !report(dir.path())
+                    .notes
+                    .iter()
+                    .any(|n| n.contains("to pin a device list")),
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn pair_verify_refuses_a_revoked_device() {
         let dir = tempfile::tempdir().unwrap();
         write_paired(dir.path(), ASTATION, later());
+        // Revoked wins over its pin, device list or none.
         write_trust(dir.path(), Some(ASTATION), Some(ASTATION));
         let error = verify_start(&Sources::in_dir(dir.path())).unwrap_err();
         assert_eq!(
@@ -1434,12 +1712,16 @@ pub(crate) mod tests {
     fn pair_verify_verifies_the_paired_astation() {
         let dir = tempfile::tempdir().unwrap();
         write_paired(dir.path(), ASTATION, later());
-        // Verified with another Astation only.
+        // Verified with another Astation only: a first verification (no
+        // note), with or without a device list.
         write_trust(dir.path(), Some("astation-9"), None);
-        assert_eq!(
-            verify_start(&Sources::in_dir(dir.path())).unwrap(),
-            VerifyStart::Verify(ASTATION.into())
-        );
+        let first = VerifyStart::Verify {
+            astation_id: ASTATION.into(),
+            rerun: false,
+        };
+        assert_eq!(verify_start(&Sources::in_dir(dir.path())).unwrap(), first);
+        pin_list(dir.path());
+        assert_eq!(verify_start(&Sources::in_dir(dir.path())).unwrap(), first);
     }
 
     #[test]
@@ -1478,6 +1760,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_paired(dir.path(), ASTATION, later());
         write_trust(dir.path(), Some(ASTATION), Some("astation-9"));
+        pin_list(dir.path());
         let src = Sources::in_dir(dir.path());
         assert_eq!(
             report(dir.path()).verification.value,
@@ -1507,12 +1790,113 @@ pub(crate) mod tests {
         );
     }
 
+    /// A verified pairing with no device list (verified before lists were
+    /// pinned) is told how to pin one, after the block; a pinned list, an
+    /// unverified or revoked pairing, or key files that need the reset
+    /// (whose steps pin one too) get no such hint.
+    #[test]
+    fn a_verified_pairing_without_a_device_list_is_told_to_pin_one() {
+        assert_eq!(
+            PIN_LIST_HINT,
+            "Run `atem pair verify` to pin a device list (needed for remote sessions over r9)."
+        );
+        assert_eq!(
+            PIN_LIST_UNLOCK_HINT,
+            "Run `atem cred unlock`, then `atem pair verify`, to pin a device list (needed for remote sessions over r9)."
+        );
+        let dir = tempfile::tempdir().unwrap();
+        write_paired(dir.path(), ASTATION, later());
+        write_trust(dir.path(), Some(ASTATION), None);
+        write_device_keys(dir.path());
+        write_unlock_auth_key(dir.path());
+        let src = Sources::in_dir(dir.path());
+        // Locked (or no agent running): what the rerun needs first.
+        let locked = gather_with(&src, Some(&StubAgent::new(false)));
+        assert_eq!(locked.notes, vec![PIN_LIST_UNLOCK_HINT.to_string()]);
+        assert_eq!(report(dir.path()).notes, locked.notes);
+        let shown = gather_with(&src, Some(&StubAgent::new(true)));
+        assert_eq!(shown.notes, vec![PIN_LIST_HINT.to_string()]);
+        let text = render(&shown);
+        assert!(
+            text.ends_with(&format!(
+                "Local agents:   no runtime running\n{PIN_LIST_HINT}\n"
+            )),
+            "{text}"
+        );
+        // Pinned: nothing to say.
+        pin_list(dir.path());
+        assert!(
+            gather_with(&src, Some(&StubAgent::new(true)))
+                .notes
+                .is_empty()
+        );
+
+        // Not verified, or revoked: no hint.
+        for (verified, revoked) in [(None, None), (Some(ASTATION), Some(ASTATION))] {
+            let dir = tempfile::tempdir().unwrap();
+            write_paired(dir.path(), ASTATION, later());
+            write_trust(dir.path(), verified, revoked);
+            write_device_keys(dir.path());
+            let notes = report(dir.path()).notes;
+            assert!(
+                !notes.iter().any(|n| n.contains("to pin a device list")),
+                "{notes:?}"
+            );
+        }
+        // Where the rerun refuses with the reset (`rerun_keys`), the
+        // reset steps only, once, whatever the agent says: broken key
+        // files, none on disk (no home recorded either, as an old store),
+        // or an unlocked agent with no key files or unlock-auth key.
+        let reset = vec![crate::memory::cred_agent::RESET.to_string()];
+        let dir = tempfile::tempdir().unwrap();
+        write_paired(dir.path(), ASTATION, later());
+        write_trust(dir.path(), Some(ASTATION), None);
+        let src = Sources::in_dir(dir.path());
+        assert_eq!(report(dir.path()).notes, reset, "no key files");
+        assert_eq!(
+            gather_with(&src, Some(&StubAgent::new(true))).notes,
+            reset,
+            "unlocked, no key files"
+        );
+        forget_home(dir.path());
+        assert_eq!(report(dir.path()).notes, reset, "no home, no key files");
+        let dir = tempfile::tempdir().unwrap();
+        write_paired(dir.path(), ASTATION, later());
+        write_trust(dir.path(), Some(ASTATION), None);
+        write_device_keys(dir.path());
+        let src = Sources::in_dir(dir.path());
+        assert_eq!(
+            gather_with(&src, Some(&StubAgent::new(true))).notes,
+            reset,
+            "unlocked, no unlock-auth key"
+        );
+    }
+
+    /// `unlock_auth_key` on disk, as a verification leaves it.
+    fn write_unlock_auth_key(dir: &Path) {
+        let paths = crate::paths::CredPaths::in_dir(dir);
+        crate::memory::device_keys::DeviceKeys::generate()
+            .unlock_auth_key()
+            .save_to(&paths.unlock_auth_key)
+            .unwrap();
+    }
+
+    /// `cred/state.json` with no home recorded (a store from before homes).
+    fn forget_home(dir: &Path) {
+        let path = crate::paths::CredPaths::in_dir(dir).trust;
+        let mut trust: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        trust.as_object_mut().unwrap().remove("home_astation");
+        crate::paths::write_test_file(&path, trust.to_string());
+    }
+
     #[test]
     fn the_running_agent_adds_what_to_do() {
         let dir = tempfile::tempdir().unwrap();
         write_paired(dir.path(), ASTATION, later());
         write_trust(dir.path(), Some(ASTATION), None);
         write_device_keys(dir.path());
+        pin_list(dir.path());
         let src = Sources::in_dir(dir.path());
         let older = StubAgent {
             build: "other".into(),
@@ -1560,9 +1944,7 @@ pub(crate) mod tests {
     // ── The runtime's lines ──
 
     use crate::runtime::client::{Locator, Welcome, look};
-    use crate::runtime::protocol::{
-        Refusal, RuntimeMsg, RuntimeStatus, SessionSummary, Transport, Welcomed,
-    };
+    use crate::runtime::protocol::{RuntimeMsg, RuntimeStatus, SessionSummary, Transport};
 
     fn welcome(build: &str) -> Welcome {
         Welcome {
@@ -1602,9 +1984,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The three lines' values for `look`, with times shown as `@<ms>`.
+    /// The three lines' values for `look`.
     fn lines(look: &Look) -> [String; 3] {
-        let (a, r, l) = runtime_lines(look, |ms| format!("@{ms}"));
+        let (a, r, l) = runtime_lines(look);
         [a.value, r.value, l.value]
     }
 
@@ -1614,19 +1996,17 @@ pub(crate) mod tests {
             transport: Some(transport),
             relay: (transport == Transport::Relay)
                 .then(|| "station.agora.build as Genie-dc1649f-956631ec".into()),
-            attachment: true,
             ..Default::default()
         }
     }
 
+    const NO_PIN: &str = "not authorized (no device list pinned; Atem serves remote sessions only over r9: run atem pair verify)";
+    const PINNED: &str = "r9 only (each client's channel is authorized by the device list)";
+    const LIST_FAILED: &str = "not authorized (the device list failed to open; see Device list)";
+
     #[test]
-    fn a_welcomed_link_is_authorized_with_its_revision_time_and_what_is_left() {
+    fn an_unpinned_host_says_r9_only_and_how_to_pin() {
         let status = RuntimeStatus {
-            welcomed: Some(Welcomed {
-                revision: 8,
-                at_ms: 1_000,
-                ms_left: 23 * 3_600_000 + 59 * 60_000,
-            }),
             sessions: vec![
                 session("claude", "running", "ready"),
                 session("codex", "running", "working"),
@@ -1637,55 +2017,111 @@ pub(crate) mod tests {
         assert_eq!(
             lines(&running(status)),
             [
-                "authorized (r8, since @1000, 23 h left)",
+                NO_PIN,
                 "connected via relay (station.agora.build as Genie-dc1649f-956631ec)",
                 "2 running (claude ready, codex working); 1 exited",
             ]
         );
+        assert_eq!(lines(&running(connected(Transport::Local)))[0], NO_PIN);
+    }
+
+    #[test]
+    fn a_pinned_host_says_its_clients_are_authorized_by_the_list() {
         let status = RuntimeStatus {
-            welcomed: Some(Welcomed {
-                revision: 8,
-                at_ms: 5,
-                ms_left: 5 * 60_000,
-            }),
+            list_pinned: true,
             ..connected(Transport::Local)
         };
         let [authorization, relay, agents] = lines(&running(status));
-        assert_eq!(authorization, "authorized (r8, since @5, 5 min left)");
+        assert_eq!(authorization, PINNED);
         assert_eq!(relay, "connected locally");
         assert_eq!(agents, "none running");
     }
 
+    /// A reply from an older runtime has no `list_pinned`: its `device_list`
+    /// decides, as `HostBridge::list_pinned` would.
     #[test]
-    fn a_connected_link_without_a_welcome_says_why() {
-        let [authorization, ..] = lines(&running(connected(Transport::Local)));
-        assert_eq!(
-            authorization,
-            "not authorized (Astation connected but no session hello yet)"
-        );
-        // The last refused hello, by revision.
-        let refused = |revision| RuntimeStatus {
-            refused: Some(Refusal {
-                revision,
-                needs: 8,
-                at_ms: 1,
+    fn an_older_runtimes_reply_still_shows_a_pinned_list_as_r9_only() {
+        use crate::runtime::protocol::DeviceListStatus;
+        let with = |state: &str| RuntimeStatus {
+            device_list: Some(DeviceListStatus {
+                state: state.into(),
+                ..Default::default()
             }),
             ..connected(Transport::Local)
         };
-        assert_eq!(
-            lines(&running(refused(Some(7))))[0],
-            "refused (Astation sent revision 7; needs r8)"
-        );
-        assert_eq!(
-            lines(&running(refused(None)))[0],
-            "refused (Astation sent no revision; needs r8)"
-        );
-        // A link that isn't a verified pairing gets no attachment.
-        let unverified = RuntimeStatus {
-            attachment: false,
-            ..connected(Transport::Local)
+        for state in ["open", "held", "frozen", "paused"] {
+            assert_eq!(lines(&running(with(state)))[0], PINNED, "{state}");
+        }
+        assert_eq!(lines(&running(with("failed")))[0], LIST_FAILED);
+        assert_eq!(lines(&running(connected(Transport::Local)))[0], NO_PIN);
+    }
+
+    /// A device list that failed to open is no missing pin: the runtime
+    /// refuses an r8 `hello` naming a device list, and `atem pair verify`
+    /// doesn't verify over one, so the line points to `Device list:`
+    /// instead (this build's reply: not pinned, the list `failed`). The
+    /// earlier lines keep their precedence over it.
+    #[test]
+    fn a_list_that_failed_to_open_points_to_the_device_list_line() {
+        use crate::runtime::protocol::DeviceListStatus;
+        let failed = |status: RuntimeStatus| RuntimeStatus {
+            list_pinned: false,
+            device_list: Some(DeviceListStatus {
+                state: "failed".into(),
+                text: "failed (unreadable); remote access is off".into(),
+                ..Default::default()
+            }),
+            ..status
         };
-        assert!(lines(&running(unverified))[0].contains("isn't a verified pairing"));
+        for transport in [Transport::Local, Transport::Relay] {
+            assert_eq!(
+                lines(&running(failed(connected(transport))))[0],
+                LIST_FAILED
+            );
+        }
+        let offline = failed(RuntimeStatus::default());
+        assert_eq!(
+            lines(&running(offline))[0],
+            "not authorized (Astation not connected)"
+        );
+        let halted = failed(RuntimeStatus {
+            journal_halted: true,
+            ..connected(Transport::Local)
+        });
+        assert_eq!(
+            lines(&running(halted))[0],
+            "paused (journal halted; run atem runtime restart)"
+        );
+    }
+
+    /// The earlier lines keep their precedence over the pin text.
+    #[test]
+    fn the_earlier_authorization_lines_keep_their_precedence() {
+        let pinned = |status: RuntimeStatus| RuntimeStatus {
+            list_pinned: true,
+            ..status
+        };
+        let halted = pinned(RuntimeStatus {
+            journal_halted: true,
+            ..connected(Transport::Local)
+        });
+        assert_eq!(
+            lines(&running(halted))[0],
+            "paused (journal halted; run atem runtime restart)"
+        );
+        let down = pinned(RuntimeStatus::default());
+        assert_eq!(
+            lines(&running(down))[0],
+            "not authorized (Astation not connected)"
+        );
+        let reauth = pinned(RuntimeStatus {
+            reauthenticating: true,
+            ..connected(Transport::Local)
+        });
+        assert_eq!(
+            lines(&running(reauth))[0],
+            "not authorized (Astation is authenticating the link again)"
+        );
     }
 
     /// §R9.7b: a relay link routed for r9 only, no Astation.
@@ -1693,7 +2129,6 @@ pub(crate) mod tests {
     fn a_routed_link_says_so() {
         let routed = RuntimeStatus {
             astation: false,
-            attachment: false,
             routed: true,
             ..connected(Transport::Relay)
         };
@@ -1703,6 +2138,63 @@ pub(crate) mod tests {
                 "r9 routed (no Astation)",
                 "routed via relay (station.agora.build as Genie-dc1649f-956631ec; no Astation)"
             ]
+        );
+    }
+
+    /// The delegated host-work design III.5 (Atem's proposal, #120 7207832274,
+    /// agreed with Astation, #120 7212501350 and 7213560895): the Station's
+    /// suspension of this host's service on the Relay line, its text as the
+    /// Station sent it; Authorization keeps its rules.
+    #[test]
+    fn a_suspended_service_is_shown_on_the_relay_line() {
+        const TEXT: &str = "service suspended: account disabled at Agora.Build";
+        let retrying = RuntimeStatus {
+            retrying: true,
+            suspended: Some(TEXT.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            lines(&running(retrying))[..2],
+            [
+                "not authorized (Astation not connected)",
+                "not connected (service suspended: account disabled at Agora.Build; retrying)"
+            ]
+        );
+        let idle = RuntimeStatus {
+            suspended: Some(TEXT.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            lines(&running(idle))[1],
+            "not connected (service suspended: account disabled at Agora.Build)"
+        );
+        // Astation's local link, which the suspension keeps.
+        let local = RuntimeStatus {
+            suspended: Some(TEXT.into()),
+            ..connected(Transport::Local)
+        };
+        assert_eq!(
+            lines(&running(local))[1],
+            "connected locally (service suspended: account disabled at Agora.Build)"
+        );
+        // A relay or routed link the Station hasn't closed yet.
+        let relay = RuntimeStatus {
+            suspended: Some(TEXT.into()),
+            ..connected(Transport::Relay)
+        };
+        assert_eq!(
+            lines(&running(relay))[1],
+            "connected via relay (station.agora.build as Genie-dc1649f-956631ec; service suspended: account disabled at Agora.Build)"
+        );
+        let routed = RuntimeStatus {
+            astation: false,
+            routed: true,
+            suspended: Some(TEXT.into()),
+            ..connected(Transport::Relay)
+        };
+        assert_eq!(
+            lines(&running(routed))[1],
+            "routed via relay (station.agora.build as Genie-dc1649f-956631ec; no Astation; service suspended: account disabled at Agora.Build)"
         );
     }
 
@@ -1811,10 +2303,7 @@ pub(crate) mod tests {
         let mut src = Sources::in_dir(dir.path());
         src.runtime = Some(locator);
         let report = gather(&src);
-        assert_eq!(
-            report.authorization.value,
-            "not authorized (Astation connected but no session hello yet)"
-        );
+        assert_eq!(report.authorization.value, NO_PIN);
         assert_eq!(report.relay.value, "connected locally");
         assert_eq!(report.local_agents.value, "1 running (claude ready)");
     }

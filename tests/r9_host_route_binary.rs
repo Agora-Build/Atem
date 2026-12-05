@@ -25,7 +25,11 @@
 //!   reconciled by the Mac's channel over that link;
 //! - after a pin or that reconciliation, the relay link (no proof on it)
 //!   reconnects once, after any running Astation operation, proves its
-//!   route and stays routed with the Mac gone; a local link never does.
+//!   route and stays routed with the Mac gone; a local link never does;
+//! - a proof the relay never answers counts as unanswered after 35 s, and a
+//!   fresh challenge on the same socket 65 s after it is answered, even
+//!   with Astation authenticating the link meanwhile; its `ok` is taken,
+//!   with no reconnect.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -78,7 +82,7 @@ impl Rig {
         Self::start_full(verified, held, true, AuthReply::Authenticated, plan)
     }
 
-    /// [`Rig::start_with`]; `pinned: false`: no device list (an r8 host);
+    /// [`Rig::start_with`]; `pinned: false`: a host with no device list;
     /// `auth`: how Astation answers Atem's `auth` from the first link on.
     fn start_full(
         verified: bool,
@@ -158,8 +162,9 @@ impl Rig {
         self.seen.recv_timeout(wait).ok()
     }
 
-    /// The proof on connection `n`, verified by the shared verifier.
-    fn proof(&self, n: u64, wait: Duration) {
+    /// The proof on connection `n`, verified by the shared verifier: the
+    /// link's `atem_id`.
+    fn proof(&self, n: u64, wait: Duration) -> String {
         match self.event(wait) {
             Some(RelayEvent::Proof {
                 link,
@@ -189,6 +194,7 @@ impl Rig {
                 .unwrap();
                 assert_eq!(route.host_id, HOST);
                 assert_eq!(route.head, self.log.log.head());
+                param("atem_id")
             }
             other => panic!(
                 "no proof on connection {n}: {other:?}\n{}",
@@ -415,8 +421,8 @@ fn an_ok_after_auth_required_then_a_grant_authenticates_the_link() {
     assert!(rig.event(Duration::from_secs(2)).is_none(), "same link");
 }
 
-/// Carrier (A), (c): a host without a device list (an r8 host, as at
-/// pairing and first verification) answers no challenge, sends no proof
+/// Carrier (A), (c): a host with no device list (as at pairing and first
+/// verification) answers no challenge, sends no proof
 /// and authenticates to its Astation in the room as before (its saved
 /// session; the pairing ceremony itself is `astation_op_binary`'s).
 #[test]
@@ -609,7 +615,114 @@ fn a_denied_astation_authentication_keeps_the_routed_link() {
     assert!(rig.event(Duration::from_millis(500)).is_none(), "same link");
 }
 
-/// M1: a later `host_challenge` on a routed link is ignored (one per link).
+/// The route's line for a proof whose verdict never came (`route.rs`).
+const UNANSWERED: &str =
+    "host_route proof unanswered for 35 s; a fresh challenge is answered from 30 s after that";
+
+/// Session-v1 R9.7b, a fresh challenge on the same relay connection
+/// (agreed with Astation, #120 7273981239; the Station's side, a fresh
+/// nonce 65 s after the failed attempt, Astation PR #268), with no hook
+/// (release builds run it too): the relay challenges, takes the proof and
+/// sends no verdict (the Station's admission temporarily unavailable),
+/// while Astation, in the room, authenticates the link; a phone's r9
+/// channel is admitted over it. 35 s after the proof the host counts it
+/// unanswered (one line, from the link's reader: nothing came on the link),
+/// and a challenge within 30 s of that is ignored. 65 s after the proof the
+/// relay challenges again on the same socket: the host answers with a relay
+/// proof for that nonce, and the relay's `host_route_ok` for it is taken.
+/// No reconnect (one connection in all), the phone's channel still open,
+/// and a later challenge ignored (the link proved its route). On the real
+/// clock (the route's times are the monotonic clock's): about 70 s.
+#[test]
+fn an_unanswered_proof_is_answered_again_on_a_fresh_challenge_65_s_later() {
+    use atem_client::host_route::HostChallenge;
+    let rig = Rig::start(false, astation_only);
+    let atem_id = rig.proof(1, Duration::from_secs(20));
+    let proved = Instant::now();
+    let mut router = Router::new(&rig.relay);
+    assert_eq!(router.link, 1);
+    let phone = Identity::native("dev-phone", auth("dev-phone"));
+    let mut attached = router
+        .connect("ph1", &rig.log, HOST, &phone)
+        .unwrap_or_else(|e| panic!("{e:?}\n{}", rig.runtime_log()));
+    assert!(router.list("ph1", &mut attached).is_empty());
+    within("the proof counted unanswered", || {
+        rig.runtime_log().contains(UNANSWERED)
+    });
+    assert!(
+        proved.elapsed() >= Duration::from_secs(30),
+        "unanswered after {:?}",
+        proved.elapsed()
+    );
+    // Within 30 s of that mark: ignored, never queued.
+    rig.relay
+        .send(1, HostChallenge::new(ASTATION).to_json().to_string());
+    within("the early challenge ignored", || {
+        rig.runtime_log().contains(
+            "host_challenge ignored: within 30 s of this link's proof counting as unanswered",
+        )
+    });
+    // 65 s after the proof: a fresh challenge on the same socket, answered
+    // with a relay proof for its nonce.
+    std::thread::sleep(
+        (proved + Duration::from_millis(65_500)).saturating_duration_since(Instant::now()),
+    );
+    let fresh = HostChallenge::new(ASTATION);
+    rig.relay.send(1, fresh.to_json().to_string());
+    let answer = loop {
+        let message = router
+            .other_within(Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("no fresh proof\n{}", rig.runtime_log()));
+        if message["type"] == "relay" && message["op"] == "host_route" {
+            break message;
+        }
+    };
+    let route = verify_host_route_message(
+        &rig.log.log,
+        answer.to_string().as_bytes(),
+        &fresh.nonce,
+        ASTATION,
+        &atem_id,
+    )
+    .unwrap_or_else(|e| panic!("{e:?}\n{}", rig.runtime_log()));
+    assert_eq!(
+        (route.host_id.as_str(), route.head),
+        (HOST, rig.log.log.head())
+    );
+    // The relay's `ok` for it: taken.
+    let ok = json!({"type": "relay", "op": "host_route_ok", "v": 1, "host_id": HOST,
+                    "head": head_json(&rig.log)});
+    rig.relay.send(1, ok.to_string());
+    let line = format!("host_route ok at head {}", rig.log.log.head().seq);
+    within("the ok's line", || rig.runtime_log().contains(&line));
+    // No reconnect: one connection in all, still open, and the phone's
+    // channel on it still served.
+    assert!(
+        rig.event(Duration::from_secs(2)).is_none(),
+        "the link was dropped or a new connection opened\n{}",
+        rig.runtime_log()
+    );
+    assert!(router.list("ph1", &mut attached).is_empty());
+    // The link proved its route: a later challenge is ignored.
+    rig.relay
+        .send(1, HostChallenge::new(ASTATION).to_json().to_string());
+    within("the routed link's challenge ignored", || {
+        rig.runtime_log()
+            .contains("host_challenge ignored: the link is already routed or authenticated")
+    });
+    assert!(rig.status().contains("connected via relay ("));
+    let log = rig.runtime_log();
+    assert_eq!(log.matches(UNANSWERED).count(), 1, "{log}");
+    // The fresh proof's answer line repeats the first's: not written again.
+    assert_eq!(
+        log.matches("host_challenge answered at head").count(),
+        1,
+        "{log}"
+    );
+}
+
+/// M1: a later `host_challenge` on a routed link is ignored (a routed link
+/// answers none).
 #[test]
 fn a_routed_link_answers_no_second_challenge() {
     let rig = Rig::start(false, ok);

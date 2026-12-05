@@ -267,13 +267,28 @@ pub enum AstationMessage {
     #[serde(skip)]
     HostRouteRefused(String),
 
+    /// The Station refused this link's host route proof, which verified,
+    /// with `service_suspended` (the delegated host-work design III.5): its
+    /// text, checked by the link's reader. The relay closes the connection.
+    #[serde(skip)]
+    HostRouteSuspended(String),
+
+    /// The Station's `service_suspended` notice on the open link (the
+    /// delegated host-work design III.5,
+    /// `atem_client::station_notice::ServiceSuspended`, read strictly by the
+    /// link's reader): its text. On a relay or routed link the Station
+    /// closes the socket after it.
+    #[serde(skip)]
+    ServiceSuspended(String),
+
     /// A `host_challenge`, `host_route_ok` or `host_route_refused` the
     /// Station sent through Astation's local link (`:8080`), as its raw
-    /// JSON text (`host.delegated` only; the delegated host-work design
-    /// I.5.8, session-v1 §R9.7b): for the link's local route, in order with
-    /// Astation's messages ([`AstationClient::local_route_message`]).
+    /// JSON text, and when the link's reader read it (`host.delegated`
+    /// only; the delegated host-work design I.5.8, session-v1 §R9.7b): for
+    /// the link's local route, in order with Astation's messages
+    /// ([`AstationClient::local_route_message`]), its times the reader's.
     #[serde(skip)]
-    LocalRoute(String),
+    LocalRoute(String, std::time::Instant),
 
     #[serde(rename = "terminal")]
     Terminal(crate::terminal_share::Envelope),
@@ -653,15 +668,20 @@ pub struct AstationClient {
     /// upgrades it (`upgrade_routed`).
     routed: Option<String>,
     /// The link's "Astation authenticated it" flag, shared with its
-    /// reader's `LinkRoute` (no challenge is answered after it, §R9.7b).
+    /// reader's `LinkRoute` (no first challenge is answered after it,
+    /// §R9.7b).
     route_authenticated: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The link's "its route proof went out" flag, shared with its
     /// reader's `LinkRoute` (§R9.7b).
     route_proved: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// The link's "the relay's `host_route_ok` came" flag, shared with its
-    /// reader's `LinkRoute` (§R9.7b): `None` on a link that answers no
-    /// challenge (local, LAN, or not the runtime's).
+    /// The link's "the relay's `host_route_ok` for its latest proof came"
+    /// flag, shared with its reader's `LinkRoute` (§R9.7b): `None` on a
+    /// link that answers no challenge (local, LAN, or not the runtime's).
     route_ok: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The link's "this host's identity changed on its socket" flag, shared
+    /// with its reader's `LinkRoute` (§R9.7b: a relay link's fresh
+    /// challenges are answered there; `retire_route`).
+    route_retired: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// While the connect path authenticates a relay identity link after
     /// Astation's `auth_required` came first (§R9.7b): the relay's verdict
     /// on the link's proof, recorded whenever it arrives.
@@ -677,7 +697,33 @@ pub struct AstationClient {
     /// The local link's route (§R9.7b through Astation's `:8080`, design
     /// I.5.8), made by `connect_raw` for each socket of a local link.
     local_route: Option<crate::session_protocol::r9::route::LinkRoute>,
+    /// A Station's `service_suspended` (its proof's refusal, or the open
+    /// link's notice) read while the connect path authenticated the link
+    /// (the delegated host-work design III.5): its text. A relay link's
+    /// connect then fails ([`ServiceSuspendedError`]); a local link keeps
+    /// it for the App (`take_connect_suspension`).
+    connect_suspension: Option<String>,
 }
+
+/// A relay link's connect the Station refused with `service_suspended`
+/// (the delegated host-work design III.5): at its route proof, or with the
+/// notice while the link was being authenticated. The App records the
+/// text for `atem status` and retries after the usual 30 s; no trust or
+/// state changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceSuspendedError {
+    pub text: String,
+    /// The Station's origin (the relay URL, normalized).
+    pub origin: Option<String>,
+}
+
+impl std::fmt::Display for ServiceSuspendedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the Station suspended this host's service ({})", self.text)
+    }
+}
+
+impl std::error::Error for ServiceSuspendedError {}
 
 /// The relay's verdict while the connect path waits for Astation (§R9.7b).
 #[derive(Default)]
@@ -816,10 +862,12 @@ impl AstationClient {
             route_authenticated: None,
             route_proved: None,
             route_ok: None,
+            route_retired: None,
             route_wait: None,
             routed_auth: None,
             local_room: None,
             local_route: None,
+            connect_suspension: None,
         }
     }
 
@@ -848,22 +896,26 @@ impl AstationClient {
     }
 
     /// A `host_challenge` or a verdict the Station sent through Astation's
-    /// local link ([`AstationMessage::LocalRoute`]), in order with
-    /// Astation's messages: a challenge is answered from the link's route
-    /// while Astation has authenticated the link (once per authentication),
-    /// a verdict checked. The verdict, when one counted.
+    /// local link ([`AstationMessage::LocalRoute`]), read by the link's
+    /// reader at `read_at`, in order with Astation's messages: a challenge
+    /// is answered from the link's route while Astation has authenticated
+    /// the link (one proof at a time: the authentication's first at once, a
+    /// fresh one 30 s after the previous one's verdict), a verdict checked.
+    /// The verdict, when one counted.
     pub(crate) fn local_route_message(
         &mut self,
         text: &str,
+        read_at: std::time::Instant,
     ) -> Option<crate::session_protocol::r9::route::RouteResult> {
+        let trust_gen = self.capture_trust_gen();
         let route = self.local_route.as_mut()?;
         if crate::session_protocol::r9::route::is_host_challenge(text) {
-            if let Some(answer) = route.answer(text) {
+            if let Some(answer) = route.answer_under_at(text, trust_gen, read_at) {
                 let _ = self.try_send_wire(answer, false);
             }
             return None;
         }
-        route.on_reply(text)
+        route.on_reply_at(text, read_at)
     }
 
     /// A `host_challenge` or a verdict the Station sent through Astation's
@@ -876,12 +928,35 @@ impl AstationClient {
         }
     }
 
+    /// The local route's latest proof, with no verdict 35 s after it went,
+    /// counts as unanswered now (one runtime.log line; nothing goes on the
+    /// link): asked each pass. The mark is provisional until every message
+    /// the reader read before it was handled: a verdict read before the
+    /// mark still counts, pacing the next proof from itself.
+    pub(crate) fn check_local_route(&mut self) {
+        if let Some(route) = self.local_route.as_mut() {
+            route.check_unanswered();
+        }
+    }
+
     /// The host's identity changed on this socket (host-work-v1 §11.4): its
-    /// local route answers nothing more.
-    pub(crate) fn retire_local_route(&mut self) {
+    /// route answers nothing more there (a local link's, and a relay link's
+    /// fresh challenges, which its reader answers, §R9.7b).
+    pub(crate) fn retire_route(&mut self) {
         if let Some(route) = self.local_route.as_mut() {
             route.retire();
         }
+        if let Some(flag) = &self.route_retired {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A `service_suspended` read while the connect path authenticated a
+    /// link that connected anyway (Astation's local link, which the
+    /// Station's suspension never closes; the delegated host-work design
+    /// III.5), for the App to record; taken once.
+    pub(crate) fn take_connect_suspension(&mut self) -> Option<String> {
+        self.connect_suspension.take()
     }
 
     /// The local route answers nothing more on this socket (retired, or a
@@ -890,6 +965,16 @@ impl AstationClient {
         self.local_route
             .as_ref()
             .is_some_and(crate::session_protocol::r9::route::LinkRoute::retired)
+    }
+
+    /// The relay link's route, in its reader, answers nothing more on this
+    /// socket: retired (`retire_route`), or a fresh challenge under another
+    /// route identity than its first proof's (a re-verify's
+    /// `host_channel_key`, §R9.7b), in every build.
+    pub(crate) fn relay_route_retired(&self) -> bool {
+        self.route_retired
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// The hostname and `atem_id` a link of this client is opened with: the
@@ -1188,17 +1273,49 @@ impl AstationClient {
         self.local_route.as_ref().map_or(0, crate::session_protocol::r9::route::LinkRoute::socket_lines)
     }
 
-    /// Pretend this socket is a local link Astation authenticated, with a
-    /// route for `room` from `handle` (`with_local_host_route`'s).
+    /// Pretend this socket is a local link the paired Astation `room`
+    /// authenticated, with a route for `room` from `handle`
+    /// (`with_local_host_route`'s), taken as the connect path takes an
+    /// authentication (`mark_route_authenticated`).
     #[cfg(test)]
     pub(crate) fn local_route_for_test(
         &mut self,
         handle: crate::session_protocol::r9::route::RouteHandle,
         room: &str,
     ) {
-        let mut route = crate::session_protocol::r9::route::LinkRoute::local(handle, room, "atem-test");
-        route.authenticated();
-        self.local_route = Some(route);
+        self.local_room = Some(room.to_owned());
+        self.connected_astation_id = Some(room.to_owned());
+        self.local_route = Some(crate::session_protocol::r9::route::LinkRoute::local(handle, room, "atem-test"));
+        self.mark_route_authenticated();
+    }
+
+    /// Pretend this socket is a relay identity link whose reader answers
+    /// the relay's challenges for `room` from `handle` (`connect_raw`'s):
+    /// the route, for the test to play the reader with, its flags the
+    /// client's.
+    #[cfg(test)]
+    pub(crate) fn relay_route_for_test(
+        &mut self,
+        handle: crate::session_protocol::r9::route::RouteHandle,
+        room: &str,
+    ) -> crate::session_protocol::r9::route::LinkRoute {
+        let route = crate::session_protocol::r9::route::LinkRoute::new(handle, room, "atem-test");
+        self.route_authenticated = Some(route.authenticated_flag());
+        self.route_proved = Some(route.proved_flag());
+        self.route_ok = Some(route.routed_ok_flag());
+        self.route_retired = Some(route.retired_flag());
+        route
+    }
+
+    /// Pretend Astation began authenticating this local link again, as
+    /// `answer_auth_required` takes its `auth_required`: its route answers
+    /// nothing until Astation's reply (`upgrade_routed`, as the App's
+    /// re-authentication takes it).
+    #[cfg(test)]
+    pub(crate) fn local_route_unauthenticated_for_test(&mut self) {
+        if let Some(route) = self.local_route.as_mut() {
+            route.unauthenticated();
+        }
     }
 
     /// Pretend the client's socket is `socket_id` (a reconnect makes a new
@@ -1400,6 +1517,7 @@ impl AstationClient {
         self.route_authenticated = route.as_ref().map(|route| route.authenticated_flag());
         self.route_proved = route.as_ref().map(|route| route.proved_flag());
         self.route_ok = route.as_ref().map(|route| route.routed_ok_flag());
+        self.route_retired = route.as_ref().map(|route| route.retired_flag());
         let (ws_stream, _) = tokio::time::timeout(Duration::from_secs(5), connect_async_with_config(url, Some(link_ws_config()), false))
             .await
             .map_err(|_| anyhow!("WebSocket connection timed out after 5s"))?
@@ -1441,12 +1559,32 @@ impl AstationClient {
 
         let route_tx = msg_tx.clone();
         let mut route_ignored = false;
+        let mut unread_notices: u64 = 0;
         // The peer's close code, once the reader read its close frame.
         let close_code = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
         self.peer_close = Some(close_code.clone());
         // Spawn task to handle incoming messages
         let reader_task = tokio::spawn(async move {
-            while let Some(message) = read.next().await {
+            loop {
+                // §R9.7b: a relay link's proof with no verdict counts as
+                // unanswered at its mark, read here (its line written then,
+                // nothing sent; a challenge or a verdict finds the same mark).
+                let due = route
+                    .as_ref()
+                    .and_then(crate::session_protocol::r9::route::LinkRoute::unanswered_at);
+                let message = match due {
+                    Some(at) => tokio::select! {
+                        message = read.next() => message,
+                        () = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {
+                            if let Some(route) = route.as_mut() {
+                                route.check_unanswered();
+                            }
+                            continue;
+                        }
+                    },
+                    None => read.next().await,
+                };
+                let Some(message) = message else { break };
                 match message {
                     Ok(Message::Text(text)) => {
                         // §R9.7a 7: channel traffic is demultiplexed first;
@@ -1493,15 +1631,22 @@ impl AstationClient {
                             // 256 KiB is dropped before anything else reads it:
                             // the length first, then a scan of its `type` that
                             // builds no tree; only its size is passed on.
-                            None if text.len() > crate::app::hosted::RELAY_MESSAGE_BYTES && is_relay_message(&text) => {
+                            // With `host.senders` (the debug hook's), a
+                            // mailbox message keeps 512 KiB (host-work-v1
+                            // §11.5 rule 9).
+                            None if text.len() > crate::app::hosted::RELAY_MESSAGE_BYTES && is_relay_message(&text)
+                                && text.len() > crate::app::hosted::relay_bound(&text) => {
                                 Some(AstationMessage::RelayTooLarge(text.len()))
                             }
                             None if removed_op_detail(&text).is_some() => {
                                 removed_op_detail(&text).map(|detail| AstationMessage::RemovedOp { detail: detail.into() })
                             }
-                            // §R9.7b: answered here, once; never passed on.
-                            // A local link's goes to its client, in order with
-                            // Astation's messages (design I.5.8).
+                            // §R9.7b: answered here (one proof at a time: the
+                            // first before Astation authenticated the link, a
+                            // fresh one 30 s after its proof's verdict or
+                            // unanswered mark, none once routed); never passed
+                            // on. A local link's goes to its client, in order
+                            // with Astation's messages (design I.5.8).
                             None if crate::session_protocol::r9::route::is_host_challenge(&text) => {
                                 match route.as_mut() {
                                     Some(route) => {
@@ -1510,7 +1655,7 @@ impl AstationClient {
                                         }
                                     }
                                     None if local_link => {
-                                        if tx.send(AstationMessage::LocalRoute(text)).await.is_err() {
+                                        if tx.send(AstationMessage::LocalRoute(text, std::time::Instant::now())).await.is_err() {
                                             break;
                                         }
                                     }
@@ -1522,16 +1667,39 @@ impl AstationClient {
                                 }
                                 None
                             }
+                            // The Station's notice on the open link (the
+                            // delegated host-work design III.5), read strictly
+                            // here; one the reader refuses is dropped, counted.
+                            // Told by its top-level names with no tree
+                            // (`peek`, review L3).
+                            None if crate::session_protocol::r9::peek::relay_op(&text, |op| {
+                                op == atem_client::station_notice::OP_SERVICE_SUSPENDED
+                            }) => {
+                                match atem_client::station_notice::ServiceSuspended::parse(text.as_bytes()) {
+                                    Ok(notice) => Some(AstationMessage::ServiceSuspended(notice.text().to_owned())),
+                                    Err(error) => {
+                                        unread_notices += 1;
+                                        if unread_notices.is_power_of_two() {
+                                            eprintln!(
+                                                "atem: {unread_notices} service_suspended notice(s) the reader refused were dropped (the last: {})",
+                                                error.code()
+                                            );
+                                        }
+                                        None
+                                    }
+                                }
+                            }
                             // §R9.7b: the relay's reply to this link's proof,
                             // checked here (never passed on raw).
                             None if is_relay_message(&text) => match route.as_mut().map(|route| (route.on_reply(&text), atem_client::host_route::RelayReply::parse(text.as_bytes()).is_some())) {
                                 Some((Some(crate::session_protocol::r9::route::RouteResult::Routed { .. }), _)) => Some(AstationMessage::HostRouted),
                                 Some((Some(crate::session_protocol::r9::route::RouteResult::Refused(code)), _)) => Some(AstationMessage::HostRouteRefused(code)),
+                                Some((Some(crate::session_protocol::r9::route::RouteResult::Suspended(text)), _)) => Some(AstationMessage::HostRouteSuspended(text)),
                                 Some((None, true)) => None,
                                 // The Station's verdict on a local link's proof:
                                 // its client checks it, in order.
                                 None if local_link && atem_client::host_route::RelayReply::parse(text.as_bytes()).is_some() => {
-                                    Some(AstationMessage::LocalRoute(text))
+                                    Some(AstationMessage::LocalRoute(text, std::time::Instant::now()))
                                 }
                                 _ => Some(AstationMessage::Relay(text)),
                             },
@@ -1658,13 +1826,26 @@ impl AstationClient {
             challenge_timeout,
             self.wait_for_message(|m| {
                 is_auth_required(m)
-                    || matches!(m, AstationMessage::HostRouted | AstationMessage::HostRouteRefused(_))
+                    || matches!(
+                        m,
+                        AstationMessage::HostRouted
+                            | AstationMessage::HostRouteRefused(_)
+                            | AstationMessage::HostRouteSuspended(_)
+                            | AstationMessage::ServiceSuspended(_)
+                    )
             }),
         )
         .await
         .map_err(|_| anyhow!("Timeout waiting for auth_required"))?
         .ok_or_else(|| anyhow!("Connection closed before auth_required"))?;
         match first {
+            // The delegated host-work design III.5: the connect fails (no
+            // route, no Astation authentication on this socket); the text
+            // is the connect's (`connect_relay_identity_with_mode`).
+            AstationMessage::HostRouteSuspended(text) | AstationMessage::ServiceSuspended(text) => {
+                self.connect_suspension = Some(text.clone());
+                Err(anyhow!("the Station suspended this host's service ({text})"))
+            }
             AstationMessage::HostRouted => {
                 // Under the pairing it was opened for: `atem unpair` (or a
                 // new pairing) drops it like an authenticated link.
@@ -1727,7 +1908,12 @@ impl AstationClient {
         let verdict = tokio::time::timeout(
             ROUTE_VERDICT_GRACE,
             self.wait_for_message(|m| {
-                matches!(m, AstationMessage::HostRouted | AstationMessage::HostRouteRefused(_))
+                matches!(
+                    m,
+                    AstationMessage::HostRouted
+                        | AstationMessage::HostRouteRefused(_)
+                        | AstationMessage::HostRouteSuspended(_)
+                )
             }),
         )
         .await;
@@ -1755,19 +1941,31 @@ impl AstationClient {
     }
 
     /// Astation authenticated this link: a relay link's reader answers no
-    /// challenge from now on (§R9.7b); a local link's route may answer one
+    /// first challenge from now on (a fresh one after its proof's verdict or
+    /// unanswered mark still, §R9.7b); a local link's route may answer one
     /// in this authentication, when it is the paired Astation's (the room
     /// it answers for), design I.5.8.
     fn mark_route_authenticated(&mut self) {
         if let Some(flag) = &self.route_authenticated {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        // Under the pairing's trust generation now: a local route retires
+        // itself when it isn't its socket's (a rebind meanwhile).
+        let trust_gen = self.capture_trust_gen();
         if let Some(route) = self.local_route.as_mut()
             && self.local_room.is_some()
             && self.connected_astation_id == self.local_room
         {
-            route.authenticated();
+            route.authenticated_under(trust_gen);
         }
+    }
+
+    /// The pairing's host trust generation this connection runs under (its
+    /// capture, which a rebind on it adopts), if it captured one.
+    fn capture_trust_gen(&self) -> Option<u64> {
+        self.capture
+            .as_ref()
+            .map(|capture| capture.state.host_trust_gen)
     }
 
     /// Astation's reply while it authenticates a routed link (§R9.7b), with
@@ -1880,6 +2078,13 @@ impl AstationClient {
             // goes to the routed link (`authenticate_or_route`).
             if self.route_wait.as_ref().is_some_and(|w| w.hand_over && w.verdict == Some(true)) {
                 return Ok(());
+            }
+            // III.5: the Station suspended this host's service meanwhile: a
+            // relay link's connect fails (never a pairing on that socket).
+            if self.route_wait.is_some()
+                && let Some(text) = &self.connect_suspension
+            {
+                return Err(anyhow!("the Station suspended this host's service ({text})"));
             }
             if challenge.transport == "loopback" {
                 return match response {
@@ -2201,7 +2406,7 @@ impl AstationClient {
         while let Some(msg) = self.recv_message_async().await {
             // A Station's message through Astation's proxy before Astation
             // accepted this link: ignored, with a line (design I.5.8).
-            if let AstationMessage::LocalRoute(text) = &msg {
+            if let AstationMessage::LocalRoute(text, _) = &msg {
                 self.local_route_ignored(text);
                 continue;
             }
@@ -2221,8 +2426,25 @@ impl AstationClient {
                         wait.verdict = Some(false);
                         continue;
                     }
+                    // The connect is doomed (III.5): no more waiting for
+                    // Astation's reply (review L6).
+                    AstationMessage::HostRouteSuspended(ref text) => {
+                        wait.verdict = Some(false);
+                        self.connect_suspension = Some(text.clone());
+                        return Ok(None);
+                    }
                     _ => {}
                 }
+            }
+            // The delegated host-work design III.5: the Station's notice
+            // while Astation authenticates the link is the connect's, and
+            // ends a relay link's wait (Astation's local link stays).
+            if let AstationMessage::ServiceSuspended(text) = &msg {
+                self.connect_suspension = Some(text.clone());
+                if self.route_wait.is_some() {
+                    return Ok(None);
+                }
+                continue;
             }
             if let Some((response, saved)) = self.auth_response_saving(&msg, astation_id, save)? {
                 // A grant saved a new session (under the captured pairing):
@@ -2250,8 +2472,13 @@ impl AstationClient {
             // Only the authentication waits use this: a Station's message
             // through Astation's proxy before Astation accepted the link is
             // ignored, with a line (design I.5.8).
-            if let AstationMessage::LocalRoute(text) = &msg {
+            if let AstationMessage::LocalRoute(text, _) = &msg {
                 self.local_route_ignored(text);
+            }
+            // The Station's suspension (III.5) is the connect's, never
+            // dropped with the waits' other messages.
+            if let AstationMessage::HostRouteSuspended(text) | AstationMessage::ServiceSuspended(text) = &msg {
+                self.connect_suspension = Some(text.clone());
             }
         }
         None
@@ -2834,6 +3061,17 @@ impl AstationClient {
             .await
         }
         .await;
+        // The delegated host-work design III.5: a suspension read while
+        // the link was being authenticated fails the connect, typed, with
+        // its text (even if Astation accepted the link meanwhile: the
+        // Station closes it).
+        let result = match self.connect_suspension.take() {
+            Some(text) => Err(anyhow::Error::new(ServiceSuspendedError {
+                text,
+                origin: atem_client::station_route::normalize_relay(relay_url).ok(),
+            })),
+            None => result,
+        };
         if result.is_err() {
             self.abort_transport();
         } else {
@@ -3172,6 +3410,114 @@ mod tests {
         (format!("http://{address}"), server)
     }
 
+    /// A test relay that challenges for `room`, waits for Atem's proof,
+    /// answers it with `reply` and closes the socket.
+    async fn answering_relay(room: &'static str, reply: String) -> (String, tokio::task::JoinHandle<bool>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let challenge = atem_client::host_route::HostChallenge::new(room);
+            socket.send(Message::Text(challenge.to_json().to_string())).await.unwrap();
+            let proved = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(Ok(frame)) = socket.next().await {
+                    if let Message::Text(text) = frame
+                        && text.contains("\"host_route\"")
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            let _ = socket.send(Message::Text(reply)).await;
+            let _ = socket.close(None).await;
+            proved
+        });
+        (format!("http://{address}"), server)
+    }
+
+    /// The route state of a pinned host (`host-1` at its list's head).
+    fn ready_route() -> crate::session_protocol::r9::route::RouteHandle {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::r9::route::{self, RouteIdentity, RouteState};
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        let handle = route::new_handle();
+        route::set(
+            &handle,
+            RouteState::Ready {
+                id: RouteIdentity {
+                    account_id: "acct-1".into(),
+                    genesis_hash: log.log.genesis_hash(),
+                    host_id: "host-1".into(),
+                    head: log.log.head(),
+                    chain: std::sync::Arc::new(log.log.entries().iter().map(|e| e.hash()).collect()),
+                },
+                key: std::sync::Arc::new(crate::session_protocol::r9::HostKey::new(&secret(
+                    "ws host",
+                ))),
+            },
+        );
+        handle
+    }
+
+    /// The delegated host-work design III.5 (Atem's proposal, #120 7207832274,
+    /// agreed with Astation, #120 7212501350 and 7213560895): the Station's
+    /// `service_suspended` refusal of the relay link's proof, or its notice
+    /// before Astation authenticated the link, fails the connect typed, with
+    /// the Station's text and origin; a verifier code's refusal and a malformed
+    /// suspension (a blank text included) are no suspension: the connect fails
+    /// as for any unreadable reply, with no text recorded.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_suspended_route_fails_the_relay_connect_with_its_text() {
+        use atem_client::host_route::{HostRouteRefusal, RelayReply};
+        const TEXT: &str = "service suspended: account disabled at Agora.Build";
+        let (state, client) = isolated_client("hosta-0000000-1a2b3c4d");
+        let _profile = crate::test_profile::use_dir(state.path());
+        let mut client = client.with_host_route(ready_route());
+        let notice = atem_client::station_notice::ServiceSuspended::new(TEXT).unwrap();
+        for reply in [
+            RelayReply::suspended(TEXT).unwrap().to_json().to_string(),
+            notice.to_json().to_string(),
+        ] {
+            let (base, server) = answering_relay("mac-room", reply.clone()).await;
+            let error = client
+                .connect_relay_identity_without_pairing(&base, "mac-room")
+                .await
+                .expect_err("refused");
+            assert!(server.await.unwrap(), "the proof went out");
+            let suspended = error
+                .downcast_ref::<ServiceSuspendedError>()
+                .unwrap_or_else(|| panic!("{reply}: {error:#}"));
+            assert_eq!(suspended.text, TEXT);
+            assert_eq!(
+                suspended.origin,
+                atem_client::station_route::normalize_relay(&base).ok()
+            );
+            assert!(!client.routed());
+        }
+        for reply in [
+            RelayReply::refused(&HostRouteRefusal::UnknownHost).to_json().to_string(),
+            r#"{"type":"relay","op":"host_route_refused","v":1,"code":"service_suspended"}"#.to_string(),
+            r#"{"type":"relay","op":"service_suspended","v":1,"text":""}"#.to_string(),
+            // A blank text (#120 7213560895 item 3), in both forms.
+            r#"{"type":"relay","op":"host_route_refused","v":1,"code":"service_suspended","text":" "}"#.to_string(),
+            r#"{"type":"relay","op":"service_suspended","v":1,"text":"\u3000\u00a0"}"#.to_string(),
+        ] {
+            let (base, server) = answering_relay("mac-room", reply.clone()).await;
+            let error = client
+                .connect_relay_identity_without_pairing(&base, "mac-room")
+                .await
+                .expect_err("not connected");
+            server.await.unwrap();
+            assert!(error.downcast_ref::<ServiceSuspendedError>().is_none(), "{reply}");
+        }
+    }
+
     /// §R9.7b: a relay identity link answers the relay's `host_challenge` as
     /// it arrives, before (and without) any Astation authentication, with a
     /// proof the shared verifier accepts; with no device list, or on a link
@@ -3265,6 +3611,8 @@ mod tests {
         Auth,
         /// Waits for Atem's next `host_route`.
         Route,
+        /// Waits until the test says (it did its part first).
+        Await(tokio::sync::oneshot::Receiver<()>),
     }
 
     /// A test local Astation (`:8080`) whose proxy forwards the Station's
@@ -3309,6 +3657,9 @@ mod tests {
                         while routes.len() == before {
                             next(&mut socket, &mut routes, WAIT).await.expect("a host_route");
                         }
+                    }
+                    Step::Await(ready) => {
+                        let _ = tokio::time::timeout(WAIT, ready).await;
                     }
                 }
             }
@@ -3365,26 +3716,45 @@ mod tests {
             .with_agent(std::sync::Arc::new(crate::memory::cred_agent::test_agent(&paths)))
     }
 
-    /// Plays the App's part on `client`'s link until `server` ends: the
-    /// local route's messages to `local_route_message` (the verdicts that
-    /// counted returned), Astation's `auth_required` answered and its
-    /// `authenticated` taken as the App's re-authentication does
-    /// (`upgrade_routed`); every other message the client read too.
+    /// The client's next message, until `server` ended and nothing it sent
+    /// before is left unread (`None`): a slow client still handles all of
+    /// it, never only what it read in time.
+    async fn next_message(
+        client: &mut AstationClient,
+        server: &tokio::task::JoinHandle<Vec<String>>,
+    ) -> Option<AstationMessage> {
+        loop {
+            let finished = server.is_finished();
+            let next = tokio::time::timeout(Duration::from_millis(50), client.recv_message_async()).await;
+            if let Ok(Some(message)) = next {
+                return Some(message);
+            }
+            if finished {
+                return None;
+            }
+            if matches!(next, Ok(None)) {
+                // The socket closed: the server ends soon.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    /// Plays the App's part on `client`'s link until `server` ends and
+    /// every message it sent was handled: the local route's messages to
+    /// `local_route_message` (the verdicts that counted returned),
+    /// Astation's `auth_required` answered and its `authenticated` taken as
+    /// the App's re-authentication does (`upgrade_routed`); every other
+    /// message the client read too.
     async fn play_app(
         client: &mut AstationClient,
         server: &tokio::task::JoinHandle<Vec<String>>,
     ) -> (Vec<crate::session_protocol::r9::route::RouteResult>, Vec<AstationMessage>) {
         let mut verdicts = Vec::new();
         let mut others = Vec::new();
-        while !server.is_finished() {
-            let Ok(Some(message)) =
-                tokio::time::timeout(Duration::from_millis(50), client.recv_message_async()).await
-            else {
-                continue;
-            };
+        while let Some(message) = next_message(client, server).await {
             match &message {
-                AstationMessage::LocalRoute(text) => {
-                    verdicts.extend(client.local_route_message(text));
+                AstationMessage::LocalRoute(text, read_at) => {
+                    verdicts.extend(client.local_route_message(text, *read_at));
                     continue;
                 }
                 AstationMessage::StatusUpdate { status, .. } if status == "auth_required" => {
@@ -3407,12 +3777,14 @@ mod tests {
     /// room, the pairing's Astation id, and this host's `atem_id`), in order
     /// with Astation's messages: one before Astation authenticated the link
     /// is ignored, and so are one for another room and a second one in the
-    /// same authentication; while Astation authenticates the link again none
-    /// is answered, after it a fresh one is. A refused verdict for the
-    /// link's proof is the Station's code, and the link stays.
+    /// same authentication before its proof's verdict (a fresh one 30 s
+    /// after the verdict: `route.rs`); while Astation authenticates the link
+    /// again none is answered, after it a fresh one is, at once. A refused
+    /// verdict for the link's proof is the Station's code, and the link
+    /// stays.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_local_link_answers_the_stations_challenge_once_per_authentication() {
+    async fn a_local_link_answers_the_stations_challenge_at_once_in_each_authentication() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
         use crate::session_protocol::r9::route::{self, RouteResult};
         use atem_client::host_route::{
@@ -3521,7 +3893,7 @@ mod tests {
         assert!(
             !others
                 .iter()
-                .any(|m| matches!(m, AstationMessage::LocalRoute(_) | AstationMessage::Relay(_))),
+                .any(|m| matches!(m, AstationMessage::LocalRoute(..) | AstationMessage::Relay(_))),
             "never passed on"
         );
     }
@@ -3563,7 +3935,7 @@ mod tests {
     }
 
     /// host-work-v1 §11.4 "An identity change" on a local link: once the
-    /// host's identity changed on its socket (`retire_local_route`, the
+    /// host's identity changed on its socket (`retire_route`, the
     /// bridge's rules), nothing more is answered there, a later
     /// authentication on it included; a new socket (a new connect) answers.
     #[cfg(unix)]
@@ -3595,7 +3967,7 @@ mod tests {
         ])
         .await;
         client.connect_without_pairing(&url).await.unwrap();
-        client.retire_local_route();
+        client.retire_route();
         assert!(client.local_route_retired());
         play_app(&mut client, &server).await;
         assert_eq!(server.await.unwrap(), Vec::<String>::new(), "nothing answered");
@@ -3612,6 +3984,147 @@ mod tests {
         assert!(!client.local_route_retired());
         play_app(&mut client, &server).await;
         assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    /// The local route's times are its link reader's (#215's review L2): a
+    /// verdict a pass handles later counts from when the reader read it, so
+    /// a fresh challenge read exactly 30 s after that is answered
+    /// (Astation's forwarder starts its 30 s when it wrote the verdict) and
+    /// one read a millisecond earlier isn't; a verdict read before its
+    /// proof's 35 s mark counts even when a pass found the mark first.
+    #[test]
+    fn the_local_routes_times_are_its_readers() {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::r9::route::{self, RouteResult};
+        use atem_client::host_route::{HostChallenge, RelayReply};
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        let handle = route::new_handle();
+        route::set(&handle, route_ready(&log, "ws host"));
+        let state = tempfile::tempdir().unwrap();
+        let _profile = crate::test_profile::use_dir(state.path());
+        let mut client = local_client(state.path());
+        client.local_route_for_test(handle, "mac-local");
+        let mut sent = client.capture_sent_for_test();
+        let challenge = || HostChallenge::new("mac-local").to_json().to_string();
+        let suspended = RelayReply::suspended("service suspended: account disabled at Agora.Build")
+            .unwrap()
+            .to_json()
+            .to_string();
+        // The first challenge read 40 s ago, so its proof's 35 s mark has
+        // passed by the pass's check now; every read time is the reader's,
+        // whenever the client handles it.
+        let read = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(40))
+            .expect("40 s of uptime");
+        let at = |ms| read + Duration::from_millis(ms);
+        assert_eq!(client.local_route_message(&challenge(), at(0)), None);
+        assert_eq!(sent.texts().len(), 1, "the authentication's first proof");
+        // A pass finds the proof's 35 s mark before its verdict, read at
+        // 34 s.
+        client.check_local_route();
+        assert!(matches!(
+            client.local_route_message(&suspended, at(34_000)),
+            Some(RouteResult::Suspended(_))
+        ));
+        // 30 s after the verdict's read, not before.
+        assert_eq!(client.local_route_message(&challenge(), at(63_999)), None);
+        assert!(sent.texts().is_empty(), "29.999 s after the verdict's read");
+        assert_eq!(client.local_route_message(&challenge(), at(64_000)), None);
+        assert_eq!(sent.texts().len(), 1, "30 s after the verdict's read");
+    }
+
+    /// host-work-v1 §11.4 "An identity change" on a local link, the trust
+    /// generation alone: a route proof names no trust generation, so the
+    /// route's own identity (account, genesis, host and key) can't tell. The
+    /// local route is bound to the pairing's host trust generation at the
+    /// socket's first authentication (the client's capture) and retires
+    /// itself when a later authentication, or a challenge, is under another
+    /// one: `atem pair verify` rebinding the pairing (`OpCall::Rebind`, the
+    /// capture adopting it) before Astation authenticates the link again,
+    /// or on the live link before a challenge. Nothing more is answered on
+    /// that socket.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_link_retires_itself_when_its_pairing_trust_generation_moves() {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::r9::route;
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        let handle = route::new_handle();
+        route::set(&handle, route_ready(&log, "ws host"));
+        let state = tempfile::tempdir().unwrap();
+        let _profile = crate::test_profile::use_dir(state.path());
+        let mut client = local_client(state.path()).with_local_host_route(handle.clone(), "mac-local");
+        let challenge = || {
+            atem_client::host_route::HostChallenge::new("mac-local")
+                .to_json()
+                .to_string()
+        };
+        // `atem pair verify`'s rebind, as `App::rebind_for_verification`.
+        let rebind = |client: &mut AstationClient| {
+            let capture = client.capture().unwrap().clone();
+            let before = capture.state.clone();
+            let after =
+                crate::pairing::rebind_for_verification(capture.sources(), &before, "mac-local")
+                    .unwrap();
+            client.adopt_binding(&before, &after).unwrap();
+            after.host_trust_gen
+        };
+        // The rebind lands before Astation authenticates the link again.
+        let (url, server) = proxying_astation(vec![
+            Step::Send(auth_required_text("mac-local", &"a".repeat(64))),
+            Step::Auth,
+            Step::Send(authenticated_text()),
+            Step::Send(challenge()),
+            Step::Route,
+            Step::Send(auth_required_text("mac-local", &"b".repeat(64))),
+            Step::Auth,
+            Step::Send(authenticated_text()),
+            Step::Send(challenge()),
+        ])
+        .await;
+        client.connect_without_pairing(&url).await.unwrap();
+        let mut rebound = None;
+        while let Some(message) = next_message(&mut client, &server).await {
+            match &message {
+                AstationMessage::LocalRoute(text, read_at) => {
+                    client.local_route_message(text, *read_at);
+                }
+                AstationMessage::StatusUpdate { status, .. } if status == "auth_required" => {
+                    // The connect path answered the first one.
+                    if rebound.is_none() {
+                        rebound = Some(rebind(&mut client));
+                    }
+                    client.answer_auth_required(&message).await.unwrap();
+                }
+                AstationMessage::StatusUpdate { status, .. } if status == "authenticated" => {
+                    client.upgrade_routed();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(rebound, Some(2));
+        assert_eq!(server.await.unwrap().len(), 1, "only the first authentication's");
+        assert!(client.local_route_retired(), "retired at the authentication");
+        // On the live link: the rebind lands between Astation's
+        // authentication and the socket's first challenge.
+        let (rebound, ready) = tokio::sync::oneshot::channel();
+        let (url, server) = proxying_astation(vec![
+            Step::Send(auth_required_text("mac-local", &"c".repeat(64))),
+            Step::Auth,
+            Step::Send(authenticated_text()),
+            Step::Await(ready),
+            Step::Send(challenge()),
+        ])
+        .await;
+        client.connect_without_pairing(&url).await.unwrap();
+        assert!(!client.local_route_retired(), "a new socket");
+        assert_eq!(rebind(&mut client), 3);
+        rebound.send(()).unwrap();
+        play_app(&mut client, &server).await;
+        assert_eq!(server.await.unwrap(), Vec::<String>::new(), "not answered");
+        assert!(client.local_route_retired());
     }
 
     /// §R9.7b (N1): the upgrade of a routed link saves a granted session

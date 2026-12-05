@@ -37,7 +37,7 @@ impl App {
         // A Station's message through Astation's proxy while Astation
         // authenticates the local link again: ignored, with the route's
         // runtime.log line (design I.5.8).
-        if let AstationMessage::LocalRoute(text) = message {
+        if let AstationMessage::LocalRoute(text, _) = message {
             self.astation_client.local_route_ignored(text);
             return true;
         }
@@ -131,9 +131,9 @@ impl App {
     }
 
     /// The socket is open but no longer authenticated: offline, so the
-    /// session host fences this link's attachment (its leases stop renewing
-    /// and its streams and conversations end). The local agent PTY and
-    /// anything typed into it are left alone.
+    /// link's r9 channels end (their leases stop renewing and their streams
+    /// and conversations end; a routed link keeps them). The local agent PTY
+    /// and anything typed into it are left alone.
     pub(super) fn suspend_astation(&mut self) {
         self.astation_connected = false;
         self.rebuild_menu();
@@ -174,8 +174,11 @@ impl App {
         self.status_message = Some(advice);
     }
 
-    /// Back online, as a new link: the session host gives it a new
-    /// attachment (clients `hello` again); no lease or input is resumed.
+    /// Back online, as a new link generation: the session host re-reads the
+    /// link's pairing for the host's identity (it gives the link no
+    /// attachment). The link's r9 channels ended when the re-authentication
+    /// began (`suspend_astation`; a routed link's end now, with its
+    /// generation): clients open new ones, and no lease or input is resumed.
     async fn finish_astation_reauth(&mut self) {
         // A routed link (§R9.7b) is Astation's from now on.
         self.astation_client.upgrade_routed();
@@ -437,7 +440,7 @@ mod tests {
         peer.send.send(auth_required(ASTATION, &challenge)).unwrap();
 
         let proof = next_auth(&mut app, &mut peer).await;
-        // Offline: the session host fences this link's attachment.
+        // Offline: the link's r9 channels end.
         assert!(!app.astation_connected, "status bar must show Astation ✗");
         assert_eq!(app.astation_link_gen, link);
         assert_eq!(proof["session_id"], SESSION_ID);
@@ -481,8 +484,8 @@ mod tests {
         assert!(app.astation_connected);
         assert!(app.astation_reauth.is_none());
         assert_eq!(app.status_message.as_deref(), Some("Astation reconnected"));
-        // A new link: the session host gives it a new attachment, so clients
-        // `hello` again; no lease or input resumes.
+        // A new link generation: the session host re-reads the pairing's
+        // identity (the link gets no attachment); no lease or input resumes.
         assert_eq!(app.astation_link_gen, link + 1);
         // The existing pairing's session is refreshed.
         assert!(last_activity() > before);
@@ -994,11 +997,12 @@ mod tests {
     /// session-v1 R9.7b, Atem's reading for a local link): the App answers
     /// the Station's challenge on its authenticated local link with the
     /// relay link's proof (for the pairing's Astation id and this host's
-    /// `atem_id`), once per authentication; none while Astation
-    /// re-authenticates the link, a fresh one after it. The Station's
-    /// verdict never makes the link routed, and a refusal keeps it: it is
-    /// owner-present Astation's (the refusal's runtime.log line is the
-    /// route's), with no reconnect.
+    /// `atem_id`), at once in each authentication (a fresh one in the same
+    /// authentication only 30 s after its proof's verdict: `route.rs`);
+    /// none while Astation re-authenticates the link, a fresh one after it.
+    /// The Station's verdict never makes the link routed, and a refusal
+    /// keeps it: it is owner-present Astation's (the refusal's runtime.log
+    /// line is the route's), with no reconnect.
     #[tokio::test]
     async fn a_local_link_answers_the_stations_challenge_per_authentication_and_keeps_a_refusal() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};

@@ -26,7 +26,8 @@
 #           are checked before it is packaged.
 #
 # Next to them: the shared host-work vectors (atem-client-<version>-host-work-
-# {requests,prompt-framing,framing-size}-v1.json), atem-client-<version>-SOURCE.json
+# {requests,prompt-framing,framing-size,framing-host-result}-v1.json),
+# atem-client-<version>-SOURCE.json
 # (commit, crate versions, features, toolchains; scripts/atem-client-source-pin.sh)
 # and atem-client-<version>-SHA256SUMS.txt over every file. Archives are
 # deterministic (sorted, mtime 0, numeric owner 0, gzip -n).
@@ -209,6 +210,10 @@ FILES+=("$FRAMING_VECTOR")
 FRAMING_SIZE_VECTOR="atem-client-${VERSION}-host-work-framing-size-v1.json"
 cp designs/protocol/fixtures/host-work/framing-size-v1.json "$OUT/$FRAMING_SIZE_VECTOR"
 FILES+=("$FRAMING_SIZE_VECTOR")
+# The host-result header's prompts (another host's reply; III.2, II.4.4).
+FRAMING_HOST_VECTOR="atem-client-${VERSION}-host-work-framing-host-result-v1.json"
+cp designs/protocol/fixtures/host-work/framing-host-result-v1.json "$OUT/$FRAMING_HOST_VECTOR"
+FILES+=("$FRAMING_HOST_VECTOR")
 CONTROL_VECTOR="atem-client-${VERSION}-r9-vectors-host-work-control.json"
 cp designs/protocol/fixtures/r9-vectors-host-work-control.json "$OUT/$CONTROL_VECTOR"
 FILES+=("$CONTROL_VECTOR")
@@ -228,6 +233,26 @@ FILES+=("$MAIL_VECTOR")
 STATION_VECTOR="atem-client-${VERSION}-r9-vectors-station-calls.json"
 cp designs/protocol/fixtures/r9-vectors-station-calls.json "$OUT/$STATION_VECTOR"
 FILES+=("$STATION_VECTOR")
+REQUIRED_VECTOR="atem-client-${VERSION}-r9-vectors-required-verifier.json"
+cp designs/protocol/fixtures/r9-vectors-required-verifier.json "$OUT/$REQUIRED_VECTOR"
+FILES+=("$REQUIRED_VECTOR")
+# A member's signed verifier report (session-v1 R9.2, Astation #101).
+REPORT_VECTOR="atem-client-${VERSION}-r9-vectors-verifier-report.json"
+cp designs/protocol/fixtures/r9-vectors-verifier-report.json "$OUT/$REPORT_VECTOR"
+FILES+=("$REPORT_VECTOR")
+# A native manager's signer report (host-work-v1 §11.1, Astation #114).
+SIGNER_VECTOR="atem-client-${VERSION}-r9-vectors-signer-report.json"
+cp designs/protocol/fixtures/r9-vectors-signer-report.json "$OUT/$SIGNER_VECTOR"
+FILES+=("$SIGNER_VECTOR")
+# A native manager's Station binding proof (delegated host-work III.5 (b)).
+BINDING_VECTOR="atem-client-${VERSION}-r9-vectors-station-binding.json"
+cp designs/protocol/fixtures/r9-vectors-station-binding.json "$OUT/$BINDING_VECTOR"
+FILES+=("$BINDING_VECTOR")
+# A current manager's re-signed copy of a former manager's stop
+# (host-work-v1 §11.1, condition (c); Astation #114).
+COPY_VECTOR="atem-client-${VERSION}-r9-vectors-resigned-copy.json"
+cp designs/protocol/fixtures/r9-vectors-resigned-copy.json "$OUT/$COPY_VECTOR"
+FILES+=("$COPY_VECTOR")
 # The Station's acknowledgment fixtures (test 48), for Station builders.
 for fixture in designs/protocol/fixtures/r9-control-ack-*.json; do
   ACK_FIXTURE="atem-client-${VERSION}-$(basename "$fixture")"

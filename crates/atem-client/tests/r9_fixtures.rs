@@ -38,7 +38,7 @@ use atem_client::push::{
 };
 use atem_client::session::wire::{self, Envelope};
 use atem_client::{KeyId, SignedObject};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use support::host::{HostConn, HostCore, HostSession};
 use support::*;
 
@@ -457,8 +457,8 @@ impl AckRun {
         &self.report.name
     }
 
-    /// The transition an input step makes on `ledger`: a record, an ack
-    /// or a tick, at the Station's clock.
+    /// The transition an input step makes on `ledger`: a record, an ack,
+    /// a learned original time or a tick, at the Station's clock.
     fn input(&self, ledger: &AckLedger, step: &Value) -> Option<LedgerTransition> {
         if let Some(label) = step.get("control_record") {
             let label = label.as_str().unwrap();
@@ -469,9 +469,8 @@ impl AckRun {
                 .iter()
                 .map(|h| h.as_str().unwrap().to_owned())
                 .collect();
-            let revoked_at = step
-                .get("revoked_at_ms")
-                .map_or(self.now, |v| v.as_u64().unwrap());
+            // No `revoked_at_ms`: no authenticated original time.
+            let revoked_at = step.get("revoked_at_ms").map(|v| v.as_u64().unwrap());
             let t = ledger.record(rec, revoked_at, &covered, self.now);
             return Some(t.unwrap_or_else(|e| panic!("{}: record {label}: {e}", self.name())));
         }
@@ -491,6 +490,19 @@ impl AckRun {
                     None
                 }
                 None => Some(t.unwrap_or_else(|e| panic!("{}: ack: {e}", self.name()))),
+            };
+        }
+        if let Some(principal) = step.get("learn_revoked_at") {
+            let principal = principal.as_str().unwrap();
+            let at = step["revoked_at_ms"].as_u64().unwrap();
+            let t = ledger.learn_revoked_at(principal, at, self.now);
+            return match step.get("refused") {
+                Some(code) => {
+                    let e = t.expect_err("refused");
+                    assert_eq!(Some(e.code()), code.as_str(), "{}", self.name());
+                    None
+                }
+                None => Some(t.unwrap_or_else(|e| panic!("{}: learn: {e}", self.name()))),
             };
         }
         if step.get("tick").is_some() {
@@ -536,14 +548,21 @@ impl AckRun {
 
     /// Every step kind and the keys it takes (an unknown step or key
     /// fails the run).
-    const KINDS: [(&'static str, &'static [&'static str]); 15] = [
+    const KINDS: [(&'static str, &'static [&'static str]); 20] = [
         (
             "control_record",
             &["revoked_at_ms", "covered_hosts", "made", "commit"],
         ),
         ("control_ack", &["link", "made", "commit", "refused"]),
+        (
+            "learn_revoked_at",
+            &["revoked_at_ms", "made", "commit", "refused"],
+        ),
         ("tick", &["made", "commit"]),
         ("replica", &[]),
+        ("either_order", &["made"]),
+        ("branch", &[]),
+        ("expect_start", &[]),
         ("advance_ms", &[]),
         ("restart", &[]),
         ("expect_report", &[]),
@@ -551,6 +570,7 @@ impl AckRun {
         ("report_failure", &[]),
         ("resume_reporting", &["alerts"]),
         ("expect_resign_alerts", &[]),
+        ("expect_counts", &[]),
         ("expect_refused", &[]),
         ("expect_dropped", &[]),
         ("expect_stopped", &[]),
@@ -576,7 +596,7 @@ impl AckRun {
 
     fn step(&mut self, step: &Value) {
         match self.kind_of(step) {
-            "control_record" | "control_ack" | "tick" => {
+            "control_record" | "control_ack" | "learn_revoked_at" | "tick" => {
                 let Some(t) = self.input(&self.ledger, step) else {
                     self.report.pass();
                     return;
@@ -609,6 +629,87 @@ impl AckRun {
                 let t = self.input(&again, inner).unwrap();
                 assert_eq!(t.made, vec![], "{}: the replica that lost", self.name());
                 assert_eq!(t.next.to_json(), self.committed, "{}", self.name());
+            }
+            "either_order" => {
+                // Two Stations load the committed state; one takes the
+                // inputs in their order, the other in the reverse: the same
+                // next state, byte for byte, and the same reports made by
+                // the two together. The first commits.
+                let inner = step["either_order"].as_array().unwrap();
+                assert_eq!(inner.len(), 2, "{}", self.name());
+                for i in inner {
+                    let kind = self.kind_of(i);
+                    assert!(
+                        ["control_record", "control_ack", "learn_revoked_at", "tick"]
+                            .contains(&kind)
+                            && i.get("made").is_none(),
+                        "{}: {i}",
+                        self.name()
+                    );
+                }
+                let both = |x: &Value, y: &Value| {
+                    let l = AckLedger::from_json(&self.committed).unwrap();
+                    let t1 = self.input(&l, x).unwrap();
+                    let t2 = self.input(&t1.next, y).unwrap();
+                    let made: Vec<String> = t1
+                        .made
+                        .iter()
+                        .chain(&t2.made)
+                        .map(|i| i.report_id.clone())
+                        .collect();
+                    (t2.next, made)
+                };
+                let (n1, m1) = both(&inner[0], &inner[1]);
+                let (n2, m2) = both(&inner[1], &inner[0]);
+                assert_eq!(
+                    jcs(&n1.to_json()).unwrap(),
+                    jcs(&n2.to_json()).unwrap(),
+                    "{}: either order",
+                    self.name()
+                );
+                assert_eq!(m1, m2, "{}: either order", self.name());
+                assert_eq!(json!(m1), step["made"], "{}: made by {step}", self.name());
+                self.committed = n1.to_json();
+                self.ledger = n1;
+            }
+            "branch" => {
+                // Another history: a Station that loads the committed state
+                // and goes on alone through these steps; nothing of it
+                // (state, clock, report client ID, the Portal's records)
+                // reaches this one.
+                let saved = (
+                    self.ledger.clone(),
+                    self.committed.clone(),
+                    self.now,
+                    self.client_id.clone(),
+                    self.portal.clone(),
+                );
+                self.ledger = AckLedger::from_json(&self.committed).unwrap();
+                for inner in step["branch"].as_array().unwrap() {
+                    self.step(inner);
+                }
+                (
+                    self.ledger,
+                    self.committed,
+                    self.now,
+                    self.client_id,
+                    self.portal,
+                ) = saved;
+            }
+            "expect_start" => {
+                // Each revocation's start, as the state keeps it.
+                let starts: Map<String, Value> = self.ledger.to_json()["revocations"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(p, r)| (p.clone(), r["revoked_at_ms"].clone()))
+                    .collect();
+                assert_eq!(
+                    Value::Object(starts),
+                    step["expect_start"],
+                    "{}",
+                    self.name()
+                );
             }
             "advance_ms" => self.now += step["advance_ms"].as_u64().unwrap(),
             "restart" => {
@@ -674,6 +775,15 @@ impl AckRun {
                     .collect();
                 want.sort();
                 assert_eq!(self.ledger.resign_alerts(), want, "{}", self.name());
+            }
+            "expect_counts" => {
+                // The ledger's counts, as its state writes them (`done`).
+                assert_eq!(
+                    self.ledger.to_json()["done"],
+                    step["expect_counts"],
+                    "{}",
+                    self.name()
+                );
             }
             "expect_refused" => {
                 assert_eq!(
@@ -1251,7 +1361,7 @@ fn r9_control_ack_scenarios() {
         .map(|n| n.trim_end_matches(".json").to_owned())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 6, "{names:?}");
+    assert_eq!(names.len(), 8, "{names:?}");
     let mut passed = 0;
     for name in &names {
         let file = load(name);
@@ -1265,4 +1375,158 @@ fn r9_control_ack_scenarios() {
         passed += report.passed;
     }
     eprintln!("total: {passed} checked");
+}
+
+/// Astation #114, item 2, end to end: a current manager's original stop
+/// carried unchanged into a Station's replacement feed (it names the old
+/// feed) as two hosts apply it with `ControlState::apply` (one that read
+/// the old feed: each effect a duplicate; one that never did: applied),
+/// their acks built from those results naming the new feed and its cursor
+/// are exactly `r9-control-ack-replacement-feed`'s, and they settle a fresh
+/// ledger (item 6: the replacement ledger starts with no carried
+/// settlement), each effect counted per host through that record.
+#[test]
+fn replacement_feed_acks_are_the_hosts_results_and_settle_a_fresh_ledger() {
+    use atem_client::control::{AckResult, ControlAck, ControlState, FeedPos};
+
+    let file = load("r9-control-ack-replacement-feed");
+    let control = load("r9-vectors-host-work-control");
+    let record = |label: &str| {
+        let v = control["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["label"] == label)
+            .unwrap_or_else(|| panic!("no control record {label}"));
+        ControlRecord::parse(v["record"].to_string().as_bytes()).unwrap()
+    };
+    let feed = |name: &str| {
+        let st = &control["stations"][name];
+        (
+            st["origin"].as_str().unwrap().to_owned(),
+            st["feed_id"].as_str().unwrap().to_owned(),
+        )
+    };
+    let ((origin, old), (_, new)) = (feed("A"), feed("A2"));
+    let at = |feed_id: &str, feed_seq| {
+        Some(FeedPos {
+            origin: origin.clone(),
+            feed_id: feed_id.to_owned(),
+            feed_seq,
+        })
+    };
+    let v = Vectors::load();
+    let clock = Clock::at(1_793_621_000_000);
+    let l = Membership::verify_chain(
+        ACCOUNT,
+        &genesis_hash(),
+        &v.entries(&["E1", "E2", "E3", "E4", "E5", "E6"]),
+        &clock.now,
+    )
+    .unwrap()
+    .membership;
+
+    // The fixture's acks, read as the Station reads them.
+    let steps = file["steps"].as_array().unwrap();
+    let fixture_ack = |host: &str| {
+        steps
+            .iter()
+            .filter_map(|step| step.get("control_ack"))
+            .find(|ack| ack["host_id"] == host)
+            .unwrap_or_else(|| panic!("no ack of {host}"))
+            .clone()
+    };
+
+    // The snapshot as a host reads the replacement feed from 0: each
+    // record's per-effect results, as its ack carries them.
+    let snapshot = ["A2_cover", "M7_revoke_interrupt"];
+    let read_new_feed = |mut state: ControlState, host: &str| {
+        let mut results = Vec::new();
+        for (i, label) in snapshot.iter().enumerate() {
+            let rec = record(label);
+            let t = state.apply(&rec, &l, at(&new, i as u64 + 1), 6);
+            results.push(AckResult::Record {
+                record_id: rec.record_id().to_owned(),
+                effects: t.applied.effects,
+            });
+            state = t.next;
+        }
+        let ack = ControlAck {
+            account_id: ACCOUNT.into(),
+            genesis_hash: genesis_hash(),
+            host_id: host.into(),
+            host_trust_gen: 1,
+            origin: origin.clone(),
+            feed_id: new.clone(),
+            cursor: snapshot.len() as u64,
+            results,
+        };
+        (state, ack)
+    };
+    // host-b applied S1_cover and M7 from the old feed; host-c never read it.
+    let mut b = ControlState::new(&l);
+    for (i, label) in ["S1_cover", "M7_revoke_interrupt"].iter().enumerate() {
+        b = b.apply(&record(label), &l, at(&old, i as u64 + 1), 6).next;
+    }
+    let (b, ack_b) = read_new_feed(b, "host-b");
+    let (c, ack_c) = read_new_feed(ControlState::new(&l), "host-c");
+    let m7 = record("M7_revoke_interrupt");
+    for (state, ack, result) in [(&b, &ack_b, "duplicate"), (&c, &ack_c, "applied")] {
+        let AckResult::Record { effects, .. } = &ack.results[1] else {
+            unreachable!()
+        };
+        assert!(effects.iter().all(|e| e.result.code() == result), "{ack:?}");
+        assert_eq!(
+            state.standing("service:svc-discord").revoked.as_deref(),
+            Some(m7.record_id())
+        );
+        assert_eq!(
+            ack.to_json().unwrap(),
+            fixture_ack(&ack.host_id),
+            "{}'s ack",
+            ack.host_id
+        );
+    }
+
+    // A fresh ledger: nothing counted until a host's ack on the new feed.
+    let link = |name: &str| {
+        let l = &file["setup"]["links"][name];
+        LinkAssociation {
+            account_id: l["account_id"].as_str().unwrap().into(),
+            genesis_hash: Hash32::from_hex(l["genesis_hash"].as_str().unwrap()).unwrap(),
+            host_id: l["host_id"].as_str().unwrap().into(),
+            host_trust_gen: l["host_trust_gen"].as_u64().unwrap(),
+            connection_id: l["connection_id"].as_str().unwrap().into(),
+        }
+    };
+    let now = file["setup"]["station_now_ms"].as_u64().unwrap();
+    let mut ledger = AckLedger::new(&origin, ACCOUNT, genesis_hash()).unwrap();
+    let hosts = ["host-b".to_owned(), "host-c".to_owned()];
+    for label in snapshot {
+        let t = ledger
+            .record(&record(label), Some(now), &hosts, now)
+            .unwrap();
+        assert!(t.made.is_empty());
+        ledger = t.next;
+    }
+    assert_eq!(ledger.to_json()["done"], json!([]));
+    assert_eq!(ledger.resign_alerts(), vec![m7.record_id().to_owned()]);
+    for ack in [&ack_b, &ack_c] {
+        let t = ledger.ack(&link(&ack.host_id), ack, now).unwrap();
+        assert!(t.made.is_empty() && t.alerts.is_empty());
+        ledger = t.next;
+    }
+    assert!(ledger.resign_alerts().is_empty(), "settled on both hosts");
+    let counts = steps
+        .iter()
+        .filter_map(|step| step.get("expect_counts"))
+        .next_back()
+        .unwrap();
+    assert_eq!(ledger.to_json()["done"], *counts);
+    assert_eq!(
+        counts.as_array().unwrap().len(),
+        4,
+        "two effects, two hosts"
+    );
+    assert!(ledger.pending_reports().is_empty());
 }

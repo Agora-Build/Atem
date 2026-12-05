@@ -19,7 +19,6 @@ pub mod ops;
 pub mod project_scope;
 pub mod prompt_tags;
 pub mod protocol;
-pub mod push_queue;
 pub mod refusal_log;
 pub mod server;
 pub mod session_log;
@@ -33,6 +32,8 @@ pub mod worker_protocol;
 mod ops_tests;
 #[cfg(test)]
 mod server_tests;
+#[cfg(test)]
+mod test_r9;
 
 use crate::daemon::{self, DaemonFiles};
 use anyhow::Result;

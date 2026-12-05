@@ -14,19 +14,53 @@ ephemeral to the same bytes). It derives no verifier's verdict, but for
 `r9-vectors-host-envelope`, whose every check's verdict and reason it
 derives from the bytes, and `r9-vectors-host-route`'s refusals across the
 two kinds of proof (relay and proxy), which follow from a proof's type and
-signature, the device list and the receiver (II.4.2's checks 1
-to 6 and II.4.4's, written here from host-work-v1 §11.5). The other files'
-`expect` and each `reason` are checked by the Rust runner
-(`crates/atem-client/tests/vectors.rs`) and the binding suites.
+signature, and its relay replies and `service_suspended` notices, read with
+readers written here from R9.7b and the delegated host-work design III.5,
+the device list and the receiver (II.4.2's checks 1
+to 6 and II.4.4's, written here from host-work-v1 §11.5), and
+`r9-vectors-mailbox-calls`, whose refusal codes and scenario outcomes,
+answers and states it derives with readers and a model of the Station's
+mailbox written here from host-work-v1 §11.5 ("The mailbox calls"), not
+from the shared core's reference mailbox, and
+`r9-vectors-verifier-report`, whose every challenge reading, report code
+(in the agreed order) or verified fields, builder outcome and request
+finish it derives from that file's rules (session-v1 R9.2, Astation #101),
+and `r9-vectors-signer-report`, the same for a native manager's signer
+report, its exported records read with a control-record reader written
+here and its set hashes recomputed from the journal's bodies (host-work-v1
+§11.1 "The signer report", Astation #114), and
+`r9-vectors-station-binding`, the same for a native manager's Station
+binding proof (delegated host-work III.5 (b); its orders Atem's proposal,
+#120 comment 7207827118, agreed with Astation, Atem #210 comment
+7209922243), Astation's three posted examples included (their digests and
+both signatures), and `r9-vectors-resigned-copy`, whose every copy check's
+code and detail, or copy, it derives from the bytes (host-work-v1 §11.1
+condition (c), Astation #114), each copy's verify_control verdict derived
+from the replayed chain (its `checks` only a cross-check). The other files' `expect` and each `reason` are checked
+by the Rust runner (`crates/atem-client/tests/vectors.rs`) and the binding
+suites.
 It also recomputes every Station report id of the acknowledgment fixtures
 (`r9-control-ack-*`, host-work-v1 §11.4): the known answers of the
-reference ledger's `report_id`.
+reference ledger's `report_id`, and derives their `expect_counts` (the
+ledger's counts) and their reports (every report each step makes, in
+order, a final's `not_before` included, what the Station sends at each
+`expect_report`, and each `expect_start`: a revocation's start from the
+own revoke's `revoked_at_ms` or `issued_at`, lowered by every learned
+date) from the steps; from host-work-v1 §11.1 ("Resets"), the
+snapshot checker's answers and the stops in force of
+`r9-vectors-host-work-control`'s `snapshots` (each record's verdict taken
+from its `checks`, as the bound and O1 take each step's result); and, from host-work-v1 §4 and §11.2, the
+verdicts of `host-work/requests-v1`'s requests that name a task (the
+owner's ops naming a host sender's selector task among them), of its `work`
+and `reply` results and of its `answers` correlation.
 
 Usage: python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures
 
 Prints one line per case and exits non-zero on any mismatch. Each vectors
 file has its own checker in CHECKERS; a file without one isn't checked here
-yet (`crates/atem-client/tests/vectors.rs` runs every file).
+yet (`crates/atem-client/tests/vectors.rs` runs every file or names its
+runner: `r9-vectors-required-verifier`, which holds no cryptographic value,
+runs in `crates/atem-client/tests/required_verifier.rs`).
 """
 
 import hashlib
@@ -305,10 +339,15 @@ KEY_LABELS = {
     "host-a/host_key": "host-a host_channel_key",
     "host-evil/host_key": "host-evil host_key",
     "svc-discord/auth": "svc-discord auth",
+    # The control vectors' second service (their own chain enrols it).
+    "svc-other/auth": "svc-other auth",
     "browser/": "browser key",
     "K-gen-3/": "K-gen-3",
     "K-evil/": "K-evil",
     "not-recovery/": "not the recovery key",
+    # The verifier-report vectors' Ed25519 native (R9.2).
+    "dev-desk/auth": "dev-desk auth",
+    "dev-desk/enc": "dev-desk enc",
     "recovery/R": "recovery kit R",
     "recovery-2/R": "recovery-kit-2",
     # The delegated host-work actions (II.2.2, II.3.1, II.4.1).
@@ -739,7 +778,7 @@ def check_host_work_control(file, data, report, context):
     signing input and signature (by the test key named, and that key is the
     one the chain names for the body's signer wherever the chain holds
     it), each service record's principal_key against the r9_svc of the
-    principal's auth_key, each step's position against the stations, and
+    principal's auth_key on the record's own chains, each step's position against the stations, and
     the record digests a sequence's state keeps (by principal, then
     record_id: the SHA-256 of a body of that principal with that id), each
     `why` (of its kind, and on each effect exactly when it isn't in force),
@@ -748,11 +787,15 @@ def check_host_work_control(file, data, report, context):
     Rust runner's and the binding suites' (R9.12)."""
     keys = context["keys"]
     mlog = context["membership_log"]
-    entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"]}
+    # The chains name membership-log labels, or this file's own entries.
+    entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"] + data.get("entries", [])}
 
     def replay(chain):
         return Replay([entries[label] for label in LOG_L + list(chain)])
 
+    with report.case(file, "entries") as case:
+        check_report_entries(case, data, mlog)
+        case.check(all(e["label"] not in {v["label"] for v in mlog["log"] + mlog["others"]} for e in data["entries"]), "the file's own labels")
     with report.case(file, "account") as case:
         case.equal(data["account_id"], mlog["account_id"], "log L's account_id")
         case.equal(data["genesis_hash"], mlog["genesis_hash"], "log L's genesis_hash")
@@ -804,17 +847,27 @@ def check_host_work_control(file, data, report, context):
                         f"{body['signer']}'s key in L + {chain}",
                     )
 
-            # A service record's principal_key beside its key's r9_svc.
+            # A service record's principal_key beside its key's r9_svc, the
+            # key looked up on the record's own chains (the first that holds
+            # the principal: L for svc-discord, SO7 for svc-other; L for a
+            # record the parse refuses, which has none).
             if "r9_svc" in vector:
                 kind, _, name = body["principal"].partition(":")
-                key = replay([]).members.get(name)
-                case.check(kind == "service" and key is not None, "a service of log L")
+                chains = [c["chain"] for c in checks] or [[]]
+                held = [k for k in (replay(chain).members.get(name) for chain in chains) if k is not None]
+                case.check(kind == "service" and bool(held), "a service one of its chains holds")
+                key = held[0]
                 r9_svc = sha256(b64u_decode(key["pub"])).hex()
                 case.equal(r9_svc, vector["r9_svc"], "r9_svc = SHA-256 of the principal's auth_key")
                 if "key_mismatch" in reasons:
                     case.check(body["principal_key"] != r9_svc, "principal_key names another key (key_mismatch)")
                 else:
                     case.equal(body["principal_key"], r9_svc, "principal_key = r9_svc")
+            if "wrong_account" in reasons:
+                case.check(
+                    (body["account_id"], body["genesis_hash"]) != (data["account_id"], data["genesis_hash"]),
+                    "another account or genesis (wrong_account)",
+                )
             if "parse_error" in vector:
                 case.check(True, f"refused at parse ({vector['parse_error']}; not derived here)")
 
@@ -930,6 +983,244 @@ def check_host_work_control(file, data, report, context):
             ("colliding_id", "a hold under a counted id (evidence) refusing a release"),
         ]:
             case.check(kind in o1_seen, what)
+
+    answers = set()
+    for snap in data.get("snapshots", []):
+        with report.case(file, snap["label"]) as case:
+            answers.add(derive_snapshot(case, snap, by_label, entries))
+    with report.case(file, "snapshot codes") as case:
+        case.check(
+            answers == set(SNAPSHOT_CODES) | {"consistent"},
+            "the snapshot cases give every inconsistency code and a consistent answer",
+            f"got {sorted(answers)}",
+        )
+
+
+# check_snapshot_consistency's codes, in the order its checks run.
+SNAPSHOT_CODES = [
+    "invalid_retained", "invalid_record", "wrong_origin", "not_signed_anew", "not_candidate_feed",
+    "cover_not_first", "uncovered_cover", "not_above_mark", "coverage_dropped", "stop_lost",
+    "stop_not_resigned",
+]
+
+
+def snapshot_stops(labels, verdict, by_label, entry_at):
+    """The stops in force after the records `labels`, applied in order at
+    the list's head with each record left pending applied again after the
+    rest (no state machine): a service is revoked by its first valid
+    `revoke`, and interrupted once revoked when any valid record of it
+    carries an interrupt (a `revoke` with `interrupt_running`, or an
+    `interrupt_running`); a host principal's valid interrupt is in force at
+    its `revoke_seq` (a valid one names a revoke at or below the head)
+    unless that device-list revoke carried `interrupt_running: true`
+    itself, which interrupted with the entry. As each standing writes it:
+    `{revoked?, interrupted}`, only principals with one."""
+    revoked, interrupting, hosts = {}, set(), {}
+    for label in labels:
+        if verdict(label)["verdict"] != "valid":
+            continue
+        body = by_label[label]["record"]["body"]
+        p, action = body["principal"], body["action"]
+        if p.startswith("host:"):
+            entry = entry_at(body["revoke_seq"])
+            if not entry.get("interrupt_running"):
+                hosts.setdefault(p, set()).add(str(body["revoke_seq"]))
+            continue
+        if action == "revoke":
+            revoked.setdefault(p, body["record_id"])
+        if (action == "revoke" and body["interrupt_running"]) or action == "interrupt_running":
+            interrupting.add(p)
+    out = {}
+    for p, by in revoked.items():
+        out[p] = {"interrupted": [by] if p in interrupting else [], "revoked": by}
+    for p, seqs in hosts.items():
+        out[p] = {"interrupted": sorted(seqs)}
+    return out
+
+
+def derive_snapshot(case, snap, by_label, entries):
+    """A snapshot case (Astation #114, items 2 and 6), derived from the file
+    alone: each record's verdict is its `checks` on the case's chain (the
+    Rust runner and the suites pin those). First the retained records:
+    invalid_retained for the first that isn't valid (reason: the
+    verdict's; index: its position in retained), a removed manager's stop
+    excepted. Then record by record in publication order: invalid_record (not valid; reason: the verdict's), wrong_origin
+    (a service's record naming another origin), not_signed_anew (a cover,
+    hold or release whose wire record, body and sig, is a retained one's),
+    not_candidate_feed (a record signed anew with the service's own key,
+    signer = principal, naming another feed than the candidate; a current
+    manager's stop may name any feed of the origin, and so may a retained
+    revoke or interrupt_running carried unchanged, whoever signed it),
+    cover_not_first (a covered principal's first record isn't its cover, or
+    a hold or release before its principal's cover), uncovered_cover,
+    not_above_mark (signed anew with the service's own key, issued at or
+    below its principal's mark or with no mark). Then, at index the
+    snapshot's length, cover_not_first for a covered principal with no
+    cover; then coverage_dropped for a provisioned service (in sorted
+    order) neither covered, nor revoked by a revoke of it the snapshot
+    carries, nor removed from the device list at the head (a `remove` of it
+    in L + chain); then each effect of each retained revoke or interrupt_running
+    (valid, or a removed manager's), in the retained order (the revocation, then
+    the interrupt), not in force after the snapshot alone (snapshot_stops;
+    a service's interrupt is due once its principal is revoked by a
+    retained revoke or after the snapshot; one not yet due needs an
+    interrupt_running of its principal in the snapshot, which a new host
+    holds pending; a host principal's is in force too when its device-list
+    revoke carried interrupt_running): stop_lost
+    when that stop is valid at the head, stop_not_resigned (reason
+    removed_manager) when a removed manager signed it, record_id that
+    stop. The answer must be
+    `expect`, and `in_force` the stops derived after the retained records,
+    the snapshot alone and both in order; a host that read the old feed
+    keeps every stop. Returns the answer's code, or `consistent`."""
+    got, verdict, entry_at = snapshot_answer(case, snap, by_label, entries)
+    case.equal(got, snap["expect"], "the answer, derived from the verdicts, the feeds, the marks and the effects")
+    in_force = {
+        "retained": snapshot_stops(snap["retained"], verdict, by_label, entry_at),
+        "snapshot": snapshot_stops(snap["snapshot"], verdict, by_label, entry_at),
+        "snapshot_over_retained": snapshot_stops(snap["retained"] + snap["snapshot"], verdict, by_label, entry_at),
+    }
+    case.equal(in_force, snap["in_force"], "in_force: the stops after the retained records, the snapshot alone and both")
+    kept = all(in_force["snapshot_over_retained"].get(p) == s for p, s in in_force["retained"].items())
+    case.check(kept, "a host that read the old feed keeps every stop it had")
+    return got.get("code", "consistent")
+
+
+def snapshot_answer(case, snap, by_label, entries):
+    """check_snapshot_consistency's answer for a snapshot case (derive_snapshot's
+    rules), with the verdict and entry readers it used: (answer, verdict,
+    entry_at). `by_label` holds the records (each with its `checks`),
+    `entries` the device-list bodies by label (L's and the chain's)."""
+    chain = snap["chain"]
+    replay_bodies = [entries[label] for label in LOG_L + list(chain)]
+
+    def entry_at(seq):
+        return replay_bodies[seq - 1] if 1 <= seq <= len(replay_bodies) else {}
+
+    def verdict(label):
+        found = [c for c in by_label[label].get("checks", []) if c["chain"] == chain]
+        if len(found) != 1:
+            case.fail(f"{label} has no verdict on L + {chain}")
+            return {"verdict": "unknown"}
+        return found[0]
+
+    covered, marks = set(snap["covered"]), snap["marks"]
+    case.equal(sorted(covered), snap["covered"], "covered: sorted, each once")
+    provisioned = snap["provisioned"]
+    case.equal(sorted(set(provisioned)), provisioned, "provisioned: sorted, each once")
+    case.check(all(sr_device_id(p, "service:") for p in provisioned), "provisioned: service principals")
+    removed = {b["device_id"] for b in replay_bodies if b["action"] == "remove"}
+
+    def answer():
+        def at(index, code, body=None, principal=None, reason=None, effect=None, revoke_seq=None):
+            out = {"consistent": False, "index": index, "code": code}
+            if body is not None:
+                out["record_id"] = body["record_id"]
+            if principal is not None:
+                out["principal"] = principal
+            if reason is not None:
+                out["reason"] = reason
+            if effect is not None:
+                out["effect"] = effect
+            if revoke_seq is not None:
+                out["revoke_seq"] = revoke_seq
+            return out
+
+        for i, label in enumerate(snap["retained"]):
+            v = verdict(label)
+            if v["verdict"] != "valid" and v.get("reason") != "removed_manager":
+                body = by_label[label]["record"]["body"]
+                return at(i, "invalid_retained", body, body["principal"], v.get("reason"))
+        seen, covers = set(), set()
+        for i, label in enumerate(snap["snapshot"]):
+            body = by_label[label]["record"]["body"]
+            p, action = body["principal"], body["action"]
+            v = verdict(label)
+            if v["verdict"] != "valid":
+                return at(i, "invalid_record", body, p, v.get("reason"))
+            # A retained record carried as it is: the same wire record, body
+            # and sig. A retained stop so carried is no record signed anew,
+            # whoever signed it; a cover, hold or release must be signed anew.
+            stop = action in ("revoke", "interrupt_running")
+            retained = any(by_label[r]["record"] == by_label[label]["record"] for r in snap["retained"])
+            anew = body["signer"] == p and not (stop and retained)
+            if "origin" in body:
+                if body["origin"] != snap["origin"]:
+                    return at(i, "wrong_origin", body, p)
+                if retained and not stop:
+                    return at(i, "not_signed_anew", body, p)
+                if anew and body["feed_id"] != snap["candidate_feed_id"]:
+                    return at(i, "not_candidate_feed", body, p)
+            first = p not in seen
+            seen.add(p)
+            if (first and action != "cover" and p in covered) or (action in ("hold", "release") and p not in covers):
+                return at(i, "cover_not_first", body, p)
+            if action == "cover" and p not in covered:
+                return at(i, "uncovered_cover", body, p)
+            if anew and (p not in marks or body["issued_at"] <= marks[p]):
+                return at(i, "not_above_mark", body, p)
+            if action == "cover":
+                covers.add(p)
+        end = len(snap["snapshot"])
+        for p in sorted(covered - covers):
+            return at(end, "cover_not_first", principal=p)
+        # A provisioned service stops needing a cover only at a revoke of it
+        # the snapshot carries (each verified at the head by now) or its
+        # removal at the head.
+        for p in provisioned:
+            revoked_here = any(
+                by_label[l]["record"]["body"]["principal"] == p and by_label[l]["record"]["body"]["action"] == "revoke"
+                for l in snap["snapshot"]
+            )
+            if p not in covered and not revoked_here and p[len("service:"):] not in removed:
+                return at(end, "coverage_dropped", principal=p)
+        fresh = snapshot_stops(snap["snapshot"], verdict, by_label, entry_at)
+        revoked = {
+            by_label[r]["record"]["body"]["principal"]
+            for r in snap["retained"]
+            if by_label[r]["record"]["body"]["action"] == "revoke"
+        }
+        for label in snap["retained"]:
+            body = by_label[label]["record"]["body"]
+            p, action = body["principal"], body["action"]
+            if action not in ("revoke", "interrupt_running"):
+                continue
+            v = verdict(label)
+            valid = v["verdict"] == "valid"
+            code, reason = ("stop_lost", None) if valid else ("stop_not_resigned", "removed_manager")
+            has = fresh.get(p, {"interrupted": []})
+            if p.startswith("host:"):
+                seq = body["revoke_seq"]
+                entry = entry_at(seq)
+                by_entry = (
+                    entry.get("action") == "host_sender_revoke"
+                    and entry.get("host_id") == p[len("host:"):]
+                    and entry.get("interrupt_running") is True
+                )
+                if not by_entry and str(seq) not in has["interrupted"]:
+                    return at(end, code, body, p, reason, "interrupt", seq)
+                continue
+            revokes = action == "revoke"
+            interrupts = action == "interrupt_running" or (revokes and body["interrupt_running"])
+            if revokes and "revoked" not in has:
+                return at(end, code, body, p, reason, "revocation")
+            # Due once its principal is revoked: then in force. Not yet due,
+            # it waits pending on a host that read the old feed, so the
+            # snapshot must hold an interrupt_running of that principal.
+            due = revokes or p in revoked or "revoked" in has
+            if due:
+                kept = bool(has["interrupted"])
+            else:
+                kept = any(
+                    by_label[s]["record"]["body"]["principal"] == p
+                    and by_label[s]["record"]["body"]["action"] == "interrupt_running"
+                    for s in snap["snapshot"]
+                )
+            if interrupts and not kept:
+                return at(end, code, body, p, reason, "interrupt")
+        return {"consistent": True}
+
+    return answer(), verdict, entry_at
 
 
 # Applied::why's codes (host-work-v1 §11.1), by what they explain.
@@ -1213,14 +1504,24 @@ def ids_in(step):
     return out
 
 
+def flat_steps(steps):
+    """Every step, a branch's inside it (in order) included."""
+    for step in steps:
+        yield step
+        yield from flat_steps(step.get("branch", []))
+
+
 def check_control_ack(file, data, report, context):
     """A Station acknowledgment fixture (test 48): its device list is log
     L's, its records and integrations are the control vectors', every ack
     claims its link's association at the Station's origin and names records
     of the vectors, and every report id it names is one of its reports',
     recomputed here: each expected report's id from its own kind,
-    integration and host. Which reports are made, and when, is the ledger's
-    (the Rust runner and the binding suites, R9.12)."""
+    integration and host; each `expect_counts`, the ledger's counts
+    (derive_counts); and every report each step makes, what the Station
+    sends at each `expect_report`, and each start (derive_reports). A
+    `branch` is another history from the committed state, checked as one
+    and kept apart."""
     mlog = context["membership_log"]
     control = context["host_work_control"]
     records = {v["label"]: v["record"]["body"] for v in control["records"]}
@@ -1253,7 +1554,7 @@ def check_control_ack(file, data, report, context):
             known[rid] = ("revocation_applied", integration, host)
 
     with report.case(file, "report ids") as case:
-        steps = data["steps"]
+        steps = list(flat_steps(data["steps"]))
         named = [rid for step in steps for rid in ids_in(step)]
         unknown = sorted({rid for rid in named if rid not in known})
         case.check(not unknown, f"{len(set(named))} distinct report ids, each one of the station's reports", f"unknown {unknown}")
@@ -1288,6 +1589,8 @@ def check_control_ack(file, data, report, context):
                 acks.append(step)
             if "replica" in step:
                 collect(step["replica"])
+            for inner in step.get("either_order", []) + step.get("branch", []):
+                collect(inner)
 
         for step in data["steps"]:
             collect(step)
@@ -1307,6 +1610,347 @@ def check_control_ack(file, data, report, context):
             if not all(r.get("record_id", "") in ids for r in a["results"]):
                 bad.append(f"{step['link']}'s ack names a record outside the vectors")
         case.check(not bad, f"{len(acks)} acks: each claims its link's association (or is refused not_the_link), at the station's origin, naming records of the vectors", "; ".join(bad))
+
+    if any("expect_counts" in step for step in flat_steps(data["steps"])):
+        with report.case(file, "counts") as case:
+            derive_counts(case, data, records)
+
+    with report.case(file, "reports") as case:
+        derive_reports(case, data, records)
+
+
+# A count's effect, in the ledger's order: the revocation before the interrupt.
+COUNT_EFFECTS = {"revocation": 0, "interrupt": 1}
+
+
+def derive_counts(case, data, records):
+    """The ledger's counts (its state's `done`), derived from the steps
+    alone (no ledger): the Station tracks each `revoke` and
+    `interrupt_running` it records (once per record_id), and each ack it
+    takes (not refused, committed) counts, for the link's host, every
+    effect of a tracked record whose result is `applied` or `duplicate`,
+    once per principal, effect (an interrupt at a host principal's
+    revoke_seq) and host, through the first record that said so; a cover,
+    hold or release, a pending or refused result, the cursor and the feed
+    the ack names count nothing. A `replica` step counts once, a step with
+    `commit: false` not at all, a restart keeps what was committed. Each
+    `expect_counts` must be those counts, sorted by principal, effect
+    (revocation first), revoke_seq and host."""
+    hosts = {name: link["host_id"] for name, link in data["setup"]["links"].items()}
+    tracked, counts, wrong = {}, {}, []
+
+    def apply(step):
+        if step.get("commit") is False:
+            return
+        if "control_record" in step:
+            body = records[step["control_record"]]
+            effects = {"revoke": ["revocation", "interrupt"] if body.get("interrupt_running") else ["revocation"],
+                       "interrupt_running": ["interrupt"]}.get(body["action"])
+            if effects is not None:
+                tracked.setdefault(body["record_id"], (body["principal"], effects, body.get("revoke_seq")))
+        if "control_ack" in step and "refused" not in step:
+            host = hosts[step["link"]]
+            for result in step["control_ack"]["results"]:
+                if result.get("record_id") not in tracked:
+                    continue
+                principal, effects, revoke_seq = tracked[result["record_id"]]
+                for e in result["effects"]:
+                    if e["result"] in ("applied", "duplicate"):
+                        seq = revoke_seq if e["effect"] == "interrupt" else None
+                        counts.setdefault((principal, e["effect"], seq, host), result["record_id"])
+        if "replica" in step:
+            apply(step["replica"])
+        for inner in step.get("either_order", []):
+            apply(inner)
+
+    checked = 0
+
+    def run(steps, where):
+        nonlocal tracked, counts, checked
+        for i, step in enumerate(steps, 1):
+            apply(step)
+            if "branch" in step:
+                # Another history: nothing of it reaches this one.
+                saved = (dict(tracked), dict(counts))
+                run(step["branch"], f"{where}{i}.")
+                tracked, counts = saved
+            if "expect_counts" in step:
+                checked += 1
+                keys = sorted(counts, key=lambda k: (k[0], COUNT_EFFECTS[k[1]], -1 if k[2] is None else k[2], k[3]))
+                want = []
+                for principal, effect, seq, host in keys:
+                    count = {"effect": effect, "host": host, "principal": principal, "record_id": counts[(principal, effect, seq, host)]}
+                    if seq is not None:
+                        count["revoke_seq"] = seq
+                    want.append(count)
+                if step["expect_counts"] != want:
+                    wrong.append(f"{where}{i}")
+
+    run(data["steps"], "")
+    case.check(
+        not wrong,
+        f"{checked} expect_counts: each the counts derived from the records tracked and the acks taken, per principal, effect and host, through the first record that said so"
+        + (f" (not: steps {wrong})" if wrong else ""),
+    )
+
+
+REVOCATION_DEADLINE_MS = 24 * 60 * 60 * 1000
+REVOCATION_START_SLACK_MS = 60 * 60 * 1000
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def derive_reports(case, data, records):
+    """Every report the Station makes, and what it sends, derived from the
+    steps alone (no ledger; host-work-v1 §11.4, "Reports"). The Station's
+    own first `revoke` of a principal (signed with its key, not a member's)
+    starts its revocation, covering the step's hosts, at min(revoked_at_ms,
+    issued_at + 1 hour), or at its issued_at with no revoked_at_ms (no
+    authenticated original time: late, never early); a learned original
+    time lowers the start, after the final too, where it makes nothing
+    (`learn_revoked_at`; refused `unknown_revocation` without an own revoke,
+    `malformed` above 2^53 - 1). Every record, ack, learn and tick first
+    makes the final of each revocation whose start + 24 hours its time
+    reached. A covered host is reported (`revocation_applied`, naming the
+    record) at its first `applied` or `duplicate` (any record of the
+    principal) once the own revoke is recorded, and at the own revoke for
+    the hosts counted before it, in host order; the revocation is
+    `all_applied` once every covered host is counted. A final names in
+    `not_before` the reports of the covered hosts counted when it is made
+    (sorted), the others as `pending_hosts`. A learn or a tick makes no
+    per-host report. Each step's `made` is exactly the reports derived for
+    it, in order; each `expect_report` exactly what the Station sends now
+    (for each principal its earliest report not settled, once every report
+    its `not_before` names is settled; nothing while reporting is
+    stopped), every report it confirms or fails one of those; each
+    `expect_start`, `expect_refused`, `expect_dropped` and `expect_stopped`
+    the derived one. A `replica` step counts once, a step with `commit:
+    false` not at all, `either_order` gives the same state and reports in
+    both orders (the first kept), and a `branch` is another history, kept
+    apart."""
+    setup = data["setup"]
+    station = setup["station"]
+    account, genesis = station["account_id"], station["genesis_hash"]
+    hosts = {name: link["host_id"] for name, link in setup["links"].items()}
+    wrong, made_count, checked = [], 0, 0
+
+    def fresh():
+        # tracked: record_id -> principal; counted: (principal, host) -> the
+        # record that first said so; revs: principal -> {integration,
+        # covered, start, final}; pending: the intents not settled, in the
+        # order made, each with its principal.
+        return {
+            "tracked": {}, "counted": {}, "revs": {}, "pending": [], "refused": set(),
+            "dropped": {}, "stopped": None, "client_id": setup.get("report_client_id"),
+        }
+
+    def copy(st):
+        out = dict(st)
+        out.update(
+            tracked=dict(st["tracked"]), counted=dict(st["counted"]), pending=list(st["pending"]),
+            revs={p: dict(r) for p, r in st["revs"].items()}, refused=set(st["refused"]), dropped=dict(st["dropped"]),
+        )
+        return out
+
+    def applied_id(st, principal, host):
+        return report_id("revocation_applied", account, genesis, principal, st["revs"][principal]["integration"], host)
+
+    def make(st, principal, rid, report, not_before, made):
+        st["pending"].append((principal, {"not_before": not_before, "report": report, "report_id": rid}))
+        made.append(rid)
+
+    def report_applied(st, principal, host, made):
+        r = st["revs"][principal]
+        report = {"host": host, "integration_id": r["integration"], "kind": "revocation_applied", "record_id": st["counted"][(principal, host)]}
+        make(st, principal, applied_id(st, principal, host), report, [], made)
+
+    def finish(st, principal, made):
+        r = st["revs"][principal]
+        done = [h for h in sorted(r["covered"]) if (principal, h) in st["counted"]]
+        pending = [h for h in sorted(r["covered"]) if (principal, h) not in st["counted"]]
+        r["final"] = ("deadline_passed", pending) if pending else ("all_applied", [])
+        report = {"integration_id": r["integration"], "kind": "revoked", "outcome": r["final"][0], "pending_hosts": pending}
+        rid = report_id("revoked", account, genesis, principal, r["integration"])
+        make(st, principal, rid, report, sorted(applied_id(st, principal, h) for h in done), made)
+
+    def when_all_applied(st, principal, made):
+        r = st["revs"][principal]
+        if r["final"] is None and all((principal, h) in st["counted"] for h in r["covered"]):
+            finish(st, principal, made)
+
+    def pass_deadlines(st, now, made):
+        for principal in sorted(st["revs"]):
+            r = st["revs"][principal]
+            if r["final"] is None and now >= r["start"] + REVOCATION_DEADLINE_MS:
+                finish(st, principal, made)
+
+    def transition(st, step, now, where):
+        """The state after an input step, and the reports it made; None when
+        the step is refused (nothing changes)."""
+        if "refused" in step:
+            if "learn_revoked_at" in step:
+                at, principal = step["revoked_at_ms"], step["learn_revoked_at"]
+                code = "malformed" if at > MAX_SAFE_INTEGER else None if principal in st["revs"] else "unknown_revocation"
+                if code != step["refused"]:
+                    wrong.append(f"{where}: refused {code}, not {step['refused']}")
+            return None
+        st, made = copy(st), []
+        pass_deadlines(st, now, made)
+        if "control_record" in step:
+            body = records[step["control_record"]]
+            effects = {"revoke": ["revocation"], "interrupt_running": ["interrupt"]}.get(body["action"])
+            if effects is not None and body["record_id"] not in st["tracked"]:
+                principal = body["principal"]
+                st["tracked"][body["record_id"]] = principal
+                own = not body["signer"].startswith("member:")
+                if own and "revocation" in effects and principal not in st["revs"]:
+                    issued = body["issued_at"]
+                    start = min(step.get("revoked_at_ms", issued), issued + REVOCATION_START_SLACK_MS)
+                    covered = set(step["covered_hosts"])
+                    st["revs"][principal] = {"integration": body["about"]["integration_id"], "covered": covered, "start": start, "final": None}
+                    for host in sorted(covered):
+                        if (principal, host) in st["counted"]:
+                            report_applied(st, principal, host, made)
+                    when_all_applied(st, principal, made)
+                    pass_deadlines(st, now, made)
+        elif "control_ack" in step:
+            host = hosts[step["link"]]
+            for result in step["control_ack"]["results"]:
+                principal = st["tracked"].get(result.get("record_id"))
+                if principal is None:
+                    continue
+                for e in result["effects"]:
+                    if e["effect"] == "revocation" and e["result"] in ("applied", "duplicate"):
+                        if (principal, host) not in st["counted"]:
+                            st["counted"][(principal, host)] = result["record_id"]
+                            r = st["revs"].get(principal)
+                            if r is not None and host in r["covered"]:
+                                report_applied(st, principal, host, made)
+                                when_all_applied(st, principal, made)
+        elif "learn_revoked_at" in step:
+            r = st["revs"].get(step["learn_revoked_at"])
+            if r is None:
+                wrong.append(f"{where}: a learn with no own revoke is refused unknown_revocation")
+            elif step["revoked_at_ms"] > MAX_SAFE_INTEGER:
+                wrong.append(f"{where}: a learn above 2^53 - 1 is refused malformed")
+            else:
+                # After the final too, where it makes nothing.
+                r["start"] = min(r["start"], step["revoked_at_ms"])
+                pass_deadlines(st, now, made)
+        return st, made
+
+    def offered(st):
+        """What the Station sends now: per principal its earliest report not
+        settled, once what its `not_before` names is settled."""
+        if st["stopped"] is not None:
+            return []
+        waiting = {intent["report_id"] for _, intent in st["pending"]}
+        seen, out = set(), []
+        for principal, intent in st["pending"]:
+            if principal in seen:
+                continue
+            seen.add(principal)
+            if not any(rid in waiting for rid in intent["not_before"]):
+                out.append(intent)
+        return out
+
+    def settle(st, rid):
+        before = len(st["pending"])
+        st["pending"] = [(p, i) for p, i in st["pending"] if i["report_id"] != rid]
+        return len(st["pending"]) != before
+
+    def sendable(st, rid, at):
+        if not any(i["report_id"] == rid for i in offered(st)):
+            wrong.append(f"{at}: {rid} is not sendable")
+
+    def answer_of(status):
+        if status == "no_answer" or status in (401, 408, 429) or 500 <= status <= 599:
+            return "retry"
+        return {200: "confirm", 403: "stop_reporting"}.get(status, "refuse")
+
+    def run(st, now, steps, where):
+        nonlocal made_count, checked
+        for i, step in enumerate(steps, 1):
+            at = f"{where}{i}"
+            inputs = ("control_record", "control_ack", "learn_revoked_at", "tick")
+            if any(k in step for k in inputs) or "replica" in step:
+                inner = step.get("replica", step)
+                t = transition(st, inner, now, at)
+                if t is None:
+                    continue
+                if inner["made"] != t[1]:
+                    wrong.append(f"{at}: made {inner['made']}, derived {t[1]}")
+                made_count += len(t[1])
+                if inner.get("commit") is not False:
+                    st = t[0]
+            elif "either_order" in step:
+                def both(first, second):
+                    after, made = transition(st, first, now, at)
+                    after, more = transition(after, second, now, at)
+                    return after, made + more
+
+                x, y = step["either_order"]
+                (s1, m1), (s2, m2) = both(x, y), both(y, x)
+                if s1 != s2 or m1 != m2:
+                    wrong.append(f"{at}: the two orders differ")
+                if step["made"] != m1:
+                    wrong.append(f"{at}: made {step['made']}, derived {m1}")
+                made_count += len(m1)
+                st = s1
+            elif "branch" in step:
+                run(copy(st), now, step["branch"], f"{at}.")
+            elif "advance_ms" in step:
+                now += step["advance_ms"]
+            elif "expect_start" in step:
+                checked += 1
+                starts = {p: r["start"] for p, r in st["revs"].items()}
+                if step["expect_start"] != starts:
+                    wrong.append(f"{at}: starts {step['expect_start']}, derived {starts}")
+            elif "expect_report" in step:
+                checked += 1
+                if step["expect_report"] != offered(st):
+                    wrong.append(f"{at}: sends {step['expect_report']}, derived {offered(st)}")
+            elif "confirm" in step:
+                sendable(st, step["confirm"], at)
+                st = copy(st)
+                settle(st, step["confirm"])
+            elif "report_failure" in step:
+                f = step["report_failure"]
+                sendable(st, f["report_id"], at)
+                answer = answer_of(f["status"])
+                if answer != f["answer"]:
+                    wrong.append(f"{at}: status {f['status']} is {answer}, not {f['answer']}")
+                st = copy(st)
+                if answer == "refuse" and settle(st, f["report_id"]):
+                    st["refused"].add(f["report_id"])
+                elif answer == "stop_reporting" and st["stopped"] is None:
+                    st["stopped"] = st["client_id"]
+            elif "resume_reporting" in step:
+                st = copy(st)
+                st["client_id"] = step["resume_reporting"]
+                if st["stopped"] is not None and st["stopped"] != st["client_id"]:
+                    for _, intent in st["pending"]:
+                        st["dropped"][intent["report_id"]] = st["stopped"]
+                    st["pending"] = []
+                st["stopped"] = None
+            elif "expect_refused" in step:
+                checked += 1
+                if step["expect_refused"] != sorted(st["refused"]):
+                    wrong.append(f"{at}: refused {step['expect_refused']}, derived {sorted(st['refused'])}")
+            elif "expect_dropped" in step:
+                checked += 1
+                if step["expect_dropped"] != sorted(st["dropped"]):
+                    wrong.append(f"{at}: dropped {step['expect_dropped']}, derived {sorted(st['dropped'])}")
+            elif "expect_stopped" in step:
+                checked += 1
+                if step["expect_stopped"] != (st["stopped"] or False):
+                    wrong.append(f"{at}: stopped {step['expect_stopped']}, derived {st['stopped']}")
+
+    run(fresh(), setup["station_now_ms"], data["steps"], "")
+    case.check(
+        not wrong,
+        f"{made_count} reports made, each exactly at the step and in the order derived (a final after the deadline from the own revoke's revoked_at_ms or issued_at, clamped and lowered by every learn, or at its last covered host; its not_before the reports of the hosts counted then; none from a learn or a tick); {checked} sends, starts, refusals, drops and stops, each the derived one",
+        "; ".join(wrong),
+    )
 
 
 # ------------------------------------------------- r9-vectors-push-hint
@@ -1395,19 +2039,31 @@ UUID_V4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 def delegated_task(facts):
     """Only a delegated sender's task raises an alert (host-work-v1 §11.3):
     a UUID v4 task of a `member:`, `service:` or `host:` sender (an id of
-    1-128 bytes of [A-Za-z0-9._:-])."""
-    return (
-        re.fullmatch(UUID_V4, facts["task_id"]) is not None
-        and re.fullmatch(r"(member|service|host):[A-Za-z0-9._:-]{1,128}", facts["sender"]) is not None
+    1-128 bytes of [A-Za-z0-9._:-]), or a host sender's selector task (its
+    UUID v5, host-work-v1 §11.5)."""
+    sender_ok = re.fullmatch(r"(member|service|host):[A-Za-z0-9._:-]{1,128}", facts["sender"]) is not None
+    task = facts["task_id"]
+    return sender_ok and (
+        re.fullmatch(UUID_V4, task) is not None
+        or facts["sender"].startswith("host:") and re.fullmatch(UUID_V5, task) is not None
     )
 
 
-# Unicode's White_Space property (PropList.txt), written out: an alert's
-# reason must carry something else (host-work-v1 §11.3).
-WHITE_SPACE = set(
-    "\t\n\x0b\x0c\r \x85\xa0\u1680" + "".join(chr(c) for c in range(0x2000, 0x200B))
-    + "\u2028\u2029\u202f\u205f\u3000"
-)
+# Unicode's White_Space property (PropList.txt, Unicode 18.0.0), as
+# inclusive code point ranges, written out from the core's generated table
+# (`crates/atem-client/src/session/framing/unicode_data.rs`'s WHITE_SPACE,
+# made by `scripts/gen-framing-unicode.py`) so this checker doesn't depend on
+# Python's own Unicode data: `str.isspace()` is another set (it adds U+001C
+# to U+001F). `cargo test -p atem-client --test vectors
+# checker_white_space_is_the_framing_modules` holds them equal. An alert's
+# reason (host-work-v1 §11.3), a failed resolution's detail (§11.2) and a
+# Station's text (session-v1 R9.7b) must each carry something else.
+WHITE_SPACE_RANGES = [
+    (0x0009, 0x000D), (0x0020, 0x0020), (0x0085, 0x0085), (0x00A0, 0x00A0),
+    (0x1680, 0x1680), (0x2000, 0x200A), (0x2028, 0x2029), (0x202F, 0x202F),
+    (0x205F, 0x205F), (0x3000, 0x3000),
+]
+WHITE_SPACE = {chr(c) for a, b in WHITE_SPACE_RANGES for c in range(a, b + 1)}
 
 
 # General_Category Cf (format characters) of Unicode 18.0.0, as inclusive
@@ -1630,12 +2286,15 @@ def verifier_ok(v):
 
 def check_delegated_wire(file, data, report, context):
     """Delegated host work's session-v1 shapes (R9.14): host_enc_key_get, its
-    host_enc_key answer, and receipts with and without provenance; and the r9
-    welcome's optional verifier (R9.2, R9.8; Atem's proposal). Each case's
-    verdict is recomputed here from the rules as R9.14, R9.8 and R9.2 write
-    them, the valid answer's enc_sig is verified with host-a's host_key of log
-    L over the enc() input built here, and the release's own verifier is
-    R9.2's sixteen actions at version 2."""
+    host_enc_key answer, host_enc_key_new and its pending answer (the routine
+    rotation, agreed with Astation 2026-11-23, #120 comment 7089435308), and
+    receipts with and without provenance; and the r9 welcome's optional
+    verifier (R9.2, R9.8; Atem's proposal). Each case's verdict is recomputed
+    here from the rules as R9.14, R9.8 and R9.2 write them, the valid
+    answers' enc_sig is verified with host-a's host_key of log L over the
+    enc() input built here, every exchange of host_enc_key_new gets the one
+    pending key with its own request echoed, and the release's own verifier
+    is R9.2's sixteen actions at version 2."""
     ID = r"[A-Za-z0-9._:-]{1,128}"
 
     def whole(case):
@@ -1666,6 +2325,23 @@ def check_delegated_wire(file, data, report, context):
         data_ = session_data(whole(case), ["v", "op", "id"])
         return data_ is not None and data_["v"] == 1 and data_["op"] == "host_enc_key_get" and uuid4(data_["id"])
 
+    def new_ok(case):
+        data_ = session_data(whole(case), ["v", "op", "id", "request_id"])
+        return (
+            data_ is not None and data_["v"] == 1 and data_["op"] == "host_enc_key_new"
+            and uuid4(data_["id"]) and uuid4(data_["request_id"])
+        )
+
+    def pending_ok(case):
+        # A host_enc_key_new's answer: the get's answer and exactly
+        # request_id (a UUID v4) and state "pending".
+        message = whole(case)
+        data_ = session_data(message, ["v", "op", "id", "re", "request_id", "state", "host_id", "host_trust_gen", "enc_key", "enc_sig"])
+        if data_ is None or data_["state"] != "pending" or not uuid4(data_["request_id"]):
+            return False
+        rest = {k: v for k, v in data_.items() if k not in ("request_id", "state")}
+        return key_ok({"message": {"type": "session", "data": rest}})
+
     def key_ok(case):
         data_ = session_data(whole(case), ["v", "op", "id", "re", "host_id", "host_trust_gen", "enc_key", "enc_sig"])
         if data_ is None:
@@ -1690,10 +2366,18 @@ def check_delegated_wire(file, data, report, context):
         if has != [True, True] or data_.get("kind") != "prompt":
             return False
         sender = data_["sender"]
+        # A UUID v4 task, or a host sender's selector task (its UUID v5,
+        # host-work-v1 §11.5).
+        task = data_["task_id"]
         return (
-            uuid4(data_["task_id"])
-            and isinstance(sender, str)
+            isinstance(sender, str)
             and re.fullmatch(r"(member|service|host):" + ID, sender) is not None
+            and (
+                uuid4(task)
+                or sender.startswith("host:")
+                and isinstance(task, str)
+                and re.fullmatch(UUID_V5, task) is not None
+            )
         )
 
     def nat(v):
@@ -1743,6 +2427,8 @@ def check_delegated_wire(file, data, report, context):
     for section, rule, rules in (
         ("host_enc_key_get", get_ok, "R9.14's"),
         ("host_enc_key", key_ok, "R9.14's"),
+        ("host_enc_key_new", new_ok, "R9.14's"),
+        ("host_enc_key_pending", pending_ok, "R9.14's"),
         ("receipt", receipt_ok, "R9.14's"),
         ("welcome", welcome_ok, "R9.8's and R9.2's"),
     ):
@@ -1770,6 +2456,41 @@ def check_delegated_wire(file, data, report, context):
             case.check(verify(named["alg"], b64u_decode(named["pub"]), b64u_decode(d["enc_sig"]), signing_input), f"{c['name']}: enc_sig by host-a's host_key")
             same = [e for e in mlog["log"] + mlog["others"] if e["entry"]["body"].get("action") == "host_enc_key" and e["entry"]["body"]["enc_key"]["pub"] == d["enc_key"]["pub"]]
             case.check(any(e["entry"]["body"]["enc_sig"] == d["enc_sig"] for e in same), f"{c['name']}: the membership log's host_enc_key pair")
+
+    pending_binding = data["host_enc_key_pending_binding"]
+
+    def pending_binding_ok(case, name, d):
+        enc_pub = b64u_decode(d["enc_key"]["pub"])
+        signing_input = enc(["atem-host-enc-key-v1", binding["account_id"], unhex(binding["genesis_hash"]), d["host_id"], u64(d["host_trust_gen"]), enc_pub])
+        case.equal(signing_input.hex(), pending_binding["enc_sig_input_hex"], f"{name}: enc_sig input")
+        case.check(verify(named["alg"], b64u_decode(named["pub"]), b64u_decode(d["enc_sig"]), signing_input), f"{name}: enc_sig by host-a's host_key")
+        # A key the log sets later (its second host-a key): pending until then.
+        same = [e for e in mlog["log"] + mlog["others"] if e["entry"]["body"].get("action") == "host_enc_key" and e["entry"]["body"]["enc_key"]["pub"] == d["enc_key"]["pub"]]
+        case.check(any(e["entry"]["body"]["enc_sig"] == d["enc_sig"] for e in same), f"{name}: a key the membership log's rotation sets")
+        case.check(d["enc_key"]["pub"] != data["host_enc_key"][0]["message"]["data"]["enc_key"]["pub"], f"{name}: not the current key")
+
+    with report.case(file, "host_enc_key_pending binding") as case:
+        for c in data["host_enc_key_pending"]:
+            if c["valid"]:
+                pending_binding_ok(case, c["name"], c["message"]["data"])
+
+    with report.case(file, "host_enc_key_new exchanges") as case:
+        exchanges = data["host_enc_key_new_exchanges"]
+        case.check(len(exchanges) >= 3, "two managers and a retry")
+        requests = [x["request"]["data"] for x in exchanges]
+        answers = [x["answer"]["data"] for x in exchanges]
+        case.check(len({(r["id"]) for r in requests}) == len(requests), "each request its own id")
+        case.check(len({r["request_id"] for r in requests}) < len(requests), "a retry: the same request_id under a fresh id")
+        case.check(len({r["request_id"] for r in requests}) > 1, "another manager's own request_id")
+        for x, r, a in zip(exchanges, requests, answers):
+            name = x["name"]
+            case.check(new_ok({"message": x["request"]}), f"{name}: the request reads")
+            case.check(pending_ok({"message": x["answer"]}), f"{name}: the answer reads")
+            case.equal((a["re"], a["request_id"]), (r["id"], r["request_id"]), f"{name}: its own request echoed")
+            case.equal((a["enc_key"], a["enc_sig"]), (answers[0]["enc_key"], answers[0]["enc_sig"]), f"{name}: the one pending key")
+            others = [o for o in requests if o is not r]
+            case.check(all((a["re"], a["request_id"]) != (o["id"], o["request_id"]) for o in others), f"{name}: answers no other request")
+            pending_binding_ok(case, name, a)
 
 
 # ------------------------------------------------- r9-vectors-host-envelope
@@ -1928,14 +2649,46 @@ def has_null(value):
     return False
 
 
-def snapshot_ok(s):
-    return (
+def snapshot_ok(s, task_id=None):
+    """A context snapshot as work_complete takes one (memory or vault); with
+    `task_id`, a complete's, also a `result` snapshot naming that task's own
+    reply: its id `result:<result_id(task_id)>` (host-work-v1 §11.5, Atem's
+    reading for Astation)."""
+    if not (
         isinstance(s, dict)
         and sorted(s) == ["digest", "id", "kind", "text", "version"]
-        and s["kind"] in ("memory", "vault")
         and safe_int(s["version"], 1)
         and isinstance(s["text"], str)
         and s["digest"] == sha256(s["text"].encode()).hex()
+    ):
+        return False
+    if s["kind"] in ("memory", "vault"):
+        return True
+    return task_id is not None and s["kind"] == "result" and names_reply(s, task_id)
+
+
+def names_reply(s, task_id):
+    """A `result` snapshot naming task `task_id`'s own reply (host-work-v1
+    §11.5): id `result:<result_id>`, version 1, its text exactly
+    jcs({"digest"?, "result_id", "task_id"}), the digest a SHA-256 hex."""
+    rid = result_id_of(task_id)
+    try:
+        named = json.loads(s["text"])
+    except ValueError:
+        return False
+    if not isinstance(named, dict):
+        return False
+    keys = sorted(named)
+    if keys not in (["result_id", "task_id"], ["digest", "result_id", "task_id"]):
+        return False
+    if "digest" in named and not (isinstance(named["digest"], str) and re.fullmatch(HEX64, named["digest"])):
+        return False
+    return (
+        s["id"] == "result:" + rid
+        and s["version"] == 1
+        and named["result_id"] == rid
+        and named["task_id"] == task_id
+        and s["text"] == jcs(named)
     )
 
 
@@ -1981,10 +2734,14 @@ def work_receipt_ok(w):
     if ("result" in w) != (w["state"] == "completed"):
         return False
     r = w.get("result")
+    # A task its host sender completed with the reply it got back carries
+    # that `result` snapshot's reference, naming its own reply (host-work-v1
+    # §11.5).
+    own = isinstance(r, dict) and r.get("id") == "result:" + result_id_of(w["task_id"])
     return r is None or (
         isinstance(r, dict)
         and sorted(r) == ["digest", "id", "kind", "version"]
-        and r["kind"] in ("memory", "vault")
+        and r["kind"] in (("memory", "vault", "result") if own else ("memory", "vault"))
         and safe_int(r["version"], 1)
         and isinstance(r["digest"], str)
         and re.fullmatch(HEX64, r["digest"]) is not None
@@ -2061,7 +2818,7 @@ def mail_plaintext(kind, plain):
                 return "plaintext_too_large", None
         elif k == "cancel" and shape == ["kind", "task_id"] and task_ok(value["task_id"]):
             pass
-        elif k == "complete" and shape == ["kind", "result", "task_id"] and task_ok(value["task_id"]) and snapshot_ok(value["result"]):
+        elif k == "complete" and shape == ["kind", "result", "task_id"] and task_ok(value["task_id"]) and snapshot_ok(value["result"], value["task_id"]):
             pass
         else:
             return "plaintext_malformed", None
@@ -2394,6 +3151,20 @@ def check_host_envelope(file, data, report, context):
         case.equal(verdicts, {"open", "pending", "refused", "refused_authenticated", "accepted", "not_delivered"}, "every verdict")
         case.check(len(reasons) >= 31, f"{len(reasons)} reasons")
         case.check("result_id_mismatch" in reasons, "result_id_mismatch")
+        # A result failing both the result_id check and the row's: its
+        # reply names another task's result_id, and the row doesn't list
+        # its task. The result_id check runs first (Atem's reading, agreed).
+        both = []
+        for c in data["checks"]:
+            plain = plaintexts.get(c["object"])
+            if c["call"] != "accept_result" or plain is None:
+                continue
+            value = json.loads(plain)
+            if value.get("kind") != "result":
+                continue
+            if value["reply"]["result_id"] != result_id_of(value["task_id"]) and value["task_id"] not in c["outbox"]["task_ids"]:
+                both.append((c["label"], c["expect"].get("reason")))
+        case.check(both and all(reason == "result_id_mismatch" for _, reason in both), f"a result failing both checks is result_id_mismatch ({both})")
     with report.case(file, "status forms") as case:
         forms = set()
         for v in data["objects"]:
@@ -3098,11 +3869,519 @@ def check_station_calls(file, data, report, context):
         case.check({"control_sync_result_65_records", "heads_65_feeds", "control_ack_65_results", "membership_fetch_result_65_entries"} <= counts, "65 records, feeds, results and entries")
 
 
+# ------------------------------------------------ r9-vectors-mailbox-calls
+
+# host-work-v1 §11.5, "The mailbox calls" (rules 1 to 11), written here from
+# the contract: the readers, and a model of the Station's mailbox of its own.
+MAILBOX_MAX_BYTES = 512 * 1024  # rule 9: every mailbox_* message, as sent
+MAILBOX_TO_STATION = ["mailbox_put", "mailbox_sync", "mailbox_done"]
+MAILBOX_TO_HOST = [
+    "mailbox_stored", "mailbox_put_refused", "mailbox_sync_result",
+    "mailbox_done_result", "mailbox_sync_refused", "mailbox_done_refused",
+]
+MAILBOX_PUT_CODES = ["quota", "id_reused", "expired", "forbidden"]
+MAILBOX_ID_LABEL = "atem-reference-mailbox-id-v1"
+# A put's object, as received, is at most 512 KiB less a page's own fields
+# with every number at its largest (rules 4 and 9; Atem's reading): checked
+# against the file's max_served_object_bytes, computed here.
+UUID_V4_EXAMPLE = "9d2f6c1e-3b4a-4c5d-8e6f-7a8b9c0d1e2f"  # any lowercase UUID v4: they are all 36 characters
+
+
+def mailbox_object_ok(obj):
+    """A put's object: check 1's reading of an envelope or a result (exact
+    fields, a sealed part of the right shape) and a base64url signature."""
+    if not mail_well_formed(obj):
+        return False
+    try:
+        b64u_decode(obj["sig"])
+        return True
+    except ValueError:
+        return False
+
+
+def _mb_position(v, key):
+    n = _relay_uint(v, key)
+    if n < 1:
+        raise Refused("malformed")
+    return n
+
+
+def member_text(text, key):
+    """The exact text of the top-level member `key`'s value in the JSON
+    object `text` (strict already): walked token by token."""
+    decoder = json.JSONDecoder()
+    i, n = 0, len(text)
+
+    def skip(i):
+        while i < n and text[i] in " \t\n\r":
+            i += 1
+        return i
+
+    i = skip(i) + 1  # past the opening brace
+    while True:
+        i = skip(i)
+        if text[i] == "}":
+            return None
+        name, i = decoder.raw_decode(text, i)
+        i = skip(skip(i) + 1)  # past the colon
+        start = i
+        _, i = decoder.raw_decode(text, i)
+        if name == key:
+            return text[start:i]
+        i = skip(i)
+        if text[i] == ",":
+            i += 1
+
+
+def put_object_bytes(text):
+    """A put's object as received: its exact text's UTF-8 bytes."""
+    return len(member_text(text, "object").encode("utf-8"))
+
+
+def _read_mailbox_put(v, text, served):
+    _relay_exact(v, ["type", "op", "request_id", "object"])
+    rid = _relay_text(v, "request_id")
+    if "object" not in v:
+        raise Refused("malformed")
+    if put_object_bytes(text) > served:
+        raise Refused("too_large")  # a page can't carry it at every position
+    _relay_uuid4(rid)
+    if not mailbox_object_ok(v["object"]):
+        raise Refused("malformed")
+
+
+def _read_mailbox_stored(v):
+    _relay_exact(v, ["type", "op", "request_id", "id"])
+    _relay_uuid4(_relay_text(v, "request_id"))
+    _relay_uuid4(_relay_text(v, "id"))
+
+
+def _read_mailbox_put_refused(v):
+    _relay_exact(v, ["type", "op", "request_id", "id", "code"])
+    _relay_uuid4(_relay_text(v, "request_id"))
+    _relay_uuid4(_relay_text(v, "id"))
+    if _relay_text(v, "code") not in MAILBOX_PUT_CODES:
+        raise Refused("malformed")
+
+
+def _read_mailbox_sync(v):
+    _relay_exact(v, ["type", "op", "request_id", "mailbox_id", "after"])
+    _relay_uuid4(_relay_text(v, "request_id"))
+    _relay_uuid4(_relay_text(v, "mailbox_id"))
+    _relay_uint(v, "after")
+
+
+def _read_mailbox_sync_result(v):
+    _relay_exact(v, ["type", "op", "request_id", "mailbox_id", "after", "head", "through", "objects"])
+    items = _relay_array(v, "objects", 1)  # at most one object (rule 11)
+    positions = []
+    for item in items:
+        _relay_exact(item, ["position", "object"])
+        positions.append(_mb_position(item, "position"))
+        if "object" not in item:
+            raise Refused("malformed")  # of any JSON type, but there
+    _relay_uuid4(_relay_text(v, "request_id"))
+    _relay_uuid4(_relay_text(v, "mailbox_id"))
+    after, head, through = (_relay_uint(v, k) for k in ("after", "head", "through"))
+    if head < after:
+        # The mailbox went back under its id (rule 4): nothing listed,
+        # through at the head.
+        if through != head or positions:
+            raise Refused("malformed")
+        return
+    if not after <= through <= head:
+        raise Refused("malformed")
+    previous = after
+    for position in positions:
+        if position <= previous or position > through:
+            raise Refused("malformed")
+        previous = position
+
+
+def _read_mailbox_done(v):
+    _relay_exact(v, ["type", "op", "request_id", "mailbox_id", "position"])
+    _relay_uuid4(_relay_text(v, "request_id"))
+    _relay_uuid4(_relay_text(v, "mailbox_id"))
+    _mb_position(v, "position")
+
+
+def _read_mailbox_refusal(v):
+    _relay_exact(v, ["type", "op", "code"])
+    if _relay_text(v, "code") != "forbidden":
+        raise Refused("malformed")
+
+
+MAILBOX_READERS = {
+    "to_station": {
+        "mailbox_put": _read_mailbox_put,
+        "mailbox_sync": _read_mailbox_sync,
+        "mailbox_done": _read_mailbox_done,
+    },
+    "to_host": {
+        "mailbox_stored": _read_mailbox_stored,
+        "mailbox_put_refused": _read_mailbox_put_refused,
+        "mailbox_sync_result": _read_mailbox_sync_result,
+        "mailbox_done_result": _read_mailbox_done,
+        "mailbox_sync_refused": _read_mailbox_refusal,
+        "mailbox_done_refused": _read_mailbox_refusal,
+    },
+}
+
+
+def read_mailbox(text, reader, served):
+    """(message, None) if the reader reads `text`, else (None, its code): the
+    512 KiB bound before any parse, one strict parse, a mailbox message of
+    the reader's direction, then its rules (a put's object, as received, at
+    most `served` bytes)."""
+    try:
+        if len(text.encode("utf-8")) > MAILBOX_MAX_BYTES:
+            raise Refused("too_large")
+        try:
+            value = relay_parse(text)
+        except (NotStrict, ValueError, RecursionError):
+            raise Refused("not_strict")
+        op = value.get("op") if isinstance(value, dict) and value.get("type") == "relay" else None
+        reader_for = MAILBOX_READERS[reader].get(op) if isinstance(op, str) else None
+        if reader_for is None:
+            raise Refused("wrong_message")
+        if op == "mailbox_put":
+            reader_for(value, text, served)
+        else:
+            reader_for(value)
+        return value, None
+    except Refused as refused:
+        return None, refused.code
+
+
+def read_heads_with(text, mailbox):
+    """§11.4's heads (256 KiB), with the calling host's mailbox head read
+    only when `mailbox` (rule 6): ({mailbox} or {}, None), or (None, code)."""
+    try:
+        if len(text.encode("utf-8")) > RELAY_MAX_BYTES:
+            raise Refused("too_large")
+        try:
+            value = relay_parse(text)
+        except (NotStrict, ValueError, RecursionError):
+            raise Refused("not_strict")
+        if not (isinstance(value, dict) and value.get("type") == "relay" and value.get("op") == "heads"):
+            raise Refused("wrong_message")
+        _relay_exact(value, ["type", "op", "feeds", "membership"] + (["mailbox"] if mailbox else []))
+        _read_heads({k: v for k, v in value.items() if k != "mailbox"})
+        if "mailbox" not in value:
+            return {}, None
+        m = _relay_exact(value["mailbox"], ["mailbox_id", "head"])
+        _relay_uuid4(_relay_text(m, "mailbox_id"))
+        _relay_uint(m, "head")
+        return {"mailbox": m}, None
+    except Refused as refused:
+        return None, refused.code
+
+
+def mailbox_fill(recipe):
+    return recipe["prefix"] + recipe["fill"] * recipe["count"] + recipe["suffix"]
+
+
+def mailbox_id_of(seed, account_id, genesis, host_id, host_trust_gen, n):
+    """The reference mailbox's minted id: the first 16 bytes of SHA-256 over
+    its fields, as a lowercase UUID v4."""
+    b = bytearray(sha256(enc([MAILBOX_ID_LABEL, seed, account_id, genesis, host_id, u64(host_trust_gen), u64(n)]))[:16])
+    b[6] = (b[6] & 0x0F) | 0x40
+    b[8] = (b[8] & 0x3F) | 0x80
+    h = b.hex()
+    return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+
+class MailStation:
+    """A Station's mailboxes for one device list, written here from §11.5's
+    rules: one mailbox per receiving (host, generation), minted by a store,
+    positions in store order; puts from a current host with its own objects
+    to a current host, times, the key (calling host, id) by object hash,
+    quotas per sending host, receiving host and account in objects and in
+    bytes as received; pages of one object with a scan boundary over removed
+    positions; done and sync from a current host on its own mailbox only;
+    expiry by the clock; resets."""
+
+    def __init__(self, data, scenario):
+        link = data["link"]
+        self.account, self.genesis = link["account_id"], link["genesis_hash"]
+        self.seed = unhex(data["seed_hex"])
+        self.quotas = scenario["quotas"]
+        self.hosts = {h["host_id"]: h["host_trust_gen"] for h in scenario["hosts"]}
+        self.max_served = data["max_served_object_bytes"]
+        self.lifetime = data["max_lifetime_ms"]
+        self.heads_base = relay_parse(data["heads_base"])
+        self.boxes = {}  # (host_id, gen) -> {"id", "head", "stored": {position: entry}}
+        self.minted = {}
+        self.dropped = 0
+
+    def mint(self, key):
+        n = self.minted.get(key, 0)
+        self.minted[key] = n + 1
+        return mailbox_id_of(self.seed, self.account, unhex(self.genesis), key[0], key[1], n)
+
+    def box(self, key):
+        if key not in self.boxes:
+            self.boxes[key] = {"id": self.mint(key), "head": 0, "stored": {}}
+        return self.boxes[key]
+
+    def expire(self, now):
+        for b in self.boxes.values():
+            b["stored"] = {p: e for p, e in b["stored"].items() if e["expires_at"] > now}
+
+    def usage(self, keep):
+        entries = [e for k, b in self.boxes.items() for e in b["stored"].values() if keep(k, e)]
+        return len(entries), sum(e["bytes"] for e in entries)
+
+    def over(self, used, quota, size):
+        return used[0] + 1 > quota["objects"] or used[1] + size > quota["bytes"]
+
+    def call(self, caller, text, now):
+        self.expire(now)
+        value, code = read_mailbox(text, "to_station", self.max_served)
+        if code:
+            self.dropped += 1
+            return {"outcome": "dropped", "why": code}, None
+        op = value["op"]
+        if op == "mailbox_put":
+            return self.put(caller, value, put_object_bytes(text), now)
+        key = (caller["host_id"], caller["host_trust_gen"])
+        own = self.boxes.get(key)
+        # Only a current host, and only its own mailbox (rule 1).
+        if own is None or own["id"] != value["mailbox_id"] or self.hosts.get(key[0]) != key[1]:
+            refusal = op + "_refused"
+            return {"outcome": "refused", "op": refusal}, compact_ijson({"type": "relay", "op": refusal, "code": "forbidden"})
+        if op == "mailbox_done":
+            removed = own["stored"].pop(value["position"], None) is not None
+            answer = {k: value[k] for k in ("request_id", "mailbox_id", "position")}
+            return {"outcome": "done", "removed": removed}, compact_ijson(dict(answer, type="relay", op="mailbox_done_result"))
+        after, head = value["after"], own["head"]
+        page = {"type": "relay", "op": "mailbox_sync_result", "request_id": value["request_id"], "mailbox_id": value["mailbox_id"], "after": after, "head": head}
+        later = sorted(p for p in own["stored"] if p > after)
+        if after > head:
+            outcome, through, objects = {"outcome": "page", "through": head, "reset": True}, head, []
+        elif later:
+            through = later[1] - 1 if len(later) > 1 else head
+            objects = [{"position": later[0], "object": own["stored"][later[0]]["object"]}]
+            outcome = {"outcome": "page", "through": through, "reset": False, "position": later[0]}
+        else:
+            outcome, through, objects = {"outcome": "page", "through": head, "reset": False}, head, []
+        return outcome, compact_ijson(dict(page, through=through, objects=objects))
+
+    def put(self, caller, value, size, now):
+        """`size`: the object's bytes as received, what it is charged."""
+        obj, rid = value["object"], value["request_id"]
+        body = obj["body"]
+
+        def answer(op, **more):
+            return compact_ijson(dict({"type": "relay", "op": op, "request_id": rid, "id": body["id"]}, **more))
+
+        def refuse(code):
+            return {"outcome": "put_refused", "code": code}, answer("mailbox_put_refused", code=code)
+
+        sender, recipient = body["sender"], body["recipient"]
+        if (
+            self.hosts.get(caller["host_id"]) != caller["host_trust_gen"]
+            or sender["host_id"] != caller["host_id"]
+            or (body["account_id"], body["genesis_hash"]) != (self.account, self.genesis)
+            or self.hosts.get(recipient["host_id"]) != recipient["host_trust_gen"]
+        ):
+            return refuse("forbidden")
+        created, expires = body["created_at"], body["expires_at"]
+        if now >= expires or expires <= created or expires - created > self.lifetime:
+            return refuse("expired")
+        object_hash = mail_evidence(obj)
+        rkey = (recipient["host_id"], recipient["host_trust_gen"])
+        held = self.boxes.get(rkey, {"stored": {}})["stored"]  # only a store mints a mailbox
+        for position, e in held.items():
+            if (e["sender"], e["id"]) == (caller["host_id"], body["id"]):
+                if e["object_hash"] == object_hash:
+                    return {"outcome": "already_stored", "position": position}, answer("mailbox_stored")
+                return refuse("id_reused")
+        if (
+            self.over(self.usage(lambda k, e: e["sender"] == caller["host_id"]), self.quotas["sender"], size)
+            or self.over(self.usage(lambda k, e: k == rkey), self.quotas["receiver"], size)
+            or self.over(self.usage(lambda k, e: True), self.quotas["account"], size)
+        ):
+            return refuse("quota")
+        box = self.box(rkey)
+        box["head"] += 1
+        box["stored"][box["head"]] = {
+            "position": box["head"], "sender": caller["host_id"], "id": body["id"],
+            "object_hash": object_hash, "bytes": size, "expires_at": expires, "object": obj,
+        }
+        return {"outcome": "stored", "position": box["head"]}, answer("mailbox_stored")
+
+    def heads(self, caller, host_senders, now):
+        self.expire(now)
+        message = dict(self.heads_base)
+        outcome = {"outcome": "heads"}
+        if host_senders:
+            box = self.box((caller["host_id"], caller["host_trust_gen"]))
+            message["mailbox"] = outcome["mailbox"] = {"mailbox_id": box["id"], "head": box["head"]}
+        return outcome, compact_ijson(message)
+
+    def reset(self, host_id, gen, how):
+        box = self.boxes[(host_id, gen)]
+        if how == "new_mailbox":
+            self.boxes[(host_id, gen)] = {"id": self.mint((host_id, gen)), "head": 0, "stored": {}}
+        else:
+            back = how["head_back"]
+            assert back < box["head"], "a head below the mailbox's"
+            box["stored"] = {p: e for p, e in box["stored"].items() if p <= back}
+            box["head"] = back
+
+    def state(self):
+        return {
+            "dropped": self.dropped,
+            "mailboxes": [
+                {
+                    "host_id": k[0], "host_trust_gen": k[1], "mailbox_id": b["id"], "head": b["head"],
+                    "stored": [{f: e[f] for f in ("position", "sender", "id", "object_hash", "bytes", "expires_at")} for _, e in sorted(b["stored"].items())],
+                }
+                for k, b in sorted(self.boxes.items())
+            ],
+        }
+
+
+def check_mailbox_calls(file, data, report, context):
+    """The mailbox calls (host-work-v1 §11.5): the bounds and the reference
+    model's constants; each object's shape, signature, object_hash and
+    encoded size; the object_hash known answers; every valid text strict,
+    compact in RFC 8785 order, read as its direction says to its fields and
+    refused by the other; every invalid text refused with its code; heads'
+    mailbox head with and without host.senders; and every scenario run
+    against a model of the Station's mailbox written here, each outcome,
+    answer and state."""
+    keys = context["keys"]
+    with report.case(file, "constants") as case:
+        case.equal((data["max_message_bytes"], data["max_heads_bytes"], data["max_lifetime_ms"]), (MAILBOX_MAX_BYTES, RELAY_MAX_BYTES, MAX_LIFETIME_MS), "512 KiB, heads 256 KiB, 24 hours")
+        largest = 2**53 - 1
+        page = {"type": "relay", "op": "mailbox_sync_result", "request_id": UUID_V4_EXAMPLE, "mailbox_id": UUID_V4_EXAMPLE, "after": largest - 1, "head": largest, "through": largest, "objects": [{"position": largest, "object": {}}]}
+        wrapper = len(compact_ijson(page)) - 2
+        served = MAILBOX_MAX_BYTES - wrapper
+        case.equal(data["max_served_object_bytes"], served, "the largest object a page carries at every position")
+        low = dict(page, after=0, head=1, through=1, objects=[{"position": 1, "object": {}}])
+        case.equal(MAILBOX_MAX_BYTES - (len(compact_ijson(low)) - 2), 524_073, "a page at position 1 would carry more: the bound is position-independent")
+        case.equal(data["link"]["genesis_hash"], context["genesis_hash"].hex(), "log L's account root")
+
+    hashes = {}
+    for v in data["objects"]:
+        with report.case(file, f"object {v['label']}") as case:
+            obj = v["object"]
+            case.check(mailbox_object_ok(obj), "a mailbox object (check 1)")
+            body = obj["body"]
+            signer = body["sender"]["host_id"]
+            case.check(verify("ed25519", keys.public(signer, "host_key"), b64u_decode(obj["sig"]), mail_signing_input(body)), f"signed by {signer}'s host key")
+            case.equal(v["object_hash"], mail_evidence(obj), "object_hash")
+            case.equal(v["bytes"], len(compact_ijson(obj).encode()), "its compact JSON's length")
+            hashes[v["label"]] = v["object_hash"]
+
+    for v in data["object_hash"]:
+        with report.case(file, f"object_hash {v['name']}") as case:
+            obj = relay_parse(v["object_text"])
+            case.check(mailbox_object_ok(obj), "a mailbox object")
+            case.equal(v["object_hash"], mail_evidence(obj), "SHA-256(enc([jcs(body), sig, enc, ct]))")
+    with report.case(file, "object_hash: the same object serialized again") as case:
+        by_name = {v["name"]: v for v in data["object_hash"]}
+        again = by_name["o1_serialized_again"]
+        case.check(again["object_text"] != compact_ijson(relay_parse(again["object_text"])), "not its compact form")
+        case.equal(again["object_hash"], hashes["o1"], "o1's object_hash")
+        case.check(len({hashes["o1"], hashes["o1_other"], hashes["o1_resigned"]}) == 3, "another sealed part, another body: other objects")
+
+    ops = set()
+    for v in data["calls"]:
+        with report.case(file, f"call {v['name']}") as case:
+            value, code = read_mailbox(v["wire"], v["direction"], served)
+            case.equal(code, None, f"read {v['direction']}")
+            if value is None:
+                continue
+            case.equal(compact_ijson(value), v["wire"], "compact, keys in RFC 8785 order")
+            case.equal({k: x for k, x in value.items() if k not in ("type", "op")}, v["fields"], "its fields")
+            case.equal(value["op"], v["op"], "op")
+            other = "to_host" if v["direction"] == "to_station" else "to_station"
+            case.equal(read_mailbox(v["wire"], other, served)[1], "wrong_message", "the other direction refuses it")
+            ops.add(v["op"])
+    with report.case(file, "calls coverage") as case:
+        case.equal(sorted(ops), sorted(MAILBOX_TO_STATION + MAILBOX_TO_HOST), "every call and answer")
+        codes = sorted(v["fields"]["code"] for v in data["calls"] if v["op"] == "mailbox_put_refused")
+        case.equal(codes, sorted(MAILBOX_PUT_CODES), "every put refusal's code")
+
+    for v in data["invalid"]:
+        with report.case(file, f"invalid {v['name']}") as case:
+            case.equal(read_mailbox(v["wire"], v["reader"], served)[1], v["code"], f"refused by {v['reader']}")
+    for v in data["bounds"]:
+        with report.case(file, f"bound {v['name']}") as case:
+            text = mailbox_fill(v["wire_fill"])
+            case.equal(len(text.encode()), v["wire_fill"]["bytes"], "its length")
+            case.equal(read_mailbox(text, v["reader"], served)[1], v.get("code"), "read" if "accepts" in v else "refused")
+            if v["op"] == "mailbox_put" and len(text.encode()) <= MAILBOX_MAX_BYTES:
+                object_bytes = put_object_bytes(text)
+                case.check((object_bytes <= served) == ("accepts" in v), f"its object, {object_bytes} bytes as received, against the served bound")
+    with report.case(file, "bounds coverage") as case:
+        sizes = {v["name"]: v["wire_fill"]["bytes"] for v in data["bounds"]}
+        case.equal((sizes["put_at_the_bound"], sizes["put_over_the_bound"]), (MAILBOX_MAX_BYTES, MAILBOX_MAX_BYTES + 1), "at and a byte over 512 KiB")
+        objects = {v["name"]: put_object_bytes(mailbox_fill(v["wire_fill"])) for v in data["bounds"] if v["op"] == "mailbox_put" and v["wire_fill"]["bytes"] <= MAILBOX_MAX_BYTES}
+        case.equal(
+            (objects["put_at_the_bound"], objects["put_object_over_what_a_page_carries"], objects["put_object_spaced_over_what_a_page_carries"]),
+            (served, served + 1, served + 1),
+            "objects at and a byte over the served bound, as received",
+        )
+        spaced = relay_parse(mailbox_fill(next(v for v in data["bounds"] if v["name"] == "put_object_spaced_over_what_a_page_carries")["wire_fill"]))
+        case.check(len(compact_ijson(spaced["object"]).encode()) <= served, "the spaced object is under the bound compact")
+
+    for v in data["heads"]:
+        with report.case(file, f"heads {v['name']}") as case:
+            text = mailbox_fill(v["wire_fill"]) if "wire_fill" in v else v["wire"]
+            got, code = read_heads_with(text, v["reader"] == "mailbox")
+            if "code" in v:
+                case.equal(code, v["code"], f"refused by the {v['reader']} reader")
+            else:
+                case.equal((got, code), (v["accepts"], None), f"read by the {v['reader']} reader")
+    with report.case(file, "heads coverage") as case:
+        sizes = [len(mailbox_fill(v["wire_fill"]).encode()) for v in data["heads"] if "wire_fill" in v]
+        case.equal(sorted(sizes), [RELAY_MAX_BYTES, RELAY_MAX_BYTES + 1], "heads at and over its 256 KiB bound")
+
+    outcomes = set()
+    for scenario in data["scenarios"]:
+        with report.case(file, f"scenario {scenario['name']}") as case:
+            station = MailStation(data, scenario)
+            for n, event in enumerate(scenario["events"]):
+                kind = event["event"]
+                got = answer = None
+                if kind == "call":
+                    text = event["call"] if "call" in event else mailbox_fill(event["call_fill"])
+                    got, answer = station.call(event["caller"], text, event["at"])
+                elif kind == "heads":
+                    got, answer = station.heads(event["caller"], event["host_senders"], event["at"])
+                elif kind == "reset":
+                    station.reset(event["host_id"], event["host_trust_gen"], event["reset"])
+                elif kind == "hosts":
+                    station.hosts = {h["host_id"]: h["host_trust_gen"] for h in event["hosts"]}
+                elif kind == "tick":
+                    station.expire(event["at"])
+                else:
+                    case.fail(f"event {n}: no event {kind}")
+                if got is not None:
+                    case.equal(got, event["expect"], f"event {n} outcome")
+                    case.equal(answer, event.get("answer"), f"event {n} answer")
+                    outcomes.add(" ".join(str(got.get(k)) for k in ("outcome", "code", "why", "op") if k in got) + (" reset" if got.get("reset") else ""))
+                case.equal(station.state(), event["state"], f"event {n} state")
+            case.done.append(f"{len(scenario['events'])} events")
+    with report.case(file, "scenarios coverage") as case:
+        want = {
+            "stored", "already_stored", "put_refused quota", "put_refused id_reused", "put_refused expired",
+            "put_refused forbidden", "dropped not_strict", "dropped malformed", "dropped wrong_message",
+            "dropped too_large", "page", "page reset", "done",
+            "refused mailbox_sync_refused", "refused mailbox_done_refused", "heads",
+        }
+        case.check(want <= outcomes, "every outcome", f"missing {sorted(want - outcomes)}")
+
+
 # ------------------------------------------------- r9-vectors-host-route
 
 # The two kinds of host route proof (session-v1 R9.7b): their body `type` and
 # signing label. The proxy kind (a Station's challenge through Astation's
-# `:8080`) is proposed, for Astation's agreement.
+# `:8080`) is agreed with Astation (2026-11-16, #174 comment 6919776085).
 ROUTE_KINDS = {
     "relay": ("atem-host-route", "atem-host-route-v1"),
     "proxy": ("atem-host-route-proxy", "atem-host-route-proxy-v1"),
@@ -3195,6 +4474,2022 @@ def check_host_route(file, data, report, context):
     with report.case(file, "proxy coverage") as case:
         case.equal(sorted(v["label"] for v in proxy["valid"]), sorted(relay_bodies), "every valid relay case has its proxy case")
         case.equal(codes, {(v, c) for v in ROUTE_KINDS for c in ("malformed", "bad_signature")}, "each verifier refuses the other kind and a relabelled proof")
+    check_route_replies(file, data, report)
+
+
+# The relay's verdicts on a proof (R9.7b) and the Station's notice on an open
+# host link (the delegated host-work design III.5), read here from the
+# contract: a verifier code alone, or the Station's `service_suspended` with
+# a required `text` (1 to 256 bytes of UTF-8, nonblank, no character of
+# General Category Cc, Cf, Zl or Zp; Atem's proposal, #120 7207832274,
+# agreed with Astation, #120 7212501350 and 7213560895).
+ROUTE_REFUSAL_CODES = [
+    "malformed", "frozen", "wrong_account", "unknown_host", "bad_signature",
+    "stale_log", "fork", "nonce_mismatch", "room_mismatch", "atem_id_mismatch",
+]
+STATION_ROUTE_REFUSALS = ["service_suspended"]
+ROUTE_MESSAGE_MAX = 16 * 1024
+SERVICE_TEXT_MAX = 256
+SERVICE_NOTICE_MAX = 1024
+
+
+def service_text_ok(text):
+    """A Station's text a host shows: 1-256 bytes of UTF-8, nonblank
+    (something besides White_Space, WHITE_SPACE above: Astation's item 3,
+    #120 7213560895), no Cc, Cf, Zl (U+2028) or Zp (U+2029) character."""
+    return (
+        isinstance(text, str)
+        and 1 <= len(text.encode("utf-8")) <= SERVICE_TEXT_MAX
+        and any(c not in WHITE_SPACE for c in text)
+        and not any(is_control(c) or is_format(c) or c in "\u2028\u2029" for c in text)
+    )
+
+
+def relay_object(text, op, bound):
+    """A strict relay message of `op` (type relay, v 1) within `bound`
+    bytes; raises Refused with the shared core's codes (too_large,
+    not_strict_json, malformed)."""
+    if len(text.encode("utf-8")) > bound:
+        raise Refused("too_large")
+    try:
+        o = relay_parse(text)
+    except ValueError:
+        raise Refused("not_strict_json")
+    if not isinstance(o, dict) or o.get("type") != "relay" or o.get("op") != op:
+        raise Refused("malformed")
+    if type(o.get("v")) is not int or o["v"] != 1:
+        raise Refused("malformed")
+    return o
+
+
+def route_reply(text):
+    """host_route_ok or host_route_refused, exactly: ("ok", host_id, head),
+    ("refused", code) or ("suspended", text); raises Refused("malformed")
+    (R9.7b: every bad reply is malformed)."""
+    try:
+        value = json.loads(text)
+    except ValueError:
+        raise Refused("malformed")
+    if not isinstance(value, dict):
+        raise Refused("malformed")
+    op = value.get("op")
+    try:
+        o = relay_object(text, op, ROUTE_MESSAGE_MAX)
+    except Refused:
+        raise Refused("malformed")
+    if op == "host_route_ok":
+        head = o.get("head")
+        ok = (
+            set(o) == {"type", "op", "v", "host_id", "head"}
+            and isinstance(o["host_id"], str) and 1 <= len(o["host_id"].encode()) <= 256
+            and isinstance(head, dict) and set(head) == {"seq", "hash"}
+            and type(head["seq"]) is int and head["seq"] >= 1
+            and isinstance(head["hash"], str) and re.fullmatch(r"[0-9a-f]{64}", head["hash"]) is not None
+        )
+        if not ok:
+            raise Refused("malformed")
+        return ("ok", o["host_id"], head)
+    if op != "host_route_refused":
+        raise Refused("malformed")
+    code = o.get("code")
+    if code in ROUTE_REFUSAL_CODES:
+        if set(o) != {"type", "op", "v", "code"}:
+            raise Refused("malformed")
+        return ("refused", code)
+    if code in STATION_ROUTE_REFUSALS:
+        if set(o) != {"type", "op", "v", "code", "text"} or not service_text_ok(o["text"]):
+            raise Refused("malformed")
+        return ("suspended", o["text"])
+    raise Refused("malformed")
+
+
+def service_notice(text):
+    """The open link's service_suspended notice, exactly: its text; raises
+    Refused (too_large over 1024 bytes as received, not_strict_json,
+    malformed)."""
+    o = relay_object(text, "service_suspended", SERVICE_NOTICE_MAX)
+    if set(o) != {"type", "op", "v", "text"} or not service_text_ok(o["text"]):
+        raise Refused("malformed")
+    return o["text"]
+
+
+def check_route_replies(file, data, report):
+    """Every relay reply's verdict and every service_suspended notice's,
+    from the readers above: a valid case reads to its `expect`, an invalid
+    one is refused with its code; a verifier code never carries a text, and
+    service_suspended is no verifier code."""
+    replies = data["relay_replies"]
+    for vector in replies["valid"]:
+        with report.case(file, f"relay reply {vector['label']}") as case:
+            got = route_reply(json.dumps(vector["message"], ensure_ascii=False))
+            expect = vector["expect"]
+            if got[0] == "ok":
+                case.equal((got[1], got[2]), (expect["host_id"], expect["head"]), "host_id and head")
+            elif got[0] == "refused":
+                case.equal((got[1], "text" in expect), (expect["code"], False), "a verifier code, no text")
+            else:
+                case.equal(("service_suspended", got[1]), (expect["code"], expect["text"]), "service_suspended and its text")
+    for vector in replies["invalid"]:
+        with report.case(file, f"relay reply {vector['label']}") as case:
+            try:
+                route_reply(vector["text"])
+                case.check(False, "refused")
+            except Refused as refused:
+                case.equal(refused.code, "malformed", "refused malformed")
+    with report.case(file, "relay reply coverage") as case:
+        case.check(not set(STATION_ROUTE_REFUSALS) & set(ROUTE_REFUSAL_CODES), "service_suspended is no verifier code")
+        kinds = {route_reply(json.dumps(v["message"]))[0] for v in replies["valid"]}
+        case.equal(kinds, {"ok", "refused", "suspended"}, "an ok, a verifier code and a suspension")
+    notices = data["service_suspended"]
+    for vector in notices["valid"]:
+        with report.case(file, f"service_suspended {vector['label']}") as case:
+            text = vector["text"] if "text" in vector else json.dumps(vector["message"], ensure_ascii=False)
+            case.equal(service_notice(text), vector["expect"]["text"], "its text")
+    for vector in notices["invalid"]:
+        with report.case(file, f"service_suspended {vector['label']}") as case:
+            try:
+                service_notice(vector["text"])
+                case.check(False, "refused")
+            except Refused as refused:
+                case.equal(refused.code, vector["code"], "the refusal's code")
+
+
+# ------------------------------------------------ r9-vectors-verifier-report
+
+# A member's signed verifier report (session-v1 R9.2 "How a verifier reports
+# itself"; agreed for implementation on Astation #101): its body's fields,
+# the body's challenge echo, and the challenge a minter stores.
+VR_BODY_FIELDS = ["account_id", "challenge", "genesis_hash", "head", "process", "signer", "slot", "type", "v", "verifier"]
+VR_ECHO_FIELDS = ["connection", "expires_at", "issued_at", "nonce", "origin"]
+VR_CHALLENGE_FIELDS = ["connection", "expires_at", "issued_at", "nonce", "origin", "signer", "slot"]
+VR_LABEL = "atem-verifier-report-v1"
+VR_MAX_LEASE_MS = 30_000
+VR_MAX_CHALLENGE_BYTES = 4096
+VR_MAX_OBJECT_BYTES = 16 * 1024
+# The report's signer: an r9 principal name with an opaque id; only a
+# member and a service can sign (the others are unknown_signer).
+VR_SIGNER = r"(member|service|host|browser):([A-Za-z0-9._:-]{1,128})"
+
+
+def b64u_encode(raw):
+    import base64
+
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def vr_int(v, low=0):
+    return type(v) is int and low <= v <= SAFE_MAX
+
+
+def vr_b64u(v, n):
+    try:
+        return isinstance(v, str) and len(b64u_decode(v)) == n
+    except ValueError:
+        return False
+
+
+def vr_echo(o):
+    """The fields a challenge and a body's echo share, by R9.2's report
+    rules; raises Refused("malformed")."""
+    if not isinstance(o["origin"], str) or not relay_origin_ok(o["origin"]):
+        raise Refused("malformed")
+    if not vr_int(o["connection"], 1) or not vr_b64u(o["nonce"], 32):
+        raise Refused("malformed")
+    issued, expires = o["issued_at"], o["expires_at"]
+    if not vr_int(issued) or not vr_int(expires) or not 0 < expires - issued <= VR_MAX_LEASE_MS:
+        raise Refused("malformed")
+
+
+def vr_strict(text, bound):
+    if len(text.encode("utf-8")) > bound:
+        raise Refused("malformed")
+    try:
+        return relay_parse(text)
+    except ValueError:  # NotStrict, and json's own errors
+        raise Refused("malformed")
+
+
+def read_vr_challenge(text):
+    """ReportChallenge::parse as written from the file's note: exactly the
+    seven fields, the signer a member or a service."""
+    value = vr_strict(text, VR_MAX_CHALLENGE_BYTES)
+    if not isinstance(value, dict) or sorted(value) != VR_CHALLENGE_FIELDS:
+        raise Refused("malformed")
+    signer = value["signer"]
+    m = re.fullmatch(VR_SIGNER, signer) if isinstance(signer, str) else None
+    if m is None or m.group(1) not in ("member", "service"):
+        raise Refused("malformed")
+    if not isinstance(value["slot"], str) or re.fullmatch(OPAQUE_ID, value["slot"]) is None:
+        raise Refused("malformed")
+    vr_echo(value)
+    return value
+
+
+def vr_arrays_ok(value, path=()):
+    """No null anywhere; an array only at verifier.actions (a set: strictly
+    ascending by bytes)."""
+    if value is None:
+        return False
+    if isinstance(value, dict):
+        return all(vr_arrays_ok(v, path + (k,)) for k, v in value.items())
+    if isinstance(value, list):
+        if path != ("verifier", "actions") or not all(isinstance(v, str) for v in value):
+            return False
+        raw = [v.encode() for v in value]
+        return all(a < b for a, b in zip(raw, raw[1:]))
+    return True
+
+
+def read_vr_report(text):
+    """The report as the shared core reads it: strict I-JSON within 16 KiB,
+    exactly body and sig, the body's jcs within 4,096 bytes, exactly its
+    fields at every level and each field's grammar. Returns (body, sig)."""
+    value = vr_strict(text, VR_MAX_OBJECT_BYTES)
+    if not isinstance(value, dict) or sorted(value) != ["body", "sig"]:
+        raise Refused("malformed")
+    body = value["body"]
+    try:
+        sig = b64u_decode(value["sig"])
+    except ValueError:
+        raise Refused("malformed")
+    if not isinstance(body, dict) or not vr_arrays_ok(body):
+        raise Refused("malformed")
+    if body.get("type") != "atem-verifier-report" or type(body.get("v")) is not int or body["v"] != 1:
+        raise Refused("malformed")
+    if len(jcs(body).encode("utf-8")) > MAX_BODY_BYTES or sorted(body) != VR_BODY_FIELDS:
+        raise Refused("malformed")
+    account = body["account_id"]
+    if not isinstance(account, str) or not 1 <= len(account.encode()) <= 128:
+        raise Refused("malformed")
+    for text_field in ("genesis_hash",):
+        if not isinstance(body[text_field], str) or re.fullmatch(HEX64, body[text_field]) is None:
+            raise Refused("malformed")
+    head = body["head"]
+    if (
+        not isinstance(head, dict) or sorted(head) != ["hash", "seq"] or not vr_int(head["seq"], 1)
+        or not isinstance(head["hash"], str) or re.fullmatch(HEX64, head["hash"]) is None
+    ):
+        raise Refused("malformed")
+    if not isinstance(body["signer"], str) or re.fullmatch(VR_SIGNER, body["signer"]) is None:
+        raise Refused("malformed")
+    if not isinstance(body["slot"], str) or re.fullmatch(OPAQUE_ID, body["slot"]) is None:
+        raise Refused("malformed")
+    if not vr_b64u(body["process"], 16):
+        raise Refused("malformed")
+    echo = body["challenge"]
+    if not isinstance(echo, dict) or sorted(echo) != VR_ECHO_FIELDS:
+        raise Refused("malformed")
+    vr_echo(echo)
+    if not verifier_ok(body["verifier"]):
+        raise Refused("malformed")
+    return body, sig
+
+
+class VrList:
+    """A device list as the report's checks read it, replayed from L and a
+    case's chain: who is a member of which kind and with which key, the
+    chain's entry hashes, and a freeze. A recovery_add is pending until a
+    recovery_approve naming its entry_hash makes it take effect (its member
+    then current: `recovered`) or a recovery_veto cancels it (R9.5), as the
+    shared verifier reads them. Its 24 h wait never ends here: each of the
+    vectors' lists is read at one host clock reading, the one its entries
+    were carried at."""
+
+    def __init__(self, bodies, frozen):
+        self.members, self.hashes, self.frozen = {}, [], frozen
+        self.recovered = set()
+        pending = {}
+        for body in bodies:
+            self.hashes.append(sha256(enc(["atem-membership-hash-v1", jcs(body)])).hex())
+            action = body["action"]
+            if action in ("genesis", "add"):
+                member = body["member"]
+                self.members[member["device_id"]] = dict(member, standing="active")
+            elif action == "recovery_add":
+                self.members[body["member"]["device_id"]] = dict(body["member"], standing="pending")
+                pending[self.hashes[-1]] = body["member"]["device_id"]
+            elif action in ("recovery_approve", "recovery_veto") and body["target"] in pending:
+                device_id = pending.pop(body["target"])
+                if action == "recovery_approve":
+                    self.members[device_id]["standing"] = "active"
+                    self.recovered.add(device_id)
+                else:
+                    self.members[device_id]["standing"] = "cancelled"
+            elif action == "set_roles" and "roles" in body:
+                # Roles change, the standing and the key don't.
+                self.members[body["device_id"]]["roles"] = body["roles"]
+            elif action == "remove":
+                self.members[body["device_id"]]["standing"] = "removed"
+        self.account_id = bodies[0]["account_id"]
+        self.genesis_hash = self.hashes[0]
+
+    def head(self):
+        return {"seq": len(self.hashes), "hash": self.hashes[-1]}
+
+    def signer(self, signer, now):
+        """(kind, alg, public key) of a current signer, or Refused."""
+        m = re.fullmatch(VR_SIGNER, signer)
+        kind = {"member": "native", "service": "service"}.get(m.group(1))
+        member = self.members.get(m.group(2))
+        if kind is None or member is None or member["standing"] != "active" or member["kind"] != kind:
+            raise Refused("unknown_signer")
+        if kind == "service" and now >= member["expires_at"]:
+            raise Refused("signer_expired")
+        return kind, member["auth_key"]["alg"], b64u_decode(member["auth_key"]["pub"])
+
+
+def vr_verify(text, lst, expected, now):
+    """verify_verifier_report, from the file's note: the first failure in
+    the agreed order, or the verified report."""
+    body, sig = read_vr_report(text)
+    if lst.frozen:
+        raise Refused("frozen")
+    if body["account_id"] != lst.account_id or body["genesis_hash"] != lst.genesis_hash:
+        raise Refused("wrong_account")
+    kind, alg, public = lst.signer(body["signer"], now)
+    if not verify(alg, public, sig, enc([VR_LABEL, jcs(body)])):
+        raise Refused("bad_signature")
+    head = body["head"]
+    if head["seq"] > len(lst.hashes):
+        raise Refused("stale_log")
+    if lst.hashes[head["seq"] - 1] != head["hash"]:
+        raise Refused("fork")
+    if body["signer"] != expected["signer"]:
+        raise Refused("signer_mismatch")
+    if body["slot"] != expected["slot"]:
+        raise Refused("slot_mismatch")
+    if any(body["challenge"][k] != expected[k] for k in VR_ECHO_FIELDS):
+        raise Refused("challenge_mismatch")
+    if now >= expected["expires_at"]:
+        raise Refused("expired")
+    return {
+        "signer": body["signer"], "kind": kind, "slot": body["slot"], "process": body["process"],
+        "connection": body["challenge"]["connection"], "head": head, "at_head": head == lst.head(),
+        "inventory": body["verifier"], "expires_at": body["challenge"]["expires_at"],
+    }
+
+
+def vr_normalize(origin):
+    """station_route::normalize_relay for a configured Station: the scheme
+    and host lowercased, a default port and a lone trailing "/" dropped;
+    None for anything it refuses."""
+    if not isinstance(origin, str) or not origin.isascii() or len(origin) > 1024 or "@" in origin:
+        return None
+    m = re.fullmatch(r"([A-Za-z][A-Za-z0-9+.-]*)://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::([0-9]{1,5}))?/?", origin)
+    if m is None:
+        return None
+    scheme, host, port = m.group(1).lower(), m.group(2).lower(), m.group(3)
+    if port is not None and int(port) == {"https": 443, "http": 80}.get(scheme):
+        port = None
+    out = f"{scheme}://{host}" + (f":{int(port)}" if port is not None else "")
+    return out if relay_origin_ok(out) else None
+
+
+def vr_build(case, lst, inventory):
+    """verifier_report_body, from the file's note: the body but its process,
+    or Refused."""
+    signer, slot, now, challenge = case["signer"], case["slot"], case["now_ms"], case["challenge"]
+    m = re.fullmatch(VR_SIGNER, signer)
+    if m is None or m.group(1) not in ("member", "service") or re.fullmatch(OPAQUE_ID, slot) is None:
+        raise Refused("malformed")
+    station = vr_normalize(case["station"])
+    if station is None:
+        raise Refused("malformed")
+    if lst.frozen:
+        raise Refused("frozen")
+    if challenge["origin"] != station:
+        raise Refused("origin_mismatch")
+    if challenge["signer"] != signer:
+        raise Refused("signer_mismatch")
+    if challenge["slot"] != slot:
+        raise Refused("slot_mismatch")
+    lst.signer(signer, now)
+    if now >= challenge["expires_at"]:
+        raise Refused("expired")
+    return {
+        "type": "atem-verifier-report", "v": 1, "account_id": lst.account_id, "genesis_hash": lst.genesis_hash,
+        "head": lst.head(), "signer": signer, "slot": slot,
+        "challenge": {k: challenge[k] for k in VR_ECHO_FIELDS}, "verifier": inventory,
+    }
+
+
+def vr_sign(keys, name, message):
+    """A signature by an r9-vectors-keys key (`<name>/<part>`), P-256 low S."""
+    key_name, part = name.split("/")
+    entry = keys.keys[key_name]
+    key = entry if part == "" else entry[part]
+    secret = unhex(key["secret_hex"])
+    if key["alg"] == "ed25519":
+        return ed25519.Ed25519PrivateKey.from_private_bytes(secret).sign(message)
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+    der = ec.derive_private_key(int.from_bytes(secret, "big"), ec.SECP256R1()).sign(message, ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der)
+    s = min(s, P256_N - s)
+    return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def report_bodies(data, mlog, labels):
+    """Log L's entry bodies, then the file's `entries` named by `labels`."""
+    entries = {e["label"]: e for e in data["entries"]}
+    return [v["entry"]["body"] for v in mlog["log"]] + [entries[label]["entry"]["body"] for label in labels]
+
+
+def check_report_entries(case, data, mlog):
+    """Each of a report file's `entries`: it chains on L and the entries it
+    extends (`on`), its seq and entry_hash, and its signature by its
+    signer's key on that list (a current member's auth_key, or the recovery
+    key of L's genesis)."""
+    for e in data["entries"]:
+        body = e["entry"]["body"]
+        base = report_bodies(data, mlog, e["on"])
+        case.equal(body["prev_hash"], sha256(enc(["atem-membership-hash-v1", jcs(base[-1])])).hex(), f"{e['label']} chains on L + {e['on']}")
+        case.equal(body["seq"], len(base) + 1, f"{e['label']} seq")
+        case.equal(sha256(enc(["atem-membership-hash-v1", jcs(body)])).hex(), e["entry_hash"], f"{e['label']} entry_hash")
+        if body["signer"] == "recovery":
+            key = base[0]["recovery_key"]
+        else:
+            member = VrList(base, False).members.get(body["signer"], {})
+            key = member.get("auth_key") if member.get("standing") == "active" else None
+        case.check(
+            key is not None and verify(key["alg"], b64u_decode(key["pub"]), b64u_decode(e["entry"]["sig"]), enc(["atem-membership-entry-v1", jcs(body)])),
+            f"{e['label']} signed by {body['signer']}",
+        )
+
+
+def report_list(c, data, mlog, cls):
+    """A case's list: L, its chain (each entry extending the ones before
+    it), then its `freeze` carriage when it names one."""
+    entries = {e["label"]: e for e in data["entries"]}
+    for i, label in enumerate(c["chain"]):
+        if entries[label]["on"] != c["chain"][:i]:
+            raise ValueError(f"{label} doesn't extend {c['chain'][:i]}")
+    bodies = report_bodies(data, mlog, c["chain"])
+    frozen = False
+    if "freeze" in c:
+        # A carriage at a position the list holds, by a current manager,
+        # another body: the conflict rule freezes (R9.4).
+        others = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"]}
+        other = others[c["freeze"]]
+        signer = VrList(bodies, False).members.get(other["signer"], {})
+        frozen = (
+            other["seq"] <= len(bodies)
+            and jcs(other) != jcs(bodies[other["seq"] - 1])
+            and signer.get("standing") == "active"
+            and "manage" in signer.get("roles", [])
+        )
+    return cls(bodies, frozen)
+
+
+def check_verifier_report(file, data, report, context):
+    """Every case's verdict derived here from the file's note (R9.2's report
+    as agreed on Astation #101): each challenge text read or refused; each
+    report's code in the agreed order, or its verified fields, against log
+    L and the case's chain (the entries' signatures verified with dev-mac's
+    key, the hashes recomputed), the valid reports' jcs, signing input and
+    signature by their signer's key; the builder's bodies (but their
+    process) and refusals; and the immutable request's finishes, signed
+    here (P-256 with a fresh nonce) over the held body with the vectors'
+    process."""
+    keys = context["keys"]
+    mlog = context["membership_log"]
+    inventory = {"version": 2, "actions": sorted(R9_2_ACTIONS, key=str.encode)}
+    entries = {e["label"]: e for e in data["entries"]}
+    with report.case(file, "entries") as case:
+        check_report_entries(case, data, mlog)
+        desk = entries["VR7_add_desk"]["entry"]["body"]["member"]
+        case.equal((desk["auth_key"]["alg"], b64u_decode(desk["auth_key"]["pub"])), ("ed25519", keys.public("dev-desk", "auth")), "dev-desk's Ed25519 key")
+        case.equal(jcs(entries["VR7_recovery_add_newmac"]["entry"]), jcs(next(v["entry"] for v in mlog["others"] if v["label"] == "R7")), "VR7_recovery_add_newmac is R7, byte for byte")
+
+    def lst(c):
+        return report_list(c, data, mlog, VrList)
+
+    for c in data["challenges"]:
+        with report.case(file, f"challenge {c['label']}") as case:
+            try:
+                fields = read_vr_challenge(c["text"])
+                case.equal(fields, c.get("fields"), "read, its fields")
+            except Refused as e:
+                case.equal(e.code, c.get("code"), "refused")
+    codes = set()
+    for c in data["valid"] + data["invalid"]:
+        with report.case(file, f"report {c['label']}") as case:
+            expected = read_vr_challenge(json.dumps(c["challenge"]))
+            try:
+                verified = vr_verify(c["report"], lst(c), expected, c["now_ms"])
+                case.equal(verified, c.get("expect"), "verified")
+                body = json.loads(c["report"])["body"]
+                case.equal(jcs(body), c["jcs"], "jcs")
+                case.equal(enc([VR_LABEL, jcs(body)]).hex(), c["signing_input_hex"], "signing input")
+                name, part = c["signed_with"].split("/")
+                case.check(
+                    verify(keys.keys[name][part]["alg"], keys.public(name, part), b64u_decode(json.loads(c["report"])["sig"]), enc([VR_LABEL, jcs(body)])),
+                    f"signed by {c['signed_with']}",
+                )
+            except Refused as e:
+                case.equal(e.code, c.get("code"), "refused")
+                codes.add(e.code)
+                if c["label"] == "high_s_signature":
+                    # A genuine malleation: S above n / 2, and its low-S twin
+                    # is the signer's valid signature.
+                    report_ = json.loads(c["report"])
+                    sig = b64u_decode(report_["sig"])
+                    s_ = int.from_bytes(sig[32:], "big")
+                    case.check(s_ > P256_N // 2, "S is high")
+                    twin = sig[:32] + (P256_N - s_).to_bytes(32, "big")
+                    case.check(verify("p256", keys.public("dev-phone", "auth"), twin, enc([VR_LABEL, jcs(report_["body"])])), "its low-S twin verifies")
+    with report.case(file, "coverage") as case:
+        case.equal(sorted(codes), sorted(["malformed", "frozen", "wrong_account", "unknown_signer", "signer_expired", "bad_signature", "stale_log", "fork", "signer_mismatch", "slot_mismatch", "challenge_mismatch", "expired"]), "every verifier code")
+        labels = {c["label"] for c in data["valid"] + data["invalid"]}
+        for label in ("native_after_set_roles", "native_after_set_roles_at_head", "pending_recovery_subject", "high_s_signature"):
+            case.check(label in labels, f"{label} present")
+    for c in data["builder"] + data["request"]:
+        with report.case(file, f"builder {c['label']}") as case:
+            try:
+                body = vr_build(c, lst(c), inventory)
+                case.equal(body, c.get("body_but_process"), "the body but its process")
+            except Refused as e:
+                case.equal(e.code, c.get("code"), "refused")
+    for c in data["request"]:
+        with report.case(file, f"request {c['label']}") as case:
+            case.equal(c["sign_request"], {"purpose": "verifier_report", "fresh_confirmation": False, "label": VR_LABEL}, "sign request")
+            held = dict(c["body_but_process"], process=b64u_encode(b"vectors-process!"))
+            signer_alg = keys.keys[c["key"].split("/")[0]]["auth"]["alg"]
+            signer_pub = keys.public(c["key"].split("/")[0], "auth")
+            for f in c["finishes"]:
+                if f["over"] == "held":
+                    over = held
+                else:
+                    over = dict(held, slot=f["over"]["slot"])
+                sig = vr_sign(keys, f["signed_with"], enc([VR_LABEL, jcs(over)]))
+                ok = verify(signer_alg, signer_pub, sig, enc([VR_LABEL, jcs(held)]))
+                case.equal(ok, "code" not in f, f"{f['label']}: {'taken' if ok else 'refused'}")
+                if not ok:
+                    case.equal(f["code"], "bad_signature", f"{f['label']}: bad_signature")
+
+
+# ------------------------------------------------ r9-vectors-signer-report
+
+# A native manager's signed report of its control-record signing journal
+# (host-work-v1 §11.1 "The signer report"; Astation #114 item 4, agreed on
+# #114 comment 7089435073): the verifier report's core with a recovery and a
+# journal in place of the inventory. Version 2 (Astation #114 comment
+# 7208700195): the journal commits to its process roster; v1 is refused.
+SR_BODY_FIELDS = sorted(["account_id", "challenge", "genesis_hash", "head", "journal", "process", "recovery", "signer", "slot", "type", "v"])
+SR_CHALLENGE_FIELDS = sorted(VR_CHALLENGE_FIELDS + ["recovery"])
+SR_RECOVERY_FIELDS = ["candidate_feed_id", "evidence_hash", "generation", "plan_id", "source_hash"]
+SR_JOURNAL_FIELDS = ["drafts", "drafts_hash", "id", "processes", "processes_hash", "records", "records_hash", "revision", "since"]
+SR_LABEL = "atem-signer-report-v2"
+SR_RECORDS = "atem-signer-report-records-v1"
+SR_DRAFTS = "atem-signer-report-drafts-v1"
+SR_PROCESSES = "atem-signer-report-processes-v1"
+# A roster holds at most this many process generations (as the adapter hands
+# it and as a report's is exported).
+SR_MAX_PROCESSES = 4096
+# The vectors' reports' own process (a builder's is its loaded core's).
+SR_PROCESS = b"vectors-process!"
+SR_MAX_GENERATION = 2**63 - 1
+SR_VERIFY_ORDER = [
+    "malformed", "frozen", "wrong_account", "unknown_signer", "not_a_manager", "bad_signature", "stale_log", "fork",
+    "signer_mismatch", "slot_mismatch", "challenge_mismatch", "recovery_mismatch", "records_mismatch",
+    "processes_mismatch", "expired",
+]
+CONTROL_LABEL = "atem-host-work-control-v1"
+# A control record's body fields (record.rs, delegated host-work I.5.3).
+CONTROL_FIELDS = {
+    "type", "v", "account_id", "genesis_hash", "origin", "feed_id", "principal", "principal_key", "signer",
+    "action", "interrupt_running", "revoke_seq", "record_id", "issued_at", "about",
+}
+
+
+def sr_device_id(text, prefix):
+    """`<prefix><id>`, the id opaque and not the reserved `recovery`."""
+    return (
+        isinstance(text, str) and text.startswith(prefix)
+        and re.fullmatch(OPAQUE_ID, text[len(prefix):]) is not None and text[len(prefix):] != "recovery"
+    )
+
+
+def sr_flat(value):
+    """No null and no array anywhere (a control record's body and a signer
+    report's have no array)."""
+    if value is None or isinstance(value, list):
+        return False
+    if isinstance(value, dict):
+        return all(sr_flat(v) for v in value.values())
+    return True
+
+
+def sr_control_body(value):
+    """A control record's body exactly as ControlBody::from_json reads it
+    (R9.1's object rules, then I.5.3's two forms), or Refused("malformed")."""
+    if not isinstance(value, dict) or not sr_flat(value):
+        raise Refused("malformed")
+    if value.get("type") != "atem-host-work-control" or type(value.get("v")) is not int or value["v"] != 1:
+        raise Refused("malformed")
+    if len(jcs(value).encode()) > MAX_BODY_BYTES or not set(value) <= CONTROL_FIELDS:
+        raise Refused("malformed")
+    about = value.get("about")
+    if not isinstance(about, dict) or not set(about) <= {"integration_id", "by"}:
+        raise Refused("malformed")
+    account = value.get("account_id")
+    ok = isinstance(account, str) and 1 <= len(account.encode()) <= 128
+    ok = ok and isinstance(value.get("genesis_hash"), str) and re.fullmatch(HEX64, value["genesis_hash"]) is not None
+    principal, signer, action = value.get("principal"), value.get("signer"), value.get("action")
+    service = sr_device_id(principal, "service:")
+    host = isinstance(principal, str) and principal.startswith("host:") and re.fullmatch(OPAQUE_ID, principal[5:]) is not None
+    ok = ok and (service or host)
+    ok = ok and (signer == principal or sr_device_id(signer, "member:"))
+    ok = ok and action in ("cover", "revoke", "hold", "release", "interrupt_running")
+    if ok and service:
+        ok = (
+            relay_origin_ok(value.get("origin"))
+            and isinstance(value.get("feed_id"), str) and re.fullmatch(UUID_V4, value["feed_id"]) is not None
+            and isinstance(value.get("principal_key"), str) and re.fullmatch(HEX64, value["principal_key"]) is not None
+            and "revoke_seq" not in value
+            and (isinstance(value.get("interrupt_running"), bool) if action == "revoke" else "interrupt_running" not in value)
+            and isinstance(about.get("integration_id"), str) and re.fullmatch(OPAQUE_ID, about["integration_id"]) is not None
+        )
+    elif ok:
+        ok = (
+            action == "interrupt_running"
+            and not {"origin", "feed_id", "principal_key", "interrupt_running"} & set(value)
+            and "integration_id" not in about
+            and vr_int(value.get("revoke_seq"), 1)
+        )
+    ok = ok and isinstance(value.get("record_id"), str) and re.fullmatch(UUID_V4, value["record_id"]) is not None
+    ok = ok and vr_int(value.get("issued_at"))
+    by = about.get("by")
+    ok = ok and isinstance(by, str) and re.fullmatch(r"[a-z_]{1,32}", by) is not None
+    if not ok:
+        raise Refused("malformed")
+    return value
+
+
+# Why a body isn't one of the plan's records, in the order the predicate
+# checks (signer_report_plan_record).
+SR_OUT_OF_PLAN = ["another_account", "another_genesis", "another_signer", "another_origin"]
+
+
+def sr_plan_record(body, lst, member, origin):
+    """The plan predicate (B2) on a control-record body as sr_control_body
+    reads it, from the file's note: None when it is one of the plan's
+    records by `member:<member>` at `origin` (a service's revoke or
+    interrupt_running naming `origin`, or a host principal's
+    interrupt_running, which names none), else why not, in the order
+    checked: another_account, another_genesis, another_signer, then
+    another_origin. This member's cover, hold or release is
+    Refused("malformed") (judged after the signer, before the origin: a
+    native manager signs none)."""
+    if body["account_id"] != lst.account_id:
+        return "another_account"
+    if body["genesis_hash"] != lst.genesis_hash:
+        return "another_genesis"
+    if body["signer"] != f"member:{member}":
+        return "another_signer"
+    if body["action"] in ("cover", "hold", "release"):
+        raise Refused("malformed")
+    if body["principal"].startswith("service:"):
+        return None if body["origin"] == origin else "another_origin"
+    return None
+
+
+def sr_of_plan(body, lst, member, origin):
+    """One of the plan's records by `member:<member>` (B2): the predicate
+    answers it in the plan."""
+    try:
+        return sr_plan_record(body, lst, member, origin) is None
+    except Refused:
+        return False
+
+
+def sr_plan_predicate(c, lst):
+    """signer_report_plan_record, from the file's note: the member
+    member:<id> and the origin in its exact form (else malformed), the body
+    read as the builder reads a journal's (strict within 16 KiB, exactly a
+    control record's body, else malformed), then the predicate."""
+    m = re.fullmatch(VR_SIGNER, c["member"])
+    if m is None or m.group(1) != "member" or not relay_origin_ok(c["origin"]):
+        raise Refused("malformed")
+    body = sr_control_body(vr_strict(c["body"], VR_MAX_OBJECT_BYTES))
+    return sr_plan_record(body, lst, m.group(2), c["origin"])
+
+
+def sr_set_hash(label, digests):
+    return sha256(enc([label] + sorted(digests))).hex()
+
+
+def sr_recovery_ok(o):
+    """The recovery's five fields: generation a canonical decimal 1 to 2^63 - 1,
+    plan_id and candidate_feed_id UUID v4, the hashes lowercase hex."""
+    if not isinstance(o, dict) or sorted(o) != SR_RECOVERY_FIELDS:
+        return False
+    g = o["generation"]
+    if not isinstance(g, str) or re.fullmatch(r"[1-9][0-9]{0,18}", g) is None or int(g) > SR_MAX_GENERATION:
+        return False
+    if not all(isinstance(o[k], str) and re.fullmatch(UUID_V4, o[k]) is not None for k in ("plan_id", "candidate_feed_id")):
+        return False
+    return all(isinstance(o[k], str) and re.fullmatch(HEX64, o[k]) is not None for k in ("source_hash", "evidence_hash"))
+
+
+def sr_journal_ok(o):
+    if not isinstance(o, dict) or sorted(o) != SR_JOURNAL_FIELDS:
+        return False
+    return (
+        vr_b64u(o["id"], 16) and vr_int(o["since"], 1) and vr_int(o["revision"]) and vr_int(o["records"]) and vr_int(o["drafts"])
+        and vr_int(o["processes"], 1)
+        and all(isinstance(o[k], str) and re.fullmatch(HEX64, o[k]) is not None for k in ("records_hash", "drafts_hash", "processes_hash"))
+    )
+
+
+def sr_roster(ids):
+    """A roster as an adapter or an export hands it: at most 4,096 ids, each
+    16 bytes of base64url, none twice; the raw ids sorted by bytes, or the
+    rule that failed (count, id, duplicate)."""
+    if len(ids) > SR_MAX_PROCESSES:
+        raise Refused("count")
+    raw = []
+    for i in ids:
+        if not vr_b64u(i, 16):
+            raise Refused("id")
+        raw.append(b64u_decode(i))
+    if len(set(raw)) != len(raw):
+        raise Refused("duplicate")
+    return sorted(raw)
+
+
+def sr_processes_hash(raw):
+    return sha256(enc([SR_PROCESSES] + sorted(raw))).hex()
+
+
+def read_sr_challenge(text):
+    """SignerReportChallenge::parse as the file's note writes it: the
+    verifier report's challenge, its signer a member, and the recovery."""
+    value = vr_strict(text, VR_MAX_CHALLENGE_BYTES)
+    if not isinstance(value, dict) or sorted(value) != SR_CHALLENGE_FIELDS:
+        raise Refused("malformed")
+    signer = value["signer"]
+    m = re.fullmatch(VR_SIGNER, signer) if isinstance(signer, str) else None
+    if m is None or m.group(1) != "member":
+        raise Refused("malformed")
+    if not isinstance(value["slot"], str) or re.fullmatch(OPAQUE_ID, value["slot"]) is None:
+        raise Refused("malformed")
+    vr_echo(value)
+    if not sr_recovery_ok(value["recovery"]):
+        raise Refused("malformed")
+    return value
+
+
+def read_sr_report(text):
+    """The report as the shared core reads it: strict I-JSON within 16 KiB,
+    exactly body and sig, no null and no array, the body's jcs within 4,096
+    bytes, exactly its fields at every level and each field's grammar."""
+    value = vr_strict(text, VR_MAX_OBJECT_BYTES)
+    if not isinstance(value, dict) or sorted(value) != ["body", "sig"]:
+        raise Refused("malformed")
+    body = value["body"]
+    try:
+        sig = b64u_decode(value["sig"])
+    except ValueError:
+        raise Refused("malformed")
+    if not isinstance(body, dict) or not sr_flat(body):
+        raise Refused("malformed")
+    if body.get("type") != "atem-signer-report" or type(body.get("v")) is not int or body["v"] != 2:
+        raise Refused("malformed")
+    if len(jcs(body).encode("utf-8")) > MAX_BODY_BYTES or sorted(body) != SR_BODY_FIELDS:
+        raise Refused("malformed")
+    account = body["account_id"]
+    if not isinstance(account, str) or not 1 <= len(account.encode()) <= 128:
+        raise Refused("malformed")
+    if not isinstance(body["genesis_hash"], str) or re.fullmatch(HEX64, body["genesis_hash"]) is None:
+        raise Refused("malformed")
+    head = body["head"]
+    if (
+        not isinstance(head, dict) or sorted(head) != ["hash", "seq"] or not vr_int(head["seq"], 1)
+        or not isinstance(head["hash"], str) or re.fullmatch(HEX64, head["hash"]) is None
+    ):
+        raise Refused("malformed")
+    if not isinstance(body["signer"], str) or re.fullmatch(VR_SIGNER, body["signer"]) is None:
+        raise Refused("malformed")
+    if not isinstance(body["slot"], str) or re.fullmatch(OPAQUE_ID, body["slot"]) is None:
+        raise Refused("malformed")
+    if not vr_b64u(body["process"], 16):
+        raise Refused("malformed")
+    echo = body["challenge"]
+    if not isinstance(echo, dict) or sorted(echo) != VR_ECHO_FIELDS:
+        raise Refused("malformed")
+    vr_echo(echo)
+    if not sr_recovery_ok(body["recovery"]) or not sr_journal_ok(body["journal"]):
+        raise Refused("malformed")
+    return body, sig
+
+
+class SrList(VrList):
+    """VrList, with who held manage at some seq of it: a native entering
+    with manage (genesis, add, or a recovery_add once it took effect), or
+    given it by set_roles. A recovery_add still waiting gives nothing."""
+
+    def __init__(self, bodies, frozen):
+        super().__init__(bodies, frozen)
+        self.managed = set()
+        for body in bodies:
+            if body["action"] in ("genesis", "add"):
+                member = body["member"]
+                if member["kind"] == "native" and "manage" in member["roles"]:
+                    self.managed.add(member["device_id"])
+            elif body["action"] == "set_roles" and "manage" in body.get("roles", []):
+                self.managed.add(body["device_id"])
+        # A recovery_add's member (always [control, manage, view]) once its
+        # recovery took effect.
+        for device_id in self.recovered:
+            if "manage" in self.members[device_id]["roles"]:
+                self.managed.add(device_id)
+
+    def manager(self, signer):
+        """(alg, public key) of a current native member that held manage, or
+        Refused (unknown_signer, not_a_manager)."""
+        m = re.fullmatch(VR_SIGNER, signer)
+        member = self.members.get(m.group(2)) if m.group(1) == "member" else None
+        if member is None or member["standing"] != "active" or member["kind"] != "native":
+            raise Refused("unknown_signer")
+        if m.group(2) not in self.managed:
+            raise Refused("not_a_manager")
+        return member["auth_key"]["alg"], b64u_decode(member["auth_key"]["pub"])
+
+
+def sr_exported(exported, journal, lst, member, origin, alg, public):
+    """The exported records against the report's records: each a signed
+    control record of the plan by this member, its signature verified
+    (low S), none twice, their count and records_hash the journal's."""
+    digests = []
+    for text in exported:
+        try:
+            value = vr_strict(text, VR_MAX_OBJECT_BYTES)
+            if not isinstance(value, dict) or sorted(value) != ["body", "sig"]:
+                raise Refused("records_mismatch")
+            body = sr_control_body(value["body"])
+            sig = b64u_decode(value["sig"])
+        except (Refused, ValueError):
+            raise Refused("records_mismatch")
+        if not sr_of_plan(body, lst, member, origin):
+            raise Refused("records_mismatch")
+        if not verify(alg, public, sig, enc([CONTROL_LABEL, jcs(body)])):
+            raise Refused("records_mismatch")
+        digests.append(sha256(jcs(body).encode()))
+    if len(set(digests)) != len(digests) or len(digests) != journal["records"]:
+        raise Refused("records_mismatch")
+    if sr_set_hash(SR_RECORDS, digests) != journal["records_hash"]:
+        raise Refused("records_mismatch")
+    return [jcs(vr_strict(t, VR_MAX_OBJECT_BYTES)) for t in exported]
+
+
+def sr_exported_processes(exported, journal, process):
+    """The exported roster against the report's processes: the count first
+    (and the bound), then each id, none twice, the processes_hash, and the
+    report's own process among them; the ids sorted by bytes."""
+    if len(exported) != journal["processes"]:
+        raise Refused("processes_mismatch")
+    try:
+        raw = sr_roster(exported)
+    except Refused:
+        raise Refused("processes_mismatch")
+    if sr_processes_hash(raw) != journal["processes_hash"] or b64u_decode(process) not in raw:
+        raise Refused("processes_mismatch")
+    return [b64u_encode(r) for r in raw]
+
+
+def sr_verify(text, lst, expected, exported, now, exported_processes):
+    """verify_signer_report, from the file's note: the first failure in the
+    agreed order, or the verified report."""
+    body, sig = read_sr_report(text)
+    if lst.frozen:
+        raise Refused("frozen")
+    if body["account_id"] != lst.account_id or body["genesis_hash"] != lst.genesis_hash:
+        raise Refused("wrong_account")
+    alg, public = lst.manager(body["signer"])
+    if not verify(alg, public, sig, enc([SR_LABEL, jcs(body)])):
+        raise Refused("bad_signature")
+    head = body["head"]
+    if head["seq"] > len(lst.hashes):
+        raise Refused("stale_log")
+    if lst.hashes[head["seq"] - 1] != head["hash"]:
+        raise Refused("fork")
+    if body["signer"] != expected["signer"]:
+        raise Refused("signer_mismatch")
+    if body["slot"] != expected["slot"]:
+        raise Refused("slot_mismatch")
+    if any(body["challenge"][k] != expected[k] for k in VR_ECHO_FIELDS):
+        raise Refused("challenge_mismatch")
+    if body["recovery"] != expected["recovery"]:
+        raise Refused("recovery_mismatch")
+    member = body["signer"][len("member:"):]
+    records = sr_exported(exported, body["journal"], lst, member, body["challenge"]["origin"], alg, public)
+    processes = sr_exported_processes(exported_processes, body["journal"], body["process"])
+    if now >= expected["expires_at"]:
+        raise Refused("expired")
+    return {
+        "signer": body["signer"], "slot": body["slot"], "process": body["process"],
+        "connection": body["challenge"]["connection"], "head": head, "at_head": head == lst.head(),
+        "recovery": body["recovery"], "journal": body["journal"], "records": records, "processes": processes,
+    }
+
+
+def sr_digests(texts, lst, member, origin):
+    """A journal set's bodies, each read strictly as one of the plan's
+    records by this member: their digests, or Refused("malformed") (a body
+    twice included)."""
+    digests = []
+    for text in texts:
+        try:
+            body = sr_control_body(vr_strict(text, VR_MAX_OBJECT_BYTES))
+        except Refused:
+            raise Refused("malformed")
+        if not sr_of_plan(body, lst, member, origin):
+            raise Refused("malformed")
+        digests.append(sha256(jcs(body).encode()))
+    if len(set(digests)) != len(digests):
+        raise Refused("malformed")
+    return digests
+
+
+def sr_build(case, lst):
+    """signer_report_body, from the file's note: the body but its process
+    and its journal.processes_hash (both the loaded core's own: the roster is
+    the journal's other ids and, when own_process, the builder's own), or
+    Refused."""
+    signer, slot, now, challenge, journal = case["signer"], case["slot"], case["now_ms"], case["challenge"], case["journal"]
+    m = re.fullmatch(VR_SIGNER, signer)
+    if m is None or m.group(1) != "member" or re.fullmatch(OPAQUE_ID, slot) is None:
+        raise Refused("malformed")
+    station = vr_normalize(case["station"])
+    if station is None:
+        raise Refused("malformed")
+    if lst.frozen:
+        raise Refused("frozen")
+    if challenge["origin"] != station:
+        raise Refused("origin_mismatch")
+    if challenge["signer"] != signer:
+        raise Refused("signer_mismatch")
+    if challenge["slot"] != slot:
+        raise Refused("slot_mismatch")
+    lst.manager(signer)
+    if now >= challenge["expires_at"]:
+        raise Refused("expired")
+    if not vr_int(journal["since"], 1) or not vr_int(journal["revision"]):
+        raise Refused("malformed")
+    records = sr_digests(journal["records"], lst, m.group(2), challenge["origin"])
+    drafts = sr_digests(journal["drafts"], lst, m.group(2), challenge["origin"])
+    # The roster holds the builder's own process; its other ids in their
+    # grammar, none twice, the bound counting the own one.
+    if case["own_process"] is not True or len(journal["processes"]) + 1 > SR_MAX_PROCESSES:
+        raise Refused("malformed")
+    try:
+        sr_roster(journal["processes"])
+    except Refused:
+        raise Refused("malformed")
+    return {
+        "type": "atem-signer-report", "v": 2, "account_id": lst.account_id, "genesis_hash": lst.genesis_hash,
+        "head": lst.head(), "signer": signer, "slot": slot,
+        "challenge": {k: challenge[k] for k in VR_ECHO_FIELDS}, "recovery": challenge["recovery"],
+        "journal": {
+            "id": journal["id"], "since": journal["since"], "revision": journal["revision"],
+            "records": len(records), "records_hash": sr_set_hash(SR_RECORDS, records),
+            "drafts": len(drafts), "drafts_hash": sr_set_hash(SR_DRAFTS, drafts),
+            "processes": len(journal["processes"]) + 1,
+        },
+    }
+
+
+def check_signer_report(file, data, report, context):
+    """Every case's verdict derived here from the file's note (host-work-v1
+    §11.1's signer report as agreed on Astation #114): the chain's entries;
+    each record's body, jcs, digest and signature by its signer's key; each
+    challenge text read or refused; each report's code in the agreed order,
+    or its verified fields, with its exported records against the report's
+    journal (each read as a control record of the plan by the signer,
+    verified, the count and the sorted-digest hash), against log L and the
+    case's chain; the valid reports' jcs, signing input and signature; the
+    builder's bodies (but their process) and refusals, the set hashes
+    recomputed from the journal's bodies; and the immutable request's
+    finishes, signed here (P-256 with a fresh nonce) over the held body with
+    the vectors' process."""
+    keys = context["keys"]
+    mlog = context["membership_log"]
+    entries = {e["label"]: e for e in data["entries"]}
+    with report.case(file, "entries") as case:
+        check_report_entries(case, data, mlog)
+        desk = entries["SR7_add_desk"]["entry"]["body"]["member"]
+        case.equal((desk["auth_key"]["alg"], b64u_decode(desk["auth_key"]["pub"])), ("ed25519", keys.public("dev-desk", "auth")), "dev-desk's Ed25519 key")
+        case.check("manage" not in desk["roles"], "dev-desk added without manage")
+        case.equal(jcs(entries["SR7_recovery_add_newmac"]["entry"]), jcs(next(v["entry"] for v in mlog["others"] if v["label"] == "R7")), "SR7_recovery_add_newmac is R7, byte for byte")
+        case.equal(jcs(entries["SR8_recovery_approve_newmac"]["entry"]), jcs(next(v["entry"] for v in mlog["others"] if v["label"] == "A8")), "SR8_recovery_approve_newmac is A8, byte for byte")
+
+    def lst(c):
+        return report_list(c, data, mlog, SrList)
+
+    for rec in data["records"]:
+        with report.case(file, f"record {rec['label']}") as case:
+            body = sr_control_body(rec["body"])
+            case.equal(jcs(body), rec["jcs"], "jcs")
+            case.equal(sha256(rec["jcs"].encode()).hex(), rec["digest_hex"], "digest = SHA-256(jcs(body))")
+            case.equal(rec["record"]["body"], rec["body"], "the record's body")
+            name, part = rec["signed_with"].split("/")
+            case.check(
+                verify(keys.keys[name][part]["alg"], keys.public(name, part), b64u_decode(rec["record"]["sig"]), enc([CONTROL_LABEL, rec["jcs"]])),
+                f"signed by {rec['signed_with']}",
+            )
+            case.equal(body["signer"], f"member:{name}", "signed by the member it names")
+    for c in data["challenges"]:
+        with report.case(file, f"challenge {c['label']}") as case:
+            try:
+                fields = read_sr_challenge(c["text"])
+                case.equal(fields, c.get("fields"), "read, its fields")
+            except Refused as e:
+                case.equal(e.code, c.get("code"), "refused")
+    codes = set()
+    for c in data["valid"] + data["invalid"]:
+        with report.case(file, f"report {c['label']}") as case:
+            expected = read_sr_challenge(json.dumps(c["challenge"]))
+            try:
+                verified = sr_verify(c["report"], lst(c), expected, c["exported"], c["now_ms"], c["exported_processes"])
+                case.equal(verified, c.get("expect"), "verified")
+                body = json.loads(c["report"])["body"]
+                case.equal(jcs(body), c["jcs"], "jcs")
+                case.equal(enc([SR_LABEL, jcs(body)]).hex(), c["signing_input_hex"], "signing input")
+                name, part = c["signed_with"].split("/")
+                case.check(
+                    verify(keys.keys[name][part]["alg"], keys.public(name, part), b64u_decode(json.loads(c["report"])["sig"]), enc([SR_LABEL, jcs(body)])),
+                    f"signed by {c['signed_with']}",
+                )
+            except Refused as e:
+                case.equal(e.code, c.get("code"), "refused")
+                codes.add(e.code)
+                if c["label"] == "high_s_signature":
+                    report_ = json.loads(c["report"])
+                    sig = b64u_decode(report_["sig"])
+                    s_ = int.from_bytes(sig[32:], "big")
+                    case.check(s_ > P256_N // 2, "S is high")
+                    twin = sig[:32] + (P256_N - s_).to_bytes(32, "big")
+                    case.check(verify("p256", keys.public("dev-phone", "auth"), twin, enc([SR_LABEL, jcs(report_["body"])])), "its low-S twin verifies")
+                if c["label"] == "v1_report":
+                    report_ = json.loads(c["report"])
+                    body = report_["body"]
+                    case.check(body["v"] == 1 and "processes" not in body["journal"], "a v1 body")
+                    case.check(
+                        verify("p256", keys.public("dev-phone", "auth"), b64u_decode(report_["sig"]), enc(["atem-signer-report-v1", jcs(body)])),
+                        "signed under the retired v1 label",
+                    )
+    with report.case(file, "coverage") as case:
+        case.equal(sorted(codes), sorted(SR_VERIFY_ORDER), "every verifier code")
+        labels = {c["label"] for c in data["valid"] + data["invalid"]}
+        for label in (
+            "at_head", "at_ancestor", "zero_records", "drafts_only", "reinstalled_journal", "demoted_manager",
+            "not_a_manager", "recovered_manager", "pending_recovery_subject", "high_s_signature", "signer_mismatch", "slot_mismatch", "records_one_missing",
+            "records_one_extra", "records_signed_after_report", "records_possibly_signed", "records_body_without_signature",
+            "records_wrong_signer", "records_another_origin", "records_duplicate", "expired_at_expires_at",
+            "one_process", "several_processes", "processes_one_missing", "processes_one_extra", "processes_duplicate",
+            "processes_own_absent", "processes_count_mismatch", "processes_id_15_bytes", "processes_another_set",
+            "v1_report", "v_1",
+        ):
+            case.check(label in labels, f"{label} present")
+        mismatched = {c["label"] for c in data["invalid"] if c["code"] == "recovery_mismatch"}
+        case.equal(len(mismatched), 5, "each recovery field mismatched")
+    reasons = set()
+    for c in data["plan_predicate"]:
+        with report.case(file, f"plan predicate {c['label']}") as case:
+            try:
+                why = sr_plan_predicate(c, lst(c))
+                got = {"in_plan": why is None} if why is None else {"in_plan": False, "reason": why}
+                case.equal(got, {k: c[k] for k in ("in_plan", "reason", "code") if k in c}, "the answer")
+                if why is not None:
+                    reasons.add(why)
+            except Refused as e:
+                case.equal(e.code, c.get("code"), "refused")
+    with report.case(file, "plan predicate coverage") as case:
+        case.equal(sorted(reasons), sorted(SR_OUT_OF_PLAN), "every reason")
+        labels = {c["label"] for c in data["plan_predicate"]}
+        for label in (
+            "service_revoke", "service_interrupt", "host_interrupt", "host_interrupt_at_another_origin",
+            "another_origin", "another_member", "another_account", "another_genesis", "cover", "hold", "release",
+            "hold_at_another_origin", "frozen_list", "demoted_manager", "origin_not_exact", "member_a_service",
+        ):
+            case.check(label in labels, f"{label} present")
+    built = set()
+    for c in data["builder"] + data["request"]:
+        with report.case(file, f"builder {c['label']}") as case:
+            try:
+                body = sr_build(c, lst(c))
+                case.equal(body, c.get("body_but_process"), "the body but its process and its roster's hash")
+            except Refused as e:
+                case.equal(e.code, c.get("code"), "refused")
+            built.add(c["label"])
+    with report.case(file, "builder roster coverage") as case:
+        for label in ("one_process", "several_processes", "no_own_process", "no_process", "process_twice", "process_id_15_bytes"):
+            case.check(label in built, f"{label} present")
+    for c in data["request"]:
+        with report.case(file, f"request {c['label']}") as case:
+            case.equal(c["sign_request"], {"purpose": "signer_report", "fresh_confirmation": True, "label": SR_LABEL}, "sign request")
+            held = dict(c["body_but_process"], process=b64u_encode(SR_PROCESS))
+            roster = [b64u_decode(p) for p in c["journal"]["processes"]] + [SR_PROCESS]
+            held["journal"] = dict(held["journal"], processes_hash=sr_processes_hash(roster))
+            signer_alg = keys.keys[c["key"].split("/")[0]]["auth"]["alg"]
+            signer_pub = keys.public(c["key"].split("/")[0], "auth")
+            for f in c["finishes"]:
+                over = held if f["over"] == "held" else dict(held, slot=f["over"]["slot"])
+                sig = vr_sign(keys, f["signed_with"], enc([SR_LABEL, jcs(over)]))
+                ok = verify(signer_alg, signer_pub, sig, enc([SR_LABEL, jcs(held)]))
+                case.equal(ok, "code" not in f, f"{f['label']}: {'taken' if ok else 'refused'}")
+                if not ok:
+                    case.equal(f["code"], "bad_signature", f"{f['label']}: bad_signature")
+
+
+# ------------------------------------------------ r9-vectors-resigned-copy
+
+# A current manager's re-signed copy of a removed or demoted manager's stop
+# (host-work-v1 §11.1, condition (c); agreed with Astation, Astation #114
+# comments 7208700195 and 7209301522): check_resigned_copy's codes in the
+# order its checks run.
+RC_CODES = [
+    "malformed", "not_a_stop", "original_invalid", "copy_invalid", "same_record_id", "intent_mismatch",
+    "feed_mismatch",
+]
+RC_INTENT_FIELDS = [
+    "about.by", "about.integration_id", "account_id", "action", "genesis_hash", "interrupt_running", "origin",
+    "principal", "principal_key", "revoke_seq",
+]
+
+
+def rc_read(text):
+    """A control record as check_resigned_copy reads one: strict I-JSON
+    within 16 KiB, exactly body and sig, the body exactly a control
+    record's (sr_control_body), or Refused("malformed")."""
+    value = vr_strict(text, VR_MAX_OBJECT_BYTES)
+    if not isinstance(value, dict) or sorted(value) != ["body", "sig"]:
+        raise Refused("malformed")
+    body = sr_control_body(value["body"])
+    try:
+        sig = b64u_decode(value["sig"])
+    except ValueError:
+        raise Refused("malformed")
+    return body, sig
+
+
+def rc_keys_ever(lst, bodies, device_id):
+    """Every auth_key `device_id` had in the list's history (an add, the
+    genesis, or a recovery_add that took effect)."""
+    keys = []
+    for body in bodies:
+        if body["action"] in ("genesis", "add") and body["member"]["device_id"] == device_id:
+            keys.append(body["member"]["auth_key"])
+        if body["action"] == "recovery_add" and body["member"]["device_id"] == device_id and device_id in lst.recovered:
+            keys.append(body["member"]["auth_key"])
+    return keys
+
+
+def rc_intent(o, c, candidate):
+    """The stop intent field by field in the body's order: (code, detail)
+    of the first that differs, or the feed a service's copy names (None for
+    a host principal's)."""
+    for field in ("account_id", "genesis_hash", "origin"):
+        if o.get(field) != c.get(field):
+            return ("intent_mismatch", field), None
+    feed = None
+    if "feed_id" in o:
+        if c["feed_id"] == o["feed_id"]:
+            feed = "original"
+        elif c["feed_id"] == candidate:
+            feed = "candidate"
+        else:
+            return ("feed_mismatch", None), None
+    for field in ("principal", "principal_key", "action", "interrupt_running", "revoke_seq"):
+        if o.get(field) != c.get(field):
+            return ("intent_mismatch", field), None
+    for sub in ("integration_id", "by"):
+        if o["about"].get(sub) != c["about"].get(sub):
+            return ("intent_mismatch", f"about.{sub}"), None
+    return None, feed
+
+
+def rc_verify_control(body, sig, lst, bodies):
+    """verify_control's verdict on a control record, derived here from the
+    replayed list (I.5.4): the account; the principal's own key (a host's
+    never; a service's from its history, its principal_key naming it); a
+    member: signer's standing (a current native manager signs revoke and
+    interrupt_running only; one not yet in the list waits; a native without
+    manage, or one that lost it or was removed, is refused once what the
+    list doesn't hold yet waited); the principal (a service of the list with
+    the key named; a host's revoke_seq naming its host_sender_revoke); the
+    signature. {"verdict": "valid", "signer"} or {"verdict", "reason"}."""
+    def refused(reason):
+        return {"verdict": "refused", "reason": reason}
+
+    def pending(reason):
+        return {"verdict": "pending", "reason": reason}
+
+    if body["account_id"] != lst.account_id or body["genesis_hash"] != lst.genesis_hash:
+        return refused("wrong_account")
+    message = enc([CONTROL_LABEL, jcs(body)])
+
+    def signed(key):
+        return verify(key["alg"], b64u_decode(key["pub"]), sig, message)
+
+    principal, signer = body["principal"], body["signer"]
+
+    def service_key(pid):
+        member = lst.members.get(pid)
+        if member is None:
+            return pending("principal_unknown")
+        if member["kind"] != "service":
+            return refused("not_a_service")
+        for key in rc_keys_ever(lst, bodies, pid):
+            if sha256(b64u_decode(key["pub"])).hex() == body.get("principal_key"):
+                return key
+        return refused("key_mismatch")
+
+    def principal_check():
+        if principal.startswith("service:"):
+            key = service_key(principal[len("service:"):])
+            return key if "verdict" in key else None
+        host_id, seq = principal[len("host:"):], body["revoke_seq"]
+        if seq <= len(bodies):
+            entry = bodies[seq - 1]
+            ok = entry["action"] == "host_sender_revoke" and entry.get("host_id") == host_id
+            return None if ok else refused("not_a_revoke")
+        added = any(b["action"] == "add_host" and b["host"]["host_id"] == host_id for b in bodies)
+        return pending("revoke_not_in_list" if added else "principal_unknown")
+
+    if signer == principal:
+        if principal.startswith("host:"):
+            return refused("host_key_signed")
+        key = service_key(principal[len("service:"):])
+        if "verdict" in key:
+            return key
+        return {"verdict": "valid", "signer": principal} if signed(key) else refused("bad_signature")
+    device_id = signer[len("member:"):]
+    if body["action"] not in ("revoke", "interrupt_running"):
+        return refused("signer_not_allowed")
+    member = lst.members.get(device_id)
+
+    def not_a_manager():
+        if device_id not in lst.managed:
+            return "signer_not_allowed"
+        return "removed_manager" if any(signed(k) for k in rc_keys_ever(lst, bodies, device_id)) else "bad_signature"
+
+    if member is not None and member["standing"] == "active" and member["kind"] == "native" and "manage" in member["roles"]:
+        standing = "manager"
+    elif member is None or member["standing"] == "pending":
+        standing = "unknown"
+    elif member["kind"] == "native" and member["standing"] == "active":
+        standing = "not_manager"
+    else:
+        return refused(not_a_manager())
+    wrong = principal_check()
+    if wrong is not None:
+        return wrong
+    if standing == "unknown":
+        return pending("signer_unknown")
+    if standing == "not_manager":
+        return refused(not_a_manager())
+    return {"verdict": "valid", "signer": signer} if signed(member["auth_key"]) else refused("bad_signature")
+
+
+def rc_check(c, lst, bodies, copy_verdict):
+    """check_resigned_copy, from the file's note: {"code", "detail"?} of the
+    first check that fails, or the copy. `copy_verdict` gives the copy's
+    verify_control verdict on the case's list (rc_verify_control, derived
+    here; the file's `checks` only cross-check it)."""
+    def refused(code, detail=None):
+        return {"code": code, **({"detail": detail} if detail is not None else {})}
+
+    try:
+        o, osig = rc_read(c["original_json"])
+    except Refused:
+        return refused("malformed", "original")
+    try:
+        k, _ = rc_read(c["copy_json"])
+    except Refused:
+        return refused("malformed", "copy")
+    if re.fullmatch(UUID_V4, c["candidate_feed_id"]) is None:
+        return refused("malformed", "candidate_feed_id")
+    if lst.frozen:
+        return refused("malformed", "list frozen")
+    if o["action"] not in ("revoke", "interrupt_running"):
+        return refused("not_a_stop")
+    # A former or current manager's stop: a member: signer that held manage
+    # at some seq, its signature under any key it had; never the principal's
+    # own key.
+    if o["signer"] == o["principal"]:
+        kind = "host_key_signed" if o["principal"].startswith("host:") else "service_key_signed"
+        return refused("original_invalid", kind)
+    signer_id = o["signer"][len("member:"):]
+    keys = rc_keys_ever(lst, bodies, signer_id)
+    if not keys:
+        return refused("original_invalid", "unknown_signer")
+    if signer_id not in lst.managed:
+        return refused("original_invalid", "not_a_manager")
+    message = enc([CONTROL_LABEL, jcs(o)])
+    if not any(verify(key["alg"], b64u_decode(key["pub"]), osig, message) for key in keys):
+        return refused("original_invalid", "bad_signature")
+    v = copy_verdict()
+    if v["verdict"] != "valid":
+        return refused("copy_invalid", v["reason"])
+    if not v["signer"].startswith("member:"):
+        return refused("copy_invalid", "signed_by_principal")
+    if k["record_id"] == o["record_id"]:
+        return refused("same_record_id")
+    mismatch, feed = rc_intent(o, k, c["candidate_feed_id"])
+    if mismatch is not None:
+        return refused(*mismatch)
+    out = {
+        "original_record_id": o["record_id"], "copy_record_id": k["record_id"], "signer": v["signer"],
+        "principal": k["principal"], "action": k["action"],
+    }
+    if feed is not None:
+        out["feed"] = feed
+    return out
+
+
+def check_resigned_copy(file, data, report, context):
+    """Every case's answer derived here from the file's note (check_resigned_copy,
+    host-work-v1 §11.1 condition (c)): the chain's entries; each record's
+    jcs, signing input and signature by its test key; each case's refusal
+    code and detail, or its copy, from the bytes (the strict reading, the
+    action, the original's signature under its signer's keys from the list's
+    history, the stop intent field by field), the copy's verify_control
+    verdict taken from its `checks`; and each checker_passes case: the
+    snapshot checker's answer (snapshot_answer, the control vectors' rules)
+    consistent while the copy check refuses."""
+    keys = context["keys"]
+    mlog = context["membership_log"]
+    by_label = {r["label"]: r for r in data["records"]}
+    with report.case(file, "entries") as case:
+        check_report_entries(case, data, mlog)
+        hs7 = next(v["entry"] for v in mlog["others"] if v["label"] == "HS7_revoke")
+        entries_by_label = {e["label"]: e for e in data["entries"]}
+        case.equal(jcs(entries_by_label["RC7_hs7_revoke"]["entry"]), jcs(hs7), "RC7_hs7_revoke is HS7_revoke, byte for byte")
+        case.equal(data["codes"], RC_CODES, "the codes in their order")
+    for rec in data["records"]:
+        with report.case(file, f"record {rec['label']}") as case:
+            wire = rec["record"]
+            case.equal(sorted(wire), ["body", "sig"], "wire {body, sig}")
+            text = jcs(wire["body"])
+            case.equal(text, rec["jcs"], "jcs")
+            name, part = rec["signed_with"].split("/")
+            entry = keys.keys[name][part]
+            case.check(
+                verify(entry.get("alg", "ed25519"), keys.public(name, part), b64u_decode(wire["sig"]), enc([CONTROL_LABEL, text])),
+                f"signed by {rec['signed_with']}",
+            )
+            if "parse_error" in rec:
+                try:
+                    rc_read(json.dumps(wire))
+                    case.fail("its record_id or a field out of its grammar: refused")
+                except Refused:
+                    case.check(True, "refused by the strict reading")
+            else:
+                case.equal(enc([CONTROL_LABEL, text]).hex(), rec["signing_input_hex"], "signing input")
+                # Each verdict derived here from the replayed chain; `checks`
+                # is the cross-check.
+                for check in rec["checks"]:
+                    chain = {"chain": check["chain"]}
+                    derived = rc_verify_control(wire["body"], b64u_decode(wire["sig"]), report_list(chain, data, mlog, SrList), report_bodies(data, mlog, check["chain"]))
+                    case.equal(derived, {k: check[k] for k in ("verdict", "signer", "reason") if k in check}, f"verify_control on L + {check['chain']}")
+    codes, fields = set(), set()
+    for c in data["cases"]:
+        with report.case(file, f"case {c['label']}") as case:
+            lst = report_list(c, data, mlog, SrList)
+            bodies = report_bodies(data, mlog, c["chain"])
+
+            def copy_verdict():
+                k, ksig = rc_read(c["copy_json"])
+                return rc_verify_control(k, ksig, lst, bodies)
+
+            for key in ("original", "copy"):
+                if key in c:
+                    case.equal(c[f"{key}_json"], jcs(by_label[c[key]]["record"]), f"{key}_json is {c[key]}")
+            got = rc_check(c, lst, bodies, copy_verdict)
+            want = c["expect"] if "expect" in c else {k: c[k] for k in ("code", "detail") if k in c}
+            case.equal(got, want, "the answer, derived from the bytes")
+            if "code" in got:
+                codes.add(got["code"])
+                if got["code"] == "intent_mismatch":
+                    fields.add(got["detail"])
+    with report.case(file, "coverage") as case:
+        case.equal(sorted(codes), sorted(RC_CODES), "every code")
+        case.equal(sorted(fields), RC_INTENT_FIELDS, "each field of the stop intent mismatched once")
+        valid = [c for c in data["cases"] if "expect" in c]
+        case.check({c["expect"].get("feed") for c in valid} == {"original", "candidate", None}, "both feeds and a host principal's")
+    entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"]}
+    for p in data["checker_passes"]:
+        with report.case(file, f"checker passes {p['label']}") as case:
+            snap = dict(p["snapshot"], chain=p["chain"])
+            got, _, _ = snapshot_answer(case, snap, by_label, entries)
+            case.equal(got, snap["expect"], "the snapshot checker's answer")
+            case.equal(got, {"consistent": True}, "consistent")
+            lst = report_list(p, data, mlog, SrList)
+            bodies = report_bodies(data, mlog, p["chain"])
+            pair = {
+                "original_json": jcs(by_label[p["original"]]["record"]), "copy_json": jcs(by_label[p["copy"]]["record"]),
+                "candidate_feed_id": p["candidate_feed_id"],
+            }
+
+            def copy_verdict():
+                k, ksig = rc_read(pair["copy_json"])
+                return rc_verify_control(k, ksig, lst, bodies)
+
+            case.equal(rc_check(pair, lst, bodies, copy_verdict), {"code": p["code"], "detail": p["detail"]}, "the copy check refuses it")
+
+
+# ----------------------------------------------- r9-vectors-station-binding
+
+# A native manager's Station binding proof (delegated host-work III.5 (b);
+# Atem's answer on #120 comment 7207827118, owner decision 2026-11-27: an
+# unbind needs the same proof): the body is the Station's challenge, exactly.
+SB_FIELDS = sorted([
+    "type", "v", "action", "origin", "issuer", "subject", "auth_time", "account_id", "genesis_hash", "head",
+    "signer", "expected_binding", "nonce", "issued_at", "expires_at",
+])
+SB_RECORD_FIELDS = ["binding_id", "owner", "state", "version"]
+SB_LABEL = "atem-station-binding-v1"
+SB_VERIFY_ORDER = [
+    "malformed", "frozen", "wrong_account", "unknown_signer", "not_a_manager", "bad_signature", "stale_log", "fork",
+    "challenge_mismatch", "expired",
+]
+SB_BUILD_ORDER = [
+    "malformed", "frozen", "wrong_account", "origin_mismatch", "signer_mismatch", "unknown_signer", "not_a_manager",
+    "stale_log", "fork", "binding_mismatch", "expired",
+]
+SB_LABELS = {
+    "signed_under_verifier_report_label": VR_LABEL,
+    "signed_under_signer_report_label": "atem-signer-report-v2",
+    "signed_under_route_label": "atem-host-route-v1",
+    "signed_under_proxy_route_label": "atem-host-route-proxy-v1",
+    "signed_under_sig_c_label": "atem-ch1-client-sig-v1",
+    "signed_under_control_label": "atem-host-work-control-v1",
+    "signed_under_entry_label": "atem-membership-entry-v1",
+}
+
+
+def sb_claim_ok(v):
+    """An issuer, a subject or an owner: 1 to 256 bytes of printable ASCII."""
+    return isinstance(v, str) and 1 <= len(v.encode()) <= 256 and all(0x21 <= ord(c) <= 0x7E for c in v)
+
+
+def sb_expected_ok(o):
+    """{state: never_bound} exactly, or a record in its state with its id,
+    version and owner (owner in every recorded state: Atem's proposal,
+    agreed with Astation)."""
+    if not isinstance(o, dict):
+        return False
+    if o.get("state") == "never_bound":
+        return sorted(o) == ["state"]
+    return (
+        sorted(o) == SB_RECORD_FIELDS and o["state"] in ("bound", "unbound", "released")
+        and isinstance(o["binding_id"], str) and re.fullmatch(OPAQUE_ID, o["binding_id"]) is not None
+        and vr_int(o["version"], 1) and sb_claim_ok(o["owner"])
+    )
+
+
+def sb_body(value):
+    """A challenge, which is also a proof's body, as the file's note writes
+    it: exactly the fifteen fields, each field's grammar, the per-action
+    rules, its jcs within 4,096 bytes; raises Refused("malformed")."""
+    if not isinstance(value, dict) or sorted(value) != SB_FIELDS or not sr_flat(value):
+        raise Refused("malformed")
+    if value["type"] != "atem-station-binding" or type(value["v"]) is not int or value["v"] != 1:
+        raise Refused("malformed")
+    head, signer, expected = value["head"], value["signer"], value["expected_binding"]
+    ok = (
+        value["action"] in ("bind", "transfer", "unbind")
+        and relay_origin_ok(value["origin"])
+        and sb_claim_ok(value["issuer"]) and sb_claim_ok(value["subject"])
+        and vr_int(value["auth_time"])
+        and isinstance(value["account_id"], str) and re.fullmatch(OPAQUE_ID, value["account_id"]) is not None
+        and isinstance(value["genesis_hash"], str) and re.fullmatch(HEX64, value["genesis_hash"]) is not None
+        and isinstance(head, dict) and sorted(head) == ["hash", "seq"] and vr_int(head["seq"], 1)
+        and isinstance(head["hash"], str) and re.fullmatch(HEX64, head["hash"]) is not None
+        and isinstance(signer, str) and signer.startswith("member:") and re.fullmatch(OPAQUE_ID, signer[7:]) is not None
+        and sb_expected_ok(expected)
+        and vr_b64u(value["nonce"], 32)
+        and vr_int(value["issued_at"]) and vr_int(value["expires_at"])
+    )
+    if not ok or not 0 < value["expires_at"] - value["issued_at"] <= VR_MAX_LEASE_MS:
+        raise Refused("malformed")
+    if value["auth_time"] * 1000 > value["issued_at"]:
+        raise Refused("malformed")
+    state, subject = expected["state"], value["subject"]
+    per_action = {
+        "bind": state in ("never_bound", "unbound", "released"),
+        "transfer": state == "bound" and subject != expected.get("owner"),
+        "unbind": state == "bound" and subject == expected.get("owner"),
+    }[value["action"]]
+    if not per_action or len(jcs(value).encode()) > MAX_BODY_BYTES:
+        raise Refused("malformed")
+    return value
+
+
+def read_sb_challenge(text):
+    """StationBindingChallenge::parse: one strict parse of at most 4,096
+    bytes, then the body's grammar."""
+    return sb_body(vr_strict(text, VR_MAX_CHALLENGE_BYTES))
+
+
+def read_sb_proof(text):
+    """A proof as the shared core reads it: strict I-JSON within 16 KiB,
+    exactly body and sig, the body a challenge. Returns (body, sig)."""
+    value = vr_strict(text, VR_MAX_OBJECT_BYTES)
+    if not isinstance(value, dict) or sorted(value) != ["body", "sig"]:
+        raise Refused("malformed")
+    try:
+        sig = b64u_decode(value["sig"])
+    except ValueError:
+        raise Refused("malformed")
+    return sb_body(value["body"]), sig
+
+
+class SbList(VrList):
+    """VrList, with a binding's signer: a current native member holding
+    manage at this list's head (its roles as set_roles last left them)."""
+
+    def manager_at_head(self, signer):
+        """(alg, public key), or Refused (unknown_signer, not_a_manager)."""
+        member = self.members.get(signer[len("member:"):])
+        if member is None or member["standing"] != "active" or member["kind"] != "native":
+            raise Refused("unknown_signer")
+        if "manage" not in member["roles"]:
+            raise Refused("not_a_manager")
+        return member["auth_key"]["alg"], b64u_decode(member["auth_key"]["pub"])
+
+    def on_chain(self, head):
+        """at_head, or Refused (stale_log beyond the list, fork off it)."""
+        if head["seq"] > len(self.hashes):
+            raise Refused("stale_log")
+        if self.hashes[head["seq"] - 1] != head["hash"]:
+            raise Refused("fork")
+        return head == self.head()
+
+
+def sb_verify(text, lst, expected, now):
+    """verify_station_binding, from the file's note: the first failure in
+    the order of Atem's answer (#120 comment 7207827118, Atem's proposal,
+    agreed with Astation, Atem #210 comment 7209922243), or the verified
+    binding."""
+    body, sig = read_sb_proof(text)
+    if lst.frozen:
+        raise Refused("frozen")
+    if body["account_id"] != lst.account_id or body["genesis_hash"] != lst.genesis_hash:
+        raise Refused("wrong_account")
+    alg, public = lst.manager_at_head(body["signer"])
+    if not verify(alg, public, sig, enc([SB_LABEL, jcs(body)])):
+        raise Refused("bad_signature")
+    at_head = lst.on_chain(body["head"])
+    if jcs(body) != jcs(expected):
+        raise Refused("challenge_mismatch")
+    if now >= expected["expires_at"]:
+        raise Refused("expired")
+    return {
+        "action": body["action"], "signer": body["signer"], "head": body["head"], "at_head": at_head,
+        "account_id": body["account_id"], "genesis_hash": body["genesis_hash"], "issuer": body["issuer"],
+        "subject": body["subject"], "auth_time": body["auth_time"], "expected_binding": body["expected_binding"],
+        "nonce": body["nonce"], "expires_at": body["expires_at"],
+    }
+
+
+def sb_build(case, lst):
+    """station_binding_request, from the file's note: the held body's jcs,
+    or Refused. The challenge is read first, as the bindings' request reads
+    the text it is handed."""
+    signer, now, claims = case["signer"], case["now_ms"], case["expected"]
+    challenge = read_sb_challenge(json.dumps(case["challenge"]))
+    if not signer.startswith("member:") or re.fullmatch(OPAQUE_ID, signer[7:]) is None:
+        raise Refused("malformed")
+    station = vr_normalize(case["station"])
+    if station is None:
+        raise Refused("malformed")
+    if sorted(claims) != ["auth_time", "issuer", "subject"] or not sb_claim_ok(claims["issuer"]) or not sb_claim_ok(claims["subject"]) or not vr_int(claims["auth_time"]):
+        raise Refused("malformed")
+    if lst.frozen:
+        raise Refused("frozen")
+    if challenge["account_id"] != lst.account_id or challenge["genesis_hash"] != lst.genesis_hash:
+        raise Refused("wrong_account")
+    if challenge["origin"] != station:
+        raise Refused("origin_mismatch")
+    if challenge["signer"] != signer:
+        raise Refused("signer_mismatch")
+    lst.manager_at_head(signer)
+    lst.on_chain(challenge["head"])
+    if any(challenge[k] != claims[k] for k in ("issuer", "subject", "auth_time")):
+        raise Refused("binding_mismatch")
+    if now >= challenge["expires_at"]:
+        raise Refused("expired")
+    return jcs(challenge)
+
+
+def check_station_binding(file, data, report, context):
+    """Every case's verdict derived here from the file's note: Astation's
+    examples (each challenge read, its signing input's digest, both
+    signatures under the posted keys, over that input only); the chain's
+    entries; each challenge text read or refused; each proof's code in the
+    order of Atem's answer (#120 comment 7207827118, Atem's proposal, agreed
+    with Astation, Atem #210 comment 7209922243), or its verified fields,
+    against log L and the case's
+    chain, the valid proofs' jcs, signing input and signature by their
+    signer's key; the builder's held bodies and refusals; and the immutable
+    request's finishes, signed here (P-256 with a fresh nonce)."""
+    keys = context["keys"]
+    mlog = context["membership_log"]
+    entries = {e["label"]: e for e in data["entries"]}
+    with report.case(file, "external") as case:
+        ext = data["external"]
+        posted = {k["alg"]: b64u_decode(k["pub"]) for k in ext["public_keys"]}
+        case.equal(sorted(posted), ["ed25519", "p256"], "an Ed25519 and a P-256 key")
+        inputs = []
+        for c in ext["cases"]:
+            try:
+                body = read_sb_challenge(json.dumps(c["challenge"]))
+                case.check(True, f"{body['action']}: its challenge reads")
+            except Refused as e:
+                case.fail(f"a posted challenge refused: {e.code}")
+                continue
+            inputs.append(enc([SB_LABEL, jcs(body)]))
+            case.equal(sha256(inputs[-1]).hex(), c["signing_input_sha256"], f"{body['action']}: the signing input's digest")
+        case.equal(sorted(c["challenge"]["action"] for c in ext["cases"]), ["bind", "transfer", "unbind"], "one example of each action")
+        for i, c in enumerate(ext["cases"]):
+            for alg in ("ed25519", "p256"):
+                sig = b64u_decode(c[f"{alg}_sig"])
+                for j, message in enumerate(inputs):
+                    case.equal(verify(alg, posted[alg], sig, message), i == j, f"case {i}'s {alg} signature over case {j}'s input")
+                case.check(not verify(alg, posted[alg], sig, enc([VR_LABEL, jcs(c["challenge"])])), f"case {i}'s {alg} signature isn't a verifier report's")
+    with report.case(file, "entries") as case:
+        check_report_entries(case, data, mlog)
+        desk = entries["SB7_add_desk"]["entry"]["body"]["member"]
+        case.equal((desk["auth_key"]["alg"], b64u_decode(desk["auth_key"]["pub"])), ("ed25519", keys.public("dev-desk", "auth")), "dev-desk's Ed25519 key")
+        case.check("manage" in desk["roles"], "dev-desk added with manage")
+        case.equal(entries["SB7_set_roles_phone"]["entry"]["body"]["roles"], ["control", "view"], "dev-phone demoted")
+        case.equal(jcs(entries["SB7_recovery_add_newmac"]["entry"]), jcs(next(v["entry"] for v in mlog["others"] if v["label"] == "R7")), "SB7_recovery_add_newmac is R7, byte for byte")
+
+    def lst(c):
+        return report_list(c, data, mlog, SbList)
+
+    for c in data["challenges"]:
+        with report.case(file, f"challenge {c['label']}") as case:
+            try:
+                case.equal(read_sb_challenge(c["text"]), c.get("fields"), "read, its fields")
+            except Refused as e:
+                case.equal(e.code, c.get("code"), "refused")
+    codes, actions = set(), set()
+    for c in data["valid"] + data["invalid"]:
+        with report.case(file, f"proof {c['label']}") as case:
+            expected = read_sb_challenge(json.dumps(c["challenge"]))
+            try:
+                verified = sb_verify(c["proof"], lst(c), expected, c["now_ms"])
+                case.equal(verified, c.get("expect"), "verified")
+                actions.add(verified["action"])
+                body = json.loads(c["proof"])["body"]
+                case.equal(jcs(body), c["jcs"], "jcs")
+                case.equal(enc([SB_LABEL, jcs(body)]).hex(), c["signing_input_hex"], "signing input")
+                name, part = c["signed_with"].split("/")
+                case.check(
+                    verify(keys.keys[name][part]["alg"], keys.public(name, part), b64u_decode(json.loads(c["proof"])["sig"]), enc([SB_LABEL, jcs(body)])),
+                    f"signed by {c['signed_with']}",
+                )
+            except Refused as e:
+                case.equal(e.code, c.get("code"), "refused")
+                codes.add(e.code)
+                proof = json.loads(c["proof"]) if e.code != "malformed" else None
+                if c["label"] == "high_s_signature":
+                    # A genuine malleation: S above n / 2, its low-S twin the
+                    # signer's valid signature.
+                    sig = b64u_decode(proof["sig"])
+                    s_ = int.from_bytes(sig[32:], "big")
+                    case.check(s_ > P256_N // 2, "S is high")
+                    twin = sig[:32] + (P256_N - s_).to_bytes(32, "big")
+                    case.check(verify("p256", keys.public("dev-phone", "auth"), twin, enc([SB_LABEL, jcs(proof["body"])])), "its low-S twin verifies")
+                if c["label"] in SB_LABELS:
+                    # A genuine relabel: the signature verifies over the other label.
+                    other = SB_LABELS[c["label"]]
+                    case.check(
+                        verify("p256", keys.public("dev-phone", "auth"), b64u_decode(proof["sig"]), enc([other, jcs(proof["body"])])),
+                        f"signed over {other}",
+                    )
+    with report.case(file, "coverage") as case:
+        case.equal(sorted(codes), sorted(SB_VERIFY_ORDER), "every verifier code")
+        case.equal(sorted(actions), ["bind", "transfer", "unbind"], "every action verifies")
+        labels = {c["label"] for c in data["valid"] + data["invalid"]}
+        for label in (
+            "bind_p256_at_head", "bind_p256_at_ancestor", "bind_ed25519_at_head", "bind_ed25519_at_ancestor",
+            "rebind_after_unbound", "rebind_after_released", "transfer_p256", "transfer_ed25519", "unbind_p256",
+            "unbind_ed25519", "demoted_manager", "pending_recovery_subject", "high_s_signature",
+            "unbound_without_owner", "released_without_owner", "transfer_to_the_current_owner", "unbind_by_another_account",
+            "auth_time_after_issued_at", "lease_zero", "lease_over_30_seconds", "account_id_space",
+        ) + tuple(SB_LABELS):
+            case.check(label in labels, f"{label} present")
+        mismatched = {c["label"] for c in data["invalid"] if c["code"] == "challenge_mismatch"}
+        case.equal(len(mismatched), 16, "each challenge field against the stored challenge")
+    build_codes = set()
+    for c in data["builder"] + data["request"]:
+        with report.case(file, f"builder {c['label']}") as case:
+            try:
+                case.equal(sb_build(c, lst(c)), c.get("body_json"), "the held body")
+            except Refused as e:
+                case.equal(e.code, c.get("code"), "refused")
+                build_codes.add(e.code)
+    with report.case(file, "builder coverage") as case:
+        case.equal(sorted(build_codes), sorted(SB_BUILD_ORDER), "every builder code")
+    for c in data["request"]:
+        with report.case(file, f"request {c['label']}") as case:
+            case.equal(c["sign_request"], {"purpose": "station_binding", "fresh_confirmation": True, "label": SB_LABEL}, "sign request")
+            held = c["challenge"]
+            name = c["key"].split("/")[0]
+            signer_alg, signer_pub = keys.keys[name]["auth"]["alg"], keys.public(name, "auth")
+            for f in c["finishes"]:
+                over = held if f["over"] == "held" else dict(held, nonce=f["over"]["nonce"])
+                sig = vr_sign(keys, f["signed_with"], enc([SB_LABEL, jcs(over)]))
+                ok = verify(signer_alg, signer_pub, sig, enc([SB_LABEL, jcs(held)]))
+                case.equal(ok, "code" not in f, f"{f['label']}: {'taken' if ok else 'refused'}")
+                if not ok:
+                    case.equal(f["code"], "bad_signature", f"{f['label']}: bad_signature")
+
+
+# ------------------------------------------- host-work/requests-v1 (task ops)
+
+# The requests naming a task (host-work-v1 §4 "Query, cancel, complete",
+# §11.2): their exact fields beyond v, id, host, op and task_id.
+TASK_OPS = {
+    "work_query": [],
+    "reply_query": [],
+    "work_cancel": [],
+    "work_complete": ["result"],
+    "work_interrupt": [],
+    "work_resolve": ["resolution"],
+}
+# The owner's ops (§11.2): they name a host sender's selector task (its
+# UUID v5, §11.5) as well as a UUID v4; the others a UUID v4 only.
+# `reply_query` among them: Astation's ask, #120 comment 7082465179.
+OWNER_TASK_OPS = {"work_query", "reply_query", "work_interrupt", "work_resolve"}
+WORK_STATES = {
+    "queued", "blocked", "submitting", "submitted", "awaiting_result",
+    "completed", "failed", "cancelled", "expired", "outcome_unknown",
+}
+OPAQUE_ID = r"[A-Za-z0-9._:-]{1,128}"
+MAX_REQUEST_BYTES = 256 * 1024
+
+
+def task_snapshot_ok(s):
+    """A context snapshot a channel's work_complete or work_resolve{done}
+    carries (§4): memory or vault (a `result` kind is local only), exactly
+    its fields, an opaque id, a version from 1, a text of at most 128 KiB
+    without NUL whose SHA-256 is the digest."""
+    return (
+        isinstance(s, dict)
+        and sorted(s) == ["digest", "id", "kind", "text", "version"]
+        and s["kind"] in ("memory", "vault")
+        and isinstance(s["id"], str) and re.fullmatch(OPAQUE_ID, s["id"]) is not None
+        and safe_int(s["version"], 1)
+        and isinstance(s["text"], str) and len(s["text"].encode()) <= 128 * 1024 and "\0" not in s["text"]
+        and s["digest"] == sha256(s["text"].encode()).hex()
+    )
+
+
+def failed_detail_ok(d):
+    """`failed.detail` (§11.2): 1-1024 bytes, something besides White_Space,
+    no control character and no Cf character."""
+    import unicodedata
+
+    return (
+        isinstance(d, str)
+        and 1 <= len(d.encode()) <= 1024
+        and any(c not in WHITE_SPACE for c in d)
+        and not any(unicodedata.category(c) in ("Cc", "Cf") for c in d)
+    )
+
+
+def host_target_ok(h):
+    return (
+        isinstance(h, dict)
+        and sorted(h) == ["account_id", "atem_device_id", "host_trust_gen"]
+        and all(isinstance(h[k], str) and re.fullmatch(OPAQUE_ID, h[k]) for k in ("account_id", "atem_device_id"))
+        and safe_int(h["host_trust_gen"])
+    )
+
+
+def task_request_ok(text):
+    """A whole request naming a task, as host-work-v1 §1, §4 and §11.2 write
+    it: strict JSON, `{"type":"session","data":{...}}`, the op's exact
+    fields, v 1, a UUID v4 id, the host, the task id (a lowercase UUID v4,
+    or for the owner's ops a UUID v5 too), and the op's own field."""
+    try:
+        message = json.loads(text, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant)
+    except (ValueError, NotStrict):
+        return False
+    if not isinstance(message, dict) or sorted(message) != ["data", "type"] or message["type"] != "session":
+        return False
+    d = message["data"]
+    if not isinstance(d, dict) or d.get("op") not in TASK_OPS:
+        return False
+    op = d["op"]
+    if sorted(d) != sorted(["v", "id", "host", "op", "task_id"] + TASK_OPS[op]):
+        return False
+    if len(json.dumps(d, separators=(",", ":"), ensure_ascii=False).encode()) > MAX_REQUEST_BYTES:
+        return False
+    task = d["task_id"]
+    task_ok = is_uuid(task, 4) or op in OWNER_TASK_OPS and is_uuid(task, 5)
+    if not (d["v"] == 1 and type(d["v"]) is int and is_uuid(d["id"], 4) and host_target_ok(d["host"]) and task_ok):
+        return False
+    if op == "work_complete":
+        return task_snapshot_ok(d["result"])
+    if op == "work_resolve":
+        r = d["resolution"]
+        if not isinstance(r, dict):
+            return False
+        if r.get("kind") == "failed":
+            return sorted(r) == ["detail", "kind"] and failed_detail_ok(r["detail"])
+        if r.get("kind") == "done":
+            return sorted(r) == ["kind", "result"] and task_snapshot_ok(r["result"])
+        return False
+    return True
+
+
+def resolver_ok(resolved):
+    """`resolved{by, at}` (§11.2): `local`, or `member:`/`service:` and an
+    opaque id; the host's wall clock, a safe integer."""
+    return (
+        isinstance(resolved, dict)
+        and sorted(resolved) == ["at", "by"]
+        and isinstance(resolved["by"], str)
+        and (resolved["by"] == "local" or re.fullmatch(r"(member|service):" + OPAQUE_ID, resolved["by"]) is not None)
+        and safe_int(resolved["at"])
+    )
+
+
+def work_status_ok(w):
+    """A `work` status (§4 "Status", §11.2): its task a UUID v4 or a host
+    sender's selector task (its UUID v5: a status answers only the request
+    that named its task), the attempt's UUID v4 `receipt_id`, a state, a
+    detail of at most 1024 bytes, a result exactly when completed (a
+    snapshot), and `resolved` only on a settled status, never null."""
+    if not isinstance(w, dict):
+        return False
+    keys = set(w)
+    if not {"task_id", "receipt_id", "state", "detail"} <= keys <= {"task_id", "receipt_id", "state", "detail", "result", "resolved"}:
+        return False
+    result = w.get("result")
+    return (
+        (is_uuid(w["task_id"], 4) or is_uuid(w["task_id"], 5))
+        and is_uuid(w["receipt_id"], 4)
+        and w["state"] in WORK_STATES
+        and isinstance(w["detail"], str) and len(w["detail"].encode()) <= 1024
+        and (result is None or task_snapshot_ok(result))
+        and (w["state"] == "completed") == (result is not None)
+        and ("resolved" not in w or resolver_ok(w["resolved"]) and w["state"] in ("completed", "failed"))
+    )
+
+
+def work_result_ok(r):
+    """A `host_work_result` of kind `work` (§7), as its data."""
+    return (
+        isinstance(r, dict)
+        and sorted(r) == ["attachment_gen", "channel_id", "host", "id", "op", "re", "result", "v"]
+        and r["v"] == 1 and type(r["v"]) is int and r["op"] == "host_work_result"
+        and all(is_uuid(r[k], 4) for k in ("id", "re", "attachment_gen"))
+        and host_target_ok(r["host"])
+        and isinstance(r["channel_id"], str) and r["channel_id"] != ""
+        and isinstance(r["result"], dict) and sorted(r["result"]) == ["kind", "work"] and r["result"]["kind"] == "work"
+        and work_status_ok(r["result"]["work"])
+    )
+
+
+def channel_reply_ok(r):
+    """A reply as `reply_query` returns it (§4 "Reply"), in any state (the
+    host envelope's `reply_ok` takes a submitted one only): exactly its fields
+    (`submitted_at` null, or omitted, before it is submitted), a lowercase
+    UUID v5 `result_id`, a state, a SHA-256 hex digest, a text of at most
+    16 KiB with no control character but newline and tab, 0-8 context
+    snapshots (§4's) only once submitted, `submitted_at` exactly when
+    submitted (a safe integer), and once `dropped` no text and no
+    context."""
+    if not isinstance(r, dict):
+        return False
+    keys = {"result_id", "state", "digest", "text", "context", "dropped"}
+    if set(r) not in (keys, keys | {"submitted_at"}):
+        return False
+    import unicodedata
+
+    text, context, at = r["text"], r["context"], r.get("submitted_at")
+    return (
+        is_uuid(r["result_id"], 5)
+        and r["state"] in ("publishing", "submitted", "refused")
+        and isinstance(r["digest"], str) and re.fullmatch(HEX64, r["digest"]) is not None
+        and isinstance(text, str) and len(text.encode()) <= 16 * 1024
+        and not any(unicodedata.category(c) == "Cc" and c not in "\n\t" for c in text)
+        and isinstance(context, list) and len(context) <= 8
+        and all(task_snapshot_ok(c) for c in context)
+        and (r["state"] == "submitted" or context == [])
+        and (r["state"] == "submitted") == (at is not None)
+        and (at is None or safe_int(at))
+        and type(r["dropped"]) is bool
+        and (not r["dropped"] or text == "" and context == [])
+    )
+
+
+def reply_result_ok(r):
+    """A `host_work_result` of kind `reply` (§7), as its data: no reply yet
+    (`null`) or a reply."""
+    return (
+        isinstance(r, dict)
+        and sorted(r) == ["attachment_gen", "channel_id", "host", "id", "op", "re", "result", "v"]
+        and r["v"] == 1 and type(r["v"]) is int and r["op"] == "host_work_result"
+        and all(is_uuid(r[k], 4) for k in ("id", "re", "attachment_gen"))
+        and host_target_ok(r["host"])
+        and isinstance(r["channel_id"], str) and r["channel_id"] != ""
+        and isinstance(r["result"], dict) and sorted(r["result"]) == ["kind", "reply"] and r["result"]["kind"] == "reply"
+        and (r["result"]["reply"] is None or channel_reply_ok(r["result"]["reply"]))
+    )
+
+
+def task_answer(request, result):
+    """Whether a result (its data) answers a request naming a task: its `re`
+    and host, then a reply naming the task's `result_id` (or none yet), or
+    the task's own status (with `work_complete`'s result, or settled the way
+    `work_resolve` asked)."""
+    d = request["data"]
+    if result["re"] != d["id"] or result["host"] != d["host"]:
+        return False
+    body, op = result["result"], d["op"]
+    if body["kind"] == "reply":
+        return op == "reply_query" and (body["reply"] is None or body["reply"]["result_id"] == result_id_of(d["task_id"]))
+    if body["kind"] != "work" or op == "reply_query" or body["work"]["task_id"] != d["task_id"]:
+        return False
+    w = body["work"]
+    if op == "work_complete":
+        return w.get("result") == d["result"]
+    if op == "work_resolve":
+        r = d["resolution"]
+        settled = w["state"] == "failed" if r["kind"] == "failed" else w["state"] == "completed" and w.get("result") == r["result"]
+        return "resolved" in w and settled
+    return True
+
+
+def check_host_work_task_requests(file, data, report):
+    """host-work/requests-v1's requests that name a task (§4, §11.2): each
+    case's verdict recomputed from the rules as written there (the owner's
+    `work_query`, `reply_query`, `work_interrupt` and `work_resolve` take a
+    host sender's selector task, its UUID v5, as well as a UUID v4,
+    Astation's asks on #120 comments 7028723996 and 7082465179; the other
+    ops a UUID v4 only); its `work` results' (a selector task's status among
+    them) and `reply` results' (a selector task's reply in each state among
+    them); and the `answers` cases' correlation, each result read first.
+    The file's other cases are the Rust runner's and the binding suites'."""
+
+    def op_of(c):
+        m = c.get("message")
+        return m["data"].get("op") if isinstance(m, dict) and isinstance(m.get("data"), dict) else None
+
+    with report.case(file, "task requests") as case:
+        cases = [c for c in data["cases"] if op_of(c) in TASK_OPS]
+        for op in OWNER_TASK_OPS:
+            case.check(
+                any(op_of(c) == op and c["valid"] and is_uuid(c["message"]["data"]["task_id"], 5) for c in cases),
+                f"{op}: a selector task's id read",
+            )
+            case.check(
+                any(op_of(c) == op and not c["valid"] and isinstance(c["message"]["data"].get("task_id"), str) and c["message"]["data"]["task_id"].lower() != c["message"]["data"]["task_id"] for c in cases),
+                f"{op}: an uppercase id refused",
+            )
+        for op in set(TASK_OPS) - OWNER_TASK_OPS:
+            case.check(
+                any(op_of(c) == op and not c["valid"] and is_uuid(c["message"]["data"]["task_id"], 5) for c in cases),
+                f"{op}: a UUID v5 refused",
+            )
+        for c in cases:
+            text = c["raw"] if "raw" in c else json.dumps(c["message"], ensure_ascii=False)
+            case.equal(task_request_ok(text), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'} by §4 and §11.2's rules")
+    with report.case(file, "work results") as case:
+        works = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "work"]
+        case.check(any(c["valid"] and is_uuid(c["result"]["result"]["work"]["task_id"], 5) for c in works), "a selector task's status read")
+        for c in works:
+            case.equal(work_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
+    with report.case(file, "reply results") as case:
+        replies = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "reply"]
+        selector_result = result_id_of("80160896-4fcd-5e6e-adac-98bac5497321")
+        for state in ("publishing", "submitted", "refused"):
+            case.check(
+                any(c["valid"] and c["result"]["result"]["reply"]["state"] == state and c["result"]["result"]["reply"]["result_id"] == selector_result for c in replies),
+                f"a selector task's {state} reply read",
+            )
+        case.check(any(c["valid"] and c["result"]["result"]["reply"]["dropped"] is True for c in replies), "a dropped reply read")
+        for c in replies:
+            case.equal(reply_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
+    with report.case(file, "answers") as case:
+        for c in data["answers"]:
+            text = json.dumps(c["request"], ensure_ascii=False)
+            case.check(task_request_ok(text), f"{c['name']}: its request reads")
+            case.check(work_result_ok(c["result"]) or reply_result_ok(c["result"]), f"{c['name']}: its result reads")
+            case.equal(task_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
+        case.check(
+            any(c["answers"] and c["request"]["data"]["op"] == "reply_query" and is_uuid(c["request"]["data"]["task_id"], 5) and c["result"]["result"]["kind"] == "reply" and c["result"]["result"]["reply"] is not None for c in data["answers"]),
+            "a selector task's reply answers its reply_query",
+        )
 
 
 # ---------------------------------------------------------------------- main
@@ -3209,6 +6504,11 @@ CHECKERS = [
     ("r9-vectors-delegated-wire", check_delegated_wire),
     ("r9-vectors-host-envelope", check_host_envelope),
     ("r9-vectors-station-calls", check_station_calls),
+    ("r9-vectors-mailbox-calls", check_mailbox_calls),
+    ("r9-vectors-verifier-report", check_verifier_report),
+    ("r9-vectors-signer-report", check_signer_report),
+    ("r9-vectors-station-binding", check_station_binding),
+    ("r9-vectors-resigned-copy", check_resigned_copy),
 ]
 
 
@@ -3238,6 +6538,8 @@ def main(argv):
                 "name, kind, requires, side",
             )
         check_control_ack(name, data, report, context)
+    requests = "host-work/requests-v1"
+    check_host_work_task_requests(requests, load_strict(fixtures / f"{requests}.json"), report)
     print(f"{report.cases} cases, {report.failures} failed")
     return 1 if report.failures else 0
 

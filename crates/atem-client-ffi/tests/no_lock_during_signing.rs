@@ -4,7 +4,8 @@
 //! (`ClientConnection::on_accept`), a browser grant, an entry and a K-backup
 //! entry. Before the fix, the grant and the handshake held the log's lock
 //! through the prompt and a UI thread reading the log blocked. The same
-//! native handshake also checks `WelcomeInfo.verifier`.
+//! native handshake also checks `WelcomeInfo.verifier` and
+//! `send_host_enc_key_new`.
 // The provider-taking calls are the UniFFI layer's (default feature).
 #![cfg(feature = "uniffi")]
 
@@ -103,6 +104,9 @@ impl AppKeyProvider for Prompting {
             atem_client::SignLabel::MembershipEntry,
             atem_client::SignLabel::BrowserGrant,
             atem_client::SignLabel::ChannelClient,
+            atem_client::SignLabel::VerifierReport,
+            atem_client::SignLabel::SignerReport,
+            atem_client::SignLabel::StationBinding,
         ]
         .into_iter()
         .find(|l| l.as_str().as_bytes() == fields[0])
@@ -273,6 +277,160 @@ fn the_welcome_info_carries_the_hosts_verifier() {
     );
 }
 
+/// A member's verifier report (Astation #101): the body is built under
+/// the log's lock, which is released before the provider signs.
+#[test]
+fn a_verifier_report_holds_no_lock() {
+    let log = log_l();
+    let provider = Prompting::new();
+    let l = log.clone();
+    provider.set_probe(Box::new(move || {
+        let _ = l.head();
+        let _ = l.members();
+    }));
+    let challenge = atem_client_ffi::member_report::verifier_report_challenge(
+        "member:dev-phone".into(),
+        "astation-ios".into(),
+        "https://station-dev.agora.build".into(),
+        1,
+        WALL - 1_000,
+        WALL + 20_000,
+    )
+    .unwrap();
+    let report = atem_client_ffi::member_report::sign_verifier_report(
+        provider.clone(),
+        log.clone(),
+        challenge.clone(),
+        "member:dev-phone".into(),
+        "astation-ios".into(),
+        "https://station-dev.agora.build".into(),
+        "dev-phone/auth".into(),
+        WALL,
+    )
+    .unwrap();
+    atem_client_ffi::member_report::verify_verifier_report(log, report, challenge, WALL).unwrap();
+    let prompts = provider.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(!prompts[0].fresh_confirmation);
+}
+
+/// A manager's signer report (Astation #114 item 4): the body is built
+/// from the journal under the log's lock, which is released before the
+/// provider asks the owner's fresh confirmation.
+#[test]
+fn a_signer_report_holds_no_lock() {
+    let log = log_l();
+    let provider = Prompting::new();
+    let l = log.clone();
+    provider.set_probe(Box::new(move || {
+        let _ = l.head();
+        let _ = l.members();
+    }));
+    let challenge = atem_client_ffi::member_report::signer::signer_report_challenge(
+        "member:dev-phone".into(),
+        "astation-ios".into(),
+        "https://station-dev.agora.build".into(),
+        1,
+        WALL - 1_000,
+        WALL + 20_000,
+        atem_client_ffi::types::SignerReportRecovery {
+            generation: "7".into(),
+            plan_id: "5b7c9d1e-2f3a-4b5c-8d6e-7f8091a2b3c4".into(),
+            candidate_feed_id: "7a2d3c4b-5e6f-4071-9b8c-0d1e2f3a4b5c".into(),
+            source_hash: "5a".repeat(32),
+            evidence_hash: "e7".repeat(32),
+        },
+    )
+    .unwrap();
+    let journal = atem_client_ffi::types::SignerJournalView {
+        id: atem_client::encoding::b64u(b"vectors-journal!"),
+        since: 4,
+        revision: 0,
+        records: Vec::new(),
+        drafts: Vec::new(),
+        processes: vec![atem_client_ffi::member_report::verifier_report_process()],
+    };
+    let report = atem_client_ffi::member_report::signer::sign_signer_report(
+        provider.clone(),
+        log.clone(),
+        challenge.clone(),
+        "member:dev-phone".into(),
+        "astation-ios".into(),
+        "https://station-dev.agora.build".into(),
+        journal,
+        "dev-phone/auth".into(),
+        WALL,
+    )
+    .unwrap();
+    atem_client_ffi::member_report::signer::verify_signer_report(
+        log,
+        report,
+        challenge,
+        Vec::new(),
+        vec![atem_client_ffi::member_report::verifier_report_process()],
+        WALL,
+    )
+    .unwrap();
+    let prompts = provider.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].fresh_confirmation);
+}
+
+/// A manager's Station binding proof (delegated host-work III.5 (b)): the
+/// challenge is checked under the log's lock, which is released before the
+/// provider asks the owner's fresh confirmation.
+#[test]
+fn a_station_binding_holds_no_lock() {
+    use atem_client_ffi::station_binding::{
+        sign_station_binding, station_binding_challenge, verify_station_binding,
+    };
+    use atem_client_ffi::types::{AuthClaims, BindingAction, ExpectedBinding};
+    let log = log_l();
+    let provider = Prompting::new();
+    let l = log.clone();
+    provider.set_probe(Box::new(move || {
+        let _ = l.head();
+        let _ = l.members();
+    }));
+    let claims = AuthClaims {
+        issuer: "https://auth.dev.agora.build".into(),
+        subject: "ab00000000000000000000000001".into(),
+        auth_time: WALL / 1000 - 600,
+    };
+    let challenge = station_binding_challenge(
+        BindingAction::Bind,
+        "https://station-dev.agora.build".into(),
+        claims.clone(),
+        ACCOUNT.into(),
+        genesis_hash().to_hex(),
+        log.head(),
+        "member:dev-phone".into(),
+        ExpectedBinding::NeverBound,
+        WALL - 1_000,
+        WALL + 20_000,
+    )
+    .unwrap();
+    let proof = sign_station_binding(
+        provider.clone(),
+        log.clone(),
+        challenge.clone(),
+        "member:dev-phone".into(),
+        "https://station-dev.agora.build".into(),
+        claims,
+        "dev-phone/auth".into(),
+        WALL,
+    )
+    .unwrap();
+    assert!(
+        verify_station_binding(log, proof, challenge, WALL)
+            .unwrap()
+            .at_head
+    );
+    let prompts = provider.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].fresh_confirmation);
+}
+
 #[test]
 fn a_browser_grant_and_entries_hold_no_lock() {
     let book = Book::load();
@@ -370,4 +528,57 @@ fn a_browser_grant_and_entries_hold_no_lock() {
         .collect();
     use atem_client_ffi::types::SigningPurpose::*;
     assert_eq!(purposes, vec![BrowserGrant, Remove, KeyBackup]);
+}
+
+/// `ClientConnection::send_host_enc_key_new` (the routine rotation of a
+/// host's encryption key, agreed with Astation on 2026-11-23): refused by a
+/// host that doesn't advertise `host.senders`; to one that does, the
+/// pending key's answer arrives as a `session` family event echoing the
+/// request's `id` and `request_id`, and a retry under the same
+/// `request_id` gets the same key. It shares this file's native handshake.
+#[test]
+fn send_host_enc_key_new_through_the_binding() {
+    use atem_client::session::host_work::SENDERS_FEATURE;
+    use atem_client::session::r9::HostEncKey;
+    use atem_client_ffi::types::ClientEvent;
+    const REQUEST: &str = "aaaaaaaa-0000-4000-8000-0000000000c9";
+    let attach = |senders: bool| {
+        let log = log_l();
+        let mut core = host_core();
+        if senders {
+            core.welcome_override = Some(|w| w.features.push(SENDERS_FEATURE.into()));
+        }
+        let mut host = HostConn::new(&mut core);
+        let conn = phone();
+        let init = conn.start(log.clone(), 1_000).unwrap();
+        let accept = host.on_frame(&mut core, &init).frames.remove(0);
+        let finish = conn
+            .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+            .unwrap();
+        let first = host.on_frame(&mut core, &finish).frames.remove(0);
+        conn.on_welcome(first, log, 1_000).unwrap();
+        (core, host, conn)
+    };
+    let (_, _, conn) = attach(false);
+    assert!(conn.send_host_enc_key_new(REQUEST.into(), 1_000).is_err());
+    let (mut core, mut host, conn) = attach(true);
+    let mut keys = Vec::new();
+    for _ in 0..2 {
+        let out = conn.send_host_enc_key_new(REQUEST.into(), 1_000).unwrap();
+        let reply = host.on_frame(&mut core, &out.frame).frames.remove(0);
+        let events = conn.on_frame(reply, 1_000).unwrap();
+        let [ClientEvent::Family { family, op, json }] = events.as_slice() else {
+            panic!("one family event: {events:?}");
+        };
+        assert_eq!(
+            (family.as_str(), op.as_deref()),
+            ("session", Some("host_enc_key"))
+        );
+        let data: serde_json::Value = serde_json::from_str(json).unwrap();
+        // The whole message, as the family's envelope carries it.
+        let answer = HostEncKey::from_data(&data["data"]).expect("a host_enc_key");
+        assert!(answer.answers_new(&out.id, REQUEST, "host-a", 1));
+        keys.push(answer.enc_key);
+    }
+    assert_eq!(keys[0], keys[1], "the same pending key");
 }

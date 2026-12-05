@@ -24,6 +24,8 @@ pub enum Event {
 
 enum Cmd {
     Send(String),
+    /// These, in order, in one write: the host reads them together.
+    SendAll(Vec<String>),
     Close,
 }
 
@@ -37,6 +39,15 @@ pub enum AuthReply {
     Grant { session_id: String, token: String },
     /// `auth{status: denied}` with this message.
     Deny(String),
+    /// No reply: the `auth` arrives as an `Event::Message`, and the test
+    /// answers it when it likes ([`authenticated`]): Astation slow to accept
+    /// a re-authentication.
+    Withhold,
+}
+
+/// Astation's `authenticated`, as the fake answers an accepted `auth`.
+pub fn authenticated() -> Value {
+    json!({"type": "statusUpdate", "data": {"status": "authenticated", "data": {}}})
 }
 
 pub struct FakeAstation {
@@ -48,10 +59,23 @@ pub struct FakeAstation {
     links: Arc<Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<Cmd>>>>,
     /// Where the host's Station calls go once a fake Station took them.
     station: StationTap,
+    /// A relay fake ([`FakeAstation::start_relay`]), not Astation's local
+    /// link.
+    relay: bool,
+    /// While set (a fake Station's `suspend`), every new host connection
+    /// of a relay fake gets `host_challenge` and, for its proof,
+    /// `host_route_refused` with `service_suspended` and this text, then
+    /// the close (the delegated host-work design III.5, B-1).
+    suspension: Suspension,
 }
 
+/// A relay fake's refusal of every new host connection with
+/// `service_suspended` and its text (III.5), while set.
+pub type Suspension = Arc<Mutex<Option<String>>>;
+
 /// The host's Station calls (host-work-v1 §11.4: `control_sync`,
-/// `control_ack`, `membership_fetch`; and a `host_route` answering the
+/// `control_ack`, `membership_fetch`; §11.5: `mailbox_sync`,
+/// `mailbox_done`, `mailbox_put`; and a `host_route` answering the
 /// Station's challenge on a local link) once a fake Station took them
 /// ([`FakeAstation::station_calls`]): each with its link, as the bytes Atem
 /// sent, instead of an `Event::Message`.
@@ -69,9 +93,24 @@ impl LinkSender {
         }
     }
 
+    /// `texts`, in order, in one write on `link` (one flush): the host
+    /// reads them together.
+    pub fn send_all(&self, link: u64, texts: Vec<String>) {
+        if let Some(tx) = self.0.lock().unwrap().get(&link) {
+            let _ = tx.send(Cmd::SendAll(texts));
+        }
+    }
+
     /// The newest link the fake took (connection numbers only grow).
     pub fn latest(&self) -> Option<u64> {
         self.0.lock().unwrap().keys().max().copied()
+    }
+
+    /// Closes `link` (as [`FakeAstation::close`]).
+    pub fn close(&self, link: u64) {
+        if let Some(tx) = self.0.lock().unwrap().remove(&link) {
+            let _ = tx.send(Cmd::Close);
+        }
     }
 }
 
@@ -118,7 +157,20 @@ impl FakeAstation {
             auth,
             links,
             station,
+            relay: false,
+            suspension: Suspension::default(),
         }
+    }
+
+    /// A relay fake ([`FakeAstation::start_relay`]).
+    pub fn is_relay(&self) -> bool {
+        self.relay
+    }
+
+    /// The relay's suspension of new host connections (III.5's B-1), which
+    /// a fake Station sets and clears.
+    pub fn suspension(&self) -> Suspension {
+        self.suspension.clone()
     }
 
     pub fn send(&self, link: u64, text: String) {
@@ -207,6 +259,16 @@ async fn serve(
                         return;
                     }
                 }
+                Some(Cmd::SendAll(texts)) => {
+                    for text in texts {
+                        if socket.feed(Message::Text(text)).await.is_err() {
+                            return;
+                        }
+                    }
+                    if socket.flush().await.is_err() {
+                        return;
+                    }
+                }
                 Some(Cmd::Close) | None => {
                     let _ = socket.close(None).await;
                     return;
@@ -232,7 +294,17 @@ fn deliver(
     tap: &StationTap,
 ) {
     use atem_client::control::relay::op;
-    const CALLS: [&str; 3] = [op::CONTROL_SYNC, op::CONTROL_ACK, op::MEMBERSHIP_FETCH];
+    use atem_client::host_mail::mailbox::op as mailbox;
+    // The host's calls to its Station: §11.4's, and host senders' mailbox
+    // calls (host-work-v1 §11.5).
+    const CALLS: [&str; 6] = [
+        op::CONTROL_SYNC,
+        op::CONTROL_ACK,
+        op::MEMBERSHIP_FETCH,
+        mailbox::MAILBOX_SYNC,
+        mailbox::MAILBOX_DONE,
+        mailbox::MAILBOX_PUT,
+    ];
     let call = match &value {
         // A `host_route` past the relay's own challenge too: the proof a
         // Station's challenge got through Astation's local proxy (design
@@ -282,10 +354,7 @@ async fn answer_auth(
     AUTHS.lock().unwrap().push(value["data"]["data"].clone());
     let answer = auth.lock().unwrap().clone();
     let (reply, accepted) = match answer {
-        AuthReply::Authenticated => (
-            json!({"type": "statusUpdate", "data": {"status": "authenticated", "data": {}}}),
-            true,
-        ),
+        AuthReply::Authenticated => (authenticated(), true),
         AuthReply::Grant { session_id, token } => (
             json!({"type": "statusUpdate", "data": {"status": "auth", "data": {"status": "granted",
                 "session_id": session_id, "token": token}}}),
@@ -296,6 +365,10 @@ async fn answer_auth(
                 "message": message}}}),
             false,
         ),
+        AuthReply::Withhold => {
+            let _ = events.send(Event::Message(n, value));
+            return true;
+        }
     };
     if socket.send(Message::Text(reply.to_string())).await.is_err() {
         return false;
@@ -546,6 +619,11 @@ pub enum Reply {
     /// carries what the test sends (a pairing-code room's link, which
     /// answers no challenge, gets the pairing introduction from the test).
     Serve,
+    /// `host_route_refused` with `service_suspended` and this text after
+    /// the proof, then the relay closes (the delegated host-work design
+    /// III.5, B-1): every connection's while [`FakeAstation::suspension`]
+    /// is set.
+    Suspended(String),
     /// The room's owner is in the room (carrier A): `host_challenge`, then
     /// Astation's `auth_required` at once (before any verdict). Atem's
     /// `auth` is answered as `auth` says. `ok`: once both the proof and the
@@ -593,6 +671,8 @@ impl FakeAstation {
         let station: StationTap = Arc::default();
         let tap = station.clone();
         let plan = Arc::new(plan);
+        let suspension = Suspension::default();
+        let suspended = suspension.clone();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -618,7 +698,12 @@ impl FakeAstation {
                     let n = next;
                     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
                     shared.lock().unwrap().insert(n, cmd_tx);
-                    let reply = plan(n);
+                    // A suspended account's host gets the Station's refusal
+                    // of its proof, whatever the plan (III.5).
+                    let reply = match suspended.lock().unwrap().clone() {
+                        Some(text) => Reply::Suspended(text),
+                        None => plan(n),
+                    };
                     tokio::spawn(relay_link(
                         n,
                         stream,
@@ -639,6 +724,8 @@ impl FakeAstation {
                 auth,
                 links,
                 station,
+                relay: true,
+                suspension,
             },
             relay,
         )
@@ -802,6 +889,15 @@ async fn relay_link(
             let _ = socket
                 .send(Message::Text(ok_message(&host_id, &head)))
                 .await;
+            let _ = socket.close(None).await;
+            let _ = relay.send(RelayEvent::Closed(n));
+            return;
+        }
+        Reply::Suspended(text) => {
+            let refused = atem_client::host_route::RelayReply::suspended(&text)
+                .expect("a valid text")
+                .to_json();
+            let _ = socket.send(Message::Text(refused.to_string())).await;
             let _ = socket.close(None).await;
             let _ = relay.send(RelayEvent::Closed(n));
             return;

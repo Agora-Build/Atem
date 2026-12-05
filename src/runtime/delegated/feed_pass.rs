@@ -75,7 +75,7 @@ pub(crate) const KEPT_REAPPLIED: usize = 64;
 /// another identity's store, kept while hosting is paused across a
 /// re-verify, or a store not bound yet, takes no page, no re-verification
 /// and sends no ack), the receipt database healthy.
-fn loaded<'a>(
+pub(super) fn loaded<'a>(
     work: &'a State,
     list: Option<&ListState>,
     identity: &HostTarget,
@@ -180,15 +180,21 @@ impl HostBridge {
 
     /// The host's identity as its Station association names it
     /// (host-work-v1 §11.4, "An identity change"; Astation's item 15 on
-    /// #120): the session host's account, device and trust generation and
-    /// the pinned device list's genesis, handed to the Station link before
-    /// each of its steps (the pass's first, its Station step, its end). One
-    /// its link's socket wasn't authenticated under (a re-verify on the
-    /// live link, a new trust generation, account or genesis) ends that
-    /// link's association: its call retired, nothing more asked, fetched or
-    /// acknowledged on it, its gate closed (`Station::on_identity`), and
-    /// the App asked to reconnect it at the pass's end.
+    /// #120): the session host's account, device and trust generation, the
+    /// pinned device list's genesis and the host's `host_channel_key`,
+    /// handed to the Station link before each of its steps (the pass's
+    /// first, its Station step, its end). One its link's socket wasn't
+    /// authenticated under (a re-verify on the live link, a new trust
+    /// generation, account, genesis or key, while the link is up or while
+    /// Astation authenticates it again) ends that link's association: its
+    /// call retired, nothing more asked, fetched or acknowledged on it, its
+    /// gate closed (`Station::on_identity`), and the App asked to reconnect
+    /// it at the pass's end.
     pub(crate) fn station_identity(&mut self) {
+        // No Station link without `host.delegated`: nothing to hand over.
+        if self.station.is_none() {
+            return;
+        }
         let identity = crate::runtime::delegated::sync::HostIdentity {
             host: self.work_host(),
             genesis: self
@@ -196,6 +202,7 @@ impl HostBridge {
                 .as_ref()
                 .filter(|m| !m.unpaired())
                 .map(|m| m.membership().genesis_hash()),
+            host_key: self.host_key.as_ref().and_then(|key| key.public_key()),
         };
         if let Some(station) = self.station.as_mut() {
             station.on_identity(identity);
@@ -499,11 +506,12 @@ impl HostBridge {
     /// its fence ran.
     pub(crate) fn acks_due(&self) -> Vec<DueAck> {
         // None on a link whose association is another identity's (§11.4
-        // "An identity change"): its acks wait for the next link.
+        // "An identity change"), or whose socket the Station suspended
+        // this host's service on (III.5): its acks wait for the next link.
         if self
             .station
             .as_ref()
-            .is_some_and(|station| station.feed.moved_socket().is_some())
+            .is_some_and(|station| station.feed.socket_ended())
         {
             return Vec::new();
         }
@@ -515,7 +523,11 @@ impl HostBridge {
             return Vec::new();
         };
         let now_d = self.start_view().now_d_ms;
-        feeds.acks_due(link, now_d)
+        // Host senders' revoke entries' results only with `host.senders`:
+        // with it off, rows an earlier run wrote wait as they are (ruling
+        // R57, L1).
+        let entries = self.features.delegated && self.features.senders;
+        feeds.acks_due(link, now_d, entries)
     }
 
     /// An ack's wire text, by the shared core's builder; one it refuses
@@ -610,6 +622,110 @@ impl HostBridge {
     pub(crate) fn ack_refused(&mut self) {
         if let Feeds::Loaded(feeds) = &mut self.work.feeds {
             feeds.acks_refused();
+        }
+    }
+
+    /// The App's record of a `service_suspended` notice (the delegated
+    /// host-work design III.5), taken once (its number) and applied to the
+    /// Station link on the socket it came on, whatever that link's
+    /// generation (a suspension is the socket's): its calls retired and its
+    /// gates closed ([`super::station::Station::on_suspended`]), and the
+    /// book's acknowledgments of every connection on that socket sent
+    /// again on the next ([`HostBridge::acks_suspended`]). The bridge asks
+    /// at the start of its pass, before anything of it reads the link or
+    /// dispatches (the link as the last pass left it), and again right
+    /// after it synced the link (one the App installed or authenticated
+    /// again in the same tick as the notice), before the pass reads the
+    /// Station's messages. A notice waits while the Station link isn't on
+    /// its socket yet and the App's link still is; it is dropped only once
+    /// neither is (the socket gone), the book's acknowledgments sent on
+    /// that socket still read as never sent, so they go again on the next
+    /// link (review N2). With no Station link (the hook off) it does
+    /// nothing.
+    pub(crate) fn station_suspension(&mut self, app: &crate::app::App) {
+        if let Some(s) = app.service_suspension.as_ref()
+            && let (Some(notice), Some(socket)) = (s.notice, s.socket())
+            && notice > self.suspension_applied
+        {
+            self.suspension_applied = notice;
+            self.suspension_pending = Some((socket, s.text.clone()));
+        }
+        let Some((socket, text)) = self.suspension_pending.clone() else {
+            return;
+        };
+        let Some(station) = self.station.as_mut() else {
+            self.suspension_pending = None;
+            return;
+        };
+        if station.link().is_none_or(|l| l.socket != socket) {
+            if app.astation_client.socket_id() != socket {
+                // The socket gone before a Station link took the notice
+                // (review N2): what was acknowledged on it goes again on the
+                // next link.
+                self.suspension_pending = None;
+                if let Feeds::Loaded(feeds) = &mut self.work.feeds {
+                    feeds.acks_socket_suspended(socket);
+                }
+            }
+            return;
+        }
+        self.suspension_pending = None;
+        station.on_suspended(&text);
+        self.acks_suspended();
+        self.publish_feed_gates();
+        self.refresh_fetch_view();
+    }
+
+    /// Review M3: whatever suspension the App recorded (the relay's at a
+    /// connect or on an open link, or the local link's) is lifted once the
+    /// Station serves this host again: its feed gate open, on whatever link
+    /// (a local link's open gate says the account is served again), unless
+    /// a notice still waits for its link.
+    pub(crate) fn lift_suspension(
+        &mut self,
+        recorded: &mut Option<crate::app::suspension::Suspension>,
+    ) {
+        if recorded.is_some()
+            && self.suspension_pending.is_none()
+            && self
+                .station
+                .as_ref()
+                .is_some_and(|station| station.feed.closed().is_none())
+        {
+            *recorded = None;
+            self.suspension = None;
+        }
+    }
+
+    /// A local link's suspension ended (the delegated host-work design
+    /// III.5; reviews M2, N1): the Station served the link's feed again
+    /// (the resynchronization read after the latest refusal's backoff,
+    /// whatever refusals came during the suspension), or its link
+    /// generation ended, so the book's hold ends
+    /// ([`super::acks::AckBook::on_resumed`]). The mailbox ends its own done
+    /// hold with its own resynchronization.
+    pub(crate) fn station_resumed(&mut self) {
+        let Some(station) = self.station.as_mut() else {
+            return;
+        };
+        if !station.feed.take_suspension_ended() {
+            return;
+        }
+        if let Feeds::Loaded(feeds) = &mut self.work.feeds {
+            feeds.acks_resumed();
+        }
+    }
+
+    /// The Station suspended this host's service on its link (the
+    /// delegated host-work design III.5): the book takes nothing as
+    /// delivered, sends nothing more on that connection, and what went on
+    /// it goes again on the next ([`super::acks::AckBook::on_suspended`]).
+    pub(crate) fn acks_suspended(&mut self) {
+        let Some(link) = self.station.as_ref().and_then(|s| s.link()).cloned() else {
+            return;
+        };
+        if let Feeds::Loaded(feeds) = &mut self.work.feeds {
+            feeds.acks_suspended(&link);
         }
     }
 
@@ -992,7 +1108,28 @@ impl HostBridge {
         let view = self.start_view();
         let list = view.list.as_ref();
         let deferred = list.is_some_and(|l| l.deferred.is_some());
-        let gate = if deferred {
+        // The Station's suspension of this host's service (the delegated
+        // host-work design III.5), while the gate is closed: its origin and
+        // text, as the gate's reason only with no Station link up (the
+        // relay refused or closed) or when it came on the link up now
+        // (review N3: a relay's is never the local link's reason).
+        let suspended = self.suspension.as_ref().filter(|(_, _, socket)| {
+            station.feed.closed().is_some()
+                && station
+                    .link()
+                    .is_none_or(|l| socket.is_some_and(|s| s == l.socket))
+        });
+        let gate = if let Some((origin, text, _)) = suspended {
+            let origin = origin
+                .as_deref()
+                .or(station.feed.own())
+                .unwrap_or("the Station");
+            format!(
+                "{} ({origin}: {}; retrying)",
+                crate::runtime::delegated::details::REVOCATIONS_NOT_YET_CHECKED,
+                crate::app::suspension::shown(text)
+            )
+        } else if deferred {
             crate::runtime::delegated::details::DEVICE_LIST_UPDATE_PENDING.to_string()
         } else if let Some(closed) = station.feed.closed() {
             format!(
@@ -1057,8 +1194,13 @@ impl HostBridge {
         } else {
             "; services are refused (busy) until the control state loads".to_string()
         };
+        // Host senders' mailbox part (design II.5), with `host.senders`.
+        let mail = self
+            .mail_status()
+            .map(|m| format!("; {m}"))
+            .unwrap_or_default();
         Some(format!(
-            "{gate}{}{alerts}{services}",
+            "{gate}{}{mail}{alerts}{services}",
             counts.unwrap_or_default()
         ))
     }

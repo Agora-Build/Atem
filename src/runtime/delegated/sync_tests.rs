@@ -1735,15 +1735,49 @@ fn a_fresh_store_never_takes_an_old_continuations_page_as_its_first_read() {
 }
 
 /// The host identity the rig's links are authenticated under, in trust
-/// generation `host_trust_gen`: [`host`]'s account and device, and the
-/// device list's genesis.
+/// generation `host_trust_gen`: [`host`]'s account and device, the device
+/// list's genesis and the host's key.
 fn identity(log: &TestLog, host_trust_gen: u64) -> HostIdentity {
+    identity_keyed(log, host_trust_gen, "sync host")
+}
+
+/// [`identity`] with the host's key from `seed`.
+fn identity_keyed(log: &TestLog, host_trust_gen: u64, seed: &str) -> HostIdentity {
     HostIdentity {
         host: HostTarget {
             host_trust_gen,
             ..host()
         },
         genesis: Some(log.log.genesis_hash()),
+        host_key: crate::session_protocol::r9::HostKey::new(&secret(seed)).public_key(),
+    }
+}
+
+/// The host's `host_channel_key` is part of the identity: a new key alone
+/// (the same account, device, trust generation and genesis) ends the
+/// link's association as any other move does, while the link is up and
+/// while it is down with its socket kept.
+#[test]
+fn a_new_host_key_alone_moves_the_identity() {
+    for down in [false, true] {
+        let mut rig = rig();
+        assert!(!rig.sync.on_identity(identity(&rig.log, 1)));
+        rig.opened();
+        if down {
+            rig.sync.on_link(None);
+        }
+        assert!(
+            rig.sync
+                .on_identity(identity_keyed(&rig.log, 1, "sync host, a new key")),
+            "down {down}"
+        );
+        assert_eq!(rig.sync.moved_socket(), Some(SOCKET), "down {down}");
+        rig.sync.on_link(Some(&link(2, ORIGIN)));
+        assert_eq!(
+            rig.sync.closed(),
+            Some(Closed::IdentityMoved),
+            "down {down}"
+        );
     }
 }
 
@@ -1872,6 +1906,174 @@ fn the_gate_stays_closed_until_the_new_links_heads_and_full_read() {
     rig.page(FEED, 2, &[(2, &hold)]);
     assert!(rig.open(&native()), "{:?}", rig.sync.closed());
     assert!(!rig.feeds.never_read());
+}
+
+/// Item 15 (#120) across a re-authentication: while Astation authenticates
+/// the live link again its Station link is down (the bridge's
+/// `r9_app_link` names no generation), and the host's identity moves then,
+/// here its trust generation alone (the same account, device, genesis and
+/// key). The move counts against the link's last socket, so the same socket
+/// coming back (a new link generation on it) is still the old identity's
+/// association, never relabelled the new one's: the call retired at the
+/// drop is drained when its page comes, the socket's `heads` and the pass
+/// ask nothing, the gate stays closed, and the socket is the one to
+/// reconnect. A new socket reads the feed from 0 under the new identity,
+/// and only that read opens the gate.
+#[test]
+fn an_identity_change_while_astation_reauthenticates_is_never_relabelled() {
+    let mut rig = rig();
+    assert!(!rig.sync.on_identity(identity(&rig.log, 1)));
+    let (cover, hold) = rig.opened();
+    let release = rig.record(FEED, ControlAction::Release);
+    rig.pass(SEC);
+    assert_eq!(rig.heads(FEED, 3), [sync_call(FEED, 2)]);
+    let continuation = rig.last();
+    // Astation authenticates the link again: the link is down meanwhile.
+    rig.sync.on_link(None);
+    assert_eq!(rig.sync.dump()["in_flight"], Value::Null, "retired");
+    assert_eq!(rig.sync.closed(), Some(Closed::NoLink));
+    // The identity moves in the window.
+    rig.new_identity();
+    assert!(rig.sync.on_identity(identity(&rig.log, 2)), "moved");
+    assert!(!rig.sync.on_identity(identity(&rig.log, 2)), "once");
+    assert_eq!(
+        rig.sync.moved_socket(),
+        Some(SOCKET),
+        "the link's last socket"
+    );
+    assert_eq!(rig.sync.dump()["identity_moves"], 1);
+    rig.pass(SEC);
+    // Astation answered: the same socket, a new link generation.
+    rig.sync.on_link(Some(&link(2, ORIGIN)));
+    assert_eq!(rig.sync.moved_socket(), Some(SOCKET));
+    assert_eq!(rig.sync.closed(), Some(Closed::IdentityMoved));
+    let drained = rig.drained();
+    let synced = rig.answer(&continuation, 3, &[(3, &release)]);
+    assert!(synced.applied.is_empty());
+    assert_eq!(synced.next, None);
+    assert_eq!(rig.drained(), drained + 1);
+    assert_eq!(rig.sync.dump()["faults"], 0);
+    assert!(
+        rig.feeds.never_read(),
+        "the new identity's store took nothing"
+    );
+    rig.pass(2 * SEC);
+    assert!(
+        rig.heads(FEED, 3).is_empty(),
+        "nothing asked on that socket"
+    );
+    assert!(rig.pass(2 * SEC).is_empty());
+    assert_eq!(rig.sync.closed(), Some(Closed::IdentityMoved));
+    assert!(!rig.open(&native()));
+    // A new socket: the new identity's association.
+    rig.sync.on_link(Some(&link_on(3, 2, ORIGIN)));
+    assert_eq!(rig.sync.moved_socket(), None);
+    assert_eq!(rig.sync.closed(), Some(Closed::NoHeads));
+    rig.pass(2 * SEC);
+    assert_eq!(rig.heads(FEED, 3), [sync_call(FEED, 0)]);
+    let from_0 = rig.last();
+    assert_ne!(from_0.request_id, continuation.request_id);
+    rig.answer(&from_0, 3, &[(1, &cover), (2, &hold), (3, &release)]);
+    assert_eq!(rig.cursor(), Some((FEED.to_string(), 3)));
+    assert!(rig.open(&native()), "{:?}", rig.sync.closed());
+    assert_eq!(rig.sync.dump()["identity_moves"], 1);
+}
+
+/// Item 15 (#120), the move before the window: the identity moves while
+/// the link is up (the socket marked moved, its reconnect not yet run, as
+/// while the re-verify's own operation still runs), then Astation
+/// authenticates the link again. The down link keeps the move, so the same
+/// socket coming back (its identity unchanged since the move) is still the
+/// old identity's association: the late page is drained, its `heads` and
+/// the pass ask nothing, the gate stays closed and the socket is the one to
+/// reconnect.
+#[test]
+fn an_identity_moved_before_a_reauthentication_stays_moved() {
+    let mut rig = rig();
+    assert!(!rig.sync.on_identity(identity(&rig.log, 1)));
+    let (_cover, _hold) = rig.opened();
+    let release = rig.record(FEED, ControlAction::Release);
+    rig.pass(SEC);
+    assert_eq!(rig.heads(FEED, 3), [sync_call(FEED, 2)]);
+    let continuation = rig.last();
+    // The move, on the live link.
+    rig.new_identity();
+    assert!(rig.sync.on_identity(identity(&rig.log, 2)), "moved");
+    assert_eq!(rig.sync.moved_socket(), Some(SOCKET));
+    // Astation authenticates the link again before the reconnect ran.
+    rig.sync.on_link(None);
+    assert!(!rig.sync.on_identity(identity(&rig.log, 2)), "no new move");
+    assert_eq!(rig.sync.moved_socket(), Some(SOCKET), "kept while down");
+    rig.pass(SEC);
+    rig.sync.on_link(Some(&link(2, ORIGIN)));
+    assert!(!rig.sync.on_identity(identity(&rig.log, 2)));
+    assert_eq!(rig.sync.moved_socket(), Some(SOCKET));
+    assert_eq!(rig.sync.closed(), Some(Closed::IdentityMoved));
+    let drained = rig.drained();
+    let synced = rig.answer(&continuation, 3, &[(3, &release)]);
+    assert!(synced.applied.is_empty());
+    assert_eq!(synced.next, None);
+    assert_eq!(rig.drained(), drained + 1);
+    assert!(rig.feeds.never_read());
+    rig.pass(2 * SEC);
+    assert!(
+        rig.heads(FEED, 3).is_empty(),
+        "nothing asked on that socket"
+    );
+    assert!(rig.pass(2 * SEC).is_empty());
+    assert_eq!(rig.sync.closed(), Some(Closed::IdentityMoved));
+    assert_eq!(rig.sync.dump()["identity_moves"], 1);
+}
+
+/// The same window with no identity change: Astation authenticating the
+/// link again keeps the socket's association. Nothing is marked moved or
+/// to reconnect; the new generation asks the feed again from the committed
+/// cursor, with a fresh id, and its read opens the gate.
+#[test]
+fn a_reauthentication_with_no_identity_change_keeps_the_association() {
+    let mut rig = rig();
+    rig.sync.on_identity(identity(&rig.log, 1));
+    let (_cover, _hold) = rig.opened();
+    let release = rig.record(FEED, ControlAction::Release);
+    rig.pass(SEC);
+    assert_eq!(rig.heads(FEED, 3), [sync_call(FEED, 2)]);
+    let continuation = rig.last();
+    rig.sync.on_link(None);
+    assert!(!rig.sync.on_identity(identity(&rig.log, 1)));
+    assert_eq!(rig.sync.moved_socket(), None);
+    rig.pass(SEC);
+    rig.sync.on_link(Some(&link(2, ORIGIN)));
+    assert_eq!(rig.sync.moved_socket(), None);
+    assert_eq!(rig.sync.closed(), Some(Closed::NoHeads));
+    rig.pass(2 * SEC);
+    assert_eq!(rig.heads(FEED, 3), [sync_call(FEED, 2)]);
+    let again = rig.last();
+    assert_ne!(again.request_id, continuation.request_id);
+    rig.answer(&again, 3, &[(3, &release)]);
+    assert_eq!(rig.cursor(), Some((FEED.to_string(), 3)));
+    assert!(rig.open(&native()), "{:?}", rig.sync.closed());
+    assert_eq!(rig.sync.dump()["identity_moves"], 0);
+}
+
+/// A link that drops for good while the identity moves: the move counts
+/// against the socket that dropped, never the next one, which is
+/// authenticated under the new identity (no reconnect asked for it) and
+/// reads the feed from 0.
+#[test]
+fn an_identity_change_while_the_link_is_down_never_marks_the_next_socket() {
+    let mut rig = rig();
+    rig.sync.on_identity(identity(&rig.log, 1));
+    let (cover, hold) = rig.opened();
+    rig.sync.on_link(None);
+    rig.new_identity();
+    rig.sync.on_identity(identity(&rig.log, 2));
+    rig.sync.on_link(Some(&link_on(2, 2, ORIGIN)));
+    assert_eq!(rig.sync.moved_socket(), None);
+    assert_eq!(rig.sync.closed(), Some(Closed::NoHeads));
+    rig.pass(2 * SEC);
+    assert_eq!(rig.heads(FEED, 2), [sync_call(FEED, 0)]);
+    rig.page(FEED, 2, &[(1, &cover), (2, &hold)]);
+    assert!(rig.open(&native()), "{:?}", rig.sync.closed());
 }
 
 /// Ruling C1b-a (Astation's "a reset between call and result"): the feed
@@ -2544,4 +2746,158 @@ fn the_hosts_deadline_is_the_stations_30_s_and_a_5_s_grace() {
     let b = rig.last();
     rig.answer(&b, 4, &[(4, &hold)]);
     assert!(rig.open(&native()));
+}
+
+const SUSPENDED: &str = "service suspended: account disabled at Agora.Build";
+
+/// The delegated host-work design III.5 (Atem's proposal, #120 7207832274,
+/// agreed with Astation, #120 7212501350 and 7213560895): the Station's
+/// `service_suspended` on a relay or routed link. The live call is retired
+/// (its page drained when it comes), the gate closes at once with the
+/// Station's text, and nothing more is asked or applied on that socket: its
+/// `heads` and the pass ask nothing, a new link generation on it neither.
+/// Nothing durable moves (the cursor and the standings stay). A link on a
+/// new socket reads on from the committed cursor, never from 0, and only
+/// that read opens the gate.
+#[test]
+fn a_suspension_on_a_relay_socket_ends_its_association_until_a_new_socket() {
+    let mut rig = rig();
+    let (_cover, _hold) = rig.opened();
+    let release = rig.record(FEED, ControlAction::Release);
+    rig.pass(SEC);
+    assert_eq!(rig.heads(FEED, 3), [sync_call(FEED, 2)]);
+    let continuation = rig.last();
+    rig.sync.on_suspended(SUSPENDED, true);
+    assert!(rig.sync.socket_ended());
+    assert_eq!(rig.sync.moved_socket(), None, "never an identity change");
+    assert_eq!(rig.sync.dump()["in_flight"], Value::Null, "retired");
+    let closed = Closed::Suspended {
+        origin: ORIGIN.into(),
+        text: SUSPENDED.into(),
+    };
+    assert_eq!(rig.sync.closed(), Some(closed.clone()));
+    assert_eq!(
+        closed.text(),
+        format!("{ORIGIN}: service suspended: account disabled at Agora.Build; retrying")
+    );
+    assert!(!rig.open(&native()));
+    let drained = rig.drained();
+    let synced = rig.answer(&continuation, 3, &[(3, &release)]);
+    assert!(synced.applied.is_empty());
+    assert_eq!(synced.next, None);
+    assert_eq!(rig.drained(), drained + 1);
+    assert_eq!(rig.cursor(), Some((FEED.to_string(), 2)), "nothing moved");
+    assert!(rig.feeds.standing(BOT).held);
+    rig.pass(2 * SEC);
+    assert!(rig.heads(FEED, 3).is_empty());
+    assert!(rig.pass(40 * SEC).is_empty());
+    rig.sync.on_link(Some(&link(2, ORIGIN)));
+    assert_eq!(rig.sync.closed(), Some(closed), "the same socket");
+    assert!(rig.heads(FEED, 3).is_empty());
+    // A new socket: read on from the cursor.
+    rig.sync.on_link(Some(&link_on(3, 2, ORIGIN)));
+    assert!(!rig.sync.socket_ended());
+    assert_eq!(rig.sync.closed(), Some(Closed::NoHeads));
+    rig.pass(2 * SEC);
+    assert_eq!(rig.heads(FEED, 3), [sync_call(FEED, 2)]);
+    let synced = rig.page(FEED, 3, &[(3, &release)]);
+    assert_eq!(synced.applied.len(), 1);
+    assert!(rig.open(&native()), "{:?}", rig.sync.closed());
+    assert_eq!(rig.sync.dump()["suspensions"], 1);
+}
+
+/// III.5 on Astation's local link, which the suspension keeps: as a
+/// refusal of the sync (its live call retired, the gate closed, nothing
+/// asked before a `heads` past the 30-second backoff), its status the
+/// Station's text; the page asked after the backoff reads and opens the
+/// gate, and the text goes with the resynchronization.
+#[test]
+fn a_suspension_on_the_local_link_is_a_refusal_with_the_stations_text() {
+    let mut rig = rig();
+    rig.sync.on_link(Some(&StationLink {
+        kind: LinkKind::Local,
+        ..link(1, ORIGIN)
+    }));
+    let (_cover, _hold) = rig.opened();
+    rig.pass(SEC);
+    let release = rig.record(FEED, ControlAction::Release);
+    assert_eq!(rig.heads(FEED, 3), [sync_call(FEED, 2)]);
+    rig.sync.on_suspended(SUSPENDED, false);
+    assert!(!rig.sync.socket_ended(), "the link stays");
+    assert_eq!(rig.sync.dump()["in_flight"], Value::Null, "retired");
+    assert_eq!(
+        rig.sync.closed(),
+        Some(Closed::Suspended {
+            origin: ORIGIN.into(),
+            text: SUSPENDED.into(),
+        })
+    );
+    rig.pass(10 * SEC);
+    assert!(rig.heads(FEED, 3).is_empty(), "within the backoff");
+    rig.pass(25 * SEC);
+    assert_eq!(rig.heads(FEED, 3), [sync_call(FEED, 2)]);
+    rig.page(FEED, 3, &[(3, &release)]);
+    assert!(rig.open(&native()), "{:?}", rig.sync.closed());
+    // A refusal later names its own reason, not the old suspension's.
+    rig.sync.on_refused(RefusedCall::ControlSync);
+    assert_eq!(rig.sync.closed(), Some(Closed::Refused));
+}
+
+/// Review N1 (the reviewer's probe): on Astation's local link the
+/// suspended Station refuses the call asked after the backoff; the
+/// suspension stays the gate's reason and its end stays owed, and the page
+/// asked after the refusal's backoff that reads ends it.
+#[test]
+fn a_refusal_during_a_local_suspension_keeps_its_end() {
+    let mut rig = rig();
+    rig.sync.on_link(Some(&StationLink {
+        kind: LinkKind::Local,
+        ..link(1, ORIGIN)
+    }));
+    let (_cover, _hold) = rig.opened();
+    rig.pass(SEC);
+    let release = rig.record(FEED, ControlAction::Release);
+    assert_eq!(rig.heads(FEED, 3), [sync_call(FEED, 2)]);
+    rig.sync.on_suspended(SUSPENDED, false);
+    rig.pass(35 * SEC);
+    assert_eq!(
+        rig.heads(FEED, 3),
+        [sync_call(FEED, 2)],
+        "after the backoff"
+    );
+    // The Station, still suspended, refuses it.
+    rig.sync.on_refused(RefusedCall::ControlSync);
+    assert!(matches!(rig.sync.closed(), Some(Closed::Suspended { .. })));
+    // Another kind's refusal too (the fetch's, the ack's).
+    rig.sync.on_refused(RefusedCall::MembershipFetch);
+    rig.sync.on_refused(RefusedCall::ControlAck);
+    assert!(!rig.sync.take_suspension_ended());
+    rig.pass(31 * SEC);
+    assert_eq!(rig.heads(FEED, 3), [sync_call(FEED, 2)]);
+    rig.page(FEED, 3, &[(3, &release)]);
+    assert!(rig.open(&native()), "{:?}", rig.sync.closed());
+    assert!(
+        rig.sync.take_suspension_ended(),
+        "the suspension's end is owed through the refusals"
+    );
+    assert!(!rig.sync.take_suspension_ended(), "once");
+}
+
+/// A local link's suspension ends with its link generation: owed then
+/// too (the hold was that connection's).
+#[test]
+fn a_local_suspension_ends_with_its_link_generation() {
+    let mut rig = rig();
+    rig.sync.on_link(Some(&StationLink {
+        kind: LinkKind::Local,
+        ..link(1, ORIGIN)
+    }));
+    rig.opened();
+    rig.sync.on_suspended(SUSPENDED, false);
+    rig.sync.on_link(Some(&StationLink {
+        kind: LinkKind::Local,
+        ..link(2, ORIGIN)
+    }));
+    assert!(rig.sync.take_suspension_ended());
+    assert_eq!(rig.sync.closed(), Some(Closed::NoHeads));
 }

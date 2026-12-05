@@ -1,4 +1,6 @@
 //! Same-runtime collaboration, using the host's ordinary receipt scheduler.
+use super::delegated_remote_stops::Stop;
+use super::delegated_send_pass::{OUTBOX_UNAVAILABLE, SEAL_UNAVAILABLE};
 use super::*;
 use crate::runtime::collab::results::{
     self, Binding, EarlyEnd, Origin, OriginRoute, Reply, ReplyState, ResultRow, ReturnGrant,
@@ -6,7 +8,9 @@ use crate::runtime::collab::results::{
 };
 use crate::runtime::collab::{self, Candidate, DirectoryRow, MessageView, SendRequest};
 use crate::runtime::collab_context::{self, ContextSpec, VaultRef};
+use crate::runtime::delegated::remote_send::RemotePart;
 use crate::runtime::host_work::MessageRecord;
+use crate::runtime::protocol::RemoteStop;
 use anyhow::{Result, anyhow, bail};
 use atem_client::session::messages::{
     Delivery, Destination, Message, MessageKind, MessageReceipt, Recipient, RecipientReceipt,
@@ -111,6 +115,7 @@ fn publication_refused(detail: &str) -> bool {
             | collab_context::VAULT_NEEDS_E2E
             | collab_context::VAULT_CREDENTIAL
     ) || collab::TASK_PROBLEMS.contains(&detail)
+        || detail == super::delegated_send_pass::SENDERS_OFF
         || detail.starts_with("ambiguous vault reference")
         || detail.starts_with("limit:")
 }
@@ -308,7 +313,9 @@ impl HostBridge {
         {
             bail!("mismatch: task {id} was not sent to this session");
         }
-        if results::delivered_by(&store.db, &id)?.is_some() {
+        if results::delivered_by(&store.db, &id)?.is_some()
+            || crate::runtime::delegated::results_back::delivery_of(&store.db, &id)?.is_some()
+        {
             bail!("task {id} delivers a result as data; it takes no reply");
         }
         // An identical retry returns the reply recorded, whatever happened
@@ -394,6 +401,11 @@ impl HostBridge {
             if task.task.target.session_id != from.as_str()
                 || task.task.target.process_gen != session.process_gen
                 || results::delivered_by(&store.db, &task.task.task_id)?.is_some()
+                || crate::runtime::delegated::results_back::delivery_of(
+                    &store.db,
+                    &task.task.task_id,
+                )?
+                .is_some()
             {
                 continue;
             }
@@ -623,6 +635,8 @@ impl HostBridge {
             store.enqueue(&WorkRecord {
                 delegated: None,
                 deadline_passed: false,
+                cancel_id: None,
+                list_stop: None,
                 principal: "local".into(),
                 attachment_owner: Sender::Local.owner(),
                 control_gen: grant.origin.control_gen,
@@ -685,6 +699,18 @@ impl HostBridge {
         if let Some((_, row)) = self.collab_result_delivery(record)? {
             return Ok(Some(results::delivery_frame(row.task_id(), &row.reply)));
         }
+        if let Some(store) = self.work.store.as_ref()
+            && let Some((task_id, host_id, _)) =
+                crate::runtime::delegated::results_back::delivery_of(
+                    &store.db,
+                    &record.task.task_id,
+                )?
+        {
+            return Ok(Some(collab::Frame::HostResult {
+                task_id,
+                sender: atem_client::host_principal::host_principal(&host_id),
+            }));
+        }
         match self.work.store.as_ref() {
             Some(store) => collab::message_frame(store, &record.task.task_id),
             None => Ok(None),
@@ -701,18 +727,23 @@ impl HostBridge {
     /// with its submitted reply as the result, if any (spec section 10).
     /// Inside a session only the task's sending session may; from outside
     /// any session, the owner. A remote sender completes its tasks with
-    /// `work_complete`.
+    /// `work_complete`. A task on another host this host's message reached
+    /// (host senders, behind the debug-only hook) gets a sealed `complete`
+    /// ([`HostBridge::remote_stop`]): `Some(its host)`.
     pub fn collab_complete(
         &mut self,
         caller: Option<&SessionId>,
         task_id: &str,
         sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> Result<()> {
+    ) -> Result<Option<RemoteStop>> {
         self.collab_store_ready()?;
         let store = self.work.store.as_ref().unwrap();
-        let mut task = store
-            .work(task_id)?
-            .ok_or_else(|| anyhow!("no task {task_id} in this runtime"))?;
+        let Some(mut task) = store.work(task_id)? else {
+            return match self.remote_stop(caller, task_id, Stop::Complete, Some(sessions))? {
+                Some(stop) => Ok(Some(stop)),
+                None => bail!("no task {task_id} in this runtime"),
+            };
+        };
         if task.principal != "local" {
             bail!(
                 "task {task_id} was sent by {}; its sender completes it with work_complete",
@@ -730,7 +761,7 @@ impl HostBridge {
             bail!("only the task's sending session completes it");
         }
         if task.status.state == WorkState::Completed {
-            return Ok(());
+            return Ok(None);
         }
         if !matches!(
             task.status.state,
@@ -779,11 +810,11 @@ impl HostBridge {
             )
         {
             delivery.status.state = WorkState::Cancelled;
-            delivery.status.detail = "not delivered: its task was completed by its sender".into();
+            delivery.status.detail = collab::COMPLETED_BY_SENDER.into();
             store.save_work(&delivery)?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(None)
     }
 
     /// The return grants (spec section 10) due for a look (`grant_dues`: a
@@ -1075,7 +1106,7 @@ impl HostBridge {
     /// process replaced), or it runs but its route no longer takes results.
     /// None while it takes them, and when `local`'s authority changed (the
     /// task then fails, `work_lost`).
-    fn collab_origin_end(
+    pub(super) fn collab_origin_end(
         &self,
         origin: &Origin,
         sessions: &BTreeMap<SessionId, BrokerSession>,
@@ -1198,17 +1229,17 @@ impl HostBridge {
     }
 
     /// What `local` lacks of a verified host's authority, in the owner's
-    /// words: the pairing, the device list, the session journal. A host
-    /// without a pinned device list still serves r8 sessions over a link that
-    /// is neither end to end nor authenticated at Atem's end (design section
-    /// 6), so collaboration doesn't run there.
+    /// words: the pairing, the device list, the session journal. The
+    /// pinned device list is read from the list itself (`list_pinned`): a
+    /// host without one serves no end-to-end authenticated link (design
+    /// section 6), so collaboration doesn't run there.
     fn collab_unauthorized(&self) -> Vec<String> {
         let mut missing = Vec::new();
         if self.host.context().account_id == UNPAIRED {
             missing.push("pair and verify this device with Astation (`atem pair`)".into());
         } else if let Some(error) = &self.membership_error {
             missing.push(format!("the device list is unusable ({error})"));
-        } else if !self.host.refuses_r8() {
+        } else if !self.list_pinned() {
             missing.push("collaboration needs a pinned device list: run `atem pair verify`".into());
         } else if let Some(m) = &self.membership {
             if m.is_frozen() {
@@ -1273,7 +1304,7 @@ impl HostBridge {
 
     /// Why a task made from this message could never be dispatched. The
     /// target is a placeholder: only the content decides.
-    fn collab_content_problem(&self, message: &Message) -> Option<&'static str> {
+    pub(super) fn collab_content_problem(&self, message: &Message) -> Option<&'static str> {
         let host = self.work_host();
         let target = wire::Target {
             account_id: host.account_id.clone(),
@@ -1290,9 +1321,23 @@ impl HostBridge {
         &self,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Vec<Candidate> {
+        self.candidates_where(sessions, |route| {
+            route.principals.iter().any(|p| p == "local")
+        })
+    }
+
+    /// The agents a selector may match on the routes `take` keeps: each
+    /// route's profile's live sessions, with this host's labels, the
+    /// route's and their own tags (`local`'s routes for stage 1, the
+    /// routes consenting to a host sender for its `select`).
+    pub(super) fn candidates_where(
+        &self,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+        take: impl Fn(&crate::runtime::host_work::Route) -> bool,
+    ) -> Vec<Candidate> {
         let mut candidates = Vec::new();
         for route in &self.work.config.routes {
-            if !route.principals.iter().any(|p| p == "local") {
+            if !take(route) {
                 continue;
             }
             let Some(profile) = self.work.config.profile(&route.profile_id) else {
@@ -1445,7 +1490,11 @@ impl HostBridge {
             &request.memory,
             &request.vault,
         )?;
-        if request.launch
+        // Other hosts (host senders, behind the debug-only hook): the plan
+        // checks `--launch` itself; without one, stage 1's rule.
+        let remote = self.remote_plan(atem_id, &request.to, request.launch)?;
+        if remote.is_none()
+            && request.launch
             && !request.to.iter().any(|s| {
                 s.parse::<Selector>().is_ok_and(|s| {
                     matches!(s,
@@ -1457,6 +1506,12 @@ impl HostBridge {
                 "use --launch with atem:<atem_id>/<route_id>; the route must allow launch = on_message"
             );
         }
+        // One budget of 32 across the local part and the other hosts'; a
+        // send to other hosts only has no local part.
+        let (budget, remote) = match remote {
+            Some((budget, part)) => (budget, Some(part)),
+            None => (Some(MAX_AGENTS), None),
+        };
         let origin = sessions
             .get(from)
             .filter(|s| s.is_live())
@@ -1472,14 +1527,18 @@ impl HostBridge {
             from_session: Some(from.to_string()),
             created_at: now,
             expires_at: now.saturating_add(request.expires_ms),
-            recipients: vec![Recipient {
-                recipient_id: uuid::Uuid::new_v4().to_string(),
-                host: self.work_host(),
-                destination: Destination::Select {
-                    selectors: request.to.clone(),
-                    budget: MAX_AGENTS,
-                },
-            }],
+            recipients: budget
+                .map(|budget| Recipient {
+                    recipient_id: uuid::Uuid::new_v4().to_string(),
+                    host: self.work_host(),
+                    destination: Destination::Select {
+                        selectors: request.to.clone(),
+                        budget,
+                        launch: false,
+                    },
+                })
+                .into_iter()
+                .collect(),
             text: request.text,
             context: vec![],
             mark: None,
@@ -1488,7 +1547,13 @@ impl HostBridge {
         if probe.text.trim().is_empty() && !specs.is_empty() {
             probe.text = "pending context".into();
         }
-        if !probe.valid_local() {
+        // Each part valid: the local one (if any) as stage 1's, the other
+        // hosts' as a host sender's Message.
+        let host_id = self.work_host().atem_device_id;
+        let remote_valid = remote.as_ref().is_none_or(|part| {
+            part.recipients.is_empty() || part.message(&probe, &host_id).valid_from_host(&host_id)
+        });
+        if !(probe.recipients.is_empty() || probe.valid_local()) || !remote_valid {
             bail!("invalid message content");
         }
         // What is known now (a memory's text) must already fit a task; a
@@ -1510,10 +1575,18 @@ impl HostBridge {
                     origin: source.clone(),
                     launch: request.launch,
                     context: specs,
+                    remote,
                 },
             )?;
         } else {
-            self.collab_accept(atem_id, &message, &source, request.launch, sessions)?;
+            self.collab_accept(
+                atem_id,
+                &message,
+                &source,
+                request.launch,
+                sessions,
+                remote.as_ref(),
+            )?;
         }
         Ok(message.message_id)
     }
@@ -1524,7 +1597,9 @@ impl HostBridge {
     /// `launch = "on_message"` and no agent start one (spec section 5). A
     /// send whose session ended while its context was published still makes
     /// its tasks, with their return grants ended from the start: their
-    /// replies are kept, never delivered.
+    /// replies are kept, never delivered. `remote`: its part for other
+    /// hosts (host senders), whose envelopes are sealed and enqueued in the
+    /// same transaction.
     pub(super) fn collab_accept(
         &mut self,
         atem_id: &str,
@@ -1532,10 +1607,15 @@ impl HostBridge {
         origin: &Origin,
         launch: bool,
         sessions: &BTreeMap<SessionId, BrokerSession>,
+        remote: Option<&RemotePart>,
     ) -> Result<()> {
         // Replies are result rows (`collab_reply`), never messages.
         if message.kind != MessageKind::Request {
             bail!("invalid message content");
+        }
+        // A send to other hosts only: no local part.
+        if message.recipients.is_empty() {
+            return self.remote_only_accept(atem_id, message, origin, remote);
         }
         if let Some(old) = self
             .work
@@ -1577,6 +1657,8 @@ impl HostBridge {
             let record = WorkRecord {
                 delegated: None,
                 deadline_passed: false,
+                cancel_id: None,
+                list_stop: None,
                 principal: "local".into(),
                 attachment_owner: Sender::Local.owner(),
                 control_gen: self.host.control_gen("local"),
@@ -1670,8 +1752,20 @@ impl HostBridge {
                     }
                 }
                 self.collab_reserve_launches(tx, &plan)?;
+                if let Some(part) = remote {
+                    self.remote_seal(tx, atem_id, message, part)?;
+                }
                 collab::persist(tx, message, resolved)
             })?;
+        // Debug builds: the runtime is killed here, the message and its
+        // envelopes committed, none put yet.
+        #[cfg(not(test))]
+        if remote.is_some() {
+            crate::runtime::test_hooks::crash_point(
+                "crash_after_outbox_commit",
+                "after a message's envelopes to other hosts were committed, before any put",
+            );
+        }
         self.collab_start_launches(plan, message.expires_at);
         Ok(())
     }
@@ -1769,6 +1863,7 @@ impl HostBridge {
                         &publication.origin,
                         publication.launch,
                         cx.sessions,
+                        publication.remote.as_ref(),
                     )
                 });
                 if let Err(error) = result {
@@ -1784,11 +1879,17 @@ impl HostBridge {
                             "UPDATE publications SET attempts=attempts+1 WHERE message_id=?1",
                             [&id],
                         )?;
+                        // The outbox's own reason, or the relay's.
+                        let retry = if detail == SEAL_UNAVAILABLE {
+                            OUTBOX_UNAVAILABLE
+                        } else {
+                            "relay unreachable; publication will retry"
+                        };
                         collab::publication_state(
                             store,
                             &id,
                             "publishing",
-                            "relay unreachable; publication will retry",
+                            retry,
                             now.saturating_add(delay),
                         )?;
                     }
@@ -1815,7 +1916,13 @@ impl HostBridge {
         let Some(store) = self.work.store.as_ref() else {
             return Ok(vec![]);
         };
-        collab::views(store, id, caller.map(SessionId::as_str))
+        // Whether this host's puts may go (host senders): rows waiting for
+        // the Station's `heads` say so.
+        let announced = self
+            .station
+            .as_ref()
+            .is_some_and(|station| station.puts.announced());
+        collab::views(store, id, caller.map(SessionId::as_str), announced)
     }
 
     /// `atem message cancel`: inside a session (`caller`), a task of a
@@ -1823,14 +1930,23 @@ impl HostBridge {
     /// host's current authority with the store readable, as a reply or a
     /// completion (`collab_store_ready`); the task and its return grant end
     /// in one transaction, and a write that fails stops hosting until a
-    /// restart (`work_fail`), as a pass's does.
-    pub fn collab_cancel(&mut self, caller: Option<&SessionId>, id: &str) -> Result<()> {
+    /// restart (`work_fail`), as a pass's does. A task on another host
+    /// this host's message reached (host senders, behind the debug-only
+    /// hook) gets a sealed `cancel` ([`HostBridge::remote_stop`]):
+    /// `Some(its host)`.
+    pub fn collab_cancel(
+        &mut self,
+        caller: Option<&SessionId>,
+        id: &str,
+    ) -> Result<Option<RemoteStop>> {
         self.collab_store_ready()?;
         let store = self.work.store.as_ref().unwrap();
-        let mut task = store
-            .work(id)?
-            .filter(|r| r.principal == "local")
-            .ok_or_else(|| anyhow!("no local collaboration task"))?;
+        let Some(mut task) = store.work(id)?.filter(|r| r.principal == "local") else {
+            return match self.remote_stop(caller, id, Stop::Cancel, None)? {
+                Some(stop) => Ok(Some(stop)),
+                None => bail!("no local collaboration task"),
+            };
+        };
         if let Some(caller) = caller
             && collab::sender_of(store, id)?.as_deref() != Some(caller.as_str())
         {
@@ -1856,7 +1972,7 @@ impl HostBridge {
         if written.is_err() {
             self.work_fail();
         }
-        written
+        written.map(|()| None)
     }
 }
 

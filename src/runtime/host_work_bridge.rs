@@ -11,10 +11,10 @@ use crate::runtime::host_work::{
 };
 use crate::session_protocol::r9::{HostWorkError, ProjectScope};
 use atem_client::principal::{Authority, Need, Op};
+use atem_client::session::framing;
 use atem_client::session::host_work::{
     self as hw, HostTarget, LaunchState, LaunchStatus, ResultBody, WorkState, WorkStatus,
 };
-use atem_client::session::framing;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -53,6 +53,8 @@ const TURN_INTERRUPTED: &str = "turn interrupted";
 mod collab_bridge;
 #[path = "collab_launch_bridge.rs"]
 mod collab_launch_bridge;
+#[path = "delegated/admit_pass.rs"]
+mod delegated_admit_pass;
 #[path = "delegated/dispatch.rs"]
 mod delegated_dispatch;
 #[path = "delegated/feed_pass.rs"]
@@ -60,8 +62,13 @@ mod delegated_feed_pass;
 pub(super) use delegated_feed_pass::sync_clocks;
 #[path = "delegated/hints.rs"]
 mod delegated_hints;
+#[path = "delegated/host_key_pass.rs"]
+mod delegated_host_key_pass;
+pub(super) use delegated_host_key_pass::{commit_watch, start_watch};
 #[path = "delegated/host_pass.rs"]
 mod delegated_host_pass;
+#[path = "delegated/mail_pass.rs"]
+mod delegated_mail_pass;
 #[path = "delegated/owner.rs"]
 mod delegated_owner;
 pub use delegated_owner::OwnerDone;
@@ -71,8 +78,14 @@ mod delegated_interrupts;
 mod delegated_launches;
 #[path = "delegated/recovery.rs"]
 mod delegated_recovery;
+#[path = "delegated/remote_stops.rs"]
+mod delegated_remote_stops;
 #[path = "delegated/requests.rs"]
 mod delegated_requests;
+#[path = "delegated/results_pass.rs"]
+mod delegated_results_pass;
+#[path = "delegated/send_pass.rs"]
+mod delegated_send_pass;
 
 /// The local sender exists only on the broker's internal attachment.
 pub(crate) enum Sender {
@@ -165,6 +178,18 @@ struct SessionInput {
     project_unread: bool,
 }
 
+/// What the host key pass last brought the key file to: the identity and
+/// list head, when, and the previous key's deadline on `D` and its elapsed
+/// ceiling on the boot-time counter, if any.
+type HostKeyChecked = (
+    HostTarget,
+    u64,
+    atem_client::encoding::Hash32,
+    Instant,
+    Option<u64>,
+    Option<crate::session_protocol::r9::host_enc::BootAt>,
+);
+
 pub(super) struct State {
     available: bool,
     dir: PathBuf,
@@ -239,6 +264,53 @@ pub(super) struct State {
     /// (`host_senders_pass`; `host_applied_seq` reads it, the store only
     /// while it is unknown).
     applied_seq: Option<(HostTarget, atem_client::encoding::Hash32, u64)>,
+    /// The identity whose store has host senders' mailbox tables
+    /// (`mail_observe`, with `host.senders` on).
+    mail_prepared: Option<HostTarget>,
+    /// When the sending host's outbox last pruned its final rows' bytes.
+    outbox_pruned_at: Option<Instant>,
+    /// The device-list head, the room freed (`mailbox_store::freed`) and
+    /// the host keys' changes (`host_keys_changed`) the mailbox's waiting
+    /// objects were last judged again at (`mail_rejudge`).
+    mail_rejudged: Option<(HostTarget, u64, atem_client::encoding::Hash32, u64, u64)>,
+    /// How many times the host encryption key file changed in this run (a
+    /// rotation's promotion, a retirement): the keys this host accepts may
+    /// have, so the waiting objects are judged again.
+    host_keys_changed: u64,
+    /// What the host key pass last brought the key file to (`host_key_pass`).
+    host_key_checked: Option<HostKeyChecked>,
+    /// When the waiting objects were last judged again for an expiry
+    /// (at most every `MAIL_REJUDGE_EVERY` while the list stands still).
+    mail_rejudge_at: Option<Instant>,
+    /// The last re-judging failed: tried again only after the throttle.
+    mail_rejudge_failed: bool,
+    /// When the mailbox's claims and evidence were last pruned.
+    mail_pruned_at: Option<Instant>,
+    /// What the mailbox keeps at most (`mailbox_store::Limits`; tests lower
+    /// them).
+    mail_limits: crate::runtime::delegated::mailbox_store::Limits,
+    /// Admission's rows and reports that failed, by key: their tries in a
+    /// row so far and when the first of them failed, on the session host's
+    /// monotonic clock (reviews M2, N2: one is settled after a bound of
+    /// both). This store's: cleared when another opens.
+    admit_failures: HashMap<String, (u32, u64)>,
+    /// The owed results (by task) whose sealing failed: their tries in a
+    /// row so far and when the first failed (review N4). This store's.
+    result_failures: HashMap<String, (u32, u64)>,
+    /// The mailbox committed objects since admission last ran: it runs on
+    /// the next pass (review L1; else on the scheduling pass's cadence).
+    admit_due: bool,
+    /// The mailbox kept an object since the sending host's results were
+    /// last judged (or a status they wait for was recorded): judged on the
+    /// next pass (else once a minute, `results_pass`).
+    results_due: bool,
+    /// When the kept results were last judged.
+    results_drained_at: Option<Instant>,
+    /// Tests: at the mailbox's crash point (after a page's commit, before
+    /// its dones), the dones the store owed and the positions of the dones
+    /// live then.
+    #[cfg(test)]
+    mail_crash_probe: Vec<(Vec<u64>, Vec<u64>)>,
     /// Acknowledgments whose `sent` mark failed to write, and those the
     /// shared builder refused, in this run (their log lines: the first,
     /// then at powers of two).
@@ -332,6 +404,22 @@ impl State {
             followups: Vec::new(),
             host_applied: None,
             applied_seq: None,
+            mail_prepared: None,
+            outbox_pruned_at: None,
+            mail_rejudged: None,
+            host_keys_changed: 0,
+            host_key_checked: None,
+            mail_rejudge_at: None,
+            mail_rejudge_failed: false,
+            mail_pruned_at: None,
+            mail_limits: Default::default(),
+            admit_failures: HashMap::new(),
+            result_failures: HashMap::new(),
+            admit_due: true,
+            results_due: true,
+            results_drained_at: None,
+            #[cfg(test)]
+            mail_crash_probe: Vec::new(),
             ack_failures: 0,
             ack_unbuilt: 0,
             kept: None,
@@ -450,6 +538,7 @@ impl HostBridge {
             self.work.refused.clear();
         }
         self.work.refused.insert(request_id.to_string(), why);
+        self.start_view().forget_launch(request_id);
         self.remote_launched(request_id, LaunchState::Failed);
     }
 
@@ -563,6 +652,10 @@ impl HostBridge {
                     let prepared = !(self.features.delegated && self.work.config.enabled)
                         || FeedStore::prepare(&store).is_ok();
                     self.work.store = Some(store);
+                    // Admission's failure counts are a store's (its rows'
+                    // numbers; review N2).
+                    self.work.admit_failures.clear();
+                    self.work.result_failures.clear();
                     // Read once it opened (with the hook only: off, nothing
                     // reads it, as on main).
                     self.work.kept = (!prepared).then_some(KeptControls::Unreadable);
@@ -947,6 +1040,22 @@ impl HostBridge {
                         && self.collab_origin_live(&grant.origin, sessions)
                 })
             })
+            && self.remote_delivery_allowed(record)
+    }
+
+    /// Another host's reply is delivered only with host senders on, where
+    /// its sender's standing and return grant are checked each pass
+    /// (`remote_deliveries`); with the hook turned off it waits (review
+    /// L4). Any other task: allowed.
+    fn remote_delivery_allowed(&self, record: &WorkRecord) -> bool {
+        if self.senders_on() || record.principal != "local" {
+            return true;
+        }
+        let Some(store) = self.work.store.as_ref() else {
+            return true;
+        };
+        crate::runtime::delegated::results_back::delivery_of(&store.db, &record.task.task_id)
+            .is_ok_and(|delivers| delivers.is_none())
     }
 
     fn work_route_allowed(&self, record: &WorkRecord, a: &Sender) -> bool {
@@ -1024,17 +1133,20 @@ impl HostBridge {
     /// journal's halt while `host.delegated` is on.
     fn take_reading(&mut self) -> Option<u64> {
         self.work.read_due = Instant::now() + READ_EVERY;
-        let now_d = self
+        let reading = self
             .work
             .clock
             .as_ref()
             .filter(|c| !c.damaged())
-            .and_then(|c| c.reading())
-            .map(|n| n.d_ms);
+            .and_then(|c| c.reading_with_boot());
+        let now_d = reading.map(|(n, _)| n.d_ms);
         if self.features.delegated {
             let halted = self.host.journal_halted();
+            let clock = self.work.clock.as_ref().and_then(HostClock::snapshot);
             let mut view = self.start_view();
             view.now_d_ms = now_d;
+            view.now_boot = reading.and_then(|(_, boot)| boot);
+            view.clock = clock;
             view.halted = halted;
         }
         now_d
@@ -1097,6 +1209,10 @@ impl HostBridge {
         if Instant::now() >= self.work.read_due {
             self.take_reading();
         }
+        // Host senders' encryption key brought to the committed list (a
+        // rotation's promotion, a retirement at its deadline), hosting on
+        // or off, before anything of the pass opens mail.
+        self.host_key_pass();
         let identity = self.work_host();
         // A stop always wins (ruling T27a): while hosting is paused the r9
         // engine still takes `work_interrupt`, when it can be served.
@@ -1149,6 +1265,11 @@ impl HostBridge {
                 // dispatches nothing.
                 if identity.account_id != UNPAIRED {
                     self.paused_stops(cx);
+                }
+                // Host senders' statuses owed (the device list's effects
+                // change their tasks while paused too).
+                if self.features.delegated && self.kept_here() {
+                    self.mail_statuses();
                 }
             }
             return;
@@ -1248,6 +1369,14 @@ impl HostBridge {
             );
         }
         self.work_fence_launches();
+        // Host senders' mail the mailbox committed (with `host.senders`):
+        // every inbox row decided, gate open or not, before anything of
+        // this pass is dispatched; on the pass a page committed, else on
+        // the scheduling pass's cadence (review L1).
+        if self.work.admit_due || Instant::now() >= self.work.scheduled {
+            self.work.admit_due = false;
+            self.admit_mail(cx);
+        }
         if Instant::now() >= self.work.scheduled {
             self.work.scheduled = Instant::now() + Duration::from_millis(100);
             let inputs = self.work_inputs(cx.sessions);
@@ -1256,6 +1385,9 @@ impl HostBridge {
                 self.work.recheck_tasks = true;
                 self.work.recheck_grants = true;
             }
+            // The sending host's results back: what came back judged, the
+            // replies delivered or kept, before this pass dispatches.
+            self.results_pass(cx.sessions);
             let passed = self
                 .collab_pass(cx, self.work.recheck_grants)
                 .and_then(|looked| {
@@ -1275,6 +1407,8 @@ impl HostBridge {
             if passed.is_err() {
                 self.work_fail();
             }
+            // The statuses owed to host senders for their tasks' changes.
+            self.mail_statuses();
         }
     }
 
@@ -1399,6 +1533,10 @@ impl HostBridge {
                     clock.moved(&store);
                 }
                 self.work.store = Some(store);
+                // The new store numbers its inbox rows afresh: no failure
+                // count of the old one's carries over (review N2).
+                self.work.admit_failures.clear();
+                self.work.result_failures.clear();
                 true
             }
             Err(_) => false,
@@ -1706,6 +1844,8 @@ impl HostBridge {
                 let mut record = WorkRecord {
                     delegated: None,
                     deadline_passed: false,
+                    cancel_id: None,
+                    list_stop: None,
                     attachment_owner: attachment_owner(&a),
                     principal,
                     control_gen: self.host.control_gen(&a.name()),
@@ -1783,6 +1923,10 @@ impl HostBridge {
             | Request::ReplyQuery { task_id, .. }
             | Request::Cancel { task_id, .. }
             | Request::Complete { task_id, .. } => {
+                // A UUID v5 names a host sender's selector task, the
+                // owner's alone (its status and, a read, its reply), or is
+                // a missing task (§11.2, §11.5).
+                self.selector_task_named(&a, task_id)?;
                 let mut r = store
                     .work(task_id)
                     .map_err(|_| "busy")?
@@ -1815,9 +1959,16 @@ impl HostBridge {
                         }
                     }
                 }
+                // Reconciled from its receipt first, and written only when
+                // that changed it: a query (`work_query`, `reply_query`, a
+                // read) of a task whose record already says what its
+                // receipt decided writes nothing (as `follow_receipt`).
                 if r.status.state == WorkState::OutcomeUnknown {
+                    let before = r.status.clone();
                     self.reconcile_work(&mut r).map_err(|_| "busy")?;
-                    store.save_work(&r).map_err(|_| "busy")?;
+                    if r.status != before {
+                        store.save_work(&r).map_err(|_| "busy")?;
+                    }
                 }
                 // A delegated task's cancel withdraws a live attempt first.
                 if r.delegated.is_some() && matches!(req, Request::Cancel { .. }) {
@@ -2075,6 +2226,8 @@ impl HostBridge {
                 let mut record = WorkRecord {
                     delegated: None,
                     deadline_passed: false,
+                    cancel_id: None,
+                    list_stop: None,
                     attachment_owner: attachment_owner(a),
                     principal: a.name(),
                     control_gen: self.host.control_gen(&a.name()),
@@ -2125,7 +2278,7 @@ impl HostBridge {
                     }
                 }
             } else {
-                Delivery::Stored
+                Delivery::Stored {}
             };
             recipients.push(RecipientReceipt {
                 recipient_id: r.recipient_id.clone(),
@@ -2364,6 +2517,19 @@ impl HostBridge {
             // than hold the session's queue until it expires.
             if let Some(lost) = self.work_lost(&r.accepted(), now) {
                 self.work_fail_lost(&mut r, lost)?;
+                continue;
+            }
+            // Another host's reply left queued with host senders off (a
+            // debug runtime started again without the hook): it waits,
+            // holding no session, until the hook is back or its deadline
+            // (review N5), as a delegated task does with the hook off.
+            if !self.remote_delivery_allowed(&r) {
+                let detail = delegated_send_pass::SENDERS_OFF;
+                if r.status.state != WorkState::Blocked || r.status.detail != detail {
+                    r.status.state = WorkState::Blocked;
+                    r.status.detail = detail.into();
+                    self.work.store.as_ref().unwrap().save_work(&r)?;
+                }
                 continue;
             }
             if self.collab_wait_for_launch(&mut r)? {
@@ -2660,6 +2826,19 @@ impl HostBridge {
             r.status.detail = "explicit result delivered to the originating agent".into();
             return Ok(());
         }
+        // Another host's reply delivered (design II.4.4): the same.
+        if receipt.state == ReceiptState::Completed
+            && let Some(store) = self.work.store.as_ref()
+            && let Ok(Some((task_id, host_id, reply))) =
+                crate::runtime::delegated::results_back::delivery_of(&store.db, &r.task.task_id)
+        {
+            r.status.state = WorkState::Completed;
+            r.status.result = Some(crate::runtime::delegated::results_back::snapshot(
+                &task_id, &host_id, &reply,
+            ));
+            r.status.detail = "explicit result delivered to the originating agent".into();
+            return Ok(());
+        }
         // A rejected receipt says why (`control revoked`, `host trust
         // changed`, `session closed`, …).
         if let (ReceiptState::Rejected, Some(detail)) = (receipt.state, &receipt.detail) {
@@ -2875,6 +3054,14 @@ mod local_tests {
         include!("delegated/hold_fence_tests.rs");
         include!("delegated/reverify_tests.rs");
         include!("delegated/host_effects_tests.rs");
+        include!("delegated/mail_pass_tests.rs");
+        include!("delegated/host_key_tests.rs");
+        include!("delegated/send_pass_tests.rs");
+        include!("delegated/admit_tests.rs");
+        include!("delegated/owner_ops_tests.rs");
+        include!("delegated/results_tests.rs");
+        include!("delegated/remote_stops_tests.rs");
+        include!("delegated/host_launch_tests.rs");
     }
     use crate::runtime::adopt::SpawnRequest;
     use crate::runtime::broker::{InProcess, Launcher};
@@ -2894,9 +3081,12 @@ mod local_tests {
             let app = App::new();
             let mut bridge =
                 HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
-            // A host with a pinned device list, which refuses r8: collaboration
-            // runs nowhere else.
-            bridge.host.set_refuse_r8(true);
+            // A host with a pinned device list (as such a host refuses r8):
+            // collaboration runs nowhere else.
+            bridge
+                .host
+                .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
+            bridge.list_pinned_in_test = true;
             let cwd = root.join("project");
             std::fs::create_dir_all(&cwd).unwrap();
             let fake = root.join("fake");
@@ -3508,6 +3698,8 @@ principals = ["local"]
         let record = WorkRecord {
             delegated: None,
             deadline_passed: false,
+            cancel_id: None,
+            list_stop: None,
             principal: principal.into(),
             attachment_owner: String::new(),
             control_gen,
@@ -3853,6 +4045,7 @@ principals = ["local"]
             message.recipients[0].destination = Destination::Select {
                 selectors: vec!["atem:atem-host/r".into()],
                 budget: 32,
+                launch: false,
             };
             // The sending session is no longer there.
             let mut origin = origin_of(&rig);
@@ -3869,6 +4062,7 @@ principals = ["local"]
                     context: vec![ContextSpec::Vault {
                         reference: VaultRef::parse("v-context:1@1").unwrap(),
                     }],
+                    remote: None,
                 },
             )
             .unwrap();
@@ -3936,6 +4130,7 @@ principals = ["local"]
             message.recipients[0].destination = Destination::Select {
                 selectors: vec!["atem:atem-host/r".into()],
                 budget: 32,
+                launch: false,
             };
             let mut origin = origin_of(&rig);
             origin.control_gen -= 1;
@@ -3950,6 +4145,7 @@ principals = ["local"]
                     context: vec![ContextSpec::Vault {
                         reference: VaultRef::parse("v-context:1@1").unwrap(),
                     }],
+                    remote: None,
                 },
             )
             .unwrap();
@@ -3972,6 +4168,7 @@ principals = ["local"]
             message.recipients[0].destination = Destination::Select {
                 selectors: vec!["atem:atem-host/r".into()],
                 budget: 32,
+                launch: false,
             };
             crate::runtime::collab::reserve_context(
                 rig.bridge.work.store.as_ref().unwrap(),
@@ -3984,6 +4181,7 @@ principals = ["local"]
                     context: vec![ContextSpec::Vault {
                         reference: VaultRef::parse("v-context:1@1").unwrap(),
                     }],
+                    remote: None,
                 },
             )
             .unwrap();
@@ -4032,6 +4230,8 @@ principals = ["local"]
             let record = WorkRecord {
                 delegated: None,
                 deadline_passed: false,
+                cancel_id: None,
+                list_stop: None,
                 principal: "member:owner".into(),
                 attachment_owner: String::new(),
                 control_gen: 0,
@@ -4754,6 +4954,7 @@ principals = ["local"]
             message.recipients[0].destination = Destination::Select {
                 selectors: vec!["tag:x".into()],
                 budget: 32,
+                launch: false,
             };
             // Both pass the shared message rules; only the task rules refuse.
             for (text, problem) in [
@@ -4770,7 +4971,7 @@ principals = ["local"]
                 assert!(message.valid_local(), "{problem}");
                 let error = rig
                     .bridge
-                    .collab_accept("atem-host", &message, &origin, false, &rig.sessions)
+                    .collab_accept("atem-host", &message, &origin, false, &rig.sessions, None)
                     .unwrap_err();
                 assert_eq!(error.to_string(), problem);
                 assert_eq!(rows(&rig, "counters"), 0, "{problem}");
@@ -4779,7 +4980,7 @@ principals = ["local"]
             // The same message without the problem is accepted, and counts once.
             message.context = vec![snapshot("fits")];
             rig.bridge
-                .collab_accept("atem-host", &message, &origin, false, &rig.sessions)
+                .collab_accept("atem-host", &message, &origin, false, &rig.sessions, None)
                 .unwrap();
             assert_eq!(counted(&rig, &format!("send:{}", message.workflow_id)), 1);
             assert_eq!(
@@ -4911,10 +5112,9 @@ principals = ["local"]
         });
     }
 
-    /// A host whose session host still serves r8 (no pinned device list)
-    /// runs no collaboration: `local` loses its authority, so a queued local
-    /// task fails and is never dispatched, and a new send is refused with the
-    /// fix.
+    /// A host whose device list goes away runs no collaboration: `local`
+    /// loses its authority, so a queued local task fails and is never
+    /// dispatched, and a new send is refused with the fix.
     #[test]
     fn collaboration_needs_a_pinned_device_list() {
         local_test(async |root| {
@@ -4926,7 +5126,7 @@ principals = ["local"]
             let mut second = rig.message();
             second.text = "QUEUED_BEHIND_THE_FIRST".into();
             rig.publish(&second);
-            rig.bridge.host.set_refuse_r8(false);
+            rig.bridge.list_pinned_in_test = false;
             rig.until(|r| r.work(&second).status.state == WorkState::Failed)
                 .await;
             assert_eq!(
@@ -4953,6 +5153,68 @@ principals = ["local"]
                     .unwrap_or_default()
                     .contains("QUEUED_BEHIND_THE_FIRST")
             );
+        });
+    }
+
+    /// The gates read the list, not the session host's r8 refusal: a host
+    /// with no list whose refusal names one still has no collaboration.
+    #[test]
+    fn the_pinned_list_gate_ignores_the_r8_flag() {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            rig.bridge.list_pinned_in_test = false;
+            rig.bridge
+                .host
+                .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
+            assert!(!rig.bridge.list_pinned());
+            assert!(!rig.bridge.local_authorized());
+            let error = rig
+                .bridge
+                .collab_send(
+                    "atem-host",
+                    &rig.sid,
+                    send_request(&["tag:ok"]),
+                    &rig.sessions,
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "collaboration unavailable: collaboration needs a pinned device list: \
+                 run `atem pair verify`"
+            );
+        });
+    }
+
+    /// `list_pinned` is true for a real pinned list and false once the
+    /// list failed to open.
+    #[test]
+    fn list_pinned_reads_the_real_list_and_its_error() {
+        use crate::session_protocol::membership::r9log::{TestLog, host_now, secret};
+        use crate::session_protocol::membership::{HostFences, HostPin, MembershipHost};
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            rig.bridge.list_pinned_in_test = false;
+            assert!(!rig.bridge.list_pinned());
+            let pairing = crate::paths::ProfilePaths::in_dir(root).pairing;
+            let journal = root.join("runtime/journal");
+            let mut log = TestLog::genesis("acct", &secret("rig astation"));
+            log.add_host("host", 1, &secret("rig host"));
+            let pin = HostPin {
+                host_id: "host".into(),
+                host_trust_gen: 1,
+            };
+            MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("rig host")).unwrap();
+            let mut fences = HostFences::new(&mut rig.bridge.host);
+            let (m, _) = MembershipHost::open(&pairing, &journal, 1, &host_now(), &mut fences)
+                .unwrap()
+                .unwrap();
+            rig.bridge.membership = Some(m);
+            assert!(rig.bridge.list_pinned());
+            rig.bridge.membership_error = Some("damaged".into());
+            assert!(!rig.bridge.list_pinned());
+            // The seam never hides an error.
+            rig.bridge.list_pinned_in_test = true;
+            assert!(!rig.bridge.list_pinned());
         });
     }
 
@@ -5002,6 +5264,7 @@ launch = "on_message"
         message.recipients[0].destination = Destination::Select {
             selectors: vec![selector.into()],
             budget: 32,
+            launch: false,
         };
         message
     }
@@ -5024,7 +5287,7 @@ launch = "on_message"
     fn accept(rig: &mut LocalRig, message: &Message, launch: bool) {
         let origin = origin_of(rig);
         rig.bridge
-            .collab_accept("atem-host", message, &origin, launch, &rig.sessions)
+            .collab_accept("atem-host", message, &origin, launch, &rig.sessions, None)
             .unwrap();
     }
 
@@ -5162,6 +5425,7 @@ launch = "on_message"
                     "atem:atem-host".into(),
                 ],
                 budget: 32,
+                launch: false,
             };
             accept(&mut rig, &message, true);
             assert_eq!(rows(&rig, "launches"), 0);
@@ -5199,6 +5463,7 @@ launch = "on_message"
                         context: vec![ContextSpec::Vault {
                             reference: VaultRef::parse("v-context:1@1").unwrap(),
                         }],
+                        remote: None,
                     },
                 )
                 .unwrap();
@@ -5735,6 +6000,8 @@ launch = "on_message"
             let record = WorkRecord {
                 delegated: None,
                 deadline_passed: false,
+                cancel_id: None,
+                list_stop: None,
                 principal: "local".into(),
                 attachment_owner: Sender::Local.owner(),
                 control_gen,
@@ -6009,7 +6276,7 @@ launch = "on_message"
             let origin = origin_of(&rig);
             let refused = rig
                 .bridge
-                .collab_accept("atem-host", &message, &origin, true, &rig.sessions)
+                .collab_accept("atem-host", &message, &origin, true, &rig.sessions, None)
                 .unwrap_err();
             assert!(
                 refused
@@ -6500,6 +6767,8 @@ launch = "on_message"
                     .enqueue(&WorkRecord {
                         delegated: None,
                         deadline_passed: false,
+                        cancel_id: None,
+                        list_stop: None,
                         principal: "browser:b".into(),
                         attachment_owner: String::new(),
                         control_gen: 2,
@@ -6660,8 +6929,11 @@ principals = ["browser:b"]
             let mut bridge =
                 HostBridge::open(&dir.path().join("runtime/journal"), None, Clock::default())
                     .unwrap();
-            // A host with a pinned device list (it refuses r8).
-            bridge.host.set_refuse_r8(true);
+            // A host with a pinned device list (it refuses r8 naming it).
+            bridge
+                .host
+                .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
+            bridge.list_pinned_in_test = true;
             let identity = Identity {
                 account_id: "acct-local".into(),
                 atem_device_id: "host-local".into(),
@@ -6674,7 +6946,7 @@ principals = ["browser:b"]
             let attachment = bridge.local_attachment().to_string();
             assert!(!attachment.is_empty());
             assert_eq!(bridge.host.attachment_principal(&attachment), Some("local"));
-            bridge.sync_link(None, &mut cx);
+            bridge.sync_identity(None, &mut cx);
             assert_eq!(bridge.local_attachment(), attachment);
             let mut other = identity;
             other.host_trust_gen += 1;
@@ -6710,8 +6982,11 @@ principals = ["browser:b"]
             let mut bridge =
                 HostBridge::open(&dir.path().join("runtime/journal"), None, Clock::default())
                     .unwrap();
-            // A host with a pinned device list (it refuses r8).
-            bridge.host.set_refuse_r8(true);
+            // A host with a pinned device list (it refuses r8 naming it).
+            bridge
+                .host
+                .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
+            bridge.list_pinned_in_test = true;
             let identity = Identity {
                 account_id: "acct-local".into(),
                 atem_device_id: "host-local".into(),

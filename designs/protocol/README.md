@@ -16,22 +16,21 @@ The local protocols run over same-user Unix sockets.
 
 | Protocol | Between | Version today | Specified in |
 |---|---|---|---|
-| atem-session (`session` messages) | Astation, phones, bots (services) and browsers ↔ the Atem host (`atem runtime`): session list, control leases, prompts, receipts, approvals | v1, revision **r9**; **r8** on a host without a device list (**Planned (owner decision 2026-11-08), not implemented:** r9 only) | [atem-session-v1.md](atem-session-v1.md) |
+| atem-session (`session` messages) | Astation, phones, bots (services) and browsers ↔ the Atem host (`atem runtime`): session list, control leases, prompts, receipts, approvals | v1, revision **r9**; r8's rules are the inner protocol of `atem-ch1` (no host admits r8 on the Astation link since v0.9.0, #128) | [atem-session-v1.md](atem-session-v1.md) |
 | chat-v1 (`agentChat` messages) | the same clients ↔ an agent's chat; bound to atem-session sessions and leases | v1 | atem-session-v1.md, [../agent-chat-host.md](../agent-chat-host.md) |
 | terminal-v1 (`terminal` messages) | the same clients ↔ an agent's shared terminal: screen frames, input, resize | v1 | atem-session-v1.md, [../shared-terminal.md](../shared-terminal.md) |
 | atem-ch1 | one remote client ↔ the host: r9's end-to-end encrypted channel; atem-session runs inside it. The router (the relay or Astation's `:8080`) carries its frames in a `channel` envelope | 1 (in the name) | atem-session-v1.md §R9.7, §R9.7a; clients use atem-client ([atem-client-bindings.md](atem-client-bindings.md)) |
 | Host work (`host.launch`, `host.work`, `host.messages`, `host.attachments`; stage 1, v0.8.5: `host.reply`) | the same clients ↔ the host, inside r9 channels: remote launch from approved profiles, directed work, messages and notices, PNG screenshots and Chisel/mark | features of r9 (v0.8.2) | [atem-host-work-v1.md](atem-host-work-v1.md); [../agent-hosting.md](../agent-hosting.md) |
 | Selected Station (`stationRoute` messages) | Astation ↔ Atem on the paired link: which Station (relay) Atem connects to | v1 (v0.8.2) | [station-route-v1.md](station-route-v1.md); [../astation-connection.md](../astation-connection.md#station-selection) |
-| Relay messages (`relay`) | the host ↔ the relay: host route proof (`host_challenge`, `host_route`), sealed push hints and seen (`push_hint`, `push_seen`, `push_ack`) | part of r9 | atem-session-v1.md §R9.7b, §R9.9 |
+| Relay messages (`relay`) | the host ↔ the relay: host route proof (`host_challenge`, `host_route`), sealed push hints and seen (`push_hint`, `push_seen`, `push_ack`); behind a debug-only hook only (delegated host work, no release build): the host ↔ its Station's calls (`heads`, the control feed, acknowledgments, the device-list fetch) and host senders' mailbox calls | part of r9 | atem-session-v1.md §R9.7b, §R9.9; [atem-host-work-v1.md](atem-host-work-v1.md) §11.4, §11.5 |
 | Pairing v1 (`pairing`) | Atem ↔ Astation during `atem pair`: the token-free pairing bootstrap (`hello`, `introduction`, `error`) | v1 | Astation's `designs/protocol/pairing-and-service-authorization.md`; Atem's strict reader is `src/pairing_wire.rs` |
 | Local protocol ("local v1") | `atem` commands and the terminal frontend ↔ the background `atem runtime` | v1 | [../agent-runtime.md](../agent-runtime.md) "Local protocol (v1)"; `src/runtime/protocol.rs` |
 | Worker protocol | the runtime (the broker) ↔ each `atem worker` (one per agent session) | v1 | `src/runtime/worker_protocol.rs`; ../agent-runtime.md |
 | Cred agent socket | `atem` commands ↔ `atem cred-agent`, which holds the unlocked keys | v2 | [../e2e-encryption.md](../e2e-encryption.md) "Keys on disk (atem)"; `src/memory/agent_socket.rs` |
 
-An r8 host has no device list, so it sends no sealed hints: it sends
-`push_approval` and `push_resolved` relay messages instead. **Planned (owner
-decision 2026-11-08), not implemented:** with r8 admission removed, those two
-messages go too. The other
+The clear `push_approval` and `push_resolved` relay messages an r8 host sent
+were removed in v0.9.0 (#128); a phone is told only by sealed hints.
+The other
 messages on the Astation link (authentication, `credentialSync`, device
 verification, key grants, unlock) carry no version number; they
 are listed in AGENTS.md ("WebSocket messages") and ../e2e-encryption.md.
@@ -68,8 +67,8 @@ are in git history.
   to a session, the session registry, control leases, submissions with
   durable receipts, terminal-v1 and chat-v1 bound to sessions, and the
   shared fixtures. Astation reviewed each draft and accepted r5 on
-  2026-10-15. It ran in "compatibility mode": inside the authenticated
-  socket of the one paired Astation, with no resume, no browsers and no
+  2026-10-15. It ran in "compatibility mode" (removed in v0.9.0, #128): inside the
+  authenticated socket of the one paired Astation, with no resume, no browsers and no
   end-to-end encryption (all left to the contract's §9 gate).
 - **r6 (2026-10-16).** One session authority, no legacy paths. Every
   remote change to a session is an atem-session message with a binding and
@@ -103,11 +102,13 @@ are in git history.
   with no Mac online), "relay only" (feature `host.policy`) and, in v0.8.2,
   host work (features `host.launch`, `host.work`, `host.messages`,
   `host.attachments`). r8's
-  operations run unchanged inside the channel. A host with a device list
-  refuses r8. Atem and Astation passed joint live tests before the release.
-  **Planned (owner decision 2026-11-08), not implemented:** every host
-  refuses r8, so Atem serves remote sessions only over r9; a host without a
-  pinned device list serves none until `atem pair verify` pins one.
+  operations run unchanged inside the channel. Atem and Astation passed joint
+  live tests before the release.
+- **v0.9.0 (2026-12-04, #128, PR #221).** No r8 admission: every host refuses
+  an r8 `hello` on the Astation link, so Atem serves remote sessions only over
+  r9; a host without a pinned device list serves none until `atem pair
+  verify` pins one. The clear `push_approval`/`push_resolved` relay messages
+  are gone. r8's wire rules stay as the inner protocol of the channel.
 
 Rules:
 
@@ -138,12 +139,12 @@ wins, unless it contradicts the contract text: then stop and report.
 | Runner | What it runs | Command |
 |---|---|---|
 | Core runner (`src/session_protocol/fixtures.rs`) | every base and `r8-*` scenario: host ones against `SessionHost` in a fake runtime (with the memory journal and with the `FileJournal`), client ones against the client machines; reports `r9-*` as not run | `cargo test --bin atem session_protocol::fixtures` |
-| atem-client (`crates/atem-client/tests/`) | the r9 vectors, client and relay scenarios (against a reference relay; the Station's acknowledgment scenarios `r9-control-ack-*` against the reference ledger), and host scenarios against a test host | `cargo test -p atem-client -p atem-client-ffi` |
+| atem-client (`crates/atem-client/tests/`) | the r9 vectors, client and relay scenarios (against a reference relay; the Station's acknowledgment scenarios `r9-control-ack-*` against the reference ledger; the mailbox calls' scenarios of `r9-vectors-mailbox-calls` against the reference mailbox), and host scenarios against a test host | `cargo test -p atem-client -p atem-client-ffi` |
 | r9 engine (`src/session_protocol/r9/fixtures_tests.rs`) | the `r9-envelope-*` fixtures in process | `cargo test --bin atem session_protocol::r9::fixtures_tests` |
 | r9 host, in process (`src/session_protocol/membership/fixtures_tests.rs`) | every r9 host scenario but the envelope's, against the real r9 admission engine, device-list store and session host over a `FileJournal` (the fake runtime's PTY and dispatcher); in the `r9-delegated-*` ones the harness plays host-work (session-v1 R9.14) | `cargo test --bin atem session_protocol::membership::fixtures_tests -- --nocapture` (`ATEM_R9_FIXTURE=<name>`) |
-| Real runtime, r8 (`tests/runtime_fixtures_binary.rs`) | host scenarios against the `atem runtime` binary, real `atem worker`s running a fake Claude Code, and a fake Astation playing the client | `cargo test --test runtime_fixtures_binary` (`ATEM_FIXTURE=<name>` runs one) |
+| Real runtime, r8 rules (`tests/runtime_fixtures_binary.rs`) | host scenarios against the `atem runtime` binary, real `atem worker`s running a fake Claude Code, and a fake Astation playing the client through an r9 channel | `cargo test --test runtime_fixtures_binary` (`ATEM_FIXTURE=<name>` runs one) |
 | Real runtime, r9 (`tests/r9_runner/`) | every r9 host scenario: a device list pinned as `atem pair` writes it, clients that speak `atem-ch1` in the envelope, a fake Astation that also plays the relay; the `r9-delegated-*` ones with `host.delegated` on and host-work's side played through the debug-only drive hook (`ATEM_TEST_HOST_WORK_DRIVE`) | `cargo test --test runtime_fixtures_binary r9_fixtures -- --nocapture` (`ATEM_FIXTURE=<name>[,…]`; `ATEM_R9_PARALLEL` runtimes at once, default 6) |
-| Bindings | Swift, Kotlin and WASM conformance over the r9 vectors, the host-work prompt-framing vectors (`prompt-framing-v1.json`, `framing-size-v1.json`) and the acknowledgment fixtures | `./scripts/check-atem-client-bindings.sh [kotlin] [wasm] [swift] [e2e]` |
+| Bindings | Swift, Kotlin and WASM conformance over the r9 vectors, the host-work prompt-framing vectors (`prompt-framing-v1.json`, `framing-size-v1.json`, `framing-host-result-v1.json`) and the acknowledgment fixtures | `./scripts/check-atem-client-bindings.sh [kotlin] [wasm] [swift] [e2e]` |
 
 Notes:
 
@@ -154,15 +155,15 @@ Notes:
   the debug-hook step).
 - What the real runtime can't express is printed with its reason and runs
   in the core runner or atem-client's tests instead. For r8 that is mostly
-  scenarios with more than one attachment (the runtime holds one Astation
-  link), journal faults and history eviction; an r8 scenario on that list
+  scenarios with more than one attachment (the r8 runner opens one native
+  r9 channel), journal faults and history eviction; an r8 scenario on that list
   that starts passing fails the test until it is taken off. For r9 it is a
   few items (fixed handshake bytes, a stalled link writer, a host outside
   the vectors).
-- **Planned (owner decision 2026-11-08), not implemented:** with r8 admission
-  removed, the real-runtime r8 runner (a fake Astation sending a clear `hello`
-  on the link of a host with no device list) has no host to talk to; its
-  scenarios run inside r9 channels, as the r9 runner's do.
+- With r8 admission removed (v0.9.0, #128), the real-runtime r8 runner no
+  longer sends a clear `hello` on the link of a host with no device list (no
+  host welcomes one); its scenarios run inside r9 channels, as the r9
+  runner's do.
 - The `r9-delegated-*` host scenarios (session-v1 R9.14) run in the two
   host runners above only. No client-side runner (atem-client, the
   bindings, Astation's) runs them: their `host_work_*` and `adopted_chat`
@@ -171,7 +172,11 @@ Notes:
 - More r9 behavior in the real runtime, beyond the fixtures:
   `tests/r9_*_binary.rs` (admission, several devices, push, services,
   two enrolled hosts, revoked grants, host route proof) and
-  `tests/membership_binary.rs`. `tests/approvals_real_agents.rs` answers
+  `tests/membership_binary.rs`; behind the debug-only hook, delegated host
+  work against a fake Station: `tests/delegated_binary.rs`,
+  `tests/control_feed_binary.rs`, and host senders'
+  `tests/host_mail_binary.rs` and `tests/host_senders_binary.rs` (two real
+  hosts). `tests/approvals_real_agents.rs` answers
   approvals with the real Claude Code and Codex
   (`ATEM_REAL_AGENTS=1 cargo test --test approvals_real_agents -- --ignored --nocapture --test-threads=1`;
   real API calls).

@@ -28,7 +28,10 @@ impl HostBridge {
         launch: bool,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Result<Resolution> {
-        let Destination::Select { selectors, budget } = &message.recipients[0].destination else {
+        let Destination::Select {
+            selectors, budget, ..
+        } = &message.recipients[0].destination
+        else {
             bail!("invalid local destination");
         };
         let selectors: Vec<Selector> = selectors
@@ -183,7 +186,12 @@ impl HostBridge {
         Ok(Resolution { tasks, launches })
     }
 
-    fn launch_candidate(&self, route: &Route, record: &LaunchRecord, now: u64) -> Candidate {
+    pub(super) fn launch_candidate(
+        &self,
+        route: &Route,
+        record: &LaunchRecord,
+        now: u64,
+    ) -> Candidate {
         Candidate {
             route_id: route.id.clone(),
             route_revision: route.revision,

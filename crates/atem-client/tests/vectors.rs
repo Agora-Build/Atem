@@ -25,7 +25,8 @@ use atem_client::channel::{
 use atem_client::control::{
     Applied as ControlApplied, ControlAbout, ControlAction, ControlBody, ControlCheck,
     ControlError, ControlFeed, ControlPrincipal, ControlRecord, ControlSigner, ControlState,
-    FeedPos, HostAction, MAX_RECORD_IDS, Standing, VerifiedSigner, build_control, principal_key_of,
+    FeedPos, HostAction, InconsistencyCode, MAX_RECORD_IDS, SnapshotConsistency, SnapshotInput,
+    Standing, VerifiedSigner, build_control, check_snapshot_consistency, principal_key_of,
     verify_control,
 };
 use atem_client::domain::{SignLabel, SigningInput};
@@ -40,7 +41,7 @@ use atem_client::keys::{Alg, PublicKey, ed25519_public_to_x25519, enc_kid};
 use atem_client::kit::{self, RecoveryKit};
 use atem_client::membership::{
     Action, Check, Entry, Head, HostNow, HostRecord, HostSenderState, Invalid, Member, MemberKind,
-    Membership, RECOVERY_WAIT_MS, RecoveryState, Role, Stop,
+    Membership, RECOVERY_WAIT_MS, RecoveryState, Role, Stop, draft_on, sign_entry,
 };
 use atem_client::principal::{Authority, BrowserGrant, Need, Op, Refusal as PrincipalRefusal};
 use atem_client::provider::sign;
@@ -253,11 +254,18 @@ fn every_vectors_file_has_a_runner() {
             "r9-vectors-host-route.json",
             "r9-vectors-host-work-control.json",
             "r9-vectors-keys.json",
+            // Its runner is tests/mailbox_calls.rs.
+            "r9-vectors-mailbox-calls.json",
             "r9-vectors-membership-log.json",
             "r9-vectors-pairing.json",
             "r9-vectors-push-hint.json",
             "r9-vectors-recovery.json",
+            "r9-vectors-required-verifier.json", // tests/required_verifier.rs
+            "r9-vectors-resigned-copy.json",     // tests/resigned_copy.rs
+            "r9-vectors-signer-report.json",     // tests/signer_report.rs
+            "r9-vectors-station-binding.json",   // tests/station_binding.rs
             "r9-vectors-station-calls.json",
+            "r9-vectors-verifier-report.json", // tests/verifier_report.rs
         ],
         "a new vectors file needs a runner below"
     );
@@ -346,9 +354,14 @@ fn keys() {
         ("dev-newmac/enc", "dev-newmac enc"),
         ("dev-phone/auth", "dev-phone auth"),
         ("dev-phone/enc", "dev-phone enc"),
+        // The verifier-report vectors' Ed25519 native.
+        ("dev-desk/auth", "dev-desk auth"),
+        ("dev-desk/enc", "dev-desk enc"),
         ("host-a/host_key", "host-a host_channel_key"),
         ("host-evil/host_key", "host-evil host_key"),
         ("svc-discord/auth", "svc-discord auth"),
+        // The control vectors' second service (their own chain enrols it).
+        ("svc-other/auth", "svc-other auth"),
         ("browser/", "browser key"),
         ("K-gen-3/", "K-gen-3"),
         ("K-evil/", "K-evil"),
@@ -583,6 +596,15 @@ impl Context {
 
     fn entry(&self, label: &str) -> Entry {
         self.parse(label).unwrap_or_else(|e| panic!("{label}: {e}"))
+    }
+
+    /// The same context with a vector file's own `entries` (each `{label,
+    /// entry, …}`) beside the membership log's, for its chains.
+    fn with_entries(mut self, entries: &Value) -> Self {
+        for e in entries.as_array().unwrap() {
+            self.vectors.insert(s(e, "label").to_owned(), e.clone());
+        }
+        self
     }
 
     /// Log L (E1–E6) followed by `more`.
@@ -2651,6 +2673,58 @@ fn checker_format_ranges_are_the_framing_modules() {
     assert_eq!(theirs, ours, "the checker's CF_RANGES");
 }
 
+/// The independent checker writes out White_Space (`WHITE_SPACE_RANGES` in
+/// `scripts/check-r9-vectors.py`; Python's `str.isspace()` is another set,
+/// which adds U+001C to U+001F) for its nonblank rules (an alert's reason,
+/// a failed detail, a Station's text): it must be exactly the set the
+/// core's `framing::is_white_space` gives (Unicode 18.0.0, the generated
+/// `unicode_data::WHITE_SPACE`).
+#[test]
+fn checker_white_space_is_the_framing_modules() {
+    use atem_client::session::framing::is_white_space;
+    let script = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/check-r9-vectors.py"),
+    )
+    .unwrap();
+    let start = script
+        .find("WHITE_SPACE_RANGES = [")
+        .expect("WHITE_SPACE_RANGES in the checker");
+    assert_eq!(
+        script.matches("WHITE_SPACE_RANGES = [").count(),
+        1,
+        "one definition"
+    );
+    assert_eq!(
+        script.matches("\nWHITE_SPACE = ").count(),
+        1,
+        "one WHITE_SPACE, from the ranges"
+    );
+    let end = start + script[start..].find("\n]").unwrap();
+    let hex = |t: &str| u32::from_str_radix(t.trim().trim_start_matches("0x"), 16).unwrap();
+    let theirs: Vec<(u32, u32)> = script[start..end]
+        .split('(')
+        .skip(1)
+        .map(|pair| {
+            let pair = pair.split(')').next().unwrap();
+            let (a, b) = pair.split_once(',').unwrap();
+            (hex(a), hex(b))
+        })
+        .collect();
+    let mut ours: Vec<(u32, u32)> = Vec::new();
+    for cp in 0..=0x10FFFFu32 {
+        let Some(c) = char::from_u32(cp) else {
+            continue;
+        };
+        if is_white_space(c) {
+            match ours.last_mut() {
+                Some(r) if r.1 + 1 == cp => r.1 = cp,
+                _ => ours.push((cp, cp)),
+            }
+        }
+    }
+    assert_eq!(theirs, ours, "the checker's WHITE_SPACE_RANGES");
+}
+
 /// The `outcome_unknown` entries of `r9-vectors-push-hint` (kept apart from
 /// the file's other fields, whose bytes never move): hints for two alerts,
 /// their `details`, ack entries and refused cases. Every value comes from the
@@ -2884,6 +2958,16 @@ fn outcome_unknown_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
             "a browser grant's task: browser grants keep v1 and raise no alert",
         ),
         (
+            "bf70c146-8293-4ebd-962f-5c3db42f7089",
+            json!({
+                "task_id": "80160896-4fcd-5e6e-adac-98bac5497321",
+                "session_id": "ses-aaaaaaaaaaaa",
+                "sender": "service:svc-discord",
+                "reason": "agent exited",
+            }),
+            "a UUID v5 task of a service: only a host sender's selector task (sender host:) has a UUID v5 id (host-work-v1 §11.5); a channel sender's is a UUID v4",
+        ),
+        (
             "ae6fb035-7182-4dac-b50d-4b2ca31e6f78",
             json!({
                 "task_id": "c4d9e8f7-1a2b-4c3d-8e5f-6a7b8c9d0e1f",
@@ -2950,7 +3034,7 @@ fn outcome_unknown_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         (
             "outcome_unknown_note",
             json!(
-                "Hints of kind outcome_unknown (delegated host-work I.4.6): the body's type is atem-push-hint and its label atem-push-hint-v1 like an approval hint's, told apart by `kind` (no `state`, no session_id, process_gen or approval_id; `alert_id` instead). The task, session, sender and reason are only in the sealed part, jcs of {reason, sender, session_id, task_id}. info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"outcome_unknown\", alert_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields; an approval's has 12). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Entries 0 and 1 are one alert for two recipients; entry 2 is another alert at the bounds. Only a delegated sender's (member:, service: or host:) UUID v4 task raises an alert. outcome_unknown_acks are the push_ack entries, one per hint. Each outcome_unknown_invalid carries the first hint's sealed envelope (except bad_sealed's, which is the point) so only its code refuses it; the runner checks the code with both verifiers. Each outcome_unknown_invalid_facts is well signed and well sealed (both verifiers take it, and its sealed_hash names its sealed part), but its sealed facts aren't a delegated task's, or its reason is blank (nothing but White_Space; for Astation, amended for step 4: the deferred blank-reason case, Astation's review of PR 2): the recipient refuses it at open (malformed)."
+                "Hints of kind outcome_unknown (delegated host-work I.4.6): the body's type is atem-push-hint and its label atem-push-hint-v1 like an approval hint's, told apart by `kind` (no `state`, no session_id, process_gen or approval_id; `alert_id` instead). The task, session, sender and reason are only in the sealed part, jcs of {reason, sender, session_id, task_id}. info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"outcome_unknown\", alert_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields; an approval's has 12). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Entries 0 and 1 are one alert for two recipients; entry 2 is another alert at the bounds. Only a delegated sender's (member:, service: or host:) task raises an alert: a UUID v4, or a host sender's selector task's UUID v5 (host-work-v1 §11.5; Atem's reading, for Astation). outcome_unknown_acks are the push_ack entries, one per hint. Each outcome_unknown_invalid carries the first hint's sealed envelope (except bad_sealed's, which is the point) so only its code refuses it; the runner checks the code with both verifiers. Each outcome_unknown_invalid_facts is well signed and well sealed (both verifiers take it, and its sealed_hash names its sealed part), but its sealed facts aren't a delegated task's, or its reason is blank (nothing but White_Space; for Astation, amended for step 4: the deferred blank-reason case, Astation's review of PR 2): the recipient refuses it at open (malformed)."
             ),
         ),
     ])
@@ -3123,8 +3207,9 @@ fn host_route() {
     }
 
     // The proxy kind (a Station's challenge through Astation's `:8080`;
-    // proposed, for Astation's agreement): the same cases under their own
-    // type and label, and the refusals across the kinds.
+    // agreed with Astation 2026-11-16, #174 comment 6919776085): the same
+    // cases under their own type and label, and the refusals across the
+    // kinds.
     let proxy = run.get("proxy");
     for case in proxy["valid"].as_array().unwrap() {
         let label = s(case, "label");
@@ -3239,7 +3324,16 @@ fn host_route() {
                 assert_eq!(host_id, s(&case["expect"], "host_id"));
                 assert_eq!(head.to_json(), case["expect"]["head"]);
             }
-            RelayReply::Refused { code } => assert_eq!(code, s(&case["expect"], "code")),
+            RelayReply::Refused { code } => {
+                assert_eq!(code, s(&case["expect"], "code"));
+                assert!(case["expect"].get("text").is_none(), "{label}");
+            }
+            RelayReply::Suspended { text } => {
+                assert_eq!(s(&case["expect"], "code"), "service_suspended", "{label}");
+                assert_eq!(text, s(&case["expect"], "text"), "{label}");
+                // The Station's builder makes the same bytes.
+                assert_eq!(RelayReply::suspended(text).unwrap(), reply, "{label}");
+            }
         }
         run.pass(format!("relay reply {label}: parsed, rebuilt"));
     }
@@ -3247,11 +3341,47 @@ fn host_route() {
         let label = s(case, "label");
         let parsed = atem_client::host_route::RelayReply::parse(s(case, "text").as_bytes());
         assert!(
-            matches!(parsed, Some(Err(ref e)) if e.code() == "malformed")
-                || (label == "refused_duplicate_key" && !matches!(parsed, Some(Ok(_)))),
+            matches!(parsed, Some(Err(ref e)) if e.code() == "malformed"),
             "{label}: {parsed:?}"
         );
         run.pass(format!("relay reply {label}: refused"));
+    }
+    // The Station's notice on an open link (III.5; Atem's proposal, #120
+    // 7207832274, agreed with Astation, #120 7212501350 and 7213560895).
+    let notices = run.get("service_suspended");
+    for case in notices["valid"].as_array().unwrap() {
+        use atem_client::station_notice::ServiceSuspended;
+        let label = s(case, "label");
+        let bytes = match case.get("text") {
+            Some(text) => text.as_str().unwrap().to_owned(),
+            None => case["message"].to_string(),
+        };
+        let notice = ServiceSuspended::parse(bytes.as_bytes())
+            .unwrap_or_else(|e| panic!("service_suspended {label}: {e:?}"));
+        assert_eq!(notice.text(), s(&case["expect"], "text"), "{label}");
+        if let Some(message) = case.get("message") {
+            assert_eq!(notice.to_json(), *message, "{label}");
+        }
+        assert_eq!(
+            ServiceSuspended::new(notice.text()).unwrap(),
+            notice,
+            "{label}"
+        );
+        run.pass(format!("service_suspended {label}: parsed, rebuilt"));
+    }
+    for case in notices["invalid"].as_array().unwrap() {
+        let label = s(case, "label");
+        let parsed =
+            atem_client::station_notice::ServiceSuspended::parse(s(case, "text").as_bytes());
+        assert_eq!(
+            parsed.as_ref().map_err(|e| e.code()),
+            Err(s(case, "code")),
+            "service_suspended {label}: {parsed:?}"
+        );
+        run.pass(format!(
+            "service_suspended {label}: refused {}",
+            s(case, "code")
+        ));
     }
     run.finish();
 }
@@ -3327,29 +3457,54 @@ fn host_route_proxy_vectors(book: &Book, file: &Value) -> Value {
          "reason": "the relay at_head proof with its type changed to atem-host-route-proxy, its signature kept"},
     ]);
     json!({
-        "note": "R9.7b through Astation's :8080 proxy (the delegated host-work design I.5.8; proposed, for Astation's agreement): the proof's fields under their own type atem-host-route-proxy, signed by the host's host_channel_key over enc([\"atem-host-route-proxy-v1\", jcs(body)]), against the same log, chain, challenge and atem_id as the relay cases. Each `valid` case verifies as the proxy kind only (the relay verifier refuses it, malformed, its type); every relay `valid` case is refused by the proxy verifier the same way. `cross` cases are refused by the verifier of the kind they name (`verifier`), with `code`. A Station accepts a proxy proof only on Astation's native-bound forwarding connection, never as a relay route.",
+        "note": "R9.7b through Astation's :8080 proxy (the delegated host-work design I.5.8; agreed with Astation 2026-11-16, #174 comment 6919776085): the proof's fields under their own type atem-host-route-proxy, signed by the host's host_channel_key over enc([\"atem-host-route-proxy-v1\", jcs(body)]), against the same log, chain, challenge and atem_id as the relay cases. Each `valid` case verifies as the proxy kind only (the relay verifier refuses it, malformed, its type); every relay `valid` case is refused by the proxy verifier the same way. `cross` cases are refused by the verifier of the kind they name (`verifier`), with `code`. A Station accepts a proxy proof only on Astation's native-bound forwarding connection, never as a relay route.",
         "valid": valid,
         "cross": cross,
     })
 }
 
+/// `r9-vectors-host-route`'s own form: Python's `json.dumps(indent=2,
+/// sort_keys=True, ensure_ascii=True)` and a newline, the form #211's
+/// hand-written `relay_replies` and `service_suspended` sections were
+/// written in: serde's sorted pretty form with every character from U+007F
+/// up written `\uXXXX` (lowercase hex; a surrogate pair beyond the BMP).
+fn host_route_form(value: &Value) -> String {
+    let mut out = String::new();
+    for c in serde_json::to_string_pretty(value).unwrap().chars() {
+        if (c as u32) < 0x7f {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out + "\n"
+}
+
+/// The file is exactly its own form, so a writer that rewrites it moves
+/// nothing it didn't make (review N6).
+#[test]
+fn host_route_file_is_its_own_form() {
+    let text = std::fs::read_to_string(fixtures_dir().join("r9-vectors-host-route.json")).unwrap();
+    let file: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(host_route_form(&file), text);
+}
+
 /// Writes `proxy` into `r9-vectors-host-route` (the rest of the file as it
-/// is: the file is serde's sorted pretty form, checked first).
+/// is: the file is its own form, [`host_route_form`], checked first).
 #[test]
 #[ignore = "writes the host route proxy-kind vectors"]
 fn write_host_route_proxy_vectors() {
     let path = fixtures_dir().join("r9-vectors-host-route.json");
     let text = std::fs::read_to_string(&path).unwrap();
     let mut file: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(host_route_form(&file), text, "the file is its own form");
     let mut before = file.clone();
     before.as_object_mut().unwrap().remove("proxy");
-    let proxy = host_route_proxy_vectors(&Book::load(), &before);
-    let unchanged = serde_json::to_string_pretty(&before).unwrap() + "\n";
-    if file.get("proxy").is_none() {
-        assert_eq!(unchanged, text, "the file is serde's pretty form");
-    }
-    file["proxy"] = proxy;
-    std::fs::write(path, serde_json::to_string_pretty(&file).unwrap() + "\n").unwrap();
+    file["proxy"] = host_route_proxy_vectors(&Book::load(), &before);
+    std::fs::write(path, host_route_form(&file)).unwrap();
 }
 
 // ------------------------------------- delegated host-work: device-list actions
@@ -4920,6 +5075,10 @@ const R7: &[&str] = &["R7"];
 const R7_A8: &[&str] = &["R7", "A8"];
 /// svc-discord removed (by dev-phone).
 const E7_REMOVED: &[&str] = &["E7"];
+/// svc-other enrolled at seq 7 (the control vectors' own entry, by
+/// dev-mac): a second service.
+const SO7: &[&str] = &["SO7_add_svc_other"];
+const SVC_OTHER: &str = "service:svc-other";
 
 /// The record `n`'s id: a UUID v4.
 fn control_rid(n: u64) -> String {
@@ -5013,15 +5172,42 @@ struct ControlGen<'a> {
     book: &'a Book,
     ctx: Context,
     records: Vec<Value>,
+    /// The file's own chain entries (`{label, note, on, entry,
+    /// entry_hash}`).
+    entries: Vec<Value>,
 }
 
 impl<'a> ControlGen<'a> {
     fn new(book: &'a Book) -> Self {
         let mlog = load("r9-vectors-membership-log");
+        let mut ctx = Context::new(&mlog["log"], &mlog["others"], genesis_hash());
+        // svc-other: E5's service grant for another device and key, added
+        // by dev-mac on E6.
+        let Action::Add { member } = ctx.entry("E5").action else {
+            panic!("E5 adds svc-discord")
+        };
+        let member = Member {
+            device_id: "svc-other".into(),
+            auth_key: book.signer_public("svc-other"),
+            ..member
+        };
+        let body = ctx
+            .chain(&[])
+            .draft("dev-mac", 1_792_400_006_500, &Action::Add { member });
+        let entry = sign_entry(&book.provider, &book.signer("dev-mac"), body).unwrap();
+        let entries = vec![serde_json::json!({
+            "label": "SO7_add_svc_other",
+            "note": "add svc-other, a second service (E5's grant for its own device and key, label \"svc-other auth\"), on E6, by dev-mac: two principals' coverage",
+            "on": [],
+            "entry": entry.object().to_json(),
+            "entry_hash": entry.object().entry_hash().unwrap().to_hex(),
+        })];
+        ctx = ctx.with_entries(&Value::Array(entries.clone()));
         ControlGen {
             book,
-            ctx: Context::new(&mlog["log"], &mlog["others"], genesis_hash()),
+            ctx,
             records: Vec::new(),
+            entries,
         }
     }
 
@@ -5061,6 +5247,15 @@ impl<'a> ControlGen<'a> {
                 by: by.into(),
             },
         }
+    }
+
+    /// The record `n` about svc-other in `feed`, signed with its own key.
+    fn svc_other(&self, n: u64, action: ControlAction, feed: Feed) -> ControlBody {
+        let mut body = self.svc(n, SVC, action, feed, "station");
+        body.principal = ControlPrincipal::Service("svc-other".into());
+        body.principal_key = Some(self.r9_svc("svc-other"));
+        body.signer = ControlSigner::Principal;
+        body
     }
 
     /// The record `n`: `member:dev-mac`'s `interrupt_running` of `host_id`
@@ -5134,8 +5329,11 @@ impl<'a> ControlGen<'a> {
             "jcs": object.jcs(),
             "signing_input_hex": hex(object.signing_input().as_bytes()),
         });
+        // A service record's principal_key beside its key's r9Svc.
         if object.body()["principal"] == SVC {
             v["r9_svc"] = self.r9_svc("svc-discord").to_hex().into();
+        } else if object.body()["principal"] == SVC_OTHER {
+            v["r9_svc"] = self.r9_svc("svc-other").to_hex().into();
         }
         match outcome {
             Ok(checks) => v["checks"] = Value::Array(checks),
@@ -5269,6 +5467,172 @@ impl<'a> ControlGen<'a> {
     }
 }
 
+/// One case of the snapshot checker (`check_snapshot_consistency`, Astation
+/// #114, items 2 and 6): station-dev's replacement feed `A2` checked against
+/// what the restored Station retained, on L + `chain`.
+struct SnapshotCase<'a> {
+    label: &'a str,
+    note: &'a str,
+    chain: &'a [&'a str],
+    retained: &'a [&'a str],
+    snapshot: &'a [&'a str],
+    marks: &'a [(&'a str, u64)],
+    covered: &'a [&'a str],
+    /// The services the Station provisioned at its origin and hasn't
+    /// handed over (`coverage_dropped`'s input; empty: no such check).
+    provisioned: &'a [&'a str],
+    expect: Value,
+}
+
+impl ControlGen<'_> {
+    /// A snapshot case as the vectors write it: its inputs (records by
+    /// label), the hand-written `expect`, and `in_force`: the stops each
+    /// host state has in force (`stops_in_force`).
+    fn snapshot_case(&self, case: SnapshotCase) -> Value {
+        let marks: serde_json::Map<String, Value> = case
+            .marks
+            .iter()
+            .map(|(p, mark)| ((*p).to_owned(), Value::from(*mark)))
+            .collect();
+        let records = |labels: &[&str]| -> Vec<ControlRecord> {
+            labels.iter().map(|l| self.record(l)).collect()
+        };
+        let in_force = stops_in_force(
+            &self.ctx.chain(case.chain),
+            &records(case.retained),
+            &records(case.snapshot),
+            FEED_A.0,
+            FEED_A2.1,
+        );
+        serde_json::json!({
+            "label": case.label,
+            "note": case.note,
+            "chain": case.chain,
+            "origin": FEED_A.0,
+            "candidate_feed_id": FEED_A2.1,
+            "retained": case.retained,
+            "snapshot": case.snapshot,
+            "marks": marks,
+            "covered": case.covered,
+            "provisioned": case.provisioned,
+            "expect": case.expect,
+            "in_force": in_force,
+        })
+    }
+
+    /// An inconsistency as the vectors write it, the record by label;
+    /// `more` its other fields (`reason`, `effect`, `revoke_seq`).
+    fn inconsistent(
+        &self,
+        index: usize,
+        code: &str,
+        record: Option<&str>,
+        principal: &str,
+        more: &[(&str, Value)],
+    ) -> Value {
+        let mut v = serde_json::json!({"consistent": false, "index": index, "code": code, "principal": principal});
+        if let Some(label) = record {
+            v["record_id"] = self.record(label).record_id().into();
+        }
+        for (key, value) in more {
+            v[*key] = value.clone();
+        }
+        v
+    }
+}
+
+/// `records` applied in order to a fresh state of `list`, at its head, as
+/// a host applies them (`host_applied_seq` the head's `seq`), each at its
+/// position or at none; a record left pending is applied once more after
+/// the rest (a host applies its pending records again after a revocation).
+fn applied_all(list: &Membership, records: &[(&ControlRecord, Option<FeedPos>)]) -> ControlState {
+    let head = list.head().seq;
+    let mut state = ControlState::new(list);
+    let mut waiting = Vec::new();
+    for (rec, pos) in records {
+        let t = state.apply(rec, list, pos.clone(), head);
+        if t.applied.record_result == ApplicationResult::Pending {
+            waiting.push((rec, pos));
+        }
+        state = t.next;
+    }
+    for (rec, pos) in waiting {
+        state = state.apply(rec, list, pos.clone(), head).next;
+    }
+    state
+}
+
+/// The stops in force (`revoked` and `interrupted` of each principal's
+/// standing, only those with one) after the retained records (at no
+/// position: a stop applies from any feed or none), after the snapshot
+/// alone on a fresh state (a host that never read the old feed; each
+/// record at its position in the candidate feed, from 1), and after the
+/// retained records then the snapshot (a host that read the old feed).
+fn stops_in_force(
+    list: &Membership,
+    retained: &[ControlRecord],
+    snapshot: &[ControlRecord],
+    origin: &str,
+    candidate: &str,
+) -> Value {
+    let stops = |state: &ControlState| -> Value {
+        let mut out = serde_json::Map::new();
+        for p in state.principals() {
+            let standing = state.standing(&p);
+            if standing.revoked.is_none() && standing.interrupted.is_empty() {
+                continue;
+            }
+            let mut v = serde_json::json!({"interrupted": standing.interrupted});
+            if let Some(by) = standing.revoked {
+                v["revoked"] = by.into();
+            }
+            out.insert(p, v);
+        }
+        Value::Object(out)
+    };
+    let old: Vec<_> = retained.iter().map(|rec| (rec, None)).collect();
+    let new: Vec<_> = snapshot
+        .iter()
+        .enumerate()
+        .map(|(i, rec)| {
+            let pos = FeedPos {
+                origin: origin.into(),
+                feed_id: candidate.into(),
+                feed_seq: i as u64 + 1,
+            };
+            (rec, Some(pos))
+        })
+        .collect();
+    let both: Vec<_> = old.iter().chain(&new).cloned().collect();
+    serde_json::json!({
+        "retained": stops(&applied_all(list, &old)),
+        "snapshot": stops(&applied_all(list, &new)),
+        "snapshot_over_retained": stops(&applied_all(list, &both)),
+    })
+}
+
+/// The checker's answer as the vectors write it.
+fn consistency_json(answer: &SnapshotConsistency) -> Value {
+    let SnapshotConsistency::Inconsistent(i) = answer else {
+        return serde_json::json!({"consistent": true});
+    };
+    let mut v = serde_json::json!({"consistent": false, "index": i.index, "code": i.code.code()});
+    if let Some(id) = &i.record_id {
+        v["record_id"] = id.as_str().into();
+    }
+    v["principal"] = i.principal.as_str().into();
+    if let Some(r) = &i.reason {
+        v["reason"] = r.as_str().into();
+    }
+    if let Some(e) = i.effect {
+        v["effect"] = e.code().into();
+    }
+    if let Some(seq) = i.revoke_seq {
+        v["revoke_seq"] = seq.into();
+    }
+    v
+}
+
 /// Why each step of a control sequence is pending or refused, or kept as
 /// evidence (`Applied::why`, host-work-v1 §11.1), by sequence and step
 /// (from 1): written out by hand, as `expect` is. A step not listed has
@@ -5384,6 +5748,16 @@ const CONTROL_WHY: &[(&str, usize, &str)] = &[
     ),
     ("Q27_no_release_after_a_revoke", 4, "after_revoke"),
     ("Q27_no_release_after_a_revoke", 5, "after_revoke"),
+    (
+        "Q32_removed_manager_original_in_a_replacement_feed",
+        2,
+        "removed_manager",
+    ),
+    (
+        "Q33_snapshot_cover_at_the_floor_is_a_possible_replay",
+        3,
+        "possible_replay",
+    ),
 ];
 
 /// What a principal has in force as the vectors write it
@@ -5429,7 +5803,7 @@ fn control_vectors(book: &Book) -> Value {
         "station-dev covers svc-discord (signed with the integration's service key)",
         "svc-discord",
         &body,
-        vec![(l, own_())],
+        vec![(l, own_()), (E7_REMOVED, own_()), (SO7, own_())],
     );
     let body = g.svc(2, SVC, C::Hold, FEED_A, "owner");
     g.push(
@@ -5562,7 +5936,7 @@ fn control_vectors(book: &Book) -> Value {
         "a native manager's revoke of svc-discord (Astation)",
         "dev-mac",
         &body,
-        vec![(l, mac())],
+        vec![(l, mac()), (SO7, mac())],
     );
     let body = g.svc(21, "member:dev-mac", interrupt, FEED_A, "owner");
     g.push(
@@ -5570,7 +5944,7 @@ fn control_vectors(book: &Book) -> Value {
         "a native manager's interrupt_running",
         "dev-mac",
         &body,
-        vec![(l, mac())],
+        vec![(l, mac()), (E7_REMOVED, mac())],
     );
     let mut body = g.svc(22, "member:dev-ipad", revoke(true), FEED_A, "owner");
     body.issued_at = 1_792_400_004_500;
@@ -6003,6 +6377,145 @@ fn control_vectors(book: &Book) -> Value {
         g.push(label, note, "svc-discord", &body, vec![(l, own_())]);
     }
 
+    // ---- a replacement feed after a Station's rollback (Astation #114,
+    // item 2): a current manager's stop is carried as it is, naming the
+    // old feed; a removed manager's is signed again
+    let body = g.svc(100, "member:dev-mac", revoke(true), FEED_A, "owner");
+    g.push(
+        "M7_revoke_interrupt",
+        "a current manager's revoke with interrupt_running, naming station-dev's feed before its reset (A): carried unchanged into the replacement feed A2",
+        "dev-mac",
+        &body,
+        vec![(l, mac())],
+    );
+    let mut body = g.svc(101, "member:dev-mac", revoke(true), FEED_A2, "owner");
+    body.issued_at = 1_792_400_004_500;
+    g.push(
+        "M8_revoke_resigned_a2",
+        "M3's stop signed again by dev-mac, a current manager, for the replacement feed: the same body but its feed, a new record_id",
+        "dev-mac",
+        &body,
+        vec![(l, mac())],
+    );
+    let body = g.svc(102, "member:dev-mac", revoke(false), FEED_B, "owner");
+    g.push(
+        "M9_revoke_other_station",
+        "a current manager's revoke naming station-b's feed: a stop every host applies, but no record of station-dev's",
+        "dev-mac",
+        &body,
+        vec![(l, mac())],
+    );
+    let mut body = g.svc(103, SVC, C::Cover, FEED_A2, "station");
+    body.issued_at = control_issued(3);
+    g.push(
+        "A2_cover_at_floor",
+        "station-dev's snapshot cover issued at S3_release's time: at the evicted floor of a host that evicted S3_release",
+        "svc-discord",
+        &body,
+        vec![(l, own_())],
+    );
+    let body = g.svc(104, SVC, revoke(false), FEED_A, "owner");
+    g.push(
+        "S12_revoke_signed_anew_for_the_old_feed",
+        "svc-discord's own revoke signed anew (a new record_id), but naming the old feed A",
+        "svc-discord",
+        &body,
+        vec![(l, own_())],
+    );
+    let mut body = g.svc(105, SVC, revoke(false), FEED_A2, "owner");
+    body.issued_at = control_issued(13);
+    g.push(
+        "A2_revoke_at_mark",
+        "svc-discord's own revoke signed anew for the replacement feed A2, issued at the snapshot vectors' mark for svc-discord (control_issued(13))",
+        "svc-discord",
+        &body,
+        vec![(l, own_())],
+    );
+    let mut body = g.svc(106, SVC, revoke(false), FEED_A, "owner");
+    body.record_id = control_rid(4);
+    g.push(
+        "S13_revoke_under_s4_id",
+        "svc-discord's own revoke under S4_revoke's record_id with another body (issued later): not S4 carried as it is",
+        "svc-discord",
+        &body,
+        vec![(l, own_())],
+    );
+    let body = g.svc(107, SVC, revoke(false), FEED_A, "owner");
+    let mut object = build_control(&book.provider, &book.signer("svc-discord"), &body).unwrap();
+    let mut wire = object.to_json();
+    let mut sig = b64u_decode(s(&wire, "sig")).unwrap();
+    sig[0] ^= 1;
+    wire["sig"] = b64u(&sig).into();
+    object = SignedObject::parse(wire.to_string().as_bytes()).unwrap();
+    g.push_object(
+        "V7_revoke_bad_signature",
+        "a revoke of svc-discord whose signature doesn't verify (its first byte flipped): a forgery, never a stop to sign again",
+        "svc-discord",
+        &object,
+        Ok(vec![verdict_json(l, Refused("bad_signature"))]),
+    );
+    let mut body = g.svc(108, SVC, revoke(false), FEED_A, "owner");
+    body.account_id = "acct-other".into();
+    g.push(
+        "V8_revoke_wrong_account",
+        "a revoke under another account_id",
+        "svc-discord",
+        &body,
+        vec![(l, Refused("wrong_account"))],
+    );
+    let mut body = g.svc(109, "member:dev-ipad", interrupt, FEED_A, "owner");
+    body.issued_at = 1_792_400_004_500;
+    g.push(
+        "M10_interrupt_by_removed_manager",
+        "an interrupt_running of svc-discord signed by dev-ipad while it was a manager, before E6 removed it: refused removed_manager",
+        "dev-ipad",
+        &body,
+        vec![(l, Refused("removed_manager"))],
+    );
+    let body = g.svc(110, "member:dev-mac", interrupt, FEED_A2, "owner");
+    g.push(
+        "M11_interrupt_resigned_a2",
+        "M10's interrupt signed again by dev-mac, a current manager, for the replacement feed A2",
+        "dev-mac",
+        &body,
+        vec![(l, mac())],
+    );
+    let mut body = g.svc(111, "member:dev-mac", revoke(false), FEED_A2, "owner");
+    body.principal_key = Some(g.r9_svc("dev-evil"));
+    g.push(
+        "M12_revoke_another_key",
+        "dev-mac's revoke of svc-discord naming another key (dev-evil's r9_svc): a principal has one key in the device list's history, so a stop of another key never verifies (key_mismatch)",
+        "dev-mac",
+        &body,
+        vec![(l, Refused("key_mismatch"))],
+    );
+    // ---- svc-other, a second service (enrolled by SO7_add_svc_other)
+    let other_own = || Valid(SVC_OTHER, Some(7));
+    let body = g.svc_other(112, C::Cover, FEED_A);
+    g.push(
+        "SO1_cover",
+        "station-dev covers svc-other (signed with its own service key) on the old feed",
+        "svc-other",
+        &body,
+        vec![(l, Pending("principal_unknown")), (SO7, other_own())],
+    );
+    let body = g.svc_other(113, revoke(false), FEED_A);
+    g.push(
+        "SO2_revoke",
+        "svc-other's own revoke on the old feed (retained, carried unchanged)",
+        "svc-other",
+        &body,
+        vec![(l, Pending("principal_unknown")), (SO7, other_own())],
+    );
+    let body = g.svc_other(114, C::Cover, FEED_A2);
+    g.push(
+        "SO3_cover_a2",
+        "svc-other's cover signed anew for the replacement feed A2, above its mark",
+        "svc-other",
+        &body,
+        vec![(SO7, other_own())],
+    );
+
     // ---- sequences: one host's control state, step by step
     let a = |n| Some((FEED_A, n));
     let b = |n| Some((FEED_B, n));
@@ -6419,6 +6932,682 @@ fn control_vectors(book: &Book) -> Value {
                 step("S3_release", a(5), applied("refused", &[("release", "refused")], none.clone(), false)),
             ],
         ),
+        // A replacement feed after a Station's rollback (Astation #114,
+        // item 2, agreed 2026-11-22): a current manager's original stop is
+        // carried as it is, naming the old feed.
+        g.sequence(
+            "Q28_old_feed_native_revoke_in_a_replacement_feed",
+            "a host that applied M1_revoke from station-dev's feed A reads the replacement feed A2: its snapshot cover, then M1_revoke carried unchanged (it names A, read at a position of A2): a duplicate",
+            vec![
+                step("S1_cover", a(1), applied("applied", &[("cover", "applied")], vec![act_cover(FEED_A)], false)),
+                step("M1_revoke", a(2), applied("applied", &[("revocation", "applied")], vec![act("revoke", SVC)], false)),
+                step("A2_cover", a2(1), applied("duplicate", &[("cover", "duplicate")], none.clone(), false)),
+                step("M1_revoke", a2(2), applied("duplicate", &[("revocation", "duplicate")], none.clone(), false)),
+            ],
+        ),
+        g.sequence(
+            "Q29_old_feed_native_revoke_on_a_new_host",
+            "a host that never read feed A reads the replacement feed A2: M1_revoke, which names A, applies",
+            vec![
+                step("A2_cover", a2(1), applied("applied", &[("cover", "applied")], vec![act_cover(FEED_A2)], false)),
+                step("M1_revoke", a2(2), applied("applied", &[("revocation", "applied")], vec![act("revoke", SVC)], false)),
+            ],
+        ),
+        g.sequence(
+            "Q30_old_feed_native_revoke_interrupt_in_a_replacement_feed",
+            "a host that applied M7_revoke_interrupt from feed A reads the replacement feed A2, where it is carried unchanged: a duplicate for each effect",
+            vec![
+                step("S1_cover", a(1), applied("applied", &[("cover", "applied")], vec![act_cover(FEED_A)], false)),
+                step(
+                    "M7_revoke_interrupt",
+                    a(2),
+                    applied(
+                        "applied",
+                        &[("revocation", "applied"), ("interrupt", "applied")],
+                        vec![act("revoke", SVC), act_interrupt(SVC, &control_rid(100))],
+                        false,
+                    ),
+                ),
+                step("A2_cover", a2(1), applied("duplicate", &[("cover", "duplicate")], none.clone(), false)),
+                step(
+                    "M7_revoke_interrupt",
+                    a2(2),
+                    applied("duplicate", &[("revocation", "duplicate"), ("interrupt", "duplicate")], none.clone(), false),
+                ),
+            ],
+        ),
+        g.sequence(
+            "Q31_old_feed_native_revoke_interrupt_on_a_new_host",
+            "a host that never read feed A reads the replacement feed A2: M7_revoke_interrupt, which names A, applies each effect",
+            vec![
+                step("A2_cover", a2(1), applied("applied", &[("cover", "applied")], vec![act_cover(FEED_A2)], false)),
+                step(
+                    "M7_revoke_interrupt",
+                    a2(2),
+                    applied(
+                        "applied",
+                        &[("revocation", "applied"), ("interrupt", "applied")],
+                        vec![act("revoke", SVC), act_interrupt(SVC, &control_rid(100))],
+                        false,
+                    ),
+                ),
+            ],
+        ),
+        g.sequence(
+            "Q32_removed_manager_original_in_a_replacement_feed",
+            "a removed manager's original carried into the replacement feed is refused (removed_manager, evidence); a current manager's copy signed again for it, a new record_id, applies",
+            vec![
+                step("A2_cover", a2(1), applied("applied", &[("cover", "applied")], vec![act_cover(FEED_A2)], false)),
+                step(
+                    "M3_revoke_by_removed_manager",
+                    a2(2),
+                    applied("refused", &[("revocation", "refused"), ("interrupt", "refused")], none.clone(), true),
+                ),
+                step(
+                    "M8_revoke_resigned_a2",
+                    a2(3),
+                    applied(
+                        "applied",
+                        &[("revocation", "applied"), ("interrupt", "applied")],
+                        vec![act("revoke", SVC), act_interrupt(SVC, &control_rid(101))],
+                        false,
+                    ),
+                ),
+            ],
+        ),
+        g.sequence_on(
+            "Q33_snapshot_cover_at_the_floor_is_a_possible_replay",
+            "a replacement feed's cover issued no later than a host's evicted floor is refused as a possible replay and kept as evidence, and the coverage stays on the old feed: from svc-discord covered, held, released and full (as Q19), F1_hold holds and evicts S2_hold, F2_hold evicts S3_release, so the floor is S3_release's time, which A2_cover_at_floor was issued at",
+            Some((
+                &g.filled(
+                    &[("S1_cover", a(1)), ("S2_hold", a(2)), ("S3_release", a(3))],
+                    "S3_release",
+                    "svc-discord",
+                    253,
+                ),
+                "S3_release",
+            )),
+            vec![
+                step("F1_hold", a(4), applied("applied", &[("hold", "applied")], vec![act("hold", SVC)], false)),
+                step("F2_hold", a(5), applied("duplicate", &[("hold", "duplicate")], none.clone(), false)),
+                step("A2_cover_at_floor", a2(1), applied("refused", &[("cover", "refused")], none.clone(), true)),
+            ],
+        ),
+    ];
+
+    // ---- the snapshot checker (Astation #114, items 2 and 6): station-dev's
+    // replacement feed A2, checked against what the restored Station
+    // retained of feed A; svc-discord's mark is the last time the old
+    // deployment signed for it, as the Station knows it (U_p)
+    let mark = control_issued(13);
+    let svc_mark: &[(&str, u64)] = &[(SVC, mark)];
+    let covered: &[&str] = &[SVC];
+    let consistent = || serde_json::json!({"consistent": true});
+    let case = |label: &'static str,
+                note: &'static str,
+                retained: &'static [&'static str],
+                snapshot: &'static [&'static str],
+                expect: Value| SnapshotCase {
+        label,
+        note,
+        chain: l,
+        retained,
+        snapshot,
+        marks: svc_mark,
+        covered,
+        provisioned: &[],
+        expect,
+    };
+    let snapshots = vec![
+        g.snapshot_case(case(
+            "N1_retained_native_revoke",
+            "a current manager's original revoke carried unchanged: it names the old feed A, which a native-signed stop may (#114 item 2)",
+            &["S1_cover", "M1_revoke"],
+            &["A2_cover", "M1_revoke"],
+            consistent(),
+        )),
+        g.snapshot_case(case(
+            "N2_retained_native_revoke_interrupt",
+            "the same with interrupt_running: the revocation and its interrupt kept",
+            &["S1_cover", "M7_revoke_interrupt"],
+            &["A2_cover", "M7_revoke_interrupt"],
+            consistent(),
+        )),
+        g.snapshot_case(case(
+            "N3_removed_manager_signed_again",
+            "a removed manager's retained original, not valid at the head, signed again by a current manager for A2: the copy puts each of its effects in force",
+            &["S1_cover", "M3_revoke_by_removed_manager"],
+            &["A2_cover", "M8_revoke_resigned_a2"],
+            consistent(),
+        )),
+        g.snapshot_case(case(
+            "N4_holds_not_compared",
+            "a hold retained but not in the snapshot: holds and releases aren't compared, the Portal's current state decides them",
+            &["S1_cover", "S2_hold"],
+            &["A2_cover"],
+            consistent(),
+        )),
+        g.snapshot_case(SnapshotCase {
+            label: "N5_host_interrupt_carried",
+            note: "a host principal's interrupt (bound to no feed) carried unchanged; no service is covered, so no cover and no mark",
+            chain: HS7,
+            retained: &["H1_interrupt_7"],
+            snapshot: &["H1_interrupt_7"],
+            marks: &[],
+            covered: &[],
+            provisioned: &[],
+            expect: consistent(),
+        }),
+        g.snapshot_case(case(
+            "N6_interrupt_before_its_revoke",
+            "the snapshot's interrupt_running read before its revoke waits, and applies once the revoke has, as a host applies its pending records again after a revocation: nothing retained is lost",
+            &["S1_cover", "M1_revoke", "M2_interrupt"],
+            &["A2_cover", "M2_interrupt", "M1_revoke"],
+            consistent(),
+        )),
+        g.snapshot_case(case(
+            "I1_invalid_record",
+            "a removed manager's original carried as it is isn't valid at the head",
+            &["S1_cover", "M3_revoke_by_removed_manager"],
+            &["A2_cover", "M3_revoke_by_removed_manager"],
+            g.inconsistent(1, "invalid_record", Some("M3_revoke_by_removed_manager"), SVC, &[("reason", "removed_manager".into())]),
+        )),
+        g.snapshot_case(case(
+            "I2_wrong_origin",
+            "a current manager's revoke naming another Station's feed: no record of station-dev's snapshot",
+            &["S1_cover"],
+            &["A2_cover", "M9_revoke_other_station"],
+            g.inconsistent(1, "wrong_origin", Some("M9_revoke_other_station"), SVC, &[]),
+        )),
+        g.snapshot_case(case(
+            "I3_new_revoke_naming_the_old_feed",
+            "the Station's own revoke signed anew (a new record_id), naming the old feed: a record newly signed with the service's key names the candidate feed",
+            &["S1_cover", "S4_revoke"],
+            &["A2_cover", "S12_revoke_signed_anew_for_the_old_feed"],
+            g.inconsistent(1, "not_candidate_feed", Some("S12_revoke_signed_anew_for_the_old_feed"), SVC, &[]),
+        )),
+        g.snapshot_case(case(
+            "I4_cover_not_first",
+            "the hold before the cover",
+            &["S1_cover", "S2_hold"],
+            &["A2_hold", "A2_cover"],
+            g.inconsistent(0, "cover_not_first", Some("A2_hold"), SVC, &[]),
+        )),
+        g.snapshot_case(case(
+            "I5_covered_without_a_cover",
+            "a principal the snapshot covers, with no cover in it (found once the whole snapshot is read: index is its length)",
+            &["S1_cover"],
+            &[],
+            g.inconsistent(0, "cover_not_first", None, SVC, &[]),
+        )),
+        g.snapshot_case(SnapshotCase {
+            marks: &[(SVC, control_issued(14))],
+            ..case(
+                "I6_not_above_mark",
+                "the snapshot's cover issued at the principal's mark, not after it",
+                &["S1_cover"],
+                &["A2_cover"],
+                g.inconsistent(0, "not_above_mark", Some("A2_cover"), SVC, &[]),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            marks: &[],
+            ..case(
+                "I7_no_mark",
+                "a record the service's key signs for a principal with no mark given: no time is known to be after the old deployment's",
+                &["S1_cover"],
+                &["A2_cover"],
+                g.inconsistent(0, "not_above_mark", Some("A2_cover"), SVC, &[]),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            ..case(
+                "I8_uncovered_cover",
+                "a cover for a principal outside the covered set",
+                &["S1_cover"],
+                &["A2_cover"],
+                g.inconsistent(0, "uncovered_cover", Some("A2_cover"), SVC, &[]),
+            )
+        }),
+        g.snapshot_case(case(
+            "I9_revocation_lost",
+            "a revocation in force from the retained records, in force nowhere after the snapshot alone (a host that never read the old feed); record_id names the retained revoke",
+            &["S1_cover", "M7_revoke_interrupt"],
+            &["A2_cover"],
+            g.inconsistent(1, "stop_lost", Some("M7_revoke_interrupt"), SVC, &[("effect", "revocation".into())]),
+        )),
+        g.snapshot_case(case(
+            "I10_interrupt_lost",
+            "the revocation kept by another revoke, its interrupt lost",
+            &["S1_cover", "M7_revoke_interrupt"],
+            &["A2_cover", "M1_revoke"],
+            g.inconsistent(2, "stop_lost", Some("M7_revoke_interrupt"), SVC, &[("effect", "interrupt".into())]),
+        )),
+        g.snapshot_case(SnapshotCase {
+            label: "I11_host_interrupt_lost",
+            note: "a host principal's interrupt in force from the retained records, lost: its revoke_seq named",
+            chain: HS7,
+            retained: &["H1_interrupt_7"],
+            snapshot: &[],
+            marks: &[],
+            covered: &[],
+            provisioned: &[],
+            expect: g.inconsistent(0, "stop_lost", Some("H1_interrupt_7"), HOST_A, &[("effect", "interrupt".into()), ("revoke_seq", 7.into())]),
+        }),
+        // A retained stop carried unchanged (its signed object, body and
+        // sig, a retained record's) needs neither the candidate feed nor the
+        // mark, whoever signed it; a cover, hold or release is always signed
+        // anew (Atem's reading of §11.1 "Resets").
+        g.snapshot_case(case(
+            "N7_station_stops_carried_unchanged",
+            "the Station's own revoke, and its revoke with interrupt_running, carried unchanged from the old feed and issued below the mark: retained stops carried as they are need neither the candidate feed nor the mark",
+            &["S1_cover", "S4_revoke", "S5_revoke_interrupt"],
+            &["A2_cover", "S4_revoke", "S5_revoke_interrupt"],
+            consistent(),
+        )),
+        g.snapshot_case(case(
+            "I12_new_revoke_at_the_mark",
+            "the Station's own revoke signed anew for the candidate feed, issued at the mark: a newly signed record of the service's key is issued after it",
+            &["S1_cover", "S4_revoke"],
+            &["A2_cover", "A2_revoke_at_mark"],
+            g.inconsistent(1, "not_above_mark", Some("A2_revoke_at_mark"), SVC, &[]),
+        )),
+        g.snapshot_case(case(
+            "I13_cover_carried_unchanged",
+            "a retained cover carried as it is: a cover is always signed anew",
+            &["S1_cover"],
+            &["S1_cover"],
+            g.inconsistent(0, "not_signed_anew", Some("S1_cover"), SVC, &[]),
+        )),
+        g.snapshot_case(case(
+            "I14_hold_carried_unchanged",
+            "a retained hold carried as it is: a hold or release is always signed anew",
+            &["S1_cover", "S2_hold"],
+            &["A2_cover", "S2_hold"],
+            g.inconsistent(1, "not_signed_anew", Some("S2_hold"), SVC, &[]),
+        )),
+        // Every retained stop's effects; a retained record that doesn't verify
+        // (but a removed manager's stop) is invalid_retained.
+        g.snapshot_case(case(
+            "I15_removed_manager_stop_dropped",
+            "a removed manager's retained revoke, dropped: it isn't valid at the head, so a current manager signs it again (I.5.4); its revocation in force nowhere after the snapshot",
+            &["S1_cover", "M3_revoke_by_removed_manager"],
+            &["A2_cover"],
+            g.inconsistent(1, "stop_not_resigned", Some("M3_revoke_by_removed_manager"), SVC, &[("reason", "removed_manager".into()), ("effect", "revocation".into())]),
+        )),
+        g.snapshot_case(case(
+            "I16_pending_retained_stop",
+            "a retained revoke whose signer the list doesn't hold at the head (pending, signer_unknown): the retained input doesn't verify at this head, so nothing can be compared (index: its position in retained); verify at a head that includes its signer, never a request to sign it again",
+            &["S1_cover", "M5_revoke_by_pending_member"],
+            &["A2_cover"],
+            g.inconsistent(1, "invalid_retained", Some("M5_revoke_by_pending_member"), SVC, &[("reason", "signer_unknown".into())]),
+        )),
+        g.snapshot_case(case(
+            "I22_forged_retained_revoke",
+            "a retained revoke whose signature doesn't verify: invalid_retained, before any check of the snapshot's records (its hold first would be cover_not_first); drop it from what is passed as retained, never sign it again",
+            &["S1_cover", "V7_revoke_bad_signature"],
+            &["A2_hold", "A2_cover"],
+            g.inconsistent(1, "invalid_retained", Some("V7_revoke_bad_signature"), SVC, &[("reason", "bad_signature".into())]),
+        )),
+        g.snapshot_case(case(
+            "I23_wrong_account_retained_revoke",
+            "a retained revoke of another account: invalid_retained",
+            &["S1_cover", "V8_revoke_wrong_account"],
+            &["A2_cover"],
+            g.inconsistent(1, "invalid_retained", Some("V8_revoke_wrong_account"), SVC, &[("reason", "wrong_account".into())]),
+        )),
+        g.snapshot_case(case(
+            "I24_forged_retained_cover",
+            "a retained cover whose signature doesn't verify: every retained record is checked, not only its stops",
+            &["S1_cover", "V2_bad_signature"],
+            &["A2_cover"],
+            g.inconsistent(1, "invalid_retained", Some("V2_bad_signature"), SVC, &[("reason", "bad_signature".into())]),
+        )),
+        g.snapshot_case(case(
+            "I25_removed_manager_interrupt_lost",
+            "a removed manager's retained revoke with interrupt_running, its revocation kept by a current manager's revoke but its interrupt dropped",
+            &["S1_cover", "M3_revoke_by_removed_manager"],
+            &["A2_cover", "M1_revoke"],
+            g.inconsistent(2, "stop_not_resigned", Some("M3_revoke_by_removed_manager"), SVC, &[("reason", "removed_manager".into()), ("effect", "interrupt".into())]),
+        )),
+        // A retained service interrupt_running not yet due (no retained or
+        // snapshot revoke of its principal) waits on a host that read the
+        // old feed; the snapshot carries an interrupt_running of that
+        // principal so a new host holds it pending too.
+        g.snapshot_case(case(
+            "I26_pending_interrupt_dropped",
+            "a current manager's retained interrupt_running of a principal nothing revokes, dropped: a host that read the old feed holds it pending and interrupts at a later revoke, a new host never",
+            &["S1_cover", "M2_interrupt"],
+            &["A2_cover"],
+            g.inconsistent(1, "stop_lost", Some("M2_interrupt"), SVC, &[("effect", "interrupt".into())]),
+        )),
+        g.snapshot_case(case(
+            "N8_pending_interrupt_carried",
+            "the same interrupt_running carried unchanged: a new host holds it pending too",
+            &["S1_cover", "M2_interrupt"],
+            &["A2_cover", "M2_interrupt"],
+            consistent(),
+        )),
+        g.snapshot_case(case(
+            "I27_removed_manager_pending_interrupt_dropped",
+            "a removed manager's retained interrupt_running of a principal nothing revokes, dropped",
+            &["S1_cover", "M10_interrupt_by_removed_manager"],
+            &["A2_cover"],
+            g.inconsistent(1, "stop_not_resigned", Some("M10_interrupt_by_removed_manager"), SVC, &[("reason", "removed_manager".into()), ("effect", "interrupt".into())]),
+        )),
+        g.snapshot_case(case(
+            "N9_removed_manager_pending_interrupt_signed_again",
+            "the same, signed again by a current manager for A2: a new host holds it pending",
+            &["S1_cover", "M10_interrupt_by_removed_manager"],
+            &["A2_cover", "M11_interrupt_resigned_a2"],
+            consistent(),
+        )),
+        g.snapshot_case(case(
+            "I17_retained_interrupt_dropped",
+            "a retained interrupt_running whose revocation the snapshot puts in force through another revoke, dropped: a host that read the old feed applies it once revoked, a new host never",
+            &["S1_cover", "M2_interrupt"],
+            &["A2_cover", "M1_revoke"],
+            g.inconsistent(2, "stop_lost", Some("M2_interrupt"), SVC, &[("effect", "interrupt".into())]),
+        )),
+        g.snapshot_case(case(
+            "I18_revoke_under_a_retained_id",
+            "the Station's own revoke under S4_revoke's record_id with another body: not S4 carried as it is, so it names the candidate feed",
+            &["S1_cover", "S4_revoke"],
+            &["A2_cover", "S13_revoke_under_s4_id"],
+            g.inconsistent(1, "not_candidate_feed", Some("S13_revoke_under_s4_id"), SVC, &[]),
+        )),
+        g.snapshot_case(case(
+            "I19_native_stop_before_the_cover",
+            "a covered principal's first record is a current manager's revoke, not its cover",
+            &["S1_cover", "M1_revoke"],
+            &["M1_revoke", "A2_cover"],
+            g.inconsistent(0, "cover_not_first", Some("M1_revoke"), SVC, &[]),
+        )),
+        g.snapshot_case(case(
+            "I20_cover_retained_naming_the_candidate_feed",
+            "a retained cover carried as it is, though it names the candidate feed and is issued after the mark: a cover is always signed anew",
+            &["A2_cover"],
+            &["A2_cover"],
+            g.inconsistent(0, "not_signed_anew", Some("A2_cover"), SVC, &[]),
+        )),
+        g.snapshot_case(SnapshotCase {
+            marks: &[],
+            covered: &[],
+            ..case(
+                "I21_uncovered_cover_with_no_mark",
+                "a cover for a principal outside the covered set, with no mark given: uncovered_cover, checked before the mark",
+                &[],
+                &["A2_cover"],
+                g.inconsistent(0, "uncovered_cover", Some("A2_cover"), SVC, &[]),
+            )
+        }),
+        // When a stopped service stops needing a cover (Atem's reading,
+        // agreed with Astation, Astation #114 comments 7208700195 and
+        // 7209301522): a service the snapshot itself revokes (a revoke
+        // valid at the head it carries), or one the device list removed at
+        // the head, isn't currently covered. Its retained stops are carried
+        // and it gets no cover, hold or release; covering it anyway is
+        // harmless (rule 7). A held or revoked-only-in-the-Portal service
+        // nothing in the snapshot stops is still covered (I5's row).
+        // `covered` is the caller's input; `provisioned` (the P cases
+        // below) lets the checker find one dropped from it.
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            ..case(
+                "D1_revoked_outside_covered",
+                "a service the Station revoked (its own revoke with interrupt_running, after a Portal revoke), outside covered: the snapshot carries that retained revoke unchanged and no cover, hold or release (its retained hold isn't compared)",
+                &["S1_cover", "S2_hold", "S5_revoke_interrupt"],
+                &["S5_revoke_interrupt"],
+                consistent(),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            ..case(
+                "D2_revoked_by_a_manager_outside_covered",
+                "a service a current manager revoked with interrupt_running, outside covered: that native revoke carried unchanged, naming the old feed, and no cover",
+                &["S1_cover", "M7_revoke_interrupt"],
+                &["M7_revoke_interrupt"],
+                consistent(),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            ..case(
+                "D3_revoked_before_any_cover",
+                "a service a current manager revoked before any Station covered it: its revoke carried, never covered",
+                &["M1_revoke"],
+                &["M1_revoke"],
+                consistent(),
+            )
+        }),
+        g.snapshot_case(case(
+            "D4_revoked_and_covered_anyway",
+            "D1's revoked service kept in covered, its cover signed anew first: harmless after a revoke (rule 7), allowed, never required",
+            &["S1_cover", "S2_hold", "S5_revoke_interrupt"],
+            &["A2_cover", "S5_revoke_interrupt"],
+            consistent(),
+        )),
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            ..case(
+                "D5_revoked_with_a_hold_and_no_cover",
+                "D1's revoked service outside covered with a hold signed anew: a hold or release needs its principal's cover before it, so a stopped service gets none",
+                &["S1_cover", "S2_hold", "S5_revoke_interrupt"],
+                &["S5_revoke_interrupt", "A2_hold"],
+                g.inconsistent(1, "cover_not_first", Some("A2_hold"), SVC, &[]),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            ..case(
+                "D6_held_unrevoked_outside_covered",
+                "a held service nothing revokes or removed is still covered: left out of covered with its hold signed anew, the hold has no cover before it",
+                &["S1_cover", "S2_hold"],
+                &["A2_hold"],
+                g.inconsistent(0, "cover_not_first", Some("A2_hold"), SVC, &[]),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            chain: E7_REMOVED,
+            covered: &[],
+            ..case(
+                "D7_removed_unrevoked_outside_covered",
+                "a service the device list removed (E7), never revoked, outside covered: no cover, and its retained stops still carried (a current manager's interrupt_running, which a new host holds pending as one that read the old feed does)",
+                &["S1_cover", "M2_interrupt"],
+                &["M2_interrupt"],
+                consistent(),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            ..case(
+                "D8_manager_copy_outside_covered",
+                "a removed manager's retained revoke, its current manager's copy (the same body, a new record_id, naming the original's old feed) in the snapshot, the principal outside covered: the copy keeps each of its effects and the snapshot needs no cover",
+                &["S1_cover", "M3_revoke_by_removed_manager"],
+                &["M4_revoke_resigned"],
+                consistent(),
+            )
+        }),
+        // `provisioned` and `coverage_dropped` (agreed with Astation, and
+        // requested, Astation #114 comment 7208700195): a service the
+        // Station provisioned at its origin and hasn't handed over stops
+        // needing a cover only at a revoke of it the snapshot carries
+        // (valid at the head, the same principal), or its removal at the
+        // head. Its position, after a covered principal's missing cover and
+        // before the retained stops' effects, is Atem's choice.
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            provisioned: &[SVC],
+            ..case(
+                "P1_provisioned_stopped_by_a_carried_copy",
+                "D8 with svc-discord provisioned: the current manager's copy of the removed manager's revoke, carried, ends its coverage (no coverage_dropped)",
+                &["S1_cover", "M3_revoke_by_removed_manager"],
+                &["M4_revoke_resigned"],
+                consistent(),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            provisioned: &[SVC],
+            ..case(
+                "P2_provisioned_stopped_by_a_candidate_feed_copy",
+                "the same with the copy signed for the candidate feed (M8's form)",
+                &["S1_cover", "M3_revoke_by_removed_manager"],
+                &["M8_revoke_resigned_a2"],
+                consistent(),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            provisioned: &[SVC],
+            ..case(
+                "P3_provisioned_revoked_but_its_interrupt_dropped",
+                "svc-discord provisioned and revoked (a current manager's revoke carried), its retained interrupt_running in force dropped: coverage ends with the carried revoke, the existing refusal fires (stop_lost, the interrupt)",
+                &["S1_cover", "M1_revoke", "M2_interrupt"],
+                &["M1_revoke"],
+                g.inconsistent(1, "stop_lost", Some("M2_interrupt"), SVC, &[("effect", "interrupt".into())]),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            provisioned: &[SVC, "service:svc-other"],
+            ..case(
+                "P4_unenrolled_principal",
+                "svc-discord and svc-other provisioned, svc-other not in the list at the head (on L), svc-discord's revoke carried: a provisioned service the list doesn't hold is neither covered nor removed, and nothing in the snapshot can stop it, so coverage_dropped (fail closed; Atem's reading, for Astation's agreement: leave a service out of provisioned until its add is in the list)",
+                &["S1_cover", "M1_revoke"],
+                &["M1_revoke"],
+                g.inconsistent(1, "coverage_dropped", None, "service:svc-other", &[]),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            provisioned: &[SVC],
+            ..case(
+                "P5_another_key_of_the_principal",
+                "svc-discord provisioned, the snapshot's revoke naming another key of it: a principal has one key in the device list's history, so a stop of another key never verifies at the head, and it is refused before coverage is judged",
+                &["S1_cover"],
+                &["M12_revoke_another_key"],
+                g.inconsistent(0, "invalid_record", Some("M12_revoke_another_key"), SVC, &[("reason", "key_mismatch".into())]),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            provisioned: &[SVC],
+            ..case(
+                "P6_portal_only_revoke",
+                "svc-discord provisioned, revoked only in the Portal: no revoke the snapshot can carry, so it is still covered, and leaving it out of covered is coverage_dropped",
+                &["S1_cover"],
+                &[],
+                g.inconsistent(0, "coverage_dropped", None, SVC, &[]),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            provisioned: &[],
+            ..case(
+                "P7_portal_only_revoke_nothing_provisioned",
+                "P6 with nothing provisioned: no coverage_dropped check, today's verdict (consistent)",
+                &["S1_cover"],
+                &[],
+                consistent(),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            chain: E7_REMOVED,
+            covered: &[],
+            provisioned: &[SVC],
+            ..case(
+                "P8_provisioned_removed_at_the_head",
+                "D7 with svc-discord provisioned: removed from the device list at the head (E7), it needs no cover and no revoke (no coverage_dropped)",
+                &["S1_cover", "M2_interrupt"],
+                &["M2_interrupt"],
+                consistent(),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            provisioned: &[SVC],
+            ..case(
+                "P9_provisioned_and_covered",
+                "N1 with svc-discord provisioned and covered, its cover first: a covered principal needs nothing more",
+                &["S1_cover", "M1_revoke"],
+                &["A2_cover", "M1_revoke"],
+                consistent(),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            provisioned: &[SVC, "service:svc-other"],
+            ..case(
+                "P10_missing_cover_first",
+                "svc-discord covered with no cover and svc-other provisioned but not covered: a covered principal's missing cover is reported first, then coverage_dropped",
+                &["S1_cover"],
+                &[],
+                g.inconsistent(0, "cover_not_first", None, SVC, &[]),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            covered: &[],
+            provisioned: &["service:svc-other"],
+            ..case(
+                "P11_dropped_before_a_lost_stop",
+                "svc-other provisioned (not in the list on L, P4's reading) and not covered, svc-discord's retained revoke with interrupt_running dropped: coverage_dropped comes before the retained stops' effects",
+                &["S1_cover", "M7_revoke_interrupt"],
+                &[],
+                g.inconsistent(0, "coverage_dropped", None, "service:svc-other", &[]),
+            )
+        }),
+        // Two enrolled services (svc-other added by SO7_add_svc_other): a
+        // stop of one never clears its neighbour's coverage.
+        g.snapshot_case(SnapshotCase {
+            chain: SO7,
+            covered: &[],
+            provisioned: &[SVC, SVC_OTHER],
+            ..case(
+                "P12_two_principals_one_revoked",
+                "svc-discord and svc-other provisioned and enrolled (SO7), only svc-discord's revoke carried: svc-other's coverage isn't cleared",
+                &["S1_cover", "SO1_cover", "M1_revoke"],
+                &["M1_revoke"],
+                g.inconsistent(1, "coverage_dropped", None, SVC_OTHER, &[]),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            chain: SO7,
+            covered: &[],
+            provisioned: &[SVC, SVC_OTHER],
+            ..case(
+                "P13_two_principals_the_other_revoked",
+                "the same, only svc-other's own revoke carried unchanged: svc-discord's coverage isn't cleared",
+                &["S1_cover", "SO1_cover", "SO2_revoke"],
+                &["SO2_revoke"],
+                g.inconsistent(1, "coverage_dropped", None, SVC, &[]),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            chain: SO7,
+            covered: &[],
+            provisioned: &[SVC, SVC_OTHER],
+            ..case(
+                "P14_two_principals_both_revoked",
+                "both revokes carried: each one's coverage ends with its own revoke",
+                &["S1_cover", "SO1_cover", "M1_revoke", "SO2_revoke"],
+                &["M1_revoke", "SO2_revoke"],
+                consistent(),
+            )
+        }),
+        g.snapshot_case(SnapshotCase {
+            chain: SO7,
+            marks: &[(SVC, mark), (SVC_OTHER, mark)],
+            covered: &[SVC_OTHER],
+            provisioned: &[SVC, SVC_OTHER],
+            ..case(
+                "P15_one_covered_the_other_revoked",
+                "svc-other covered, its cover signed anew first for A2 above its mark, and svc-discord revoked: each provisioned service covered or stopped",
+                &["S1_cover", "SO1_cover", "M1_revoke"],
+                &["SO3_cover_a2", "M1_revoke"],
+                consistent(),
+            )
+        }),
     ];
 
     let svc_key = book.signer_public("svc-discord");
@@ -6426,9 +7615,10 @@ fn control_vectors(book: &Book) -> Value {
         "name": "r9-vectors-host-work-control",
         "kind": "vectors",
         "requires": "r9",
-        "note": "Control records (delegated host-work I.5.3 to I.5.5, II.3.1; host-work-v1 §11.1; planned: host.senders, not advertised). Wire {\"body\":{…},\"sig\"}; signing input enc([\"atem-host-work-control-v1\", jcs(body)]) (R9.1). The device list is r9-vectors-membership-log's log L followed by `chain` (labels of its others); signers' keys are r9-vectors-keys' (`signed_with`). A service record's principal_key is the r9_svc of the principal's auth_key (SHA-256 of its raw bytes, decision 8), written beside it. `checks`: verify_control's verdict on each chain (valid with the verified signer and, for the principal's own key, the seq that enrolled it; pending or refused with its reason); `parse_error`: the record's parse refuses it (in a feed, refused per record and kept as evidence; over a channel the whole control_records message is invalid_request). `sequences`: ControlState::apply on one host, step by step (the record, the list of the transaction, its feed position or none over a channel, host-work's applied device-list seq) with the record's result, each effect's result, the host's actions and whether the record is kept as evidence; each step applies to the state the step before it left; `state` is ControlState::to_json after the last step (v2: one part per principal, `principals`; each part names its device list, account_id and genesis_hash, and its `records` are the [record_id, digest, issued_at] triples that counted, oldest first; `order` holds one feed per Station origin). A step's position is {origin, feed_id, feed_seq}: a record counts as read at its own feed's position only when origin and feed_id are its body's. Record ids are UUID v4 numbered by record (the X* records and V6_conflicting_id reuse another record's id on purpose). Atem's proposals, for Astation's and Auth/Portal's agreement: covers are ordered by (issued_at, record_id); a hold applies from any feed, a release only from the covering feed after its cover and after that feed's last hold or release; record ids are per principal, and another body under an id the same principal's record counted with is evidence (a stop still applies, a cover or release is refused). Each step's `standing` is ControlState::standing of its record's principal after it (held, interrupted, and revoked and coverage {origin, feed_id} when there are). Its `expect.why` is Applied::why's code (host-work-v1 §11.1: the verifier's pending or refusal reason, or list_frozen, not_revoked, revoke_not_applied, order, after_revoke, collision, not_newer, possible_replay, not_after_hold), present exactly when the record is pending or refused or kept as evidence. A sequence with `initial` starts from that state (ControlState::to_json) instead of a new one: its records of svc-discord that aren't the file's are the record `fill`'s body under those record ids (each signed by svc-discord's key and counted, at no position), so svc-discord's records start full. A principal keeps at most 256 counted record ids (MAX_RECORD_IDS): the next evicts the oldest, never the revocation's record nor the coverage's cover, and raises the part's `evicted_floor` to the newest issued_at evicted; a cover or release of a principal not revoked, under an id not counted and issued no later than the floor, is refused as a possible replay and kept as evidence; a hold, revoke or interrupt never is (decision 19, rulings T4a and T4d, agreed with Astation on 2026-11-13, #120 comment 6848326392). A service's part keeps `hold_issued_at`, the newest issued_at of every hold verified while it wasn't revoked (one that held or found it held, read out of order, from another feed, at no position or under a counted id), never lowered or cleared; a release taken in feed order while held lifts the hold only when issued strictly after it, else it is refused with why not_after_hold (no evidence) and takes no position in the feed's order (O1, requested in Astation's review of PR 2, #120 comment 6848326392; for Astation's sign-off). Each effect pending or refused in `expect` carries the step's why (O5, for Astation's sign-off).",
+        "note": "Control records (delegated host-work I.5.3 to I.5.5, II.3.1; host-work-v1 §11.1; planned: host.senders, not advertised). Wire {\"body\":{…},\"sig\"}; signing input enc([\"atem-host-work-control-v1\", jcs(body)]) (R9.1). The device list is r9-vectors-membership-log's log L followed by `chain` (labels of its others, or of this file's own `entries`: SO7_add_svc_other, dev-mac's add of svc-other, a second service, on E6); signers' keys are r9-vectors-keys' (`signed_with`). A service record's principal_key is the r9_svc of the principal's auth_key (SHA-256 of its raw bytes, decision 8), written beside it. `checks`: verify_control's verdict on each chain (valid with the verified signer and, for the principal's own key, the seq that enrolled it; pending or refused with its reason); `parse_error`: the record's parse refuses it (in a feed, refused per record and kept as evidence; over a channel the whole control_records message is invalid_request). `sequences`: ControlState::apply on one host, step by step (the record, the list of the transaction, its feed position or none over a channel, host-work's applied device-list seq) with the record's result, each effect's result, the host's actions and whether the record is kept as evidence; each step applies to the state the step before it left; `state` is ControlState::to_json after the last step (v2: one part per principal, `principals`; each part names its device list, account_id and genesis_hash, and its `records` are the [record_id, digest, issued_at] triples that counted, oldest first; `order` holds one feed per Station origin). A step's position is {origin, feed_id, feed_seq}: a record counts as read at its own feed's position only when origin and feed_id are its body's. Record ids are UUID v4 numbered by record (the X* records, V6_conflicting_id and S13_revoke_under_s4_id reuse another record's id on purpose). Atem's proposals, for Astation's and Auth/Portal's agreement: covers are ordered by (issued_at, record_id); a hold applies from any feed, a release only from the covering feed after its cover and after that feed's last hold or release; record ids are per principal, and another body under an id the same principal's record counted with is evidence (a stop still applies, a cover or release is refused). Each step's `standing` is ControlState::standing of its record's principal after it (held, interrupted, and revoked and coverage {origin, feed_id} when there are). Its `expect.why` is Applied::why's code (host-work-v1 §11.1: the verifier's pending or refusal reason, or list_frozen, not_revoked, revoke_not_applied, order, after_revoke, collision, not_newer, possible_replay, not_after_hold), present exactly when the record is pending or refused or kept as evidence. A sequence with `initial` starts from that state (ControlState::to_json) instead of a new one: its records of svc-discord that aren't the file's are the record `fill`'s body under those record ids (each signed by svc-discord's key and counted, at no position), so svc-discord's records start full. A principal keeps at most 256 counted record ids (MAX_RECORD_IDS): the next evicts the oldest, never the revocation's record nor the coverage's cover, and raises the part's `evicted_floor` to the newest issued_at evicted; a cover or release of a principal not revoked, under an id not counted and issued no later than the floor, is refused as a possible replay and kept as evidence; a hold, revoke or interrupt never is (decision 19, rulings T4a and T4d, agreed with Astation on 2026-11-13, #120 comment 6848326392). A service's part keeps `hold_issued_at`, the newest issued_at of every hold verified while it wasn't revoked (one that held or found it held, read out of order, from another feed, at no position or under a counted id), never lowered or cleared; a release taken in feed order while held lifts the hold only when issued strictly after it, else it is refused with why not_after_hold (no evidence) and takes no position in the feed's order (O1, requested in Astation's review of PR 2, #120 comment 6848326392; for Astation's sign-off). Each effect pending or refused in `expect` carries the step's why (O5, for Astation's sign-off). `snapshots` (Astation #114, items 2 and 6, agreed 2026-11-22): check_snapshot_consistency on station-dev's replacement feed (`candidate_feed_id`, stations.A2) against what the restored Station retained, on L + `chain`: `retained` (record labels, in its feed's order), `snapshot` (in publication order), `origin`, `marks` (each service principal's mark, ms: a record its own key signs is issued after it) `covered` (the services the Station currently covers at the cut, the caller's input: the D cases are Atem's reading of when that ends, agreed with Astation (Astation #114 comments 7208700195 and 7209301522): a service the snapshot itself revokes, by a revoke valid at the head it carries, or one the device list removed at the head, isn't covered, and the snapshot carries its retained stops and no cover, hold or release, covering it anyway being harmless; every other service the Station provisioned there, held or not, revoked in the Portal or not, is) and `provisioned` (the services the Station provisioned at its origin and hasn't handed over, the caller's input, requested by Astation, Astation #114 comment 7208700195; empty: no coverage_dropped check; the P cases; a provisioned service the list doesn't hold at the head is neither covered nor removed, so coverage_dropped fires for it, fail closed: leave a service out of provisioned until its add is in the list, Atem's reading, for Astation's agreement); `expect` is {consistent: true} or the first inconsistency {consistent: false, index, code, principal, record_id?, reason?, effect?, revoke_seq?}: first invalid_retained (a retained record that doesn't verify at the head, but a removed manager's stop: reason verify_control's code, index its position in retained), then record by record, invalid_record (reason: verify_control's code), wrong_origin, not_signed_anew (a cover, hold or release whose signed object is a retained record's), not_candidate_feed, cover_not_first, uncovered_cover, not_above_mark; then, at index the snapshot's length, cover_not_first for a covered principal with no cover, coverage_dropped for a provisioned principal (in sorted order) that is neither in covered, nor revoked by a revoke of that principal the snapshot carries (valid at the head, as every snapshot record is by then), nor removed from the device list at the head (a Portal-only revoke, an expiry, an absent key or a missing reservation never clears coverage; its place in the order is Atem's choice), and each effect of each retained revoke or interrupt_running, in the retained order, that the snapshot alone doesn't keep on a fresh state (a revocation or a due interrupt in force; an interrupt not yet due, of a principal nothing revokes, an interrupt_running of that principal in the snapshot, which a new host holds pending): stop_lost when that retained stop is valid at the head, stop_not_resigned (reason removed_manager) when a removed manager signed it, with record_id that stop, effect `revocation` or `interrupt` and a host principal's revoke_seq. A retained revoke or interrupt_running carried unchanged (its signed object, body and sig, a retained record's) may name any feed of the origin and needs no mark, whoever signed it (Atem's reading of host-work-v1 §11.1 \"Resets\": a current manager's, agreed with Astation, #114 comment 7082464868, item 2; the service's own key's, agreed with Astation (Astation #114 comment 7089435073)); a cover, hold or release is always signed anew, and a record newly signed with the service's own key names the candidate feed and is issued after the mark. Consistency with what is retained only, never the completeness of a history or a clock. `in_force`: the stops each host state has in force (each principal's `revoked` and `interrupted`, only those with one) after the retained records (at no position), after the snapshot alone on a fresh state (a host that never read the old feed) and after the snapshot over the retained state (a host that did), at the list's head, a pending record applied once more after the rest.",
         "account_id": "acct-test-1",
         "genesis_hash": genesis_hash().to_hex(),
+        "entries": g.entries,
         "stations": {
             "A": {"origin": FEED_A.0, "feed_id": FEED_A.1},
             "A2": {"origin": FEED_A2.0, "feed_id": FEED_A2.1},
@@ -6443,6 +7633,7 @@ fn control_vectors(book: &Book) -> Value {
         },
         "records": g.records,
         "sequences": sequences,
+        "snapshots": snapshots,
     })
 }
 
@@ -6515,8 +7706,15 @@ fn host_work_control() {
     let book = Book::load();
     let made = control_vectors(&book);
     let mlog = load("r9-vectors-membership-log");
-    let ctx = Context::new(&mlog["log"], &mlog["others"], genesis_hash());
-    for field in ["account_id", "genesis_hash", "stations", "services"] {
+    let ctx = Context::new(&mlog["log"], &mlog["others"], genesis_hash())
+        .with_entries(&run.file["entries"]);
+    for field in [
+        "account_id",
+        "genesis_hash",
+        "entries",
+        "stations",
+        "services",
+    ] {
         assert_eq!(run.get(field), made[field], "{field}");
     }
     assert_eq!(made["note"], run.file["note"]);
@@ -6533,6 +7731,16 @@ fn host_work_control() {
         "E5 enrolled svc-discord's key"
     );
     run.pass("services: svc-discord's r9_svc is its E5 auth_key's service_key_fingerprint");
+    let other_key = book.signer_public("svc-other");
+    assert_eq!(
+        ctx.chain(&["SO7_add_svc_other"])
+            .member("svc-other")
+            .unwrap()
+            .member
+            .auth_key,
+        other_key,
+        "SO7 enrolled svc-other's key"
+    );
 
     // ---- records
     let records = run.get("records");
@@ -6578,9 +7786,15 @@ fn host_work_control() {
             "{label}: signed with {}",
             s(v, "signed_with")
         );
-        // A service record's principal_key beside its key's r9Svc.
-        if rec.principal().name() == SVC {
-            let r9_svc = principal_key_of(&svc_key).unwrap();
+        // A service record's principal_key beside its key's r9Svc:
+        // svc-discord's (E5) or svc-other's (SO7).
+        let key_of = match rec.principal().name().as_str() {
+            SVC => Some(&svc_key),
+            SVC_OTHER => Some(&other_key),
+            _ => None,
+        };
+        if let Some(key) = key_of {
+            let r9_svc = principal_key_of(key).unwrap();
             assert_eq!(s(v, "r9_svc"), r9_svc.to_hex(), "{label}");
             let mismatch = v["checks"][0]["reason"] == "key_mismatch";
             assert_eq!(rec.principal_key() == Some(r9_svc), !mismatch, "{label}");
@@ -6728,8 +7942,219 @@ fn host_work_control() {
             "{label}: every step's results, standing and touched, the state, its round trip and its parts"
         ));
     }
-    assert_eq!(evicting, 3, "the three eviction sequences");
+    assert_eq!(evicting, 4, "the four eviction sequences");
+
+    // ---- the snapshot checker (Astation #114, items 2 and 6)
+    let snapshots = run.get("snapshots");
+    assert_eq!(
+        snapshots, made["snapshots"],
+        "snapshots: as control_vectors makes them"
+    );
+    let mut answers = BTreeSet::new();
+    for case in snapshots.as_array().unwrap() {
+        let label = s(case, "label");
+        let list = ctx.chain(&chain_labels(case));
+        let records = |key: &str| -> Vec<ControlRecord> {
+            case[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| by_label[l.as_str().unwrap()].clone())
+                .collect()
+        };
+        let (retained, snapshot) = (records("retained"), records("snapshot"));
+        let marks: BTreeMap<String, u64> = case["marks"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(p, mark)| (p.clone(), mark.as_u64().unwrap()))
+            .collect();
+        let principals = |key: &str| -> BTreeSet<String> {
+            case[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p.as_str().unwrap().to_owned())
+                .collect()
+        };
+        let (covered, provisioned) = (principals("covered"), principals("provisioned"));
+        let input = SnapshotInput {
+            list: &list,
+            origin: s(case, "origin"),
+            candidate_feed_id: s(case, "candidate_feed_id"),
+            retained: &retained,
+            snapshot: &snapshot,
+            marks: &marks,
+            covered: &covered,
+            provisioned: &provisioned,
+        };
+        let answer = check_snapshot_consistency(&input).unwrap();
+        assert_eq!(consistency_json(&answer), case["expect"], "{label}");
+        answers.insert(match &answer {
+            SnapshotConsistency::Consistent => "consistent",
+            SnapshotConsistency::Inconsistent(i) => i.code.code(),
+        });
+        // What each host has in force: the retained state, the snapshot
+        // alone, the snapshot over the retained state.
+        assert_eq!(
+            stops_in_force(
+                &list,
+                &retained,
+                &snapshot,
+                s(case, "origin"),
+                s(case, "candidate_feed_id")
+            ),
+            case["in_force"],
+            "{label}: in force"
+        );
+        // A host that read the old feed keeps every stop it had.
+        for (p, stops) in case["in_force"]["retained"].as_object().unwrap() {
+            assert_eq!(
+                case["in_force"]["snapshot_over_retained"][p], *stops,
+                "{label}: {p} keeps its stops"
+            );
+        }
+        run.pass(format!("{label}: {}", case["expect"]));
+    }
+    let want: BTreeSet<&str> = InconsistencyCode::ALL
+        .iter()
+        .map(|c| c.code())
+        .chain(["consistent"])
+        .collect();
+    assert_eq!(
+        answers, want,
+        "every inconsistency code and a consistent case"
+    );
+    run.pass("snapshots: every inconsistency code, and consistent cases");
     run.finish();
+}
+
+/// The snapshot checker refuses input outside its grammar, before
+/// anything is checked: an origin not in `normalize_relay`'s form, a
+/// candidate feed that isn't a UUID v4, a mark or covered principal that
+/// isn't a service's, canonical, a mark above 2^53 − 1, and a frozen device
+/// list (it verifies nothing new, R9.4, so nothing could be compared).
+#[test]
+fn snapshot_consistency_refuses_input_outside_its_grammar() {
+    let book = Book::load();
+    let mlog = load("r9-vectors-membership-log");
+    let ctx = Context::new(&mlog["log"], &mlog["others"], genesis_hash());
+    let l = ctx.chain(&[]);
+    let control = load("r9-vectors-host-work-control");
+    let record = |label: &str| {
+        let v = control["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["label"] == label)
+            .unwrap();
+        ControlRecord::parse(v["record"].to_string().as_bytes()).unwrap()
+    };
+    let snapshot = vec![record("A2_cover")];
+    let marks = BTreeMap::from([(SVC.to_owned(), control_issued(13))]);
+    let covered = BTreeSet::from([SVC.to_owned()]);
+    let provisioned = BTreeSet::from([SVC.to_owned()]);
+    let input = SnapshotInput {
+        list: &l,
+        origin: FEED_A.0,
+        candidate_feed_id: FEED_A2.1,
+        retained: &[],
+        snapshot: &snapshot,
+        marks: &marks,
+        covered: &covered,
+        provisioned: &provisioned,
+    };
+    assert_eq!(
+        check_snapshot_consistency(&input).unwrap(),
+        SnapshotConsistency::Consistent
+    );
+    let refused = |input: SnapshotInput, what: &str| {
+        let e = check_snapshot_consistency(&input).unwrap_err();
+        assert!(
+            matches!(e, Error::Malformed(w) if w == what),
+            "{what}: {e:?}"
+        );
+    };
+    for origin in [
+        "https://Station-dev.agora.build",
+        "https://station-dev.agora.build/",
+        "station-dev.agora.build",
+        "",
+    ] {
+        refused(SnapshotInput { origin, ..input }, "snapshot origin");
+    }
+    for candidate_feed_id in [
+        "9A8B7C6D-5E4F-4A3B-8C2D-1E0F9A8B7C6D",
+        "9a8b7c6d-5e4f-1a3b-8c2d-1e0f9a8b7c6d",
+        "feed-a2",
+        "",
+    ] {
+        refused(
+            SnapshotInput {
+                candidate_feed_id,
+                ..input
+            },
+            "snapshot candidate_feed_id",
+        );
+    }
+    for (principal, mark) in [
+        ("host:host-a", 1),
+        ("member:dev-mac", 1),
+        ("svc-discord", 1),
+        ("service:", 1),
+        (SVC, (1 << 53) - 1 + 1),
+    ] {
+        let marks = BTreeMap::from([(principal.to_owned(), mark)]);
+        refused(
+            SnapshotInput {
+                marks: &marks,
+                ..input
+            },
+            "snapshot marks",
+        );
+    }
+    for principal in ["host:host-a", "member:dev-mac", "svc-discord"] {
+        let covered = BTreeSet::from([principal.to_owned()]);
+        refused(
+            SnapshotInput {
+                covered: &covered,
+                ..input
+            },
+            "snapshot covered",
+        );
+        let provisioned = BTreeSet::from([principal.to_owned()]);
+        refused(
+            SnapshotInput {
+                provisioned: &provisioned,
+                ..input
+            },
+            "snapshot provisioned",
+        );
+    }
+    // A frozen list: a current manager's entry beside E6, at its seq.
+    let sibling = draft_on(
+        "acct-test-1",
+        &genesis_hash(),
+        6,
+        &ctx.hash("E5"),
+        "dev-mac",
+        ctx.now.wall_ms,
+        &Action::Remove {
+            device_id: "svc-discord".into(),
+        },
+    );
+    let sibling = sign_entry(&book.provider, &book.signer("dev-mac"), sibling).unwrap();
+    let frozen = l
+        .evaluate_objects(&[sibling.object().clone()], &ctx.now)
+        .next;
+    assert!(frozen.frozen().is_some());
+    refused(
+        SnapshotInput {
+            list: &frozen,
+            ..input
+        },
+        "snapshot device list frozen",
+    );
 }
 
 /// Writes `r9-vectors-host-work-control` from `control_vectors`.
@@ -6759,10 +8184,11 @@ fn write_control_vectors() {
 
 const WIRE_ID: &str = "c1c2c3c4-0000-4000-8000-000000000001";
 const WIRE_RE: &str = "c1c2c3c4-0000-4000-8000-000000000002";
+const WIRE_REQUEST: &str = "c1c2c3c4-0000-4000-8000-000000000003";
 
 fn delegated_wire_vectors(book: &Book) -> Value {
     use atem_client::membership::{host_enc_sig_input, sign_host_enc_key};
-    use atem_client::session::r9::{HostEncKey, host_enc_key_get};
+    use atem_client::session::r9::{HostEncKey, host_enc_key_get, host_enc_key_new};
     use atem_client::session::wire::{
         Envelope, Op, Receipt, ReceiptKind, ReceiptState, SessionMessage, Target,
     };
@@ -6837,6 +8263,7 @@ fn delegated_wire_vectors(book: &Book) -> Value {
         host_trust_gen: 1,
         enc_key: PublicKey::new(Alg::X25519, &enc_pub).unwrap(),
         enc_sig: enc_sig.clone(),
+        request_id: None,
     }
     .to_json();
     let edit = |f: &dyn Fn(&mut Value)| {
@@ -6888,9 +8315,163 @@ fn delegated_wire_vectors(book: &Book) -> Value {
             "host_enc_key_sig_base64url",
             edit(&|m| m["data"]["enc_sig"] = json!("not base64url!")),
         ),
+        (
+            "host_enc_key_get_answer_has_no_state",
+            edit(&|m| m["data"]["state"] = json!("pending")),
+        ),
     ] {
         keys.push(case(name, false, m));
     }
+
+    // host_enc_key_new (the routine rotation, agreed with Astation on
+    // 2026-11-23, #120 comment 7089435308): exactly v, op, a UUID v4 id and
+    // a UUID v4 request_id.
+    let new = host_enc_key_new(WIRE_ID, WIRE_REQUEST);
+    let edit = |f: &dyn Fn(&mut Value)| {
+        let mut m = new.clone();
+        f(&mut m);
+        m
+    };
+    let mut news = vec![case("host_enc_key_new", true, new.clone())];
+    for (name, m) in [
+        (
+            "host_enc_key_new_unknown_field",
+            edit(&|m| m["data"]["extra"] = json!(1)),
+        ),
+        (
+            "host_enc_key_new_version",
+            edit(&|m| m["data"]["v"] = json!(2)),
+        ),
+        (
+            "host_enc_key_new_id_is_uuid_v4",
+            edit(&|m| m["data"]["id"] = json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")),
+        ),
+        (
+            "host_enc_key_new_request_id_is_uuid_v4",
+            edit(&|m| m["data"]["request_id"] = json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")),
+        ),
+        (
+            "host_enc_key_new_request_id_not_null",
+            edit(&|m| m["data"]["request_id"] = Value::Null),
+        ),
+        (
+            "host_enc_key_new_needs_a_request_id",
+            edit(&|m| {
+                m["data"].as_object_mut().unwrap().remove("request_id");
+            }),
+        ),
+        (
+            "host_enc_key_new_needs_an_id",
+            edit(&|m| {
+                m["data"].as_object_mut().unwrap().remove("id");
+            }),
+        ),
+        (
+            "host_enc_key_new_is_a_session_message",
+            edit(&|m| m["type"] = json!("terminal")),
+        ),
+    ] {
+        news.push(case(name, false, m));
+    }
+    news.push(json!({
+        "name": "host_enc_key_new_duplicate_key",
+        "valid": false,
+        "raw": format!(r#"{{"type":"session","data":{{"v":1,"op":"host_enc_key_new","id":"{WIRE_ID}","request_id":"{WIRE_REQUEST}","request_id":"{WIRE_RE}"}}}}"#),
+    }));
+
+    // Its answer: a pending key, host-a's second key of log L ("host-a
+    // host_enc_key 2", the one EK7_set rotates to), bound by host-a's
+    // host_key, with the request's request_id and `state: "pending"`.
+    let pending_key = book.public("host-a-enc-2/enc");
+    let pending_pub = *pending_key.as_32().unwrap();
+    let pending_sig = sign_host_enc_key(
+        &book.provider,
+        &book.signer("host-a"),
+        log.account_id(),
+        &genesis,
+        "host-a",
+        1,
+        &pending_pub,
+    )
+    .unwrap();
+    let pending_answer = |id: &str, re: &str, request_id: &str| HostEncKey {
+        id: id.into(),
+        re: re.into(),
+        host_id: "host-a".into(),
+        host_trust_gen: 1,
+        enc_key: pending_key.clone(),
+        enc_sig: pending_sig.clone(),
+        request_id: Some(request_id.into()),
+    };
+    let pending = pending_answer(WIRE_RE, WIRE_ID, WIRE_REQUEST).to_json();
+    let edit = |f: &dyn Fn(&mut Value)| {
+        let mut m = pending.clone();
+        f(&mut m);
+        m
+    };
+    let mut pendings = vec![case("host_enc_key_pending", true, pending.clone())];
+    for (name, m) in [
+        (
+            "host_enc_key_pending_needs_state",
+            edit(&|m| {
+                m["data"].as_object_mut().unwrap().remove("state");
+            }),
+        ),
+        (
+            "host_enc_key_pending_needs_request_id",
+            edit(&|m| {
+                m["data"].as_object_mut().unwrap().remove("request_id");
+            }),
+        ),
+        (
+            "host_enc_key_pending_state_is_pending",
+            edit(&|m| m["data"]["state"] = json!("current")),
+        ),
+        (
+            "host_enc_key_pending_state_not_null",
+            edit(&|m| m["data"]["state"] = Value::Null),
+        ),
+        (
+            "host_enc_key_pending_request_id_is_uuid_v4",
+            edit(&|m| m["data"]["request_id"] = json!("not-a-uuid")),
+        ),
+        (
+            "host_enc_key_pending_request_id_not_null",
+            edit(&|m| m["data"]["request_id"] = Value::Null),
+        ),
+        (
+            "host_enc_key_pending_unknown_field",
+            edit(&|m| m["data"]["extra"] = json!(1)),
+        ),
+    ] {
+        pendings.push(case(name, false, m));
+    }
+
+    // One pending key per generation: two managers' requests and a retry
+    // after a lost answer (the same request_id under a fresh id) get the
+    // same key, each answer echoing its own request's id and request_id.
+    let exchange = |name: &str, id: &str, request_id: &str, reply: &str| {
+        json!({
+            "name": name,
+            "request": host_enc_key_new(id, request_id),
+            "answer": pending_answer(reply, id, request_id).to_json(),
+        })
+    };
+    let exchanges = vec![
+        exchange("first_manager", WIRE_ID, WIRE_REQUEST, WIRE_RE),
+        exchange(
+            "first_manager_retry_after_a_lost_answer",
+            "c1c2c3c4-0000-4000-8000-000000000004",
+            WIRE_REQUEST,
+            "c1c2c3c4-0000-4000-8000-000000000005",
+        ),
+        exchange(
+            "second_manager",
+            "c1c2c3c4-0000-4000-8000-000000000006",
+            "c1c2c3c4-0000-4000-8000-000000000007",
+            "c1c2c3c4-0000-4000-8000-000000000008",
+        ),
+    ];
 
     // Receipts: provenance on a prompt receipt only, both or neither.
     let target = Target {
@@ -6946,6 +8527,17 @@ fn delegated_wire_vectors(book: &Book) -> Value {
         case("receipt_provenance_service", true, with("service:svc-1")),
         case("receipt_provenance_member", true, with("member:dev-phone")),
         case("receipt_provenance_host", true, with("host:host-b")),
+        // A host sender's selector task: its UUID v5 (host-work-v1 §11.5).
+        case(
+            "receipt_provenance_host_selector_task",
+            true,
+            receipt(
+                ReceiptKind::Prompt,
+                ReceiptState::Executing,
+                Some("80160896-4fcd-5e6e-adac-98bac5497321"),
+                Some("host:host-b"),
+            ),
+        ),
         case(
             "receipt_provenance_128_byte_id",
             true,
@@ -6976,6 +8568,17 @@ fn delegated_wire_vectors(book: &Book) -> Value {
         (
             "receipt_provenance_task_id_is_uuid_v4",
             edit(&|m| m["data"]["task_id"] = json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")),
+        ),
+        // A UUID v5 is a host sender's selector task only: a channel
+        // sender's (a member's here, a service's above) is refused.
+        (
+            "receipt_provenance_selector_task_of_a_member",
+            receipt(
+                ReceiptKind::Prompt,
+                ReceiptState::Executing,
+                Some("80160896-4fcd-5e6e-adac-98bac5497321"),
+                Some("member:dev-phone"),
+            ),
         ),
         (
             "receipt_provenance_sender_not_local",
@@ -7016,7 +8619,7 @@ fn delegated_wire_vectors(book: &Book) -> Value {
         "name": "r9-vectors-delegated-wire",
         "kind": "vectors",
         "requires": "r9",
-        "note": "Delegated host work's session-v1 shapes (R9.14, planned; not advertised): host_enc_key_get (exactly v, op and a UUID v4 id), its answer host_enc_key (exactly v, op, id, re, host_id, host_trust_gen, enc_key {alg: x25519, pub: 32 bytes}, enc_sig: 64 bytes), and receipts with provenance (task_id a UUID v4 and sender member:/service:/host: with a 1-128 byte id, both or neither, on a prompt receipt only; absent, never null) and without; and the r9 welcome's optional verifier (R9.2 \"How a verifier reports itself\", R9.8; Atem's proposal, for Astation's agreement): absent, or exactly version (an integer from 1 to 2^32 - 1) and actions (1-64 names, sorted by bytes, each once, each 1-32 bytes of [a-z0-9_] starting with a letter; a name the reader doesn't know is read, never refused); `verifier` is this release's own (version 2: R9.2's sixteen actions). Each case is valid or refused as a whole; a `raw` case is read as its exact text. The valid answer's enc_key and enc_sig are r9-vectors-membership-log's first host_enc_key pair: enc_sig verifies with host-a's host_key of log L over enc_sig_input_hex.",
+        "note": "Delegated host work's session-v1 shapes (R9.14, planned; not advertised): host_enc_key_get (exactly v, op and a UUID v4 id), its answer host_enc_key (exactly v, op, id, re, host_id, host_trust_gen, enc_key {alg: x25519, pub: 32 bytes}, enc_sig: 64 bytes), and receipts with provenance (task_id a UUID v4, or for a host: sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, for Astation's agreement), and sender member:/service:/host: with a 1-128 byte id, both or neither, on a prompt receipt only; absent, never null) and without; and the r9 welcome's optional verifier (R9.2 \"How a verifier reports itself\", R9.8; Atem's proposal, for Astation's agreement): absent, or exactly version (an integer from 1 to 2^32 - 1) and actions (1-64 names, sorted by bytes, each once, each 1-32 bytes of [a-z0-9_] starting with a letter; a name the reader doesn't know is read, never refused); `verifier` is this release's own (version 2: R9.2's sixteen actions). Each case is valid or refused as a whole; a `raw` case is read as its exact text. The valid answer's enc_key and enc_sig are r9-vectors-membership-log's first host_enc_key pair: enc_sig verifies with host-a's host_key of log L over enc_sig_input_hex. host_enc_key_new (the routine rotation, agreed with Astation on 2026-11-23, #120 comment 7089435308): exactly v, op, a UUID v4 id and a UUID v4 request_id; its answer (host_enc_key_pending) is a host_enc_key with that request's request_id and state \"pending\", both or neither (a get's answer has neither), its key log L's second host-a key (host_enc_key_pending_binding). host_enc_key_new_exchanges: one pending key per generation, so two managers' requests and a retry after a lost answer (the same request_id, a fresh id) get the same key, each answer echoing its own request's id (re) and request_id and answering no other.",
         "host_enc_key_binding": {
             "account_id": log.account_id(),
             "genesis_hash": genesis.to_hex(),
@@ -7026,6 +8629,12 @@ fn delegated_wire_vectors(book: &Book) -> Value {
         },
         "host_enc_key_get": gets,
         "host_enc_key": keys,
+        "host_enc_key_new": news,
+        "host_enc_key_pending_binding": {
+            "enc_sig_input_hex": hex(host_enc_sig_input(log.account_id(), &genesis, "host-a", 1, &pending_pub).as_bytes()),
+        },
+        "host_enc_key_pending": pendings,
+        "host_enc_key_new_exchanges": exchanges,
         "receipt": receipts,
         "verifier": atem_client::membership::VerifierInventory::ours().to_json(),
         "welcome": welcomes,
@@ -7239,7 +8848,9 @@ fn write_delegated_wire_vectors() {
 #[test]
 fn delegated_wire() {
     use atem_client::membership::{host_enc_sig_input, verify_host_enc_sig};
-    use atem_client::session::r9::{HostEncKeyGet, Incoming, host_enc_key_get};
+    use atem_client::session::r9::{
+        HostEncKey, HostEncKeyGet, HostEncKeyNew, Incoming, host_enc_key_get, host_enc_key_new,
+    };
     use atem_client::session::wire::{self as swire, Envelope};
     let mut run = Run::new("r9-vectors-delegated-wire");
     let book = Book::load();
@@ -7310,6 +8921,113 @@ fn delegated_wire() {
             } else {
                 "refused"
             }
+        ));
+    }
+    for case in run.get("host_enc_key_new").as_array().unwrap() {
+        let name = s(case, "name");
+        let read = HostEncKeyNew::decode(&bytes(case));
+        assert_eq!(read.is_ok(), case["valid"] == true, "{name}");
+        if let Ok(read) = read {
+            assert_eq!(
+                host_enc_key_new(&read.id, &read.request_id),
+                case["message"],
+                "{name}"
+            );
+            assert!(HostEncKeyGet::decode(&bytes(case)).is_err(), "{name}");
+        }
+        run.pass(format!(
+            "{name}: {}",
+            if case["valid"] == true {
+                "read"
+            } else {
+                "refused"
+            }
+        ));
+    }
+    let pending_binding = run.get("host_enc_key_pending_binding");
+    let pending_of = |answer: &HostEncKey, name: &str| {
+        let enc_pub = answer.enc_key.as_32().unwrap();
+        assert_eq!(
+            hex(host_enc_sig_input(
+                log.account_id(),
+                &log.genesis_hash(),
+                &answer.host_id,
+                answer.host_trust_gen,
+                enc_pub
+            )
+            .as_bytes()),
+            s(&pending_binding, "enc_sig_input_hex"),
+            "{name}"
+        );
+        verify_host_enc_sig(
+            &book.signer_public("host-a"),
+            log.account_id(),
+            &log.genesis_hash(),
+            &answer.host_id,
+            answer.host_trust_gen,
+            enc_pub,
+            &answer.enc_sig,
+        )
+        .unwrap();
+    };
+    for case in run.get("host_enc_key_pending").as_array().unwrap() {
+        let name = s(case, "name");
+        let read = match Incoming::parse(&bytes(case)) {
+            Ok(Incoming::HostEncKey(answer)) => Some(answer),
+            _ => None,
+        };
+        assert_eq!(read.is_some(), case["valid"] == true, "{name}");
+        if let Some(answer) = read {
+            assert_eq!(answer.to_json(), case["message"], "{name}");
+            assert!(answer.request_id.is_some(), "{name}");
+            pending_of(&answer, name);
+            assert!(answer.action(false, 1).is_ok(), "{name}: drafts the entry");
+        }
+        run.pass(format!(
+            "{name}: {}",
+            if case["valid"] == true {
+                "read, binding verified"
+            } else {
+                "refused"
+            }
+        ));
+    }
+    let exchanges = run.get("host_enc_key_new_exchanges");
+    let exchanges = exchanges.as_array().unwrap();
+    let read: Vec<(HostEncKeyNew, Box<HostEncKey>)> = exchanges
+        .iter()
+        .map(|x| {
+            let request = HostEncKeyNew::decode(x["request"].to_string().as_bytes()).unwrap();
+            let Ok(Incoming::HostEncKey(answer)) =
+                Incoming::parse(x["answer"].to_string().as_bytes())
+            else {
+                panic!("{}: an answer", s(x, "name"));
+            };
+            assert_eq!(answer.to_json(), x["answer"]);
+            pending_of(&answer, s(x, "name"));
+            (request, answer)
+        })
+        .collect();
+    for (i, (request, answer)) in read.iter().enumerate() {
+        let name = s(&exchanges[i], "name");
+        // The same pending key for every request.
+        assert_eq!(answer.enc_key, read[0].1.enc_key, "{name}");
+        assert_eq!(answer.enc_sig, read[0].1.enc_sig, "{name}");
+        // Each answer answers its own request, and none other.
+        for (j, (other, _)) in read.iter().enumerate() {
+            assert_eq!(
+                answer.answers_new(&other.id, &other.request_id, "host-a", 1),
+                i == j,
+                "{name} against {}",
+                s(&exchanges[j], "name")
+            );
+        }
+        assert!(
+            !answer.answers(&request.id, "host-a", 1),
+            "{name}: no get's answer"
+        );
+        run.pass(format!(
+            "{name}: the same pending key, its own request echoed"
         ));
     }
     for case in run.get("receipt").as_array().unwrap() {
@@ -10100,6 +11818,14 @@ fn mail_message(fields: &MailFields) -> atem_client::session::messages::Message 
     }
 }
 
+/// A `result` snapshot naming task `task`'s own reply (host-work-v1 §11.5):
+/// its id `result:<result_id>`, its text the reply's ids and digest.
+fn mail_naming(task: &str) -> atem_client::session::host_work::ContextSnapshot {
+    use atem_client::session::host_work::{ContextSnapshot, digest};
+    let reply = digest(b"Done: the client uses /v2/orders");
+    ContextSnapshot::naming_reply(task, Some(&reply))
+}
+
 /// A Memory snapshot of `text`.
 fn mail_snapshot(id: &str, text: String) -> atem_client::session::host_work::ContextSnapshot {
     use atem_client::session::host_work::{ContextKind, ContextSnapshot, digest};
@@ -10295,6 +12021,56 @@ fn host_envelope_vectors(book: &Book) -> Value {
         "a complete of the request's task with a result snapshot",
         f,
         MailPlain::Envelope(complete),
+        "host-b-enc-1",
+    );
+    // A complete naming the reply the sending host got back: a `result`
+    // snapshot whose id is the task's own `result:<result_id>` (Atem's
+    // reading, for Astation); one naming another task's reply is refused.
+    let f = ab(&g, "complete_names_reply");
+    let complete = EnvelopePlain::Complete {
+        task_id: task.clone(),
+        result: mail_naming(&task),
+    };
+    g.seal(
+        "complete_names_reply",
+        "a complete of the request's task naming the reply it got back: a result snapshot whose id is the task's own result:<result_id>",
+        f,
+        MailPlain::Envelope(complete),
+        "host-b-enc-1",
+    );
+    let f = ab(&g, "complete_names_another_reply");
+    let text = jcs(&serde_json::json!({
+        "kind": "complete",
+        "result": serde_json::to_value(mail_naming(&mail_id("another task"))).unwrap(),
+        "task_id": task,
+    }))
+    .unwrap();
+    g.seal_raw(
+        "complete_names_another_reply",
+        "a complete of the request's task whose result snapshot names another task's reply; no builder seals it",
+        MailKind::Envelope,
+        f,
+        text.as_bytes(),
+        "host-b-enc-1",
+    );
+    // A `result` snapshot carrying the reply's text, not its naming
+    // (review L2): refused too.
+    let f = ab(&g, "complete_copies_the_reply");
+    let mut copied = mail_naming(&task);
+    copied.text = "Done: the client uses /v2/orders".into();
+    copied.digest = atem_client::session::host_work::digest(copied.text.as_bytes());
+    let text = jcs(&serde_json::json!({
+        "kind": "complete",
+        "result": serde_json::to_value(&copied).unwrap(),
+        "task_id": task,
+    }))
+    .unwrap();
+    g.seal_raw(
+        "complete_copies_the_reply",
+        "a complete whose result snapshot has the task's reply id but copies the reply's text instead of naming it; no builder seals it",
+        MailKind::Envelope,
+        f,
+        text.as_bytes(),
         "host-b-enc-1",
     );
     let f = ab(&g, "request_max");
@@ -10612,7 +12388,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
         message_id: mail_id("request"),
         recipients: vec![RecipientReceipt {
             recipient_id: mail_id("request recipient"),
-            delivery: Delivery::Stored,
+            delivery: Delivery::Stored {},
         }],
     };
     let f = ba(&g, "status");
@@ -10717,7 +12493,30 @@ fn host_envelope_vectors(book: &Book) -> Value {
     // them, and two resolutions no builder seals.
     let resolved_text = r#"{"kind":"status","message_id":"3f1e2d4c-5b6a-4978-8a9b-0c1d2e3f4a5b","recipients":[{"delivery":{"state":"resolved","tasks":[{"detail":"waiting for a ready agent","receipt_id":"79404b10-9aa1-4764-b3a2-b76e12f0af8c","state":"queued","task_id":"80160896-4fcd-5e6e-adac-98bac5497321"}]},"recipient_id":"7c6b5a49-3827-4e16-9d05-f4e3d2c1b0a9"}]}"#;
     let no_match_text = r#"{"kind":"status","message_id":"3f1e2d4c-5b6a-4978-8a9b-0c1d2e3f4a5b","recipients":[{"delivery":{"state":"no_match"},"recipient_id":"7c6b5a49-3827-4e16-9d05-f4e3d2c1b0a9"}]}"#;
+    // A task its host sender completed with the reply named (host-work-v1
+    // §11.5): its `work.result` names the task's own reply; one naming
+    // another task's reply isn't a status (review L1).
+    let completed = |task: &str| {
+        let named = mail_naming(task);
+        resolved_text
+            .replace("waiting for a ready agent", "explicit correlated result published")
+            .replace(
+                r#""receipt_id":"79404b10-9aa1-4764-b3a2-b76e12f0af8c","#,
+                &format!(
+                    r#""receipt_id":"79404b10-9aa1-4764-b3a2-b76e12f0af8c","result":{{"digest":"{}","id":"{}","kind":"result","version":1}},"#,
+                    named.digest, named.id
+                ),
+            )
+            .replace(r#""state":"queued""#, r#""state":"completed""#)
+    };
+    let completed_text = completed("80160896-4fcd-5e6e-adac-98bac5497321");
+    let completed_other = completed(&mail_id("another task"));
     for (label, text, note) in [
+        (
+            "status_completed_names_reply",
+            completed_text.as_str(),
+            "host-b's status of a select task its sender completed naming the reply: the work result's reference is the task's own reply (kind result, id result:<result_id>)",
+        ),
         (
             "status_resolved",
             resolved_text,
@@ -10751,6 +12550,11 @@ fn host_envelope_vectors(book: &Book) -> Value {
             ),
             "a resolution whose task is named by the recipient's own UUID v4 id, not a selector task id; no builder seals it",
         ),
+        (
+            "status_completed_names_another_reply",
+            completed_other,
+            "a completed task whose work result's reference names another task's reply; no builder seals it",
+        ),
     ] {
         assert!(ResultPlain::parse(text.as_bytes()).is_err(), "{label}");
         let f = ba(&g, label);
@@ -10770,6 +12574,7 @@ fn host_envelope_vectors(book: &Book) -> Value {
         ("request_opens", "request"),
         ("cancel_opens", "cancel"),
         ("complete_opens", "complete"),
+        ("complete_names_reply_opens", "complete_names_reply"),
         ("request_max_opens", "request_max"),
     ] {
         at(
@@ -11245,6 +13050,24 @@ fn host_envelope_vectors(book: &Book) -> Value {
         e,
         "a null in the plaintext",
     );
+    let e = g.refused_authenticated("complete_names_another_reply", "plaintext_malformed");
+    at(
+        &mut g,
+        "complete_names_another_reply",
+        "complete_names_another_reply",
+        &b,
+        e,
+        "a result snapshot names only its own task's reply",
+    );
+    let e = g.refused_authenticated("complete_copies_the_reply", "plaintext_malformed");
+    at(
+        &mut g,
+        "complete_copies_the_reply",
+        "complete_copies_the_reply",
+        &b,
+        e,
+        "a result snapshot names the reply, never copies it",
+    );
     let e = g.refused_authenticated("plaintext_not_canonical", "plaintext_malformed");
     at(
         &mut g,
@@ -11470,6 +13293,12 @@ fn host_envelope_vectors(book: &Book) -> Value {
             "a status carrying a select recipient's no_match: accepted, final for that message",
             select_row(&[]),
         ),
+        (
+            "status_completed_names_reply_accepted",
+            "status_completed_names_reply",
+            "a status of a task completed with its reply named: accepted",
+            resolved_row.clone(),
+        ),
     ] {
         g.check(
             label,
@@ -11490,6 +13319,10 @@ fn host_envelope_vectors(book: &Book) -> Value {
         (
             "status_resolved_v4_task",
             "resolved naming a task by the recipient's own id isn't a status plaintext",
+        ),
+        (
+            "status_completed_names_another_reply",
+            "a work result naming another task's reply isn't a status plaintext",
         ),
     ] {
         let e = g.refused_authenticated(label, "plaintext_malformed");
@@ -11513,6 +13346,22 @@ fn host_envelope_vectors(book: &Book) -> Value {
         to_a,
         MAIL_NOW,
         Some(outbox(&request_id)),
+        e,
+    );
+    // Both checks fail: the row's resolution doesn't list the task either.
+    // The `result_id` check comes first (host-work-v1 §11.5, Atem's reading
+    // agreed with Astation 2026-11-16).
+    let mut off_row = outbox(&request_id);
+    off_row["task_ids"] = serde_json::json!([mail_id("another task")]);
+    let e = g.refused_authenticated("result_id_mismatch", "result_id_mismatch");
+    g.check(
+        "result_id_mismatch_off_the_row",
+        "a result whose reply's result_id isn't its task's, for a task the outbox row's resolution doesn't list: it fails both checks and is refused result_id_mismatch, the check that runs first (with the plaintext, before the row's)",
+        "result_id_mismatch",
+        &b,
+        to_a,
+        MAIL_NOW,
+        Some(off_row),
         e,
     );
     let e = g.refused_authenticated("status", "does_not_answer_outbox_row");
@@ -11863,6 +13712,57 @@ fn host_envelope() {
         assert!(reasons.contains(reason), "no check refuses for {reason}");
     }
     run.pass("every reason of host_mail::receive has a check");
+
+    // The place of the `result_id` check (host-work-v1 §11.5, Atem's
+    // reading agreed with Astation): a result failing both it and the
+    // outbox row's check is `result_id_mismatch`. Read from the data: the
+    // reply's `result_id` against its task, the task against the row.
+    let mut both = Vec::new();
+    for c in file["checks"].as_array().unwrap() {
+        if c["call"] != "accept_result" {
+            continue;
+        }
+        let sealed = &objects[s(c, "object")]["sealed"];
+        let Some(plain) = sealed.get("plaintext").and_then(Value::as_str) else {
+            continue;
+        };
+        let plain: Value = serde_json::from_str(plain).unwrap();
+        if plain["kind"] != "result" {
+            continue;
+        }
+        let task = s(&plain, "task_id");
+        let mismatch =
+            s(&plain["reply"], "result_id") != atem_client::session::host_work::result_id(task);
+        let off_row = !c["outbox"]["task_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == task);
+        if mismatch && off_row {
+            assert_eq!(
+                c["expect"]["reason"],
+                "result_id_mismatch",
+                "{}",
+                s(c, "label")
+            );
+            both.push(s(c, "label").to_owned());
+        }
+        if !mismatch && off_row {
+            assert_eq!(
+                c["expect"]["reason"],
+                "does_not_answer_outbox_row",
+                "{}",
+                s(c, "label")
+            );
+        }
+    }
+    assert!(
+        !both.is_empty(),
+        "a result failing both the result_id and the row checks"
+    );
+    run.pass(format!(
+        "a result failing both the result_id and the row checks is result_id_mismatch ({both:?})"
+    ));
     run.finish();
 }
 

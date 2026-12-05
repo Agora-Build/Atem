@@ -17,6 +17,10 @@ pub enum AtemError {
     /// Input that isn't what it must be: not strict JSON, a bad key or
     /// signature, an unknown type (`atem_client::Error::code`: `malformed`,
     /// `bad_signature`, `high_s`, `wrong_alg`, `kit_tag_mismatch`, …).
+    /// `check_resigned_copy`'s refusals too: `malformed`, `not_a_stop`,
+    /// `original_invalid`, `copy_invalid`, `same_record_id`,
+    /// `intent_mismatch`, `feed_mismatch` (`detail`: what the refusal
+    /// names); `resigned_copy_codes()` lists them.
     Invalid { code: String, detail: String },
     /// A membership entry or chain the verifier refuses
     /// (`membership_invalid` details: `bad_signature`, `gap`,
@@ -66,6 +70,25 @@ pub enum AtemError {
     /// The object was used out of order (a step already taken, a state it
     /// isn't in).
     State { detail: String },
+    /// A member's verifier report, its challenge or its build refused
+    /// (`atem_client::member_report`; Astation #101): the verifier's codes
+    /// in their order (`malformed`, `frozen`, `wrong_account`,
+    /// `unknown_signer`, `signer_expired`, `bad_signature`, `stale_log`,
+    /// `fork`, `signer_mismatch`, `slot_mismatch`, `challenge_mismatch`,
+    /// `expired`), and the reporter's `origin_mismatch` (a challenge for
+    /// another Station) and `signing_failed` (the provider declined or
+    /// failed). A manager's signer report (Astation #114 item 4) adds
+    /// `not_a_manager`, `recovery_mismatch`, `records_mismatch` and (v2,
+    /// its process roster) `processes_mismatch` in its own order. A
+    /// manager's Station binding proof (delegated host-work III.5 (b))
+    /// uses `malformed`, `frozen`, `wrong_account`, `unknown_signer`,
+    /// `not_a_manager`, `bad_signature`, `stale_log`, `fork`,
+    /// `challenge_mismatch` and `expired` in its verifier's order,
+    /// and its builder adds `origin_mismatch`, `signer_mismatch` and
+    /// `binding_mismatch` (an `issuer`, `subject` or `auth_time` other than
+    /// the app was told). A new variant: an app that switches over
+    /// `AtemError` exhaustively needs a source change.
+    Report { code: String, detail: String },
 }
 
 impl AtemError {
@@ -79,7 +102,8 @@ impl AtemError {
             | AtemError::Restore { code, .. }
             | AtemError::Publish { code, .. }
             | AtemError::Push { code, .. }
-            | AtemError::Stored { code, .. } => code.clone(),
+            | AtemError::Stored { code, .. }
+            | AtemError::Report { code, .. } => code.clone(),
             AtemError::BadWelcome { .. } => "bad_welcome".into(),
             AtemError::Request { .. } => "request".into(),
             AtemError::State { .. } => "state".into(),
@@ -129,7 +153,8 @@ impl std::fmt::Display for AtemError {
             | AtemError::Restore { code, detail }
             | AtemError::Publish { code, detail }
             | AtemError::Push { code, detail }
-            | AtemError::Stored { code, detail } => write!(f, "{code}: {detail}"),
+            | AtemError::Stored { code, detail }
+            | AtemError::Report { code, detail } => write!(f, "{code}: {detail}"),
             AtemError::Membership { detail, index, .. } => match index {
                 Some(i) => write!(f, "membership_invalid at {i}: {detail}"),
                 None => write!(f, "membership_invalid: {detail}"),
@@ -266,6 +291,17 @@ impl From<atem_client::control::AckRefusal> for AtemError {
     }
 }
 
+impl From<atem_client::control::LearnRefusal> for AtemError {
+    /// A learned revocation time the Station's ledger refuses:
+    /// `Invalid{code}`, `unknown_revocation` or `malformed`.
+    fn from(e: atem_client::control::LearnRefusal) -> Self {
+        AtemError::Invalid {
+            code: e.code().into(),
+            detail: e.to_string(),
+        }
+    }
+}
+
 impl From<atem_client::control::RecordRefusal> for AtemError {
     /// A record the Station's ledger refuses: `Invalid{code}`,
     /// `other_account`, `other_station`, `record_id_reused` or
@@ -278,12 +314,38 @@ impl From<atem_client::control::RecordRefusal> for AtemError {
     }
 }
 
+impl From<atem_client::control::CopyRefusal> for AtemError {
+    /// A copy that doesn't discharge its original (`check_resigned_copy`):
+    /// `Invalid{code}`, `malformed`, `not_a_stop`, `original_invalid`,
+    /// `copy_invalid`, `same_record_id`, `intent_mismatch` or
+    /// `feed_mismatch`, `detail` exactly what the refusal names (the first
+    /// field of the intent that differs, the copy's verdict, the part that
+    /// doesn't read), else empty.
+    fn from(e: atem_client::control::CopyRefusal) -> Self {
+        AtemError::Invalid {
+            code: e.code().into(),
+            detail: e.detail().unwrap_or_default().into(),
+        }
+    }
+}
+
 /// What the framing refuses to render (a line of Atem's that isn't one
 /// line, a snapshot that doesn't match its digest, a prompt that doesn't
 /// read back) is input that isn't what it must be: `Invalid` `malformed`.
 impl From<FramingError> for AtemError {
     fn from(e: FramingError) -> Self {
         AtemError::malformed(&e.to_string())
+    }
+}
+
+impl From<atem_client::member_report::ReportRefusal> for AtemError {
+    /// A report, challenge or build refused: `Report{code}`, `detail` the
+    /// refusal as text (a `malformed` names the part).
+    fn from(r: atem_client::member_report::ReportRefusal) -> Self {
+        AtemError::Report {
+            code: r.code().into(),
+            detail: r.to_string(),
+        }
     }
 }
 

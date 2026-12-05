@@ -637,6 +637,29 @@ pub struct WorkRecord {
     /// whose record is as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deadline_passed: bool,
+    /// A host sender's `cancel` that reached the task while its attempt
+    /// waited `accepted` (design II.8; review N1): the cancel's object id,
+    /// written in the admission's transaction. The start check refuses the
+    /// task (`Event::Cancelled`), so the attempt's withdrawal, whoever makes
+    /// it (the admission's followup, the dispatch, the start's recovery),
+    /// settles it `cancelled`; an attempt found started instead runs, and
+    /// the cancel is answered `busy` by this id, the mark cleared. None on
+    /// every other task, whose record is as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_id: Option<String>,
+    /// A device-list entry's stop of a host sender's task whose attempt
+    /// was live when the entry reached it (review H1; the owner's decision
+    /// 2026-11-22, per entry): the first stopping entry's event and `seq`,
+    /// written in host-work's device-list effects' transaction
+    /// (`host_senders::list_effects`). The start check refuses the task
+    /// with it, after a host sender's own cancel, whatever the head shows,
+    /// so the attempt's withdrawal, whoever makes it (the effects'
+    /// followup, the dispatch, the start's recovery), settles the task with
+    /// that event, across a crash, a receipt-database fault or a halted
+    /// journal; an attempt found started instead runs, and the mark goes.
+    /// None on every other task, whose record is as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_stop: Option<crate::runtime::delegated::host_senders::ListStop>,
 }
 
 /// What a message's task renders around its text: the message's id and
@@ -780,6 +803,44 @@ const TRACKED: [(&str, &str); 4] = [
 /// records are never stepped over.
 pub(super) fn open_records(db: &Connection, table: &str) -> Result<usize> {
     Ok(db.query_row(OPEN_COUNT, [table], |r| r.get(0))?)
+}
+
+/// Whether the store `db` writes (in the caller's transaction) has room
+/// for one more message with `work`: open messages and tasks within
+/// [`MAX_RECORDS`], unfinished tasks within [`MAX_QUEUED`] (a task
+/// inserted already settled, as a host sender's task an early stop
+/// cancelled, takes no queue slot). Every message's acceptance checks it.
+pub(super) fn message_room(db: &Connection, work: &[WorkRecord]) -> Result<bool> {
+    let active: usize = db.query_row(UNFINISHED, [], |r| r.get(0))?;
+    let queued = work.iter().filter(|t| !t.status.state.terminal()).count();
+    Ok(open_records(db, "messages")? < MAX_RECORDS
+        && open_records(db, "work")? + work.len() <= MAX_RECORDS
+        && active + queued <= MAX_QUEUED)
+}
+
+/// `record` and its tasks `work` inserted (in the caller's transaction),
+/// each task's `state` its record's: every message's acceptance.
+pub(super) fn insert_message(
+    db: &Connection,
+    record: &MessageRecord,
+    work: &[WorkRecord],
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO messages(id,record) VALUES(?1,?2)",
+        params![record.message.message_id, serde_json::to_string(record)?],
+    )?;
+    for r in work {
+        let state = serde_json::to_value(r.status.state)?;
+        db.execute(
+            "INSERT INTO work(id,record,state) VALUES(?1,?2,?3)",
+            params![
+                r.task.task_id,
+                serde_json::to_string(r)?,
+                state.as_str().unwrap_or_default()
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 const OPEN_COUNT: &str = "SELECT count(*) FROM open_records WHERE kind=?1";
@@ -1593,25 +1654,10 @@ impl Store {
         extra: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
     ) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
-        let count = open_records(&tx, "messages")?;
-        let tasks = open_records(&tx, "work")?;
-        let active: usize = tx.query_row(UNFINISHED, [], |r| r.get(0))?;
-        if count >= MAX_RECORDS
-            || tasks + work.len() > MAX_RECORDS
-            || active + work.len() > MAX_QUEUED
-        {
+        if !message_room(&tx, work)? {
             bail!("message receipt capacity reached");
         }
-        tx.execute(
-            "INSERT INTO messages(id,record) VALUES(?1,?2)",
-            params![record.message.message_id, serde_json::to_string(record)?],
-        )?;
-        for r in work {
-            tx.execute(
-                "INSERT INTO work(id,record,state) VALUES(?1,?2,'queued')",
-                params![r.task.task_id, serde_json::to_string(r)?],
-            )?;
-        }
+        insert_message(&tx, record, work)?;
         extra(&tx)?;
         tx.commit()?;
         Ok(())
@@ -2077,6 +2123,30 @@ impl Store {
         }
         tx.commit()?;
         Ok(due.len())
+    }
+
+    /// The delegated clock's record in the store at `state`, read only (none
+    /// without the store or the row): what the clock reads at a start before
+    /// the store opens (`host_clock::start_reading`).
+    pub fn clock_at(state: &Path) -> Result<Option<rusqlite::types::Value>> {
+        let path = state.join("host-work.sqlite");
+        if !path.exists() {
+            return Ok(None);
+        }
+        let db = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Ok(db
+            .query_row("SELECT state FROM clock WHERE id=1", [], |r| r.get(0))
+            .optional()
+            .or_else(|e| match e {
+                // A store made before the clock's table: no record.
+                rusqlite::Error::SqliteFailure(_, Some(m)) if m.contains("no such table") => {
+                    Ok(None)
+                }
+                e => Err(e),
+            })?)
     }
 
     /// The principals of every task in the store in `state` not settled yet
@@ -2634,6 +2704,8 @@ mod tests {
         WorkRecord {
             delegated: None,
             deadline_passed: false,
+            cancel_id: None,
+            list_stop: None,
             principal: "member:phone".into(),
             attachment_owner: String::new(),
             control_gen: 1,
@@ -3104,7 +3176,7 @@ mod tests {
     }
 
     /// The `delegated` column is additive: a store whose `work_waits` has
-    /// none (this branch before Task 19's review) gets it when it opens,
+    /// none (a v0.8.5 store) gets it when it opens,
     /// filled from the records, and its triggers keep it from then on.
     #[test]
     fn work_waits_gains_its_delegated_column_when_a_store_opens() {
@@ -3282,7 +3354,7 @@ mod tests {
 
     /// `work_waits`' triggers change additively too: a store whose triggers
     /// keep a row for a delegated task of unknown outcome past its deadline
-    /// (this branch before Task 23) gets them made again when it opens, and
+    /// (a v0.8.5 store) gets them made again when it opens, and
     /// its rows refilled from the records, once.
     #[test]
     fn work_waits_triggers_without_the_deadline_rule_are_made_again() {
@@ -4326,6 +4398,7 @@ mod tests {
                 context: vec![ContextSpec::Memory {
                     memory: Box::new(memory()),
                 }],
+                remote: None,
             };
             store
                 .db
@@ -4443,7 +4516,7 @@ mod tests {
         assert_eq!(message_text(&done), (String::new(), String::new()));
         assert_eq!(store.message(&done).unwrap().unwrap().receipt, receipt);
         // `atem message status` says so, and still lists the context.
-        let view = &crate::runtime::collab::views(&store, Some(&done), None).unwrap()[0];
+        let view = &crate::runtime::collab::views(&store, Some(&done), None, true).unwrap()[0];
         let result = view.tasks[0].result.as_ref().unwrap();
         assert!(result.dropped && result.text.is_empty());
         assert_eq!(result.context[0].digest, digest(b"the reply's context"));
@@ -4562,6 +4635,7 @@ mod tests {
             context: vec![crate::runtime::collab_context::ContextSpec::Memory {
                 memory: Box::new(memory()),
             }],
+            remote: None,
         }
     }
 

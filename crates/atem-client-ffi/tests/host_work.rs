@@ -1,11 +1,16 @@
-//! Host work's `result_id` through the bindings' export
-//! (`host_work_result_id`, host-work-v1 §11.5, "`result_id`"): the shared
+//! Host work through the bindings' exports: a task's `result_id`
+//! (`host_work_result_id`, host-work-v1 §11.5, "`result_id`"), the shared
 //! core's one derivation, with the known answers of
 //! `designs/protocol/fixtures/host-work/requests-v1.json` (`result_ids`),
-//! and an app's own check of its `answers` cases (a reply answers its
+//! and an app's own check of its reply `answers` cases (a reply answers its
 //! `reply_query` only with the asked task's `result_id`; no reply yet
-//! always does). The Swift, Kotlin and JS suites run the same vectors
-//! against the same export.
+//! always does); the core's request reader (`host_work_request_valid`) over
+//! every request case, the owner's ops naming a host sender's selector task
+//! (§11.2) among them; and its result correlation
+//! (`host_work_result_answers`) over every `answers` case, the owner's
+//! `reply_query` of a selector task in each reply state among them. The
+//! Swift, Kotlin and JS suites run the same vectors against the same
+//! exports.
 use atem_client_ffi::host_work::host_work_result_id;
 use serde_json::Value;
 
@@ -37,12 +42,20 @@ fn result_ids_match_the_known_answers() {
 
 /// An app that holds a `reply_query` and its result checks the reply as
 /// the core does (`Response::answers`, applied by `ClientConnection` to
-/// every result it reads).
+/// every result it reads): every `reply_query` answered by a reply, a host
+/// sender's selector task's among them.
 #[test]
 fn an_app_checks_a_reply_against_its_task() {
     let file = vectors();
-    let cases = file["answers"].as_array().unwrap();
-    assert_eq!(cases.len(), 3);
+    let cases: Vec<&Value> = file["answers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| {
+            c["result"]["result"]["kind"] == "reply" && c["request"]["data"]["op"] == "reply_query"
+        })
+        .collect();
+    assert_eq!(cases.len(), 9);
     for case in cases {
         let task = case["request"]["data"]["task_id"].as_str().unwrap();
         let reply = &case["result"]["result"]["reply"];
@@ -53,6 +66,285 @@ fn an_app_checks_a_reply_against_its_task() {
             case["answers"].as_bool().unwrap(),
             "{}",
             case["name"]
+        );
+    }
+}
+
+/// Every request case of the vectors through the bindings' export
+/// (`host_work_request_valid`): what the shared core's reader takes, so
+/// what `ClientConnection::send_json` seals; the owner's four ops with a
+/// host sender's selector task (its UUID v5, host-work-v1 §11.2, §11.5)
+/// among the valid, their uppercase, other versions and variants refused,
+/// and the other task ops keeping a UUID v4.
+#[test]
+fn every_request_case_reads_as_the_vectors_say() {
+    use atem_client_ffi::host_work::host_work_request_valid;
+    let file = vectors();
+    let cases = file["cases"].as_array().unwrap();
+    for case in cases {
+        let text = match case.get("raw") {
+            Some(raw) => raw.as_str().unwrap().to_owned(),
+            None => case["message"].to_string(),
+        };
+        assert_eq!(
+            host_work_request_valid(text),
+            case["valid"].as_bool().unwrap(),
+            "{}",
+            case["name"]
+        );
+    }
+    for name in [
+        "work_query_selector_task",
+        "reply_query_selector_task",
+        "work_interrupt_selector_task",
+        "work_resolve_selector_task",
+    ] {
+        assert!(
+            cases
+                .iter()
+                .any(|c| c["name"] == name && c["valid"] == true),
+            "{name}"
+        );
+    }
+    assert!(!host_work_request_valid("not json".into()));
+}
+
+/// Every `answers` case through `host_work_result_answers`: the result
+/// read as the connection reads it and taken only when it answers the
+/// request, a selector task's status answering what named it.
+#[test]
+fn every_answers_case_correlates_as_the_vectors_say() {
+    use atem_client_ffi::host_work::host_work_result_answers;
+    let file = vectors();
+    let cases = file["answers"].as_array().unwrap();
+    assert_eq!(cases.len(), 13);
+    for case in cases {
+        assert_eq!(
+            host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
+            case["answers"].as_bool().unwrap(),
+            "{}",
+            case["name"]
+        );
+    }
+    // A result the reader refuses answers nothing.
+    let first = &cases[0];
+    let mut bad = first["result"].clone();
+    bad["id"] = serde_json::json!("not-a-uuid");
+    assert!(!host_work_result_answers(
+        first["request"].to_string(),
+        bad.to_string()
+    ));
+}
+
+/// The owner's `reply_query` of a host sender's selector task (host-work-v1
+/// §11.2; Astation's ask, #120 comment 7082465179), through the exports:
+/// the request reads, its uppercase, version 3 and variant forms don't; no
+/// reply yet and a reply in each state (`publishing`, `submitted`,
+/// `refused`, dropped) answer it, each with the selector task's own
+/// `result_id`; another task's reply, the same reply to a `work_query` and
+/// a status to the `reply_query` answer nothing.
+#[test]
+fn the_owners_reply_query_of_a_selector_task() {
+    use atem_client_ffi::host_work::{host_work_request_valid, host_work_result_answers};
+    let file = vectors();
+    let named = |list: &str, name: &str| -> Value {
+        file[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("{name}"))
+            .clone()
+    };
+    for (name, valid) in [
+        ("reply_query_selector_task", true),
+        ("reply_query_selector_task_upper_case", false),
+        ("reply_query_task_id_version_3", false),
+        ("reply_query_task_id_variant", false),
+    ] {
+        let case = named("cases", name);
+        assert_eq!(case["valid"], valid, "{name}");
+        assert_eq!(
+            host_work_request_valid(case["message"].to_string()),
+            valid,
+            "{name}"
+        );
+    }
+    let selector = named("cases", "reply_query_selector_task")["message"]["data"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (name, state) in [
+        ("null_reply_answers_its_selector_task", None),
+        (
+            "reply_publishing_answers_its_selector_task",
+            Some("publishing"),
+        ),
+        (
+            "reply_submitted_answers_its_selector_task",
+            Some("submitted"),
+        ),
+        ("reply_refused_answers_its_selector_task", Some("refused")),
+        ("reply_dropped_answers_its_selector_task", Some("submitted")),
+    ] {
+        let case = named("answers", name);
+        assert_eq!(case["request"]["data"]["op"], "reply_query", "{name}");
+        assert_eq!(case["request"]["data"]["task_id"], selector, "{name}");
+        let reply = &case["result"]["result"]["reply"];
+        match state {
+            None => assert!(reply.is_null(), "{name}"),
+            Some(state) => {
+                assert_eq!(reply["state"], state, "{name}");
+                assert_eq!(
+                    reply["result_id"].as_str(),
+                    Some(host_work_result_id(selector.clone()).as_str()),
+                    "{name}"
+                );
+            }
+        }
+        assert!(
+            host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        named("answers", "reply_dropped_answers_its_selector_task")["result"]["result"]["reply"]["dropped"],
+        true
+    );
+    for name in [
+        "another_tasks_reply_does_not_answer_a_selector_task",
+        "a_reply_does_not_answer_a_work_query",
+        "a_work_status_does_not_answer_a_reply_query",
+    ] {
+        let case = named("answers", name);
+        assert_eq!(case["request"]["data"]["task_id"], selector, "{name}");
+        assert!(
+            !host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
+            "{name}"
+        );
+    }
+}
+
+/// Every `reply` result of the vectors (`results`, host-work-v1 §4
+/// "Reply") through `host_work_result_answers`, as the answer to the
+/// owner's `reply_query` of the selector task (`reply_query_selector_task`,
+/// whose `id` and `host` every result names): as written, a case answers
+/// exactly when it is valid and its `result_id` is the selector task's
+/// (`reply_submitted`'s and `reply_dropped`'s name no task, so they don't);
+/// and moved to the selector task's `result_id` (each case whose own is a
+/// lowercase UUID v5: not the two about the id's form), exactly when it is
+/// valid. So every reply form, positive and negative, is read by the
+/// bindings as the core reads it.
+#[test]
+fn every_reply_result_reads_as_the_vectors_say() {
+    use atem_client_ffi::host_work::host_work_result_answers;
+    let file = vectors();
+    let request = file["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "reply_query_selector_task")
+        .unwrap()["message"]
+        .clone();
+    let derived = host_work_result_id(request["data"]["task_id"].as_str().unwrap().into());
+    let replies: Vec<&Value> = file["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["result"]["result"]["kind"] == "reply")
+        .collect();
+    assert_eq!(replies.len(), 15);
+    let lowercase_v5 = |id: &str| {
+        id.len() == 36
+            && id.bytes().enumerate().all(|(i, c)| match i {
+                8 | 13 | 18 | 23 => c == b'-',
+                _ => c.is_ascii_digit() || (b'a'..=b'f').contains(&c),
+            })
+            && id.as_bytes()[14] == b'5'
+            && matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
+    };
+    let mut moved_cases = 0;
+    for case in replies {
+        let valid = case["valid"].as_bool().unwrap();
+        let reply = &case["result"]["result"]["reply"];
+        let id = reply["result_id"].as_str().unwrap();
+        assert_eq!(
+            host_work_result_answers(request.to_string(), case["result"].to_string()),
+            valid && id == derived,
+            "{}",
+            case["name"]
+        );
+        if lowercase_v5(id) {
+            let mut moved = case["result"].clone();
+            moved["result"]["reply"]["result_id"] = Value::String(derived.clone());
+            assert_eq!(
+                host_work_result_answers(request.to_string(), moved.to_string()),
+                valid,
+                "{}: as the selector task's",
+                case["name"]
+            );
+            moved_cases += 1;
+        }
+    }
+    assert_eq!(moved_cases, 13);
+}
+
+/// `host_work_result_answers` reads a result as strictly as the connection
+/// reads its record (review L1): a duplicate key, whether or not one copy
+/// is escaped, anywhere in the result, is no result, so it answers nothing,
+/// even when the last copy is the one that would answer.
+#[test]
+fn a_result_with_a_duplicate_key_answers_nothing() {
+    use atem_client_ffi::host_work::host_work_result_answers;
+    let file = vectors();
+    let case = file["answers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "work_status_answers_its_selector_task")
+        .unwrap();
+    let request = case["request"].to_string();
+    let text = case["result"].to_string();
+    assert!(host_work_result_answers(request.clone(), text.clone()));
+    let re = case["result"]["re"].as_str().unwrap();
+    let task = case["result"]["result"]["work"]["task_id"]
+        .as_str()
+        .unwrap();
+    let other = "99999999-9999-4999-8999-999999999999";
+    for (what, damaged) in [
+        (
+            "re twice",
+            text.replacen(
+                &format!(r#""re":"{re}""#),
+                &format!(r#""re":"{other}","re":"{re}""#),
+                1,
+            ),
+        ),
+        (
+            "re twice, one escaped",
+            text.replacen(
+                &format!(r#""re":"{re}""#),
+                &format!(r#""\u0072e":"{other}","re":"{re}""#),
+                1,
+            ),
+        ),
+        (
+            "the work's task_id twice",
+            text.replacen(
+                &format!(r#""task_id":"{task}""#),
+                &format!(r#""task_id":"{other}","task_id":"{task}""#),
+                1,
+            ),
+        ),
+    ] {
+        assert_ne!(damaged, text, "{what}");
+        assert!(
+            serde_json::from_str::<Value>(&damaged).is_ok(),
+            "{what}: a lenient reader takes it"
+        );
+        assert!(
+            !host_work_result_answers(request.clone(), damaged),
+            "{what}"
         );
     }
 }

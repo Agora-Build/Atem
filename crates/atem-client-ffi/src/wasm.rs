@@ -46,6 +46,7 @@ fn js_error(e: AtemError) -> JsValue {
         AtemError::Push { .. } => "push",
         AtemError::Stored { .. } => "stored",
         AtemError::State { .. } => "state",
+        AtemError::Report { .. } => "report",
     };
     set("kind", kind.into());
     set("code", e.code().into());
@@ -79,6 +80,7 @@ fn js_error(e: AtemError) -> JsValue {
         | AtemError::Publish { detail, .. }
         | AtemError::Push { detail, .. }
         | AtemError::Stored { detail, .. }
+        | AtemError::Report { detail, .. }
         | AtemError::State { detail } => set("detail", detail.as_str().into()),
     }
     error.into()
@@ -156,6 +158,9 @@ fn label(name: &str) -> JsResult<SignLabelKind> {
         "channel_host" => SignLabelKind::ChannelHost,
         "channel_client" => SignLabelKind::ChannelClient,
         "host_work_control" => SignLabelKind::HostWorkControl,
+        "verifier_report" => SignLabelKind::VerifierReport,
+        "signer_report" => SignLabelKind::SignerReport,
+        "station_binding" => SignLabelKind::StationBinding,
         _ => return Err(bad("unknown label")),
     })
 }
@@ -329,6 +334,637 @@ pub fn verifier_inventory() -> JsResult<JsValue> {
     to_js(&crate::log::verifier_inventory())
 }
 
+/// The signing gate's requirement of one unsigned membership-entry body
+/// (`log::membership_required_version`): `null`, or `{action,
+/// minimumVersion}`. A body that doesn't parse throws `kind: "membership"`,
+/// `code: "membership_invalid"`, `detail` the verifier's code.
+#[wasm_bindgen(js_name = membershipRequiredVersion)]
+pub fn membership_required_version(body_json: String) -> JsResult<JsValue> {
+    to_js(&err(crate::log::membership_required_version(body_json))?)
+}
+
+// ------------------------------------------------- verifier reports
+
+/// A minter's fresh challenge for a member's verifier report
+/// (`member_report::verifier_report_challenge`): canonical JSON, a 32-byte
+/// nonce from `crypto.getRandomValues`. Throws `kind: "report"`, `code:
+/// "malformed"` for a field outside its grammar.
+#[wasm_bindgen(js_name = verifierReportChallenge)]
+pub fn verifier_report_challenge(
+    signer: String,
+    slot: String,
+    origin: String,
+    connection: f64,
+    issued_at: f64,
+    expires_at: f64,
+) -> JsResult<String> {
+    err(crate::member_report::verifier_report_challenge(
+        signer,
+        slot,
+        origin,
+        ms(connection)?,
+        ms(issued_at)?,
+        ms(expires_at)?,
+    ))
+}
+
+/// A challenge's fields: `{signer, slot, origin, connection, nonce,
+/// issuedAt, expiresAt}` (`kind: "report"`, `code: "malformed"` otherwise).
+#[wasm_bindgen(js_name = parseVerifierReportChallenge)]
+pub fn parse_verifier_report_challenge(challenge_json: String) -> JsResult<JsValue> {
+    ok(crate::member_report::parse_verifier_report_challenge(
+        challenge_json,
+    ))
+}
+
+/// This WASM instance's process generation (base64url, 16 bytes), drawn
+/// once per instance: the `process` of every report it builds.
+#[wasm_bindgen(js_name = verifierReportProcess)]
+pub fn verifier_report_process() -> String {
+    crate::member_report::verifier_report_process()
+}
+
+/// Verifies a report against `log` at its head and the stored challenge
+/// (`member_report::verify_verifier_report`): `{signer, kind, slot,
+/// process, connection, head, atHead, inventory, expiresAt}`, or throws
+/// `kind: "report"` with the first failure's `code`.
+#[wasm_bindgen(js_name = verifyVerifierReport)]
+pub fn verify_verifier_report(
+    log: &MembershipLog,
+    report_json: String,
+    expected_challenge_json: String,
+    now_ms: f64,
+) -> JsResult<JsValue> {
+    ok(crate::member_report::verify_verifier_report(
+        log.0.clone(),
+        report_json,
+        expected_challenge_json,
+        ms(now_ms)?,
+    ))
+}
+
+/// A report waiting for its signature (`member_report::VerifierReportRequest`):
+/// an immutable handle on the body the core built. A browser or a bot whose
+/// key answers later signs `signRequest().input` and hands the signature to
+/// `finish`, which takes only a signature over the held body by its signer.
+#[wasm_bindgen]
+pub struct VerifierReportRequest(crate::member_report::VerifierReportRequest);
+
+#[wasm_bindgen]
+impl VerifierReportRequest {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        log: &MembershipLog,
+        challenge_json: String,
+        signer: String,
+        slot: String,
+        origin: String,
+        key_id: String,
+        now_ms: f64,
+    ) -> JsResult<VerifierReportRequest> {
+        Ok(VerifierReportRequest(err(
+            crate::member_report::VerifierReportRequest::build(
+                &log.0,
+                &challenge_json,
+                &signer,
+                &slot,
+                &origin,
+                key_id,
+                ms(now_ms)?,
+            ),
+        )?))
+    }
+
+    /// `{keyId, purpose: "verifier_report", freshConfirmation: false, label,
+    /// input, bodyJson}`.
+    #[wasm_bindgen(js_name = signRequest)]
+    pub fn sign_request(&self) -> JsResult<JsValue> {
+        to_js(&self.0.sign_request())
+    }
+
+    /// The held body (canonical JSON).
+    #[wasm_bindgen(js_name = bodyJson)]
+    pub fn body_json(&self) -> String {
+        self.0.body_json()
+    }
+
+    /// The report with `signature` (throws `kind: "report"`, `code:
+    /// "bad_signature"` for one that isn't the signer's over the held body).
+    pub fn finish(&self, signature: Vec<u8>) -> JsResult<String> {
+        err(self.0.finish(signature))
+    }
+}
+
+/// A report signed at once with a key of a software store (a bot's own
+/// service key): `member_report::sign_verifier_report`.
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = signVerifierReport)]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_verifier_report(
+    store: &SoftwareKeyStore,
+    log: &MembershipLog,
+    challenge_json: String,
+    signer: String,
+    slot: String,
+    origin: String,
+    key_id: String,
+    now_ms: f64,
+) -> JsResult<String> {
+    err(crate::member_report::sign_verifier_report_with(
+        &*store.0,
+        &log.0,
+        &challenge_json,
+        &signer,
+        &slot,
+        &origin,
+        key_id,
+        ms(now_ms)?,
+    ))
+}
+
+// ---------------------------------------------------- signer reports
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct JsRecovery {
+    generation: String,
+    plan_id: String,
+    candidate_feed_id: String,
+    source_hash: String,
+    evidence_hash: String,
+}
+
+fn signer_recovery(v: JsValue) -> JsResult<crate::types::SignerReportRecovery> {
+    only_fields(
+        &v,
+        &[
+            "generation",
+            "planId",
+            "candidateFeedId",
+            "sourceHash",
+            "evidenceHash",
+        ],
+        "recovery",
+    )?;
+    let r: JsRecovery = serde_wasm_bindgen::from_value(v).map_err(|_| {
+        bad("recovery {generation, planId, candidateFeedId, sourceHash, evidenceHash}")
+    })?;
+    Ok(crate::types::SignerReportRecovery {
+        generation: r.generation,
+        plan_id: r.plan_id,
+        candidate_feed_id: r.candidate_feed_id,
+        source_hash: r.source_hash,
+        evidence_hash: r.evidence_hash,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct JsJournal {
+    id: String,
+    since: f64,
+    revision: f64,
+    records: Vec<String>,
+    drafts: Vec<String>,
+    processes: Vec<String>,
+}
+
+fn signer_journal(v: JsValue) -> JsResult<crate::types::SignerJournalView> {
+    only_fields(
+        &v,
+        &["id", "since", "revision", "records", "drafts", "processes"],
+        "journal",
+    )?;
+    let j: JsJournal = serde_wasm_bindgen::from_value(v)
+        .map_err(|_| bad("journal {id, since, revision, records, drafts, processes}"))?;
+    let count = |v: f64, what: &str| {
+        ms(v).map_err(|_| bad(&format!("journal.{what} is a non-negative safe integer")))
+    };
+    Ok(crate::types::SignerJournalView {
+        id: j.id,
+        since: count(j.since, "since")?,
+        revision: count(j.revision, "revision")?,
+        records: j.records,
+        drafts: j.drafts,
+        processes: j.processes,
+    })
+}
+
+/// A Station's fresh challenge for a manager's signer report
+/// (`member_report::signer::signer_report_challenge`): canonical JSON, a
+/// 32-byte nonce from `crypto.getRandomValues`; `recovery` is
+/// `{generation, planId, candidateFeedId, sourceHash, evidenceHash}`
+/// (`generation` a decimal string). Throws `kind: "report"`, `code:
+/// "malformed"` for a field outside its grammar.
+#[wasm_bindgen(js_name = signerReportChallenge)]
+pub fn signer_report_challenge(
+    signer: String,
+    slot: String,
+    origin: String,
+    connection: f64,
+    issued_at: f64,
+    expires_at: f64,
+    recovery: JsValue,
+) -> JsResult<String> {
+    err(crate::member_report::signer::signer_report_challenge(
+        signer,
+        slot,
+        origin,
+        ms(connection)?,
+        ms(issued_at)?,
+        ms(expires_at)?,
+        signer_recovery(recovery)?,
+    ))
+}
+
+/// A challenge's fields: `{signer, slot, origin, connection, nonce,
+/// issuedAt, expiresAt, recovery: {generation, planId, candidateFeedId,
+/// sourceHash, evidenceHash}}` (`kind: "report"`, `code: "malformed"`
+/// otherwise).
+#[wasm_bindgen(js_name = parseSignerReportChallenge)]
+pub fn parse_signer_report_challenge(challenge_json: String) -> JsResult<JsValue> {
+    ok(crate::member_report::signer::parse_signer_report_challenge(
+        challenge_json,
+    ))
+}
+
+/// Verifies a signer report against `log` at its head, the stored
+/// challenge, the exported signed records and the exported roster (each
+/// process generation base64url)
+/// (`member_report::signer::verify_signer_report`): `{signer, slot,
+/// process, connection, head, atHead, recovery, journal: {id, since,
+/// revision, records, recordsHash, drafts, draftsHash, processes,
+/// processesHash}, records, processes}`, or throws `kind: "report"` with
+/// the first failure's `code` (`processes_mismatch` after
+/// `records_mismatch`).
+#[wasm_bindgen(js_name = verifySignerReport)]
+pub fn verify_signer_report(
+    log: &MembershipLog,
+    report_json: String,
+    expected_challenge_json: String,
+    exported_records_json: Vec<String>,
+    exported_processes: Vec<String>,
+    now_ms: f64,
+) -> JsResult<JsValue> {
+    ok(crate::member_report::signer::verify_signer_report(
+        log.0.clone(),
+        report_json,
+        expected_challenge_json,
+        exported_records_json,
+        exported_processes,
+        ms(now_ms)?,
+    ))
+}
+
+/// The plan predicate (`member_report::signer::signer_report_plan_record`):
+/// whether a control record's body is one of the plan's records for
+/// `member` (`member:<id>`) at `origin` (exact), by the rule
+/// `SignerReportRequest` reads a journal's bodies with: `{type: "in_plan"}`
+/// or `{type: "not_in_plan", reason}` (`another_account`,
+/// `another_genesis`, `another_signer`, `another_origin`; the reasons and
+/// their order Atem's reading, agreed with Astation, Astation #114 comment
+/// 7209301522), or throws `kind: "report"`, `code: "malformed"` (this
+/// member's cover, hold or release; a body that isn't a control record's;
+/// a member or origin outside its grammar).
+#[wasm_bindgen(js_name = signerReportPlanRecord)]
+pub fn signer_report_plan_record(
+    log: &MembershipLog,
+    body_json: String,
+    member: String,
+    origin: String,
+) -> JsResult<JsValue> {
+    ok(crate::member_report::signer::signer_report_plan_record(
+        log.0.clone(),
+        body_json,
+        member,
+        origin,
+    ))
+}
+
+/// A signer report waiting for its signature
+/// (`member_report::signer::SignerReportRequest`): an immutable handle on
+/// the body the core built from the journal (`{id, since, revision,
+/// records, drafts, processes}`, the bodies as JSON texts, `processes` the
+/// journal's roster, this instance's own process among them). A key that
+/// answers later
+/// signs `signRequest().input` after the owner's fresh confirmation and
+/// hands the signature to `finish`, which takes only a signature over the
+/// held body by its signer.
+#[wasm_bindgen]
+pub struct SignerReportRequest(crate::member_report::signer::SignerReportRequest);
+
+#[wasm_bindgen]
+impl SignerReportRequest {
+    #[wasm_bindgen(constructor)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        log: &MembershipLog,
+        challenge_json: String,
+        signer: String,
+        slot: String,
+        origin: String,
+        journal: JsValue,
+        key_id: String,
+        now_ms: f64,
+    ) -> JsResult<SignerReportRequest> {
+        Ok(SignerReportRequest(err(
+            crate::member_report::signer::SignerReportRequest::build(
+                &log.0,
+                &challenge_json,
+                &signer,
+                &slot,
+                &origin,
+                &signer_journal(journal)?,
+                key_id,
+                ms(now_ms)?,
+            ),
+        )?))
+    }
+
+    /// `{keyId, purpose: "signer_report", freshConfirmation: true, label,
+    /// input, bodyJson}`.
+    #[wasm_bindgen(js_name = signRequest)]
+    pub fn sign_request(&self) -> JsResult<JsValue> {
+        to_js(&self.0.sign_request())
+    }
+
+    /// The held body (canonical JSON).
+    #[wasm_bindgen(js_name = bodyJson)]
+    pub fn body_json(&self) -> String {
+        self.0.body_json()
+    }
+
+    /// The report with `signature` (throws `kind: "report"`, `code:
+    /// "bad_signature"` for one that isn't the signer's over the held body).
+    pub fn finish(&self, signature: Vec<u8>) -> JsResult<String> {
+        err(self.0.finish(signature))
+    }
+}
+
+/// A signer report signed at once with a key of a software store
+/// (`member_report::signer::sign_signer_report`; tests and tools: a
+/// native's key is never a software key).
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = signSignerReport)]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_signer_report(
+    store: &SoftwareKeyStore,
+    log: &MembershipLog,
+    challenge_json: String,
+    signer: String,
+    slot: String,
+    origin: String,
+    journal: JsValue,
+    key_id: String,
+    now_ms: f64,
+) -> JsResult<String> {
+    err(crate::member_report::signer::sign_signer_report_with(
+        &*store.0,
+        &log.0,
+        &challenge_json,
+        &signer,
+        &slot,
+        &origin,
+        &signer_journal(journal)?,
+        key_id,
+        ms(now_ms)?,
+    ))
+}
+
+// --------------------------------------------------- station bindings
+
+fn binding_action(name: &str) -> JsResult<crate::types::BindingAction> {
+    use crate::types::BindingAction;
+    Ok(match name {
+        "bind" => BindingAction::Bind,
+        "transfer" => BindingAction::Transfer,
+        "unbind" => BindingAction::Unbind,
+        _ => return Err(bad("action is bind, transfer or unbind")),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct JsClaims {
+    issuer: String,
+    subject: String,
+    auth_time: f64,
+}
+
+fn auth_claims(v: JsValue) -> JsResult<crate::types::AuthClaims> {
+    only_fields(&v, &["issuer", "subject", "authTime"], "claims")?;
+    let c: JsClaims =
+        serde_wasm_bindgen::from_value(v).map_err(|_| bad("claims {issuer, subject, authTime}"))?;
+    Ok(crate::types::AuthClaims {
+        issuer: c.issuer,
+        subject: c.subject,
+        auth_time: ms(c.auth_time).map_err(|_| bad("authTime is a non-negative safe integer"))?,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct JsExpected {
+    #[serde(rename = "type")]
+    kind: String,
+    binding_id: Option<String>,
+    version: Option<f64>,
+    owner: Option<String>,
+}
+
+fn expected_binding(v: JsValue) -> JsResult<crate::types::ExpectedBinding> {
+    use crate::types::ExpectedBinding;
+    only_fields(
+        &v,
+        &["type", "bindingId", "version", "owner"],
+        "expectedBinding",
+    )?;
+    let e: JsExpected = serde_wasm_bindgen::from_value(v)
+        .map_err(|_| bad("expectedBinding {type, bindingId?, version?, owner?}"))?;
+    if e.kind == "never_bound" {
+        if e.binding_id.is_some() || e.version.is_some() || e.owner.is_some() {
+            return Err(bad("a never_bound expectedBinding has its type alone"));
+        }
+        return Ok(ExpectedBinding::NeverBound);
+    }
+    let (Some(binding_id), Some(version), Some(owner)) = (e.binding_id, e.version, e.owner) else {
+        return Err(bad(
+            "a recorded expectedBinding has bindingId, version and owner",
+        ));
+    };
+    let version = ms(version).map_err(|_| bad("version is a positive safe integer"))?;
+    Ok(match e.kind.as_str() {
+        "bound" => ExpectedBinding::Bound {
+            binding_id,
+            version,
+            owner,
+        },
+        "unbound" => ExpectedBinding::Unbound {
+            binding_id,
+            version,
+            owner,
+        },
+        "released" => ExpectedBinding::Released {
+            binding_id,
+            version,
+            owner,
+        },
+        _ => return Err(bad("type is never_bound, bound, unbound or released")),
+    })
+}
+
+/// A Station's fresh challenge for a manager's binding proof
+/// (`station_binding::station_binding_challenge`): canonical JSON, a
+/// 32-byte nonce from `crypto.getRandomValues`; `claims` is `{issuer,
+/// subject, authTime}` (seconds), `head` `{seq, hash}`, `expectedBinding`
+/// `{type: "never_bound"}` or `{type: "bound" | "unbound" | "released",
+/// bindingId, version, owner}`. Throws `kind: "report"`, `code:
+/// "malformed"` for a field outside its grammar or the per-action rules.
+#[wasm_bindgen(js_name = stationBindingChallenge)]
+#[allow(clippy::too_many_arguments)]
+pub fn station_binding_challenge(
+    action: String,
+    origin: String,
+    claims: JsValue,
+    account_id: String,
+    genesis_hash: String,
+    head_value: JsValue,
+    signer: String,
+    expected: JsValue,
+    issued_at: f64,
+    expires_at: f64,
+) -> JsResult<String> {
+    err(crate::station_binding::station_binding_challenge(
+        binding_action(&action)?,
+        origin,
+        auth_claims(claims)?,
+        account_id,
+        genesis_hash,
+        head(head_value)?,
+        signer,
+        expected_binding(expected)?,
+        ms(issued_at)?,
+        ms(expires_at)?,
+    ))
+}
+
+/// A challenge's fields: `{action, origin, issuer, subject, authTime,
+/// accountId, genesisHash, head, signer, expectedBinding, nonce, issuedAt,
+/// expiresAt}` (`kind: "report"`, `code: "malformed"` otherwise).
+#[wasm_bindgen(js_name = parseStationBindingChallenge)]
+pub fn parse_station_binding_challenge(challenge_json: String) -> JsResult<JsValue> {
+    ok(crate::station_binding::parse_station_binding_challenge(
+        challenge_json,
+    ))
+}
+
+/// Verifies a binding proof against `log` at its head and the stored
+/// challenge (`station_binding::verify_station_binding`): `{action,
+/// signer, head, atHead, accountId, genesisHash, issuer, subject,
+/// authTime, expectedBinding, nonce, expiresAt}` (require `atHead`), or
+/// throws `kind: "report"` with the first failure's `code`.
+#[wasm_bindgen(js_name = verifyStationBinding)]
+pub fn verify_station_binding(
+    log: &MembershipLog,
+    proof_json: String,
+    expected_challenge_json: String,
+    now_ms: f64,
+) -> JsResult<JsValue> {
+    ok(crate::station_binding::verify_station_binding(
+        log.0.clone(),
+        proof_json,
+        expected_challenge_json,
+        ms(now_ms)?,
+    ))
+}
+
+/// A binding proof waiting for its signature
+/// (`station_binding::StationBindingRequest`): an immutable handle on the
+/// challenge the core checked, held as the body. A key that answers later
+/// signs `signRequest().input` after the owner's fresh confirmation and
+/// hands the signature to `finish`, which takes only a signature over the
+/// held body by its signer.
+#[wasm_bindgen]
+pub struct StationBindingRequest(crate::station_binding::StationBindingRequest);
+
+#[wasm_bindgen]
+impl StationBindingRequest {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        log: &MembershipLog,
+        challenge_json: String,
+        signer: String,
+        origin: String,
+        expected: JsValue,
+        key_id: String,
+        now_ms: f64,
+    ) -> JsResult<StationBindingRequest> {
+        Ok(StationBindingRequest(err(
+            crate::station_binding::StationBindingRequest::build(
+                &log.0,
+                &challenge_json,
+                &signer,
+                &origin,
+                &auth_claims(expected)?,
+                key_id,
+                ms(now_ms)?,
+            ),
+        )?))
+    }
+
+    /// `{keyId, purpose: "station_binding", freshConfirmation: true, label,
+    /// input, bodyJson}`.
+    #[wasm_bindgen(js_name = signRequest)]
+    pub fn sign_request(&self) -> JsResult<JsValue> {
+        to_js(&self.0.sign_request())
+    }
+
+    /// The held body (canonical JSON): the challenge.
+    #[wasm_bindgen(js_name = bodyJson)]
+    pub fn body_json(&self) -> String {
+        self.0.body_json()
+    }
+
+    /// The challenge's fields, for the confirmation.
+    pub fn challenge(&self) -> JsResult<JsValue> {
+        to_js(&self.0.challenge())
+    }
+
+    /// The proof with `signature` (throws `kind: "report"`, `code:
+    /// "bad_signature"` for one that isn't the signer's over the held body).
+    pub fn finish(&self, signature: Vec<u8>) -> JsResult<String> {
+        err(self.0.finish(signature))
+    }
+}
+
+/// A binding proof signed at once with a key of a software store
+/// (`station_binding::sign_station_binding`; tests and tools: a native's
+/// key is never a software key).
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = signStationBinding)]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_station_binding(
+    store: &SoftwareKeyStore,
+    log: &MembershipLog,
+    challenge_json: String,
+    signer: String,
+    origin: String,
+    expected: JsValue,
+    key_id: String,
+    now_ms: f64,
+) -> JsResult<String> {
+    err(crate::station_binding::sign_station_binding_with(
+        &*store.0,
+        &log.0,
+        &challenge_json,
+        &signer,
+        &origin,
+        &auth_claims(expected)?,
+        key_id,
+        ms(now_ms)?,
+    ))
+}
+
 // --------------------------------------------------------- host work
 
 /// A task's one `result_id` (host-work-v1 §11.5): the shared core's
@@ -336,6 +972,24 @@ pub fn verifier_inventory() -> JsResult<JsValue> {
 #[wasm_bindgen(js_name = hostWorkResultId)]
 pub fn host_work_result_id(task_id: String) -> String {
     crate::host_work::host_work_result_id(task_id)
+}
+
+/// Whether the shared core's strict reader takes a whole host-work request
+/// (what `sendJson` seals): the owner's `work_query`, `reply_query`,
+/// `work_interrupt` and `work_resolve` may name a host sender's selector
+/// task (its UUID v5, host-work-v1 §11.2, §11.5).
+#[wasm_bindgen(js_name = hostWorkRequestValid)]
+pub fn host_work_request_valid(message_json: String) -> bool {
+    crate::host_work::host_work_request_valid(message_json)
+}
+
+/// Whether a `host_work_result`'s `data` reads strictly (no duplicate key)
+/// and answers a whole host-work request: the connection's reader and
+/// request correlation, not its channel binding (`attachment_gen`,
+/// `channel_id`).
+#[wasm_bindgen(js_name = hostWorkResultAnswers)]
+pub fn host_work_result_answers(request_json: String, result_json: String) -> bool {
+    crate::host_work::host_work_result_answers(request_json, result_json)
 }
 
 // ------------------------------------------------------------ framing
@@ -521,6 +1175,17 @@ impl MembershipLog {
     #[wasm_bindgen(js_name = checkChange)]
     pub fn check_change(&self, action_json: String, now_ms: f64) -> JsResult<JsValue> {
         ok(self.0.check_change(action_json, ms(now_ms)?))
+    }
+    /// `{refusal, advisories}`: `refusal` as `checkChange` gives it (then
+    /// `advisories` is `[]`: the refusal stands), else `null` and
+    /// `advisories` `[{type: "previous_key_window", hostId,
+    /// previousEncKid, replacedAtSeq, replacedSignedAt}]` (advisory, for
+    /// signers: a `host_enc_key` of a host whose previous key isn't retired
+    /// and was replaced by an entry signed less than 24 h before; a second
+    /// rotation cuts its window short).
+    #[wasm_bindgen(js_name = changeAdvisories)]
+    pub fn change_advisories(&self, action_json: String, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.change_advisories(action_json, ms(now_ms)?))
     }
     #[wasm_bindgen(js_name = checkMember)]
     pub fn check_member(&self, member_json: String) -> JsResult<String> {
@@ -933,6 +1598,33 @@ pub fn verify_control_record(log: &MembershipLog, record_json: String) -> JsResu
         log.0.clone(),
         record_json,
     ))
+}
+
+/// A current manager's re-signed copy judged against a removed or demoted
+/// manager's stop (`control::check_resigned_copy`): `{originalRecordId,
+/// copyRecordId, signer, principal, action, feed?}` (`feed` `original` or
+/// `candidate`, absent for a host principal's record), or throws `kind:
+/// "invalid"` with the copy check's `code` and `detail`.
+#[wasm_bindgen(js_name = checkResignedCopy)]
+pub fn check_resigned_copy(
+    log: &MembershipLog,
+    original_json: String,
+    copy_json: String,
+    candidate_feed_id: String,
+) -> JsResult<JsValue> {
+    ok(crate::control::check_resigned_copy(
+        log.0.clone(),
+        original_json,
+        copy_json,
+        candidate_feed_id,
+    ))
+}
+
+/// `checkResignedCopy`'s codes, in the order its checks run
+/// (`control::resigned_copy_codes`).
+#[wasm_bindgen(js_name = resignedCopyCodes)]
+pub fn resigned_copy_codes() -> Vec<String> {
+    crate::control::resigned_copy_codes()
 }
 
 /// The bytes a key signs for `body` (`control_record_signing_input`): a
@@ -1521,18 +2213,36 @@ impl AckLedgerHandle {
     }
     /// A record the Station stored in its feed (`record`): for its own
     /// `revoke`, the revocation starts at `min(revokedAtMs, the record's
-    /// issued_at + 1 hour)`.
+    /// issued_at + 1 hour)`, or at its issued_at when `revokedAtMs` is
+    /// `undefined` (no authenticated original time).
     pub fn record(
         &self,
         record_json: String,
-        revoked_at_ms: f64,
+        revoked_at_ms: Option<f64>,
         covered_hosts: Vec<String>,
         now_ms: f64,
     ) -> JsResult<AckTransition> {
         ack_transition(err(self.0.record(
             record_json,
-            ms(revoked_at_ms)?,
+            revoked_at_ms.map(ms).transpose()?,
             covered_hosts,
+            ms(now_ms)?,
+        ))?)
+    }
+    /// An authenticated original revocation time of `principal` learned
+    /// after its own revoke was recorded (`learn_revoked_at`): it only
+    /// lowers the start; after the final it makes no report and changes no
+    /// report or the final.
+    #[wasm_bindgen(js_name = learnRevokedAt)]
+    pub fn learn_revoked_at(
+        &self,
+        principal: String,
+        revoked_at_ms: f64,
+        now_ms: f64,
+    ) -> JsResult<AckTransition> {
+        ack_transition(err(self.0.learn_revoked_at(
+            principal,
+            ms(revoked_at_ms)?,
             ms(now_ms)?,
         ))?)
     }
@@ -1671,6 +2381,61 @@ impl AckTransition {
     pub fn next(&self) -> AckLedgerHandle {
         AckLedgerHandle(self.next.clone())
     }
+}
+
+/// A replacement feed's snapshot checked for **consistency** with the
+/// records the restored Station retained
+/// (`check_control_snapshot_consistency`): never a statement that a
+/// history, a clock or an author's stops are complete. `marks` is an array
+/// of `{principal, markMs}`; `covered` the principals the snapshot covers;
+/// `provisioned` the services the Station provisioned at its origin and
+/// hasn't handed over (`coverage_dropped`; may be empty; one the list
+/// doesn't hold at the head is neither covered nor removed, so it fails
+/// closed, Atem's reading for Astation's agreement: leave it out until its
+/// `service_add` is in the list). Returns `{type:
+/// "consistent"}` or `{type: "inconsistent", index, code, principal,
+/// recordId, reason, effect, revokeSeq}` (`null` where none).
+#[wasm_bindgen(js_name = checkControlSnapshotConsistency)]
+#[allow(clippy::too_many_arguments)]
+pub fn check_control_snapshot_consistency(
+    log: &MembershipLog,
+    origin: String,
+    candidate_feed_id: String,
+    retained_json: Vec<String>,
+    snapshot_json: Vec<String>,
+    marks: JsValue,
+    covered: Vec<String>,
+    provisioned: Vec<String>,
+) -> JsResult<JsValue> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct M {
+        principal: String,
+        mark_ms: f64,
+    }
+    let marks = items::<M>(
+        &marks,
+        &["principal", "markMs"],
+        "marks [{principal, markMs}]",
+    )?
+    .into_iter()
+    .map(|m| {
+        Ok(crate::types::ControlSnapshotMark {
+            principal: m.principal,
+            mark_ms: ms(m.mark_ms)?,
+        })
+    })
+    .collect::<JsResult<Vec<_>>>()?;
+    ok(crate::station::check_control_snapshot_consistency(
+        log.0.clone(),
+        origin,
+        candidate_feed_id,
+        retained_json,
+        snapshot_json,
+        marks,
+        covered,
+        provisioned,
+    ))
 }
 
 // ------------------------------------------------------- kit and backup
@@ -2296,6 +3061,10 @@ impl ClientConnection {
     #[wasm_bindgen(js_name = hostPolicyReady)]
     pub fn host_policy_ready(&self) -> bool {
         self.0.host_policy_ready()
+    }
+    #[wasm_bindgen(js_name = sendHostEncKeyNew)]
+    pub fn send_host_enc_key_new(&self, request_id: String, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_host_enc_key_new(request_id, ms(now_ms)?))
     }
     #[wasm_bindgen(js_name = sendMembership)]
     pub fn send_membership(&self, entries: Vec<String>, now_ms: f64) -> JsResult<JsValue> {

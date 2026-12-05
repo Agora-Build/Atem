@@ -1,14 +1,14 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
-// framing-size-v1.json) and the host-work result_id vectors
-// (fixtures/host-work/requests-v1.json) run through the WASM binding under
-// Node. Usage:
+// framing-size-v1.json) and the host-work request, result_id, answers and reply
+// result vectors (fixtures/host-work/requests-v1.json) run through the WASM
+// binding under Node. Usage:
 //   node conformance.mjs <wasm-bindgen nodejs pkg dir> <fixtures dir>
 // The same checks run through Kotlin (bindings/kotlin/Conformance.kt) and
 // Swift (bindings/swift/Tests/…/ConformanceTests.swift).
 import { createRequire } from "node:module";
 import { readFileSync, readdirSync } from "node:fs";
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, createPrivateKey, sign as nodeSign } from "node:crypto";
 import { join, resolve } from "node:path";
 
 const [pkgDir, fixturesDir] = process.argv.slice(2).map((p) => resolve(p));
@@ -399,8 +399,9 @@ const unbuildable = (v) =>
   v.reason === "unknown_field" ||
   v.reason === "array_not_canonical";
 const ADVICE = ["already_revoked", "not_revoked", "enc_key_reused"];
-check("device-list actions: the builders reproduce the vectors; check_change advises on a redundant revoke or readmit and a reused key", () => {
+check("device-list actions: the builders reproduce the vectors; check_change advises on a redundant revoke or readmit and a reused key; change_advisories on an early second rotation", () => {
   let built = 0;
+  let advised = 0;
   for (const v of delegated.filter((x) => FIVE.includes(x.entry.body.action))) {
     const body = v.entry.body;
     if (unbuildable(v)) continue;
@@ -415,8 +416,18 @@ check("device-list actions: the builders reproduce the vectors; check_change adv
     eq(log.draftEntry("dev-mac", body.signed_at, action), v.jcs, v.label);
     const advice = log.checkChange(action, body.signed_at);
     eq(advice, ADVICE.includes(v.reason) ? { type: v.reason } : null, `${v.label} check_change`);
+    // change_advisories: check_change's refusal, else previous_key_window
+    // for a host_enc_key of a host whose previous key isn't retired and was
+    // replaced by an entry signed less than 24 h before.
+    const keysOf = body.action === "host_enc_key" && advice === null ? log.hostEncKey(body.host_id) : null;
+    const previous = keysOf && keysOf.previous && !keysOf.previous.retired ? keysOf.previous : null;
+    const replacedAt = previous ? [...mlog.log.map((x) => x.label), ...v.chain].map((l) => byLabel[l].entry.body).find((b) => b.seq === previous.replacedAtSeq).signed_at : null;
+    const window = previous && body.signed_at < replacedAt + 86400000 ? [{ type: "previous_key_window", hostId: body.host_id, previousEncKid: previous.key.encKid, replacedAtSeq: previous.replacedAtSeq, replacedSignedAt: replacedAt }] : [];
+    eq(log.changeAdvisories(action, body.signed_at), { refusal: advice, advisories: window }, `${v.label} change_advisories`);
+    advised += window.length;
   }
   if (built < 38) throw new Error(`${built} built`);
+  if (advised < 1) throw new Error(`${advised} advised`);
 });
 check("device-list actions: shapes the verifier refuses by itself", () => {
   const two = ["host-a", "host-b"];
@@ -484,6 +495,471 @@ check("verifier inventory: version and known actions (R9.2)", () => {
   for (const a of FIVE) if (!ours.actions.includes(a)) throw new Error(`${a} isn't listed`);
 });
 
+// ---------------------------- the signing gate's requirement of each body
+// r9-vectors-required-verifier (session-v1 R9.2 "How the signing gate uses
+// it"; Atem's proposal, for Astation's agreement): each unsigned body's
+// requirement, or its refusal as membership/membership_invalid with the
+// case's reason.
+const requirements = load("r9-vectors-required-verifier").cases;
+check("required verifier: the cases", () => eq(requirements.length, 56));
+for (const value of requirements) {
+  check(`required verifier: ${value.label}`, () => {
+    if (value.reject) {
+      const e = throwsCode(() => m.membershipRequiredVersion(value.body_json), value.reason);
+      eq(e.kind, "membership", "kind");
+      eq(e.code, "membership_invalid", "code");
+      eq(e.detail, value.reason, "reason");
+      eq(e.index === undefined, true, "index");
+    } else {
+      const actual = m.membershipRequiredVersion(value.body_json);
+      const expected = value.requirement;
+      same(actual == null ? null : { action: actual.action, minimum_version: actual.minimumVersion }, expected);
+    }
+  });
+}
+
+// ------------------------------------------- a member's verifier report
+// r9-vectors-verifier-report (session-v1 R9.2 "How a verifier reports
+// itself"; agreed for implementation on Astation #101): each challenge read
+// or refused; each report verified, or refused with kind report and its
+// code; each builder case as a VerifierReportRequest (its body but the
+// process, which is this instance's); the immutable request's finishes,
+// signed here with Node's crypto (another body, another member: refused);
+// and a bot's synchronous signature with its own key.
+const vrep = load("r9-vectors-verifier-report");
+const P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+// A P-256 r||s with S low, as a report carries it.
+const lowS = (sig) => {
+  const s = BigInt(`0x${hex(sig.slice(32))}`);
+  if (s <= P256_N / 2n) return sig;
+  return new Uint8Array([...sig.slice(0, 32), ...unhex((P256_N - s).toString(16).padStart(64, "0"))]);
+};
+// A signature by a test key (`<name>/<part>`) over `input`.
+const signWith = (name, input) => {
+  const [keyName, part] = name.split("/");
+  const k = keys[keyName][part];
+  if (k.alg === "ed25519") {
+    const pkcs8 = Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from(k.secret_hex, "hex")]);
+    return new Uint8Array(nodeSign(null, input, createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" })));
+  }
+  const pub = Buffer.from(k.pub_hex, "hex");
+  const jwk = {
+    kty: "EC",
+    crv: "P-256",
+    d: Buffer.from(k.secret_hex, "hex").toString("base64url"),
+    x: pub.subarray(1, 33).toString("base64url"),
+    y: pub.subarray(33).toString("base64url"),
+  };
+  const key = createPrivateKey({ key: jwk, format: "jwk" });
+  return lowS(new Uint8Array(nodeSign("sha256", input, { key, dsaEncoding: "ieee-p1363" })));
+};
+// L, the case's chain (the file's entries), then its freeze carriage.
+const vrepLog = (c) => {
+  const now = { wallMs: c.now_ms, monoMs: 1000, bootId: "boot-1" };
+  const chain = c.chain.map((label) => str(vrep.entries.find((e) => e.label === label).entry));
+  const log = m.MembershipLog.verify(ACCOUNT, GENESIS, [...L, ...chain], now);
+  if (c.freeze !== undefined) log.extend([entry(c.freeze)], now);
+  return log;
+};
+const vrepOut = (v) => ({
+  signer: v.signer,
+  kind: v.kind,
+  slot: v.slot,
+  process: v.process,
+  connection: v.connection,
+  head: head(v.head),
+  at_head: v.atHead,
+  inventory: { version: v.inventory.version, actions: v.inventory.actions },
+  expires_at: v.expiresAt,
+});
+const reportError = (f, code) => {
+  const e = throwsCode(f, code);
+  eq(e.kind, "report", "kind");
+  eq(e.code, code, "code");
+};
+check("verifier report: challenges", () => {
+  for (const c of vrep.challenges) {
+    if (c.fields === undefined) {
+      reportError(() => m.parseVerifierReportChallenge(c.text), c.code);
+      continue;
+    }
+    const r = m.parseVerifierReportChallenge(c.text);
+    same({ signer: r.signer, slot: r.slot, origin: r.origin, connection: r.connection, nonce: r.nonce, issued_at: r.issuedAt, expires_at: r.expiresAt }, c.fields, c.label);
+  }
+  const fresh = (origin) => m.parseVerifierReportChallenge(m.verifierReportChallenge("member:dev-phone", "astation-ios", origin, 3, 1793264000000, 1793264030000));
+  const [one, two] = [fresh("https://Station-Dev.agora.build/"), fresh("https://station-dev.agora.build")];
+  eq(one.origin, "https://station-dev.agora.build", "the Station normalized");
+  if (one.nonce === two.nonce) throw new Error("a fresh nonce each time");
+  reportError(() => m.verifierReportChallenge("member:dev-phone", "astation-ios", "https://station-dev.agora.build", 3, 1793264000000, 1793264030001), "malformed");
+});
+check("verifier report: reports", () => {
+  for (const c of [...vrep.valid, ...vrep.invalid]) {
+    const verify = () => m.verifyVerifierReport(vrepLog(c), c.report, str(c.challenge), c.now_ms);
+    if (c.expect !== undefined) same(vrepOut(verify()), c.expect, c.label);
+    else reportError(verify, c.code);
+  }
+  // Among them: a native whose roles changed, a recovery still waiting, and
+  // a high-S P-256 signature.
+  const byCase = Object.fromEntries([...vrep.valid, ...vrep.invalid].map((c) => [c.label, c]));
+  eq(byCase.native_after_set_roles.expect.at_head, false, "native_after_set_roles");
+  eq(byCase.pending_recovery_subject.code, "unknown_signer", "pending_recovery_subject");
+  eq(byCase.high_s_signature.code, "bad_signature", "high_s_signature");
+});
+check("verifier report: the builder", () => {
+  for (const c of [...vrep.builder, ...vrep.request]) {
+    const build = () => new m.VerifierReportRequest(vrepLog(c), str(c.challenge), c.signer, c.slot, c.station, "key", c.now_ms);
+    if (c.body_but_process === undefined) {
+      reportError(build, c.code);
+      continue;
+    }
+    const body = JSON.parse(build().bodyJson());
+    eq(body.process, m.verifierReportProcess(), `${c.label}: this instance's process`);
+    delete body.process;
+    same(body, c.body_but_process, c.label);
+  }
+});
+check("verifier report: the immutable request", () => {
+  for (const c of vrep.request) {
+    const log = vrepLog(c);
+    const request = (challenge, slot) => new m.VerifierReportRequest(log, str(challenge), c.signer, slot, c.station, c.key, c.now_ms);
+    const held = request(c.challenge, c.slot);
+    const body = held.bodyJson();
+    const sr = held.signRequest();
+    eq(sr.purpose, c.sign_request.purpose, "purpose");
+    eq(sr.freshConfirmation, false, "no confirmation");
+    eq(sr.label, c.sign_request.label, "label");
+    eq(sr.keyId, c.key, "key");
+    eq(sr.bodyJson, body, "the held body shown");
+    eq(hex(sr.input), hex(m.encodeFields([utf8(sr.label), utf8(body)])), "input");
+    for (const f of c.finishes) {
+      const input = f.over === "held" ? sr.input : request({ ...c.challenge, slot: f.over.slot }, f.over.slot).signRequest().input;
+      const sig = signWith(f.signed_with, input);
+      if (f.code === undefined) eq(held.finish(sig), `{"body":${body},"sig":"${Buffer.from(sig).toString("base64url")}"}`, `${c.label} ${f.label}`);
+      else reportError(() => held.finish(sig), f.code);
+    }
+    eq(held.bodyJson(), body, "the held body never changes");
+  }
+});
+check("verifier report: a bot signs with its own key", () => {
+  const c = vrep.request.find((r) => r.signer.startsWith("service:"));
+  const store = new m.SoftwareKeyStore();
+  store.insertEd25519(c.key, unhex(keys["svc-discord"].auth.secret_hex));
+  store.insertP256("dev-phone/auth", unhex(keys["dev-phone"].auth.secret_hex));
+  const log = vrepLog(c);
+  const sign = (key) => m.signVerifierReport(store, log, str(c.challenge), c.signer, c.slot, c.station, key, c.now_ms);
+  const v = m.verifyVerifierReport(log, sign(c.key), str(c.challenge), c.now_ms);
+  eq(v.kind, "service", "kind");
+  eq(v.process, m.verifierReportProcess(), "process");
+  reportError(() => sign("dev-phone/auth"), "bad_signature");
+});
+
+// ------------------------------------------- a manager's signer report
+// r9-vectors-signer-report (host-work-v1 §11.1 "The signer report"; Astation
+// #114 item 4): each challenge read or refused; each report verified with
+// its exported records and roster (v2), or refused with kind report and its
+// code; each builder case as a SignerReportRequest (its body but the process
+// and the roster's hash, which are this instance's: the hash recomputed
+// here over the case's roster and this instance's process); the immutable
+// request's finishes, signed here with Node's crypto (another body, another
+// member: refused); and the synchronous signer with a software key.
+const srep = load("r9-vectors-signer-report");
+// A builder case's journal: its roster the file's ids, then this instance's
+// own process when the case's own_process says so.
+const srepJournal = (c) => ({ ...c.journal, processes: [...c.journal.processes, ...(c.own_process ? [m.verifierReportProcess()] : [])] });
+// SHA-256(enc(["atem-signer-report-processes-v1", p1…pn])) over the raw ids
+// sorted by bytes.
+const srepProcessesHash = (ids) => {
+  const raw = ids.map((p) => Buffer.from(p, "base64url")).sort(Buffer.compare);
+  return createHash("sha256").update(m.encodeFields([utf8("atem-signer-report-processes-v1"), ...raw])).digest("hex");
+};
+const srepLog = (c) => {
+  const now = { wallMs: c.now_ms, monoMs: 1000, bootId: "boot-1" };
+  const chain = c.chain.map((label) => str(srep.entries.find((e) => e.label === label).entry));
+  const log = m.MembershipLog.verify(ACCOUNT, GENESIS, [...L, ...chain], now);
+  if (c.freeze !== undefined) log.extend([entry(c.freeze)], now);
+  return log;
+};
+const recoveryOut = (r) => ({
+  generation: r.generation,
+  plan_id: r.planId,
+  candidate_feed_id: r.candidateFeedId,
+  source_hash: r.sourceHash,
+  evidence_hash: r.evidenceHash,
+});
+const recoveryIn = (r) => ({
+  generation: r.generation,
+  planId: r.plan_id,
+  candidateFeedId: r.candidate_feed_id,
+  sourceHash: r.source_hash,
+  evidenceHash: r.evidence_hash,
+});
+const srepOut = (v) => ({
+  signer: v.signer,
+  slot: v.slot,
+  process: v.process,
+  connection: v.connection,
+  head: head(v.head),
+  at_head: v.atHead,
+  recovery: recoveryOut(v.recovery),
+  journal: {
+    id: v.journal.id,
+    since: v.journal.since,
+    revision: v.journal.revision,
+    records: v.journal.records,
+    records_hash: v.journal.recordsHash,
+    drafts: v.journal.drafts,
+    drafts_hash: v.journal.draftsHash,
+    processes: v.journal.processes,
+    processes_hash: v.journal.processesHash,
+  },
+  records: v.records,
+  processes: v.processes,
+});
+check("signer report: challenges", () => {
+  for (const c of srep.challenges) {
+    if (c.fields === undefined) {
+      reportError(() => m.parseSignerReportChallenge(c.text), c.code);
+      continue;
+    }
+    const r = m.parseSignerReportChallenge(c.text);
+    same(
+      { signer: r.signer, slot: r.slot, origin: r.origin, connection: r.connection, nonce: r.nonce, issued_at: r.issuedAt, expires_at: r.expiresAt, recovery: recoveryOut(r.recovery) },
+      c.fields,
+      c.label,
+    );
+  }
+  const recovery = recoveryIn(srep.challenges[0].fields.recovery);
+  const fresh = (origin) => m.parseSignerReportChallenge(m.signerReportChallenge("member:dev-phone", "astation-ios", origin, 3, 1793264000000, 1793264030000, recovery));
+  const [one, two] = [fresh("https://Station-Dev.agora.build/"), fresh("https://station-dev.agora.build")];
+  eq(one.origin, "https://station-dev.agora.build", "the Station normalized");
+  same(recoveryOut(one.recovery), srep.challenges[0].fields.recovery, "the recovery echoed");
+  if (one.nonce === two.nonce) throw new Error("a fresh nonce each time");
+  reportError(() => m.signerReportChallenge("member:dev-phone", "astation-ios", "https://station-dev.agora.build", 3, 1793264000000, 1793264030000, { ...recovery, generation: "07" }), "malformed");
+  reportError(() => m.signerReportChallenge("service:svc-discord", "astation-ios", "https://station-dev.agora.build", 3, 1793264000000, 1793264030000, recovery), "malformed");
+});
+check("signer report: reports", () => {
+  for (const c of [...srep.valid, ...srep.invalid]) {
+    const verify = () => m.verifySignerReport(srepLog(c), c.report, str(c.challenge), c.exported, c.exported_processes, c.now_ms);
+    if (c.expect !== undefined) same(srepOut(verify()), c.expect, c.label);
+    else reportError(verify, c.code);
+  }
+  // Among them: a body in signing with no saved signature, a high S.
+  const byCase = Object.fromEntries([...srep.valid, ...srep.invalid].map((c) => [c.label, c]));
+  eq(byCase.records_possibly_signed.code, "records_mismatch", "records_possibly_signed");
+  eq(byCase.not_a_manager.code, "not_a_manager", "not_a_manager");
+  eq(byCase.high_s_signature.code, "bad_signature", "high_s_signature");
+  eq(byCase.processes_own_absent.code, "processes_mismatch", "processes_own_absent");
+  eq(byCase.v1_report.code, "malformed", "v1_report");
+});
+check("signer report: the builder", () => {
+  for (const c of [...srep.builder, ...srep.request]) {
+    const build = () => new m.SignerReportRequest(srepLog(c), str(c.challenge), c.signer, c.slot, c.station, srepJournal(c), "key", c.now_ms);
+    if (c.body_but_process === undefined) {
+      reportError(build, c.code);
+      continue;
+    }
+    const body = JSON.parse(build().bodyJson());
+    eq(body.process, m.verifierReportProcess(), `${c.label}: this instance's process`);
+    eq(body.journal.processes_hash, srepProcessesHash(srepJournal(c).processes), `${c.label}: the roster's hash`);
+    delete body.process;
+    delete body.journal.processes_hash;
+    same(body, c.body_but_process, c.label);
+  }
+});
+check("signer report: the plan predicate", () => {
+  // signerReportPlanRecord: {type: "in_plan"} or {type: "not_in_plan",
+  // reason}, or kind report with its code; every reason among them.
+  const reasons = new Set();
+  for (const c of srep.plan_predicate) {
+    const judge = () => m.signerReportPlanRecord(srepLog(c), c.body, c.member, c.origin);
+    if (c.code !== undefined) {
+      reportError(judge, c.code);
+      continue;
+    }
+    const want = c.in_plan ? { type: "in_plan" } : { type: "not_in_plan", reason: c.reason };
+    same(judge(), want, c.label);
+    if (!c.in_plan) reasons.add(c.reason);
+  }
+  same([...reasons].sort(), ["another_account", "another_genesis", "another_origin", "another_signer"], "every reason");
+});
+check("signer report: the immutable request", () => {
+  for (const c of srep.request) {
+    const log = srepLog(c);
+    const request = (challenge, slot) => new m.SignerReportRequest(log, str(challenge), c.signer, slot, c.station, srepJournal(c), c.key, c.now_ms);
+    const held = request(c.challenge, c.slot);
+    const body = held.bodyJson();
+    const sr = held.signRequest();
+    eq(sr.purpose, c.sign_request.purpose, "purpose");
+    eq(sr.freshConfirmation, true, "a fresh confirmation");
+    eq(sr.label, c.sign_request.label, "label");
+    eq(sr.keyId, c.key, "key");
+    eq(sr.bodyJson, body, "the held body shown");
+    eq(hex(sr.input), hex(m.encodeFields([utf8(sr.label), utf8(body)])), "input");
+    for (const f of c.finishes) {
+      const input = f.over === "held" ? sr.input : request({ ...c.challenge, slot: f.over.slot }, f.over.slot).signRequest().input;
+      const sig = signWith(f.signed_with, input);
+      if (f.code === undefined) eq(held.finish(sig), `{"body":${body},"sig":"${Buffer.from(sig).toString("base64url")}"}`, `${c.label} ${f.label}`);
+      else reportError(() => held.finish(sig), f.code);
+    }
+    eq(held.bodyJson(), body, "the held body never changes");
+  }
+});
+check("signer report: the synchronous signer, with a software key", () => {
+  const c = srep.request.find((r) => r.signer === "member:dev-phone");
+  const store = new m.SoftwareKeyStore();
+  store.insertP256("dev-phone/auth", unhex(keys["dev-phone"].auth.secret_hex));
+  store.insertP256("dev-mac/auth", unhex(keys["dev-mac"].auth.secret_hex));
+  const log = srepLog(c);
+  const sign = (key) => m.signSignerReport(store, log, str(c.challenge), c.signer, c.slot, c.station, srepJournal(c), key, c.now_ms);
+  const records = ["phone_revoke", "phone_interrupt", "phone_host_interrupt"].map((l) => m.canonicalJson(str(srep.records.find((r) => r.label === l).record)));
+  const roster = srepJournal(c).processes;
+  const v = m.verifySignerReport(log, sign(c.key), str(c.challenge), records, roster, c.now_ms);
+  eq(v.process, m.verifierReportProcess(), "process");
+  eq(v.journal.records, 3, "records");
+  eq(v.journal.processes, roster.length, "processes");
+  if (!v.processes.includes(m.verifierReportProcess())) throw new Error("its own process in the verified roster");
+  reportError(() => m.verifySignerReport(log, sign(c.key), str(c.challenge), records, [m.verifierReportProcess()], c.now_ms), "processes_mismatch");
+  reportError(() => sign("dev-mac/auth"), "bad_signature");
+});
+
+// ------------------------------------- a manager's Station binding proof
+// r9-vectors-station-binding (delegated host-work III.5 (b); Atem's answer
+// on #120 comment 7207827118): Astation's three posted examples through the
+// encoding exports (each challenge read, its digest, both signatures); each
+// challenge read or refused, and a Station's fresh one; each proof verified,
+// or refused with kind report and its code; each builder case as a
+// StationBindingRequest (its body the challenge); the immutable request's
+// finishes, signed here with Node's crypto (another body, another member:
+// refused); and the synchronous signer with a software key.
+const sbind = load("r9-vectors-station-binding");
+const sbindLog = (c) => {
+  const now = { wallMs: c.now_ms, monoMs: 1000, bootId: "boot-1" };
+  const chain = c.chain.map((label) => str(sbind.entries.find((e) => e.label === label).entry));
+  const log = m.MembershipLog.verify(ACCOUNT, GENESIS, [...L, ...chain], now);
+  if (c.freeze !== undefined) log.extend([entry(c.freeze)], now);
+  return log;
+};
+const sbindExpected = (e) =>
+  e.type === "never_bound" ? { state: "never_bound" } : { state: e.type, binding_id: e.bindingId, version: e.version, owner: e.owner };
+const sbindChallenge = (c) => ({
+  type: "atem-station-binding",
+  v: 1,
+  action: c.action,
+  origin: c.origin,
+  issuer: c.issuer,
+  subject: c.subject,
+  auth_time: c.authTime,
+  account_id: c.accountId,
+  genesis_hash: c.genesisHash,
+  head: head(c.head),
+  signer: c.signer,
+  expected_binding: sbindExpected(c.expectedBinding),
+  nonce: c.nonce,
+  issued_at: c.issuedAt,
+  expires_at: c.expiresAt,
+});
+const sbindOut = (v) => ({
+  action: v.action,
+  signer: v.signer,
+  head: head(v.head),
+  at_head: v.atHead,
+  account_id: v.accountId,
+  genesis_hash: v.genesisHash,
+  issuer: v.issuer,
+  subject: v.subject,
+  auth_time: v.authTime,
+  expected_binding: sbindExpected(v.expectedBinding),
+  nonce: v.nonce,
+  expires_at: v.expiresAt,
+});
+const sbindClaims = (e) => ({ issuer: e.issuer, subject: e.subject, authTime: e.auth_time });
+check("station binding: Astation's examples", () => {
+  for (const c of sbind.external.cases) {
+    same(sbindChallenge(m.parseStationBindingChallenge(str(c.challenge))), c.challenge, c.challenge.action);
+    const body = utf8(m.canonicalJson(str(c.challenge)));
+    eq(createHash("sha256").update(m.signingInput("station_binding", body)).digest("hex"), c.signing_input_sha256, `${c.challenge.action}: digest`);
+    for (const k of sbind.external.public_keys) {
+      const sig = b64u(c[`${k.alg}_sig`]);
+      m.verifySignature(k.alg, b64u(k.pub), "station_binding", body, sig);
+      throwsCode(() => m.verifySignature(k.alg, b64u(k.pub), "signer_report", body, sig), "bad_signature");
+    }
+  }
+});
+check("station binding: challenges", () => {
+  for (const c of sbind.challenges) {
+    if (c.fields === undefined) reportError(() => m.parseStationBindingChallenge(c.text), c.code);
+    else same(sbindChallenge(m.parseStationBindingChallenge(c.text)), c.fields, c.label);
+  }
+  const g = sbind.valid[0].challenge;
+  const fresh = (origin, action, expected, expiresAt) =>
+    m.stationBindingChallenge(action, origin, sbindClaims(g), g.account_id, g.genesis_hash, g.head, g.signer, expected, g.issued_at, expiresAt);
+  const [one, two] = [fresh("https://Station-Dev.agora.build/", "bind", { type: "never_bound" }, g.expires_at), fresh(g.origin, "bind", { type: "never_bound" }, g.expires_at)];
+  eq(m.canonicalJson(one), one, "canonical JSON");
+  const [a, b] = [m.parseStationBindingChallenge(one), m.parseStationBindingChallenge(two)];
+  eq(a.origin, "https://station-dev.agora.build", "the Station normalized");
+  if (a.nonce === b.nonce) throw new Error("a fresh nonce each time");
+  same({ ...sbindChallenge(a), nonce: g.nonce }, g, "the vectors' bind but its nonce");
+  reportError(() => fresh(g.origin, "bind", { type: "never_bound" }, g.expires_at + 1), "malformed");
+  reportError(() => fresh(g.origin, "transfer", { type: "never_bound" }, g.expires_at), "malformed");
+  reportError(() => fresh(g.origin, "unbind", { type: "bound", bindingId: "bind-0001", version: 1, owner: "ab00000000000000000000000009" }, g.expires_at), "malformed");
+});
+check("station binding: proofs", () => {
+  for (const c of [...sbind.valid, ...sbind.invalid]) {
+    const verify = () => m.verifyStationBinding(sbindLog(c), c.proof, str(c.challenge), c.now_ms);
+    if (c.expect !== undefined) same(sbindOut(verify()), c.expect, c.label);
+    else reportError(verify, c.code);
+  }
+  const byCase = Object.fromEntries([...sbind.valid, ...sbind.invalid].map((c) => [c.label, c]));
+  eq(byCase.demoted_manager.code, "not_a_manager", "demoted_manager");
+  eq(byCase.high_s_signature.code, "bad_signature", "high_s_signature");
+  eq(byCase.unbind_p256.expect.action, "unbind", "unbind_p256");
+});
+check("station binding: the builder", () => {
+  for (const c of [...sbind.builder, ...sbind.request]) {
+    const build = () => new m.StationBindingRequest(sbindLog(c), str(c.challenge), c.signer, c.station, sbindClaims(c.expected), "key", c.now_ms);
+    if (c.body_json === undefined) {
+      reportError(build, c.code);
+      continue;
+    }
+    const request = build();
+    eq(request.bodyJson(), c.body_json, c.label);
+    same(sbindChallenge(request.challenge()), c.challenge, `${c.label}: the challenge shown`);
+  }
+});
+check("station binding: the immutable request", () => {
+  for (const c of sbind.request) {
+    const log = sbindLog(c);
+    const request = (challenge) => new m.StationBindingRequest(log, str(challenge), c.signer, c.station, sbindClaims(c.expected), c.key, c.now_ms);
+    const held = request(c.challenge);
+    const body = held.bodyJson();
+    const sr = held.signRequest();
+    eq(sr.purpose, c.sign_request.purpose, "purpose");
+    eq(sr.freshConfirmation, true, "a fresh confirmation");
+    eq(sr.label, c.sign_request.label, "label");
+    eq(sr.keyId, c.key, "key");
+    eq(sr.bodyJson, body, "the held body shown");
+    eq(hex(sr.input), hex(m.encodeFields([utf8(sr.label), utf8(body)])), "input");
+    for (const f of c.finishes) {
+      const input = f.over === "held" ? sr.input : request({ ...c.challenge, nonce: f.over.nonce }).signRequest().input;
+      const sig = signWith(f.signed_with, input);
+      if (f.code === undefined) eq(held.finish(sig), `{"body":${body},"sig":"${Buffer.from(sig).toString("base64url")}"}`, `${c.label} ${f.label}`);
+      else reportError(() => held.finish(sig), f.code);
+    }
+    eq(held.bodyJson(), body, "the held body never changes");
+  }
+});
+check("station binding: the synchronous signer, with a software key", () => {
+  const c = sbind.request.find((r) => r.signer === "member:dev-phone");
+  const store = new m.SoftwareKeyStore();
+  store.insertP256("dev-phone/auth", unhex(keys["dev-phone"].auth.secret_hex));
+  store.insertP256("dev-mac/auth", unhex(keys["dev-mac"].auth.secret_hex));
+  const log = sbindLog(c);
+  const sign = (key) => m.signStationBinding(store, log, str(c.challenge), c.signer, c.station, sbindClaims(c.expected), key, c.now_ms);
+  const v = m.verifyStationBinding(log, sign(c.key), str(c.challenge), c.now_ms);
+  eq(v.atHead, true, "at the head");
+  reportError(() => sign("dev-mac/auth"), "bad_signature");
+});
+
 // ---------------------------------- delegated host work: control records
 // r9-vectors-host-work-control: every record parses and verifies on each of
 // its chains as `checks` says (or its parse refuses it, `parse_error`); the
@@ -495,6 +971,9 @@ check("verifier inventory: version and known actions (R9.2)", () => {
 // again, whole or from its parts per principal, only for its own device
 // list; and a handle never changes, so a failed commit loses no effect.
 const ctl = load("r9-vectors-host-work-control");
+// The entries the control vectors carry themselves (a second service's
+// service_add, SO7), resolved by label in their chains as L's are.
+for (const e of ctl.entries) byLabel[e.label] = e;
 const ctlByLabel = Object.fromEntries(ctl.records.map((r) => [r.label, r]));
 const CONTROL_FIELDS = ["type", "v", "account_id", "genesis_hash", "origin", "feed_id", "principal", "principal_key", "signer", "action", "interrupt_running", "revoke_seq", "record_id", "issued_at", "about"];
 // The typed body of a record's body JSON (null: a field the body doesn't have).
@@ -531,7 +1010,12 @@ const verdictOf = (chain, got) => {
 };
 check("control records: every record parses and verifies on its chains as the vectors say", () => {
   let verdicts = 0;
-  const svc = ctl.services["svc-discord"].auth_key;
+  // A service's auth_key: the file's `services` (svc-discord), else the
+  // service_add among its own entries (svc-other, SO7).
+  const serviceKey = (principal) => {
+    const id = principal.slice("service:".length);
+    return ctl.services[id]?.auth_key ?? ctl.entries.map((e) => e.entry.body.member).find((x) => x?.device_id === id).auth_key;
+  };
   for (const r of ctl.records) {
     const json = str(r.record);
     if (r.parse_error !== undefined) {
@@ -545,6 +1029,7 @@ check("control records: every record parses and verifies on its chains as the ve
     eq(hex(info.signingInput), r.signing_input_hex, r.label);
     eq(hex(m.signingInput("host_work_control", utf8(r.jcs))), r.signing_input_hex, r.label);
     if (r.r9_svc !== undefined) {
+      const svc = serviceKey(r.record.body.principal);
       eq(m.serviceKeyFingerprint(svc.alg, b64u(svc.pub)), r.r9_svc, r.label);
       eq(r.record.body.principal_key === r.r9_svc, r.checks[0].reason !== "key_mismatch", `${r.label} principal_key`);
     }
@@ -714,7 +1199,7 @@ const ACKS = readdirSync(fixturesDir)
   .sort();
 for (const name of ACKS) {
   check(`Station acks: ${name} through AckLedgerHandle`, () => {
-    eq(ACKS.length, 6, "the acknowledgment fixtures");
+    eq(ACKS.length, 8, "the acknowledgment fixtures");
     const f = load(name);
     const setup = f.setup;
     const st = setup.station;
@@ -723,7 +1208,15 @@ for (const name of ACKS) {
     let now = setup.station_now_ms;
     let clientId = setup.report_client_id;
     const input = (on, step) => {
-      if (step.control_record !== undefined) return on.record(ctlRecord(step.control_record), step.revoked_at_ms ?? now, step.covered_hosts, now);
+      // No revoked_at_ms: no authenticated original time.
+      if (step.control_record !== undefined) return on.record(ctlRecord(step.control_record), step.revoked_at_ms, step.covered_hosts, now);
+      if (step.learn_revoked_at !== undefined) {
+        if (step.refused !== undefined) {
+          throwsCode(() => on.learnRevokedAt(step.learn_revoked_at, step.revoked_at_ms, now), step.refused);
+          return undefined;
+        }
+        return on.learnRevokedAt(step.learn_revoked_at, step.revoked_at_ms, now);
+      }
       if (step.control_ack !== undefined) {
         const link = linkOf(setup.links[step.link]);
         if (step.refused !== undefined) {
@@ -746,8 +1239,12 @@ for (const name of ACKS) {
     const sendable = (id) => {
       if (!ledger.pendingReports().some((i) => i.reportId === id)) throw new Error(`${id} is not sendable`);
     };
-    for (const step of f.steps) {
-      if ("control_record" in step || "control_ack" in step || "tick" in step) {
+    // A branch is another history from the committed state, kept apart:
+    // its steps between a save and a restore of the Station.
+    const flat = (steps) => steps.flatMap((s) => ("branch" in s ? [{ branch_start: true }, ...flat(s.branch), { branch_end: true }] : [s]));
+    const saved = [];
+    for (const step of flat(f.steps)) {
+      if ("control_record" in step || "control_ack" in step || "learn_revoked_at" in step || "tick" in step) {
         const t = input(ledger, step);
         if (t === undefined) continue;
         made(t, step);
@@ -760,6 +1257,31 @@ for (const name of ACKS) {
         made(t1, step.replica);
         commit(t1);
         eq(input(m.AckLedgerHandle.fromJson(committed), step.replica).made, [], `${name} the replica that lost`);
+      } else if ("either_order" in step) {
+        // Two Stations take the two inputs in either order: the same next
+        // state and the same reports; the first commits.
+        const both = (x, y) => {
+          const t1 = input(m.AckLedgerHandle.fromJson(committed), x);
+          const t2 = input(t1.next, y);
+          return [t2.next, [...t1.made, ...t2.made].map((i) => i.reportId)];
+        };
+        const [x, y] = step.either_order;
+        const [n1, m1] = both(x, y);
+        const [n2, m2] = both(y, x);
+        eq(n1.toJson(), n2.toJson(), `${name} either order's states`);
+        eq(m1, m2, `${name} either order's reports`);
+        eq(m1, step.made, `${name} made`);
+        committed = n1.toJson();
+        ledger = n1;
+      } else if ("branch_start" in step) {
+        saved.push([ledger, committed, now, clientId]);
+        ledger = m.AckLedgerHandle.fromJson(committed);
+      } else if ("branch_end" in step) {
+        [ledger, committed, now, clientId] = saved.pop();
+      } else if ("expect_start" in step) {
+        // Each revocation's start, as the state keeps it.
+        const starts = Object.fromEntries(Object.entries(JSON.parse(ledger.toJson()).revocations).map(([p, r]) => [p, r.revoked_at_ms]));
+        eq(canon(starts), canon(step.expect_start), `${name} starts`);
       } else if ("advance_ms" in step) {
         now += step.advance_ms;
       } else if ("restart" in step) {
@@ -780,6 +1302,9 @@ for (const name of ACKS) {
         if (t !== undefined) commit(t);
       } else if ("expect_resign_alerts" in step) {
         eq(ledger.resignAlerts(), step.expect_resign_alerts.map((l) => ctlByLabel[l].record.body.record_id).sort(), `${name} resign alerts`);
+      } else if ("expect_counts" in step) {
+        // The ledger's counts, as its state writes them (`done`).
+        eq(canon(JSON.parse(ledger.toJson()).done), canon(step.expect_counts), `${name} counts`);
       } else if ("expect_dropped" in step) {
         eq(ledger.droppedReports(), step.expect_dropped, `${name} dropped`);
       } else if ("expect_refused" in step) {
@@ -800,6 +1325,116 @@ for (const name of ACKS) {
     }
   });
 }
+// The snapshot checker (Astation #114, items 2 and 6): every case of the
+// control vectors' `snapshots` through checkControlSnapshotConsistency, and
+// its input refused outside its grammar.
+const snapshotOut = (a) => {
+  if (a.type === "consistent") return { consistent: true };
+  const v = { consistent: false, index: a.index, code: a.code, principal: a.principal };
+  if (a.recordId !== null) v.record_id = a.recordId;
+  if (a.reason !== null) v.reason = a.reason;
+  if (a.effect !== null) v.effect = a.effect;
+  if (a.revokeSeq !== null) v.revoke_seq = a.revokeSeq;
+  return v;
+};
+check("control snapshots: every case through checkControlSnapshotConsistency", () => {
+  const run = (c, edit = {}) => {
+    const a = {
+      origin: c.origin,
+      candidate: c.candidate_feed_id,
+      retained: c.retained.map(ctlRecord),
+      snapshot: c.snapshot.map(ctlRecord),
+      marks: Object.entries(c.marks).map(([principal, markMs]) => ({ principal, markMs })),
+      covered: c.covered,
+      provisioned: c.provisioned,
+      ...edit,
+    };
+    return m.checkControlSnapshotConsistency(logAfter(c.chain), a.origin, a.candidate, a.retained, a.snapshot, a.marks, a.covered, a.provisioned);
+  };
+  if (ctl.snapshots.length < 8) throw new Error(`${ctl.snapshots.length} snapshot cases`);
+  for (const c of ctl.snapshots) same(snapshotOut(run(c)), c.expect, c.label);
+  if (!ctl.snapshots.some((c) => c.expect.code === "coverage_dropped")) throw new Error("a coverage_dropped case");
+  const n1 = ctl.snapshots.find((c) => c.label === "N1_retained_native_revoke");
+  const mark = { principal: "service:svc-discord", markMs: n1.marks["service:svc-discord"] };
+  throwsCode(() => run(n1, { snapshot: [ctlRecord("A2_cover"), ctlRecord("P4_unknown_field")] }), "unknown_field");
+  throwsCode(() => run(n1, { origin: `${n1.origin}/` }), "malformed");
+  throwsCode(() => run(n1, { candidate: n1.candidate_feed_id.toUpperCase() }), "malformed");
+  throwsCode(() => run(n1, { marks: [mark, mark] }), "malformed");
+  throwsCode(() => run(n1, { marks: [{ principal: "member:dev-mac", markMs: 1 }] }), "malformed");
+  throwsCode(() => run(n1, { marks: [{ ...mark, mark_ms: 1 }] }), "malformed");
+  throwsCode(() => run(n1, { covered: ["service:svc-discord", "service:svc-discord"] }), "malformed");
+  throwsCode(() => run(n1, { provisioned: ["host:host-a"] }), "malformed");
+  throwsCode(() => run(n1, { provisioned: ["service:svc-discord", "service:svc-discord"] }), "malformed");
+});
+// A current manager's re-signed copy of a former manager's stop
+// (r9-vectors-resigned-copy; host-work-v1 §11.1, condition (c)): each case
+// through checkResignedCopy (the copy, or kind invalid with the copy
+// check's code and detail), and the snapshots the effect-only checker
+// passes whose stop the copy check refuses.
+const rcopy = load("r9-vectors-resigned-copy");
+// L, the case's chain (the file's entries), then its freeze carriage.
+const rcopyLog = (c) => {
+  const now = { wallMs: c.now_ms, monoMs: 1000, bootId: "boot-1" };
+  const chain = c.chain.map((label) => str(rcopy.entries.find((e) => e.label === label).entry));
+  const log = m.MembershipLog.verify(ACCOUNT, GENESIS, [...L, ...chain], now);
+  if (c.freeze !== undefined) log.extend([entry(c.freeze)], now);
+  return log;
+};
+const rcopyRecord = (label) => str(rcopy.records.find((r) => r.label === label).record);
+const copyRefusal = (f) => {
+  try {
+    f();
+  } catch (e) {
+    eq(e.kind, "invalid", "kind");
+    return { code: e.code, ...(e.detail !== "" ? { detail: e.detail } : {}) };
+  }
+  throw new Error("expected a refusal, nothing thrown");
+};
+check("resigned copy: every record verifies on its chains as `checks` says", () => {
+  let verdicts = 0;
+  for (const r of rcopy.records) {
+    const json = str(r.record);
+    if (r.parse_error !== undefined) {
+      throwsCode(() => m.verifyControlRecord(logL(), json), r.parse_error);
+      continue;
+    }
+    for (const c of r.checks) {
+      // The file's verdicts name the signer only (no key_seq).
+      const { key_seq: _, ...got } = verdictOf(c.chain, m.verifyControlRecord(rcopyLog({ chain: c.chain, now_ms: rcopy.cases[0].now_ms }), json));
+      same(got, c, `${r.label} on ${c.chain}`);
+      verdicts++;
+    }
+  }
+  if (verdicts < 100) throw new Error(`${verdicts} verdicts`);
+});
+check("resigned copy: every case through checkResignedCopy", () => {
+  same(m.resignedCopyCodes(), rcopy.codes, "codes");
+  const codes = new Set();
+  for (const c of rcopy.cases) {
+    const judge = () => m.checkResignedCopy(rcopyLog(c), c.original_json, c.copy_json, c.candidate_feed_id);
+    if (c.expect === undefined) {
+      const got = copyRefusal(judge);
+      same(got, { code: c.code, ...(c.detail !== undefined ? { detail: c.detail } : {}) }, c.label);
+      codes.add(got.code);
+      continue;
+    }
+    const v = judge();
+    const out = { original_record_id: v.originalRecordId, copy_record_id: v.copyRecordId, signer: v.signer, principal: v.principal, action: v.action };
+    if (v.feed !== null && v.feed !== undefined) out.feed = v.feed;
+    same(out, c.expect, c.label);
+  }
+  same([...codes].sort(), [...rcopy.codes].sort(), "every code");
+});
+check("resigned copy: the snapshot checker passes what the copy check refuses", () => {
+  for (const p of rcopy.checker_passes) {
+    const snap = p.snapshot;
+    const marks = Object.entries(snap.marks).map(([principal, markMs]) => ({ principal, markMs }));
+    const a = m.checkControlSnapshotConsistency(rcopyLog(p), snap.origin, snap.candidate_feed_id, snap.retained.map(rcopyRecord), snap.snapshot.map(rcopyRecord), marks, snap.covered, snap.provisioned);
+    same(snapshotOut(a), snap.expect, `${p.label}: consistent`);
+    const got = copyRefusal(() => m.checkResignedCopy(rcopyLog(p), rcopyRecord(p.original), rcopyRecord(p.copy), p.candidate_feed_id));
+    same(got, { code: p.code, detail: p.detail }, `${p.label}: refused as a copy`);
+  }
+});
 check("Station acks: a call never changes its handle; the state loads only as written", () => {
   const f = load("r9-control-ack-per-effect");
   const st = f.setup.station;
@@ -837,6 +1472,8 @@ check("Station acks: a call never changes its handle; the state loads only as wr
   throwsCode(() => l.ack({ ...linkB, hostID: "host-b" }, ack, nowMs), "malformed");
   throwsCode(() => l.ack(linkB, ack.replaceAll("host-b", "host-c"), nowMs), "not_the_link");
   throwsCode(() => l.record(ctlRecord("P4_unknown_field"), 0, [], nowMs), "unknown_field");
+  throwsCode(() => l.learnRevokedAt("service:svc-discord", 2 ** 53, nowMs), "malformed");
+  throwsCode(() => l.learnRevokedAt("service:svc-other", 0, nowMs), "unknown_revocation");
 });
 check("Station calls: fixture acks read and write back; pages, heads and fetches round-trip; builders refuse what readers refuse", () => {
   for (const name of ACKS) {
@@ -1179,7 +1816,7 @@ check("host mail: every envelope check's verdict (openEnvelope)", () => {
     mailExpect(c, m.openEnvelope(str(mailObject[c.object].object), mailList(c.chain), mailRecipient(c.receiver), store, c.now));
     n++;
   }
-  if (n < 44) throw new Error(`${n} checks`);
+  if (n < 60) throw new Error(`${n} checks`);
 });
 check("host mail: every result check's verdict (acceptResult)", () => {
   const store = mailStore();
@@ -1188,7 +1825,7 @@ check("host mail: every result check's verdict (acceptResult)", () => {
     mailExpect(c, m.acceptResult(str(mailObject[c.object].object), mailList(c.chain), mailRecipient(c.receiver), mailOutbox(c.outbox), store, c.now));
     n++;
   }
-  if (n < 9) throw new Error(`${n} checks`);
+  if (n < 20) throw new Error(`${n} checks`);
 });
 
 // ---------------------------------------------------------------- recovery
@@ -1420,10 +2057,12 @@ check("verifyCommit host_trust_gen (r9-vectors-pairing)", () => {
 // The prompt framing (delegated host-work design III.2) over
 // designs/protocol/fixtures/host-work/: the escaping and the marker check,
 // the Unicode version they are pinned to, the preflight size check and (a
-// test-vectors build only) the rendering, byte for byte.
+// test-vectors build only) the rendering, byte for byte, the host-result
+// header's included (framing-host-result-v1.json).
 const loadWork = (name) => JSON.parse(readFileSync(join(fixturesDir, "host-work", `${name}.json`), "utf8"));
 const framing = loadWork("prompt-framing-v1");
 const framingSize = loadWork("framing-size-v1");
+const framingHost = loadWork("framing-host-result-v1");
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 // A tag's 60 bits as written (XXXX-XXXX-XXXX, Crockford base32): a BigInt,
 // which is what the binding takes (60 bits don't fit a JS number).
@@ -1487,6 +2126,40 @@ check("framing: rendered prompts byte for byte, tags from their bits (vectors on
   delete headless.header;
   throwsCode(() => m.framingRenderForVectors(str(headless), 1n), "malformed");
 });
+check("framing: the host-result header's prompts byte for byte, its refusals and its size (vectors only)", () => {
+  // Another host's reply names that host and no session; the file's tag,
+  // rule line and Unicode version are prompt-framing-v1.json's.
+  for (const key of ["tag", "rule", "unicode_version"]) eq(framingHost[key], framing[key], key);
+  const bits = tagBitsOf(framingHost.tag);
+  eq(framingHost.prompts.length, 4);
+  for (const p of framingHost.prompts) {
+    const h = p.input.header;
+    eq(h.kind, "host_result", p.name);
+    eq("session" in h, false, `${p.name}: no session`);
+    const rendered = m.framingRenderForVectors(str(p.input), bits);
+    eq(rendered, p.rendered, p.name);
+    eq(Buffer.byteLength(rendered, "utf8"), p.bytes, `${p.name}: bytes`);
+    // The agreed first line, from the input's own verified fields.
+    const first = framingHost.first_line.split("<task_id>").join(h.task_id).split("host:<host_id>").join(h.sender);
+    eq(rendered.split("\n")[0], `[atem ${framingHost.tag}] ${first}`, `${p.name}: first line`);
+  }
+  // What is never rendered: a host result naming a session, a sender that
+  // isn't a host principal, and anything but another host's reply as the
+  // runtime delivers it (a context read back, another closing, a mark, a
+  // screenshot).
+  eq(framingHost.refused.length, 14);
+  for (const r of framingHost.refused) throwsCode(() => m.framingRenderForVectors(str(r.input), bits), r.code);
+  // The longest first and last lines are within the worst case the size
+  // checks count, which is prompt-framing-v1.json's: the bound doesn't move.
+  const size = framingHost.size;
+  eq(size.worst_case_lines, framing.size.worst_case_lines, "the worst case");
+  const outer = (rendered) => {
+    const lines = rendered.split("\n");
+    return Buffer.byteLength(lines[0], "utf8") + 1 + Buffer.byteLength(lines[lines.length - 1], "utf8") + 1;
+  };
+  eq(Math.max(...framingHost.prompts.map((p) => outer(p.rendered))), size.longest_host_result_lines, "the longest lines");
+  eq(size.longest_host_result_lines < size.worst_case_lines, true, "within the worst case");
+});
 check("framing: the size section (typical, worst, worst with a mark, at the bound)", () => {
   const size = framing.size;
   const vault = (id, version, n) => snapshot("vault", id, version, "c".repeat(n));
@@ -1539,11 +2212,110 @@ const requests = loadWork("requests-v1");
 check("host work: result_id known answers and the reply check (§11.5)", () => {
   eq(requests.result_ids.length, 2);
   for (const c of requests.result_ids) eq(m.hostWorkResultId(c.task_id), c.result_id, c.name);
-  eq(requests.answers.length, 3);
-  for (const c of requests.answers) {
+  const replies = requests.answers.filter((c) => c.result.result.kind === "reply" && c.request.data.op === "reply_query");
+  eq(replies.length, 9);
+  for (const c of replies) {
     const reply = c.result.result.reply;
     eq(reply === null || reply.result_id === m.hostWorkResultId(c.request.data.task_id), c.answers, c.name);
   }
+});
+// Every request case read as the core reads it (what sendJson seals): the
+// owner's work_query, reply_query, work_interrupt and work_resolve name a
+// host sender's selector task (its UUID v5, host-work-v1 §11.2, §11.5), read
+// as strictly as a UUID v4; the other task ops keep a UUID v4. And every
+// answers case correlated as the connection correlates a result it reads.
+check("host work: request vectors and result correlation (§11.2, §11.5)", () => {
+  for (const c of requests.cases) eq(m.hostWorkRequestValid(c.raw !== undefined ? c.raw : str(c.message)), c.valid, c.name);
+  for (const name of ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task"]) {
+    if (!requests.cases.some((c) => c.name === name && c.valid)) throw new Error(`${name} missing`);
+  }
+  eq(m.hostWorkRequestValid("not json"), false);
+  eq(requests.answers.length, 13);
+  for (const c of requests.answers) eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), c.answers, c.name);
+  // Read as strictly as the connection reads a record: a duplicate key
+  // (here a wrong `re` before the right one) is no result.
+  const answering = requests.answers.find((c) => c.answers);
+  const doubled = '{"re":"99999999-9999-4999-8999-999999999999",' + str(answering.result).slice(1);
+  eq(m.hostWorkResultAnswers(str(answering.request), doubled), false, "a duplicate key");
+});
+
+// The owner's reply_query of a host sender's selector task (host-work-v1
+// §11.2; Astation's ask, #120 comment 7082465179): the request reads and its
+// uppercase, version 3 and variant forms don't; no reply yet and a reply in
+// each state answer it, each with the selector task's own result_id; another
+// task's reply, the same reply to a work_query and a status to the
+// reply_query answer nothing.
+check("host work: the owner's reply_query of a selector task (§11.2)", () => {
+  const named = (list, name) => {
+    const c = requests[list].find((x) => x.name === name);
+    if (!c) throw new Error(`${name} missing`);
+    return c;
+  };
+  for (const [name, valid] of [
+    ["reply_query_selector_task", true],
+    ["reply_query_selector_task_upper_case", false],
+    ["reply_query_task_id_version_3", false],
+    ["reply_query_task_id_variant", false],
+  ]) {
+    eq(named("cases", name).valid, valid, name);
+    eq(m.hostWorkRequestValid(str(named("cases", name).message)), valid, name);
+  }
+  const selector = named("cases", "reply_query_selector_task").message.data.task_id;
+  for (const [name, state] of [
+    ["null_reply_answers_its_selector_task", null],
+    ["reply_publishing_answers_its_selector_task", "publishing"],
+    ["reply_submitted_answers_its_selector_task", "submitted"],
+    ["reply_refused_answers_its_selector_task", "refused"],
+    ["reply_dropped_answers_its_selector_task", "submitted"],
+  ]) {
+    const c = named("answers", name);
+    eq(c.request.data.op, "reply_query", name);
+    eq(c.request.data.task_id, selector, name);
+    const reply = c.result.result.reply;
+    if (state === null) eq(reply, null, name);
+    else {
+      eq(reply.state, state, name);
+      eq(reply.result_id, m.hostWorkResultId(selector), name);
+    }
+    eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), true, name);
+  }
+  eq(named("answers", "reply_dropped_answers_its_selector_task").result.result.reply.dropped, true);
+  for (const name of [
+    "another_tasks_reply_does_not_answer_a_selector_task",
+    "a_reply_does_not_answer_a_work_query",
+    "a_work_status_does_not_answer_a_reply_query",
+  ]) {
+    const c = named("answers", name);
+    eq(c.request.data.task_id, selector, name);
+    eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), false, name);
+  }
+});
+
+// Every reply result of the vectors (results, host-work-v1 §4 "Reply")
+// through hostWorkResultAnswers, as the answer to the owner's reply_query of
+// the selector task (reply_query_selector_task, whose id and host every
+// result names): as written, a case answers exactly when it is valid and its
+// result_id is the selector task's (reply_submitted's and reply_dropped's
+// name no task, so they don't); moved to the selector task's result_id (each
+// case whose own is a lowercase UUID v5: not the two about the id's form),
+// exactly when it is valid.
+check("host work: reply results read as the core reads them (§4, §11.2)", () => {
+  const request = requests.cases.find((c) => c.name === "reply_query_selector_task").message;
+  const derived = m.hostWorkResultId(request.data.task_id);
+  const replies = requests.results.filter((c) => c.result.result.kind === "reply");
+  eq(replies.length, 15);
+  let moved = 0;
+  for (const c of replies) {
+    const id = c.result.result.reply.result_id;
+    eq(m.hostWorkResultAnswers(str(request), str(c.result)), c.valid && id === derived, c.name);
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) {
+      const result = JSON.parse(str(c.result));
+      result.result.reply.result_id = derived;
+      eq(m.hostWorkResultAnswers(str(request), str(result)), c.valid, `${c.name}: as the selector task's`);
+      moved++;
+    }
+  }
+  eq(moved, 13);
 });
 
 console.log(`wasm conformance: ${passed} passed, ${failures.length} failed`);

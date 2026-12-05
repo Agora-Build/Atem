@@ -263,6 +263,9 @@ pub(super) fn check_send(
     count_send(&tx, config, from, workflow, now)
 }
 
+/// A delivery still queued when its task's sender completed the task.
+pub const COMPLETED_BY_SENDER: &str = "not delivered: its task was completed by its sender";
+
 const TASK_TOO_LARGE: &str = "the prompt with its context is over 32 KiB";
 const TASK_CONTROL_CHARACTERS: &str = "context has control characters";
 const TASK_TOO_MANY_SNAPSHOTS: &str = "at most 8 context snapshots";
@@ -293,6 +296,10 @@ pub(super) enum Frame {
         task_id: String,
         from_session: String,
     },
+    /// Another host's reply to `task_id`, a task of a message this session
+    /// sent there, delivered to it as data (delegated host-work design
+    /// II.4.4): `sender` is that host's principal, `host:<host_id>`.
+    HostResult { task_id: String, sender: String },
 }
 
 /// What the agent reads for `record` (delegated host-work design III.2):
@@ -321,6 +328,11 @@ pub(super) fn task_prompt<'a>(
                 sender: "local",
                 session: from_session,
             },
+            None,
+            Some(Closing::Complete { task_id }),
+        ),
+        Some(Frame::HostResult { task_id, sender }) => (
+            Header::HostResult { task_id, sender },
             None,
             Some(Closing::Complete { task_id }),
         ),
@@ -362,10 +374,11 @@ pub(super) fn task_prompt<'a>(
         // A local task's context and a local reply's were read back by this
         // runtime itself (a memory after publishing it, a vault entry twice);
         // a remote sender's are its own claim, whose text matches the digest
-        // it gave. A delivery of another host's reply (the cross-instance
-        // return grant, not built) will need its own choice: its context is
-        // that host's snapshot, though the delivery record is `local`.
-        snapshots: if record.principal == "local" {
+        // it gave, and so are another host's reply's, though its delivery
+        // record is `local`.
+        snapshots: if record.principal == "local"
+            && !matches!(frame, Some(Frame::HostResult { .. }))
+        {
             Snapshots::ReadBack
         } else {
             Snapshots::FromSender
@@ -383,7 +396,10 @@ pub(super) fn task_problem(task: &WorkTask, host: &HostTarget) -> Option<&'stati
     if task.valid_local(host) {
         return None;
     }
-    let control = |text: &str| text.chars().any(|c| c.is_control() && c != '\n' && c != '\t');
+    let control = |text: &str| {
+        text.chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+    };
     Some(
         if control(&task.prompt) || task.context.iter().any(|c| control(&c.text)) {
             TASK_CONTROL_CHARACTERS
@@ -404,6 +420,67 @@ pub struct MessageView {
     pub delivery: String,
     pub detail: String,
     pub tasks: Vec<TaskView>,
+    /// Its delivery rows to other hosts (host senders, behind the
+    /// debug-only hook) and what came back: shown with the message's own
+    /// tasks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote: Vec<RemoteView>,
+}
+
+/// A message's delivery row to another host (delegated host-work design
+/// II.4.4): its state, the Station's or the host's refusal code, why, and
+/// the host's resolution once a status came.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteView {
+    pub host_id: String,
+    pub state: String,
+    pub code: Option<String>,
+    pub detail: String,
+    /// No status from the host yet.
+    #[serde(default)]
+    pub status_pending: bool,
+    pub tasks: Vec<RemoteTaskView>,
+}
+
+/// One recipient's part of a host's resolution: a task (its state and
+/// detail as the host's newest status says), or a recipient with none
+/// (`no_match`, `stored`, `refused`; `task_id` empty).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteTaskView {
+    pub recipient_id: String,
+    pub task_id: String,
+    pub state: String,
+    pub detail: String,
+    pub reply: Option<RemoteReplyView>,
+    /// The `cancel` and `complete` this host sent for it, as their rows
+    /// stand (`atem message cancel` and `complete` of a task on another
+    /// host).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stops: Vec<RemoteStopView>,
+}
+
+/// A `cancel` or `complete` this host sent for a task on another host: its
+/// row's state, the Station's or the host's code, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteStopView {
+    pub kind: String,
+    pub state: String,
+    pub code: Option<String>,
+    pub detail: String,
+}
+
+/// A task's reply from the host that ran it, and whether it was delivered
+/// into the session that sent the message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteReplyView {
+    pub result_id: String,
+    pub text: String,
+    pub dropped: bool,
+    pub context: Vec<atem_client::session::messages::ContextReference>,
+    pub delivered: bool,
+    /// How its delivery stands: delivered, being delivered, pending, or
+    /// kept as data with why.
+    pub delivery: String,
 }
 
 /// A task's reply: its one result row.
@@ -439,6 +516,10 @@ pub(super) struct Publication {
     /// The sender's `--launch`, kept until the message is accepted.
     pub launch: bool,
     pub context: Vec<super::collab_context::ContextSpec>,
+    /// Its part for other hosts (host senders, behind the debug-only hook),
+    /// sealed once the context is frozen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<crate::runtime::delegated::remote_send::RemotePart>,
 }
 
 impl Publication {
@@ -494,6 +575,15 @@ pub(super) fn reserve_context(
         "INSERT INTO publications(message_id,record) VALUES(?1,?2)",
         params![message.message_id, serde_json::to_string(publication)?],
     )?;
+    // Its rows for other hosts publish with it.
+    if let Some(part) = &publication.remote {
+        crate::runtime::delegated::remote_send::reserve(
+            &tx,
+            &message.message_id,
+            part,
+            message.created_at,
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -532,6 +622,8 @@ pub(super) fn publication_state(
     Ok(())
 }
 
+/// The message accepted with its local part's resolution; a send to other
+/// hosts only (host senders) has no local part (no recipient here).
 pub(super) fn persist(
     tx: &Transaction<'_>,
     message: &Message,
@@ -544,7 +636,9 @@ pub(super) fn persist(
         params![
             message.message_id,
             serde_json::to_string(message)?,
-            if resolution.is_empty() {
+            if message.recipients.is_empty() {
+                "to other hosts only"
+            } else if resolution.is_empty() {
                 "no_match"
             } else {
                 "delivered to local queue"
@@ -637,6 +731,7 @@ pub(super) fn views(
     store: &Store,
     id: Option<&str>,
     scope: Option<&str>,
+    mailbox_announced: bool,
 ) -> Result<Vec<MessageView>> {
     let mut query = store.db.prepare(if id.is_some() {
         STATUS_BY_ID
@@ -696,12 +791,22 @@ pub(super) fn views(
                     })
                 })
                 .collect::<Result<_>>()?;
+            // Its rows to other hosts, with the message's own tasks.
+            let remote = match only {
+                None => crate::runtime::delegated::results_back::views(
+                    &store.db,
+                    &message_id,
+                    mailbox_announced,
+                )?,
+                Some(_) => Vec::new(),
+            };
             Ok(MessageView {
                 message_id,
                 workflow_id: message.workflow_id,
                 delivery,
                 detail,
                 tasks,
+                remote,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1078,6 +1183,8 @@ mod tests {
         WorkRecord {
             delegated: None,
             deadline_passed: false,
+            cancel_id: None,
+            list_stop: None,
             principal: principal.into(),
             attachment_owner: String::new(),
             control_gen: 1,
@@ -1203,7 +1310,10 @@ mod tests {
         for frame in [Some(&message), Some(&result), None] {
             assert!(render(&full, frame).len() <= MAX_PROMPT_BYTES);
         }
-        let over = local_task("Review the API contract", vec![snapshot(&"x".repeat(room + 1))]);
+        let over = local_task(
+            "Review the API contract",
+            vec![snapshot(&"x".repeat(room + 1))],
+        );
         assert_eq!(
             task_problem(&over, &host),
             Some("the prompt with its context is over 32 KiB")
@@ -1219,10 +1329,7 @@ mod tests {
         };
         assert_eq!(task_problem(&local_task("work", vec![]), &host), None);
         assert_eq!(
-            task_problem(
-                &local_task("work", vec![snapshot("fine\n\tlines")]),
-                &host
-            ),
+            task_problem(&local_task("work", vec![snapshot("fine\n\tlines")]), &host),
             None
         );
         assert_eq!(

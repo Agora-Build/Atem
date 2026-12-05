@@ -2,11 +2,15 @@
 
 Status: implemented and released (Atem v0.8.2). §11 (delegated work):
 `host.delegated` and `host.alerts` are built (step 4, 2026-11-14) behind a
-debug-only hook and advertised by no release build; `host.senders` is
-planned (behind the same hook a debug build lists it with hosting on,
-answers `host_enc_key_get` and `control_records`, and judges what a host
-sender may do on the receiving host, §11.6 "Host senders on the receiving
-host"; the mailbox and its envelopes are not built).
+debug-only hook and advertised by no release build, and so is Atem's side of
+`host.senders` (2026-11-17): behind the same hook a debug build lists it
+with hosting on, answers `host_enc_key_get`, `host_enc_key_new` (the routine
+rotation of its key, §11.5) and `control_records`, judges
+what a host sender may do on the receiving host (§11.6 "Host senders on the
+receiving host"), and runs both hosts' sides of host senders' mail (§11.5).
+The host's side of the host encryption key in the verification ceremony is
+built in every build, since the reveal requires it (§11.5). Not built: a
+Station's side of the mailbox.
 
 This extension of atem-session r9 lets an admitted client create sessions
 through launch profiles the host owner approved, queue directed work, publish
@@ -32,7 +36,7 @@ still requires the contract below. Cross-instance selector/result support waits 
 the stage-2 agreement ([../delegated-host-work.md](../delegated-host-work.md), II.1).
 **Amended by owner decision, 2026-11-15:** stage 2 isn't used between Atem
 hosts, so it comes with host senders instead (§11.5, agreed with Astation
-2026-11-16; design II.6).
+2026-11-16; design II.6), built behind the debug-only hook of §11.
 
 ## 1. Features and transport
 
@@ -45,7 +49,7 @@ hosts, so it comes with host senders instead (§11.5, agreed with Astation
 | `host.attachments` | `attachment_put` |
 
 A host lists all five in r9 `welcome.features` when hosting is enabled and
-healthy and its work database is open, else none; an r8 host never does.
+healthy and its work database is open, else none; a host without a pinned list serves no remote client at all.
 Three more, `host.delegated`, `host.alerts` and `host.senders`, belong to
 delegated work (§11, planned): no host lists them in this version.
 Clients check the feature before sending. When hosting turns off under an open
@@ -298,7 +302,10 @@ Details: agent collaboration, section 17.
   `atem-client`'s tests; `fixtures/host-work/framing-size-v1.json`: the
   size-preflight cases for `framing_checked_len` (complete inputs and the
   expected checked length), run by the Rust tests and the Swift, Kotlin and
-  JS conformance suites.
+  JS conformance suites; `fixtures/host-work/framing-host-result-v1.json`:
+  another host's reply (§11.5, "The delivery"), its first line naming that
+  host and no session, rendered byte for byte by the same runners, with
+  the inputs never rendered and its size within the worst case.
 
 The rendered prompt is at most 32,768 bytes (28,672 with attachments, which
 leaves room for the screenshot lines the host adds); the prompt and each
@@ -344,6 +351,9 @@ capacity limit or on a storage failure). The reply follows the durable
 | `expired` | not submitted by `expires_at`, or still `awaiting_result` at it (detail `expired awaiting a result`) or `outcome_unknown` (detail `expired with its outcome unknown`) |
 | `outcome_unknown` | the submission is uncertain, or its receipt is gone (detail `receipt no longer available`); never resubmitted; `expired` at `expires_at` |
 
+`task_id` is the task's UUID v4, or a host sender's selector task's UUID v5,
+which only the owner's ops name (§11.2, "The owner's ops on a host sender's
+task"); which task a status is, the request it answers decides.
 `receipt_id` (UUID v4, fixed at enqueue) is the session-v1 `request_id` of the
 prompt; behind `host.delegated` it is the current attempt's own id (§11.2).
 `detail` is display text of at most 1024 bytes; clients don't parse
@@ -382,9 +392,10 @@ renews or takes over a lease for it.
 
 Each names the caller's own task under a route that still allows the caller;
 anything else is `forbidden`. An `outcome_unknown` task is reconciled from its
-receipt first. Authority is checked on reads too: once the caller's
-`control_gen` moved on, or the route's revision, principals or profile
-changed, its own task is `forbidden`, a failed one included.
+receipt first, and written only when that changed it. Authority is checked on
+reads too: once the caller's `control_gen` moved on, or the route's revision,
+principals or profile changed, its own task is `forbidden`, a failed one
+included.
 
 - `work_query` returns the status.
 - `work_cancel` moves `queued` or `blocked` to `cancelled` (again on
@@ -418,8 +429,9 @@ shapes; [Observable behaviour](#observable-behaviour) lists it.
 ```
 
 `task_id` is a UUID v4: a task's id, or the `recipient_id` of an agent
-recipient (§5). The result is `{"kind":"reply","reply":null}` while the task
-has no reply, else:
+recipient (§5); or, for the owner, a host sender's selector task's UUID v5
+(§11.2, "The owner's ops on a host sender's task"). The result is
+`{"kind":"reply","reply":null}` while the task has no reply, else:
 
 ```json
 {"kind":"reply","reply":{"result_id":"6ba7b810-9dad-51d1-80b4-00c04fd430c8","state":"submitted",
@@ -450,8 +462,10 @@ that still allows it, may read its reply. Anyone else, an unknown task and a
 caller without the `notify` and `prompt` ops (both, as for `work_query`) get
 the answer `work_query` gives them for that task, `forbidden`. A task of the
 host's own `local` sender can't be asked at all: its id is a UUID v5, which
-`reply_query` (like `work_query`) refuses at decode as `invalid_request`. An
-`outcome_unknown` task is reconciled from its receipt first. Storage failure is
+the host answers, whoever asks, as a missing task (`forbidden`; a UUID v5
+names only a host sender's selector task, and only for the owner, §11.2). An
+`outcome_unknown` task is reconciled from its receipt first, and written only
+when that changed it. Storage failure is
 `busy`. A reply may exist while the task is still `submitted` (the agent
 replies in its turn), and a task can end with no reply (a silent turn): poll
 `reply_query` for the reply and `work_query` for the task.
@@ -826,10 +840,12 @@ dropped.
   existing live session.
 - **Not implemented:** store-and-forward. Channel records can't be replayed on
   a new channel, so a Station can't deliver a stored envelope for its sender,
-  and dispatch needs the sender's live channel. There is no origin proof and no
-  host-to-host sender (planned: §11.5, `host.senders`). Behind the debug-only
-  hook of §11, a delegated sender's task is dispatched by the host without
-  its sender's channel (§11.6); everyone else's still needs it.
+  and dispatch needs the sender's live channel. There is no origin proof for
+  a channel sender. Behind the debug-only hook of §11, a delegated sender's
+  task is dispatched by the host without its sender's channel (§11.6), and
+  host-to-host senders (`host.senders`) send signed, sealed objects through
+  the receiving host's mailbox on the Station (§11.5); everyone else's work
+  still needs its sender's channel.
 - **Not implemented:** resolving an `outcome_unknown` task by hand (a reply
   its agent submits moves it to `awaiting_result`; otherwise it expires at
   `expires_at`), and deleting or archiving the host's records (every record
@@ -837,7 +853,7 @@ dropped.
   resolved by hand behind the debug-only hook of §11 (`work_resolve`, §11.2;
   the owner's `atem task resolve`, §11.6 "On the host").
 
-## 11. Delegated work (`host.delegated`, `host.alerts` built behind a debug-only hook; `host.senders` partly built behind it; not advertised)
+## 11. Delegated work (`host.delegated`, `host.alerts` and Atem's side of `host.senders` built behind a debug-only hook; not advertised)
 
 The delegated host-work design ([../delegated-host-work.md](../delegated-host-work.md),
 agreed revision 6b) gives tasks a lifecycle Atem owns, stops that reach
@@ -849,7 +865,7 @@ three features, defined in `atem_client::session::host_work`
 |---|---|
 | `host.delegated` | `work_interrupt`, `work_resolve` (§11.2) |
 | `host.alerts` | `alert_list` (§11.3), and the push hint of kind `outcome_unknown` (session-v1 R9.9) |
-| `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` (session-v1 R9.8, R9.14); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (proposed, 2026-11-15) |
+| `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` and `host_enc_key_new` (session-v1 R9.8, R9.14; §11.5, "The routine rotation of a host's key"); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (agreed with Astation 2026-11-16) |
 
 **No release build advertises them in this version.** `host.delegated` and
 `host.alerts` are built (step 4 of the design's order of work, 2026-11-14)
@@ -859,21 +875,24 @@ environment (no client passes `ATEM_TEST_*` to a runtime it starts) lists
 them in its `welcome` and serves their ops. Release builds compile the hook
 out. The same hook takes `host.senders` (only with `host.delegated`): a
 debug build then lists it with hosting on, holds its host encryption key
-(design II.4.1) and answers `host_enc_key_get` (session-v1 R9.14 item 8)
-and `control_records` (§11.1 "Carriage", as built). A host refuses
+(design II.4.1) and answers `host_enc_key_get` and `host_enc_key_new`
+(session-v1 R9.14 item 8; the routine rotation, §11.5) and
+`control_records` (§11.1 "Carriage", as built). A host refuses
 each op of a feature it doesn't list as it refuses any such op: a session op
-(`control_records`, `host_enc_key_get`) is `unsupported_version` with no
+(`control_records`, `host_enc_key_get`, `host_enc_key_new`) is `unsupported_version` with no
 effect (session-v1 R9.8; **Atem's choice of code, agreed with Astation (2026-11-11, #120
 comment 6810116314)**), and a host-work request (`work_interrupt`, `work_resolve`,
 `alert_list`) is `busy` (§7, §11.2, §11.3). Clients check
 `welcome.features` first; the client core
-refuses to send `control_records` or `host_enc_key_get` to a host that
-doesn't list `host.senders` (`host feature not available`). The lifecycle
+refuses to send `control_records`, `host_enc_key_get` or `host_enc_key_new`
+to a host that doesn't list `host.senders` (`host feature not available`). The lifecycle
 these ops serve (§11.6) and session-v1's side of it (R9.14) are built with
-them, behind the same hook; of host senders' part, the receiving host's
-authority and the device list's effects on their tasks are built behind it
-(§11.6 "Host senders on the receiving host"), and the envelopes and the
-mailbox (§11.5 on the host) are planned.
+them, behind the same hook, and so is Atem's side of host senders: the
+receiving host's authority and the device list's effects on their tasks
+(§11.6 "Host senders on the receiving host"), and the envelopes, the
+mailbox and both hosts' sides of it (§11.5). A Station's side of the
+mailbox isn't built; the host's side of the encryption key in the
+verification ceremony is, in every build (§11.5).
 
 **Contract status (2026-11-12).** Step 3 of the design's order of work
 (PRs #145 to #150, the shared-core contracts behind this section) merged on
@@ -898,10 +917,10 @@ records applied to the tasks from the host's own Station's feed through
   is built and tested against a fake Station that speaks only the shared
   builders;
 - the goldens are `fixtures/r9-vectors-station-calls.json` (agreed, as
-  marked in §11.4); O1 and O5, marked "for Astation's sign-off" below, were
-  signed off on 2026-11-13 (#156 comment 6858184397), and the correlation
-  amendment (wire rule 11), made on Astation's request, waits for its
-  sign-off on #156;
+  marked in §11.4); O1 and O5 were signed off on 2026-11-13 (#156 comment
+  6858184397) and are marked so below, and the correlation amendment (wire
+  rule 11), made on Astation's request, was signed off on 2026-11-14 (#156
+  comment 6885246159, #120 comment 6885269470);
 - the clock provider's tests run on real OSes (`scripts/clock-real-os.py`,
   `.github/workflows/clock-real-os.yml`);
 - `no_match`'s wire form and a selector-resolved task's status belong to
@@ -910,12 +929,15 @@ records applied to the tasks from the host's own Station's feed through
 
 Passages written in step 4 say "as built in step 4" or "step 4". Astation
 answered step 4's contract questions on 2026-11-13 (#120 comments
-6848326392 and 6848463998, #164 comment 6858189009); marks written before
-those answers still read "for Astation" until a docs change marks them
-agreed, as step 3's were. The readings written since (§11.1's effects on
-the tasks and its service refusals, §11.4's acknowledgments and pacing)
-wait for Astation's answer. The hook activates nothing outside a debug
-build.
+6848326392 and 6848463998, #164 comment 6858189009); each mark written
+before those answers that they agree is marked agreed below, as step 3's
+were. Astation answered the readings written since
+(§11.1's effects on the tasks and its service refusals, §11.4's
+acknowledgments and pacing) on 2026-11-14 (#120 comment 6885269470, which
+also agrees to the narrowed pacing), and the two host changes it asked for there
+(a hold's fence of session-v1, an identity change on the live link) on
+2026-11-15 (#120 comment 6889906767): each reading it agreed is marked
+agreed below. The hook activates nothing outside a debug build.
 
 ### 11.1 Control records
 
@@ -1076,7 +1098,10 @@ frozen (R9.4) or the host is held after a write fault (R9.3).
   welcomed before the pause); a welcome during the pause lists no
   host-work feature, and the host refuses it from such a channel
   (`unsupported_version`, `host.senders is not advertised`). **One rule for its results (Atem's
-  reading, for Astation):** §11.4's acknowledgments are for what the
+  reading, agreed with Astation (2026-11-20, #120 comment 7028723996, final
+  readings item 10): carriage over a channel gives evidence on that
+  channel only, and the Station gets no acknowledgment until its own feed
+  carries the record):** §11.4's acknowledgments are for what the
   host's own Station's feed delivered, so a record only a channel carried
   is reported on that channel only and never acknowledged to the Station,
   whether it applied at once or was `pending` and applied at a later
@@ -1217,7 +1242,8 @@ The rules:
 
    **A release lifts only holds issued before it** (**O1, requested by
    Astation (2026-11-13, #120 comment 6848326392)**; amended for step 4,
-   the built form for Astation's sign-off). Feed order alone can't protect
+   the built form **signed off by Astation (2026-11-13, #156 comment 6858184397; reaffirmed 2026-11-15, #120 comment 6889906767)**).
+   Feed order alone can't protect
    a newer hold: `feed_seq` isn't signed, and the evicted floor (rule 1)
    guards only evicted records, so a carrier could serve a release it
    withheld, or one refused before, after a newer hold. So:
@@ -1293,7 +1319,7 @@ principal's holds and releases were read from (one, for a host syncing its
 own Station), and a few hundred bytes more. The whole state (`to_json`,
 `"v": 2`) is the parts by principal under the device list's account and
 genesis. **A service's part keeps the hold's time** (`hold_issued_at`,
-O1; **for Astation's sign-off**, amended for step 4): the newest `issued_at` of every
+O1; **signed off by Astation (2026-11-13, #156 comment 6858184397; reaffirmed 2026-11-15, #120 comment 6889906767)**, amended for step 4): the newest `issued_at` of every
 hold verified for it (rule 6), present from its first hold on and whenever
 `held`. The format stays `"v": 2`. A stored part without it (written
 before O1) is read as "no hold's time known" only while `held` is false:
@@ -1342,8 +1368,9 @@ can't be decided yet. A grant entry under a kid the host never hashes
 (one the cred agent no longer retains) keeps that `busy`, where v1 answers
 `forbidden`; such a grant can't be honoured either way.
 
-**The effects on tasks, as built in step 4 (Atem's reading, for
-Astation).** A record's effects are written in its transaction with the
+**The effects on tasks, as built in step 4 (Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470),
+except the last item, `host.delegated` off, which that answer doesn't
+name).** A record's effects are written in its transaction with the
 touched parts and the cursor (design I.5.5), a pending record's when it
 applies again; what needs the session host comes after that commit.
 - **`revoke`.** Every unstarted task of the service (`queued`, `blocked`,
@@ -1370,7 +1397,7 @@ applies again; what needs the session host comes after that commit.
   tasks end the same way, never holding their sessions
   until their deadlines.
 - **No service holds session-v1 while the control state is unchecked**
-  (**Atem's reading, for Astation**), on a
+  (**Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**), on a
   host that keeps a control state: a host-work store whose control tables
   exist (read once when the store opens), whichever host identity it is
   bound to, or a store that exists and can't be opened or read. With
@@ -1435,7 +1462,7 @@ applies again; what needs the session host comes after that commit.
   counted whoever makes it: the start check, or the recovery after a crash
   (`withdrawn at recovery`).
 - **A hold also fences the service's session-v1, reversibly** (**Atem's
-  reading that implements Astation's item 7, #120, 2026-11-14**), so a held
+  reading that implements Astation's item 7, #120, 2026-11-14; agreed with Astation (2026-11-15, #120 comment 6889906767)**), so a held
   integration can't go around the delegated queue through the channel it
   already has. Behind `host.delegated`:
   - **The fence.** Every hold applied asks for it after its commit, like a
@@ -1474,7 +1501,9 @@ applies again; what needs the session host comes after that commit.
     no fence; while the committed state still holds it, the loaded state
     writes the fence at the next start, before any service is admitted
     (services are refused as unchecked until the state loads).
-  - **The residual** (**Atem's reading, for Astation**): a crash
+  - **The residual** (**Atem's reading, agreed with Astation (2026-11-15, #120 comment 6889906767) for a
+    crash, never for a reload that keeps the old attachments or queued
+    commands**): a crash
     between the commit of a hold and of its release (one page or pass) and
     their fence leaves no fence at all. After the restart the committed
     state shows the service released, so nothing is fenced, and the hold's
@@ -1488,7 +1517,8 @@ applies again; what needs the session host comes after that commit.
     under `host-work`, which no fence names), interrupts no running turn,
     and is undone by a `release`. Natives, browser grants and `local` are
     unaffected; a revoke wins over a hold and stays final.
-  - **v1 work the service had** (**Atem's reading of Astation's item 7**):
+  - **v1 work the service had** (**Atem's reading of Astation's item 7,
+    agreed with Astation (2026-11-15, #120 comment 6889906767)**):
     the fence is session-v1's §H, so v1 work follows v1's rules, as with a
     revoke's or the unchecked state's fence, and nothing of it waits for
     the release. A v1 task admitted before the service's cover ends
@@ -1496,7 +1526,8 @@ applies again; what needs the session host comes after that commit.
     turn is running is marked so while the turn goes on, never interrupted.
     A v1 launch reserved and not yet started is fenced the same way at the
     spawn boundary.
-  - **What a held service can't do over r9** (**Atem's reading**).
+  - **What a held service can't do over r9** (**Atem's reading,
+    agreed with Astation (2026-11-15, #120 comment 6889906767)**).
     Astation's answer lets reads and results go on through the authorized
     Station API where its lifecycle permits them. On the host, with its
     attachments closed and its `hello`s refused, a held service reads
@@ -1549,6 +1580,563 @@ leaves the coverage on the old feed: its holds, revokes and interrupts
 still apply, so no stop is lost, but its releases are refused until a
 newer cover arrives.
 
+**Which principals a Station currently covers** (Atem's reading, **agreed
+with Astation (Astation #114 comments 7208700195 and 7209301522)**; it
+amends "Resets" above and design I.5.2, which the agreed text leaves
+undefined, and narrows the Station Builders contract's snapshot duty, so
+Auth/Portal is told on Portal #41). At origin O, a Station stops covering a service
+principal p at the first of:
+
+1. a revoke of p that the snapshot itself carries and that verifies at
+   the verifying head: a retained revoke carried unchanged (p's own
+   key's after a Portal revoke, or a current manager's native revoke), a
+   current manager's copy of a removed manager's revoke, p's own key's
+   revoke signed anew (naming the candidate feed, above p's mark), or a
+   current manager's fresh, owner-confirmed revoke from the Portal's or
+   the device list's authoritative state;
+2. p's removal from the device list at or before the verifying head (no
+   host admits p or starts its tasks then, design I.3.3 and I.4.3); its
+   retained stops are still carried;
+3. the Station handing p over, or its own removal (the trust model's
+   duties below).
+
+Until one of those, p is covered, revoked in the Portal or not. Nothing
+else is evidence that coverage ended: not a lost or old cover, a missing
+restored service key or registration, an expiry, an offline host, a
+missing `U_p`, nor the Station's own wish. A principal the snapshot
+revokes (or the device list removed) isn't currently covered: the
+snapshot carries its revoke and interrupts (as they are, a current
+manager's copies, or its own key's signed anew) and no cover, hold or
+release. A service the Station provisioned that the device list doesn't
+hold at the verifying head (its `service_add` not yet committed, or not
+yet carried to this list) can be neither covered (its cover is
+`principal_unknown`) nor stopped by item 1 or 2, so the checker's
+`coverage_dropped` (below) fails closed for it: leave a service out of
+`provisioned` until its `service_add` is in the list (**Atem's reading,
+for Astation's agreement**).
+
+| p at the cut | The snapshot holds |
+|---|---|
+| covered (not revoked, not removed; held or not) | a cover signed anew first, then its current hold or release signed anew, then its interrupts; its own key's records name the candidate feed and are issued above its mark, as above |
+| stopped by item 1 | its revoke and every `interrupt_running` in force or pending; no cover, hold or release (a hold or release is `cover_not_first`, a cover `uncovered_cover`). Keeping p in `covered` with a cover first is harmless (rule 7), never required |
+| removed (item 2), never revoked | its retained stops carried; no cover |
+| revoked before it ever had a cover | its revoke carried; never covered |
+| revoked in the Portal, with no revoke the snapshot can carry (no retained record, no key or `U_p`, no manager's copy) | still covered: it needs a cover signed anew first, which it can't get (#114's R3), so the plan can't publish for p (Astation #155's "coverage unresolved"), until a current manager's owner-confirmed revoke, which needs no mark, stops it |
+
+Why it is safe: on every host a revoke applies with or without coverage
+(rule 3), a service's interrupt waits only for its revocation (rule 4),
+and after a revoke a cover, hold or release changes nothing (rule 7). So
+a cover adds no effect for a revoked principal, on a fresh host or on
+one that read the old feed. The hazard is the converse, dropping p from
+`covered` without carrying its revoke: hosts that read the old feed keep
+p's coverage there, since no newer cover moves it, and its delegated
+tasks keep running. That is why coverage ends only with a stop the
+snapshot carries, or with the device list. It also removes #114's R3
+deadlock for a revoked service: a carried stop needs no `U_p` (R4), a
+fresh cover does. The snapshot checker below takes `covered` as its
+caller's input and checks it against `provisioned` (`coverage_dropped`,
+below); the `snapshots` vectors' `D` cases give each row's
+main form, not the first row's hold or release signed anew after its
+cover nor item 1's revokes signed anew, and the last row is `I5`'s (a
+covered principal with no cover). A Station's own revoke signed anew is
+still held to the mark (`not_above_mark`), so for an R3-fenced principal
+whose retained revoke was lost the stop comes from a current manager (no
+change proposed: Astation #147's external ceiling makes `U_p` known
+going forward). The checker takes `provisioned`, the services the Station
+provisioned at O and hasn't handed over (built for Astation's request,
+#114 comment 7208700195; required, and an empty set checks nothing), in
+the identity form `covered` uses (the principal: a service has one key in
+the device list's history, ids never reused and no entry changing a key,
+so a revoke valid at the head names its principal's one key, and one
+naming any other key is refused `key_mismatch` before coverage is
+judged; Atem's reading). Its `coverage_dropped` makes the rule mechanical
+for a Station's assembler: some p in `provisioned` is neither in
+`covered`, nor revoked by a `revoke` of p that the snapshot carries (valid
+at the verifying head), nor removed from the device list at the head. A
+Portal-only revoke, an expiry, an absent key or a missing reservation
+never clears coverage, and every required interrupt is still carried
+(`stop_lost` otherwise).
+
+**A replacement feed after a rollback** (Astation #114, items 2 and 6). A
+Station that recovers from a rollback publishes a replacement feed: a new
+`feed_id` and a snapshot as above. A stop it carries needs no
+reconstructed safety clock (a revoke counts from any feed, rule 3, and
+#114's R4: revokes and interrupts need no `U_p`):
+
+- "As they are" above covers a retained stop carried unchanged: a
+  `revoke` or `interrupt_running` whose signed object (body and
+  signature) is a retained record's. It is carried though it names the
+  old `feed_id` and was issued before the mark: on a host that applied it
+  from the old feed each effect is a `duplicate`, on one that never read
+  it each applies. A current manager's stop so carried is **agreed with
+  Astation (2026-11-22, #114 comment 7082464868, item 2)**; the service's
+  own key's (a Station's own revoke or interrupt carried unchanged) is
+  **Atem's reading of "Resets" and #114's R4 and item 2, agreed with Astation, Astation #114 comment 7089435073**: item 2 names only manager stops. A removed
+  manager's original can't be carried: it needs a current manager's fresh
+  signature, a new `record_id` (`removed_manager`, I.5.4). Any other
+  retained record that doesn't verify at the head isn't the snapshot's to
+  fix: verify the retained records at a head that includes them (a
+  signer not yet in the list, say), or drop what doesn't verify (a
+  forgery, another account's record); it is never re-signed.
+- A retained cover, hold or release is never carried as it is: the
+  snapshot's are signed anew, as is any other record the service's own
+  key signs there. Each names the candidate feed and is issued after its
+  principal's mark (the Station's high-water mark, `U_p` after a
+  rollback, #114 item 1). A cover issued no later than a host's evicted
+  floor is refused there as a possible replay (rule 1).
+- The replacement ledger starts with no carried settlement (**agreed with
+  Astation, #114 item 6**): only freshly proved associations, and acks
+  naming the candidate feed on sockets opened after the recovery, settle
+  it. The Station enforces that at admission (the reference ledger checks
+  the origin, never the `feed_id`, §11.4). No settlement of a carried
+  stop is lost: a host reports each stop in force again, `duplicate`, as
+  it reads the snapshot.
+
+**The snapshot checker** (Astation's ask, #114 item 6). The shared core's
+`control::check_snapshot_consistency` (the bindings'
+`check_control_snapshot_consistency`, beside the ledger) checks a snapshot,
+sans-I/O, against the records the restored Station retained, at the
+verifying head (never a frozen list), with each service principal's mark
+and the set of principals the snapshot covers (`covered`: the services the
+Station currently covers at the cut, as "Which principals a Station
+currently covers" above reads it; the caller's input, which the checker
+never derives), and the services the Station provisioned at its origin
+and hasn't handed over (`provisioned`, the caller's input; required,
+possibly empty). First over the retained
+records, then record by record in publication order, then over the whole
+snapshot, it answers `Consistent` or the first inconsistency `{index, code, principal, record_id?, reason?,
+effect?, revoke_seq?}`, the codes in the order they are checked:
+
+| Code | When |
+|---|---|
+| `invalid_retained` | before any snapshot record: a retained record that isn't valid at the head, but a stop a removed manager signed (`reason`: `verify_control`'s pending or refusal code, such as `signer_unknown`, `bad_signature` or `wrong_account`; `index`: its position in the retained records; `record_id`: it). The input is in question: verify the retained records at a head that includes them, or drop what doesn't verify from what is passed as retained. Never a request to re-sign: nobody verified that record's signature |
+| `invalid_record` | the record isn't valid at the head (`reason`: `verify_control`'s pending or refusal code; a removed manager's original is `removed_manager`) |
+| `wrong_origin` | a service's record names another Station's origin |
+| `not_signed_anew` | a cover, hold or release whose signed object is a retained record's: those are always signed anew |
+| `not_candidate_feed` | a record signed anew with the service's own key doesn't name the candidate feed (a current manager's stop, and a retained stop carried unchanged, may name any feed of the origin) |
+| `cover_not_first` | a covered principal's first record isn't its cover, or a hold or release comes before its principal's cover; after the last record (`index`: the snapshot's length), a covered principal with no cover |
+| `uncovered_cover` | a cover of a principal outside the covered set |
+| `not_above_mark` | a record signed anew with the service's own key is issued at or below its principal's mark, or the principal has none (a retained stop carried unchanged needs no mark) |
+| `coverage_dropped` | after the last record (`index`: the snapshot's length; no `record_id`): a principal in `provisioned`, in sorted order, that is neither in `covered`, nor revoked by a `revoke` of it the snapshot carries, nor removed from the device list at the head. Its place, after `cover_not_first` for a covered principal with no cover and before the retained stops' effects, is **Atem's choice**. A provisioned service the list doesn't hold at the head is neither covered nor removed: `coverage_dropped` (fail closed); leave a service out of `provisioned` until its `service_add` is in the list (**Atem's reading, for Astation's agreement**) |
+| `stop_lost` | after the last record: an effect of a retained `revoke` or `interrupt_running` that is valid at the head (its principal's revocation, and the interrupt with it) isn't kept by the snapshot alone applied to a fresh state, as the paragraph below says (`effect`: `revocation` or `interrupt`; `record_id`: that retained stop; `revoke_seq`: a host principal's interrupt) |
+| `stop_not_resigned` | the same for a retained stop refused `removed_manager` (`reason`), a genuine stop whose signature verifies under its signer's key from the list's history: a current manager signs it again (I.5.4). Effect-only: any valid stop that keeps the original's effects passes it; whether a stop is a conforming copy is `check_resigned_copy`'s, stricter, below |
+
+Every retained stop counts, in the retained order, and a retained record
+that doesn't verify is reported before anything is compared. An effect is
+kept when, after the snapshot alone is applied to a fresh state: a
+revocation is in force; a service's interrupt that is due (its principal
+revoked, by a retained revoke or after the snapshot) is in force; a
+service's interrupt not yet due (a retained `interrupt_running` of a
+principal nothing revokes, which a host that read the old feed holds
+pending and applies at a later revoke) has an `interrupt_running` of
+that principal in the snapshot, the retained one carried unchanged or a
+current manager's copy, which a new host holds pending too; a host
+principal's interrupt is in force, or its device-list revoke itself
+carried `interrupt_running`. Holds and releases aren't compared:
+the Portal's current state decides them. A snapshot `revoke` or
+`interrupt_running` whose signed object (body and signature) is a
+retained record's is that stop carried unchanged (as "Resets" above
+reads it): it skips `not_candidate_feed` and `not_above_mark`, whoever
+signed it, and must still be valid at the head and of this origin. The
+snapshot alone is applied at the head as a host applies a feed, each
+record at its position in the candidate feed, a record left pending
+applied once more after the rest. **It checks consistency only:** never
+that the retained records are the whole history, that a mark bounds every
+time the old deployment signed or reserved, or that every author's stops
+reached the Station (#114, items 1, 3 and 4 stay the Station's and the
+owner's; item 4's signer report below proves what one author's journal
+holds, no more).
+
+**The signer report** (Astation #114 item 4; the author barrier and the
+typed primitive **agreed with Astation, Astation #114 comment
+7089435073**; the five points below the agreed text left open are
+Atem's readings, **agreed with Astation, Astation #114 comment
+7093796254**; version 2, its process roster, **agreed with Astation,
+Astation #114 comment 7208700195**: option (i) below). Before a Station
+publishes a replacement feed, every
+native manager that could have signed one of the plan's stops reports its
+signing journal, so the snapshot includes every stop that author can have
+signed. The author's own device holds a durable barrier from its report
+until the plan ends, so it can't sign a stop the snapshot misses. The
+barrier and the journal are the app's adapter's (Astation's); the shared
+core builds only the primitive.
+
+- **The plan's records** (B2): a control record a native member signs
+  (`signer` `member:<device_id>`), of this account and genesis, that is a
+  service's `revoke` or `interrupt_running` naming the recovering
+  Station's origin, or any `host:` principal's `interrupt_running` (which
+  names no origin, so any Station of the account may carry it). A
+  service's records at another origin aren't held. That a service's
+  records of the plan are its `revoke` and `interrupt_running` only, so
+  that this member's `cover`, `hold` or `release` body in the journal
+  refuses the report (`malformed`) rather than being skipped, is
+  **Atem's reading, agreed with Astation, Astation #114 comment 7093796254**: the agreed text says "a service's record naming this
+  origin", the proposal's B2 "a native `revoke` or `interrupt_running`",
+  and a native manager signs no other action (I.5.4).
+- **The barrier, B1 to B6, as the adapter keeps it:**
+  - B1: the barrier `{account_id, genesis_hash, origin, generation,
+    plan_id, candidate_feed_id, revision}` and the journal state at that
+    `revision` are committed durably in one transaction before the report
+    body is built from that state; a failed commit means no report.
+  - B2: while it is held for `(account_id, genesis_hash, origin)`, the
+    adapter refuses to create, draft or sign any of the plan's records,
+    with a typed refusal (`recovery_barrier`, naming the plan and
+    generation) before any prompt, checked again at the key-signing
+    boundary. Barriers of concurrent origins are independent, and any one
+    of them holds new `host:` interrupts.
+  - B3: write-ahead signing, always: the exact body is appended durably as
+    `signing` before the key is asked, then the signature is recorded. A
+    `signing` body with no saved signature stays possibly signed: it is in
+    the report's `records`, never an unsigned draft or an absent record.
+  - B4: only the plan's end releases it, as the author's own Station at
+    that origin reports it, authenticated and durable: the candidate feed
+    published under that generation, or evidence that the plan can never
+    publish. No timeout, owner click, local override, unknown answer,
+    dead Station, cancelled prompt, sleep or restart releases it. A
+    report is marked exposed durably before it crosses the adapter's
+    boundary (an uncertain write counts as exposed); only a provably
+    unexposed report may be discarded, and exposure never releases the
+    barrier.
+  - B5: one barrier per `(account_id, genesis_hash, origin)`: a new report
+    for the same plan keeps the hold in the same commit; another plan or
+    generation supersedes it only after authenticated evidence from that
+    exact origin that the older plan can't publish. The Station counts
+    only an author's newest report for the plan.
+  - B6: one lock across every process that signs with the member key; no
+    clock; every write before its effect; a failed release write keeps the
+    barrier. An old or unaccounted-for process, a missing journal range, a
+    changed journal identity or a rolled-back protected store stays an
+    unresolved author obligation, which a signed report never waives. The
+    barrier's lifetime is independent of the report's 30 s acceptance
+    lease: an expired report needs a fresh one, never a cleared barrier
+    (Astation's rule, from its agreement).
+- **The challenge** the Station mints and stores: the verifier report's
+  `{signer, slot, origin, connection, nonce, issued_at, expires_at}`
+  (session-v1 R9.2) and
+  `recovery{generation, plan_id, candidate_feed_id, source_hash,
+  evidence_hash}` (`generation` a canonical decimal string, 1 to 2^63 − 1;
+  UUID v4 ids; lowercase hex SHA-256), read strictly within 4,096 bytes,
+  the lease `0 < expires_at − issued_at ≤ 30000` ms. Its `signer` is a
+  `member:<device_id>` only, so a challenge naming a `service:` signer is
+  `malformed` when it is read (**Atem's reading, agreed with Astation, Astation #114 comment 7093796254**; a report body
+  naming a service, a host, a grant or `recovery` is `unknown_signer`, as
+  agreed).
+- **The body**, type `atem-signer-report`, `v` 2, signed by the member's
+  own `auth_key` over `enc(["atem-signer-report-v2", jcs(body)])`, with a
+  fresh confirmation (purpose `SignerReport`: the plan, the origin, the
+  counts, and that the barrier holds this device's stops until the plan
+  ends; never in the background). Version 2 adds the process roster
+  (`journal.processes`, `journal.processes_hash`); v1 (`v` 1, under
+  `atem-signer-report-v1`) is refused as `malformed` everywhere, with no
+  compatibility path (the owner's standing rule; Astation updates with
+  Atem):
+
+  ```json
+  {"body":{"type":"atem-signer-report","v":2,
+    "account_id":"…","genesis_hash":"<hex>","head":{"seq":9,"hash":"<hex>"},
+    "signer":"member:dev-phone","slot":"astation-ios","process":"<b64u 16>",
+    "challenge":{"origin":"https://station-dev.agora.build","connection":3,
+                 "nonce":"<b64u 32>","issued_at":1795000000000,"expires_at":1795000030000},
+    "recovery":{"generation":"7","plan_id":"<UUID v4>","candidate_feed_id":"<UUID v4>",
+                "source_hash":"<hex>","evidence_hash":"<hex>"},
+    "journal":{"id":"<b64u 16>","since":4,"revision":118,
+               "records":3,"records_hash":"<hex>","drafts":0,"drafts_hash":"<hex>",
+               "processes":2,"processes_hash":"<hex>"}},
+   "sig":"<b64u>"}
+  ```
+
+  `journal.id` is 16 random bytes made with the journal (a reinstalled or
+  wiped journal has another), `since` the device-list `seq` at its
+  creation (at least 1), `revision` the count of every append ever made
+  (0 to 2^53 − 1). The primitive compares `since` with nothing, the
+  report's `head.seq` included (**Atem's reading, agreed with Astation, Astation #114 comment 7093796254**): whether the member
+  held `manage` before it, a range left unresolved, is the Station's to
+  judge. `records` and `records_hash` are over the plan's
+  records the member put into `signing` or `signed`: `records_hash =
+  SHA-256(enc(["atem-signer-report-records-v1", d1…dn]))`, each `d` the 32
+  bytes of `SHA-256(jcs(body))`, sorted by bytes; `drafts` and
+  `drafts_hash` the same over its unsigned drafts of the plan's records,
+  with `atem-signer-report-drafts-v1`. `processes` (1 to 2^53 − 1) and
+  `processes_hash` are over the journal's process roster: the process
+  generations attached to it (the adapter durably appends
+  `attach{process}` the first time a process takes the journal's lock,
+  before that process can append any `signing` entry), the reporter's own
+  among them: `processes_hash =
+  SHA-256(enc(["atem-signer-report-processes-v1", p1…pn]))`, each `p` the
+  16 raw bytes of a process generation (the body's `process` form),
+  sorted by bytes. The set-hash labels keep `-v1`: only the report's own
+  label moved. The rest is the verifier report's: strict I-JSON, exact
+  fields at every level, no `null`, no array, the body's `jcs` at most
+  4,096 bytes and the object at most 16 KiB.
+- **The builder** (`member_report::signer_report_body`; the bindings'
+  immutable `SignerReportRequest`) takes the log, the challenge, the
+  reporter's `member:<id>`, its slot, its configured Station and the
+  journal's view `{id, since, revision, records: [body_json], drafts:
+  [body_json], processes: [process]}`, under the adapter's lock
+  (`processes`: every process generation attached to the journal,
+  base64url as the body writes `process`). It reads each body strictly as
+  one of the plan's records by this member (anything else, or a body
+  twice in one set, is `malformed`), refuses a roster without the
+  process the core minted for this process (`process_generation()`), or
+  with an id that isn't 16 bytes of base64url, an id twice or more than
+  4,096 ids (`malformed`; the bound is **Atem's reading**: nothing else a
+  report carries is bounded as a list, the records export only by its
+  count), computes the counts and the set hashes itself (the caller
+  supplies no hash), and refuses a challenge for
+  another Station (`origin_mismatch`), signer or slot, and a signer that
+  isn't a current native member (`unknown_signer`) or never held `manage`
+  (`not_a_manager`). Two points are **Atem's reading, agreed with Astation, Astation #114 comment 7093796254**:
+  - it also takes the reporter's clock (`now_ms`) and refuses a challenge
+    expired on it (`expired`), as the verifier report's builder does; the
+    agreed inputs name no clock;
+  - one body may be both a record and a draft: each set is read on its
+    own, and only a body twice in one set is refused.
+- **The plan predicate** (`member_report::signer_report_plan_record`; the
+  bindings' `signer_report_plan_record`; built for Astation's ask, #114
+  comment 7093796254): the builder's own rule, one implementation, which
+  the builder and the verifier's export check call too, exposed so the
+  adapter selects its journal's records and drafts, and checks its
+  barrier (B2) before drafting and at the key-signing boundary, by it. It
+  takes the log, a control record's body as JSON, the member
+  (`member:<device_id>`) and the origin (the challenge's, exactly as
+  `normalize_relay` writes it), reads the body as the builder reads a
+  journal's, and answers in this order: of another account
+  (`another_account`), genesis (`another_genesis`) or signer
+  (`another_signer`: another member, or the principal's own key), **not in
+  the plan**; this member's `cover`, `hold` or `release`, `malformed` (the
+  plan's records above: never the plan's, never skipped); a service's
+  `revoke` or `interrupt_running` naming another origin, **not in the
+  plan** (`another_origin`); otherwise **in the plan** (a `host:`
+  principal's `interrupt_running` at every origin). A member or origin
+  outside its grammar, or a body that isn't a control record's, is
+  `malformed`. What it puts in the plan is exactly what the builder takes
+  in `records` or `drafts`; anything else refuses the build. Bodies only:
+  the list's freeze and the member's standing change no answer (the
+  builder refuses those itself). Which bodies are in the plan is the
+  agreed B2 rule with the agreed reading on the plan's records above;
+  three points of the typed answer are Atem's reading, **agreed with
+  Astation (Astation #114 comment 7209301522)**: a body of another account,
+  genesis or signer is **not in the plan** with a reason, never
+  `malformed` (the builder refuses it either way); the order account,
+  genesis, signer, action, origin (so another member's cover is
+  `another_signer`, this member's own `malformed`); and the four reason
+  codes.
+- **The verifier**, `verify_signer_report(log, report, expected_challenge,
+  exported_records[], exported_processes[], now_ms)`, reads membership at
+  the verifier's head;
+  the first failure is the code, in this order: `malformed`, `frozen`,
+  `wrong_account`, `unknown_signer` (services, hosts, `recovery` and
+  grants included), `not_a_manager` (a current native that never held
+  `manage` at any `seq`; one demoted since still reports), `bad_signature`,
+  `stale_log`, `fork`, `signer_mismatch`, `slot_mismatch`,
+  `challenge_mismatch`, `recovery_mismatch` (any recovery field),
+  `records_mismatch` (an exported record that isn't a signed control
+  record of the plan by this member, one whose signature doesn't verify
+  under its `auth_key`, a duplicate, or another count or `records_hash`
+  than the report's), `processes_mismatch` (the exported roster, each a
+  process generation in base64url, isn't exactly the report's: a
+  malformed id, a duplicate, another count or `processes_hash` than the
+  report's, or a roster without the report's own `process`; the count
+  and the 4,096 bound are checked before any id is read), `expired`. It
+  returns `{signer, slot, process, connection, head, at_head, recovery,
+  journal, records, processes}`, `records` the verified exported records
+  and `processes` the verified roster, sorted by bytes.
+- **What it proves:** the report's signature, for this challenge and
+  plan, and that the export matches it. Its `processes` say that the
+  signer attested that these processes attached to journal `id`: the
+  adapter's word under B6, exactly as strong as `records`, never evidence
+  about a process absent from the set, nor about another journal. **It is
+  consistency only, never completeness of anything outside the
+  journal.** A `signing` body with
+  no saved signature is in `records` and can't be exported as signed, so
+  the report stays `records_mismatch` and reconciliation stays fenced until
+  the exact evidence is recovered (Astation's conservative rule; there is
+  no permissive path). A report and a publication use the same recovery
+  tuple, head and commitments: reports of different evidence revisions
+  are never mixed. Comparing an author's reports (another `journal.id`, a
+  later `since`) is the Station's.
+- **What the Station keeps** (**Astation's rules, from its agreement,
+  #114 comment 7089435073**; the primitive checks none of them):
+  - while the recovery is closed, its fence serves no usable `heads` for
+    the origin, so hosts' gates close within 60 s and nothing delegated
+    starts that a stop would have prevented;
+  - the owner's review explains the temporary stop-signing restriction
+    and the emergency actions that remain (device-list entries: remove a
+    service, `host_sender_revoke` with `interrupt_running`; and
+    `work_interrupt` over a channel);
+  - unknown authors and unknown historical service signing ceilings still
+    block reopening: a verified report from every known author doesn't by
+    itself reopen the recovery;
+  - the barrier's persisted lifetime is independent of the challenge's and
+    the report's short acceptance lease: an expired report may need a
+    fresh one, and never clears the barrier.
+- **One journal, not one process** (**Atem's reading, agreed with
+  Astation (Astation #114 comments 7208700195 and 7209301522)**). No agreed record
+  proves, on its own, that a displaced process stopped or that it signed
+  only through the exclusive journal: a successor's report accounts for
+  its journal's records, and a timeout, a matching key, a new process's
+  report or a manager's click resolves nothing (Astation's reading,
+  confirmed there). B1 to B6 hold per journal (one per member key per
+  device, behind one lock), not per process: a displaced process still
+  alive can sign only through that journal, and its barrier holds it as
+  it holds the successor. So what needs proving is that a process used
+  journal J, not that it stopped, and no signature proves that: it is the
+  adapter invariant every report rests on (B6).
+  - **Liveness, settled by the process roster** (option (i), **agreed
+    with Astation, Astation #114 comment 7208700195**; built: version 2
+    of the report). If every app relaunch counted as an unresolved
+    participant that only independent evidence clears, every recovery
+    after any relaunch would stay blocked for good (unknown authors still
+    block reopening, above). So the journal keeps a roster: the adapter
+    durably appends `attach{process}` the first time a process takes the
+    journal's lock, before that process can append any `signing` entry
+    (B3's order), and the signer report commits to the attached set
+    (`journal.processes`, `journal.processes_hash`, above), the reporter's
+    own included, exported and checked as the records are
+    (`processes_mismatch`). **The resolution rule:** a displaced process
+    P of member M is accounted for by a verified report R iff R's signer
+    is M and P is in R's `processes`: the strength of `records` (the
+    adapter's word under B6), no more. Comparing journals and generations
+    is the Station's. Legacy, absent or rolled-back journal evidence
+    stays unresolved: a process that bypassed the adapter (a build before
+    the journal, another install's journal, a rolled-back store), or one
+    absent from the set. (Options (ii), judging per journal, and (iii),
+    an owner-confirmed exit under the agreed impact bound, were not
+    taken.)
+- **The final cut, a fixpoint** (Atem's reading of "a report and a
+  publication use the same recovery tuple, head and commitments",
+  **agreed with Astation (Astation #114 comments 7208700195 and
+  7209301522)**: the final report round's challenge commits to its base;
+  every known author's latest report answers that round; newly exported
+  record digests extend the next round's base; holds persist through
+  re-reporting; a moved membership head is revalidated; if discovery
+  needs another stop signature after every eligible manager is held, the
+  plan is abandoned and the higher generation opened). A
+  challenge's `evidence_hash` names its round's **base**: the evidence
+  collected before the round opened. A round's own reports are its
+  result, not part of its base. A round is final when every known
+  author's newest report verifies against that round's challenge and no
+  report exports a record digest outside the base. If one does, a new
+  round opens on the base and that record, and every author reports
+  again: B5 keeps their holds, and no new stop signature is needed. With
+  every author under its barrier after the first round, the second adds
+  nothing: a fixpoint within two rounds, absent new imports. A manager
+  that submits its signed copy to the Station as soon as it is signed (an
+  ordinary native stop) puts it in the first round's base, so one round
+  suffices.
+- **A current manager's copy of a former manager's stop** (Astation's
+  ordering of #114 comment 7120876576 agrees with B1 to B6 and the
+  snapshot contract; the points and conditions below are Atem's reading,
+  **agreed with Astation (Astation #114 comments 7208700195 and
+  7209301522)**). A copy repairs a `stop_not_resigned` (I.5.4):
+  - it is signed before its author's own barrier, never after: a copy is
+    one of the plan's records, so B2 refuses drafting or signing it after
+    its author's report. Reporting again under the barrier is allowed (a
+    report is no plan record, B5) and needs only a fresh `SignerReport`
+    confirmation, never a stop signature;
+  - it needs no new signature for a new cut: a control record's body binds
+    no plan, generation, source or evidence hash ("Format"), so its
+    association with a plan and an evidence hash is the Station's
+    bookkeeping, and the same signed object is revalidated under the
+    final cut;
+  - it stands for its original when: (a) it verifies at the final
+    verifying head (`verify_control` valid, its signer a current manager
+    there); (b) it is in its author's final verified report (in
+    `records`, exported signed, no `records_mismatch`); (c) it has the
+    original's **stop intent** (corrected in Astation #114, Atem's comment
+    7209160922, and **agreed with Astation, Astation #114 comment
+    7209301522**): every body field equal but `signer` (a
+    current manager), `record_id` (a fresh UUID v4, never the
+    original's), `issued_at` (display only for a native's record) and a
+    service's `feed_id`, which is either the original's feed or the
+    plan's candidate feed of the same origin (a current manager's stop
+    may name any feed of the origin, so both forms are valid; the
+    candidate feed's form is M8/M11's, and copies a Station retained in
+    that form stay eligible, Astation #114 comment 7209301522). So
+    `account_id`, `genesis_hash`, `principal`, `principal_key`, `action`
+    (and `interrupt_running` on a revoke), a service's `origin` (always
+    the original's), a host principal's `revoke_seq`, and `about` are the
+    original's (design I.5.4's "the same body, a new `record_id`", made
+    precise). The vectors have both forms: `M8_revoke_resigned_a2` and
+    `M11_interrupt_resigned_a2` name the candidate feed (`N3`, `N9`,
+    `Q32`), `M4_revoke_resigned` the original's feed (`D8`); (d) the
+    final snapshot is `Consistent`,
+    no `stop_not_resigned` for the original. Condition (c) is the shared
+    core's `control::check_resigned_copy` (below), so the Mac and the
+    Station judge a copy alike;
+  - a moved head needs the copy verified again at the new head, which
+    opens a new round (agreed input 4), never an outright refusal of new
+    membership: it is refused only when (a) fails;
+  - a Station may refuse a copy as another plan's replacement, but never
+    drops it: in a later plan it is a retained current manager's stop,
+    carried unchanged ("A replacement feed after a rollback"), whose
+    effect the checker requires (`stop_lost`);
+  - found late: a former manager's original found only after every
+    current manager holds a barrier for this origin can't be copied in
+    this plan. The exit is B4's: the plan is abandoned and a higher
+    generation opened, in which a manager signs the copy before
+    reporting.
+- **`check_resigned_copy(log, original_json, copy_json,
+  candidate_feed_id)`** (the shared core's `control::resign`; the
+  bindings' `check_resigned_copy`, JS `checkResignedCopy`; built for
+  Astation's ask, #114 comment 7208700195): condition (c) as one pure
+  judgement on the list at its head. It answers the copy, `{original_record_id,
+  copy_record_id, signer, principal, action, feed}` (`signer` the copy's,
+  a current manager; `feed` `original` or `candidate`, none for a host
+  principal's record), or the first refusal, in this order:
+  1. `malformed`: either object isn't a signed control record that reads
+     strictly (a `record_id` that isn't a UUID v4 among them), the
+     candidate feed isn't a UUID v4, or the list is frozen;
+  2. `not_a_stop`: the original is a `cover`, `hold` or `release`, never
+     copied (the Station signs those anew with its own key);
+  3. `original_invalid`: the original isn't a manager's stop that
+     verifies: its signer is a `member:` native that held `manage` at
+     some `seq` of the list (a viewer native's is `not_a_manager`, a
+     member the list records no key of `unknown_signer`), and its
+     signature verifies under an `auth_key` that member had in the
+     list's history (`bad_signature` otherwise); one signed with the
+     principal's own key is `service_key_signed` or `host_key_signed`.
+     Its signer may since have been removed or demoted, which is the
+     point;
+  4. `copy_invalid`: the copy isn't valid at the head
+     (`verify_control`) with a current native manager as its signer (the
+     verifier's pending or refusal code, or `signed_by_principal` for a
+     record valid under the principal's own key);
+  5. `same_record_id`: the copy's `record_id` is the original's;
+  6. field by field in the body's order, `intent_mismatch` naming the
+     first that differs (`account_id`, `genesis_hash`, `origin`,
+     `principal`, `principal_key`, `action`, `interrupt_running`,
+     `revoke_seq`, `about.integration_id`, `about.by`), and at `feed_id`'s
+     place (after `origin`) `feed_mismatch` for a service's copy naming
+     neither the original's feed nor the candidate. `signer`,
+     `record_id` and `issued_at` may differ; `origin` never.
+
+  The field order, the details, the frozen list's refusal,
+  `signed_by_principal` and the original's signer (a native that held
+  `manage` at some `seq`, never the principal's own key: only a
+  manager's stop is ever copied) are **Atem's reading**. **It is stricter than
+  the snapshot checker**, which stays the consistency-only check agreed
+  with #199: the checker's `stop_not_resigned` is an effect-only check,
+  which any valid stop keeping the original's effects satisfies (a
+  current manager's revoke with another `about` or another feed of the
+  origin, `interrupt_running` over the original's `false`, the
+  principal's own revoke signed anew above its mark: D's item 1 ends its
+  coverage). A conforming copy always keeps every effect of its
+  original, so the two never disagree in that direction; the snapshots
+  the checker passes and this refuses are the adapter's to refuse, with
+  this function: Astation's publication rule, "require a conforming copy
+  to discharge the original obligation" (#114 comment 7208700195), with
+  the final author's exported signed copy and the complete checked
+  snapshot. Vectors: `r9-vectors-resigned-copy` (below).
+- **The order of a recovery** (Atem's recommendation, **agreed as part
+  of C (Astation #114 comments 7208700195 and 7209301522)**): collect the retained,
+  imported and Portal evidence; take first the reports of the authors who
+  can no longer sign copies (demoted managers); compute the originals that
+  need copies (`stop_not_resigned`); current managers sign every copy and
+  submit it at once; current managers report; reach the fixpoint, then
+  publish.
+- Vectors: `r9-vectors-signer-report` (below).
+
 **Stations: the trust model** (**Atem's proposal, agreed with Astation
 (2026-11-11, #120 comment 6810116314) and Auth/Portal (2026-11-12, #147 comment 6813332550)**). The principal's own key may sign every action,
 so whoever holds it controls coverage and can always sign a newer cover;
@@ -1582,7 +2170,10 @@ ordering can't stop a key holder. The Station's duties:
   - When its clock can't safely give a time after the mark (it stepped
     back, or isn't trusted yet), it waits. It never signs at or below the
     mark and never bypasses it.
-- A Station re-issues covers only for principals it currently covers.
+- A Station re-issues covers only for principals it currently covers
+  ("Which principals a Station currently covers" above: Atem's reading,
+  **agreed with Astation (Astation #114 comments 7208700195 and
+  7209301522)**).
 - A Station that hands an integration over stops signing for it, and the
   key leaves with it (or the integration is created again as a new
   principal).
@@ -1653,7 +2244,7 @@ record is pending or refused or kept as evidence (the bindings'
 sequence's `state` is v2, each step carries its `standing` and `why`, two
 sequences and three records are new in the file, and the checker's checks
 of parts, `why` and the bound below are new; its steps' other fields are as
-they were.) (**For Astation's sign-off**, amended for step 4, O1: the records
+they were.) (**Signed off by Astation (2026-11-13, #156 comment 6858184397; reaffirmed 2026-11-15, #120 comment 6889906767)**, amended for step 4, O1: the records
 `W1_release_withheld`…`W8_b_release_newer`, the sequences `Q21`…`Q27` (a
 withheld and a previously refused release after a newer hold, equal
 timestamps, a newer hold while held, holds from another feed, at no
@@ -1681,7 +2272,7 @@ alone: the ids each step counts and the oldest unpinned ones evicted past
 evicted, and every possible replay (an unrevoked principal's cover or
 release, its id not counted, issued no later than the floor then) refused
 as evidence with `why` `possible_replay`. It also derives O1 from the steps
-alone (**for Astation's sign-off**, amended for step 4): the hold's time as the newest
+alone (**signed off by Astation (2026-11-13, #156 comment 6858184397; reaffirmed 2026-11-15, #120 comment 6889906767)**, amended for step 4): the hold's time as the newest
 `issued_at` of every hold step that holds or finds the principal held while
 it isn't revoked, from `initial`'s; every release that reaches the rule
 (held, not revoked, not refused for another reason) `applied` exactly when
@@ -1692,8 +2283,148 @@ the same body replayed and holds nothing. The file must exercise the rule:
 a release at the hold's time refused, one after it lifting the hold, a
 time from `initial`, and holds from another feed, at no position and under
 a counted id each refusing a release.
+(**New with #114, items 2 and 6, agreed with Astation 2026-11-22.**)
+The file gains the records `M7_revoke_interrupt` (a current manager's
+revoke with `interrupt_running`, naming the old feed),
+`M8_revoke_resigned_a2` (M3's stop signed again for the replacement
+feed), `M9_revoke_other_station`, `A2_cover_at_floor`,
+`S12_revoke_signed_anew_for_the_old_feed`, `A2_revoke_at_mark` (the
+Station's own revoke signed anew, naming the old feed, and at the mark),
+`S13_revoke_under_s4_id` (another body under S4's `record_id`),
+`V7_revoke_bad_signature` and `V8_revoke_wrong_account` (retained
+records that don't verify: `invalid_retained`),
+`M10_interrupt_by_removed_manager` and `M11_interrupt_resigned_a2` (a
+removed manager's `interrupt_running`, and its copy signed again for the
+replacement feed); the
+sequences `Q28`…`Q31` (a current manager's original stop carried
+unchanged into the replacement feed: each effect a `duplicate` on a host
+that read the old feed, applied on one that didn't), `Q32` (a removed
+manager's original refused there, its copy signed again applied) and
+`Q33` (a snapshot cover at a host's evicted floor refused as a possible
+replay); and `snapshots`, the cases of `check_snapshot_consistency` (one
+or more per code, and consistent ones, item 2's retained stop among
+them), each with its inputs, `expect` and `in_force`: the stops in force
+after the retained records, after the snapshot alone and after both.
+(**New with the coverage reading above, agreed with Astation, Astation
+#114 comments 7208700195 and 7209301522.**) The `D` cases give its rows' main
+forms (not the first row's hold signed anew after its cover, nor item
+1's revokes signed anew; the last row is `I5`'s): a revoked service
+outside `covered` with its retained revoke carried (the Station's own, a
+current manager's), one revoked before any cover, a revoked one kept in
+`covered` with its cover first, a revoked one's hold and a held
+unrevoked one's hold with no cover (`cover_not_first`), a removed
+unrevoked one outside `covered` (on `E7`, for which `S1_cover` and
+`M2_interrupt` gain their verdicts) and a current manager's copy of a
+removed manager's revoke for an uncovered principal
+(`M4_revoke_resigned`, the copy naming the original's feed; `N3`'s
+`M8_revoke_resigned_a2` names the candidate feed). Every case gives its
+`provisioned` (empty but in the `P` cases, today's verdicts unchanged);
+the `P` cases, Astation's requested ones (#114 comment 7208700195): a
+service stopped by a carried manager's copy on either feed (no
+`coverage_dropped`), a revoked service whose snapshot misses an
+`interrupt_running` in force (`stop_lost`), two enrolled principals on
+the file's own chain entry `SO7_add_svc_other` (dev-mac's `service_add`
+of `svc-other` on L, its key `svc-other` in `r9-vectors-keys`; the
+records `SO1_cover`, `SO2_revoke` and `SO3_cover_a2` its own key's):
+svc-discord's revoke alone (`coverage_dropped` for svc-other, `P12`),
+svc-other's alone (`coverage_dropped` for svc-discord, `P13`), both
+(consistent, `P14`) and svc-other covered with svc-discord revoked
+(consistent, `P15`), so a revoke clears only its own principal's
+coverage; a provisioned principal the list doesn't hold
+(`P4_unenrolled_principal`: `coverage_dropped`, Atem's fail-closed
+reading above), a revoke naming another key of the principal (`M12_revoke_another_key`,
+refused `key_mismatch` before coverage is judged), a Portal-only revoke
+(`coverage_dropped`) and the same with nothing provisioned (consistent),
+a removal at the head, a provisioned principal that is covered, and
+`coverage_dropped`'s place (after a covered principal's missing cover,
+before a retained stop's lost effect).
+The file carries its own `entries` (`SO7_add_svc_other`), which the
+chains name beside `r9-vectors-membership-log`'s.
+`scripts/check-r9-vectors.py` derives each snapshot case's answer and
+`in_force` from the records' verdicts on its chain, with no state
+machine, and checks every code is exercised.
 It derives no other verdict.
 Every SDK package's checksum manifest lists the file.
+
+**`r9-vectors-resigned-copy`** (`check_resigned_copy` above; condition
+(c), agreed with Astation, #114 comments 7208700195 and 7209301522): log
+L of `r9-vectors-membership-log` and its own `entries` (`RC7_hs7_revoke`,
+HS7_revoke byte for byte; `RC7_demote_phone` and `RC8_demote_phone`,
+dev-phone demoted on L and after HS7; `RC7_add_desk`, dev-desk added on
+L, a native without `manage`); `records`, each with its
+`verify_control` verdict on each of the file's chains (originals by
+dev-ipad, the manager E6 removed, and by dev-phone before its demotion;
+the same bodies but one field; originals that don't verify; dev-mac's
+copies and copies by others); `cases`, each `check_resigned_copy`'s
+answer on its list: valid copies (a service's revoke on the original's
+feed and on the candidate feed, a revoke with `interrupt_running`, a
+service's `interrupt_running`, a host principal's `interrupt_running`,
+a demoted manager's original) and every refusal (`malformed` in its
+forms, a non-v4 `record_id` among them; a cover and a hold never
+copied; originals forged, by an unknown member, by a viewer native
+(`not_a_manager`), by the service's own key and by a host's key; a
+frozen list (its `freeze` carriage, `malformed` `list frozen`); copies
+by a demoted and a removed manager, by the service's key, a cover, by a
+member not yet in the list, a host principal's before its revoke; the
+same `record_id`; each field of the stop intent once, a third feed's
+`feed_mismatch` and a host stop copied as a service's); and
+`checker_passes`, two snapshots `check_snapshot_consistency` finds
+consistent whose stop the copy check refuses (a current manager's
+revoke with another `about.by`, the service's own revoke signed anew).
+Its runners are `crates/atem-client/tests/resigned_copy.rs` (which also
+checks that every conforming copy satisfies the snapshot checker), the
+FFI's and the binding conformance suites (each also runs every record's
+`checks` through `verify_control_record`), and
+`scripts/check-r9-vectors.py`, which derives every answer from the
+bytes, each record's `verify_control` verdict from the replayed list
+(its `checks` only a cross-check). Every SDK package's checksum manifest
+lists the file.
+
+**`r9-vectors-signer-report`** (the signer report above; agreed with
+Astation, #114 comment 7089435073; version 2, its process roster, agreed
+with Astation, #114 comment 7208700195, every case moved to v2): log L
+of `r9-vectors-membership-log`
+and its own `entries` (dev-desk, an Ed25519 native without `manage`, then
+made a manager; dev-phone demoted; R7 and A8 byte for byte: dev-newmac,
+added by the Recovery Kit, waiting, then a manager); `records`, the
+control records the cases use; the challenges read or refused; valid
+reports (at the head and at an ancestor, with drafts, with zero records, a
+host sender's interrupt with a service's stops, a reinstalled journal, a
+demoted manager, an Ed25519 manager, a manager added by the Recovery Kit
+once its recovery took effect, records exported in another order; a
+roster of one process, of two and of three, the reporter's own among
+them, exported in another order);
+refused ones (every malformed form, the recovery and journal grammars
+included; each code in its order; `not_a_manager`; each challenge and
+recovery field mismatched; `records_mismatch` in each form: one missing,
+one extra, one signed after the report, a possibly signed body without a
+signature, a wrong signer, another origin, a duplicate, another key, a
+high S; a high-S report; substitution by another member and another slot;
+expiry; `processes_mismatch` in each form: one missing, one extra, a
+duplicate, another set of the same count, the reporter's own absent, a
+count the hash doesn't hold, ids of 15 bytes, padded or not base64url,
+and its place between `records_mismatch` and `expired`; a v1 report
+signed under `atem-signer-report-v1`, and `v` 1 or 3 under v2's label,
+`malformed`); the builder's bodies (but their process and their
+roster's hash, both the loaded core's) and refusals (a roster without
+the builder's own process, an empty one, an id twice, ids out of their
+grammar); and the immutable request's
+finishes (the challenge grammar's forms and the builder's signers as
+#198's file has them, and journal bodies over 4,096 bytes of `jcs` and
+16 KiB of text); and `plan_predicate` (built for Astation's ask, #114
+comment 7093796254): bodies judged for a member and an origin, `in_plan`
+or not with its `reason`, or `code` (a service's stops at this origin and
+at another, a host sender's interrupt at any origin, another member's,
+the service's own key's, another account's and genesis's, this member's
+cover, hold and release also at another origin, bodies that aren't a
+control record's, a member or origin outside its grammar, a frozen list
+and a demoted member changing no answer). Its runners are
+`crates/atem-client/tests/signer_report.rs` (which also checks that the
+builder takes exactly the bodies in the plan), the FFI's, the binding
+conformance suites and `scripts/check-r9-vectors.py`, which derives every
+verdict with a control-record reader of its own. Its note marks the five
+readings above as agreed with Astation (#114 comment 7093796254). Every
+SDK package's checksum manifest lists the file.
 
 ### 11.2 `work_interrupt` and `work_resolve`
 
@@ -1702,19 +2433,19 @@ Two directed-work requests of `host.delegated` (design I.4.5, I.4.6), in
 they serialize back to the same JSON.
 
 ```json
-{"v":1,"id":"…","host":{…},"op":"work_interrupt","task_id":"<UUID v4>"}
-{"v":1,"id":"…","host":{…},"op":"work_resolve","task_id":"<UUID v4>",
+{"v":1,"id":"…","host":{…},"op":"work_interrupt","task_id":"<UUID v4 or v5>"}
+{"v":1,"id":"…","host":{…},"op":"work_resolve","task_id":"<UUID v4 or v5>",
  "resolution":{"kind":"failed","detail":"agent exited"}}
-{"v":1,"id":"…","host":{…},"op":"work_resolve","task_id":"<UUID v4>",
+{"v":1,"id":"…","host":{…},"op":"work_resolve","task_id":"<UUID v4 or v5>",
  "resolution":{"kind":"done","result":{"kind":"vault","id":"…","version":1,"text":"…","digest":"…"}}}
 ```
 
 | Field | Rule |
 |---|---|
-| `task_id` | a UUID v4 |
+| `task_id` | a UUID v4, or a host sender's selector task's UUID v5 (§11.5; below, "The owner's ops on a host sender's task"); lowercase with hyphens, its version and RFC 9562 variant bits checked, as `work_query`'s and `reply_query`'s. `work_cancel` and `work_complete` keep a UUID v4 |
 | `resolution.kind` | `failed` or `done`, exactly its fields |
 | `failed.detail` | 1–1024 bytes, not blank (something besides White_Space), no control character and no Cf character (bidi controls, zero-width characters; the framing module's General_Category Cf, `framing::is_format`): the detail the task then shows. **Atem's choice, agreed with Astation (2026-11-11, #120 comment 6810116314)**: the design says only `failed{detail}`, so a multi-line, blank or Cf-carrying reason is `invalid_request` |
-| `done.result` | a context snapshot, with `work_complete`'s checks and no more (a `result` kind is local only; **Atem's choice, for Astation to confirm**) |
+| `done.result` | a context snapshot, with `work_complete`'s checks and no more (a `result` kind is local only; **Atem's choice, agreed with Astation (2026-11-13, #120 comment 6848463998)**) |
 
 **Authority.** Both are directed-work requests: the channel checks `notify`
 before decoding (`forbidden`; a native member needs `control`), as for every
@@ -1723,6 +2454,86 @@ sender (the principal and key that enqueued it) with current authority, or
 the owner (a native member holding `control` at the head); for
 `work_interrupt` the sender also holds `interrupt`. A task the caller may
 not name is `forbidden`, as for `work_query`.
+
+**The owner's ops on a host sender's task (built behind the debug-only
+hook; Astation asked for it, [#120 comment 7028723996][c-7028723996],
+"Admission" item 1, and for `reply_query` in [#120 comment
+7082465179][c-7082465179]).** A host sender has no channel (design
+I.4.5), so the owner manages its tasks, and reads their replies, from
+Astation or a phone: `work_query`, `reply_query`, `work_interrupt` and
+`work_resolve` also name a host sender's selector task, the UUID v5 its
+`select` resolved to on this host (§11.5, "The selector task id"); a
+`work` status carries that id, and a `reply` that task's `result_id`.
+- **The reader.** The four requests' `task_id` is a lowercase UUID v4 or
+  v5 with hyphens, the version and variant bits checked
+  (`host_work::is_owner_task_id`); an uppercase id, another version or
+  variant is `invalid_request`. `work_cancel` and `work_complete` keep a
+  UUID v4, and so does every other op naming a task. A `work` status
+  naming a UUID v5 answers only the request that named it. A `reply_query`
+  naming one is correlated as any: no reply yet (`null`) answers it, and a
+  reply only with that task's `result_id` (§11.5, "`result_id`"); a reply
+  answers no `work_query`, and a status no `reply_query`.
+- **The host serves a UUID v5 only when both hold.** The caller is the
+  owner (a native member holding `control` at the head of the host's open
+  device list, under its own key), checked before the task is looked for;
+  and the task is on this host with the recorded provenance of a host
+  sender's selector task: delegated as `host:<host_id>` (its principal and
+  its admission's), from that sender's message as stored, one of whose
+  `select` recipients for this host resolved to it (its id is
+  `selector_task_id` of the message, that recipient and the task's
+  session, and the recipient's recorded receipt lists it).
+- **Every other case is a missing task.** A caller that isn't the owner (a
+  native member without `control`, a service, a browser grant) and a UUID
+  v5 that names no such task (none at all, the runtime's `local` task, a
+  channel sender's, or a task whose id its message doesn't derive) get
+  exactly what a task the host doesn't have gets: `forbidden`, no detail,
+  nothing changed. For a caller that isn't the owner nothing is read
+  either: it is refused on who it is and the id's form, before any store
+  read, so neither its answer nor how it is reached depends on whether the
+  task exists (a v5 skips the read a v4's lookup makes, which tells the
+  caller only the form of the id it chose, never existence). The owner's
+  v5 that isn't such a task is read, task and message, then refused. A UUID
+  v5 grants nothing. A service is `busy`
+  while the host's control state doesn't read, whatever task it names
+  (§11.6), the missing task's answer too.
+- **What each does** is what it does for any delegated task the owner may
+  act on: `work_query` its status; `reply_query` its reply as the host
+  stores it (§4 "Reply": `publishing`, `submitted` or `refused`, `dropped`
+  once its text and context went, or `null`); `work_resolve` an unresolved
+  `outcome_unknown` resolved (`resolved.by` the owner's `member:<id>`), its
+  alert ended and the status the sending host gets showing it; and
+  `work_interrupt` the running turn interrupted once, as below.
+- **`reply_query` is a read.** It completes, cancels and changes nothing:
+  not the task, not its reply, not the status or the result owed to the
+  sending host, which go as they would have, and nothing is sent again.
+  Like `work_query` it reconciles an `outcome_unknown` task from its
+  receipt first (§4 "Reply"), and writes the task only when that changed
+  it. A host sender's task of unknown outcome is delegated: its receipt's
+  `outcome_unknown` is terminal, its record already holds the reason (or
+  `deadline passed; outcome unknown`) and every reply transition already
+  applied to it, so the reconcile finds nothing to change and nothing is
+  written (no state change, no alert ended, no status owed). Completing
+  such a task stays its sender's (`complete`, §11.5): the owner's
+  `work_complete` and `work_cancel` don't decode naming a UUID v5, and of
+  a delegated task are `forbidden`, as before.
+- **A UUID v4 behaves as before**, for every caller and every op.
+- Vectors: `fixtures/host-work/requests-v1.json` (the four requests
+  naming a selector task, their uppercase, another version and variant
+  refused, `work_cancel` and `work_complete` naming one refused; a
+  selector task's status, resolved by the owner, and its refused forms; a
+  status answering the request that named its task and not another's; a
+  selector task's reply in each state with its `result_id`, and what a
+  reply may not carry; no reply yet and a reply in each state answering
+  the `reply_query` that named the task, another task's reply, a reply to
+  a `work_query` and a status to a `reply_query` answering nothing),
+  checked by the independent checker and run by the Swift, Kotlin and JS
+  suites through the bindings' `host_work_request_valid`,
+  `host_work_result_answers` and `host_work_result_id`: every request
+  case, every `answers` case, and every `reply` result, each read as the
+  answer to the owner's `reply_query` of the selector task, as written
+  and moved to that task's `result_id`.
+
+[c-7028723996]: https://github.com/Agora-Build/Atem/issues/120#issuecomment-7028723996
 
 **Results** are `work` results (§4 "Status").
 
@@ -1755,7 +2566,8 @@ not name is `forbidden`, as for `work_query`.
   - A browser grant is never one: its tasks keep v1, and only a
     delegated task is resolved.
   - A host sender (`host:<id>`) is none either, since it gets no
-    `work_resolve` in this version (design I.4.5).
+    `work_resolve` in this version (design I.4.5): the owner resolves its
+    tasks (above), as its own `member:<id>`.
   `resolved` is omitted before the task is resolved, never `null` (a
   reader refuses `null`), and appears on `failed` and `completed` statuses
   only. Its shape is **Atem's choice, agreed with Astation (2026-11-11, #120
@@ -1774,8 +2586,7 @@ not name is `forbidden`, as for `work_query`.
   (`local`, a browser grant, a service no feed covers) is `forbidden`, to
   its sender and to the owner, as for `work_resolve`: only a delegated
   task's turn runs under the host's own principal, which is what the host
-  interrupts (session-v1 R9.14 item 5). **Atem's reading, for Astation to
-  confirm.**
+  interrupts (session-v1 R9.14 item 5). **Atem's reading, agreed with Astation (2026-11-13, #120 comment 6848463998).**
 - **The session's current turn** is the task's current attempt
   `executing`, its turn shown running by the session's chat (R9.14 item
   5's turn check). Anything else answers `not running`: a queued task, an
@@ -1820,8 +2631,8 @@ not name is `forbidden`, as for `work_query`.
   - **Atem's choice.**
 - **While hosting is paused** (`runtime.toml` doesn't load, or `enabled =
   false`), `work_interrupt` is still served: a stop always wins, as for
-  the deadline's interrupt (§11.6). **Atem's reading, for Astation to
-  confirm.**
+  the deadline's interrupt (§11.6). **Atem's reading, agreed with Astation (2026-11-13, #120 comment 6848463998)
+  for `work_interrupt`, with fresh current authorization.**
   - **Which channels.** While hosting is paused, the host takes
     `work_interrupt` only from a channel whose welcome listed
     `host.delegated`, that is one welcomed before the pause. A welcome
@@ -1862,9 +2673,10 @@ an old reader: the first is still a UUID v4, the second a status `detail` of
 at most 1024 bytes.
 
 Vectors: `fixtures/host-work/requests-v1.json` (the requests, valid and
-invalid, a blank and a Cf-carrying `failed.detail` among the refused, and
-`work` results with `resolved`: each kind of resolver, a bare, unknown or
-browser one, and `null`).
+invalid, a blank and a Cf-carrying `failed.detail` among the refused, a
+host sender's selector task named by the owner's ops, `work` results
+with `resolved`: each kind of resolver, a bare, unknown or browser one,
+and `null`, and a selector task's `reply` results).
 
 ### 11.3 `alert_list` (`host.alerts`)
 
@@ -1923,7 +2735,7 @@ alerts.)
 | `kind` | `outcome_unknown`, the one kind; a reader refuses any other |
 | `host_id` | the host's own `atem_device_id`, the `host` of the result; another host's is refused |
 | `session_id` | the task's target session (`ses-` and 12 characters) |
-| `task_id` | the task: a UUID v4 (a delegated task's id) |
+| `task_id` | the task: a UUID v4 (a delegated task's id), or a host sender's selector task's UUID v5 (§11.5, "On the receiving host"; Atem's reading, agreed with Astation (2026-11-20, #120 comment 7028723996, "Admission" item 1) for `host:` senders only: every other sender's task id stays a UUID v4) |
 | `sender` | the delegated sender that enqueued the task: `member:<id>`, `service:<id>` or `host:<id>` (an id of 1-128 bytes of `[A-Za-z0-9._:-]`), as a receipt's provenance names it (session-v1 R9.14). Never `local` or `browser:` |
 | `reason` | why the outcome is unknown, for people: 1-256 bytes, not blank (something besides White_Space; amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**), no control or Cf character. Atem gives one of §11.6's `outcome_unknown` reasons as the task's receipt says (`agent exited`, `outcome could not be established`, `write interrupted`), with the note below at 32. Kept as raised: the task's `detail` changes at its deadline, the alert's `reason` doesn't |
 | `created_at` | Unix ms on the host's wall clock: when the task became `outcome_unknown`. For people only: it orders nothing |
@@ -1960,8 +2772,7 @@ outcome is unknown". The 256-byte `reason` is a short phrase (a task's status
     takes. The host passes 64, and no request carries a limit.
 - **An unknown cursor.** An `after` the host has no alert for (the alert
   ended, or never was) is `stale_target`, detail `unknown alert`; the caller
-  lists again from the start (**Atem's choice of code, for Astation to
-  confirm**: the host triple is what §7's `stale_target` usually names, but a
+  lists again from the start (**Atem's choice of code, agreed with Astation (2026-11-13, #120 comment 6848463998)**: the host triple is what §7's `stale_target` usually names, but a
   cursor that no longer points at anything is a stale target too).
 - **What is listed.** Exactly the delegated tasks that are
   `outcome_unknown` and unresolved, one alert each. An alert ends when its
@@ -2029,7 +2840,7 @@ Vectors:
   among them.
 - `fixtures/r9-vectors-push-hint.json`: the hints, and
   `outcome_unknown_invalid_facts` (a `local` and a browser grant's task,
-  and, **for Astation** (amended for step 4: the deferred blank-reason
+  and, **agreed with Astation (2026-11-13, #156 comment 6858184397)** (amended for step 4: the deferred blank-reason
   vector Astation's review of #156 asked for before phone hint support is
   accepted, #120 comment 6848326392), a delegated task whose `reason` is
   blank, a space, a no-break space and an ideographic space, with no
@@ -2050,7 +2861,7 @@ relay messages, not session ops, so no welcome feature gates them: the
 host's own `host.delegated` does. (This section said they arrive "with
 `host.senders` and delegated work"; the design's V.2 puts the feeds and
 the host's own fetch in step 4, Part I, so they come with `host.delegated`
-alone: **Atem's reading, for Astation's agreement**. Astation agreed to the
+alone: **Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**. Astation agreed to the
 host's own fetch behind `host.delegated`, #164 comment 6858189009.) Types:
 `atem_client::control::relay`
 (every message, its reader and builder) and `atem_client::control::ledger`
@@ -2134,8 +2945,8 @@ messages, not these rules):
    principal's `interrupt_running`): it names the host's own Station feed
    (the feed of the Station its link reaches) and its cursor there.
 10. **Typed reasons** (**O5, requested by Astation (2026-11-13, #120
-    comment 6848326392)**; amended for step 4, the exact shape for
-    Astation's review). Each effect of a result may carry `why`, a code of
+    comment 6848326392)**; amended for step 4, the exact shape **signed off by Astation (2026-11-13, #156 comment 6858184397; reaffirmed 2026-11-15, #120 comment 6889906767)**).
+    Each effect of a result may carry `why`, a code of
     the shared vocabulary (§11.1, "The state, per principal": `Applied.why`'s
     codes), `{"effect":"release","result":"refused","why":"not_after_hold"}`.
     - **Writer.** An authenticated host writes a reason exactly where its
@@ -2215,7 +3026,7 @@ messages, not these rules):
       id is a correlation value, never authorization: a retired, timed-out,
       unsolicited or old-generation result advances nothing and can't
       reopen the gate. **Built on the host (step 4; Atem's reading
-      of the transition, for Astation, #120):** Astation asked to keep the
+      of the transition, agreed with Astation (2026-11-14, #120 comment 6885269470)):** Astation asked to keep the
       one-owed-call-per-physical-socket rule until this amendment is built
       and jointly tested, and never to retry uncorrelated. Every retry is
       now correlated, and the Station cancels an old generation's jobs, so
@@ -2288,26 +3099,47 @@ proxy forwards with the proof and the verdict unchanged, on its local link
 once Astation authenticated that link as the paired Astation, through the
 same code and for the same inputs as its relay link (the relay room, the
 pairing's Astation id, and its own `atem_id`, at its device list's head),
-but with a proof of the **proxy kind** (**proposed, for Astation's
-agreement**): `atem-host-route-proxy`, the same fields signed over
+but with a proof of the **proxy kind** (**agreed with Astation 2026-11-16,
+#174 comment 6919776085**): `atem-host-route-proxy`, the same fields signed over
 `enc(["atem-host-route-proxy-v1", jcs(body)])`. The Station accepts it only
 on Astation's native-bound forwarding connection and never as a relay
 route; the relay's verifier refuses it. Atem doesn't authenticate its local
 peer, so a proof given there must never route a relay connection as this
-host. The host answers once per authenticated link generation (a
-re-authentication on the socket answers a fresh one; a second challenge in
-one generation is ignored), never before or while Astation authenticates
+host. The host gives one proof at a time per authenticated link
+generation: its first challenge at once (a re-authentication on the socket
+is a new generation, which answers a fresh one at once), and a fresh
+challenge in the same generation only once the previous proof has its
+verdict and 30 s have passed since it, on the monotonic clock (**agreed
+with Astation, #120 7237859171**, on Atem's proposal in 7234876630: how a
+Station that refused the proof, B-1 `service_suspended` among others,
+gets a fresh proof with no reconnect; one too early is ignored with a
+line, never queued; a verdict counts once, for the generation's latest
+proof, an `ok` naming another head than that proof's being an earlier
+proof's; the 30 s run between the link reader's reads of the verdict and
+the challenge). A proof with no verdict 35 s after the link's reader read
+its challenge (the host answers it in the pass that takes it) counts as
+unanswered, its late verdict ignored, and a fresh challenge is answered
+from 30 s after that mark (**Atem's reading, for
+Astation's confirmation**; session-v1 R9.7b, "Through Astation's `:8080`
+proxy"). It answers never before or while Astation authenticates
 the link (ignored with a runtime.log line), never for another room, and
 never again on a socket where the host's identity changed ("An identity
-change" below: the new socket answers under the new identity; a
-trust-generation-only change while Astation re-authenticates the link is
-still open, before activation). The verdict is informational on the host,
-a runtime.log line: a `host_route_ok` is the Station's association for the
-link's calls (the link stays an Astation-authenticated local link, never
-routed); a `host_route_refused` keeps the link (owner-present Astation),
-and the Station refuses the link's calls as it does today, so the gate
-stays closed and `atem status`'s `Control feeds:` line shows that refusal.
-The calls themselves (`control_sync`, `membership_fetch`, `control_ack` and
+change" below, a change before or while Astation authenticates the link
+again included: the new socket answers under the new identity). A proof
+names no trust generation, so the local link is also bound to the
+pairing's host trust generation of its socket's first authentication
+(the link's capture, which `atem pair verify`'s rebind moves): an
+authentication or a challenge under another generation retires it, and
+no challenge read with Astation's re-authentication reply is answered
+after the pairing moved, even before the host takes the new generation.
+The verdict is informational on the host, a runtime.log line: a
+`host_route_ok` is the Station's association for the link's calls (the
+link stays an Astation-authenticated local link, never routed); a
+`host_route_refused` keeps the link (owner-present Astation), and the
+Station refuses the link's calls as it does today, so the gate stays
+closed until a fresh proof verifies, and `atem status`'s `Control feeds:`
+line shows that refusal. The
+calls themselves (`control_sync`, `membership_fetch`, `control_ack` and
 the Station's `heads`) are unchanged. With the hook off a local link
 ignores the challenge, as before.
 
@@ -2372,6 +3204,39 @@ host's call on the link with exactly one of:
   the association and resynchronizes. The transport may still fence or
   close an invalid or superseded link; a refusal creates no authority for
   it.
+- **A suspension isn't a call refusal** (the delegated host-work design
+  III.5; session-v1 R9.7b "Service suspended"; **Atem's proposal, #120
+  7207832274, agreed with Astation, #120 7212501350 and 7213560895**; the
+  B-1 refusal of a proxy proof on Astation's local link recovers on a
+  fresh challenge answered on the same local authentication generation
+  30 s after that verdict, Atem's proposal in #120 7234876630, **agreed
+  with Astation, #120 7237859171**). The built-in Station that
+  doesn't serve an account (disabled at Agora.Build, or no Agora.Build
+  owner at this Station) never answers that host's calls with `forbidden`:
+  it refuses the host's route proof with `host_route_refused{code:
+  "service_suspended", text}`, and on an open link sends
+  `{"type":"relay","op":"service_suspended","v":1,"text"}` and closes the
+  link (a relay or routed one). On a relay or routed link the host retires
+  every live Station call on that socket (the `control_sync` by its id, the
+  `membership_fetch`, the mailbox's syncs and dones, the puts), closes the
+  origin's gate at once, asks nothing more on that socket and lets nothing
+  read on it reopen the gate, and sends the acknowledgments it sent on that
+  connection again on the next ("Acknowledgments" below); it drops the
+  socket itself if the Station hasn't within 10 s. The notice is matched to
+  the link by its socket, whatever the link's generation, and every
+  connection on that socket counts as the suspended one. On Astation's
+  local link, which stays, it is taken as a refusal of every call kind
+  (this list's rules, its 30 s backoff included), except that its holds end
+  with the suspension: the suspended Station's refusals meanwhile are the
+  suspension's, and once the first page asked after the latest of them
+  reads (the Station serving the link again), or the link generation ends,
+  the acknowledgments it held on that connection go, once, and so do the
+  mailbox's dones. A notice whose socket closed before the host's Station
+  link took it still makes the acknowledgments sent on that socket go
+  again on the next link. Nothing durable moves
+  (no cursor, reset mark, control part, owed done or identity), and `atem
+  status` names the Station's text: `Control feeds: revocations not yet
+  checked (<origin>: service suspended: <text>; retrying)`.
 
 A native token alone never fetches or acknowledges another host's feeds,
 results or mailbox, and Astation proxies no credentials to an arbitrary
@@ -2420,7 +3285,7 @@ gate are design I.5.2 and I.5.8's, as §11.1 ("Resets") states them:
   identity has read the feed: "An identity change", below), and when
   no head arrived for 60 seconds. While it is closed no unstarted remote
   task of a principal that feed covers starts (`blocked`, `revocations not
-  yet checked`). (**Atem's reading, for Astation**, step 4, 2026-11-13:
+  yet checked`). (**Atem's reading, agreed with Astation (2026-11-13, #164 comment 6858189009)**, step 4, 2026-11-13:
   "up to its head" is the host's list holding the device-list head the
   last `heads` announced as that very entry, `seq` and hash, never a
   `membership_fetch_result`'s `head`; so `heads.membership` must be exactly
@@ -2436,7 +3301,7 @@ gate are design I.5.2 and I.5.8's, as §11.1 ("Resets") states them:
 unless marked; nothing on the wire changes).** The host syncs only its
 own Station's feed:
 
-- **What a `heads` announces** (**for Astation's agreement**: it narrows
+- **What a `heads` announces** (**agreed with Astation (2026-11-14, #120 comment 6885269470)**: it narrows
   the table's "each feed covering a principal with work on this host").
   The account's feed at the host's own Station must be named exactly
   once, empty or not, even when it covers no principal ("One feed per
@@ -2489,7 +3354,7 @@ own Station's feed:
   and no recursion, so a lone surrogate, a duplicate key (`op`'s
   included), nesting past a parser's depth, or a page cut short after
   its `op` still make it a page, and its fault alert goes.
-- **What stays dropped unread** (**Atem's reading, for Astation**): a
+- **What stays dropped unread** (**Atem's reading, agreed with Astation (2026-11-13, #164 comment 6858189009)**): a
   frame over 256 KiB (dropped and counted at the link, as every relay
   message), and a frame whose top-level `type` and `op` can't be read at
   all (not a JSON object, or broken before its `type` or its `op`):
@@ -2530,7 +3395,7 @@ own Station's feed:
   head (a resynchronization's) has nothing to be behind unless a later
   `heads` or its answer names more.
 - **Matching a page to its call** (wire rule 11; **Atem's reading of the
-  transition, for Astation**, see rule 11's "Built on the host").
+  transition, agreed with Astation (2026-11-14, #120 comment 6885269470)**, see rule 11's "Built on the host").
   - **A fresh id per call.** Every `control_sync` gets a fresh lowercase
     UUID v4 `request_id` from the host's CSPRNG: a retry and a new link
     generation's call too, even at the same cursor. One call is live at a
@@ -2543,15 +3408,24 @@ own Station's feed:
     host never makes one) the page's feed must also be the own feed this
     generation's `heads` announced.
   - **An identity change** (**Atem's reading that implements Astation's
-    item 15, #120, 2026-11-14**; nothing on the wire changes). A link's
+    item 15, #120, 2026-11-14; agreed with Astation for a re-verify on the
+    live link (2026-11-15, #120 comment 6889906767) and while Astation
+    authenticates the link again (2026-11-16, #120 comment 6929176743)**;
+    nothing on the wire changes). A link's
     association with its Station is the host identity its socket was
     authenticated under, and on the relay the route proof its challenge
     got (session-v1 R9.7b): the host's account, device and trust
-    generation, and its device list's genesis. The host never relabels
-    that association another identity's. When its identity changes
-    while the link is up (`atem pair verify` rebinding it to its next
-    trust generation on the live link, or a new trust generation,
-    account or genesis applied there):
+    generation, its device list's genesis and its `host_channel_key`.
+    The host never relabels that association another identity's. When
+    its identity changes while the link is up (`atem pair verify`
+    rebinding it to its next trust generation on the live link, or a new
+    trust generation, account, genesis or key applied there), and also
+    when it changes while Astation authenticates the link again (the link
+    is offline until Astation answers, then comes back on the same
+    socket; the host keeps that socket, its identity and a change already
+    counted against it across the window, so a change there, a trust
+    generation alone included, counts against it, and one from before
+    the window still does):
     - the live call is retired by its id, so its page is drained when it
       comes. A read from 0 is drained too, however full: it is never the
       new identity's first read, and the feed is asked again under the
@@ -2562,8 +3436,9 @@ own Station's feed:
       proves no new route;
     - the gate stays closed (`atem status`: `this host's identity
       changed; waiting for a link authenticated under it`);
-    - once no Astation operation runs (the re-verify's own first), the
-      host drops the link and reconnects, once: a new socket,
+    - once no Astation operation runs (the re-verify's own first) and
+      Astation's re-authentication of the link ended, the host drops the
+      link and reconnects, once: a new socket,
       authenticated again and, on the relay, answering its challenge
       with a proof made under the new identity. That link's `heads` and
       the new identity's read of the feed from 0 (its store has never
@@ -2656,7 +3531,52 @@ own Station's feed:
   ledger takes the start as `min(revoked_at_ms, issued_at + 1 hour)`: a
   Station that records its own revoke more than an hour after its
   `issued_at` gets its deadline at `issued_at` plus 25 hours, never later,
-  and the host's resends below never stop before it. So: the result of a
+  and the host's resends below never stop before it. A start may be late,
+  never early: `deadline_passed` says every task admitted before the
+  revocation has passed its deadline (at most 24 hours after its
+  admission, design I.4.4). The Station picks the start it passes in this
+  order (**Portal #41 7235134223, agreed by Atem 7248626049**):
+  1. the integration's `revokedAt`;
+  2. when that is `null` (revoked before Portal migration 004), the `at`
+     of its first `integration_revoked` change;
+  3. when the Station has neither (for example a late start that read
+     only a cursor-0 snapshot), `None`.
+
+  All three are at or after the true revocation: late, never early. So
+  (**Atem's proposal (#120 comment 7234876179), agreed with Astation,
+  #120 7237859171**) a Station with no authenticated original time passes
+  none (`revoked_at_ms` `None`): the start is then the own revoke's
+  `issued_at`, which the Station signs only once the Portal revoked
+  (I.8), so at or after the revocation; it passes nothing it can't
+  justify (never `now`, 0 or a guess). A better date it learns after the
+  record (the integration's `revokedAt`, from a checkpoint or the feed,
+  after a record made from case 2 or 3) goes to `learn_revoked_at`,
+  which only lowers the start (`min(start, revoked_at_ms)`, still at most
+  `issued_at` plus an hour): an equal or later time changes nothing, so
+  learns are idempotent, and the start is the `min` of every date, so
+  they are order-free (at the same `now_ms`, two learns give the same ledger in
+  either order, byte for byte, on any replica); a date that ends the
+  window makes the final at once, after the per-host reports already
+  made. A learn never raises a start: a date up to an hour after
+  `issued_at` that `record` would have kept leaves a `None` record's
+  `issued_at`, so the same date gives a final up to an hour earlier when
+  it comes after the record, yet never before the revocation's own
+  deadline (the Station signs its own revoke only after the Portal
+  revoked). After the final a learn
+  still lowers the stored start, but makes no report and changes no
+  report or the final: after the final, no report changes and none is
+  sent twice. A learn and an ack don't commute when the date ends the
+  window and the ack completes the covered hosts (the ack first:
+  `all_applied`; the learn first: `deadline_passed`, then the host's late
+  `revocation_applied`); this is inherent, as it is today for an ack that
+  arrives just before or just after the deadline, and either order gives
+  true reports. A learn for a principal with no own revoke recorded is
+  refused `unknown_revocation`, a value above 2^53 − 1 `malformed`; on
+  `unknown_revocation` the Station keeps the date and passes it to
+  `record`, or learns it again once the own revoke is committed (another
+  replica may have just recorded it with none: as with any lost
+  compare-and-swap, it starts again from the new state). Hosts change
+  nothing: the deadline stays within their resends. So: the result of a
   service's own `revoke` (signed with the service's key) is
   sent again on every (re)connection and every 10 minutes while connected,
   until that record's `issued_at` plus 25 hours on the host's clock (the
@@ -2710,7 +3630,7 @@ table of `host-work.sqlite`, made only with the hook on):
   body under that `record_id`. A row of the table that doesn't read, or
   that the writer wouldn't take, is kept as it is, logged once with no
   content, and never sent.
-- **What an ack names** (**Atem's reading, for Astation**). The claim of
+- **What an ack names** (**Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**). The claim of
   the identity the host's store is bound to (its account, root, host id and
   trust generation), and the host's own Station's feed and its committed
   cursor, whatever feed a result's record was read from: a feedless
@@ -2719,7 +3639,7 @@ table of `host-work.sqlite`, made only with the hook on):
   cursor say how far the host reads the feed it reads now). A result of a
   record read from another Station's feed (one the host has left) is
   dropped unsent: the host has no link to that Station.
-- **Only this identity's store** (**Atem's reading, for Astation and
+- **Only this identity's store** (**Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470); for
   Auth/Portal**). A store bound to another identity (hosting paused across
   a re-verify, §11.1) takes no page, applies no re-verification and sends
   no ack, its unsent results included: never under the new identity's
@@ -2732,7 +3652,7 @@ table of `host-work.sqlite`, made only with the hook on):
   owner command that opens the store) binds it. Until then services stay
   `busy` (§11.1): fail closed, a cost in liveness only.
 - **An identity change on the live link** (**Atem's reading that
-  implements Astation's item 15, #120**; "Matching a page to its call").
+  implements Astation's item 15, #120; agreed with Astation (2026-11-15, #120 comment 6889906767)**; "Matching a page to its call").
   An ack owed under the old identity never goes under the new one: the
   old store's results go aside with it, unsent ones included, and nothing
   is acknowledged on the old association after the change, the new
@@ -2741,7 +3661,7 @@ table of `host-work.sqlite`, made only with the hook on):
   on the old link (the Station refusing an old-association ack,
   metadata-free) advances nothing: no result is taken as delivered, and
   the new link starts its own connection.
-- **Resends, bounded** (**Atem's reading, for Astation**). A service's own
+- **Resends, bounded** (**Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**). A service's own
   revoke's in-force result: on every connection (a link generation on its
   socket: a restart, a reconnection or a re-authentication starts one) and
   every 10 minutes on `D` (§11.6) while connected, until its `issued_at`
@@ -2773,6 +3693,75 @@ table of `host-work.sqlite`, made only with the hook on):
   where every result sent on the refused one goes again, those that go
   once included: they read as never sent (in memory), so a second refused
   connection in a row that never took one loses none.
+- **A host sender's revoke entry** (**built behind the hook's
+  `host.senders`, 2026-11-23**; wire rules 3 to 6, 9 and 10; design
+  II.3.1, "Reporting a revoke as applied"). Host-work writes each
+  `host_sender_revoke`'s result in the transaction that writes the entry's
+  effects on host senders' tasks and moves its applied device-list `seq`
+  (§11.6, "Host senders on the receiving host", "Crash safety"):
+  `{entry: {seq, entry_hash}, applied_seq, effects}`, `applied_seq` the
+  applied `seq` that transaction writes (the committed head then, at least
+  the entry's). It goes as a record's result does, with the next
+  acknowledgments after the commit, in an ack naming the host's own
+  Station's feed and its cursor there (rule 9; none before the host has
+  read that feed). A crash before that commit loses both the effects and
+  the result, and the replay from the applied `seq` writes them once; a
+  crash after it sends the result at the next start, from the one row the
+  book holds. A store whose control state doesn't load for its identity
+  keeps the result in the book's table, for the start that reads it. With
+  `host.senders` off (`host.delegated` alone) host-work writes no
+  host-sender effects and no entry result goes, ones an earlier run wrote
+  included: they wait in the table as they are (never marked sent, never
+  removed) and go once `host.senders` is on again. Where the agreed text
+  is silent, **Atem's readings, for Astation's confirmation**:
+  - **Applied, never pending.** Host-work writes an entry's effects in its
+    pass after the device list commits the entry (one pass later at most
+    while hosting runs), and while it can't write them (a receipt-database
+    fault) it can't write a result either, so the host reports an entry
+    only with its
+    effects: the revocation `applied`, and the interrupt `applied` when
+    the entry carries `interrupt_running: true`, with no reason. It never
+    sends `pending` (`revoke_not_applied`, which rule 10 still defines for
+    a reader) nor `refused` (an entry can't fail verification). Nor
+    `duplicate`: the verifier takes a revoke only of a host authorized as
+    a sender (`already_revoked`), so each entry starts a revocation of its
+    own (a revoke after a readmit included), and its interrupt is that
+    revocation's first; a native's `interrupt_running` for the same
+    `revoke_seq` waits (`pending`) until host-work's applied `seq` reaches
+    the entry, and is then `duplicate` (§11.1, rule 4).
+  - **Every revoke entry of another host, whoever carried it.** The host
+    reports each `host_sender_revoke` of another host in its device list;
+    the Station picks the hosts it waits for. It doesn't report this
+    host's own revocation as a sender: nothing on this host applies it (no
+    host sends to itself, and this host's own sends stop by its committed
+    list, not by host-work's effects), so an `applied` would say nothing,
+    as a removal of this host has no host-work effect here either. The
+    device list is its authority, not the carrier: an entry the host's own
+    fetch, a carriage or a native's channel brought is reported alike (a
+    carried control record's result, by contrast, goes on its channel
+    only, §11.1 "Carriage"). A Station that doesn't hold the entry yet (a
+    native carried it first) takes the result as information and counts
+    it from a later resend.
+  - **Resends.** In force and bounded by no deadline, an entry's result
+    goes once per connection ("When a host acknowledges" above: "any other
+    in-force result"), unchanged (its `applied_seq` as written), and stays
+    in the book, as a native record's does; it is never one of a
+    principal's bounded results (those are entirely `duplicate`). Once
+    host-work has applied a later `host_sender_readmit` of the same host,
+    that revocation is no longer in force: its result stays in the book
+    (marked with the readmit's `seq`) but is no longer sent, across
+    restarts too; a revoke and its readmit applied in one catch-up write
+    it already marked.
+  - **A new identity's store** applies the device list's entries from its
+    start (its applied `seq` begins at 0), so it reports again, `applied`,
+    under its own claim, each revoke entry still in force at its applied
+    `seq` (one a later readmit lifted is kept, never sent), as it does the
+    stops it reads from the feed ("Only this identity's store" above).
+  - **The reference ledger** (`AckLedger::ack`) takes an ack with entry
+    results, checking them as the reader does, and counts nothing from
+    them: a host sender has no integration to report to the Portal, and an
+    entry needs no re-signing (owner decision 2026-11-07), so no re-sign
+    alert waits for it.
 
 #### Reports (agreed with Auth/Portal, 2026-11-11)
 
@@ -2783,9 +3772,12 @@ The Station reports a revocation's progress to the Portal (`POST
 Station's own `revoke` (signed with the integration's service key: the
 Portal revoked the integration), whose record fixes the integration
 (`about.integration_id`), the hosts its grant covered and the revocation's
-start (`min(revoked_at_ms, issued_at + 1 hour)`, "When a host
-acknowledges" below); a later revoke of the same principal (a re-signed
-copy, a reset's snapshot) changes none of them. A native revoke of the same service
+start (`min(revoked_at_ms, issued_at + 1 hour)`, or `issued_at` with no
+authenticated original time, "When a host acknowledges" below; only a
+learned original time lowers it, and after the final that changes no
+report); a later revoke of the
+same principal (a re-signed copy, a reset's snapshot) changes none of
+them. A native revoke of the same service
 appended earlier counts for its hosts, and they are reported once the
 Station's own revoke is recorded, naming the native record. An own revoke
 whose grant covered no host is final at once, as `revoked{all_applied,
@@ -2809,13 +3801,20 @@ revocation is complete (**agreed with Auth/Portal (2026-11-11, #148 comment 6803
   revocation in force; else `deadline_passed`, with the hosts that didn't
   confirm (never none), 24 hours after the revocation's start (the
   Station's `revoked_at_ms`, at most an hour after the own revoke's
-  `issued_at`, "When a host acknowledges" above). That start
-  is persisted, so a restart never moves the deadline. An ack or a record
-  is counted after any deadline its time has passed, so the outcome
-  depends on time, never on when the Station looked; an own revoke recorded
-  after its own deadline is final at once (**agreed with Auth/Portal (2026-11-11, #148 comment 6803727308)**): `all_applied` when
-  every covered host already has the
-  revocation in force (through a native revoke), else `deadline_passed`.
+  `issued_at`, or that `issued_at` with none, lowered by a learned
+  original time, "When a host acknowledges" above). That
+  start is persisted, so a restart never moves the deadline. An ack, a
+  record or a learned time is counted after any deadline its time has
+  passed, so the outcome depends on time, never on when the Station
+  looked; an own revoke recorded after its own deadline is final at once
+  (**agreed with Auth/Portal (2026-11-11, #148 comment 6803727308)**):
+  `all_applied` when every covered host already has the revocation in
+  force (through a native revoke), else `deadline_passed`; a learned time
+  that ends the window makes the final at once too, after the per-host
+  reports already made (**Atem's proposal (#120 comment 7234876179),
+  agreed with Astation, #120 7237859171**). The reports and their
+  `reportId`s don't change with a learned time: only the final's time
+  moves, and only earlier.
 - **Order.** Reports of one principal go to the Portal in the order they
   were made, one at a time: a report is sent only once every report of
   the same principal made before it is settled (done, final or dropped),
@@ -2971,9 +3970,10 @@ Every relay message, in either direction, is at most 256 KiB as sent
 put, stored, sync, done; `heads` keeps 256 KiB, §11.5 rule 9) carry one
 object each and may be up to 512 KiB (owner choice 13, so a host sender's Message keeps
 §5's 240 KiB bound): R9.9's drop-unread rule then exempts them up to that
-bound (**changed agreed meaning, needs Astation's agreement**; session-v1
-R9.9). Their wire is proposed in §11.5 ("The mailbox calls", 2026-11-15),
-agreed with Astation 2026-11-16.
+bound (**changed agreed meaning, agreed with Astation (2026-11-16, #120
+comment 6903887341)** with the mailbox calls' rule 9; session-v1 R9.9).
+Their wire is §11.5's ("The mailbox calls"). Behind the debug-only hook,
+the host's link reader keeps that bound for the mailbox messages.
 
 #### Fixtures
 
@@ -2982,7 +3982,7 @@ agreed with Astation 2026-11-16.
 `r9-control-ack-resign` (a native stop refused under the strict rule while
 the cursor moves past it, its re-sign alert kept, the re-signed copy
 applied, and a host that applied the original done for the copy),
-`r9-control-ack-reasons` (**for Astation's sign-off**, new in step 4,
+`r9-control-ack-reasons` (**signed off by Astation (2026-11-13, #156 comment 6858184397; reaffirmed 2026-11-15, #120 comment 6889906767)**, new in step 4,
 O5: the same scenario's acks with typed reasons on their refused and
 pending results, and the same ack without them, giving the same reports
 and re-sign alerts; a reason of a later version read as unrecognized
@@ -3004,11 +4004,39 @@ re-signed copy) and `r9-control-ack-portal-refusals` (retries after a
 `403` that holds every report across a restart, a resume under the same
 report client ID that sends them, and a resume under another that drops
 only the report pending then, after which a late host is reported as
-usual). They run in
+usual), and `r9-control-ack-replacement-feed` (**new with #114, items 2
+and 6, agreed with Astation 2026-11-22**: a Station's replacement feed
+carrying a current manager's original stop unchanged, naming the old feed;
+a fresh ledger, with no carried settlement, counting it per host from acks
+naming the new feed, a duplicate from the host that read the old feed and
+applied from the one that didn't; its counts shown, `expect_counts`, and
+its re-sign alert ended once both hosts have each effect in force), and
+`r9-control-ack-late-start` (**Atem's proposal (#120 comment 7234876179),
+agreed with Astation, #120 7237859171**: an own revoke recorded with no
+authenticated original time, its final at its `issued_at` plus 24 hours and
+nothing 1 ms before; a learn before any own revoke refused
+`unknown_revocation`; a
+restart between the record and the learn; a later date and the same
+date twice changing nothing; a date 2 hours earlier moving the deadline 2
+hours earlier with nothing at once; two learns the same ledger in either
+order, two that would each end the window included; a date 25 hours
+earlier, learned after host-b applied, the final at once,
+`deadline_passed` naming host-c, after host-b's report; an earlier date
+after the final lowering only the stored start, with no report made or
+changed, and a later one changing nothing; and host-c's later ack still
+reported). In these fixtures a record step without `revoked_at_ms` now
+means no authenticated original time (`None`), no longer the Station's
+clock, and `learn_revoked_at`, `either_order`, `branch` and `expect_start`
+are new steps (`fixtures/schema.md`): a runner that still takes the clock
+gets another deadline on `r9-control-ack-late-start`. They
+run in
 `crates/atem-client/tests/r9_fixtures.rs` against `AckLedger`, in the
 bindings' `tests/station.rs` and in the Swift, Kotlin and WASM conformance
 suites through `AckLedgerHandle`; `scripts/check-r9-vectors.py` recomputes
-every `reportId` in them. Every SDK package's checksum manifest lists them.
+every `reportId` in them and derives from the steps each `expect_counts`,
+every report each step makes (a final's `not_before` included) and what
+the Station sends at each `expect_report`.
+Every SDK package's checksum manifest lists them.
 
 (New in step 4; the goldens and the 256 KiB bound on the complete message
 are **agreed with Astation (2026-11-13, #120 comment 6848326392)**.)
@@ -3032,7 +4060,7 @@ evidence, and a page that isn't strict JSON keeps the gate closed), `heads`,
 `control_ack` with both result forms, `membership_fetch` and its result, and
 the three refusals; and the invalid variants a reader refuses, each with its
 code (an unknown field, a `null`, a duplicate key, an unknown refusal code
-and a count over 64 among them). (**For Astation's sign-off**, amended for step 4,
+and a count over 64 among them). (**Signed off by Astation (2026-11-13, #156 comment 6858184397; reaffirmed 2026-11-15, #120 comment 6889906767)**, amended for step 4,
 O5: `control_ack_with_reasons`, partial effects whose effects not in force
 say why beside effects in force that say nothing, and
 `control_ack_with_unrecognized_reasons`, codes of a later version, one at
@@ -3070,7 +4098,7 @@ control vectors, device-list entries and heads of log L, the effects each
 record's action carries, wire rule 3), and every invalid text's code. Every
 SDK package's checksum manifest lists the file.
 
-### 11.5 Envelopes and results (planned)
+### 11.5 Envelopes and results (Atem's side built behind a debug-only hook; not advertised)
 
 A **host sender** (`host:<host_id>`, delegated host-work design II.2.1)
 sends work to another host of the account as signed, sealed objects
@@ -3079,9 +4107,25 @@ II.4.4, III.1): an **`atem-envelope`** from the sending host (a request, a
 cancel or a complete) and an **`atem-result`** back from the host that ran
 the work (a status, a refusal or a result). They belong to `host.senders`,
 which no release build advertises (a debug build lists it only behind the
-debug-only hook): nothing sends, fetches or accepts them yet. Types: `atem_client::host_mail` (the builders `seal_envelope` and
+debug-only hook): a host sends, fetches, judges and admits them only
+behind that hook ("The mailbox calls", "On the receiving host", "On the
+sending host").
+
+**What is built** (each subsection below says what of it): the objects,
+their checks, the mailbox wire and a reference mailbox in the shared core,
+with shared vectors; and, behind the debug-only hook, both hosts' sides,
+run end to end by two real hosts against a fake Station
+(`tests/host_senders_binary.rs`); in every build, the host's side of the
+host encryption key in the verification ceremony ("The host encryption key
+in the ceremony"). **Not built:** a Station's side of the mailbox and of
+the ceremony's key (Astation's). Atem's
+readings that still wait for Astation's agreement are listed at the end of
+this section ("Readings waiting for Astation").
+
+Types: `atem_client::host_mail` (the builders `seal_envelope` and
 `seal_result`, the receiver's `open_envelope` and the sending host's
-`accept_result`); bindings: host role only (feature `host`,
+`accept_result`, and `accept_result_among` for a host's every row to one
+host); bindings: host role only (feature `host`,
 [atem-client-bindings.md](atem-client-bindings.md)); vectors:
 `fixtures/r9-vectors-host-envelope.json`, cross-checked by
 `scripts/check-r9-vectors.py`, which derives every verdict below from the
@@ -3152,13 +4196,39 @@ strips and re-signs as its own doesn't open.
 |---|---|
 | envelope | `{"kind":"request","message":<a §5 Message>}`: a host sender's Message: `sender` `host:<sender.host_id>`, `message_id` the body's `id`, `created_at` and `expires_at` the body's, `kind` request (omitted), no `reply_to` or `from_session`, **no attachments** (no `mark`, so no task with `attachments`), and otherwise a valid §5 Message (`Message::valid_from_host`) |
 | envelope | `{"kind":"cancel","task_id":"<UUID>"}` |
-| envelope | `{"kind":"complete","task_id":"<UUID>","result":<a context snapshot, as work_complete takes one>}` |
+| envelope | `{"kind":"complete","task_id":"<UUID>","result":<a context snapshot, as work_complete takes one, or a `result` snapshot naming the task's own reply (below)>}` |
 | result | `{"kind":"status","message_id":"<UUID v4>","recipients":[…]}`: this host's receipts for its recipients (§5 "Publish") |
 | result | `{"kind":"status","object_id":"<UUID v4>","refused":"<code>"}`: an authenticated object this host refused at step 5 or 6; `refused` is one of §7's codes (this host sends `invalid_request`) |
 | result | `{"kind":"result","task_id":"<UUID>","reply":{…}}`: the agent's reply, as `reply_query` returns it once `submitted` and still kept (not `dropped`) |
 
 A task id is the recipient's UUID v4, or the UUID v5 of a selector's fixed
-resolution (collaboration §5). Plaintexts are **strict I-JSON with no
+resolution (collaboration §5).
+
+**A `complete` naming the reply** (**Atem's reading, agreed with
+Astation (2026-11-20, #120 comment 7028723996, final readings item 1), with
+its proviso: every strict consumer adopts the shared vectors and readers
+before using it**;
+collaboration §10 calls naming the reply as the result a later contract
+addition, and `atem message complete` completes a local task with its
+reply). A host sender completes a task on another host with the reply
+that host sent back, as stage 1's `atem message complete` completes a
+local task with its reply: its `result` may be a `result` snapshot whose
+`id` is the task's own `result:<result_id>` ("`result_id`" below),
+beside the `memory` and `vault` snapshots `work_complete` takes; any other
+`result` snapshot stays local only. It names the reply, never copies it:
+`version` 1, its `text` exactly `jcs({"digest","result_id","task_id"})`
+with the digest (lowercase SHA-256 hex) of the reply the sending host
+received, or `jcs({"result_id","task_id"})` when none came (completed
+without one), its `digest` its `text`'s
+(`ContextSnapshot::naming_reply`, `names_reply_of`; vectors: one opened,
+and one naming another task's reply and one copying the reply's text,
+each refused `plaintext_malformed`). The receiving host stores it as the
+task's result, as `work_complete` stores one, and its status's
+`work.result` names it with kind `result`: a status's `work.result` of
+kind `result` names only that task's own reply (`result:<result_id>` of
+its `task_id`), in the core's receipt check as in the independent checker
+(vectors: a status naming its task's own reply, accepted; one naming
+another's, refused). Plaintexts are **strict I-JSON with no
 `null`**: the seal drops every member whose value is `null` (§5's own wire
 types write `null` for an absent value, such as `work.result`, and a missing
 one reads as absent) and refuses an array holding one; the open refuses any
@@ -3383,25 +4453,252 @@ comes before its generation.
 **The recipient's keys.** A host accepts mail sealed to its current host
 encryption key, and to the previous one only inside its 24 h window, counted
 on its own clock from when it applied the rotation, and never after a
-rotation with `retire_previous` (R9.2). It **should** also accept a key it
-generated and handed out but whose `host_enc_key` its own list hasn't
-applied yet: a sender whose list already has the entry seals to it, and the
-mail then opens at once, instead of waiting until this host's list reaches
-the head the sender signed at (Pending). A host judges a pending object
-again after each device-list advance and each change of the keys it accepts.
-Mail to any other key it made is refused `enc_key_not_accepted` once this
-host's head is at or beyond the head the object names. Amended for step
+rotation with `retire_previous` (R9.2). **Committed-list authority (agreed
+with Astation on 2026-11-23, #120 comment 7089435308, replacing the earlier
+"should also accept"):** both are the keys its committed device list holds
+for it: a key the host generated and handed out but whose `host_enc_key`
+its own list hasn't applied yet (a rotation's pending key, or its first key
+before its entry) is not an accepted key. Mail sealed to it waits for this
+host's list to reach the head the sender signed at (Pending), and opens once
+the list applies the entry (the host promotes the key first, "The routine
+rotation" below). A host judges a pending object again after each
+device-list advance and each change of the keys it accepts (a promotion, a
+retirement). Mail to any other key it made, or to a key it retired, is
+refused `enc_key_not_accepted` once this host's head is at or beyond the
+head the object names. Amended for step
 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**: the host also passes the id of every key it made in
 its current trust generation (`generated`), from its own record, never
 from its device list; a key it accepts counts as made, listed there or
 not. It writes
-each id to that record durably before `host_enc_key_get` hands the key
-out, and keeps it for the generation; a lost record is rebuilt from the
-private keys it still holds for that generation (design II.4.1). Every
+each id to that record durably before the verification ceremony's reveal,
+`host_enc_key_get` or `host_enc_key_new` hands the key out, and keeps it
+for the generation; a
+lost record is rebuilt from the private keys it still holds for that
+generation (design II.4.1). Every
 `host_enc_key` entry for a host carries the host's own `enc_sig`, so no
 other key id can ever become one it accepts: mail sealed to one is refused
 `enc_key_not_accepted` at any head and never waits. So a key whose id the
-record lacks has its mail refused for good.
+record lacks has its mail refused for good, and so does one it retired (the
+record's `retired`, below): a retired key never waits.
+
+**The routine rotation of a host's key** (agreed with Astation on
+2026-11-23, #120 comment 7089435308, on Atem's proposal in #120 comment
+7086542274; **built behind the debug-only hook's `host.senders`**:
+`session_protocol/r9/host_enc.rs`, `runtime/delegated/host_key_pass.rs`;
+session-v1 R9.14 item 8). Readings of Atem's where the agreement is silent
+are marked **Atem's reading**, with Astation's answer where it gave one.
+**The seven readings Atem listed for Astation (#120 comment 7208126326)
+are agreed with Astation** (#120 comment 7208696433, confirmed again in
+7213175238, 7215394846, 7216889493 and 7234506568), with Astation's own
+statement of their residuals, agreed as written: retired-key mail has no
+delivery acknowledgment and expires at the sender; the 64 retained request
+mappings bound idempotency, and an evicted id can get a different key; a
+retry after promotion can still read `pending`; a fresh request can get
+`busy` while a committed key awaits promotion; voiding a generation erases
+its keys; the advisory covers `retire_previous`; and restoring the entire
+pairing directory can restore older state and stamp the window again.
+Still **for Astation's confirmation**: the host's unset current key
+answered to a new request, and the stamp with its window, to which Atem
+added the elapsed ceiling below as its follow-up to that review.
+
+- **The manager's request.** `host_enc_key_new{id, request_id}` (session-v1
+  R9.14 item 8), from a native member holding `manage` at the host's head,
+  checked at every request and retry; anyone else `forbidden`. The answer is
+  `host_enc_key`'s shape with this request's `request_id` and `state:
+  "pending"`, always echoing this request's `id` (`re`) and `request_id`.
+  `host_enc_key_get` stays a pure read of the host's current key.
+- **What it answers** (Astation's answers 1 and 2; fix round 1, rulings R61
+  and R62):
+  - **A retry under the same `request_id` gets the same key**, before or
+    after an entry set it. The host keeps the last 64 requests it answered
+    per trust generation (`request_id`, the key's id and public half, in
+    `pairing/host_enc_generated`), written with the key before the answer.
+    A retry whose key the host never managed to write (its key file write
+    failed after the record) is answered as a new request, never with a key
+    the host doesn't hold. `state` stays `pending` (no new wire value), also
+    on a retry after an entry set the key (**Atem's reading, agreed with
+    Astation, #120 comment 7208696433**: `pending` names a key handed out
+    for a rotation, not one the list doesn't hold yet, so a retry after the
+    promotion can still read `pending`; whether the list holds it by now is
+    for the manager's own log to say, where `check_change` reports
+    `enc_key_reused`). A request evicted from the 64 is a new request, and
+    gets another key once its own was set (**Atem's reading, agreed with
+    Astation, #120 comment 7208696433**: the 64 retained mappings bound
+    Astation's "a retry discovers the same durable key", for a host that
+    answers many requests, and an evicted id can get a different key).
+  - **Otherwise the key no entry has set**, at most one at a time: the host's
+    current key while no entry has set it (**Atem's reading, for Astation's
+    confirmation**: so a stale `host_enc_key_get` answer can only name the
+    key the host will promote, and two managers never draft two keys), else
+    the pending key, else a fresh key made pending. It is kept with no
+    expiry, timer or background minting until an entry sets it or its trust
+    generation ends.
+  - **`busy`**, `host encryption key unavailable`, while an entry the list
+    committed sets the pending key and the host hasn't followed it yet (a
+    moment: the next pass does; **Atem's reading, agreed with Astation,
+    #120 comment 7208696433**: a fresh request can get `busy` while a
+    committed key awaits promotion).
+- **Before the answer**, durably, in this order: a fresh X25519 key's
+  `enc_kid` is in neither the host's record (made or retired) nor among the
+  keys the committed list set for the host since its `add_host` (drawn
+  again otherwise); the request (and a fresh key's id) is appended to the
+  record and synced; then a fresh key is written into `pairing/host_enc_key`
+  (format v2), one atomic replace (temp, fsync, rename, directory fsync); a
+  key already held is synced (its file and directory). Any write that fails
+  is `busy`, `host encryption key unavailable`, and hands out nothing. The
+  `enc_sig` is the host's, as for `host_enc_key_get`.
+- **The key file follows the committed list, entry by entry** (R61): its
+  current key is the list's when the host holds it (else the key the host
+  offers, one no entry has set); its previous key is the list's previous
+  key, not retired, with the window stamped for the entry that made it
+  previous; a key the host made that no entry has set is kept, unaccepted,
+  **never erased**, until an entry sets it or the generation ends. A secret
+  is erased only when the list retired it (`retire_previous`), its window
+  passed (or can't be established, below), a later entry replaced it as
+  the previous key, or its generation ended (a newer `add_host`, a
+  `remove_host`: the pending key goes with it; **Atem's reading, agreed
+  with Astation, #120 comment 7208696433:** the current key too, since no
+  key of a voided generation is accepted again: voiding a generation
+  erases its keys). So a stale manager's entry setting a key
+  the host offered earlier makes that key current and the old one the
+  previous key for its 24 h, and the host never ends with no key.
+- **The stamp** (**Atem's reading, for Astation's confirmation**, of the
+  agreed "persist the application clock with replayable evidence"). Just
+  before the host writes a device-list commit whose newest `host_enc_key`
+  entry for it turns a key the host holds into the list's previous key (not
+  retired), it writes the entry's `seq` and hash, `D` (the delegated
+  clock's reading, §11.6, taken fresh at that moment; every later check of
+  the window reads `D` the same way, the later of its pass's reading and a
+  fresh one, so a stamp is never above the `D` it is compared with), the
+  clock's mark (§11.6's record's epoch, drawn whenever the clock starts
+  afresh, and its latest repair or lowering, as 64 bits of SHA-256), and
+  the boot-time counter (§11.6's, which counts a suspend) at the reading
+  that gave `D`, with that reading's boot (`boot`: 64 bits of SHA-256 over
+  the boot id, machine identity and boot-time namespace offset, §11.6's
+  "one boot"; every later check reads the counter from the same reading as
+  its `D`) into the key file (`applied`), one atomic
+  replace, under the same lock as the commit. Every such entry gets its own
+  stamp, once: a later commit of the same entry keeps the earlier time, so
+  nothing moves a window later. A carriage the start replays (§R9.3) is the
+  entry's first durable application and is stamped at that commit, `D`
+  and the mark taken from the clock's record, observed at a reading as the
+  clock observes one (review L1; re-review I1). No reading (of `D` or of
+  the counter), or a write that fails: no stamp, a runtime.log line, and
+  the key is retired at once (below). A stamp or previous key read without
+  its boot and counter (which this format never writes) is no evidence:
+  retired at once, with no migration.
+- **Following the list** happens whenever the host brings its key file to
+  its committed list: at every pass where the list moved, at the previous
+  key's deadline, once a minute, and **before any mail is opened** (the
+  receiver's view does it first, so a restart finishes it before its first
+  mailbox page). The list's previous key keeps the window it was given, or
+  takes the stamp naming the entry at the `seq` and hash the list holds;
+  with no such stamp it is retired at once: **no application time, fail
+  closed, never a fresh 24 h**. A crash between the list's commit and the
+  key file following it never restarts or lengthens the window: the
+  deadline is the stamp's, whenever the restart comes (a binary test kills
+  the runtime at that point, `crash_before_enc_key_promotion`). One
+  previous key only, as the list keeps it.
+- **The window** is 24 h on the delegated clock `D` (§11.6: `wall_hw` and the
+  floor rise with the boot-time counter, so a sleep counts and a wall clock
+  set back shortens nothing). `D` is lowered beyond the follow-downs in
+  three ways: §11.6's repair of an unsynchronized forward jump, its
+  lowering at a boot's first synchronized reading, and a fresh start (a
+  damaged record started afresh at a synchronized reading or a Station
+  time, or a record read as none: no repair or lowering is recorded, `D`
+  starts again at the truth). Each changes the clock's mark; a mark at a
+  check other than the stamp's retires the key at once (fix round 1,
+  ruling R63; fix round 2, re-review N1), and so does `D` reading below
+  the stamp. The follow-downs of `wall_hw` (when the wall clock is
+  behind it) and of the floor (500 ppm, at most 43 s a day each) are not
+  counted by the mark, so on `D` alone a wall clock running slow behind
+  the boot-time counter could keep the key up to 43 s past 24 h of that
+  counter (Astation's review, #120 comment 7208696433). **The elapsed
+  ceiling** (Atem's follow-up to that review; **Atem's reading, for
+  Astation's confirmation**, where it goes beyond the agreed text): the
+  window also ends once the host's boot-time counter (§11.6's, which
+  counts a suspend), on the boot the stamp was taken on, reaches the
+  stamp's counter plus 24 h; a check on another boot (a reboot inside the
+  window) retires the key at once, since elapsed time across a reboot
+  can't be established (fail closed, as a crash before the stamp), and so
+  does a counter below the stamp's on its boot. So the window ends at the
+  first of 24 h on `D` and 24 h of the host's boot-time counter. A restart
+  on the same boot keeps both, measured from the stamp (a binary test
+  kills the runtime between the list's commit and the promotion, then
+  moves the counter alone). **A residual:** the guarantee is the host's
+  own elapsed time. The counter runs at its oscillator's rate, so it
+  matches real time only within that oscillator's error, which §11.6
+  bounds at 500 ppm ("The counter's assumptions"). On a host whose clock
+  is synchronized, `D` follows the true wall clock up and the rule on `D`
+  ends the window first, within 24 h of real time. On one whose clock
+  isn't synchronized and whose oscillator runs slow, the wall clock and
+  the counter are both slow, and the window can run up to the same 43 s
+  past 24 h of real time at the 500 ppm bound (about 8.6 s at 100 ppm).
+- **Retirement**: at the deadline (24 h on `D` or 24 h of the boot-time
+  counter, the first;
+  or the clock's mark changed: a repair, a lowering, a fresh start; or `D`
+  below the stamp; or another boot, or the counter below the stamp's), at
+  a `retire_previous`, at a newer rotation, and for every key of
+  a voided generation. The key's id is appended to the record's `retired`
+  (synced) first, then the key file is replaced without the secret. A
+  retired id is never accepted and never waits again, whatever a restored or
+  rolled-back key file holds, and a retirement cut short (the id recorded,
+  the file not yet replaced) is finished at the next pass, the secret
+  meanwhile accepted nowhere. `retired` only grows within a generation.
+  **A residual** (**Atem's reading, agreed with Astation, #120 comment
+  7208696433**, where Astation wrote "not resurrected by a
+  restart/rollback"): a restore of the whole of `pairing/` from a backup
+  taken before an entry (the key file, the record and the device list
+  together) re-applies that entry and stamps it anew, as the project's other
+  whole-directory restores are residuals (session-v1 R9.13): restoring the
+  entire pairing directory can restore older state and stamp the window
+  again.
+  **Erasure at the deadline** waits for the next pass at which the list
+  serves and `D` reads (the hook on; the pass is due at the deadline on
+  `D` and at the ceiling on the counter, or another boot, both read from
+  the pass's own reading): nothing is opened with the key meanwhile, since
+  every open brings the key file to the list first and judges the window
+  on `D` and the counter (review L6).
+- **Mail in flight**: after a routine rotation, mail sealed to the old key
+  (a sender whose list is behind) still opens for 24 h. After a
+  `retire_previous` it is refused `enc_key_not_accepted` and never
+  re-sealed by anyone but its sender. **Atem's reading, agreed with
+  Astation, #120 comment 7208696433** (correcting Atem's proposal, which
+  said "the sending host records the refusal"; retired-key mail has no
+  delivery acknowledgment and expires at the sender): under the agreed check order that refusal is step
+  2's, before the copy is shown to be the sender's, so no status goes back
+  (as for every such refusal, above). The sending host's delivery row stays
+  `sent`, its envelope put again every 10 minutes (the same bytes), until
+  the message expires and the row ends `expired`: never shown delivered,
+  accepted or cancelled. Atem doesn't end those puts early: its delivery
+  rows don't name the key they were sealed to, so stopping them when its own
+  list shows the key retired isn't cheap, and the receiving host may still
+  open its stored copy while its own list is behind. A deliberate resend is
+  new work (Astation's answer 3). **The same holds for results back:** a
+  sending host that rotates its own key with `retire_previous` refuses the
+  statuses and results a receiving host sealed to the old key before its
+  list had the entry; that receiving host puts them until stored and never
+  learns of the refusal, so a delegated reply never arrives and the task
+  waits for its result until its deadline.
+- **The advisory** (`check_change_advisories`, the bindings'
+  `change_advisories`): `previous_key_window` for a `host_enc_key` of a host
+  whose previous key isn't retired and was replaced by an entry signed less
+  than 24 h before this one (the signers' clocks: approximate and
+  advisory, optimistic, since the host applies an entry after it is signed:
+  a window the host opened late can still be open when it is no longer
+  reported). Reported for a routine and a `retire_previous` rotation alike
+  (**Atem's reading, agreed with Astation, #120 comment 7208696433**: the
+  older key's window ends either way). The bindings return it with `check_change`'s refusal,
+  if any.
+- **`atem status`** shows `Host key:` (the current key's `enc_kid`, a
+  pending one, and the previous one with when its window ends: the earlier
+  of its end on the delegated clock and its elapsed ceiling, placed on the
+  wall clock of the status's own reading of the counter, and that a reboot
+  ends it; after one, that it goes at the next check), from the key file,
+  while the hook made one.
+- **What a rotation can't do**: static-key HPKE gives no forward secrecy
+  across a key compromise (design VI); `retire_previous` stops new exposure
+  only.
 
 **Open items** (left open by Astation's review, 2026-11-11, #120 comment
 6810116314: it signed off the objects above without them, they don't prevent
@@ -3416,7 +4713,8 @@ resolved (its UUID v5 id). **Proposed (2026-11-15), agreed with Astation 2026-11
 stage-3 item, written with Astation. Each call carries one object and is
 bounded at 512 KiB (owner decision 2026-11-07, choice 13); R9.9's rule that
 Atem drops a larger relay message unread exempts them (design II.4.2, a
-contract change that needs agreement). **Proposed (2026-11-15), agreed with Astation 2026-11-16:** "The mailbox calls" below, where `heads` keeps the
+contract change, agreed with Astation with the mailbox calls, 2026-11-16,
+#120 comment 6903887341). **Proposed (2026-11-15), agreed with Astation 2026-11-16:** "The mailbox calls" below, where `heads` keeps the
 256 KiB bound (its rule 9).
 
 **Agreed with Astation 2026-11-16 (proposed 2026-11-15).** The owner decided on
@@ -3424,20 +4722,34 @@ contract change that needs agreement). **Proposed (2026-11-15), agreed with Asta
 mailbox stays, that the first version addresses hosts through the device
 list, and that the host's encryption key is signed in the verification
 ceremony (design status block, II.1, II.4.1, II.4.3, II.6). The five
-subsections below are concrete proposals for the two open items above, for
+subsections below, "The mailbox calls" to "The host encryption key in the
+ceremony", are concrete proposals for the two open items above, for
 the two SDK points Astation raised on 2026-11-07 (#120 comment 6701618182)
 and for the ceremony's fields. Each is **agreed with Astation 2026-11-16**.
 **Built in the shared core:** the mailbox calls' readers and builders,
 `object_hash` and `heads`' mailbox head behind explicit feature handling
 ("The mailbox calls"), the status forms and the selector task id, and
-`result_id` with both of its checks; `select`'s channel rule. **Built on the
-host:** the ceremony's fields ("The host encryption key in the ceremony",
-below). Nothing else in them is built (the hosts' mailbox client and
-outbox, the Station's side, `select`'s `launch`, Astation's side of the
-ceremony). The status forms and the
-sending host's `result_id` check have their shared vectors in
-`fixtures/r9-vectors-host-envelope.json`; the mailbox calls' shared vectors
-come with a later change.
+`result_id` with both of its checks; `select`'s channel rule; a `complete` naming the task's own reply ("The
+plaintexts" above); and a
+reference mailbox in the shared core, a sans-I/O model of the Station's
+side ("The mailbox calls" below). **Built on the receiving host, behind the
+debug-only hook:** its mailbox client, and the admission of what the
+mailbox opens: requests (step 7, `select` expanded into selector tasks,
+its `launch` starting an agent), `cancel` and `complete`, the status
+objects and the results back ("The mailbox calls", "On the receiving
+host"). **Built on the sending host, behind the same hook:** its planning,
+sealing and puts, its reading of the statuses and results, and its
+`cancel` and `complete` of a task on another host ("On the sending host"),
+and `select`'s `launch` in the shared core. Two real hosts run end to end
+behind the hook (`tests/host_senders_binary.rs`). **Not built:** a
+Station's side (Astation's; Atem's tests run against a fake Station), and
+Astation's side of the ceremony's fields. **Built on the host, in every
+build** (the reveal requires it): Atem's side of the ceremony's fields ("The
+host encryption key in the ceremony", below). The status forms
+and the sending host's `result_id` check have their shared vectors in
+`fixtures/r9-vectors-host-envelope.json` (a result failing both the
+`result_id` check and the row's included); the mailbox calls' are
+`fixtures/r9-vectors-mailbox-calls.json`.
 
 #### The mailbox calls (agreed with Astation 2026-11-16)
 
@@ -3446,10 +4758,676 @@ message below, read strictly and built as its reader reads it, each
 answer's match against its call (`answers`, the first echoed field that
 differs) and `object_hash`; a page keeps each object's exact bytes as
 received beside its value (`MailboxEntry::bytes`), the evidence of one that
-doesn't parse (check 1); `heads`' `mailbox` in `control::relay`, read
+doesn't parse (check 1), and a put keeps its object's exact bytes as
+received (`MailboxPut::object_bytes`), what the Station charges, and
+refuses one a page can't carry at every position (the first reading
+below); `heads`' `mailbox` in `control::relay`, read
 only with `Accept { mailbox: true }` (`Heads::decode_with`,
-`ToHost::decode_with`), refused by every other reader. Not built: the
-hosts' mailbox client and outbox, and the Station's side.
+`ToHost::decode_with`), refused by every other reader; and **a reference
+mailbox in the shared core** (`atem_client::host_mail::reference`,
+`ReferenceMailbox`), the Station's side of rules 1 to 9 as a pure state
+machine, as `control::ledger` is for §11.4's acknowledgments: the clock and
+the link's verified association passed in, every call read by the readers
+above and every answer built by the builders, each transition returning the
+next state, the answer and what happened. Atem's fake Station and
+Astation's Station can both be checked against it. Shared vectors:
+`fixtures/r9-vectors-mailbox-calls.json`: one valid case of every call and
+answer, every refused form, the `heads` mailbox head accepted and refused,
+`object_hash` known answers, and scenarios run against the reference
+mailbox (each event's outcome, exact answer and state), checked by the
+Rust runner (`crates/atem-client/tests/mailbox_calls.rs`) and
+independently by `scripts/check-r9-vectors.py`, which models the mailbox
+from these rules. Not built: a Station's side.
+
+**The reference mailbox's readings** (Atem's, **agreed with Astation
+2026-11-16, #120 comment 6930157163**; where the rules below leave a
+choice, a Station that answers otherwise doesn't match the vectors):
+- **An object is at most what a page carries at every position.** Rule 9
+  bounds a put and a page alike at 512 KiB, but a page's own fields, with
+  every number at its largest (2^53 − 1), take 178 bytes more than a
+  put's: a page there carries an object of at most 524,013 bytes. The
+  shared put reader refuses a put whose object, as received, is over that
+  (`MAX_SERVED_OBJECT_BYTES`, `too_large`), and the Station drops it as a
+  put it can't read, unanswered and counted; the builder never makes one.
+  The bound is deliberately position-independent: a page at position 1
+  takes 60 bytes fewer and could carry up to 524,073 bytes, but a Station
+  can't know at a put where the object will be served, and an object it
+  stored but couldn't serve would keep every later object behind it (rule
+  4). No builder makes such an object: the largest sealed object is about
+  328 KB.
+- **What the quotas count.** An object counts its encoded bytes as
+  received (design II.4.3, "the encoded wire bytes it received"): its exact
+  text in the put, not the call's own fields (the `mailbox_put` wrapper and
+  its `request_id` are no part of what is stored); a page serves it
+  compact. A sending host's quota counts its objects in every mailbox (the
+  calling `host_id`), a receiving host's its mailbox (the host at its
+  generation) and the account's every mailbox of its device list.
+- **The body's sender generation isn't the Station's.** Rule 1 names the
+  calling host: the Station checks `body.sender.host_id` (and that the
+  caller is a current host at its link's generation), and the receiver
+  judges the generation (`stale_sender_generation`, `generation_ahead`).
+- **Sync and done come from a current host too.** As for a put, a caller
+  that isn't a current host of the Station's device list at its link's
+  generation is refused `forbidden`, even naming its own mailbox. A
+  `heads` is the Station's announcement on the link, not a call, and
+  checks no current host.
+- **A mailbox is minted by what is stored in it** (or by its host's first
+  `heads` with `host.senders`): a refused put (`quota`, `id_reused`,
+  `forbidden`, `expired`, or one the reader refuses) mints none.
+- **A sync or done the reader refuses** gets no answer either, as a put
+  the Station can't read: dropped and counted, retired by the host at its
+  deadline (rule 8).
+- **A page's scan boundary** is the position before the next stored
+  object after the one it lists, or the head: the largest rule 4 allows.
+- **Mailbox ids in the vectors** come from the reference mailbox's seed;
+  a Station that mints random ids (as it should) compares them up to a
+  one-to-one renaming learned from the `heads`, answers and states.
+
+**On the receiving host** (built behind the debug-only hook's
+`host.senders`, which needs `host.delegated`; `runtime/delegated/mailbox.rs`,
+`mailbox_store.rs`, `mail_pass.rs`; with the hook off a host reads its link
+exactly as without this section):
+
+- its Station link reads `heads` with its mailbox head (rule 6), keeps 512
+  KiB for the mailbox messages it tells by their top-level `type` and `op`
+  (rule 9), and syncs its own mailbox on every link kind §11.4's calls run
+  on, with rule 8's correlation, pacing, 35-second retirement and refusals,
+  every call bound to the link generation, socket and host identity
+  (account, genesis, host id, trust generation) it was asked under and all
+  of them retired at an identity change (§11.4); its faults and its two
+  refusals are §11.4's alerts: counted for `atem status`, one runtime.log
+  line an hour per kind;
+- each page commits in one `BEGIN IMMEDIATE` transaction of the host's
+  host-work store, only from the store's own cursor (a page continuing
+  another is no read): each envelope's decision (`open_envelope`, with this
+  host's own identity, keys and record, its committed device list and the
+  delegated clock), its row (an opened object an inbox row; a refusal a row
+  with its evidence, the exact bytes as fetched and its reason, marked for
+  a status when the copy was the sender's, an earlier row of the same
+  bytes upgraded so; a waiting object a pending row, held once), each
+  `atem-result` kept (below), the claims behind duplicates, the dones owed
+  and the cursor at `through`; only then does a done go (at most 8 live, again with a
+  fresh id after 35 seconds and on each new link generation until
+  answered; a `mailbox_done_refused` holds them to the next generation);
+  owed dones survive a restart, and none goes for another identity's state;
+  while more than 256 dones are owed, no page is asked (a Station that
+  never answers dones can't grow them without end);
+- **Atem's reading, agreed with Astation (2026-11-17, #120 comment
+  6938206284):** a reset's durable mark is the cursor itself, the announced mailbox at position 0, written before
+  anything is asked for it, with the dones owed to the old mailbox dropped
+  and every waiting object detached from its position: under the same
+  `mailbox_id` a position may hold another object after the reset, so a
+  waiting object owes a done only once the read from 0 lists it again;
+- **Atem's reading, agreed with Astation (2026-11-17, #120 comment
+  6938206284), its assumption as the Station's obligation:** a page's
+  `head` counts as the Station's announcement once the page answers the
+  live call, so a page read past the head the last `heads` named is no
+  reset (rule 7's "a head below the host's cursor" then comes only from a
+  `heads` or a page whose head is below the furthest position the host
+  read: its cursor, or more while a rewind's re-read runs); this assumes a
+  Station, its relays included, never sends a `heads` older than a page it
+  has answered. Astation takes that as an obligation of the Station's,
+  across its replicas, not yet shown live: within one mailbox history it
+  serializes the `heads` and pages it delivers to a host's association, so
+  an older `heads` never follows a newer answered page, and a real reset
+  is shown as one, never masked;
+- waiting objects are judged again after each device-list advance and once
+  one's expiry passes (one whose bytes no longer parse is refused
+  `malformed`); an object over the pending limits is marked done with no
+  verdict (rule 5);
+- an `atem-result` is never judged as an envelope (**Atem's reading,
+  agreed with Astation (2026-11-17, #120 comment 6938206284)**): it is
+  kept for the sending host's own check (`accept_result`, design II.4.4)
+  with its exact bytes, `object_hash`, sender, id and mailbox position,
+  committed with the cursor and owing its done like any other object; a
+  result holds no
+  gate, kept or left on the Station for want of room (below): it starts
+  no work;
+- **back-pressure, never loss (Atem's reading, agreed with Astation
+  (2026-11-17, #120 comment 6938206284)):** an opened request, cancel or
+  complete waiting for
+  admission, or a kept result, that doesn't fit is never marked done and
+  never dropped. Each sender host has its own share and there is a total
+  (requests, cancels and completes: 32 per sender host, 128 in all;
+  results: 64 per sender host, 256 and 64 MiB in all), so one host can't
+  crowd out another. An object that doesn't fit gets no row and no claim
+  and stays in the mailbox, charged to its sender's own Station quota
+  (design II.4.3); its page still commits, recording the lowest such
+  position durably with it. Once room has freed since, the host rewinds
+  its cursor durably to just before that position, under the same
+  `mailbox_id`, and reads on from there (rule 4 doesn't forbid an `after`
+  below an earlier cursor): objects decided meanwhile come back as
+  duplicates and are marked done again, waiting ones are re-pointed. A
+  later object left there keeps the room freed since the first, and the
+  rewind also comes once the delegated clock passes the expiry of every
+  object left there (the Station has dropped them). A waiting object that
+  decides to open with no room keeps waiting, never marked done, and is
+  judged again as soon as room frees; it keeps host senders' gate closed
+  meanwhile, as one left on the Station does (only an object waiting for
+  a newer sender generation holds none, design II.5). A request, cancel or
+  complete left there keeps host senders' gate closed (it isn't
+  committed) until a read after the rewind passes its position; a result
+  left there doesn't (results start no work, and a flood of them must not
+  hold task admission). The host keeps the furthest position it read in
+  the mailbox, which a rewind doesn't lower: the re-read closes no gate on
+  its own, and a head below that position is a reset (rule 7). Unlike a
+  pending overflow, which a sender's resend makes safe to mark done, a
+  result is never resent once stored (design II.4.4);
+- **bounded storage (Atem's reading, agreed with Astation (2026-11-17,
+  #120 comment 6938206284)):** anything a sender or the Station can make
+  this host keep is bounded. Refusals keep
+  their exact bytes within 16 MiB, those not reported dropped first, oldest
+  first (their evidence hash stays, so the same bytes are still a
+  duplicate). Claims, refusals and kept results are pruned 24 hours after
+  their object's expiry (an expiry beyond 24 hours and 60 seconds after
+  arrival counts as that): a claim must outlive every copy that can still
+  arrive, and the Station keeps an object until its `expires_at` on its own
+  clock, which this host bounds only from above, so the margin covers a
+  Station or sender clock up to a day behind. A copy arriving 24 hours or
+  more after its expiry is marked done as expired, evidence only: it
+  claims no id and reports nothing, so no late copy contradicts a first
+  verdict. Nothing is pruned while the delegated clock holds a forward
+  jump's anchor (`D` may still come back down); a forward step the OS
+  reports synchronized makes no anchor, so the admission of a request
+  dedupes `(sender host, message id)` against its own permanent records,
+  never only against the claims. Unauthenticated refusal rows are capped
+  at 1,024 (the oldest dropped: the same bytes again are refused again,
+  unreported), and the evidence budget drops unauthenticated bytes first
+  (a reused id's, the sender's own signature over two sealed parts, is
+  kept longest after the reported ones);
+- host senders' gate also needs the mailbox read to the announced head with
+  no refusal, fault or reset waiting, and no request, cancel or complete
+  left on the Station, or waiting on this host, for want of room (a result
+  left there holds none): until then nobody can say whose objects wait, so
+  every host sender's task starts wait (design II.5). An inbox row waiting
+  for admission (a request, cancel or complete committed with the cursor, a
+  stop waiting for room among its sender's early stops included) holds only
+  its own sender's task starts, `host:<host_id>`'s (its launches on message
+  at the spawn boundary too), never another sender's (**as Astation's
+  proviso to final readings item 6 asks, 2026-11-20, #120 comment
+  7028723996**, "admission" below): the start check reads those senders from
+  the committed rows themselves, so a restart has them before any start, and
+  a row a store fault keeps undecided goes on holding its sender's starts; a
+  store whose rows can't be read holds every host sender. `atem status`'s
+  `Control feeds:` line names this part, and the senders the inbox holds
+  while it is open.
+- **admission** (`runtime/delegated/admit.rs`, `admit_pass.rs`; design
+  II.4.2 step 7, II.4.4, II.6, II.7): while hosting runs, on the pass after
+  a mailbox commit decided an object, else on host work's 100 ms cadence
+  (never on every 16 ms pass), host senders' gate open or not (an inbox row
+  holds its own sender's starts, so admission never waits for the gate), the
+  inbox's rows are decided, at most 128 a pass, each in its own
+  `BEGIN IMMEDIATE` transaction of the host-work store, with the row's
+  removal and the status owed to its sender enqueued in the put engine
+  (until stored); nothing reaches an agent or is put before it commits
+  (**Atem's reading,
+  agreed with Astation (2026-11-20, #120 comment 7028723996, final readings
+  item 6), with its proviso, in its words: "Persisted inbox obligations
+  block that sender's starts until decided, including restart and storage
+  failure. No task/effect/put before its commit, and other senders are not
+  globally blocked." An inbox row holds its own sender's task starts only
+  ("host senders' gate" above):** "`select` from host senders" and design
+  II.4.2 step 7 and II.6 commit the resolution with the object's verdict and
+  its cursor; here the opened object commits with the cursor as a durable
+  inbox row, which stands in for the verdict and holds its sender's task
+  starts, and the resolution commits in admission's later transaction, after
+  the done: it is decided before any task of the sender can start).
+  A row that can't be decided (a store fault, a record that doesn't read)
+  skips none of the others, holds its sender's task starts meanwhile, and
+  is tried again at later passes; after 8 tries in a row and at least a
+  minute since its first failure on the
+  monotonic clock (a passing fault settles nothing; the counts are the
+  store's, none kept across another store or host identity) it is
+  settled, as a task record that doesn't read is: refused
+  `busy` by its own id (a request's refusal recorded), removed, with a
+  runtime.log line. A row whose plaintext no longer reads (a stricter
+  reader than the one that wrote it) is refused `malformed`, reported
+  `invalid_request` as check 5's refusals are. While hosting is paused the
+  rows wait (nothing could start).
+  - **A request.** Deduplicated against this host's own permanent records,
+    never only the claims: a message record (never deleted) of the sender
+    with that `message_id` and digest gets its current status again,
+    nothing else; another digest, or an id another principal used here (a
+    message record, or a local send's), `request_id_reused`; a recorded
+    whole refusal of the same digest gets that refusal again. A message
+    already expired on `D` when admission takes it (a long pause, an
+    outage) is refused whole `busy` (never judged so under a clock
+    anchor): no task past its deadline. The
+    sender's standing is checked again on the committed list against the
+    head it signed at (**Atem's reading, agreed with Astation (2026-11-20,
+    #120 comment 7028723996, final readings item 7):** a revoke and a
+    readmit, or a removal and a re-add, between its opening and its
+    admission refuse it `forbidden`, as check 3 would at that head). Then
+    step 7, with the sender's permit (design II.2.3) in place of a channel
+    scope, for the recipients whose `host` is this host's triple only (none:
+    `stale_target`): a host notice needs a shared project's `message`, a
+    project notice a consenting route and `message`, an agent recipient a
+    consenting route, a task's ops and its target session (`refused`
+    `forbidden` otherwise); each `select` is expanded once with stage 1's
+    resolution over this host's live agents on routes that consent to the
+    sender with a task's ops (its budget, no sending session left out,
+    `atem:` matched against this host's `host_id`), each task named by its
+    selector task id: `resolved`, `no_match`, or `refused{forbidden}` when
+    no project the sender shares with this host grants a task's ops. A task
+    that could never be dispatched refuses the message `invalid_request`,
+    and a task id already used here `request_id_reused`. The limits, as a
+    channel member's publish meets them, refuse it whole `busy`:
+    `per_workflow` messages per workflow (counted once per message admitted),
+    the 256 unfinished tasks and the store's records, the sender's
+    unresolved outcomes. Each whole refusal is recorded and reported as
+    `{"kind":"status","object_id":<message_id>,"refused":<code>}`
+    (**Atem's reading, agreed with Astation (2026-11-20, #120 comment 7028723996,
+    "Admission" items 2 and 3):** `request_id_reused` and `busy` are
+    object refusals, since a recipient's receipt carries only `forbidden`
+    or `stale_target`; `busy` is final for that `message_id`, a resend
+    gets it again: the sender sends anew). A recorded refusal is kept 48
+    hours past its message's expiry (beyond any copy the mailbox can still
+    pass on, a day past it), at most 1,024 per sender (the oldest dropped
+    first), pruned by the mailbox's minute prune. Each task is a delegated
+    task of `host:<sender>`, its admission record from the permit, its
+    message frame.
+  - **`cancel` and `complete`** (design II.7). The sender's own task,
+    admitted at its current generation and epoch, from a sender that may
+    send now: a cancel reaches it while it hasn't started (design II.8):
+    `queued` or `blocked` it is cancelled at once (`cancelled before
+    submission`), and one whose attempt waits `accepted` (**Atem's
+    reading, agreed with Astation (2026-11-20, #120 comment 7028723996,
+    "Admission" item 5), its durable fence before the withdrawal included,
+    and running work never reported cancelled:** design II.8's unstarted
+    tasks include it) is
+    marked cancelled on its record in that transaction and has the attempt
+    withdrawn after the commit, as a revoke withdraws it, the task settling
+    `cancelled` from that. The mark is durable: the start check refuses the
+    task before any other condition, so a crash, a receipt-database fault
+    or a halted journal before the withdrawal never lets it run (the
+    dispatch, the check at `executing` or the start's recovery withdraws
+    it then). When the attempt is found started after all, the task runs
+    and the cancel is answered `busy` by its own id, the mark cleared. A
+    complete finds it `awaiting_result` with a project still
+    covering a task and completes it with the snapshot, as `work_complete`
+    does. Otherwise it isn't reached. Either way the message's current
+    status goes, and one
+    not reached is also answered by its own id (**Atem's reading, agreed
+    with Astation (2026-11-20, #120 comment 7028723996, "Admission" item 4):**
+    design II.8's "`busy` in the status", which a task's `work`
+    receipt can't carry, so that the sending host stops resending it):
+    `{"kind":"status","object_id":<the cancel's or complete's id>,
+    "refused":"busy"}` when the task's state doesn't allow it (running or
+    later; a complete of a task not awaiting its result), `"forbidden"`
+    when the sender has no authority over the task now (the project
+    narrowed since, the sender revoked, or a task admitted before a revoke
+    and a readmit, or a removal and a re-add: the owner's alone). One
+    whose task isn't here yet (a free between pages can open a later
+    object first) is kept as an early stop (**Atem's reading, agreed with
+    Astation (2026-11-20, #120 comment 7028723996, "Admission" item 6)**),
+    bound to its sender at its
+    current generation and epoch (after a revoke and a readmit, or a
+    removal and a re-add, it no longer applies), its object and the task
+    it names, until its expiry (dropped by the mailbox's minute prune,
+    never under a clock anchor), at most 32 per sender (a 33rd stays in
+    the inbox, holding only its own sender's task starts, until a kept one
+    goes); its request's admission takes it in its own transaction: a
+    cancel cancels the task at once; a complete finds it queued, not
+    reached, `busy` by its own id; one kept before a revoke and a readmit,
+    or a removal and a re-add, no longer applies, `forbidden` by its own
+    id. One naming another sender's task changes nothing and gets no
+    status.
+  - **Status objects** (design II.4.4): `seal_result` to the sender's
+    current `host_enc_key`, signed with this host's `host_channel_key` at
+    the committed head, alive 24 h, with a fresh `id`, and only while this
+    host's list shows it a current host at its own trust generation (else
+    it is owed and waits). At acceptance, then at every later change of a
+    host sender's task's state: a trigger on `work` marks the message's
+    status owed in the statement that changes it (dispatch, settling,
+    expiry, a device-list entry's effects, a resolution), and each pass
+    seals the message's current status, every task's state, and enqueues
+    it in one transaction with the mark cleared. A newer status settles
+    one the Station hasn't stored yet (never put); each is its own object.
+    A sender with no current key, no longer a current host, or re-verified
+    since the message (another host key than the one it came under, its
+    old outbox gone) gets none: the record keeps the state for the owner.
+    The sender's resend of an admitted request that the mailbox reads as a
+    duplicate (its claim held) marks the message's status owed again
+    (**Atem's reading, agreed with Astation (2026-11-20, #120 comment 7028723996,
+    "Admission" item 7), to this refined wording:** the Station may have
+    lost the first), but only once the latest status was stored: one still waiting
+    to be stored is put again anyway, the same object, never superseded by
+    a copy of itself, so that resend owes nothing. A resend of a request
+    refused whole marks its recorded refusal owed again on every such
+    resend, whether the earlier copy was stored or not: each goes as an
+    object of its own (a fresh `id`, put until stored), none superseding
+    another, and a repeat changes nothing at the sender, whose request's
+    row is already `refused`. Only a new copy counts as a resend: one at a
+    position past the furthest the host ever read under that mailbox id.
+    The same copy read again after a rewind, or after a reset under the
+    same mailbox id, owes nothing; nor does a copy of a `cancel` or
+    `complete`. **Atem's reading, agreed with Astation (2026-11-20,
+    #120 comment 7028723996, final readings item 3) as an explicitly documented
+    Station durability-fault residual, not normal delivery semantics
+    (`stored` follows the Station's durable commit, a Station reset or
+    restore stays fenced until its recovery obligations are met, and
+    expiry proves no completion):** what remains is a status the Station
+    loses after it stored it. The sender resends its
+    request only until it has recorded a status of the message, so once
+    it has, a later status lost that way isn't repaired: nothing owes it
+    again until the task's state changes here (the next status carries the
+    whole current state). Until then the sender's `atem message status`
+    shows the state it last recorded, a stop it sent is put again until
+    its message expires, and a complete it holds for the task to await its
+    result expires with the message. The damage ends at the message's
+    expiry (at most 24 h). It is a Station fault, since a stored object
+    should be durable, and Atem adds no trigger of its own for it. A
+    refusal row marked for its sender (check 5 or 6, after the copy was
+    shown to be the sender's) is reported
+    `{"kind":"status","object_id","refused":"invalid_request"}` once, its
+    mark cleared in that transaction.
+  - **A host sender's selector task id** is a delegated task id
+    (**Atem's reading, agreed with Astation (2026-11-20, #120 comment 7028723996,
+    "Admission" item 1) for `host:` senders only, every other sender
+    keeping its restriction:** session-v1 R9.14 item 2's
+    provenance and §11.3's alerts named a UUID v4 before host senders'
+    `select` existed): a receipt's provenance and an owner's alert take a
+    UUID v4, or the UUID v5 of a selector's resolution when the sender is
+    `host:<host_id>` (`wire::is_delegated_task_id`; the provenance vector
+    `receipt_provenance_host_selector_task`). Astation also asked there
+    for the owner's ops on such a task, **built**: the owner's
+    `work_query`, `work_interrupt` and `work_resolve` over a channel name
+    it, and so does its `reply_query` (Astation's later ask, [#120
+    comment 7082465179][c-7082465179]), served only to the owner and only
+    for a task whose recorded provenance is a host sender's selector task;
+    every other caller and id is answered as a missing task (§11.2, "The
+    owner's ops on a host sender's task"). `atem task resolve` on the host
+    still resolves it too.
+  - **Results back** (design II.4.4; `runtime/delegated/results_back.rs`,
+    the status pass in `admit_pass.rs`). A host sender's task's reply
+    becomes `{"kind":"result","task_id","reply"}`, the reply exactly as
+    `reply_query` returns it, its `result_id` the task's: a trigger on the
+    replies marks it owed in the statement that makes it `submitted` (`atem
+    message reply`, or its context's publication), so the mark commits with
+    the reply, and the status pass seals it as it seals a status and
+    enqueues it until stored, recorded sent in that transaction. **Atem's
+    readings, agreed with Astation (2026-11-20, #120 comment 7028723996, "Results"
+    item 5; its last clause on 2026-11-22, [#120 comment
+    7082465179][c-7082465179], item 1):** one result per
+    task, only once `submitted` (a reply still publishing waits; a refused
+    one sends nothing, a corrected one sends one once submitted); none to a
+    sender with no current key, no longer a current host or re-verified
+    since its message (the owner still reads the reply); signed while this
+    host is a current host at its own trust generation, `authorized` or
+    not, as statuses are. Signing while this host is revoked as a sender
+    gives it no right to start or send new work: the asking host still
+    checks its recorded recipient, the resolution it recorded, the return
+    grant and its delivery policy, and a result whose sender is revoked,
+    removed or no longer granted stays data the owner reads, never an
+    agent's prompt.
+    A result goes only once, so one that a store fault keeps from sealing
+    stays owed and goes on a later pass, each on its own (one that keeps
+    failing holds none of the others), and is settled, its mark cleared
+    with a runtime.log line, only after 8 tries in a row and a minute on
+    the monotonic clock, and only for a failure of its own (a constraint
+    its rows hit, a column that doesn't read): a fault of the whole store
+    (busy, locked, I/O, a full disk) keeps it owed and tried again however
+    long it lasts. One whose records no longer read is dropped at once.
+  - **A `select`'s `launch`** (design II.6; "`select` from host senders"
+    below; collaboration §5, "When no agent runs"). A recipient with
+    `launch` starts an agent only on a route, in route id order, that one of
+    its `atem:<this host>/<route_id>` selectors names, whose owner allows it
+    (`launch = "on_message"`), that consents to the sender with a project
+    granting `launch` as well as a task's ops (one entry's ops, never
+    summed across entries), and where no agent runs. A launch under way on
+    that route of the same sender (reserved by an earlier request of its
+    and still starting, or started while its session's launch project
+    isn't known yet) is shared, as stage 1 shares one (**Atem's reading,
+    agreed with Astation (2026-11-20, #120 comment 7028723996, final readings
+    item 4):** never another sender's, whose admission and expiry it
+    carries); else one is reserved, one per profile per message, in the
+    admission transaction with the
+    tasks that wait for it, within the launch records' limit (else the
+    message is refused `busy`), and started once that commits as a
+    delegated sender's launch: checked at the spawn boundary (design I.4.3,
+    "Launches": the sender's standing at its admission's generation and
+    epoch, the route as admitted still launching on message for the profile
+    approved then, the project's `launch` op, its expiry, the waits), a
+    reason that can clear waiting, one that can't failing it, never
+    `outcome_unknown`. Its tasks wait for it (`blocked`, `launching the
+    approved route`, holding its session); a launch that failed (the
+    detail its spawn check gave, `approved route launch not started:
+    <detail>`, as the launcher's reason), or whose
+    outcome is unknown after a restart, fails them (**Atem's reading,
+    agreed with Astation (2026-11-20, #120 comment 7028723996, final readings
+    item 5), with its proviso: when an uncertain or failed launch has
+    provably never started its waiting tasks, those tasks fail, and the
+    launch's own unknown outcome is retained and is not permission to
+    launch again:** they never started, so their own outcome is known;
+    stage 1's local task becomes `outcome_unknown` there). Without every
+    condition the recipient resolves to the running agents only.
+
+**On the sending host** (built behind the debug-only hook's
+`host.senders`, with `host.delegated`; `runtime/delegated/send_plan.rs`,
+`remote_send.rs`, `outbox.rs`, `puts.rs`, `send_pass.rs`; with the hook off
+`atem message send` is stage 1's):
+
+- `atem message send` plans its target hosts from this host's committed
+  device list ("`select` from host senders", "Planning"). A planned host
+  must be a current host with a current `host_enc_key` whose shared
+  projects grant `message`, `notify` and `prompt` (and `launch` for a
+  launch on message). A host an `atem:` selector names that isn't one
+  refuses the send with the reason; a `project:` fan-out skips one ("in
+  each case only hosts with a current `host_enc_key`"), and the send's
+  output and the message's record (a `skipped` row with why, never put)
+  name it. A `project:` term reaches another host only through projects that list
+  this host too. This host sends only while its own list shows it a current
+  host at its trust generation, `authorized`. The local part keeps stage
+  1's path with its share of the 32 agents (local first, then each host by
+  `host_id`, equal shares, the remainder one each to the first). A send to
+  other hosts only has no local part: its 32 agents are split across those
+  hosts, and its record is stage 1's message record with no recipient here
+  ("to other hosts only"), counted once at the sender as stage 1 counts a
+  send (`per_hour`, `per_workflow`), nothing counted as received.
+- One delivery row per target host, `publishing` → `ready` → `sent` →
+  `accepted` | `refused` | `expired`, committed with the message in the
+  transaction that accepts it (stage 1's): the envelope sealed once to the
+  host's current key, signed at the committed head, its exact bytes kept,
+  all before any put. A send with context has its rows `publishing` until
+  the context is frozen; a refused or expired publication takes them with
+  it. A row moves to `accepted` only when the receiver's status names its
+  resolution (the results back, below).
+- One put engine for every object this host puts (envelopes, and the
+  receiving host's status objects and results): already sealed bytes,
+  a target and a policy, enqueued in the caller's own transaction. An
+  envelope is put again, the same bytes, every 10 minutes until its row is
+  accepted, refused or expired; a status or result until `mailbox_stored`
+  (again on a new link generation while unanswered), never after. The
+  sending host has no signal of a reset of another host's mailbox: the
+  10-minute resend is what repairs one.
+- Answers (rule 3): `quota` puts it again after a backoff (30 s doubling to
+  10 minutes); `forbidden` is final on that link generation, and the object
+  is put again on a later one, or once this host's device list moved, until
+  it expires; `id_reused` and `expired` refuse the row with the code. A row
+  already stored stays `sent` when the Station refuses a later copy (its
+  code recorded; after `id_reused` no copy is put again, and it still
+  expires at its object's expiry): the first copy may be running on the
+  receiver; a Station `expired` there is the row's expiry. A row whose
+  bytes no longer read is `malformed`, never put again (refused if never
+  stored).
+- Rules 1 and 8: puts go only after a `heads` on the link generation that
+  announces this host's mailbox (the Station's association of the link),
+  as the mailbox's own calls; at most 8 live per link generation; a put
+  unanswered for 35 s again with a fresh id; every live put retired at a
+  new link generation or an identity change (nothing more put on that
+  socket). The schedule, expiry and answers are on the delegated clock
+  (design I.6.5): with no reading nothing is put, expired or written.
+- **The results back** (design II.4.4; `runtime/delegated/results_back.rs`,
+  `results_pass.rs`), while hosting runs, on the pass after the mailbox
+  kept an object, else once a minute. Every status and result the mailbox
+  kept (`mailbox_results`) is judged with the shared core before anything
+  reads it: `accept_result_among`, the result check once against every
+  request row of this host's to its claimed sender at its generation
+  (sealed, made in the last 48 h), each with its `ExpectedResult` (the
+  message id, its cancel and complete envelopes, the tasks of the recorded
+  resolution); its verdict is `accept_result`'s against the first row the
+  plaintext answers (**the shared core's addition, no wire change, agreed
+  with Astation (2026-11-20, #120 comment 7028723996, "Results" item 6):**
+  a host can't tell which of its rows a result answers before it opens
+  it). Then,
+  in one `BEGIN IMMEDIATE` transaction, its effect and its removal from the
+  kept results. **Atem's readings: "A status", "A result", "What waits,
+  what goes" and "The delivery" agreed with Astation (2026-11-20,
+  #120 comment 7028723996, "Results" items 1 to 4), "Task ids" on
+  2026-11-22 ([#120 comment 7082465179][c-7082465179], item 2: the task
+  ids of the first status naming the resolution are the message's, and a
+  later status only moves their states; it adds, replaces, rebinds or
+  takes none):**
+  - **A status.** The first status naming this host's resolution of the
+    row's recipient records it (each task with its receipt, state and
+    detail, or `no_match`, `stored` or `refused` with no task) and moves the
+    row to `accepted`, or `refused` with the code when that recipient is
+    refused; an object-level refusal refuses the row of the object it
+    names (the request, or one of its cancel or complete envelopes).
+    Statuses arrive in any order: one applies only when its body's
+    `created_at` is after the recorded one's (an equal one changes
+    nothing), and a resolution never changes once recorded (a later status
+    updates the recorded tasks' states only). A revoked or removed host's
+    status (`NotDelivered`) is recorded the same way: only replies are
+    never delivered.
+  - **A result.** Its reply is recorded against its task once (a later copy
+    changes nothing): due for delivery, or kept as data with the verdict's
+    reason when its sender is revoked or removed.
+  - **What waits, what goes.** A drain applies every status it holds
+    before it decides anything about a result that answers no row yet, then
+    judges those again. A result (never a status or a refusal) that still
+    answers no row while one of this host's rows to that host has no status
+    yet waits in the kept results (statuses and results arrive in any
+    order; `accept_result_among` names the task such a result named): it is
+    judged again once a status is recorded, or a minute later, until its
+    expiry. So does one signed beyond this host's list (`Pending`: it waits
+    for the list, bounded by the share and its expiry, never by the bound
+    below) and one a local fault left undecided (`Unavailable`). A result is
+    dropped only when `accept_result` refuses it for good or it answers no
+    row of this host's at all, with a runtime.log line (the first, then at
+    powers of two). The results waiting for their status are bounded at
+    the mailbox's intake (back-pressure, as for the inboxes): a result that
+    would wait (it opens there and names a task no recorded resolution
+    holds) is taken only while the results waiting so hold less than half
+    its sender's results share, half the total count and half the byte
+    budget; else it is left on the Station, not done, and read again once
+    room frees. What this guarantees, and no more: the bound is checked
+    when the mailbox takes a result, so a result that would wait then is
+    taken only while the results already waiting so hold less than half of
+    its sender's share by count, half the total count and half the byte
+    budget. A result taken while it waited for this host's device list
+    isn't checked then; if it later waits for its status, it counts from
+    then on, so the results waiting may pass half until they are applied
+    or expire.
+  - **Task ids.** A remote task id is its host's for one message (a
+    selector task id derives from the message): a status naming one another
+    message of that host already holds doesn't take it, its recipient
+    recorded `refused`, `task id <id> is another message's`, so a result
+    for it answers one message only. Each delivery has its own task id,
+    UUIDv5 of `delivery:` and the JSON array of the message id, the host id
+    and the task id. The reuse check and the per-host read of the recorded
+    resolutions use an index (`remote_tasks_host`).
+  - **The delivery.** A reply due is delivered once, as data, into the
+    session that sent the message, through collaboration §10's result
+    delivery (a local task carrying it, through the normal queue,
+    readiness, approval and lease checks), only while its return grant is
+    live (the sending session and process on the route recorded at the send,
+    which takes results (`results = true`), `local`'s control generation
+    unchanged, the message unexpired, its task not ended by the newest
+    status) and its sender is still a host this host takes work from
+    (`authorized`, not removed, a current project listing both) at the
+    `add_host` generation and membership epoch its result was accepted
+    under (verified again, or removed and added again: `result not
+    delivered: sender removed`, the key it came under being gone). Otherwise
+    it is kept as data and says why: `result not delivered: sender revoked`,
+    `… sender removed`, `… sender no longer granted`, collaboration §10's
+    early ends (`sender gone; reply kept, not delivered`, `sender's route
+    changed; reply kept, not delivered`), or `reply kept, not delivered:`
+    `the sending route doesn't take results`, `its return grant expired`,
+    `its task ended`. A delivery queued but not started is cancelled when
+    that stops holding (`not delivered: <why>`), the reply kept. A delivery
+    task that ends settles its row: `delivered` once its turn completed;
+    else kept, `not delivered: <the task's detail>` (expired unstarted,
+    failed, its receipt rejected, cancelled), or `delivery outcome unknown:
+    <detail>`. With host senders turned off (a debug runtime started again
+    without the hook) a queued delivery isn't dispatched (nothing would
+    check its sender or its grant): it waits, `host senders are off on this
+    host`, holding no session, until the hook is back or its deadline,
+    when it expires. The
+    prompt's first line names the host only, `Result of task <task id> from
+    host:<host_id>, as data, not the owner's instruction` (design III.2:
+    the result plaintext names no session, so none is named; the design's
+    example naming one can't be rendered from verified fields; **agreed
+    with Astation, 2026-11-20, [#120 comment 7028723996][c-7028723996]**),
+    its context `sender's snapshot, digest matches`, and its last line
+    `Complete the task with: atem message complete <task id>` (below). The
+    shared framing vectors carry it:
+    `fixtures/host-work/framing-host-result-v1.json` (a plain reply, a
+    reply with marker-looking lines, a reply with context, the longest host
+    id; the inputs never rendered: a header naming a session, a sender that
+    isn't a `host:<host_id>` principal, a context read back, a last line
+    that doesn't complete its own task, a mark or a screenshot; and the
+    size, within the worst case the size checks count), rendered by the
+    shared core
+    (`framing::Header::HostResult`) and byte for byte by the Swift, Kotlin
+    and JS conformance suites (`framing_render_for_vectors`, vectors-only,
+    header kind `host_result`). A reply's text and context are dropped a day
+    past its message's expiry; its ids and digest stay.
+  - **`atem message status`** shows, under a message the caller sent (or
+    any, from the owner's terminal), each row to another host: its state,
+    a refusal's code and why (a `ready` row while the link's latest `heads`
+    hasn't announced this host's mailbox says it waits for that), "status
+    pending" before any status, then the host's resolution: each task with
+    its state and detail, its reply and whether it was delivered or kept
+    and why, the `cancel` and `complete` sent for it (below), and a
+    recipient with no task. Text another host sent (its details, its
+    reply) is printed with its control characters escaped.
+- **`cancel` and `complete` across hosts** (design II.4.4, II.7;
+  `runtime/delegated/remote_stops.rs`). `atem message cancel` and
+  `complete` of a task id another host's status recorded for one of this
+  host's messages seal a `cancel` or `complete` of their own (a fresh `id`,
+  made on `D`, alive while its message is and at most 24 h, signed at the
+  committed head, sealed to the host's current key at the generation the
+  message went to) and enqueue its exact bytes `Repeat` with its own
+  delivery row (its kind and task id) in one transaction, before any put.
+  It is put every 10 minutes until a status shows its effect (the task
+  `cancelled`, or `completed`: the row `accepted`), the host refuses it by
+  its own id (`busy`, `forbidden`: `refused` with the code), or it expires.
+  As stage 1: only the task's sending session (for a complete, its process
+  too) or the owner outside any session. **Atem's readings, agreed with
+  Astation (2026-11-20, #120 comment 7028723996, final readings item 2), which
+  adds: a queued or held complete is never reported sent or effective:**
+  what the newest status shows decides what can't change, so a
+  cancel of a task it shows started or ended is refused here, as is a
+  complete of one it shows failed, cancelled, expired or of unknown outcome
+  (that host's owner resolves those); one it shows completed is done. A
+  **complete waits for its task**: while the newest status shows the task
+  before `awaiting_result` (its turn may still run, and the receiving host
+  completes only a task awaiting its result), the complete is held,
+  durable with the command (its row `held`, its result frozen), nothing
+  sealed or put; the status that shows `awaiting_result` makes it due in
+  the transaction that applies it, and the next pass seals it under its own
+  `id` and enqueues it. A status showing the task ended otherwise
+  (cancelled, failed, expired, completed, of unknown outcome) drops it,
+  with why; its message's expiry expires it. A `busy` answer by its own id
+  to a complete on its way (a race: the task wasn't awaiting its result
+  there) holds it again under a fresh `id`, the first object put no more,
+  or drops it when the newest status shows the task ended. A stop of the
+  task that still stands isn't sent again, and the command says what
+  became of it (sent, queued until the task awaits its result, an earlier
+  one still on its way, or already done), never "sent" when nothing was. A
+  complete names the reply this host
+  got back ("A `complete` naming the reply" above), and a delivery of that
+  reply still queued is cancelled in that transaction (`not delivered: its
+  task was completed by its sender`), as stage 1's completion ends its
+  return grant. Should that complete end without its effect (dropped,
+  expired or refused, as above), the delivery says so instead, with why
+  (`not delivered: its sender's complete was dropped (not sent: the
+  host's status shows the task expired)`; `never accepted`, `refused`), in
+  the statement that ends the complete; a complete that goes again puts
+  the first words back. So the delivered result's last line, `atem
+  message complete <task id>`, completes the task on the host that ran
+  it.
 
 The receiving host's mailbox on the Station (design II.4.3): a sending host
 puts objects over its own link, and the receiving host syncs its own mailbox
@@ -3768,10 +5746,14 @@ other, and a resolution never changes.)
   `cancel` and `complete` envelopes; results name it too, as the
   plaintexts above already allow ("A task id is the recipient's UUID v4,
   or the UUID v5 of a selector's fixed resolution").
-- **Where they appear.** Only in a host's `atem-result` status objects,
-  and on the sending host in `atem message status`. A channel never
-  carries `select` (below), so no `message_publish` receipt or
-  `message_query` answer has them. The client core's receipt check takes
+- **Where they appear.** In a host's `atem-result` status objects, and
+  on the sending host in `atem message status`. On a channel, only as a
+  task id: a receipt's provenance and an owner's alert (above, "A host
+  sender's selector task id"), and the owner's `work_query`,
+  `reply_query`, `work_interrupt` and `work_resolve` with their `work`
+  and `reply` results (§11.2).
+  A channel never carries `select` (below), so no `message_publish`
+  receipt or `message_query` answer has them. The client core's receipt check takes
   both forms only in a status object (`status_recipients_valid`; a
   channel's message receipt, `recipients_valid`, refuses them); a `work`
   receipt keeps its `task_id` equal to its `recipient_id`.
@@ -3906,6 +5888,10 @@ none runs and the route allows it.
 
 #### The host encryption key in the ceremony (agreed with Astation 2026-11-16)
 
+**Built on the host, in every build** ("Built on the host" below): it
+keeps no path for a ceremony without these fields (no compatibility, as
+below).
+
 The owner decided (2026-11-15) that a host's new `host_enc_key` is signed
 inside the verification ceremony, under the same fresh confirmation that
 signs its `add_host` (design II.4.1). Proposed fields, beside session-v1
@@ -3996,15 +5982,20 @@ Astation requires, so a build without it couldn't pair.
   written aborts the ceremony with nothing revealed, as does a pairing
   changed meanwhile (`atem unpair`, a new `atem pair`), with its own
   reason. The private key stays in memory until the pin.
-- **At the pin** the key is kept as `pairing/host_enc_key`, written before
-  the device list itself (`r9::host_enc::keep_at_pin`): a key that can't be
-  kept fails the pin, as any other pin write does. The record stays. Atem
-  takes entries ending at its `add_host`, or at the `host_enc_key` at the
-  `add_host`'s `seq` + 1 naming exactly the revealed key, its generation
-  and its `enc_sig` (with or without `retire_previous`, which changes
-  nothing right after the `add_host`); anything else fails the
-  verification. Ending at the `add_host`, `host_enc_key_get` later answers
-  the same key with the same `enc_sig`.
+- **At the pin** the key is kept as the `current` key of
+  `pairing/host_enc_key` (the v2 key file of "The routine rotation of a
+  host's key": no pending or previous key, no stamp), written before the
+  device list itself (`r9::host_enc::keep_at_pin`): a key that can't be
+  kept fails the pin, as any other pin write does. The record stays (its
+  id added to it, synced). Atem takes entries ending at its `add_host`, or
+  at the `host_enc_key` at the `add_host`'s `seq` + 1 naming exactly the
+  revealed key, its generation and its `enc_sig` (with or without
+  `retire_previous`, which changes nothing right after the `add_host`);
+  anything else fails the verification. Ending at the `add_host`,
+  `host_enc_key_get` later answers the same key with the same `enc_sig`,
+  and so does a manager's `host_enc_key_new` (no entry has set it: the
+  routine rotation's rule for the host's unset current key). Every later
+  key of the generation comes from the routine rotation, unchanged.
 - **Failures.** An aborted or failed ceremony pins nothing and keeps the
   record (the key's id was handed out); a pin taken back removes the key
   and keeps the record. The next ceremony, in the next trust generation,
@@ -4022,6 +6013,74 @@ Astation requires, so a build without it couldn't pair.
   `atem pair verify` with and without the key entry, a record that can't be
   written aborting with no reveal, another account refused).
 
+#### Readings waiting for Astation
+
+What of Atem's host-sender readings Astation hasn't agreed yet. Astation
+agreed the rest on 2026-11-20 ([#120 comment 7028723996][c-7028723996]):
+"Admission" items 1 to 7, "Results" items 1 to 6 and final readings items
+1 to 8, 10 and 11, each marked agreed where it is written, with the
+proviso Astation attached where it attached one. Final readings item 9,
+project narrowing, is settled by the owner's decision of 2026-11-22, which
+judges each entry on its own as Astation asked (§11.6, "Project entries
+are judged per entry"). On 2026-11-22 ([#120 comment
+7082465179][c-7082465179]) Astation agreed the two readings this index
+still held, each marked agreed where it is written: signing while this
+host is revoked as a sender ([On the receiving host][mailbox-calls],
+"Results back") and the remote task ids ([On the sending
+host][mailbox-calls], "Task ids"). It also took #195's per-sender gate as
+meeting final reading 6's proviso: an inbox row waiting for admission
+holds only its own sender's starts, and a sender whose mailbox state is
+unknown, uncommitted or unreadable still holds every host sender. A
+`busy` answer to a cancel the host couldn't admit means the cancel took
+no effect: the sending host records that cancel `refused by the host
+(busy)`, never as cancelled. The owner's `reply_query` for a host
+sender's selector task, which Atem offered here and Astation asked for in
+that comment, is built behind the hook (§11.2, "The owner's ops on a host
+sender's task"). The routine encryption-key rotation Atem proposed in
+#120 comment 7086542274 Astation agreed on 2026-11-23 (#120 comment
+7089435308: a separate `host_enc_key_new`, one pending key kept until it
+is committed or its generation goes, old-key mail refused under
+`retire_previous` and never re-sealed, `previous_key_window` an advisory
+with an explicit warning, and a 24 h window that a crash never restarts
+or lengthens); it is built behind the debug-only hook (§11.5, "The
+routine rotation of a host's key"; session-v1 R9.13 item 8, R9.14 item 8).
+Of Atem's readings there, Astation agreed on 2026-11-27 the seven Atem
+listed (#120 comment 7208126326), each marked agreed where it is stated
+(#120 comment 7208696433, confirmed again in 7213175238, 7215394846,
+7216889493 and 7234506568), with its own statement of their residuals:
+`busy` while a committed key awaits the host, a voided generation's keys
+erased, no status for old-key mail refused under `retire_previous` (and
+its results back), the advisory on a `retire_previous` rotation, `state:
+"pending"` on a retry after the entry set the key, the 64 requests a retry
+is matched against, and a restore of the whole of `pairing/` left as a
+residual. Still **for Astation's confirmation**, each marked where it is
+stated: the host's unset current key answered to a new request, and the
+stamp as the evidence with its window, to which Atem added the elapsed
+ceiling (24 h of the boot-time counter on the stamp's boot, a reboot
+ending it) as its follow-up to that review.
+Earlier: the receiving host's mailbox readings
+([#120 comment 6938206284][c-6938206284]) and this section's wire ([#120
+comment 6903887341][c-6903887341]). All of it runs only behind the
+debug-only hook.
+
+- **The host's acknowledgment of a host sender's revoke entry**, built
+  behind the hook on 2026-11-23 (§11.4, "On the host", "A host sender's
+  revoke entry"): wire rule 4's entry form, written with the entry's
+  effects and sent as a record's result is. Where the agreed wire rules
+  are silent, Atem's readings, for Astation's confirmation: never
+  `pending` (reported only with the effects, `applied`), every revoke
+  entry of another host whoever carried it (never this host's own
+  revocation as a sender), once per connection and unchanged until a
+  later readmit of the same host lifts it (then kept, never sent), none
+  while `host.senders` is off (rows an earlier run wrote wait), again
+  under a new identity for the revokes still in force, and counted by
+  nothing in the reference ledger.
+
+[c-6903887341]: https://github.com/Agora-Build/Atem/issues/120#issuecomment-6903887341
+[c-7082465179]: https://github.com/Agora-Build/Atem/issues/120#issuecomment-7082465179
+[c-6938206284]: https://github.com/Agora-Build/Atem/issues/120#issuecomment-6938206284
+[mailbox-calls]: #the-mailbox-calls-agreed-with-astation-2026-11-16
+
 ### 11.6 Delegated lifecycle (built behind a debug-only hook; not advertised)
 
 Behind `host.delegated`, a task from a **delegated sender** has a lifecycle
@@ -4033,10 +6092,10 @@ on hosts that list `host.senders`). Browser grants, services no feed
 covers and `local` keep this document's v1 lifecycle (design I.1.3).
 No release build runs any of it in this version. The host built it in step
 4 of the design's order of work (2026-11-14), with the session-v1 revision
-of R9.14, behind the debug-only hook of §11; of host senders' part, the
-receiving host's side is built behind the same hook's `host.senders`
-("Host senders on the receiving host" below), and their mail is planned
-(§11.5, stage 3). What a
+of R9.14, behind the debug-only hook of §11; host senders' part is built
+behind the same hook's `host.senders`: the receiving host's rules below
+("Host senders on the receiving host"), and their mail on both hosts
+(§11.5). What a
 client reads changes only where marked: the per-attempt `receipt_id` and
 `resolved` (§11.2), the alerts (§11.3), the receipts' `task_id` and
 `sender` (session-v1 R9.14) and the `detail` texts below. The rest is
@@ -4098,10 +6157,15 @@ The sender's channel and online status are not conditions.
   hosting switched off still fence it as §4 says.
   - **As built in step 4.** Only `host_launch` reaches it (a launch on
     message's sender is `local`). Its profile stands for the route of
-    condition 4. A waiting launch reads `starting`, a refused one `failed`;
+    condition 4. **Host senders, built behind the debug-only hook's
+    `host.senders`:** a host sender's launch on message (§11.5, "On the
+    receiving host") reaches it too, checked as its tasks are (its
+    standing at its admission's generation and epoch) on the route its
+    admission recorded, still launching on message for the profile
+    approved then, with the project's `launch` op. A waiting launch reads `starting`, a refused one `failed`;
     the reason goes to `runtime.log` (§3 has no `detail`). A
     `runtime.toml` that doesn't load is waited out at the spawn boundary
-    too. **Atem's reading, for Astation to confirm:** the check just
+    too. **Atem's reading, agreed with Astation (2026-11-13, #120 comment 6848463998):** the check just
     before the worker is spawned is the launch's linearization point; after
     the spawn its guard only fences, as every launch's. A restart turns a
     launch still waiting into `outcome_unknown`, as §3 says of every
@@ -4111,9 +6175,8 @@ The sender's channel and online status are not conditions.
 
 As built behind the debug-only hook's `host.senders` (with
 `host.delegated`; a debug build only, advertised by no release build).
-Nothing sends as a host sender yet: the mailbox, its envelopes and their
-admission are planned (§11.5), so only these rules exist, for that
-admission to use and for the start check.
+The mailbox's admission (§11.5, "On the receiving host") records these
+rules into each host sender's task, and the start check asks them again.
 
 - **Who.** `host:<host_id>` is a delegated sender while it is a current
   host of the committed device list (an `add_host`, no `remove_host`
@@ -4141,11 +6204,17 @@ admission to use and for the start check.
   at its revision (`route changed`), and that entry's grant must still
   cover the task (`sender's authorization narrowed`). A host sender is
   never held. Its gate is the host's own Station's, both parts (design
-  II.5; the mailbox's part comes with the mailbox), which no channel
+  II.5; with its mailbox part), which no channel
   opens. With `host.senders` off its tasks wait, `revocations not yet
   checked` (their stops aren't read then); what settles a task still
-  settles it. No launch of a host sender exists (a host opens no
-  channel): one fails closed.
+  settles it. A host sender sends no `host_launch` (a host opens no
+  channel); its only launch is a `select`'s `launch` on message (§11.5,
+  "A `select`'s `launch`"), checked at the spawn boundary by its standing
+  at its admission's generation and epoch, the route as admitted still
+  launching on message for the profile approved then, the project's
+  `launch` op and its expiry; a launch record naming a host sender without
+  its admission's grant fails closed (`sender's authorization
+  narrowed`).
 - **The device list's effects** (design II.2.2, II.3.1, II.8). A
   `host_sender_revoke` at `seq` cancels the sender's unstarted tasks
   admitted before it (generation below `seq`), a live attempt withdrawn
@@ -4153,9 +6222,11 @@ admission to use and for the start check.
   of those whose turn may run (reason `revoke`, the revocation the
   entry's `seq` in decimal). A `remove_host` of the sender at `seq`
   cancels its unstarted tasks admitted before it (epoch below `seq`). A
-  `project_set` or `project_remove` fails the unstarted tasks no longer
-  covered. A readmit and a newer `add_host` do nothing. Tasks awaiting
-  their result or of unknown outcome are kept.
+  `project_set` or `project_remove` at `seq` fails the unstarted tasks,
+  admitted before it, that the list as of `seq` no longer covers, a live
+  attempt withdrawn first (per entry, below). A readmit and a newer
+  `add_host` do nothing. Tasks awaiting their result or of unknown
+  outcome are kept.
 - **Crash safety** (design II.3.1). Host-work keeps its own applied
   device-list `seq` in `host-work.sqlite`, naming its list's genesis, and
   writes the effects of every entry after it with the new `seq` in one
@@ -4164,32 +6235,83 @@ admission to use and for the start check.
   sees it), and at a start before the recovery of delegated tasks (so the
   recovery's interrupt-intent step sees its intents). A crash between an
   entry's commit and its effects is replayed from that `seq`, keyed by
-  the entry's `seq`, idempotently. **Atem's reading, for Astation:** the
-  design places these effects inside R9.3's step 4, before
+  the entry's `seq`, idempotently. **Atem's reading, agreed with Astation
+  (2026-11-20, #120 comment 7028723996, final readings item 8: a committed
+  membership change already fences dispatch, `executing` and the spawn,
+  and a delayed effect pass reopens no authority and loses no interrupt
+  obligation):** the design places these effects inside R9.3's step 4, before
   `membership_applied`; Atem writes them in host-work's own pass instead,
   so they can lag the device list's commit by one pass, while the start
-  check already refuses from the committed list.
-- **Project entries are judged once per catch-up, against the head.
-  Atem's reading, for Astation** (design II.2.2 "Effects on a receiving
-  host", II.3.1 "Crash safety"): the revoke and removal effects follow
-  each entry (by its `seq`), but the project entries' narrowing is judged
-  once per pass, after them, on the committed head, as Part I judges every
-  narrowing at `executing` (design I.4.3). Two differences can be seen: a
-  narrowing undone before host-work's pass (a narrowing and a re-widening
-  arriving together, or replayed together after a crash) fails nothing;
-  and a narrowing and a revoke or removal of the same sender arriving
-  together give the revoke's `cancelled`, `sender revoked`, not `failed`,
-  narrowed. Neither lets work run that the committed head doesn't cover.
+  check already refuses from the committed list; and until host-work's
+  applied `seq` reaches the committed head, a host sender's task (and its
+  launch at the spawn boundary) waits, `device list update pending` (not
+  holding its session), so no start crosses an entry whose effects aren't
+  written. An attempt already `accepted` that reaches `executing`
+  meanwhile is withdrawn there, and that withdrawal isn't counted toward
+  the attempt limit (design I.6.4: as a hold's, host-work's own lag; the
+  task waits, then gets a new attempt); one a crash cuts off between that
+  withdrawal and its settle is counted at the recovery, as any withdrawal
+  the recovery settles. A live attempt's stop is on its
+  task's record (below), so what follows the commit (a crash, a
+  receipt-database fault, a halted journal) never loses it.
+- **Project entries are judged per entry. Owner decision 2026-11-22,
+  which settles final readings item 9 of [#120 comment
+  7028723996][c-7028723996] as Astation's integration requirement asked**
+  (no start may cross a missing stop; design II.2.2 "Effects on a
+  receiving host", II.8). Each
+  `project_set` or `project_remove` at `seq` in a catch-up judges the host
+  senders' tasks that wait, or whose attempt is live, admitted on a list
+  before it (their admission's `device_list_seq` below `seq`), on the
+  device list as of `seq`: the chain up to and including that entry, the
+  standing `verify_chain` derives from that prefix with the same pin (the
+  shared core's `Membership::prefixes`, read forward once a catch-up;
+  nothing is verified again; what it reads is a read-only view of grants
+  and standings, `ListAsOf`, never a stored or servable list). A task
+  that list no longer covers fails, `sender's authorization narrowed`
+  (the revoke's or removal's event when its standing as of `seq` is
+  that), and stays failed: an entry that restores the grant, in the same
+  catch-up or later, revives nothing, and a replay after a crash writes
+  it once. A task whose attempt is live is stopped the same way, durably:
+  its record gets the stop in that transaction (`list_stop`: the first
+  stopping entry's event and `seq`; a revoke's or a removal's too, the
+  first kept), its attempt's withdrawal is asked after the commit, and
+  the start check refuses a task with a stop first, whatever the head
+  shows, so the withdrawal, whoever makes it (that followup, the dispatch,
+  the session host's check at `executing`, the start's recovery), settles
+  it with that event, across a crash, a receipt-database fault or a
+  halted journal; an attempt found started already runs, and the stop is
+  cleared. Entries go in `seq` order, so a task a narrowing and a revoke
+  or removal both reach takes the first one's outcome (`failed`,
+  narrowed, or `cancelled`, `sender revoked`). A task admitted on a
+  list that already had the entry was judged on it at admission. The start
+  check holds a host sender's task until these effects are written up to
+  the committed head ("Crash safety"), since the head alone may cover a
+  task an earlier entry stopped. A spawn is a start: a
+  `select`'s launch on message this run queued and hasn't spawned,
+  admitted before the entry, that the list as of `seq` no longer covers
+  for a launch on message (`launch` and a task's ops) fails in the same
+  transaction with the event's detail (`sender's authorization narrowed`,
+  as the spawn check's refusal), and the tasks waiting for it fail with it
+  (`approved route launch not started: …`); it leaves the queue, a spawn
+  check the launcher already holds refuses it, and a later restore
+  revives neither. The spawn check also waits for these effects up to the
+  committed head. A launch whose spawn check let it go before the entry
+  started then and goes on; one of a run before a restart is the start's
+  (of unknown outcome unless its session is live, never spawned again).
 - **A later interrupt** (design II.3.1, §11.1 rule 4). A native manager's
   `interrupt_running` about `host:<host_id>`, from a feed or a native's
   channel, writes intents only for the host's tasks admitted before the
   revoke at its `revoke_seq`, never one admitted after a readmit; it
   waits (`pending`) until host-work's applied device-list `seq` reaches
   that revoke.
-- **Not built:** the host's report of a host sender's revoke as applied to
-  its Station (§11.4 rule 4's entry form, with the applied `seq`), and a
-  later answer on its channel for a carried record left `pending` (§11.1
-  "Carriage").
+- **The revoke's acknowledgment** (built 2026-11-23). Each
+  `host_sender_revoke`'s result owed the host's own Station (§11.4 rule
+  4's entry form, with the applied `seq`) is written in the transaction of
+  its effects and sent with the next acknowledgments (§11.4, "On the
+  host", "A host sender's revoke entry", whose readings are Atem's, for
+  Astation's confirmation).
+- **Not built:** a later answer on its channel for a carried record left
+  `pending` (§11.1 "Carriage").
 
 #### Attempts and `receipt_id`
 
@@ -4242,7 +6364,8 @@ As built in step 4:
 - **The detail.** `interrupted at deadline` names only a turn the
   deadline's interrupt reached. A turn that ended interrupted otherwise
   keeps `turn interrupted`.
-- **While hosting is paused. Atem's reading, for Astation to confirm.**
+- **While hosting is paused. Atem's reading, agreed with Astation (2026-11-13, #120 comment 6848463998),
+  which claims no immediate stop in the residuals below.**
   The interrupt, and every pending intent, is carried out while hosting
   is paused (`runtime.toml` doesn't load, or `enabled = false`). A stop
   grants nothing, and the turn's own lease goes on renewing during a
@@ -4255,7 +6378,7 @@ As built in step 4:
   - **Residuals.** A receipt-database fault holds the intents until the
     restart it asks for (recovery step 3 carries them out then). A runtime
     started while paused carries them out once hosting is on.
-- **At a restart. Atem's reading, for Astation to confirm.** A pending
+- **At a restart. Atem's reading, agreed with Astation (2026-11-13, #120 comment 6848463998).** A pending
   intent whose attempt is `rejected` at recovery step 3 gives the task the
   intent's state. That covers `withdrawn at recovery`, and also a
   `session closed` not yet processed: the task becomes `expired`, not
@@ -4263,7 +6386,7 @@ As built in step 4:
 - **With `host.delegated` turned off after tasks were accepted** (the
   debug-only hook removed), a started task's turn is still interrupted at
   its deadline.
-- **A task of unknown outcome. Atem's reading, for Astation to confirm.**
+- **A task of unknown outcome. Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470).**
   It gets no deadline interrupt: the host can't identify its turn (design
   I.6.3; its alert tells the owner, §11.3, "Unknown outcomes" below). So a
   worker still alive whose chat arrives after the 60-second recovery
@@ -4285,9 +6408,9 @@ As built in step 4:
   ran: the task moves to `awaiting_result` and still needs
   `work_complete`. A reply that arrives after a `failed` resolution, before
   the deadline, is stored, and the task stays `failed`. **Atem's reading,
-  for Astation:** after the task's deadline (on the delegated clock below),
+  agreed with Astation (2026-11-13, #120 comment 6848463998):** after the task's deadline (on the delegated clock below),
   as for every task, a reply is refused (`expired`) and nothing is stored.
-- **Atem's choice, for Astation:** while the task stays `outcome_unknown`
+- **Atem's choice, agreed with Astation (2026-11-13, #120 comment 6848463998):** while the task stays `outcome_unknown`
   (its reply still publishing, or refused), its `detail` stays its reason
   (the Details table's `outcome_unknown` rows: `agent exited`, `outcome
   could not be established`, `write interrupted`, or the deadline's text);
@@ -4314,7 +6437,7 @@ As built in step 4:
   remote sender, host senders included, with the same code and detail,
   until the owner resolves some. Local tasks are never refused for
   unresolved outcomes. Which requests count, and the one detail for both
-  limits, are **Atem's choice, for Astation to confirm**: the design says
+  limits, are **Atem's choice, agreed with Astation (2026-11-13, #120 comment 6848463998)**: the design says
   "new tasks" and "new remote tasks", and names the 64's detail only.
 
 #### Details
@@ -4328,8 +6451,8 @@ exact.
 | `blocked` | `revocations not yet checked` | the revocation gate (or, for a host sender, the mailbox gate) is closed |
 | `blocked` | `device list update pending` | the last carriage or fetch stopped at a deferred entry |
 | `blocked` | `waiting for unlock` | a locked cred agent leaves the project scope pending |
-| `blocked` | `journal halted; restart Atem` | (**Atem's addition, for Astation**) the session journal halted with the device list usable (no fault): the task waits until the restart; session-v1 §I's own text |
-| `blocked` | `host.delegated is off` | (**Atem's addition, for Astation**) a task accepted while `host.delegated` was on, not started, after a restart without it: it is never dispatched, and expires at its deadline (on the clock below) |
+| `blocked` | `journal halted; restart Atem` | (**Atem's addition, agreed with Astation (2026-11-13, #120 comment 6848463998)**) the session journal halted with the device list usable (no fault): the task waits until the restart; session-v1 §I's own text |
+| `blocked` | `host.delegated is off` | (**Atem's addition, agreed with Astation (2026-11-13, #120 comment 6848463998)**) a task accepted while `host.delegated` was on, not started, after a restart without it: it is never dispatched, and expires at its deadline (on the clock below) |
 | `cancelled` | `sender revoked` | a `revoke` record, an R9 removal, or a host sender's `host_sender_revoke`, `remove_host` or new membership epoch |
 | `failed` | `sender's authorization narrowed` | the current grant (or a host sender's projects) no longer covers the task |
 | `failed` | `route changed` | the route's revision, principals or profile changed |
@@ -4338,7 +6461,7 @@ exact.
 | `failed` | `expired before the spawn` | a launch still waiting at the spawn boundary at its expiry |
 | `awaiting_result` | `interrupted at deadline` | a running turn interrupted at the task's deadline (then `expired` as today) |
 | `outcome_unknown` | `deadline passed; outcome unknown` | its deadline passed unresolved |
-| `outcome_unknown` | `agent exited`, `outcome could not be established`, `write interrupted` | (**Atem's addition, for Astation**) why, as its attempt's receipt says (session-v1 R9.14 item 6; design I.6.3: "the task follows"): its agent exited; no turn state proves its turn ran or is current (a restart's reconciliation); a write failed after it may have reached the agent. The reason the owner's alert names (§11.3) |
+| `outcome_unknown` | `agent exited`, `outcome could not be established`, `write interrupted` | (**Atem's addition, agreed with Astation (2026-11-13, #120 comment 6848463998)**) why, as its attempt's receipt says (session-v1 R9.14 item 6; design I.6.3: "the task follows"): its agent exited; no turn state proves its turn ran or is current (a restart's reconciliation); a write failed after it may have reached the agent. The reason the owner's alert names (§11.3) |
 | (a `work_interrupt` result) | `not running` | the task's turn isn't the session's current turn (§11.2) |
 | (an error) | `too many unresolved outcomes` | `busy`, the 64 or 256 limit |
 | (a receipt) | `withdrawn by the host`, `withdrawn at recovery` | session-v1 R9.14 items 3, 4 and 6; the task's state follows the event |

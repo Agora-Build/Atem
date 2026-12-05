@@ -16,17 +16,17 @@ use std::sync::Arc;
 
 use atem_client_ffi::AtemError;
 use atem_client_ffi::station::{
-    AckLedgerHandle, AckTransition, relay_control_ack, relay_control_ack_refused,
-    relay_control_sync, relay_control_sync_answers, relay_control_sync_refused,
-    relay_control_sync_result, relay_decode_to_host, relay_decode_to_station, relay_heads,
-    relay_membership_fetch, relay_membership_fetch_refused, relay_membership_fetch_result,
-    report_answer,
+    AckLedgerHandle, AckTransition, check_control_snapshot_consistency, relay_control_ack,
+    relay_control_ack_refused, relay_control_sync, relay_control_sync_answers,
+    relay_control_sync_refused, relay_control_sync_result, relay_decode_to_host,
+    relay_decode_to_station, relay_heads, relay_membership_fetch, relay_membership_fetch_refused,
+    relay_membership_fetch_result, report_answer,
 };
 use atem_client_ffi::types::{
-    ControlAckInfo, ControlEffectKind, ControlEffectResult, ControlResultKind, LedgerAlertInfo,
-    LinkAssociationInfo, LogHead, RelayAckResult, RelayFeedHead, RelayFeedRecord, RelayRefusalCode,
-    RelaySyncVerdict, RelayToHost, RelayToStation, ReportAnswerKind, ReportIntentInfo,
-    StationReport,
+    ControlAckInfo, ControlEffectKind, ControlEffectResult, ControlResultKind,
+    ControlSnapshotConsistency, ControlSnapshotMark, LedgerAlertInfo, LinkAssociationInfo, LogHead,
+    RelayAckResult, RelayFeedHead, RelayFeedRecord, RelayRefusalCode, RelaySyncVerdict,
+    RelayToHost, RelayToStation, ReportAnswerKind, ReportIntentInfo, StationReport,
 };
 use serde_json::{Value, json};
 use support::*;
@@ -138,8 +138,8 @@ impl Station {
         }
     }
 
-    /// A record, an ack or a tick on `ledger` (`None`: refused, as the
-    /// step says).
+    /// A record, an ack, a learned original time or a tick on `ledger`
+    /// (`None`: refused, as the step says).
     fn input(&self, ledger: &AckLedgerHandle, step: &Value) -> Option<AckTransition> {
         if let Some(label) = step.get("control_record") {
             let hosts = step["covered_hosts"]
@@ -148,11 +148,21 @@ impl Station {
                 .iter()
                 .map(s)
                 .collect();
-            let at = step
-                .get("revoked_at_ms")
-                .map_or(self.now, |v| v.as_u64().unwrap());
+            // No `revoked_at_ms`: no authenticated original time.
+            let at = step.get("revoked_at_ms").map(|v| v.as_u64().unwrap());
             let record = self.records[label.as_str().unwrap()].to_string();
             return Some(ledger.record(record, at, hosts, self.now).unwrap());
+        }
+        if let Some(principal) = step.get("learn_revoked_at") {
+            let at = step["revoked_at_ms"].as_u64().unwrap();
+            let t = ledger.learn_revoked_at(s(principal), at, self.now);
+            return match step.get("refused") {
+                Some(want) => {
+                    assert_eq!(code(t.unwrap_err()), s(want), "{}", self.name);
+                    None
+                }
+                None => Some(t.unwrap()),
+            };
         }
         if let Some(message) = step.get("control_ack") {
             let link = self.links[step["link"].as_str().unwrap()].clone();
@@ -193,7 +203,7 @@ impl Station {
 
     fn step(&mut self, step: &Value) {
         let o = step.as_object().unwrap();
-        if ["control_record", "control_ack", "tick"]
+        if ["control_record", "control_ack", "learn_revoked_at", "tick"]
             .iter()
             .any(|k| o.contains_key(*k))
         {
@@ -217,6 +227,51 @@ impl Station {
             let again = AckLedgerHandle::from_json(self.committed.clone()).unwrap();
             let t = self.input(&again, inner).unwrap();
             assert!(t.made.is_empty(), "{}", self.name);
+        } else if let Some(inner) = step.get("either_order") {
+            // Two Stations load the committed state and take the two inputs
+            // in either order: the same next state and the same reports.
+            let both = |x: &Value, y: &Value| {
+                let l = AckLedgerHandle::from_json(self.committed.clone()).unwrap();
+                let t1 = self.input(&l, x).unwrap();
+                let t2 = self.input(&t1.next, y).unwrap();
+                let made: Vec<String> = t1
+                    .made
+                    .iter()
+                    .chain(&t2.made)
+                    .map(|i| i.report_id.clone())
+                    .collect();
+                (t2.next, made)
+            };
+            let (n1, m1) = both(&inner[0], &inner[1]);
+            let (n2, m2) = both(&inner[1], &inner[0]);
+            assert_eq!(n1.to_json(), n2.to_json(), "{}", self.name);
+            assert_eq!(m1, m2, "{}", self.name);
+            assert_eq!(json!(m1), step["made"], "{}: {step}", self.name);
+            self.committed = n1.to_json();
+            self.ledger = n1;
+        } else if let Some(steps) = step.get("branch") {
+            // Another history from the committed state, kept apart.
+            let saved = (
+                self.ledger.clone(),
+                self.committed.clone(),
+                self.now,
+                self.client_id.clone(),
+            );
+            self.ledger = AckLedgerHandle::from_json(self.committed.clone()).unwrap();
+            for inner in steps.as_array().unwrap() {
+                self.step(inner);
+            }
+            (self.ledger, self.committed, self.now, self.client_id) = saved;
+        } else if let Some(want) = step.get("expect_start") {
+            // Each revocation's start, as the state keeps it.
+            let state: Value = serde_json::from_str(&self.ledger.to_json()).unwrap();
+            let starts: serde_json::Map<String, Value> = state["revocations"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(p, r)| (p.clone(), r["revoked_at_ms"].clone()))
+                .collect();
+            assert_eq!(Value::Object(starts), *want, "{}", self.name);
         } else if let Some(ms) = step.get("advance_ms") {
             self.now += ms.as_u64().unwrap();
         } else if step.get("restart").is_some() {
@@ -268,6 +323,10 @@ impl Station {
                 .collect();
             want.sort();
             assert_eq!(self.ledger.resign_alerts(), want, "{}", self.name);
+        } else if let Some(want) = step.get("expect_counts") {
+            // The ledger's counts, as its state writes them (`done`).
+            let state: Value = serde_json::from_str(&self.ledger.to_json()).unwrap();
+            assert_eq!(state["done"], *want, "{}", self.name);
         } else if let Some(want) = step.get("expect_dropped") {
             assert_eq!(json!(self.ledger.dropped_reports()), *want, "{}", self.name);
         } else if let Some(want) = step.get("expect_refused") {
@@ -301,7 +360,7 @@ fn ack_fixtures() -> Vec<Value> {
         .map(|n| n.trim_end_matches(".json").to_owned())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 6);
+    assert_eq!(names.len(), 8);
     names.iter().map(|n| load(n)).collect()
 }
 
@@ -438,9 +497,49 @@ fn a_call_never_changes_its_handle_and_the_state_loads_only_as_written() {
         .ack(station.links["host-b"].clone(), "{}".into(), station.now);
     assert_eq!(code(t.unwrap_err()), "wrong_message");
     let refused = records()["P4_unknown_field"].to_string();
-    let t = station.ledger.record(refused, 0, vec![], station.now);
+    let t = station.ledger.record(refused, Some(0), vec![], station.now);
     assert_eq!(code(t.unwrap_err()), "unknown_field");
+    let s4 = records()["S4_revoke"].to_string();
+    let t = station
+        .ledger
+        .record(s4, Some(MAX_SAFE + 1), vec![], station.now);
+    assert_eq!(code(t.unwrap_err()), "malformed");
+    // A learned original time: only for a principal whose own revoke is
+    // recorded, and only in range.
+    let principal = "service:svc-discord".to_owned();
+    let t = station
+        .ledger
+        .learn_revoked_at(principal.clone(), MAX_SAFE + 1, station.now);
+    assert_eq!(code(t.unwrap_err()), "malformed");
+    let empty = AckLedgerHandle::new(
+        s(&st["origin"]),
+        s(&st["account_id"]),
+        s(&st["genesis_hash"]),
+    )
+    .unwrap();
+    for (ledger, principal) in [
+        (&empty, principal.as_str()),
+        (&station.ledger, "service:svc-9"),
+    ] {
+        let t = ledger.learn_revoked_at(principal.into(), 0, station.now);
+        assert_eq!(code(t.unwrap_err()), "unknown_revocation", "{principal}");
+    }
+    // Learned, it lowers the start; the handle called on stays as it was.
+    let before = station.ledger.to_json();
+    let t = station
+        .ledger
+        .learn_revoked_at(principal, 1_793_620_000_000, station.now)
+        .unwrap();
+    assert_eq!(station.ledger.to_json(), before);
+    let state: Value = serde_json::from_str(&t.next.to_json()).unwrap();
+    assert_eq!(
+        state["revocations"]["service:svc-discord"]["revoked_at_ms"],
+        json!(1_793_620_000_000u64)
+    );
 }
+
+/// 2^53 − 1.
+const MAX_SAFE: u64 = 9_007_199_254_740_991;
 
 #[test]
 fn relay_calls_round_trip_and_refuse_what_the_readers_refuse() {
@@ -727,7 +826,7 @@ fn the_three_refusals_and_a_stale_association_refused_without_disclosure() {
     let ledger = ledger
         .record(
             s4,
-            1_793_620_903_000,
+            Some(1_793_620_903_000),
             vec!["host-b".into()],
             1_793_620_940_000,
         )
@@ -1249,4 +1348,185 @@ fn matching_through_the_bindings() {
     ] {
         assert_eq!(code(relay_control_sync_answers(c, r).unwrap_err()), want);
     }
+}
+
+// ------------------------------------------- the replacement feed's snapshot
+
+/// Log L, then a chain of membership-log labels or of the control vectors'
+/// own entries.
+fn log_after(chain: &[String]) -> Arc<atem_client_ffi::log::MembershipLog> {
+    let v = Vectors::load();
+    let own = load("r9-vectors-host-work-control")["entries"].clone();
+    let wires = |labels: &[&str]| -> Vec<String> {
+        labels
+            .iter()
+            .map(|l| {
+                own.as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["label"] == *l)
+                    .map_or_else(|| v.wire(l).to_string(), |e| e["entry"].to_string())
+            })
+            .collect()
+    };
+    let now = atem_client_ffi::types::HostClock {
+        wall_ms: 1_793_264_001_000,
+        mono_ms: 1_000,
+        boot_id: "boot-1".into(),
+    };
+    let log = atem_client_ffi::log::MembershipLog::verify(
+        ACCOUNT.into(),
+        genesis_hash().to_hex(),
+        wires(&["E1", "E2", "E3", "E4", "E5", "E6"]),
+        now.clone(),
+    )
+    .unwrap();
+    let chain: Vec<&str> = chain.iter().map(String::as_str).collect();
+    assert_eq!(log.extend(wires(&chain), now).unwrap().stop, None);
+    log
+}
+
+/// The checker's answer as the vectors write it.
+fn consistency_json(answer: &ControlSnapshotConsistency) -> Value {
+    match answer {
+        ControlSnapshotConsistency::Consistent => json!({"consistent": true}),
+        ControlSnapshotConsistency::Inconsistent {
+            index,
+            code,
+            principal,
+            record_id,
+            reason,
+            effect,
+            revoke_seq,
+        } => {
+            let mut v = json!({"consistent": false, "index": index, "code": code,
+                "principal": principal});
+            if let Some(id) = record_id {
+                v["record_id"] = json!(id);
+            }
+            if let Some(r) = reason {
+                v["reason"] = json!(r);
+            }
+            if let Some(e) = effect {
+                v["effect"] = json!(e);
+            }
+            if let Some(seq) = revoke_seq {
+                v["revoke_seq"] = json!(seq);
+            }
+            v
+        }
+    }
+}
+
+/// One case of the control vectors' `snapshots`, its inputs as the export
+/// takes them.
+struct SnapshotArgs {
+    log: Arc<atem_client_ffi::log::MembershipLog>,
+    origin: String,
+    candidate: String,
+    retained: Vec<String>,
+    snapshot: Vec<String>,
+    marks: Vec<ControlSnapshotMark>,
+    covered: Vec<String>,
+    provisioned: Vec<String>,
+}
+
+impl SnapshotArgs {
+    fn of(case: &Value) -> Self {
+        let records = records();
+        let strs =
+            |key: &str| -> Vec<String> { case[key].as_array().unwrap().iter().map(s).collect() };
+        let wires = |key: &str| -> Vec<String> {
+            strs(key).iter().map(|l| records[l].to_string()).collect()
+        };
+        SnapshotArgs {
+            log: log_after(&strs("chain")),
+            origin: s(&case["origin"]),
+            candidate: s(&case["candidate_feed_id"]),
+            retained: wires("retained"),
+            snapshot: wires("snapshot"),
+            marks: case["marks"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(p, m)| ControlSnapshotMark {
+                    principal: p.clone(),
+                    mark_ms: m.as_u64().unwrap(),
+                })
+                .collect(),
+            covered: strs("covered"),
+            provisioned: strs("provisioned"),
+        }
+    }
+
+    fn check(self) -> Result<ControlSnapshotConsistency, AtemError> {
+        check_control_snapshot_consistency(
+            self.log,
+            self.origin,
+            self.candidate,
+            self.retained,
+            self.snapshot,
+            self.marks,
+            self.covered,
+            self.provisioned,
+        )
+    }
+}
+
+/// Every case of the snapshot checker (Astation #114, items 2 and 6)
+/// through the export beside the ledger gives the vector's answer; input
+/// outside its grammar is `Invalid`: a record its parse refuses (its
+/// code), and, `malformed`, an origin not in its exact form, a candidate
+/// feed that isn't a UUID v4, a mark, covered or provisioned principal
+/// that isn't a service's, a principal marked, covered or provisioned
+/// twice. Every code among the answers, `coverage_dropped` included.
+#[test]
+fn every_snapshot_case_through_the_binding() {
+    let control = load("r9-vectors-host-work-control");
+    let cases = control["snapshots"].as_array().unwrap();
+    assert!(cases.len() >= 8);
+    let mut codes = std::collections::BTreeSet::new();
+    for case in cases {
+        let got = SnapshotArgs::of(case).check().unwrap();
+        assert_eq!(consistency_json(&got), case["expect"], "{}", case["label"]);
+        if let ControlSnapshotConsistency::Inconsistent { code, .. } = got {
+            codes.insert(code);
+        }
+    }
+    assert!(codes.contains("coverage_dropped"), "{codes:?}");
+
+    let n1 = cases
+        .iter()
+        .find(|c| c["label"] == "N1_retained_native_revoke")
+        .unwrap();
+    let refused = |edit: &dyn Fn(&mut SnapshotArgs), want: &str| {
+        let mut args = SnapshotArgs::of(n1);
+        edit(&mut args);
+        assert_eq!(code(args.check().unwrap_err()), want);
+    };
+    let unknown_field = records()["P4_unknown_field"].to_string();
+    refused(&|a| a.snapshot.push(unknown_field.clone()), "unknown_field");
+    refused(&|a| a.retained.push("{".into()), "not_strict_json");
+    refused(&|a| a.origin.push('/'), "malformed");
+    refused(&|a| a.candidate = a.candidate.to_uppercase(), "malformed");
+    refused(&|a| a.covered.push("host:host-a".into()), "malformed");
+    refused(&|a| a.covered.push(a.covered[0].clone()), "malformed");
+    refused(&|a| a.provisioned.push("host:host-a".into()), "malformed");
+    refused(
+        &|a| {
+            a.provisioned
+                .extend(["service:svc-discord".into(), "service:svc-discord".into()])
+        },
+        "malformed",
+    );
+    refused(
+        &|a| {
+            a.marks.push(ControlSnapshotMark {
+                principal: "member:dev-mac".into(),
+                mark_ms: 1,
+            })
+        },
+        "malformed",
+    );
+    refused(&|a| a.marks.push(a.marks[0].clone()), "malformed");
 }

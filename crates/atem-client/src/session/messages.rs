@@ -33,8 +33,18 @@ pub enum Destination {
     /// Expanded once by the receiving host and persisted before acceptance.
     /// Only the runtime's own `local` sender (stage 1) and a host sender's
     /// envelope (delegated host work II.4.2) carry it: a channel sender's
-    /// Message with one is invalid ([`Message::valid`]).
-    Select { selectors: Vec<String>, budget: u32 },
+    /// Message with one is invalid ([`Message::valid`]). `launch`
+    /// (host-work-v1 §11.5, "`select` from host senders"): the send asked
+    /// to start an agent (`--launch`); written only as `true` (omitted when
+    /// false: one encoding per meaning), and valid only beside a selector of
+    /// the recipient naming its own host and a route,
+    /// `atem:<atem_id>/<route_id>`.
+    Select {
+        selectors: Vec<String>,
+        budget: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        launch: bool,
+    },
     /// Store context for an approved project route without submitting input.
     Project {
         route_id: String,
@@ -224,8 +234,13 @@ impl Message {
                         is_opaque_id(id) && revision > 0 && revision <= MAX_SAFE_INTEGER
                     })
                     && match &r.destination {
-                        Destination::Select { selectors, budget } => {
+                        Destination::Select {
+                            selectors,
+                            budget,
+                            launch,
+                        } => {
                             super::select::valid_selectors(selectors, *budget)
+                                && (!launch || names_a_route_of(selectors, &r.host))
                         }
                         Destination::Agent { target, .. } => {
                             r.host.contains(target)
@@ -292,11 +307,26 @@ impl Message {
     }
 }
 
+/// Whether a selector of `selectors` names `host` and a route there,
+/// `atem:<atem_id>/<route_id>` with its `atem_id` the host's: what a
+/// `select`'s `launch` needs (host-work-v1 §11.5).
+fn names_a_route_of(selectors: &[String], host: &HostTarget) -> bool {
+    selectors.iter().any(|s| {
+        matches!(s.parse(), Ok(super::select::Selector::Instance {
+            atem_id,
+            route_id: Some(_),
+        }) if atem_id == host.atem_device_id)
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Delivery {
-    /// Durable inbox acceptance; does not mean read or task completion.
-    Stored,
+    /// Durable inbox acceptance; does not mean read or task completion. A
+    /// struct variant with no fields, as [`Delivery::NoMatch`], so its
+    /// reader refuses any field beside `state` (an internally tagged unit
+    /// variant would take them).
+    Stored {},
     /// No input was queued for this recipient.
     Refused { code: String },
     /// Progress is the ordinary task receipt, independently per recipient.
@@ -359,7 +389,9 @@ impl WorkProgress {
         is_uuid_v4(&self.task_id) && self.valid_progress()
     }
 
-    /// Everything but the task id's form.
+    /// Everything but the task id's form. A `result` reference names only
+    /// the task's own reply (`result:<result_id>`: a task its host sender
+    /// completed with the reply named, host-work-v1 §11.5).
     fn valid_progress(&self) -> bool {
         is_uuid_v4(&self.receipt_id)
             && self.detail.len() <= 1024
@@ -368,6 +400,8 @@ impl WorkProgress {
                     && r.version > 0
                     && r.version <= MAX_SAFE_INTEGER
                     && is_digest(&r.digest)
+                    && (r.kind != ContextKind::Result
+                        || r.id == format!("result:{}", host_work::result_id(&self.task_id)))
             })
             && (self.state == WorkState::Completed) == self.result.is_some()
     }
@@ -417,7 +451,7 @@ fn receipts_valid(recipients: &[RecipientReceipt], status: bool) -> bool {
             is_uuid_v4(&r.recipient_id)
                 && ids.insert(&r.recipient_id)
                 && match &r.delivery {
-                    Delivery::Stored => true,
+                    Delivery::Stored {} => true,
                     Delivery::Refused { code } => {
                         matches!(code.as_str(), "forbidden" | "stale_target")
                     }
@@ -598,6 +632,7 @@ mod tests {
         let select = Destination::Select {
             selectors: vec!["tag:a".into()],
             budget: 1,
+            launch: false,
         };
         for sender in ["member:phone", "service:svc-bot"] {
             let mut alone = message();
@@ -638,6 +673,7 @@ mod tests {
         m.recipients[0].destination = Destination::Select {
             selectors: vec!["project:astation+tag:auth".into(), "atem:backend/r".into()],
             budget: 32,
+            launch: false,
         };
         let mut local = m.clone();
         local.sender = "local".into();
@@ -655,6 +691,41 @@ mod tests {
         host.recipients.push(over);
         assert!(!local.valid_local());
         assert!(!host.valid_from_host("host-a"));
+    }
+
+    /// `select`'s `launch` (host-work-v1 §11.5, "`select` from host
+    /// senders"): present only as `true`, and only beside a selector of the
+    /// recipient that names its own host and a route
+    /// (`atem:<atem_id>/<route_id>`); otherwise the Message is invalid.
+    #[test]
+    fn select_launch_needs_a_selector_naming_the_recipients_host_and_a_route() {
+        let mut m = message();
+        m.sender = "host:host-a".into();
+        let select = |selectors: &[&str], launch: bool| Destination::Select {
+            selectors: selectors.iter().map(|s| s.to_string()).collect(),
+            budget: 4,
+            launch,
+        };
+        for (selectors, ok) in [
+            (&["tag:a", "atem:backend/auth"][..], true),
+            (&["atem:backend"][..], false),
+            (&["atem:other/auth"][..], false),
+            (&["project:astation+tag:auth"][..], false),
+        ] {
+            m.recipients[0].destination = select(selectors, true);
+            assert_eq!(m.valid_from_host("host-a"), ok, "{selectors:?}");
+            m.recipients[0].destination = select(selectors, false);
+            assert!(m.valid_from_host("host-a"), "{selectors:?}");
+        }
+        // One encoding per meaning: omitted when false, `true` otherwise.
+        let plain = serde_json::to_value(select(&["atem:backend/auth"], false)).unwrap();
+        assert!(plain.get("launch").is_none(), "{plain}");
+        let launch = serde_json::to_value(select(&["atem:backend/auth"], true)).unwrap();
+        assert_eq!(launch["launch"], serde_json::json!(true));
+        assert_eq!(
+            serde_json::from_value::<Destination>(launch).unwrap(),
+            select(&["atem:backend/auth"], true)
+        );
     }
 
     /// An agent recipient of `host` for the host-sender tests.
@@ -805,11 +876,13 @@ mod tests {
         select.recipients[0].destination = Destination::Select {
             selectors: vec!["tag:a".into()],
             budget: 33,
+            launch: false,
         };
         assert!(!select.valid_from_host("host-a"));
         select.recipients[0].destination = Destination::Select {
             selectors: vec!["tag:a".into()],
             budget: 32,
+            launch: false,
         };
         assert!(
             !select.valid_from_host("host-a"),
@@ -829,6 +902,7 @@ mod tests {
         m.recipients[0].destination = Destination::Select {
             selectors: vec!["tag:a".into()],
             budget: 20,
+            launch: false,
         };
         let mut other = m.recipients[0].clone();
         other.recipient_id = new_id();
@@ -836,6 +910,7 @@ mod tests {
         other.destination = Destination::Select {
             selectors: vec!["tag:b".into()],
             budget: 13,
+            launch: false,
         };
         m.recipients.push(other);
         assert!(!m.valid_local());
@@ -849,7 +924,11 @@ mod tests {
             (vec!["tag:a".into(); 17], 1),
             (vec!["tag:a".into()], 0),
         ] {
-            m.recipients[0].destination = Destination::Select { selectors, budget };
+            m.recipients[0].destination = Destination::Select {
+                selectors,
+                budget,
+                launch: false,
+            };
             assert!(!m.valid_local());
         }
     }
@@ -931,7 +1010,7 @@ mod tests {
                     .filter(|r| &r.host == req.host())
                     .map(|r| RecipientReceipt {
                         recipient_id: r.recipient_id.clone(),
-                        delivery: Delivery::Stored,
+                        delivery: Delivery::Stored {},
                     })
                     .collect(),
             };
@@ -1152,7 +1231,7 @@ mod tests {
         }
         let stored = RecipientReceipt {
             recipient_id: new_id(),
-            delivery: Delivery::Stored,
+            delivery: Delivery::Stored {},
         };
         assert!(status_recipients_valid(&[stored.clone(), two.clone()]));
         assert!(recipients_valid(std::slice::from_ref(&stored)));
@@ -1201,6 +1280,48 @@ mod tests {
                 "{extra}"
             );
         }
+    }
+
+    #[test]
+    fn a_stored_delivery_is_exactly_its_state() {
+        // A channel receipt is read strictly: `stored` has no field beside
+        // `state`, as `no_match` hasn't.
+        let stored = serde_json::json!({"state": "stored"});
+        assert_eq!(
+            serde_json::from_value::<Delivery>(stored.clone()).unwrap(),
+            Delivery::Stored {}
+        );
+        assert_eq!(serde_json::to_value(Delivery::Stored {}).unwrap(), stored);
+        for extra in [
+            serde_json::json!({"state": "stored", "extra": 1}),
+            serde_json::json!({"state": "stored", "code": "forbidden"}),
+            serde_json::json!({"state": "stored", "tasks": []}),
+            serde_json::json!({"state": "stored", "work": null}),
+        ] {
+            assert!(
+                serde_json::from_value::<Delivery>(extra.clone()).is_err(),
+                "{extra}"
+            );
+        }
+        // Through the channel's reader: a `message` result whose receipt
+        // stores a recipient with an extra field is no host-work result.
+        let recipient = new_id();
+        let result = |delivery: serde_json::Value| {
+            serde_json::json!({
+                "v": 1, "op": "host_work_result", "id": new_id(), "re": new_id(),
+                "host": {"account_id": "acct-test-1", "atem_device_id": "host-b",
+                    "host_trust_gen": 1},
+                "attachment_gen": new_id(), "channel_id": "channel-1",
+                "result": {"kind": "message", "message": {
+                    "message_id": new_id(), "digest": host_work::digest(b"message"),
+                    "sender": "member:phone",
+                    "recipients": [{"recipient_id": recipient, "delivery": delivery}],
+                }},
+            })
+        };
+        assert!(host_work::Response::from_data(&result(stored)).is_ok());
+        let extra = serde_json::json!({"state": "stored", "extra": 1});
+        assert!(host_work::Response::from_data(&result(extra)).is_err());
     }
 
     #[test]

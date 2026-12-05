@@ -1,10 +1,10 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
-// framing-size-v1.json) and the host-work result_id vectors
-// (fixtures/host-work/requests-v1.json) run through the Swift binding, the
-// same checks as the Kotlin (bindings/kotlin/Conformance.kt) and WASM
-// (bindings/js/conformance.mjs) runs. ATEM_FIXTURES names the fixtures
-// directory.
+// framing-size-v1.json) and the host-work request, result_id, answers and
+// reply result vectors (fixtures/host-work/requests-v1.json) run through the
+// Swift binding, the same checks as the Kotlin
+// (bindings/kotlin/Conformance.kt) and WASM (bindings/js/conformance.mjs)
+// runs. ATEM_FIXTURES names the fixtures directory.
 import CryptoKit
 import Foundation
 import XCTest
@@ -104,6 +104,26 @@ private func canon(_ v: Any) -> String {
     String(data: try! JSONSerialization.data(withJSONObject: v, options: [.fragmentsAllowed, .sortedKeys]), encoding: .utf8)!
 }
 
+// P-256's order n and n / 2, big-endian.
+private let p256N: [UInt8] = [0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51]
+private let p256HalfN: [UInt8] = [0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8]
+
+// A P-256 r‖s with S low (n − s when s > n / 2), as a report carries it.
+private func lowS(_ sig: Data) -> Data {
+    let r = [UInt8](sig.prefix(32))
+    let s = [UInt8](sig.suffix(32))
+    if !p256HalfN.lexicographicallyPrecedes(s) { return sig }
+    var out = [UInt8](repeating: 0, count: 32)
+    var borrow = 0
+    for i in stride(from: 31, through: 0, by: -1) {
+        var d = Int(p256N[i]) - Int(s[i]) - borrow
+        borrow = d < 0 ? 1 : 0
+        if d < 0 { d += 256 }
+        out[i] = UInt8(d)
+    }
+    return Data(r + out)
+}
+
 private struct Failure: Error, CustomStringConvertible {
     let description: String
 }
@@ -194,6 +214,7 @@ func codeOf(_ e: AtemError) -> (String, String?) {
     case let .Publish(code, detail): return (code, detail)
     case let .Push(code, detail): return (code, detail)
     case let .Stored(code, detail): return (code, detail)
+    case let .Report(code, detail): return (code, detail)
     case let .State(detail): return ("state", detail)
     }
 }
@@ -671,8 +692,9 @@ final class ConformanceTests: XCTestCase {
                 || (s(body["action"]) == "host_sender_revoke" && !(body["interrupt_running"] is Bool))
                 || reason == "unknown_field" || reason == "array_not_canonical"
         }
-        check("device-list actions: the builders reproduce the vectors; check_change advises on a redundant revoke or readmit and a reused key") {
+        check("device-list actions: the builders reproduce the vectors; check_change advises on a redundant revoke or readmit and a reused key; change_advisories on an early second rotation") {
             var built = 0
+            var advised = 0
             for v in delegated.filter({ fiveActions.contains(s(o(o($0["entry"])["body"])["action"])) }) {
                 let label = s(v["label"])
                 let body = o(o(v["entry"])["body"])
@@ -692,8 +714,24 @@ final class ConformanceTests: XCTestCase {
                 if (v["reason"] as? String) == "not_revoked" { want = .notRevoked }
                 if (v["reason"] as? String) == "enc_key_reused" { want = .encKeyReused }
                 try eq(try log.checkChange(actionJson: action, nowMs: signedAt), want, "\(label) check_change")
+                // change_advisories: check_change's refusal, else
+                // previous_key_window for a host_enc_key of a host whose
+                // previous key isn't retired and was replaced by an entry
+                // signed less than 24 h before.
+                var window: [ChangeAdvisoryInfo] = []
+                if s(body["action"]) == "host_enc_key", want == nil, let hostId = body["host_id"] as? String,
+                   let p = log.hostEncKey(hostId: hostId)?.previous, !p.retired {
+                    let labels = a(mlog["log"]).map { s(o($0)["label"]) } + a(v["chain"]).map(s)
+                    let replacedAt = u(labels.map { o(o(byLabel[$0]!["entry"])["body"]) }.first { u($0["seq"]) == p.replacedAtSeq }!["signed_at"])
+                    if signedAt < replacedAt + 86_400_000 {
+                        window = [.previousKeyWindow(hostId: hostId, previousEncKid: p.key.encKid, replacedAtSeq: p.replacedAtSeq, replacedSignedAt: replacedAt)]
+                    }
+                }
+                try eq(try log.changeAdvisories(actionJson: action, nowMs: signedAt), ChangeReviewInfo(refusal: want, advisories: window), "\(label) change_advisories")
+                advised += window.count
             }
             if built < 38 { throw Failure(description: "\(built) built") }
+            if advised < 1 { throw Failure(description: "\(advised) advised") }
         }
         check("device-list actions: shapes the verifier refuses by itself") {
             let two = ["host-a", "host-b"]
@@ -765,6 +803,612 @@ final class ConformanceTests: XCTestCase {
                 throw Failure(description: "\(x) isn't listed")
             }
         }
+        // The signing gate's requirement of each unsigned body (session-v1
+        // R9.2 "How the signing gate uses it"; Atem's proposal, for
+        // Astation's agreement): r9-vectors-required-verifier's requirement,
+        // or its refusal as Membership(membership_invalid, the case's reason).
+        let requirementFile = try load("r9-vectors-required-verifier")
+        let requirements = a(requirementFile["cases"]).map(o)
+        check("required verifier: the cases") { try eq(requirements.count, 56) }
+        for value in requirements {
+            check("required verifier: " + s(value["label"])) {
+                let body = s(value["body_json"])
+                if value["reject"] as? Bool == true {
+                    do {
+                        _ = try membershipRequiredVersion(bodyJson: body)
+                        throw Failure(description: "invalid body accepted")
+                    } catch let e as AtemError {
+                        guard case let .Membership(code, detail, index) = e else {
+                            throw Failure(description: "expected Membership, got \(e)")
+                        }
+                        try eq(code, "membership_invalid", "code")
+                        try eq(detail, s(value["reason"]), "reason")
+                        try eq(index == nil, true, "index")
+                    }
+                } else {
+                    let actual = try membershipRequiredVersion(bodyJson: body)
+                    if let expected = value["requirement"] as? [String: Any] {
+                        try eq(actual, VerifierRequirement(action: s(expected["action"]),
+                            minimumVersion: UInt32(u(expected["minimum_version"]))))
+                    } else { try eq(actual, nil as VerifierRequirement?) }
+                }
+            }
+        }
+        // A member's verifier report (session-v1 R9.2 "How a verifier
+        // reports itself"; agreed for implementation on Astation #101): each
+        // challenge read or refused; each report verified, or refused as
+        // Report(code); each builder case as a VerifierReportRequest (its
+        // body but the process, which is this core's); the immutable
+        // request's finishes, signed here with CryptoKit (another body,
+        // another member: refused); and the synchronous signer through the
+        // app's provider.
+        let vrep = try load("r9-vectors-verifier-report")
+        func vrepLog(_ c: [String: Any]) throws -> MembershipLog {
+            let at = HostClock(wallMs: u(c["now_ms"]), monoMs: 1000, bootId: "boot-1")
+            let entries = a(vrep["entries"]).map(o)
+            let chain = a(c["chain"]).map { label in js(entries.first { s($0["label"]) == s(label) }!["entry"]!) }
+            let log = try MembershipLog.verify(accountId: account, genesisHash: genesis, entries: l + chain, now: at)
+            if let freeze = c["freeze"] { _ = try log.extend(entries: [entry(s(freeze))], now: at) }
+            return log
+        }
+        func reportError(_ code: String, _ f: () throws -> Void) throws {
+            do {
+                try f()
+            } catch let e as AtemError {
+                guard case let .Report(got, _) = e else { throw Failure(description: "expected Report(\(code)), got \(e)") }
+                try eq(got, code, "code")
+                return
+            }
+            throw Failure(description: "expected Report(\(code)), nothing thrown")
+        }
+        func vrepOut(_ v: VerifiedReport) -> [String: Any] {
+            [
+                "signer": v.signer, "kind": v.kind == .native ? "native" : "service", "slot": v.slot,
+                "process": v.process, "connection": v.connection,
+                "head": ["seq": v.head.seq, "hash": v.head.hash] as [String: Any],
+                "at_head": v.atHead,
+                "inventory": ["version": v.inventory.version, "actions": v.inventory.actions] as [String: Any],
+                "expires_at": v.expiresAt,
+            ]
+        }
+        func vrepRequest(_ log: MembershipLog, _ c: [String: Any], _ challenge: [String: Any], _ slot: String, _ key: String) throws -> VerifierReportRequest {
+            try VerifierReportRequest(log: log, challengeJson: js(challenge), signer: s(c["signer"]), slot: slot,
+                origin: s(c["station"]), keyId: key, nowMs: u(c["now_ms"]))
+        }
+        check("verifier report: challenges") {
+            for c in a(vrep["challenges"]).map(o) {
+                guard let fields = c["fields"] as? [String: Any] else {
+                    try reportError(s(c["code"])) { _ = try parseVerifierReportChallenge(challengeJson: s(c["text"])) }
+                    continue
+                }
+                let r = try parseVerifierReportChallenge(challengeJson: s(c["text"]))
+                let got: [String: Any] = ["signer": r.signer, "slot": r.slot, "origin": r.origin, "connection": r.connection,
+                    "nonce": r.nonce, "issued_at": r.issuedAt, "expires_at": r.expiresAt]
+                try eq(canon(got), canon(fields), s(c["label"]))
+            }
+            func fresh(_ origin: String) throws -> VerifierReportChallenge {
+                try parseVerifierReportChallenge(challengeJson: try verifierReportChallenge(signer: "member:dev-phone",
+                    slot: "astation-ios", origin: origin, connection: 3, issuedAt: 1_793_264_000_000, expiresAt: 1_793_264_030_000))
+            }
+            let one = try fresh("https://Station-Dev.agora.build/")
+            let two = try fresh("https://station-dev.agora.build")
+            try eq(one.origin, "https://station-dev.agora.build", "the Station normalized")
+            try eq(one.nonce == two.nonce, false, "a fresh nonce each time")
+            try reportError("malformed") {
+                _ = try verifierReportChallenge(signer: "member:dev-phone", slot: "astation-ios", origin: "https://station-dev.agora.build",
+                    connection: 3, issuedAt: 1_793_264_000_000, expiresAt: 1_793_264_030_001)
+            }
+        }
+        check("verifier report: reports") {
+            for c in a(vrep["valid"]).map(o) + a(vrep["invalid"]).map(o) {
+                let verify = { try verifyVerifierReport(log: try vrepLog(c), reportJson: s(c["report"]),
+                    expectedChallengeJson: js(o(c["challenge"])), nowMs: u(c["now_ms"])) }
+                if let expect = c["expect"] as? [String: Any] {
+                    try eq(canon(vrepOut(try verify())), canon(expect), s(c["label"]))
+                } else {
+                    try reportError(s(c["code"])) { _ = try verify() }
+                }
+            }
+            // Among them: a native whose roles changed, a recovery still
+            // waiting, and a high-S P-256 signature.
+            var byCase: [String: [String: Any]] = [:]
+            for c in a(vrep["valid"]).map(o) + a(vrep["invalid"]).map(o) { byCase[s(c["label"])] = c }
+            try eq(o(byCase["native_after_set_roles"]!["expect"])["at_head"] as? Bool, false, "native_after_set_roles")
+            try eq(s(byCase["pending_recovery_subject"]!["code"]), "unknown_signer", "pending_recovery_subject")
+            try eq(s(byCase["high_s_signature"]!["code"]), "bad_signature", "high_s_signature")
+        }
+        check("verifier report: the builder") {
+            for c in a(vrep["builder"]).map(o) + a(vrep["request"]).map(o) {
+                let build = { try vrepRequest(try vrepLog(c), c, o(c["challenge"]), s(c["slot"]), "key") }
+                guard let want = c["body_but_process"] as? [String: Any] else {
+                    try reportError(s(c["code"])) { _ = try build() }
+                    continue
+                }
+                let text = try build().bodyJson()
+                var body = o(try JSONSerialization.jsonObject(with: Data(text.utf8)))
+                try eq(body.removeValue(forKey: "process") as? String, verifierReportProcess(), "\(s(c["label"])): this core's process")
+                try eq(canon(body), canon(want), s(c["label"]))
+            }
+        }
+        check("verifier report: the immutable request") {
+            #if canImport(CryptoKit)
+            let reporters = CryptoKitKeys()
+            for name in ["dev-phone", "dev-mac", "dev-desk", "svc-discord"] {
+                let k = key(name, "auth")
+                if s(k["alg"]) == "p256" { try reporters.addP256("\(name)/auth", secret: unhex(s(k["secret_hex"]))) }
+                else { try reporters.addEd25519("\(name)/auth", seed: unhex(s(k["secret_hex"]))) }
+            }
+            for c in a(vrep["request"]).map(o) {
+                let log = try vrepLog(c)
+                let keyId = s(c["key"])
+                let held = try vrepRequest(log, c, o(c["challenge"]), s(c["slot"]), keyId)
+                let body = held.bodyJson()
+                let sr = held.signRequest()
+                try eq(sr.purpose, .verifierReport, "purpose")
+                try eq(sr.freshConfirmation, false, "no confirmation")
+                try eq(sr.label, s(o(c["sign_request"])["label"]), "label")
+                try eq(sr.keyId, keyId, "key")
+                try eq(sr.bodyJson, body, "the held body shown")
+                try eq(hex(sr.input), hex(encodeFields(fields: [utf8(sr.label), utf8(body)])), "input")
+                for f in a(c["finishes"]).map(o) {
+                    var input = sr.input
+                    if let over = f["over"] as? [String: Any] {
+                        var other = o(c["challenge"])
+                        other["slot"] = s(over["slot"])
+                        input = try vrepRequest(log, c, other, s(over["slot"]), keyId).signRequest().input
+                    }
+                    let signer = s(f["signed_with"])
+                    let raw = try reporters.sign(request: SignRequest(keyId: signer, purpose: .verifierReport,
+                        freshConfirmation: false, label: sr.label, input: input, bodyJson: nil))
+                    let sig = try reporters.publicKey(keyId: signer).alg == .p256 ? lowS(raw) : raw
+                    if let code = f["code"] {
+                        try reportError(s(code)) { _ = try held.finish(signature: sig) }
+                    } else {
+                        try eq(try held.finish(signature: sig), "{\"body\":\(body),\"sig\":\"\(b64uString(sig))\"}", "\(s(c["label"])) \(s(f["label"]))")
+                    }
+                }
+                try eq(held.bodyJson(), body, "the held body never changes")
+            }
+            #endif
+        }
+        check("verifier report: the synchronous signer, through the app's provider") {
+            #if canImport(CryptoKit)
+            let c = o(a(vrep["request"])[0])
+            let log = try vrepLog(c)
+            let phone = CryptoKitKeys()
+            try phone.addP256("dev-phone/auth", secret: unhex(s(key("dev-phone", "auth")["secret_hex"])))
+            try phone.addP256("dev-mac/auth", secret: unhex(s(key("dev-mac", "auth")["secret_hex"])))
+            func sign(_ keyId: String) throws -> String {
+                try signVerifierReport(provider: phone, log: log, challengeJson: js(o(c["challenge"])), signer: s(c["signer"]),
+                    slot: s(c["slot"]), origin: s(c["station"]), keyId: keyId, nowMs: u(c["now_ms"]))
+            }
+            let v = try verifyVerifierReport(log: log, reportJson: try sign("dev-phone/auth"),
+                expectedChallengeJson: js(o(c["challenge"])), nowMs: u(c["now_ms"]))
+            try eq(v.process, verifierReportProcess(), "process")
+            try eq(phone.requests.count, 1, "one request")
+            try eq(phone.requests[0].purpose, .verifierReport, "purpose")
+            try eq(phone.requests[0].freshConfirmation, false, "no confirmation")
+            try reportError("bad_signature") { _ = try sign("dev-mac/auth") }
+            #endif
+        }
+        // A manager's signer report (host-work-v1 §11.1 "The signer
+        // report"; Astation #114 item 4): each challenge read or refused;
+        // each report verified with its exported records and roster (v2), or
+        // refused as Report(code); each builder case as a SignerReportRequest
+        // (its body but the process and the roster's hash, which are this
+        // core's: the hash recomputed here over the case's roster and this
+        // core's process); the immutable request's finishes, signed here with
+        // CryptoKit (another body, another member: refused); and the
+        // synchronous signer through the app's provider.
+        let srep = try load("r9-vectors-signer-report")
+        func srepLog(_ c: [String: Any]) throws -> MembershipLog {
+            let at = HostClock(wallMs: u(c["now_ms"]), monoMs: 1000, bootId: "boot-1")
+            let entries = a(srep["entries"]).map(o)
+            let chain = a(c["chain"]).map { label in js(entries.first { s($0["label"]) == s(label) }!["entry"]!) }
+            let log = try MembershipLog.verify(accountId: account, genesisHash: genesis, entries: l + chain, now: at)
+            if let freeze = c["freeze"] { _ = try log.extend(entries: [entry(s(freeze))], now: at) }
+            return log
+        }
+        func recoveryOut(_ r: SignerReportRecovery) -> [String: Any] {
+            ["generation": r.generation, "plan_id": r.planId, "candidate_feed_id": r.candidateFeedId,
+             "source_hash": r.sourceHash, "evidence_hash": r.evidenceHash]
+        }
+        func recoveryIn(_ r: [String: Any]) -> SignerReportRecovery {
+            SignerReportRecovery(generation: s(r["generation"]), planId: s(r["plan_id"]), candidateFeedId: s(r["candidate_feed_id"]),
+                sourceHash: s(r["source_hash"]), evidenceHash: s(r["evidence_hash"]))
+        }
+        // A builder case's journal: its roster the file's ids, then this
+        // core's own process when the case's own_process says so.
+        func journalIn(_ c: [String: Any]) -> SignerJournalView {
+            let j = o(c["journal"])
+            let own = (c["own_process"] as? Bool) == true ? [verifierReportProcess()] : []
+            return SignerJournalView(id: s(j["id"]), since: u(j["since"]), revision: u(j["revision"]),
+                records: a(j["records"]).map(s), drafts: a(j["drafts"]).map(s), processes: a(j["processes"]).map(s) + own)
+        }
+        // SHA-256(enc(["atem-signer-report-processes-v1", p1…pn])) over the
+        // raw ids sorted by bytes.
+        func processesHash(_ ids: [String]) -> String {
+            let raw = ids.map(b64u).sorted { $0.lexicographicallyPrecedes($1) }
+            return hex(Data(SHA256.hash(data: encodeFields(fields: [utf8("atem-signer-report-processes-v1")] + raw))))
+        }
+        func srepOut(_ v: VerifiedSignerReport) -> [String: Any] {
+            [
+                "signer": v.signer, "slot": v.slot, "process": v.process, "connection": v.connection,
+                "head": ["seq": v.head.seq, "hash": v.head.hash] as [String: Any],
+                "at_head": v.atHead,
+                "recovery": recoveryOut(v.recovery),
+                "journal": ["id": v.journal.id, "since": v.journal.since, "revision": v.journal.revision,
+                            "records": v.journal.records, "records_hash": v.journal.recordsHash,
+                            "drafts": v.journal.drafts, "drafts_hash": v.journal.draftsHash,
+                            "processes": v.journal.processes, "processes_hash": v.journal.processesHash] as [String: Any],
+                "records": v.records,
+                "processes": v.processes,
+            ]
+        }
+        func srepRequest(_ log: MembershipLog, _ c: [String: Any], _ challenge: [String: Any], _ slot: String, _ key: String) throws -> SignerReportRequest {
+            try SignerReportRequest(log: log, challengeJson: js(challenge), signer: s(c["signer"]), slot: slot,
+                origin: s(c["station"]), journal: journalIn(c), keyId: key, nowMs: u(c["now_ms"]))
+        }
+        check("signer report: challenges") {
+            for c in a(srep["challenges"]).map(o) {
+                guard let fields = c["fields"] as? [String: Any] else {
+                    try reportError(s(c["code"])) { _ = try parseSignerReportChallenge(challengeJson: s(c["text"])) }
+                    continue
+                }
+                let r = try parseSignerReportChallenge(challengeJson: s(c["text"]))
+                let got: [String: Any] = ["signer": r.signer, "slot": r.slot, "origin": r.origin, "connection": r.connection,
+                    "nonce": r.nonce, "issued_at": r.issuedAt, "expires_at": r.expiresAt, "recovery": recoveryOut(r.recovery)]
+                try eq(canon(got), canon(fields), s(c["label"]))
+            }
+            let recovery = recoveryIn(o(o(o(a(srep["challenges"])[0])["fields"])["recovery"]))
+            func fresh(_ origin: String) throws -> SignerReportChallenge {
+                try parseSignerReportChallenge(challengeJson: try signerReportChallenge(signer: "member:dev-phone",
+                    slot: "astation-ios", origin: origin, connection: 3, issuedAt: 1_793_264_000_000, expiresAt: 1_793_264_030_000,
+                    recovery: recovery))
+            }
+            let one = try fresh("https://Station-Dev.agora.build/")
+            let two = try fresh("https://station-dev.agora.build")
+            try eq(one.origin, "https://station-dev.agora.build", "the Station normalized")
+            try eq(one.recovery == recovery, true, "the recovery echoed")
+            try eq(one.nonce == two.nonce, false, "a fresh nonce each time")
+            var leadingZero = recovery
+            leadingZero.generation = "07"
+            try reportError("malformed") {
+                _ = try signerReportChallenge(signer: "member:dev-phone", slot: "astation-ios", origin: "https://station-dev.agora.build",
+                    connection: 3, issuedAt: 1_793_264_000_000, expiresAt: 1_793_264_030_000, recovery: leadingZero)
+            }
+            try reportError("malformed") {
+                _ = try signerReportChallenge(signer: "service:svc-discord", slot: "astation-ios", origin: "https://station-dev.agora.build",
+                    connection: 3, issuedAt: 1_793_264_000_000, expiresAt: 1_793_264_030_000, recovery: recovery)
+            }
+        }
+        check("signer report: reports") {
+            for c in a(srep["valid"]).map(o) + a(srep["invalid"]).map(o) {
+                let verify = { try verifySignerReport(log: try srepLog(c), reportJson: s(c["report"]),
+                    expectedChallengeJson: js(o(c["challenge"])), exportedRecordsJson: a(c["exported"]).map(s),
+                    exportedProcesses: a(c["exported_processes"]).map(s), nowMs: u(c["now_ms"])) }
+                if let expect = c["expect"] as? [String: Any] {
+                    try eq(canon(srepOut(try verify())), canon(expect), s(c["label"]))
+                } else {
+                    try reportError(s(c["code"])) { _ = try verify() }
+                }
+            }
+            // Among them: a body in signing with no saved signature, a
+            // native that never held manage, and a high-S P-256 signature.
+            var byCase: [String: [String: Any]] = [:]
+            for c in a(srep["valid"]).map(o) + a(srep["invalid"]).map(o) { byCase[s(c["label"])] = c }
+            try eq(s(byCase["records_possibly_signed"]!["code"]), "records_mismatch", "records_possibly_signed")
+            try eq(s(byCase["not_a_manager"]!["code"]), "not_a_manager", "not_a_manager")
+            try eq(s(byCase["high_s_signature"]!["code"]), "bad_signature", "high_s_signature")
+            try eq(s(byCase["processes_own_absent"]!["code"]), "processes_mismatch", "processes_own_absent")
+            try eq(s(byCase["v1_report"]!["code"]), "malformed", "v1_report")
+        }
+        check("signer report: the builder") {
+            for c in a(srep["builder"]).map(o) + a(srep["request"]).map(o) {
+                let build = { try srepRequest(try srepLog(c), c, o(c["challenge"]), s(c["slot"]), "key") }
+                guard let want = c["body_but_process"] as? [String: Any] else {
+                    try reportError(s(c["code"])) { _ = try build() }
+                    continue
+                }
+                let text = try build().bodyJson()
+                var body = o(try JSONSerialization.jsonObject(with: Data(text.utf8)))
+                try eq(body.removeValue(forKey: "process") as? String, verifierReportProcess(), "\(s(c["label"])): this core's process")
+                var journal = o(body["journal"])
+                try eq(journal.removeValue(forKey: "processes_hash") as? String, processesHash(journalIn(c).processes),
+                    "\(s(c["label"])): the roster's hash")
+                body["journal"] = journal
+                try eq(canon(body), canon(want), s(c["label"]))
+            }
+        }
+        check("signer report: the plan predicate") {
+            // signerReportPlanRecord: .inPlan or .notInPlan(reason:), or
+            // Report(code); every reason among them.
+            var reasons = Set<String>()
+            for c in a(srep["plan_predicate"]).map(o) {
+                let judge = { try signerReportPlanRecord(log: try srepLog(c), bodyJson: s(c["body"]),
+                    member: s(c["member"]), origin: s(c["origin"])) }
+                if let code = c["code"] {
+                    try reportError(s(code)) { _ = try judge() }
+                    continue
+                }
+                let inPlan = (c["in_plan"] as? Bool) == true
+                let want: SignerPlanRecord = inPlan ? .inPlan : .notInPlan(reason: s(c["reason"]))
+                try eq(try judge() == want, true, s(c["label"]))
+                if !inPlan { reasons.insert(s(c["reason"])) }
+            }
+            try eq(reasons.sorted(), ["another_account", "another_genesis", "another_origin", "another_signer"], "every reason")
+        }
+        check("signer report: the immutable request") {
+            #if canImport(CryptoKit)
+            let reporters = CryptoKitKeys()
+            for name in ["dev-phone", "dev-mac", "dev-desk"] {
+                let k = key(name, "auth")
+                if s(k["alg"]) == "p256" { try reporters.addP256("\(name)/auth", secret: unhex(s(k["secret_hex"]))) }
+                else { try reporters.addEd25519("\(name)/auth", seed: unhex(s(k["secret_hex"]))) }
+            }
+            for c in a(srep["request"]).map(o) {
+                let log = try srepLog(c)
+                let keyId = s(c["key"])
+                let held = try srepRequest(log, c, o(c["challenge"]), s(c["slot"]), keyId)
+                let body = held.bodyJson()
+                let sr = held.signRequest()
+                try eq(sr.purpose, .signerReport, "purpose")
+                try eq(sr.freshConfirmation, true, "a fresh confirmation")
+                try eq(sr.label, s(o(c["sign_request"])["label"]), "label")
+                try eq(sr.keyId, keyId, "key")
+                try eq(sr.bodyJson, body, "the held body shown")
+                try eq(hex(sr.input), hex(encodeFields(fields: [utf8(sr.label), utf8(body)])), "input")
+                for f in a(c["finishes"]).map(o) {
+                    var input = sr.input
+                    if let over = f["over"] as? [String: Any] {
+                        var other = o(c["challenge"])
+                        other["slot"] = s(over["slot"])
+                        input = try srepRequest(log, c, other, s(over["slot"]), keyId).signRequest().input
+                    }
+                    let signer = s(f["signed_with"])
+                    let raw = try reporters.sign(request: SignRequest(keyId: signer, purpose: .signerReport,
+                        freshConfirmation: true, label: sr.label, input: input, bodyJson: nil))
+                    let sig = try reporters.publicKey(keyId: signer).alg == .p256 ? lowS(raw) : raw
+                    if let code = f["code"] {
+                        try reportError(s(code)) { _ = try held.finish(signature: sig) }
+                    } else {
+                        try eq(try held.finish(signature: sig), "{\"body\":\(body),\"sig\":\"\(b64uString(sig))\"}", "\(s(c["label"])) \(s(f["label"]))")
+                    }
+                }
+                try eq(held.bodyJson(), body, "the held body never changes")
+            }
+            #endif
+        }
+        check("signer report: the synchronous signer, through the app's provider") {
+            #if canImport(CryptoKit)
+            let c = o(a(srep["request"])[0])
+            let log = try srepLog(c)
+            let phone = CryptoKitKeys()
+            try phone.addP256("dev-phone/auth", secret: unhex(s(key("dev-phone", "auth")["secret_hex"])))
+            try phone.addP256("dev-mac/auth", secret: unhex(s(key("dev-mac", "auth")["secret_hex"])))
+            func sign(_ keyId: String) throws -> String {
+                try signSignerReport(provider: phone, log: log, challengeJson: js(o(c["challenge"])), signer: s(c["signer"]),
+                    slot: s(c["slot"]), origin: s(c["station"]), journal: journalIn(c), keyId: keyId, nowMs: u(c["now_ms"]))
+            }
+            let records = try ["phone_revoke", "phone_interrupt", "phone_host_interrupt"].map { label in
+                try canonicalJson(json: js(o(a(srep["records"]).map(o).first { s($0["label"]) == label }!["record"])))
+            }
+            let roster = journalIn(c).processes
+            let report = try sign("dev-phone/auth")
+            let v = try verifySignerReport(log: log, reportJson: report,
+                expectedChallengeJson: js(o(c["challenge"])), exportedRecordsJson: records, exportedProcesses: roster, nowMs: u(c["now_ms"]))
+            try eq(v.process, verifierReportProcess(), "process")
+            try eq(v.journal.records, 3, "records")
+            try eq(v.journal.processes, UInt64(roster.count), "processes")
+            try eq(v.processes.contains(verifierReportProcess()), true, "its own process in the verified roster")
+            try reportError("processes_mismatch") {
+                _ = try verifySignerReport(log: log, reportJson: report, expectedChallengeJson: js(o(c["challenge"])),
+                    exportedRecordsJson: records, exportedProcesses: [verifierReportProcess()], nowMs: u(c["now_ms"]))
+            }
+            try eq(phone.requests.count, 1, "one request")
+            try eq(phone.requests[0].purpose, .signerReport, "purpose")
+            try eq(phone.requests[0].freshConfirmation, true, "a fresh confirmation")
+            try reportError("bad_signature") { _ = try sign("dev-mac/auth") }
+            #endif
+        }
+        // A manager's Station binding proof (delegated host-work III.5 (b);
+        // Atem's answer on #120 comment 7207827118): Astation's three posted
+        // examples through the encoding exports (each challenge read, its
+        // digest, both signatures); each challenge read or refused, and a
+        // Station's fresh one; each proof verified, or refused as
+        // Report(code); each builder case as a StationBindingRequest (its
+        // body the challenge); the immutable request's finishes, signed here
+        // with CryptoKit (another body, another member: refused); and the
+        // synchronous signer through the app's provider.
+        let sbind = try load("r9-vectors-station-binding")
+        func sbindLog(_ c: [String: Any]) throws -> MembershipLog {
+            let at = HostClock(wallMs: u(c["now_ms"]), monoMs: 1000, bootId: "boot-1")
+            let entries = a(sbind["entries"]).map(o)
+            let chain = a(c["chain"]).map { label in js(entries.first { s($0["label"]) == s(label) }!["entry"]!) }
+            let log = try MembershipLog.verify(accountId: account, genesisHash: genesis, entries: l + chain, now: at)
+            if let freeze = c["freeze"] { _ = try log.extend(entries: [entry(s(freeze))], now: at) }
+            return log
+        }
+        func sbindAction(_ a: BindingAction) -> String {
+            switch a {
+            case .bind: return "bind"
+            case .transfer: return "transfer"
+            case .unbind: return "unbind"
+            }
+        }
+        func sbindExpected(_ e: ExpectedBinding) -> [String: Any] {
+            switch e {
+            case .neverBound: return ["state": "never_bound"]
+            case let .bound(bindingId, version, owner):
+                return ["state": "bound", "binding_id": bindingId, "version": version, "owner": owner]
+            case let .unbound(bindingId, version, owner):
+                return ["state": "unbound", "binding_id": bindingId, "version": version, "owner": owner]
+            case let .released(bindingId, version, owner):
+                return ["state": "released", "binding_id": bindingId, "version": version, "owner": owner]
+            }
+        }
+        func sbindChallenge(_ c: StationBindingChallenge) -> [String: Any] {
+            [
+                "type": "atem-station-binding", "v": 1, "action": sbindAction(c.action), "origin": c.origin,
+                "issuer": c.issuer, "subject": c.subject, "auth_time": c.authTime, "account_id": c.accountId,
+                "genesis_hash": c.genesisHash, "head": ["seq": c.head.seq, "hash": c.head.hash] as [String: Any],
+                "signer": c.signer, "expected_binding": sbindExpected(c.expectedBinding), "nonce": c.nonce,
+                "issued_at": c.issuedAt, "expires_at": c.expiresAt,
+            ]
+        }
+        func sbindOut(_ v: VerifiedStationBinding) -> [String: Any] {
+            [
+                "action": sbindAction(v.action), "signer": v.signer,
+                "head": ["seq": v.head.seq, "hash": v.head.hash] as [String: Any], "at_head": v.atHead,
+                "account_id": v.accountId, "genesis_hash": v.genesisHash, "issuer": v.issuer, "subject": v.subject,
+                "auth_time": v.authTime, "expected_binding": sbindExpected(v.expectedBinding), "nonce": v.nonce,
+                "expires_at": v.expiresAt,
+            ]
+        }
+        func sbindClaims(_ e: [String: Any]) -> AuthClaims {
+            AuthClaims(issuer: s(e["issuer"]), subject: s(e["subject"]), authTime: u(e["auth_time"]))
+        }
+        func sbindRequest(_ log: MembershipLog, _ c: [String: Any], _ challenge: [String: Any], _ key: String) throws -> StationBindingRequest {
+            try StationBindingRequest(log: log, challengeJson: js(challenge), signer: s(c["signer"]), origin: s(c["station"]),
+                expected: sbindClaims(o(c["expected"])), keyId: key, nowMs: u(c["now_ms"]))
+        }
+        check("station binding: Astation's examples") {
+            let external = o(sbind["external"])
+            for c in a(external["cases"]).map(o) {
+                let challenge = o(c["challenge"])
+                try eq(canon(sbindChallenge(try parseStationBindingChallenge(challengeJson: js(challenge)))), canon(challenge), s(challenge["action"]))
+                let body = utf8(try canonicalJson(json: js(challenge)))
+                let input = signingInput(label: .stationBinding, payload: body)
+                try eq(hex(Data(SHA256.hash(data: input))), s(c["signing_input_sha256"]), "digest")
+                for k in a(external["public_keys"]).map(o) {
+                    let alg = s(k["alg"])
+                    let pub = PublicKeyData(alg: alg == "ed25519" ? .ed25519 : .p256, raw: b64u(s(k["pub"])))
+                    let sig = b64u(s(c["\(alg)_sig"]))
+                    try verifySignature(key: pub, label: .stationBinding, payload: body, signature: sig)
+                    try throwsCode("bad_signature") { try verifySignature(key: pub, label: .signerReport, payload: body, signature: sig) }
+                }
+            }
+        }
+        check("station binding: challenges") {
+            for c in a(sbind["challenges"]).map(o) {
+                guard let fields = c["fields"] as? [String: Any] else {
+                    try reportError(s(c["code"])) { _ = try parseStationBindingChallenge(challengeJson: s(c["text"])) }
+                    continue
+                }
+                try eq(canon(sbindChallenge(try parseStationBindingChallenge(challengeJson: s(c["text"])))), canon(fields), s(c["label"]))
+            }
+            let g = o(o(a(sbind["valid"])[0])["challenge"])
+            let head = LogHead(seq: u(o(g["head"])["seq"]), hash: s(o(g["head"])["hash"]))
+            func fresh(_ origin: String, _ action: BindingAction, _ expected: ExpectedBinding, _ expiresAt: UInt64) throws -> String {
+                try stationBindingChallenge(action: action, origin: origin, claims: sbindClaims(g), accountId: s(g["account_id"]),
+                    genesisHash: s(g["genesis_hash"]), head: head, signer: s(g["signer"]), expectedBinding: expected,
+                    issuedAt: u(g["issued_at"]), expiresAt: expiresAt)
+            }
+            let expires = u(g["expires_at"])
+            let one = try fresh("https://Station-Dev.agora.build/", .bind, .neverBound, expires)
+            try eq(try canonicalJson(json: one), one, "canonical JSON")
+            let first = try parseStationBindingChallenge(challengeJson: one)
+            let second = try parseStationBindingChallenge(challengeJson: try fresh(s(g["origin"]), .bind, .neverBound, expires))
+            try eq(first.origin, "https://station-dev.agora.build", "the Station normalized")
+            try eq(first.nonce == second.nonce, false, "a fresh nonce each time")
+            var same = sbindChallenge(first)
+            same["nonce"] = g["nonce"]
+            try eq(canon(same), canon(g), "the vectors' bind but its nonce")
+            try reportError("malformed") { _ = try fresh(s(g["origin"]), .bind, .neverBound, expires + 1) }
+            try reportError("malformed") { _ = try fresh(s(g["origin"]), .transfer, .neverBound, expires) }
+            try reportError("malformed") {
+                _ = try fresh(s(g["origin"]), .unbind, .bound(bindingId: "bind-0001", version: 1, owner: "ab00000000000000000000000009"), expires)
+            }
+        }
+        check("station binding: proofs") {
+            for c in a(sbind["valid"]).map(o) + a(sbind["invalid"]).map(o) {
+                let verify = { try verifyStationBinding(log: try sbindLog(c), proofJson: s(c["proof"]),
+                    expectedChallengeJson: js(o(c["challenge"])), nowMs: u(c["now_ms"])) }
+                if let expect = c["expect"] as? [String: Any] {
+                    try eq(canon(sbindOut(try verify())), canon(expect), s(c["label"]))
+                } else {
+                    try reportError(s(c["code"])) { _ = try verify() }
+                }
+            }
+            var byCase: [String: [String: Any]] = [:]
+            for c in a(sbind["valid"]).map(o) + a(sbind["invalid"]).map(o) { byCase[s(c["label"])] = c }
+            try eq(s(byCase["demoted_manager"]!["code"]), "not_a_manager", "demoted_manager")
+            try eq(s(byCase["high_s_signature"]!["code"]), "bad_signature", "high_s_signature")
+            try eq(s(o(byCase["unbind_p256"]!["expect"])["action"]), "unbind", "unbind_p256")
+        }
+        check("station binding: the builder") {
+            for c in a(sbind["builder"]).map(o) + a(sbind["request"]).map(o) {
+                let build = { try sbindRequest(try sbindLog(c), c, o(c["challenge"]), "key") }
+                guard let want = c["body_json"] as? String else {
+                    try reportError(s(c["code"])) { _ = try build() }
+                    continue
+                }
+                let request = try build()
+                try eq(request.bodyJson(), want, s(c["label"]))
+                try eq(canon(sbindChallenge(request.challenge())), canon(o(c["challenge"])), "\(s(c["label"])): the challenge shown")
+            }
+        }
+        check("station binding: the immutable request") {
+            #if canImport(CryptoKit)
+            let managers = CryptoKitKeys()
+            for name in ["dev-phone", "dev-mac", "dev-desk"] {
+                let k = key(name, "auth")
+                if s(k["alg"]) == "p256" { try managers.addP256("\(name)/auth", secret: unhex(s(k["secret_hex"]))) }
+                else { try managers.addEd25519("\(name)/auth", seed: unhex(s(k["secret_hex"]))) }
+            }
+            for c in a(sbind["request"]).map(o) {
+                let log = try sbindLog(c)
+                let keyId = s(c["key"])
+                let held = try sbindRequest(log, c, o(c["challenge"]), keyId)
+                let body = held.bodyJson()
+                let sr = held.signRequest()
+                try eq(sr.purpose, .stationBinding, "purpose")
+                try eq(sr.freshConfirmation, true, "a fresh confirmation")
+                try eq(sr.label, s(o(c["sign_request"])["label"]), "label")
+                try eq(sr.keyId, keyId, "key")
+                try eq(sr.bodyJson, body, "the held body shown")
+                try eq(hex(sr.input), hex(encodeFields(fields: [utf8(sr.label), utf8(body)])), "input")
+                for f in a(c["finishes"]).map(o) {
+                    var input = sr.input
+                    if let over = f["over"] as? [String: Any] {
+                        var other = o(c["challenge"])
+                        other["nonce"] = s(over["nonce"])
+                        input = try sbindRequest(log, c, other, keyId).signRequest().input
+                    }
+                    let signer = s(f["signed_with"])
+                    let raw = try managers.sign(request: SignRequest(keyId: signer, purpose: .stationBinding,
+                        freshConfirmation: true, label: sr.label, input: input, bodyJson: nil))
+                    let sig = try managers.publicKey(keyId: signer).alg == .p256 ? lowS(raw) : raw
+                    if let code = f["code"] {
+                        try reportError(s(code)) { _ = try held.finish(signature: sig) }
+                    } else {
+                        try eq(try held.finish(signature: sig), "{\"body\":\(body),\"sig\":\"\(b64uString(sig))\"}", "\(s(c["label"])) \(s(f["label"]))")
+                    }
+                }
+                try eq(held.bodyJson(), body, "the held body never changes")
+            }
+            #endif
+        }
+        check("station binding: the synchronous signer, through the app's provider") {
+            #if canImport(CryptoKit)
+            let c = o(a(sbind["request"])[0])
+            let log = try sbindLog(c)
+            let phone = CryptoKitKeys()
+            try phone.addP256("dev-phone/auth", secret: unhex(s(key("dev-phone", "auth")["secret_hex"])))
+            try phone.addP256("dev-mac/auth", secret: unhex(s(key("dev-mac", "auth")["secret_hex"])))
+            func sign(_ keyId: String) throws -> String {
+                try signStationBinding(provider: phone, log: log, challengeJson: js(o(c["challenge"])), signer: s(c["signer"]),
+                    origin: s(c["station"]), expected: sbindClaims(o(c["expected"])), keyId: keyId, nowMs: u(c["now_ms"]))
+            }
+            let v = try verifyStationBinding(log: log, proofJson: try sign("dev-phone/auth"),
+                expectedChallengeJson: js(o(c["challenge"])), nowMs: u(c["now_ms"]))
+            try eq(v.atHead, true, "at the head")
+            try eq(phone.requests.count, 1, "one request")
+            try eq(phone.requests[0].purpose, .stationBinding, "purpose")
+            try eq(phone.requests[0].freshConfirmation, true, "a fresh confirmation")
+            try reportError("bad_signature") { _ = try sign("dev-mac/auth") }
+            #endif
+        }
         check("device-list actions: a manager signs each under a purpose that names it (R9.6 rule 4)") {
             #if canImport(CryptoKit)
             let mac = CryptoKitKeys()
@@ -819,6 +1463,10 @@ final class ConformanceTests: XCTestCase {
         // so a failed commit loses no effect); and a provider is asked under
         // the purpose the record's signer gives.
         let ctl = try load("r9-vectors-host-work-control")
+        // The entries the control vectors carry themselves (a second
+        // service's service_add, SO7), resolved by label in their chains as
+        // L's are.
+        for e in a(ctl["entries"]).map(o) { byLabel[s(e["label"])] = e }
         let ctlRecords = a(ctl["records"]).map(o)
         var ctlByLabel: [String: [String: Any]] = [:]
         for r in ctlRecords { ctlByLabel[s(r["label"])] = r }
@@ -859,7 +1507,14 @@ final class ConformanceTests: XCTestCase {
         }
         check("control records: every record parses and verifies on its chains as the vectors say") {
             var verdicts = 0
-            let svc = o(o(o(ctl["services"])["svc-discord"])["auth_key"])
+            // A service's auth_key: the file's `services` (svc-discord), else
+            // the service_add among its own entries (svc-other, SO7).
+            func serviceKey(_ principal: String) -> [String: Any] {
+                let id = String(principal.dropFirst("service:".count))
+                if let service = o(ctl["services"])[id] { return o(o(service)["auth_key"]) }
+                let members = a(ctl["entries"]).compactMap { o(o(o($0)["entry"])["body"])["member"] as? [String: Any] }
+                return o(members.first { ($0["device_id"] as? String) == id }!["auth_key"])
+            }
             for r in ctlRecords {
                 let label = s(r["label"])
                 let json = js(r["record"]!)
@@ -875,6 +1530,7 @@ final class ConformanceTests: XCTestCase {
                 try eq(hex(signingInput(label: .hostWorkControl, payload: utf8(s(r["jcs"])))), s(r["signing_input_hex"]), label)
                 let checks = a(r["checks"]).map(o)
                 if let r9 = r["r9_svc"] as? String {
+                    let svc = serviceKey(s(o(o(r["record"])["body"])["principal"]))
                     try eq(try serviceKeyFingerprint(authKey: PublicKeyData(alg: .ed25519, raw: b64u(s(svc["pub"])))), r9, label)
                     let principalKey = s(o(o(r["record"])["body"])["principal_key"])
                     try eq(principalKey == r9, (checks[0]["reason"] as? String) != "key_mismatch", "\(label) principal_key")
@@ -1118,7 +1774,7 @@ final class ConformanceTests: XCTestCase {
             .sorted()
         for name in ackNames {
             check("Station acks: \(name) through AckLedgerHandle") {
-                try eq(ackNames.count, 6, "the acknowledgment fixtures")
+                try eq(ackNames.count, 8, "the acknowledgment fixtures")
                 let f = try load(name)
                 let setup = o(f["setup"])
                 let st = o(setup["station"])
@@ -1129,8 +1785,17 @@ final class ConformanceTests: XCTestCase {
                 var clientId = setup["report_client_id"] as? String
                 func input(_ on: AckLedgerHandle, _ step: [String: Any]) throws -> AckTransition? {
                     if let label = step["control_record"] {
-                        let at = step["revoked_at_ms"].map { u($0) } ?? now
+                        // No revoked_at_ms: no authenticated original time.
+                        let at = step["revoked_at_ms"].map { u($0) }
                         return try on.record(recordJson: ctlRecord(s(label)), revokedAtMs: at, coveredHosts: a(step["covered_hosts"]).map(s), nowMs: now)
+                    }
+                    if let principal = step["learn_revoked_at"] {
+                        let at = u(step["revoked_at_ms"])
+                        if let refused = step["refused"] {
+                            try throwsCode(s(refused)) { _ = try on.learnRevokedAt(principal: s(principal), revokedAtMs: at, nowMs: now) }
+                            return nil
+                        }
+                        return try on.learnRevokedAt(principal: s(principal), revokedAtMs: at, nowMs: now)
                     }
                     if let message = step["control_ack"] {
                         let link = linkOf(links[s(step["link"])])
@@ -1156,8 +1821,17 @@ final class ConformanceTests: XCTestCase {
                         throw Failure(description: "\(id) is not sendable")
                     }
                 }
-                for step in a(f["steps"]).map(o) {
-                    if step["control_record"] != nil || step["control_ack"] != nil || step["tick"] != nil {
+                // A branch is another history from the committed state, kept
+                // apart: its steps between a save and a restore of the Station.
+                func flat(_ steps: [Any]) -> [[String: Any]] {
+                    steps.map(o).flatMap { step -> [[String: Any]] in
+                        guard let inner = step["branch"] else { return [step] }
+                        return [["branch_start": true]] + flat(a(inner)) + [["branch_end": true]]
+                    }
+                }
+                var saved: [(AckLedgerHandle, String, UInt64, String?)] = []
+                for step in flat(a(f["steps"])) {
+                    if step["control_record"] != nil || step["control_ack"] != nil || step["learn_revoked_at"] != nil || step["tick"] != nil {
                         if let t = try input(ledger, step) {
                             try made(t, step)
                             if (step["commit"] as? Bool) != false { commit(t) }
@@ -1171,6 +1845,32 @@ final class ConformanceTests: XCTestCase {
                         commit(t1)
                         let lost = try input(try AckLedgerHandle.fromJson(stateJson: committed), inner)!
                         try eq(lost.made, [ReportIntentInfo](), "\(name) the replica that lost")
+                    } else if let inner = step["either_order"] {
+                        // Two Stations take the two inputs in either order: the
+                        // same next state and the same reports; the first commits.
+                        func both(_ x: [String: Any], _ y: [String: Any]) throws -> (AckLedgerHandle, [String]) {
+                            let t1 = try input(try AckLedgerHandle.fromJson(stateJson: committed), x)!
+                            let t2 = try input(t1.next, y)!
+                            return (t2.next, (t1.made + t2.made).map { $0.reportId })
+                        }
+                        let pair = a(inner).map(o)
+                        let (n1, m1) = try both(pair[0], pair[1])
+                        let (n2, m2) = try both(pair[1], pair[0])
+                        try eq(n1.toJson(), n2.toJson(), "\(name) either order's states")
+                        try eq(m1, m2, "\(name) either order's reports")
+                        try eq(m1, a(step["made"]).map(s), "\(name) made")
+                        committed = n1.toJson()
+                        ledger = n1
+                    } else if step["branch_start"] != nil {
+                        saved.append((ledger, committed, now, clientId))
+                        ledger = try AckLedgerHandle.fromJson(stateJson: committed)
+                    } else if step["branch_end"] != nil {
+                        (ledger, committed, now, clientId) = saved.removeLast()
+                    } else if let want = step["expect_start"] {
+                        // Each revocation's start, as the state keeps it.
+                        let state = o(try JSONSerialization.jsonObject(with: Data(ledger.toJson().utf8)))
+                        let starts = o(state["revocations"]).mapValues { o($0)["revoked_at_ms"]! }
+                        try eq(canon(starts), canon(want), "\(name) starts")
                     } else if let ms = step["advance_ms"] {
                         now += u(ms)
                     } else if step["restart"] != nil {
@@ -1198,6 +1898,10 @@ final class ConformanceTests: XCTestCase {
                     } else if let labels = step["expect_resign_alerts"] {
                         let want = a(labels).map { s(o(o(ctlByLabel[s($0)]!["record"])["body"])["record_id"]) }.sorted()
                         try eq(ledger.resignAlerts(), want, "\(name) resign alerts")
+                    } else if let want = step["expect_counts"] {
+                        // The ledger's counts, as its state writes them (`done`).
+                        let state = o(try JSONSerialization.jsonObject(with: Data(ledger.toJson().utf8)))
+                        try eq(canon(state["done"]!), canon(want), "\(name) counts")
                     } else if let want = step["expect_dropped"] {
                         try eq(ledger.droppedReports(), a(want).map(s), "\(name) dropped")
                     } else if let want = step["expect_refused"] {
@@ -1219,6 +1923,137 @@ final class ConformanceTests: XCTestCase {
                         throw Failure(description: "unknown step \(canon(step))")
                     }
                 }
+            }
+        }
+        // The snapshot checker (Astation #114, items 2 and 6): every case of
+        // the control vectors' `snapshots` through
+        // checkControlSnapshotConsistency, and its input refused outside its
+        // grammar.
+        func snapshotOut(_ answer: ControlSnapshotConsistency) -> [String: Any] {
+            switch answer {
+            case .consistent:
+                return ["consistent": true]
+            case let .inconsistent(index, code, principal, recordId, reason, effect, revokeSeq):
+                var v: [String: Any] = ["consistent": false, "index": index, "code": code, "principal": principal]
+                if let id = recordId { v["record_id"] = id }
+                if let r = reason { v["reason"] = r }
+                if let e = effect { v["effect"] = e }
+                if let seq = revokeSeq { v["revoke_seq"] = seq }
+                return v
+            }
+        }
+        func snapshotRun(_ c: [String: Any], origin: String? = nil, candidate: String? = nil, snapshot: [String]? = nil,
+                         marks: [ControlSnapshotMark]? = nil, covered: [String]? = nil,
+                         provisioned: [String]? = nil) throws -> ControlSnapshotConsistency {
+            let defaultMarks = o(c["marks"]).map { ControlSnapshotMark(principal: $0.key, markMs: u($0.value)) }
+            return try checkControlSnapshotConsistency(
+                log: logAfter(a(c["chain"]).map(s)), origin: origin ?? s(c["origin"]),
+                candidateFeedId: candidate ?? s(c["candidate_feed_id"]),
+                retainedJson: a(c["retained"]).map { ctlRecord(s($0)) },
+                snapshotJson: snapshot ?? a(c["snapshot"]).map { ctlRecord(s($0)) },
+                marks: marks ?? defaultMarks, covered: covered ?? a(c["covered"]).map(s),
+                provisioned: provisioned ?? a(c["provisioned"]).map(s))
+        }
+        check("control snapshots: every case through checkControlSnapshotConsistency") {
+            let cases = a(ctl["snapshots"]).map(o)
+            try eq(cases.count >= 8, true, "snapshot cases")
+            for c in cases {
+                try eq(canon(snapshotOut(try snapshotRun(c))), canon(c["expect"]!), s(c["label"]))
+            }
+            try eq(cases.contains { (o($0["expect"])["code"] as? String) == "coverage_dropped" }, true, "a coverage_dropped case")
+            let n1 = cases.first { s($0["label"]) == "N1_retained_native_revoke" }!
+            let mark = ControlSnapshotMark(principal: "service:svc-discord", markMs: u(o(n1["marks"])["service:svc-discord"]))
+            try throwsCode("unknown_field") { _ = try snapshotRun(n1, snapshot: [ctlRecord("A2_cover"), ctlRecord("P4_unknown_field")]) }
+            try throwsCode("malformed") { _ = try snapshotRun(n1, origin: s(n1["origin"]) + "/") }
+            try throwsCode("malformed") { _ = try snapshotRun(n1, candidate: s(n1["candidate_feed_id"]).uppercased()) }
+            try throwsCode("malformed") { _ = try snapshotRun(n1, marks: [mark, mark]) }
+            try throwsCode("malformed") { _ = try snapshotRun(n1, marks: [ControlSnapshotMark(principal: "member:dev-mac", markMs: 1)]) }
+            try throwsCode("malformed") { _ = try snapshotRun(n1, covered: ["service:svc-discord", "service:svc-discord"]) }
+            try throwsCode("malformed") { _ = try snapshotRun(n1, provisioned: ["host:host-a"]) }
+            try throwsCode("malformed") { _ = try snapshotRun(n1, provisioned: ["service:svc-discord", "service:svc-discord"]) }
+        }
+        // A current manager's re-signed copy of a former manager's stop
+        // (r9-vectors-resigned-copy; host-work-v1 §11.1, condition (c)):
+        // each case through checkResignedCopy (the copy, or Invalid with the
+        // copy check's code and detail), and the snapshots the effect-only
+        // checker passes whose stop the copy check refuses.
+        let rcopy = try load("r9-vectors-resigned-copy")
+        func rcopyLog(_ c: [String: Any]) throws -> MembershipLog {
+            let at = HostClock(wallMs: u(c["now_ms"]), monoMs: 1000, bootId: "boot-1")
+            let entries = a(rcopy["entries"]).map(o)
+            let chain = a(c["chain"]).map { label in js(entries.first { s($0["label"]) == s(label) }!["entry"]!) }
+            let log = try MembershipLog.verify(accountId: account, genesisHash: genesis, entries: l + chain, now: at)
+            if let freeze = c["freeze"] { _ = try log.extend(entries: [entry(s(freeze))], now: at) }
+            return log
+        }
+        func rcopyRecord(_ label: Any?) -> String {
+            js(a(rcopy["records"]).map(o).first { s($0["label"]) == s(label) }!["record"]!)
+        }
+        func copyRefusal(_ f: () throws -> Void) throws -> [String: Any] {
+            do {
+                try f()
+            } catch let AtemError.Invalid(code, detail) {
+                var out: [String: Any] = ["code": code]
+                if !detail.isEmpty { out["detail"] = detail }
+                return out
+            }
+            throw Failure(description: "expected a refusal, nothing thrown")
+        }
+        check("resigned copy: every record verifies on its chains as `checks` says") {
+            var verdicts = 0
+            let nowMs = o(a(rcopy["cases"])[0])["now_ms"]!
+            for r in a(rcopy["records"]).map(o) {
+                let label = s(r["label"])
+                let json = js(r["record"]!)
+                if let parseError = r["parse_error"] as? String {
+                    try throwsCode(parseError) { _ = try verifyControlRecord(log: try logL(), recordJson: json) }
+                    continue
+                }
+                for c in a(r["checks"]).map(o) {
+                    let log = try rcopyLog(["chain": c["chain"]!, "now_ms": nowMs])
+                    // The file's verdicts name the signer only (no key_seq).
+                    var got = verdictOf(a(c["chain"]), try verifyControlRecord(log: log, recordJson: json))
+                    got["key_seq"] = nil
+                    try eq(canon(got), canon(c), "\(label) on \(a(c["chain"]).map(s))")
+                    verdicts += 1
+                }
+            }
+            if verdicts < 100 { throw Failure(description: "\(verdicts) verdicts") }
+        }
+        check("resigned copy: every case through checkResignedCopy") {
+            try eq(resignedCopyCodes(), a(rcopy["codes"]).map(s), "codes")
+            var codes = Set<String>()
+            for c in a(rcopy["cases"]).map(o) {
+                let judge = { try checkResignedCopy(log: try rcopyLog(c), originalJson: s(c["original_json"]),
+                    copyJson: s(c["copy_json"]), candidateFeedId: s(c["candidate_feed_id"])) }
+                guard let expect = c["expect"] as? [String: Any] else {
+                    let got = try copyRefusal { _ = try judge() }
+                    var want: [String: Any] = ["code": s(c["code"])]
+                    if let detail = c["detail"] { want["detail"] = s(detail) }
+                    try eq(canon(got), canon(want), s(c["label"]))
+                    codes.insert(s(got["code"]))
+                    continue
+                }
+                let v = try judge()
+                var out: [String: Any] = ["original_record_id": v.originalRecordId, "copy_record_id": v.copyRecordId,
+                    "signer": v.signer, "principal": v.principal, "action": v.action]
+                if let feed = v.feed { out["feed"] = feed }
+                try eq(canon(out), canon(expect), s(c["label"]))
+            }
+            try eq(codes.sorted(), a(rcopy["codes"]).map(s).sorted(), "every code")
+        }
+        check("resigned copy: the snapshot checker passes what the copy check refuses") {
+            for p in a(rcopy["checker_passes"]).map(o) {
+                let snap = o(p["snapshot"])
+                let marks = o(snap["marks"]).map { ControlSnapshotMark(principal: $0.key, markMs: u($0.value)) }
+                let answer = try checkControlSnapshotConsistency(log: try rcopyLog(p), origin: s(snap["origin"]),
+                    candidateFeedId: s(snap["candidate_feed_id"]), retainedJson: a(snap["retained"]).map(rcopyRecord),
+                    snapshotJson: a(snap["snapshot"]).map(rcopyRecord), marks: marks, covered: a(snap["covered"]).map(s),
+                    provisioned: a(snap["provisioned"]).map(s))
+                try eq(canon(snapshotOut(answer)), canon(snap["expect"]!), "\(s(p["label"])): consistent")
+                let got = try copyRefusal { _ = try checkResignedCopy(log: try rcopyLog(p), originalJson: rcopyRecord(p["original"]),
+                    copyJson: rcopyRecord(p["copy"]), candidateFeedId: s(p["candidate_feed_id"])) }
+                try eq(canon(got), canon(["code": s(p["code"]), "detail": s(p["detail"])]), "\(s(p["label"])): refused as a copy")
             }
         }
         check("Station acks: a call never changes its handle; the state loads only as written") {
@@ -1264,6 +2099,8 @@ final class ConformanceTests: XCTestCase {
             try throwsCode("incomplete_link") { _ = try l.ack(link: noConnection, ackJson: ack, nowMs: nowMs) }
             try throwsCode("not_the_link") { _ = try l.ack(link: linkB, ackJson: ack.replacingOccurrences(of: "host-b", with: "host-c"), nowMs: nowMs) }
             try throwsCode("unknown_field") { _ = try l.record(recordJson: ctlRecord("P4_unknown_field"), revokedAtMs: 0, coveredHosts: [], nowMs: nowMs) }
+            try throwsCode("malformed") { _ = try l.learnRevokedAt(principal: "service:svc-discord", revokedAtMs: 9_007_199_254_740_992, nowMs: nowMs) }
+            try throwsCode("unknown_revocation") { _ = try l.learnRevokedAt(principal: "service:svc-other", revokedAtMs: 0, nowMs: nowMs) }
         }
         check("Station calls: fixture acks read and write back; pages, heads and fetches round-trip; builders refuse what readers refuse") {
             for name in ackNames {
@@ -1748,7 +2585,7 @@ final class ConformanceTests: XCTestCase {
                 try mailExpect(c, verdict, plain)
                 n += 1
             }
-            if n < 44 { throw Failure(description: "\(n) checks") }
+            if n < 60 { throw Failure(description: "\(n) checks") }
             #if canImport(CryptoKit)
             // Through a platform provider (CryptoKit, as Astation's): the
             // request opens, and the re-signed copy's seal doesn't
@@ -1782,7 +2619,7 @@ final class ConformanceTests: XCTestCase {
                 try mailExpect(c, verdict, plain)
                 n += 1
             }
-            if n < 9 { throw Failure(description: "\(n) checks") }
+            if n < 20 { throw Failure(description: "\(n) checks") }
         }
 
         // ------------------------------------------------------------ recovery
@@ -2068,13 +2905,15 @@ final class ConformanceTests: XCTestCase {
         // The prompt framing (delegated host-work design III.2) over
         // designs/protocol/fixtures/host-work/: the escaping and the marker
         // check, the Unicode version they are pinned to, the preflight size
-        // check and (a test-vectors build only) the rendering, byte for byte.
+        // check and (a test-vectors build only) the rendering, byte for byte,
+        // the host-result header's included (framing-host-result-v1.json).
         // Strings are compared as UTF-8: Swift's == is canonical equivalence.
         func loadWork(_ name: String) throws -> [String: Any] {
             o(try decodeVectors(Data(contentsOf: dir.appendingPathComponent("host-work").appendingPathComponent("\(name).json"))))
         }
         let framing = try loadWork("prompt-framing-v1")
         let framingSize = try loadWork("framing-size-v1")
+        let framingHost = try loadWork("framing-host-result-v1")
         let framingPrompts = a(framing["prompts"]).map(o)
         func snapshot(_ kind: String, _ id: String, _ version: UInt64, _ text: String) -> [String: Any] {
             ["kind": kind, "id": id, "version": NSNumber(value: version), "digest": sha256Hex(text), "text": text]
@@ -2144,6 +2983,61 @@ final class ConformanceTests: XCTestCase {
             var headless = input
             headless["header"] = nil
             try throwsCode("malformed") { _ = try framingRenderForVectors(inputJson: js(headless), tagBits: 1) }
+        }
+        check("framing: the host-result header's prompts byte for byte, its refusals and its size (vectors only)") {
+            // Another host's reply names that host and no session; the
+            // file's tag, rule line and Unicode version are
+            // prompt-framing-v1.json's.
+            for key in ["tag", "rule", "unicode_version"] {
+                try eq(Array(s(framingHost[key]).utf8), Array(s(framing[key]).utf8), key)
+            }
+            let tag = s(framingHost["tag"])
+            let bits = tagBitsOf(tag)
+            let prompts = a(framingHost["prompts"]).map(o)
+            try eq(prompts.count, 4)
+            // A rendered prompt's first and last lines (a line ends at "\n"
+            // only), as UTF-8.
+            func outerLines(_ rendered: String) -> (head: [UInt8], tail: [UInt8]) {
+                let bytes = Array(rendered.utf8)
+                let headEnd = bytes.firstIndex(of: 0x0A) ?? bytes.count
+                let tailStart = bytes.lastIndex(of: 0x0A).map { $0 + 1 } ?? 0
+                return (Array(bytes[..<headEnd]), Array(bytes[tailStart...]))
+            }
+            for p in prompts {
+                let name = s(p["name"])
+                let input = o(p["input"])
+                let h = o(input["header"])
+                try eq(s(h["kind"]), "host_result", name)
+                try eq(h["session"] == nil, true, "\(name): no session")
+                let rendered = try framingRenderForVectors(inputJson: js(input), tagBits: bits)
+                try eq(Array(rendered.utf8), Array(s(p["rendered"]).utf8), name)
+                try eq(UInt64(rendered.utf8.count), u(p["bytes"]), "\(name): bytes")
+                // The agreed first line, from the input's own verified fields.
+                let first = s(framingHost["first_line"])
+                    .replacingOccurrences(of: "<task_id>", with: s(h["task_id"]))
+                    .replacingOccurrences(of: "host:<host_id>", with: s(h["sender"]))
+                try eq(outerLines(rendered).head, Array("[atem \(tag)] \(first)".utf8), "\(name): first line")
+            }
+            // What is never rendered: a host result naming a session, a
+            // sender that isn't a host principal, and anything but another
+            // host's reply as the runtime delivers it (a context read back,
+            // another closing, a mark, a screenshot).
+            let refused = a(framingHost["refused"]).map(o)
+            try eq(refused.count, 14)
+            for r in refused {
+                try throwsCode(s(r["code"])) { _ = try framingRenderForVectors(inputJson: js(r["input"]!), tagBits: bits) }
+            }
+            // The longest first and last lines are within the worst case the
+            // size checks count, which is prompt-framing-v1.json's: the
+            // bound doesn't move.
+            let size = o(framingHost["size"])
+            try eq(u(size["worst_case_lines"]), u(o(framing["size"])["worst_case_lines"]), "the worst case")
+            let longest = prompts.map { p -> UInt64 in
+                let lines = outerLines(s(p["rendered"]))
+                return UInt64(lines.head.count + 1 + lines.tail.count + 1)
+            }.max()!
+            try eq(longest, u(size["longest_host_result_lines"]), "the longest lines")
+            try eq(u(size["longest_host_result_lines"]) < u(size["worst_case_lines"]), true, "within the worst case")
         }
         check("framing: the size section (typical, worst, worst with a mark, at the bound)") {
             let size = o(framing["size"])
@@ -2224,19 +3118,147 @@ final class ConformanceTests: XCTestCase {
             for c in known {
                 try eq(hostWorkResultId(taskId: s(c["task_id"])), s(c["result_id"]), s(c["name"]))
             }
-            let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 3)
-            for c in answers {
+            let replies = a(requests["answers"]).map(o).filter {
+                s(o(o($0["result"])["result"])["kind"]) == "reply" && s(o(o($0["request"])["data"])["op"]) == "reply_query"
+            }
+            try eq(replies.count, 9)
+            for c in replies {
                 let reply = o(o(c["result"])["result"])["reply"]
                 let task = s(o(o(c["request"])["data"])["task_id"])
                 let ok = reply is NSNull || s(o(reply)["result_id"]) == hostWorkResultId(taskId: task)
                 try eq(ok, c["answers"] as! Bool, s(c["name"]))
             }
         }
+        // Every request case read as the core reads it (what sendJson
+        // seals): the owner's work_query, reply_query, work_interrupt and
+        // work_resolve name a host sender's selector task (its UUID v5,
+        // host-work-v1 §11.2, §11.5), read as strictly as a UUID v4; the
+        // other task ops keep a UUID v4. And every answers case correlated
+        // as the connection correlates a result it reads.
+        check("host work: request vectors and result correlation (§11.2, §11.5)") {
+            let cases = a(requests["cases"]).map(o)
+            for c in cases {
+                let text = c["raw"] != nil ? s(c["raw"]) : js(o(c["message"]))
+                try eq(hostWorkRequestValid(messageJson: text), c["valid"] as! Bool, s(c["name"]))
+            }
+            for name in ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task"] {
+                try eq(cases.contains { s($0["name"]) == name && ($0["valid"] as! Bool) }, true, name)
+            }
+            try eq(hostWorkRequestValid(messageJson: "not json"), false)
+            let answers = a(requests["answers"]).map(o)
+            try eq(answers.count, 13)
+            for c in answers {
+                try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
+            }
+            // Read as strictly as the connection reads a record: a duplicate
+            // key (here a wrong `re` before the right one) is no result.
+            let answering = answers.first { $0["answers"] as! Bool }!
+            let doubled = #"{"re":"99999999-9999-4999-8999-999999999999","# + String(js(o(answering["result"])).dropFirst())
+            try eq(hostWorkResultAnswers(requestJson: js(o(answering["request"])), resultJson: doubled), false, "a duplicate key")
+        }
+
+        // The owner's reply_query of a host sender's selector task
+        // (host-work-v1 §11.2; Astation's ask, #120 comment 7082465179): the
+        // request reads and its uppercase, version 3 and variant forms
+        // don't; no reply yet and a reply in each state answer it, each with
+        // the selector task's own result_id; another task's reply, the same
+        // reply to a work_query and a status to the reply_query answer
+        // nothing.
+        check("host work: the owner's reply_query of a selector task (§11.2)") {
+            func named(_ list: String, _ name: String) throws -> [String: Any] {
+                guard let c = a(requests[list]).map(o).first(where: { s($0["name"]) == name }) else {
+                    throw Failure(description: "\(name) missing")
+                }
+                return c
+            }
+            for (name, valid) in [
+                ("reply_query_selector_task", true),
+                ("reply_query_selector_task_upper_case", false),
+                ("reply_query_task_id_version_3", false),
+                ("reply_query_task_id_variant", false),
+            ] {
+                let c = try named("cases", name)
+                try eq(c["valid"] as! Bool, valid, name)
+                try eq(hostWorkRequestValid(messageJson: js(o(c["message"]))), valid, name)
+            }
+            let selectorCase = try named("cases", "reply_query_selector_task")
+            let selector = s(o(o(selectorCase["message"])["data"])["task_id"])
+            let states: [(String, String?)] = [
+                ("null_reply_answers_its_selector_task", nil),
+                ("reply_publishing_answers_its_selector_task", "publishing"),
+                ("reply_submitted_answers_its_selector_task", "submitted"),
+                ("reply_refused_answers_its_selector_task", "refused"),
+                ("reply_dropped_answers_its_selector_task", "submitted"),
+            ]
+            for (name, state) in states {
+                let c = try named("answers", name)
+                let data = o(o(c["request"])["data"])
+                try eq(s(data["op"]), "reply_query", name)
+                try eq(s(data["task_id"]), selector, name)
+                let reply = o(o(c["result"])["result"])["reply"]
+                if let state = state {
+                    try eq(s(o(reply)["state"]), state, name)
+                    try eq(s(o(reply)["result_id"]), hostWorkResultId(taskId: selector), name)
+                } else {
+                    try eq(reply is NSNull, true, name)
+                }
+                try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), true, name)
+            }
+            let droppedCase = try named("answers", "reply_dropped_answers_its_selector_task")
+            let dropped = o(o(o(droppedCase["result"])["result"])["reply"])
+            try eq(dropped["dropped"] as! Bool, true)
+            for name in [
+                "another_tasks_reply_does_not_answer_a_selector_task",
+                "a_reply_does_not_answer_a_work_query",
+                "a_work_status_does_not_answer_a_reply_query",
+            ] {
+                let c = try named("answers", name)
+                try eq(s(o(o(c["request"])["data"])["task_id"]), selector, name)
+                try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), false, name)
+            }
+        }
+
+        // Every reply result of the vectors (results, host-work-v1 §4
+        // "Reply") through hostWorkResultAnswers, as the answer to the
+        // owner's reply_query of the selector task (reply_query_selector_task,
+        // whose id and host every result names): as written, a case answers
+        // exactly when it is valid and its result_id is the selector task's
+        // (reply_submitted's and reply_dropped's name no task, so they
+        // don't); moved to the selector task's result_id (each case whose own
+        // is a lowercase UUID v5: not the two about the id's form), exactly
+        // when it is valid.
+        check("host work: reply results read as the core reads them (§4, §11.2)") {
+            guard let selectorCase = a(requests["cases"]).map(o).first(where: { s($0["name"]) == "reply_query_selector_task" }) else {
+                throw Failure(description: "reply_query_selector_task missing")
+            }
+            let request = js(o(selectorCase["message"]))
+            let derived = hostWorkResultId(taskId: s(o(o(selectorCase["message"])["data"])["task_id"]))
+            let replies = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "reply" }
+            try eq(replies.count, 15)
+            let lowercaseV5 = try NSRegularExpression(pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+            var moved = 0
+            for c in replies {
+                let valid = c["valid"] as! Bool
+                let result = o(c["result"])
+                let id = s(o(o(result["result"])["reply"])["result_id"])
+                try eq(hostWorkResultAnswers(requestJson: request, resultJson: js(result)), valid && id == derived, s(c["name"]))
+                if lowercaseV5.firstMatch(in: id, range: NSRange(id.startIndex..., in: id)) != nil {
+                    var body = o(result["result"])
+                    var reply = o(body["reply"])
+                    reply["result_id"] = derived
+                    body["reply"] = reply
+                    var movedResult = result
+                    movedResult["result"] = body
+                    try eq(hostWorkResultAnswers(requestJson: request, resultJson: js(movedResult)), valid, "\(s(c["name"])): as the selector task's")
+                    moved += 1
+                }
+            }
+            try eq(moved, 13)
+        }
 
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 76)
+        XCTAssertEqual(passed, 160)
     }
 }

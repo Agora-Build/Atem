@@ -27,17 +27,30 @@ exported as `host_work_result_id`); a result that answers nothing fails
 `on_frame` with `malformed` and closes the channel, like any unbound result
 (the app reconnects and asks again with a new id). The core also refuses to
 seal a `message_publish` whose Message has a `select` recipient: no channel
-admits one (host-work-v1 §11.5). Apps still inspect errors and each result
-state.
+admits one (host-work-v1 §11.5). The owner's `work_query`, `reply_query`,
+`work_interrupt` and `work_resolve` may name a host sender's selector task,
+its UUID v5 (host-work-v1 §11.2, "The owner's ops on a host sender's task";
+`work_cancel`, `work_complete` and the other ops naming a task keep a UUID
+v4), and a `work` result names it back, a `reply` its `result_id`; a host
+answers anyone else, and an id of no such task, as a missing task. Two
+exports give an app the core's checks for its own use:
+`host_work_request_valid(message_json)` (the reader `send_json` applies) and
+`host_work_result_answers(request_json, result_json)` (the strict reader
+and the request correlation applied to every result, a duplicate key
+refused; not the channel binding of `attachment_gen` and `channel_id`,
+which only the connection has); the conformance suites run
+`requests-v1.json`'s `cases`, `answers` and `reply` results (each as the
+answer to the owner's `reply_query` of the selector task) through them.
+Apps still inspect errors and each result state.
 
 | Feature | Operations | Contract |
 |---|---|---|
 | `host.launch` | `host_profiles`, `host_launch`, `host_launch_query` | [Host work](atem-host-work-v1.md) |
 | `host.work` | `work_enqueue`, `work_query`, `work_cancel`, `work_complete` | [Host work](atem-host-work-v1.md) |
-| `host.reply` | `reply_query` | [Host work](atem-host-work-v1.md#reply) |
+| `host.reply` | `reply_query` (the owner's also names a host sender's selector task, its UUID v5, as below) | [Host work](atem-host-work-v1.md#reply) |
 | `host.messages` | `message_publish`, `message_query` | [Host work](atem-host-work-v1.md#5-messages) |
 | `host.attachments` | `attachment_put` | [Host work](atem-host-work-v1.md#6-attachments-and-mark) |
-| `host.delegated` (not advertised: only a debug build's runtime started with its debug-only hook lists it, step 4) | `work_interrupt`, `work_resolve` | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve) |
+| `host.delegated` (not advertised: only a debug build's runtime started with its debug-only hook lists it, step 4) | `work_interrupt`, `work_resolve` (the owner's ops also name a host sender's selector task, its UUID v5: `work_query` under `host.work`, `reply_query` under `host.reply`, these two here; such tasks exist only behind the hook) | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve) |
 | `host.alerts` (not advertised: as `host.delegated`) | `alert_list` | [Host work §11.3](atem-host-work-v1.md#113-alert_list-hostalerts) |
 
 The two unadvertised features' results are host-work results too:
@@ -54,7 +67,27 @@ as the host does and tracks each request, and their answers arrive as
 `ClientEvent::Family` with `op` `control_records_result` or `host_enc_key`. A
 `host_enc_key` answer is taken only from the channel's host at its trust
 generation; its `host_id`, `host_trust_gen`, `enc_key.pub` and `enc_sig` are the
-arguments of `host_enc_key_action` (below), which a manager signs.
+arguments of `host_enc_key_action` (below), which a manager signs. A third,
+`host_enc_key_new` (the routine rotation of a host's key, agreed with
+Astation on 2026-11-23, #120 comment 7089435308), has its own sender,
+`send_host_enc_key_new(request_id, now)` → `Outgoing{id, frame}` (WASM
+`sendHostEncKeyNew`; `send_json` takes a hand-built one the same way): keep
+`request_id` (a UUID v4) for a retry after a lost answer. The host answers
+with its one pending key, a `host_enc_key` carrying this request's
+`request_id` and `state: "pending"`, taken only for the request it echoes
+(its `id` as `re`, and `request_id`). Before the owner's fresh
+confirmation, verify its `enc_sig`, then run `check_change` and
+`change_advisories` (below, with `check_change`'s refusal): a
+`previous_key_window` there needs the owner's explicit confirmation that
+the rotation shortens the older key's window. A retry under the same
+`request_id` gets the same key, before or after an entry set it (the host
+keeps the last 64 requests; one past them is a new request); `state:
+"pending"` names a key handed out for a rotation, on a retry after an
+entry set it too, and whether the list holds it by now is for the
+manager's own log (`check_change`'s `enc_key_reused`) to say (both Atem's
+readings, agreed with Astation, #120 comment 7208696433: an evicted id can
+get a different key, and a retry after promotion can still read
+`pending`; host-work-v1 §11.5).
 
 Persist launch request IDs and immutable message/task identities before sending.
 Recover uncertain results with their query operations; a retry uses a fresh
@@ -76,12 +109,34 @@ Every production SDK artifact includes
 `atem-client-<version>-host-work-requests-v1.json`,
 `atem-client-<version>-host-work-prompt-framing-v1.json`,
 `atem-client-<version>-host-work-framing-size-v1.json`,
+`atem-client-<version>-host-work-framing-host-result-v1.json` (amended
+for the host-result header, whose line Astation agreed and whose vectors it
+asked for, #120 comment 7028723996: a new file in the manifest, so that
+`prompt-framing-v1.json` keeps its pinned bytes, **for Astation's
+sign-off**),
 `atem-client-<version>-r9-vectors-host-work-control.json`,
 `atem-client-<version>-r9-vectors-push-hint.json`,
 `atem-client-<version>-r9-vectors-delegated-wire.json`,
 `atem-client-<version>-r9-vectors-host-envelope.json`,
 `atem-client-<version>-r9-vectors-station-calls.json` (amended for step 4,
-**agreed with Astation (2026-11-13, #120 comment 6848326392)**: a new file in the manifest) and the six
+**agreed with Astation (2026-11-13, #120 comment 6848326392)**: a new file in the manifest),
+`atem-client-<version>-r9-vectors-required-verifier.json` (amended for the
+signing gate's shared helper, **Atem's proposal, for Astation's agreement**:
+a new file in the manifest),
+`atem-client-<version>-r9-vectors-verifier-report.json` (amended for a
+member's signed verifier report, agreed for implementation on Astation
+#101: a new file in the manifest),
+`atem-client-<version>-r9-vectors-signer-report.json` (amended for a
+native manager's signer report, **agreed with Astation, Astation #114
+comment 7089435073**: a new file in the manifest; version 2, its process
+roster, **agreed with Astation, Astation #114 comment 7208700195**),
+`atem-client-<version>-r9-vectors-station-binding.json` (amended for a
+native manager's Station binding proof, Atem's answer on #120 comment
+7207827118: a new file in the manifest),
+`atem-client-<version>-r9-vectors-resigned-copy.json` (amended for the
+shared copy check, `check_resigned_copy`, **agreed with Astation,
+Astation #114 comments 7208700195 and 7209301522**: a new file in the
+manifest) and the six
 `atem-client-<version>-r9-control-ack-*.json` (amended for step 4: the
 sixth, `r9-control-ack-reasons`, is O5's, **for Astation's sign-off**) in its SHA-256
 manifest. These are the shared positive/negative request vectors from
@@ -89,7 +144,10 @@ manifest. These are the shared positive/negative request vectors from
 `fixtures/host-work/prompt-framing-v1.json` (tags, escaping, rendered prompts
 and the size check; delegated host-work design III.2), the preflight size
 cases from `fixtures/host-work/framing-size-v1.json` (each with its complete
-inputs and the expected checked length), the control records' vectors from
+inputs and the expected checked length), the host-result header's prompts
+from `fixtures/host-work/framing-host-result-v1.json` (another host's reply,
+naming that host and no session, rendered byte for byte, with the inputs
+never rendered; host-work-v1 §11.5, "The delivery"), the control records' vectors from
 `fixtures/r9-vectors-host-work-control.json` (§9), the push hints' vectors
 from `fixtures/r9-vectors-push-hint.json` (approvals and `outcome_unknown`
 alerts, R9.9), the delegated wire shapes and the r9 welcome's `verifier`
@@ -97,8 +155,21 @@ from `fixtures/r9-vectors-delegated-wire.json` (session-v1 R9.14; R9.2 and
 R9.8), the
 envelopes' and results' vectors from `fixtures/r9-vectors-host-envelope.json`
 (host-work-v1 §11.5; planned, host role), the Station calls' byte goldens
-from `fixtures/r9-vectors-station-calls.json` (host-work-v1 §11.4, §9) and
-the Station's acknowledgment fixtures `fixtures/r9-control-ack-*.json` (§9,
+from `fixtures/r9-vectors-station-calls.json` (host-work-v1 §11.4, §9),
+the signing gate's requirement of each unsigned entry body from
+`fixtures/r9-vectors-required-verifier.json` (session-v1 R9.2 "How the
+signing gate uses it"; "The verifier's inventory" below), a member's
+signed verifier reports from `fixtures/r9-vectors-verifier-report.json`
+(session-v1 R9.2; "A member's signed verifier report" below), a native
+manager's signer reports from `fixtures/r9-vectors-signer-report.json`
+(host-work-v1 §11.1; "A manager's signed signer report" below), a native
+manager's Station binding proofs, Astation's three posted examples among
+them, from `fixtures/r9-vectors-station-binding.json` (delegated host-work
+III.5 (b); "A manager's Station binding proof" below), a current
+manager's re-signed copies of former managers' stops judged by
+`check_resigned_copy` from `fixtures/r9-vectors-resigned-copy.json`
+(host-work-v1 §11.1, condition (c); §9 "The copy check" below) and the
+Station's acknowledgment fixtures `fixtures/r9-control-ack-*.json` (§9,
 delegated host-work test 48).
 The Rust core's tests run all of them; the Swift, Kotlin and WASM
 conformance suites run the framing vectors through the exports of
@@ -108,6 +179,13 @@ the Station calls' vectors and the acknowledgment fixtures, and
 `scripts/check-atem-client-packages.sh` runs the framing vectors through the
 packaged WASM build. They are fixture data, not a live integration test: the
 host renders every prompt (`session::framing`); a client never does.
+
+The required-verifier vectors run through the production
+`membership_required_version` export in the Rust core's and the FFI's tests
+and in all three conformance suites: each case's requirement, or its
+refusal with the case's `reason`. `scripts/check-atem-client-packages.sh`
+also runs every case of the shipped copy (byte-identical to the source
+fixture and listed in the sums) through the packaged Node WASM build.
 
 Status: built and released in Atem v0.8.0 (2026-10-31);
 Astation integrates the bindings, and the joint live tests passed. Crate: `crates/atem-client-ffi`. Protocol: the r9 appendix of
@@ -206,6 +284,7 @@ UpperCamelCase types (`MembershipLog.verify(accountId:genesisHash:entries:now:)`
 | `draft_entry(signer, signed_at, action_json)` | the next entry's body, checked with the verifier's own schema; show it, then publish (below) |
 | `check_member(member_json)` | a member object for `add` / `recovery_add`, checked |
 | `capacity()` | `CapacityInfo{entries, max_entries, members, max_members, hosts, max_hosts, level, entries_level, members_level, hosts_level}`: the verifier's own counts against its limits (1024 entries; 256 members, counting members in effect and pending `recovery_add`s; 64 current hosts); `level` `ok` / `nearly_full` (≥ 90 % of any) / `full`. From `nearly_full` show a warning per limit (D23): entries, "renewals use one entry each; a full list needs re-pairing"; members, "remove expired or unused services so a place stays free for a Recovery Kit" (a full member list refuses the kit's `recovery_add` too); hosts, "remove hosts no longer used" |
+| `change_advisories(action_json, now_ms)` | the same arguments as `check_change` (WASM `changeAdvisories`): `ChangeReviewInfo{refusal, advisories}` (JS `{refusal, advisories}`): `refusal` is `check_change`'s (then `advisories` is empty: the refusal stands), else `null` and `advisories`, today `PreviousKeyWindow{host_id, previous_enc_kid, replaced_at_seq, replaced_signed_at}` (JS `{type: "previous_key_window", hostId, previousEncKid, replacedAtSeq, replacedSignedAt}`) for a `host_enc_key` of a host whose previous key isn't retired in the derived state and was replaced by an entry signed less than 24 h before `now_ms`: the list keeps one previous key only, so this rotation, routine or `retire_previous`, ends the window in which the host still opens mail sealed to that key and refuses mail still in flight to it. Show it (`replaced_signed_at`, the signer's clock: how long ago the rotation was) and ask for an explicit confirmation; a compromise rotation stays possible at once. Approximate (optimistic): the signers' clocks stand in for the host's application, which comes later, so a window the host opened late can still be open when it is no longer reported. Advisory: it bypasses neither `check_change`'s refusals nor the signing gate |
 | `check_change(action_json, now_ms)` | before `draft_entry` (same `action_json`; `now_ms` the `signed_at` it would carry): `None` to go ahead, else `ChangeRefusalInfo` `LogFull` (no entry fits, a removal included), `MembersFull` (no `add`, and no `recovery_add`: a Recovery Kit can't bring the account back until a member is removed), `HostsFull` (no `add_host` of a host that isn't current), `ServiceChangeTooSoon{last_signed_at, retry_at}` (JS `service_change_too_soon`: a service `set_roles` that grants anything new, e.g. a renewal, within 24 h of that service's last grant; a narrowing doesn't restart the clock; narrowing and `remove` are never paced), `AlreadyRevoked` (JS `already_revoked`: a `host_sender_revoke` of a host already revoked; the verifier would refuse it, `already_revoked`), `NotRevoked` (JS `not_revoked`: a `host_sender_readmit` of a host that isn't revoked, a host never added included; `not_revoked`), `EncKeyReused` (JS `enc_key_reused`: a `host_enc_key` of a key already set for that host since its newest `add_host`, the current, previous, a retired or a dropped one; the verifier would refuse it, `enc_key_reused`: ask the host for a new key). The project actions and a revoke of a host never added (the verifier refuses it, `unknown_host`) are never refused here; none of the five actions is paced. Advisory for signers: hosts still accept any valid entry |
 | `admit_carrier(device_id, entries, more, now)` | host role, feature `host` only (never in an app build) |
 | `service_grant(device_id)` | `ServiceGrantInfo{scope, expires_at}` of an active service member (its scope in canonical order), else `None`: what a renewal or narrowing starts from. Status only: an expired service is still returned; compare `expires_at` with the time yourself |
@@ -323,7 +402,7 @@ on_welcome(frame, log, now)             → WelcomeInfo, or AtemError::Refused{n
 list / acquire / renew / release / submit_prompt / submit_interrupt /
 submit_stop / submit_approval / submit_rule_revoke / receipt_query /
 approval_seen / revoke_grant / send_membership / terminal_subscribe /
-chat_open                               → Outgoing{id, frame}   send; replies carry re = id
+chat_open / send_host_enc_key_new       → Outgoing{id, frame}   send; replies carry re = id
 send_json(message_json, now)            → frame                 send (other terminal-v1/chat-v1 messages)
 on_frame(frame, now)                    → [ClientEvent]
 ```
@@ -345,7 +424,8 @@ Effects and timers:
   binding enforces it); show `pending_recovery`; `fetch_to(log)` → fetch
   up to that head and `extend` the log (never adopt it unverified).
   `verifier` is the host verifier's inventory, absent when the host sent
-  none (Atem's proposal; see "The verifier's inventory" below).
+  none (Atem's proposal, agreed with Astation (2026-11-13, #120 comment 6848326392); see "The verifier's
+  inventory" below).
 - **`ClientEvent::Outgoing{frame}`**: send it now (a chat resync `open`).
 - **`ClientEvent::MembershipHead{head, pending_recovery}`**: as `fetch_to`.
 - **`ClientEvent::Fenced{code, detail}`**: the attachment is over
@@ -607,12 +687,13 @@ write the body (not another signer's entry, `retire_previous: false`, a
 missing or extra field, or a set out of order; a shape the verifier refuses
 by itself is the builder's `bad_project`, `malformed` or `wrong_alg` too),
 `check_change` on the redundant revoke and readmit and on a reused host
-key, `verify_host_enc_sig` on every `enc_sig` whose binding fields parse,
+key, `change_advisories` (its refusal and `previous_key_window` on a host key
+rotation over a previous key not retired, replaced within 24 h), `verify_host_enc_sig` on every `enc_sig`
+whose binding fields parse,
 and (Kotlin and Swift, whose providers see the request) the signing
 purposes.
 
-**The verifier's inventory** (**Atem's proposal, for Astation's
-agreement**; session-v1 R9.2 "How a verifier reports itself").
+**The verifier's inventory** (**Atem's proposal, agreed with Astation (2026-11-13, #120 comment 6848326392)**; session-v1 R9.2 "How a verifier reports itself").
 `verifier_inventory()` returns `VerifierInventory{version, actions}` (JS
 `verifierInventory()`: `{version, actions}`). It describes this binding's
 own verifier: version 2, the sixteen actions `MembershipLog` accepts,
@@ -623,8 +704,9 @@ one. Atem hosts send one in every welcome from the first release that
 carries this change; hosts from v0.8.0 to v0.8.5 send none. It is the
 host's claim about itself and never opens the gate alone.
 
-How a signer's gate uses it (**Atem's proposal, for Astation's
-agreement**; session-v1 R9.2 "How the signing gate uses it"). It says when
+How a signer's gate uses it (**Atem's proposal, agreed with Astation (2026-11-13, #120 comment 6848326392); the shared
+`required_version` helper its adoption waited on is built (below; its API agreed with Astation on 2026-11-22, Atem #120
+comment 7082465179, item 3), and adoption stays Astation's, from a pinned SDK publication**; session-v1 R9.2 "How the signing gate uses it"). It says when
 a verifier is confirmed, and it extends the gate to three scope ops:
 
 - Versions only widen. A version lists every action of the one before it
@@ -648,9 +730,56 @@ a verifier is confirmed, and it extends the gate to three scope ops:
   verifier unconfirmed again.
 - Entries already signed stay signed.
 - How the signer learns the inventories of verifiers that aren't hosts
-  (each app calls `verifier_inventory()`) is Astation's.
+  (each app calls `verifier_inventory()`) is Astation's; a native member
+  or a service reports with the signed verifier report below.
+
+**The signing gate's requirement of an entry** (built; **agreed with
+Astation on 2026-11-22**, #120 comment 7082465179, item 3: the API Astation asked for on #120, comments
+7030456149 and 7040054791; session-v1 R9.2 "How the signing gate uses it").
+`membership_required_version(body_json)` (Swift
+`membershipRequiredVersion(bodyJson:)`, Kotlin and JS
+`membershipRequiredVersion`; the core's
+`atem_client::membership::required_version`) takes an entry's unsigned body
+as JSON text (not the `{body, sig}` object) and returns an optional
+`VerifierRequirement{action, minimum_version}` (JS `null` or `{action,
+minimumVersion}`):
+
+- none (`nil`, `null`) for an entry every release from v0.8.0 to v0.8.5
+  accepts: every action but the five, a native member's `add` and
+  `set_roles`, and a service's `add` or `set_roles` whose scope has R9.6's
+  seven ops only;
+- version 2 for `project_set`, `project_remove`, `host_sender_revoke`,
+  `host_sender_readmit` and `host_enc_key`;
+- version 1 for a service `add` or `set_roles` whose scope carries
+  `launch`, `message` or `notify`.
+
+The body is read strictly (strict I-JSON, at most 16 KiB, no duplicate key
+at any depth, integers only), then given the same `SignedObject`/`Entry`
+parse as a received entry (after the strict parse and JCS): the 4,096-byte
+body bound, canonical sets, key algorithms and the action's own fields and
+rules. A body that doesn't parse is never read as needing none: it throws
+`AtemError.Membership{code: "membership_invalid", detail, index: nil}` (JS
+`kind: "membership"`, `code: "membership_invalid"`, `detail`), `detail` the
+verifier's code for that shape (`malformed`, `too_large`, `unknown_field`,
+`array_not_canonical`, `wrong_alg`, `bad_scope`, `bad_project`, …). An
+action this build doesn't know is `malformed`, like any malformed field (a
+refusal reason is part of the verifier's rules, so it keeps its code): to
+tell a newer action from a damaged body, compare the body's `action` with
+`verifier_inventory()`'s `actions`.
+
+The helper checks no signature or chain (a body of the right shape may
+still be refused on its chain), authenticates no verifier and confirms no
+inventory. It changes no wire form, verifier verdict or rollout gate:
+adoption stays Astation's, from a pinned SDK publication, with the gate's
+other conditions (every strict verifier's confirmed inventory, and
+authenticated, current evidence from every participant).
 
 Tests:
+- `r9-vectors-required-verifier` covers all sixteen actions, every scope op
+  in a service's `add` and `set_roles`, the strict reader's refusals, both
+  size bounds and a refused shape of each of the five actions, each refusal
+  with its `reason`: the core's and the FFI's `tests/required_verifier.rs`
+  and all three suites check every case.
 - All three suites check `verifier_inventory()` against
   `r9-vectors-delegated-wire`'s `verifier`.
 - The end-to-end test (`check-atem-client-bindings.sh e2e`) checks
@@ -661,6 +790,244 @@ Tests:
   verifier}`). That case is checked natively, in the FFI's
   `no_lock_during_signing.rs` and the core's `client_e2e.rs`, not by the
   end-to-end test.
+
+**A member's signed verifier report** (built; **agreed for implementation
+on Astation #101, comment 7082464613**; session-v1 R9.2 "A member's signed
+verifier report"; the core's `atem_client::member_report`; carriage,
+challenge storage and single use, slots and lifecycle are Astation's). How
+a native app, an SDK process or a service bot proves to a signer which
+verifier its loaded core runs:
+
+| call | what it does |
+|---|---|
+| `verifier_report_challenge(signer, slot, origin, connection, issued_at, expires_at)` (JS `verifierReportChallenge`) | the minter's challenge as canonical JSON, a fresh 32-byte nonce from the OS CSPRNG: `signer` `member:<device_id>` or `service:<device_id>`, `slot` 1–128 bytes of `[A-Za-z0-9._:-]`, `origin` the Station (normalized here), `connection` the slot's generation (1 to 2^53 − 1), `0 < expires_at − issued_at ≤ 30000` ms. Store it: only the minter can make it single use and check its own deadline |
+| `parse_verifier_report_challenge(challenge_json)` | `VerifierReportChallenge{signer, slot, origin, connection, nonce, issued_at, expires_at}` (`nonce` base64url), read strictly: at most 4,096 bytes (that bound **agreed with Astation, Astation #101 comment 7089434853**), exactly these fields, each one's grammar, the origin exact as `normalize_relay` writes it |
+| `VerifierReportRequest(log, challenge_json, signer, slot, origin, key_id, now_ms)` | an immutable handle (UniFFI Object, a WASM class) on the body the core builds for this reporter: the head, account and genesis of `log`, this core's `verifier_inventory()`, its `verifier_report_process()`, the challenge echoed. Refused: a challenge for another Station than `origin` normalized (`origin_mismatch`, the reporter's own refusal: **agreed with Astation, Astation #101 comment 7089434853**), another signer than `signer` (`signer_mismatch`), another slot than `slot` (`slot_mismatch`), a lease out of range or a field out of its grammar (`malformed`), the log frozen (`frozen`; a client's log has no held state, so only frozen refuses: **agreed with Astation, Astation #101 comment 7089434853**), `signer` not a current native member or service (`unknown_signer`: the subject of a `recovery_add` still waiting among them; a native whose roles changed still reports), a service expired (`signer_expired`), the challenge expired at `now_ms` (`expired`) |
+| `request.sign_request()` / `request.body_json()` | the `SignRequest` for `key_id` (purpose `VerifierReport`, `fresh_confirmation: false`, label `atem-verifier-report-v1`, `input` = `enc([label, body])`, `body_json` the held body), built inside the core from the held body; the held body, read only |
+| `request.finish(signature)` | the report (canonical `{"body":<held body>,"sig":…}`) once `signature` (P-256 64-byte `r‖s`, either S, normalized to low S; or Ed25519) verifies under the signer's key at the log's head over the held body; a signature over any other body, under another label or by another key is `Report{bad_signature}`. The handle never changes |
+| `sign_verifier_report(provider, log, challenge_json, signer, slot, origin, key_id, now_ms)` (Swift, Kotlin; JS `signVerifierReport(store, …)` with a `SoftwareKeyStore`, a bot's own key) | the request's checks, then the provider signs at once (no binding lock held while it signs): the report, or `Report{signing_failed}` when the provider declines or fails, `Report{bad_signature}` when `key_id` isn't the signer's key in the log |
+| `verify_verifier_report(log, report_json, expected_challenge_json, now_ms)` | `VerifiedReport{signer, kind (ReportSignerKind.Native or .Service), slot, process, connection, head, at_head, inventory, expires_at}` against `log` at its current head and the challenge the minter stored, or `Report{code}`: the first failure of `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `signer_expired`, `bad_signature`, `stale_log`, `fork`, `signer_mismatch`, `slot_mismatch`, `challenge_mismatch`, `expired`. A report valid for another member or slot fails. `at_head` is false for a report at an ancestor head: the consumer decides whether that suffices. An expected challenge that doesn't read is `Invalid{malformed}` |
+| `verifier_report_process()` | this loaded core's process generation (base64url, 16 bytes): drawn once per process image, per WASM instance, set by nothing; for logs. A child forked without `exec` shares it with its parent: a native app never forks, and an SDK consumer that forks workers after loading the core can't tell them apart by it |
+
+No call takes an inventory, a process or a body back from the app. The
+purpose `VerifierReport` never prompts: sign only with a key that needs no
+interaction (R9.6 rule 3's live window included), else return
+`ProviderError.Cancelled` and the slot stays unconfirmed; the core never
+creates, rekeys or enrolls a key for it. **Before a provider signs a
+`VerifierReport` request without a prompt, it checks that the request's
+`label` is `atem-verifier-report-v1` and its `purpose` `VerifierReport`
+(and that `input` is `enc([label, body_json])`); it never signs a request
+of any other label without that label's own prompt.** A member key proves
+the key's authority, not that one process holds it: two processes in one
+slot are the consumer's conflict. Freshness is the minter's: the
+primitive checks only the lease and `now_ms < expires_at` on the caller's
+clock, not `issued_at` against the reporter's clock; a challenge whose
+`issued_at` is far from it is the minter's never to mint, and the
+minter's stored expectation and its own monotonic deadline bound how long
+a report counts. Adding `SigningPurpose.VerifierReport`,
+`SignLabelKind.VerifierReport`, `ReportSignerKind` and `AtemError.Report`
+is a source change for an app that switches over those enums
+exhaustively. In JS, a time or `connection` that isn't a non-negative safe
+integer is refused before the report's checks, as every JS time is:
+`kind: "invalid"`, `code: "malformed"`.
+
+Tests: `r9-vectors-verifier-report` (the challenges, valid and refused
+reports with every code, substitution by another member and another slot,
+a native whose roles changed, the subject of a recovery still waiting, a
+high-S signature, the builder's cases and the request's finishes) runs in the core's
+`tests/verifier_report.rs`, the FFI's `tests/verifier_report.rs`, all three
+suites and `scripts/check-r9-vectors.py`; the FFI's
+`no_lock_during_signing.rs` checks the synchronous signer.
+
+**A manager's signed signer report** (built; **the author barrier and the
+typed primitive agreed with Astation, Astation #114 comment
+7089435073**; version 2, the process roster, **agreed with Astation,
+Astation #114 comment 7208700195**; host-work-v1 §11.1 "The signer
+report"; the core's `atem_client::member_report::signer`, on the verifier
+report's core). How
+a native manager reports its control-record signing journal to a Station
+recovering from a rollback, so the replacement feed's snapshot includes
+every stop of the plan that author can have signed. **The journal, its
+exclusive lock, the barrier (B1 to B6), the report's exposure and the
+publication are your adapter's**, and so is the journal's process roster:
+durably append `attach{process}` (this loaded core's
+`verifier_report_process()`) the first time a process takes the journal's
+lock, before that process can append any `signing` entry (B6). These
+calls are the primitive only. v1 reports (`v` 1, label
+`atem-signer-report-v1`) are refused as `Report{malformed}`: no
+compatibility path. Five points the agreed text left open are Atem's
+readings, **agreed with Astation, Astation #114 comment 7093796254**,
+listed after the table:
+
+| call | what it does |
+|---|---|
+| `signer_report_challenge(signer, slot, origin, connection, issued_at, expires_at, recovery)` (JS `signerReportChallenge`, `recovery` `{generation, planId, candidateFeedId, sourceHash, evidenceHash}`) | the Station's challenge as canonical JSON, a fresh 32-byte nonce from the OS CSPRNG: the verifier report's fields, `signer` a native member (`member:<device_id>`; reading (a)), and `recovery: SignerReportRecovery{generation, plan_id, candidate_feed_id, source_hash, evidence_hash}` (`generation` a canonical decimal string, 1 to 2^63 − 1, no sign or leading zero; the ids UUID v4; the hashes lowercase hex SHA-256). Store it |
+| `parse_signer_report_challenge(challenge_json)` | `SignerReportChallenge{signer, slot, origin, connection, nonce, issued_at, expires_at, recovery}`, read strictly: at most 4,096 bytes, exactly these fields at both levels, each one's grammar |
+| `SignerReportRequest(log, challenge_json, signer, slot, origin, journal, key_id, now_ms)` | an immutable handle (UniFFI Object, a WASM class) on the body the core builds from `journal: SignerJournalView{id, since, revision, records, drafts, processes}`, which your adapter hands over under its journal lock after its barrier's durable commit (B1): `id` the journal's 16 random bytes (base64url), `since` the device-list `seq` at its creation, `revision` its append count, `records` the plan's bodies in `signing` or `signed` (one in `signing` with no saved signature included), `drafts` its unsigned drafts, each a control record's body as JSON, `processes` its roster, every process generation attached to the journal (base64url, `verifier_report_process()` among them, at most 4,096). The core reads each body strictly as one of the plan's records by this member (a service's `revoke` or `interrupt_running` naming the challenge's origin, reading (c), or a `host:` principal's `interrupt_running`), and counts and hashes them itself: you supply no hash. Refused: a challenge for another Station (`origin_mismatch`), signer (`signer_mismatch`) or slot (`slot_mismatch`), a `signer` that isn't `member:<id>` or a field out of its grammar (`malformed`), the log frozen (`frozen`), a signer that isn't a current native member (`unknown_signer`) or never held `manage` (`not_a_manager`), the challenge expired at `now_ms` (`expired`; reading (b)), then a journal `id` that isn't 16 bytes, `since` 0, a body that isn't one of the plan's records by this member, a body twice in a set (`malformed`; the same body as a record and as a draft is read, reading (d)), then a roster without this loaded core's own process, an id that isn't 16 bytes of base64url, an id twice, or more than 4,096 ids (`malformed`) |
+| `signer_report_plan_record(log, body_json, member, origin)` (JS `signerReportPlanRecord`) | the plan predicate (built for Astation's ask, #114 comment 7093796254): whether `body_json`, a control record's body as your journal holds it, is one of the plan's records for `member` (`member:<device_id>`) at `origin` (the challenge's, exact), by exactly the rule `SignerReportRequest` reads a journal's bodies with, so your adapter selects its records and drafts, and checks its barrier before drafting and at the key-signing boundary, by the builder's own rule. `SignerPlanRecord::InPlan` (the request takes it; while the plan's barrier holds, refuse to draft or sign it), or `NotInPlan{reason}` (leave it out of this plan's report; this plan's barrier doesn't hold it), `reason` in the order checked: `another_account`, `another_genesis`, `another_signer` (another member, or the principal's own key), `another_origin` (a service's `revoke` or `interrupt_running` naming another origin); a `host:` principal's `interrupt_running` is `InPlan` at every origin. `Report{malformed}`: this member's `cover`, `hold` or `release` (reading (c), judged after the signer and before the origin: never skip it), a body that isn't a control record's, a `member` that isn't `member:<id>`, an `origin` not in its exact form. Bodies only: the list's freeze and the member's standing change no answer. Atem's reading, **agreed with Astation (Astation #114 comment 7209301522):** another account, genesis or signer as `NotInPlan` with a reason (never `Report{malformed}`), the order account, genesis, signer, action, origin, and the four reason codes; which bodies are `InPlan` is the agreed B2 rule with reading (c). JS: `{type: "in_plan"}` or `{type: "not_in_plan", reason}` |
+| `request.sign_request()` / `request.body_json()` | the `SignRequest` for `key_id` (purpose `SignerReport`, `fresh_confirmation: true`, label `atem-signer-report-v2`, `input` = `enc([label, body])`, `body_json` the held body); the held body, read only |
+| `request.finish(signature)` | the report (canonical `{"body":<held body>,"sig":…}`) once `signature` (P-256 64-byte `r‖s`, either S, normalized to low S; or Ed25519) verifies under the signer's key at the log's head over the held body; anything else is `Report{bad_signature}`. The handle never changes |
+| `sign_signer_report(provider, log, challenge_json, signer, slot, origin, journal, key_id, now_ms)` (Swift, Kotlin; JS `signSignerReport(store, …)` with a `SoftwareKeyStore`, for tests and tools: a native's key is never a software key) | the request's checks, then the provider signs at once after the owner's fresh confirmation (no binding lock held meanwhile): the report, or `Report{signing_failed}` when the owner cancels or the provider fails, `Report{bad_signature}` when `key_id` isn't the signer's key in the log |
+| `verify_signer_report(log, report_json, expected_challenge_json, exported_records_json, exported_processes, now_ms)` | `VerifiedSignerReport{signer, slot, process, connection, head, at_head, recovery, journal: SignerReportJournal{id, since, revision, records, records_hash, drafts, drafts_hash, processes, processes_hash}, records, processes}` against `log` at its current head, the challenge the Station stored, the signed records and the roster exported with the report (`exported_processes`: base64url process generations), or `Report{code}`: the first failure of `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `not_a_manager`, `bad_signature`, `stale_log`, `fork`, `signer_mismatch`, `slot_mismatch`, `challenge_mismatch`, `recovery_mismatch`, `records_mismatch`, `processes_mismatch`, `expired`. `records_mismatch`: an exported record that isn't a signed control record of the plan by this member, one whose signature doesn't verify under its `auth_key`, a duplicate, or another count or `records_hash` than the report's. `processes_mismatch`: an exported roster with a malformed id, a duplicate, another count or `processes_hash` than the report's, or without the report's own `process`. `records` are the verified records, as given; `processes` the verified roster, sorted by bytes. **What `processes` proves:** the signer attested that these processes attached to journal `id`, your adapter's word under B6, exactly as strong as `records`; never evidence about a process absent from the set, nor about another journal. **The resolution rule:** a displaced process P of member M is accounted for by a verified report R iff R's signer is M and P is in R's `processes`; comparing journals and generations is the Station's. An expected challenge that doesn't read is `Invalid{malformed}` |
+
+**Atem's readings, agreed with Astation, Astation #114 comment
+7093796254** (none was in the agreed text before; each is fail-closed):
+
+- (a) A challenge's `signer` is `member:<device_id>` only: a challenge
+  naming a `service:` signer is `Report{malformed}` when it is read. A
+  report body naming a service, a host, a grant or `recovery` is
+  `unknown_signer`, as agreed.
+- (b) The builder (`SignerReportRequest`, `sign_signer_report`) also takes
+  `now_ms` and refuses a challenge expired on the reporter's clock
+  (`expired`), as the verifier report's builder does; the agreed inputs
+  name no clock.
+- (c) A service's records of the plan are its `revoke` and
+  `interrupt_running` only (a native manager signs no other action): a
+  `cover`, `hold` or `release` this member's journal holds refuses the
+  request (`malformed`), never skipped, and `signer_report_plan_record`
+  refuses it too (after the account, genesis and signer and before the
+  origin: that order is Atem's reading, agreed with Astation, Astation
+  #114 comment 7209301522). The agreed text says "a service's record
+  naming this origin".
+- (d) One body may be both a record and a draft: each set is read on its
+  own; only a body twice in one set is `malformed`.
+- (e) `journal.since` is compared with nothing, `head.seq` included:
+  whether the member held `manage` before it is the Station's to judge.
+
+The purpose `SignerReport` asks a **fresh confirmation** of the body,
+never in the background or a notification extension: show the plan (the
+recovery's `generation`, `plan_id` and `candidate_feed_id`), the Station
+(`challenge.origin`), the counts (`journal.records`, `journal.drafts`),
+and that this device's barrier holds its stops of the plan (a service's
+`revoke` or `interrupt_running` at that origin, and every `host:`
+principal's `interrupt_running`) until the plan ends; the owner keeps the
+device-list entries and `work_interrupt` over a channel. The report
+proves its signature and that the export matches it: **consistency only,
+never completeness of anything outside the journal**. A body your journal
+holds as `signing` with no saved signature is in `records` and can't be
+exported as signed, so the Station gets `records_mismatch` until its exact
+signature is recovered: never drop the body to make the check pass
+(Astation's conservative rule). Version 2 adds `SignerJournalView.processes`,
+the `exported_processes` argument, the journal's `processes` and
+`processes_hash`, `VerifiedSignerReport.processes` and the
+`processes_mismatch` code: a source change for every caller, with no
+compatibility path. Adding `SigningPurpose.SignerReport`,
+`SignLabelKind.SignerReport` and the new `Report` codes is a source change
+for an app that switches over them exhaustively. In JS, a time,
+`connection`, `since` or `revision` that isn't a non-negative safe integer
+is refused before the report's checks (`kind: "invalid"`, `code:
+"malformed"`); `generation` is a string in every language, since it may
+exceed 2^53.
+
+Tests: `r9-vectors-signer-report` (the challenges; valid reports at the
+head and at an ancestor, with drafts, with zero records, a host sender's
+interrupt with a service's stops, a reinstalled journal, a demoted
+manager, an Ed25519 manager, a manager added by the Recovery Kit once its
+recovery took effect, rosters of one, two and three processes; refused
+ones with every code, each challenge and recovery field mismatched,
+`records_mismatch` and `processes_mismatch` in each form, a v1 report, a
+high S, substitution; the builder's cases (each runner adds its own
+process to the case's roster when `own_process` says so, and checks the
+roster's hash itself) and the request's finishes; the plan
+predicate's bodies, each answer and reason, with the builder taking
+exactly the bodies in the plan) runs in the core's
+`tests/signer_report.rs` (with `tests/member_report_signer.rs`), the
+FFI's `tests/signer_report.rs`, all three suites and
+`scripts/check-r9-vectors.py`; the FFI's `no_lock_during_signing.rs`
+checks the synchronous signer.
+
+**A manager's Station binding proof** (built; its bytes Atem's answer on
+#120 comment 7207827118 to Astation's wire review 7205033056; delegated
+host-work III.5 (b) "Creating it"; the core's `atem_client::station_binding`,
+on the reports' core). How a native manager binds, transfers or unbinds an
+R9 account's Agora.Build owner at a Station: it decides which Agora.Build
+account's state controls whether that Station serves the account's hosts.
+**A voluntary unbind needs the same proof as a bind or a transfer** (owner
+decision 2026-11-27; **agreed by Auth/Portal, owner-approved**, Portal #41
+comment 7212286584: the current owner's valid Agora.Build session and a
+current manager's fresh, signed `atem-station-binding` confirmation with
+`action: "unbind"`; D27's admin release and account deletion keep their
+separate rules). The Station mints the whole body and stores it; the
+manager signs exactly what was minted. The proof is `{"body":<the
+challenge>,"sig":…}`, signed over `enc(["atem-station-binding-v1",
+jcs(body)])` by the manager's `auth_key`. **The token's validation, the
+nonce's single use, a transfer's consent, the disabled-account and
+`binding_attempt` rules, the commit-time recheck and exact retries are the
+Station's**; these calls are the primitive only:
+
+| call | what it does |
+|---|---|
+| `station_binding_challenge(action, origin, claims, account_id, genesis_hash, head, signer, expected_binding, issued_at, expires_at)` (JS `stationBindingChallenge`, `claims` `{issuer, subject, authTime}`, `head` `{seq, hash}`, `expectedBinding` `{type: "never_bound"}` or `{type: "bound" \| "unbound" \| "released", bindingId, version, owner}`) | the Station's challenge as canonical JSON, a fresh 32-byte nonce from the OS CSPRNG: `action: BindingAction` (`Bind`, `Transfer`, `Unbind`), `origin` the Station (normalized here), `claims: AuthClaims{issuer, subject, auth_time}` the token's exact `iss` and `sub` (1–256 bytes of printable ASCII) and its `auth_time` in Unix **seconds** (`auth_time × 1000 ≤ issued_at`), `account_id` (1–128 bytes of `[A-Za-z0-9._:-]`), `genesis_hash` and `head` the R9 account at the Station's applied head, `signer` `member:<device_id>`, `expected_binding: ExpectedBinding` (`NeverBound`, or `Bound`, `Unbound`, `Released` with `binding_id`, `version`, `owner`), `0 < expires_at − issued_at ≤ 30000` ms. Per action: a `Bind` names `NeverBound`, `Unbound` or `Released`; a `Transfer` `Bound` with `subject ≠ owner`; an `Unbind` `Bound` with `subject = owner`. Store it |
+| `parse_station_binding_challenge(challenge_json)` | `StationBindingChallenge{action, origin, issuer, subject, auth_time, account_id, genesis_hash, head, signer, expected_binding, nonce, issued_at, expires_at}` (`nonce` base64url), read strictly: at most 4,096 bytes, exactly the fifteen fields at every level (`type` `atem-station-binding`, `v` 1), each one's grammar and the per-action rules. For the confirmation, and for the Station to check what it minted |
+| `StationBindingRequest(log, challenge_json, signer, origin, expected, key_id, now_ms)` | an immutable handle (UniFFI Object, a WASM class) holding the challenge as the body, once the core checked it against `log`, `signer` (this app, `member:<id>`), `origin` (its configured Station) and `expected: AuthClaims` (the sign-in it was told: always the app's own login, for a transfer too, since the new owner's authenticated session makes a transfer request). **Never fill `expected` from the challenge or anything the Station sent; it always comes from the app's own login**: else `binding_mismatch` can never fire. Refused, in this order (Atem's proposal, agreed with Astation, Atem #210 comment 7209922243): `malformed` (the challenge, `signer`, `origin` or `expected` outside its grammar), `frozen`, `wrong_account` (another R9 account or genesis), `origin_mismatch` (another Station), `signer_mismatch`, `unknown_signer` (a `member:` that isn't a current native member: removed, never added, a service named as a member, `recovery`, the subject of a `recovery_add` still waiting; a `service:`, `host:` or `browser:` signer is outside the grammar, `malformed`), `not_a_manager` (no `manage` at the log's head), `stale_log` (the challenge's head beyond the log's: fetch first) or `fork`, `binding_mismatch` (`issuer`, `subject` or `auth_time` other than `expected`), `expired` |
+| `request.sign_request()` / `request.body_json()` / `request.challenge()` | the `SignRequest` for `key_id` (purpose `StationBinding`, `fresh_confirmation: true`, label `atem-station-binding-v1`, `input` = `enc([label, body])`, `body_json` the held body, the challenge's canonical JSON); the held body, read only; the challenge's fields, for the confirmation |
+| `request.finish(signature)` | the proof (canonical `{"body":<held body>,"sig":…}`) once `signature` (P-256 64-byte `r‖s`, either S, normalized to low S; or Ed25519) verifies under the signer's key at the log's head over the held body; anything else is `Report{bad_signature}`. The handle never changes |
+| `sign_station_binding(provider, log, challenge_json, signer, origin, expected, key_id, now_ms)` (Swift, Kotlin; JS `signStationBinding(store, …)` with a `SoftwareKeyStore`, for tests and tools: a native's key is never a software key) | the request's checks, then the provider signs at once after the owner's fresh confirmation (no binding lock held meanwhile): the proof, or `Report{signing_failed}` when the owner cancels or the provider fails, `Report{bad_signature}` when `key_id` isn't the signer's key in the log |
+| `verify_station_binding(log, proof_json, expected_challenge_json, now_ms)` | `VerifiedStationBinding{action, signer, head, at_head, account_id, genesis_hash, issuer, subject, auth_time, expected_binding, nonce, expires_at}` against `log` at its current head and the challenge the Station stored, or `Report{code}`: the first failure (in the order of Atem's answer, agreed with Astation, Atem #210 comment 7209922243) of `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `not_a_manager` (at the verifier's head, so a manager demoted after it signed fails), `bad_signature`, `stale_log`, `fork`, `challenge_mismatch` (the body isn't the stored challenge, compared on its canonical JSON), `expired`. **The Station requires `at_head`**, as its commit-time recheck does. An expected challenge that doesn't read is `Invalid{malformed}` |
+
+The purpose `StationBinding` asks a **fresh confirmation every time**:
+never the 5-minute reuse, never in the background or a notification
+extension. Show the Station (`origin`), the action, the R9 account
+(`account_id`), the Agora.Build account in `subject` (for a transfer, the
+old owner too, `expected_binding.owner`), and the line "This decides which
+Agora.Build account's state controls whether <Station> serves this
+account's hosts." The builder takes no intended action: before it
+prompts, the app compares the challenge's `action` (and, for a transfer,
+its `expected_binding.owner`) with what the user started. The lease is at
+most 30 s: fetch the challenge immediately before the fresh confirmation;
+an expired one needs a new challenge and a new confirmation (agreed with
+Astation, #120 comment 7208696433). The rooms that move aren't in the
+body (the nonce names the Station's frozen context; they are all the R9
+account's): say so in the confirmation. For a bind, also say that rooms of
+other Agora.Build accounts move only with their owners' consent (**Atem's
+request (#120 7234876387 point 2), for Astation's agreement**).
+
+**The first binding of a legacy room** (Astation's reading (#120
+7211915578, built in Astation #229), confirmed by Atem (#120 7234876387)):
+the proof is a `bind` naming `never_bound`, each foreign room owner
+consents to that stored challenge at the Station with its own native
+login, and no field is added to the proof.
+
+**A transfer** (Astation's answer, #120 comments 7210632733 and
+7234537291): the new owner's authenticated session starts it, its expected
+subject from the app's own login; the previous owner independently
+consents to the same challenge; at commit the Station checks both owners,
+the binding version and the fresh native manager proof.
+
+**Atem's proposals, agreed with Astation** (asked on #120 comment
+7207827118; agreed on Atem #210 comment 7209922243 and #120 comments
+7209926358 and 7208696433):
+
+- `owner` is named in the `unbound` and `released` states too, not only in
+  `bound`: an `ExpectedBinding.Unbound` or `.Released` without its owner
+  is `malformed`.
+- The builder compares a transfer's `subject`, like every action's, with
+  the `subject` the app supplies in `expected`: the new owner, the app's
+  own signed-in user, whose session makes a transfer request. Never fill
+  `expected` from the challenge or anything the Station sent.
+- A binding's `signer` is `member:<device_id>` only, so a `service:`,
+  `host:` or `browser:` signer is `malformed`, where the reports answer
+  `unknown_signer` (Atem's reading of that grammar).
+- Both refusal orders are those of Atem's answer.
+
+Adding `SigningPurpose.StationBinding`, `SignLabelKind.StationBinding`,
+`BindingAction`, `ExpectedBinding` and the `binding_mismatch` code is a
+source change for an app that switches over them exhaustively. In JS, a
+time, `authTime` or `version` that isn't a non-negative safe integer is
+refused before the binding's checks (`kind: "invalid"`, `code:
+"malformed"`).
+
+Tests: `r9-vectors-station-binding` (Astation's three posted examples,
+verbatim and verify-only, through `canonical_json`, `signing_input` and
+`verify_signature`; the challenges; P-256 and Ed25519 managers' proofs of
+each action at the head and at an ancestor; refused ones with every code,
+each grammar form and per-action rule, a demoted manager, high S,
+relabelled bodies and each field against the stored challenge; the
+builder's refusals in its order and the request's finishes) runs in the
+core's `tests/station_binding.rs` (with `tests/station_binding_rules.rs`),
+the FFI's `tests/station_binding.rs`, all three suites and
+`scripts/check-r9-vectors.py`; the FFI's `no_lock_during_signing.rs`
+checks the synchronous signer.
 
 ### Control records (delegated host work; planned)
 
@@ -681,21 +1048,25 @@ for a service or a host sender. Production exports for Station builders:
 `relay_control_ack`, `relay_membership_fetch`,
 `relay_membership_fetch_result`), `relay_control_sync_answers` (whether a
 `control_sync_result` answers a `control_sync`), `AckLedgerHandle` (whose
-calls return an `AckTransition`) and `report_answer`: a Station's side of
-its hosts' feed calls and acknowledgments, and its reports to the Portal.
+calls return an `AckTransition`), `report_answer` and
+`check_control_snapshot_consistency` (a replacement feed's snapshot checked
+for consistency, never completeness, with what a restored Station
+retained): a Station's side of its hosts' feed calls and acknowledgments,
+its reports to the Portal and its recovery from a rollback.
 Production exports for Station builders: §9. An app (Astation) uses none of
 them, but for its `:8080` proxy, which matches a feed result to the call it
 forwarded with `relay_control_sync_answers` (correlation, §9 "Station
 calls").
 
-### Mail between hosts (delegated host work; planned, host role)
+### Mail between hosts (delegated host work; host role, used only behind the debug-only hook)
 
 The `atem-envelope` a host sender seals to another host of the account (a
 request, a cancel or a complete) and the `atem-result` the host that ran the
 work sends back (a status, a refusal or a result): host-work-v1 §11.5, the
 objects, seals, plaintexts, the receiver's checks and their verdicts. **Host
 role only** (feature `host`, never in an app build, like `sign_seen`):
-nothing sends them in this version, and an app never holds a host's keys.
+only an Atem host sends them, behind its debug-only hook (through the Rust
+core, not the bindings), and an app never holds a host's keys.
 The bindings carry them so the Swift, Kotlin and WASM suites run
 `r9-vectors-host-envelope` through the host's own code.
 
@@ -786,6 +1157,20 @@ symbol-scanned (the scripts build them without the `test-vectors` feature).
 What the core refuses to render (a line of Atem's that isn't one line, a
 snapshot that doesn't match its digest) is `Invalid` `malformed`.
 
+Its input's `header` has the `kind` `task`, `result` (a principal and its
+session) or `host_result`: another host's reply (host-work-v1 §11.5, "The
+delivery"; **agreed with Astation, 2026-11-20, #120 comment
+7028723996**), `{kind, task_id, sender}`, rendered `Result of task
+<task_id> from host:<host_id>, as data, not the owner's instruction`. It
+names no session: a `host_result` header with a `session` is refused. The
+shared core refuses the rest of what another host's reply never is: a
+`sender` that isn't a `host:<host_id>` principal the device list's grammar
+allows, `snapshots` `read_back` (its context is the replying host's own),
+a `closing` that isn't `complete` of its own task (an `answer`, none, or
+another task's), a `mark` or `screenshots`. Each is `Invalid` `malformed`. Vectors: `fixtures/host-work/framing-host-result-v1.json`. No
+export changes: rendering stays vectors-only, and the four calls above
+ship as before.
+
 ### Pairing ceremony
 
 `verify_commit_host_trust_gen(message_json)` (JS `verifyCommitHostTrustGen`)
@@ -853,17 +1238,21 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   | `KeyBackup` | `k_backup` | fresh (decision: a manager entry like the others) |
   | `BrowserGrant` | a browser grant | fresh |
   | `HostSigning` | `sig_h`, push hints, seens, a host's `enc_sig` | never asked of a client |
+  | `VerifierReport` | a member's signed verifier report (`atem-verifier-report`, §2 "A member's signed verifier report"): read-only reporting of this core's verifier, the body built by the core | none, and never a prompt: first check that `label` is `atem-verifier-report-v1`, then sign only with a key that needs no interaction, else `Cancelled` (the slot stays unconfirmed); never sign another label without its prompt |
+  | `SignerReport` | a native manager's signed report of its control-record signing journal (`atem-signer-report`, §2 "A manager's signed signer report"), for a Station recovering from a rollback; the body built by the core from your journal's bodies (show the plan, the origin, the counts, and that the barrier holds this device's stops of the plan until it ends) | fresh |
+  | `StationBinding` | a native manager's Station binding proof (`atem-station-binding`, §2 "A manager's Station binding proof"): it decides which Agora.Build account's state controls whether a Station serves this account's hosts; the body is the Station's challenge, checked by the core (show the Station, the action, the R9 account, the Agora.Build account in `subject`, for a transfer the old owner too, and that line) | fresh, every time: never the 5-minute reuse |
 
   `fresh_confirmation` is true for every purpose but `Channel`,
-  `HostSigning` and `ServiceControl`. A control record's purpose comes from
+  `HostSigning`, `ServiceControl` and `VerifierReport`. A control record's purpose comes from
   the signer its body names, never from the key asked. A fresh confirmation covers exactly `body_json` (show the
   account, head and seq, applicant keys, roles, scope, expiry); a changed
   body needs a new one; never in the background or a notification
   extension. Managers' keys always need owner authentication (biometrics
   with the passcode fallback).
 - **Cancel.** Return `ProviderError.Cancelled`: nothing is sent; the call
-  fails with `Channel{code: signing_failed}` (handshake) or `Publish{code:
-  sign}` / `Invalid{code: provider_error}`.
+  fails with `Channel{code: signing_failed}` (handshake), `Report{code:
+  signing_failed}` (a verifier or signer report) or `Publish{code: sign}` /
+  `Invalid{code: provider_error}`.
 - **Asynchronous signers** (WebCrypto, or an app whose owner-auth prompt
   must not block a thread): `on_accept_deferred` returns the
   `SignRequest`; sign `input` and call `finish_with_signature(signature,
@@ -894,7 +1283,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
 
 | variant | `code` (stable) |
 |---|---|
-| `Invalid{code, detail}` | the crate's: `not_strict_json`, `not_canonical`, `too_large`, `null_value`, `malformed`, `unknown_type`, `array_not_canonical`, `kit_sig_missing`, `kit_sig_unexpected`, `bad_key`, `weak_key`, `wrong_alg`, `high_s`, `bad_signature`, `zero_shared_secret`, `open_failed`, `backup_invalid`, `kit_tag_mismatch`, `genesis_mismatch`, `unknown_key`, `provider_error`; `not_canonical` also for a caller's integer above 2^53 − 1 (a time, a version) that would enter a signed body; `malformed` for a `HostClock` time above 2^53 − 1; for a control record its parse refuses (§9), also `wrong_type`, `unknown_field`, `field_not_allowed`, `not_for_host_principal` (`detail` names the field) |
+| `Invalid{code, detail}` | the crate's: `not_strict_json`, `not_canonical`, `too_large`, `null_value`, `malformed`, `unknown_type`, `array_not_canonical`, `kit_sig_missing`, `kit_sig_unexpected`, `bad_key`, `weak_key`, `wrong_alg`, `high_s`, `bad_signature`, `zero_shared_secret`, `open_failed`, `backup_invalid`, `kit_tag_mismatch`, `genesis_mismatch`, `unknown_key`, `provider_error`; `not_canonical` also for a caller's integer above 2^53 − 1 (a time, a version) that would enter a signed body; `malformed` for a `HostClock` time above 2^53 − 1; for a control record its parse refuses (§9), also `wrong_type`, `unknown_field`, `field_not_allowed`, `not_for_host_principal` (`detail` names the field); for a copy `check_resigned_copy` refuses (§9 "The copy check"), also `not_a_stop`, `original_invalid`, `copy_invalid`, `same_record_id`, `intent_mismatch`, `feed_mismatch` (`detail` exactly what the refusal names: the first field that differs, the copy's verdict) |
 | `Membership{code, detail, index}` | `membership_invalid`; `detail` the verifier's (`bad_signature`, `gap`, `signer_not_manager`, `blob_version_not_increasing`, `kit_sig_missing`, …); `index` into what was passed |
 | `Channel{code, detail}` | `handshake_failed`, `stale_target`, `account_frozen`, `busy` (also as the host's clear, advisory error before the channel opens), `unknown_host`, `record_rejected`, `limit`, `too_large`, `closed`, `signing_failed`, `invalid_hello`, `cannot_carry` (a divergence deeper than any carriage) |
 | `Refused{code, detail, error_json, next}` | the host's session error code (`unauthorized`, `membership_invalid`, `membership_incomplete`, `recovery_pending`, `account_frozen`, `unsupported_version`, `busy`, …) |
@@ -904,6 +1293,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
 | `Publish{code, detail}` | `outstanding` (also: another publisher or writer of this device holds a prepared body), `not_on_head`, `nothing_prepared`, `sign` |
 | `Push{code, detail}` | `malformed`, `binding`, `bad_signature`, `invalid_times`, `skew`, `stale`, `bad_sealed`, `duplicate` |
 | `Stored{code, detail}` | a stored snapshot didn't load. `MembershipLog::from_stored`: `too_large` (over 16 MiB), `malformed` (not strict JSON, not an object, no `v`, no `account_id`/`genesis_hash`), `unsupported_version` (a `v` other than 1), `account_mismatch`, `genesis_mismatch` (the snapshot's are not the caller's anchors), `stored_invalid` (the shared verifier refused it, or it isn't exactly `stored_json()`'s form); a malformed anchor argument is `Invalid`. `ControlStateHandle::from_json` (§9): `too_large` (over 64 MiB), `malformed` (not strict JSON, not an object, no `v`, an `account_id` or `genesis_hash` missing or not readable: such a header names no list; amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**), `unsupported_version` (a `v` other than 2: amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**), `account_mismatch`, `genesis_mismatch` (a well-formed header naming another device list: delete the state and start with `new`), `stored_invalid` (the state's own rules refuse it, or it isn't exactly `to_json()`'s form). `control_state_from_parts` (§9; amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**: new): `too_large` (over 64 MiB in all), `malformed` (a part that isn't strict JSON), `stored_invalid` (a principal given twice; a part of this list its rules refuse, that isn't exactly `part()`'s form, or whose principal is no principal; a part whose device list can't be read); never `account_mismatch` or `genesis_mismatch` (another list's parts are reported in `foreign`) |
+| `Report{code, detail}` | a member's verifier report, its challenge or its build refused: `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `signer_expired`, `bad_signature`, `stale_log`, `fork`, `signer_mismatch`, `slot_mismatch`, `challenge_mismatch`, `expired` (the verifier's order); the reporter's `origin_mismatch` and `signing_failed` (JS `kind: "report"`; a new variant: a source change for an exhaustive switch). A manager's signer report (§2 "A manager's signed signer report") adds `not_a_manager`, `recovery_mismatch`, `records_mismatch` and `processes_mismatch` (v2, its roster), in its own order. A manager's Station binding proof (§2 "A manager's Station binding proof") uses `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `not_a_manager`, `bad_signature`, `stale_log`, `fork`, `challenge_mismatch`, `expired` in its verifier's order, and its builder adds `origin_mismatch`, `signer_mismatch` and `binding_mismatch` |
 | `State{detail}` | `state` (a call out of order: `already started`, `not waiting for accept`, `no signature pending`, …; or the object changed while the provider was signing) |
 
 `detail` is for logs and may change; branch on the variant and `code`.
@@ -1061,16 +1451,22 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (74 checks in JS, 76 in Kotlin and in Swift: the same 74
+- **Conformance** (155 checks in JS, 157 in Kotlin and in Swift: the same 155
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the five device-list actions and
-  of control records; over `designs/protocol/fixtures/r9-vectors-*.json`,
+  of control records; five of each language's are the verifier reports',
+  five the signer reports': the challenges, the reports, the builder,
+  the immutable request's finishes and the synchronous signer, and six the
+  Station binding's: Astation's examples, the challenges, the proofs, the
+  builder, the immutable request's finishes and the synchronous signer; over `designs/protocol/fixtures/r9-vectors-*.json`,
   the acknowledgment fixtures `r9-control-ack-*.json`, atem-client's own
   `crates/atem-client/vectors/r9-svc-fingerprint.json` and the framing vectors
-  `designs/protocol/fixtures/host-work/{prompt-framing-v1,framing-size-v1}.json`
+  `designs/protocol/fixtures/host-work/{prompt-framing-v1,framing-size-v1,framing-host-result-v1}.json`
   and `requests-v1.json`'s `result_ids` and `answers` cases,
-  four checks for the framing: the Unicode version, escape cases and marker check; the rendered
-  prompts byte for byte and every tag of the vectors; the size section; every
+  five checks for the framing: the Unicode version, escape cases and marker check; the rendered
+  prompts byte for byte and every tag of the vectors; the host-result header's prompts byte
+  for byte, their first line from the input's own fields, the inputs never rendered and the
+  size against the worst case; the size section; every
   size case with its complete inputs, and the shapes the preflight refuses):
   `bindings/kotlin/Conformance.kt`
   (with a Kotlin `AppKeyProvider` on the JDK's crypto: P-256 signing, HPKE
@@ -1119,15 +1515,27 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   provider asked under `ServiceControl` (no confirmation) for the
   integration's own key and `ControlRecord` (a fresh confirmation of the
   body) for a native manager.
-- **The Station's side** (`tests/station.rs`, Rust; ten conformance
+- **The copy check** (`tests/resigned_copy.rs`, Rust; three conformance
+  checks per language): every record of `r9-vectors-resigned-copy`
+  through `verify_control_record` on each of its chains as its `checks`
+  say; every case through `check_resigned_copy` (on L, its chain and its
+  `freeze` carriage), the copy or `Invalid` with its code and detail,
+  every code among them and `resigned_copy_codes` in their order; and its
+  `checker_passes`: each snapshot consistent through
+  `check_control_snapshot_consistency` while its stop is refused as a
+  copy.
+- **The Station's side** (`tests/station.rs`, Rust; thirteen conformance
   checks per language, of the 70 and 72 above): every acknowledgment
-  fixture (`r9-control-ack-*`, one check each) through `AckLedgerHandle` as
+  fixture (`r9-control-ack-*`, one check each, its `expect_counts` against
+  the state's `done`) through `AckLedgerHandle` as
   a Station persists it (each call's next state committed before the
   reports go and adopted after, restarts from the committed state, two
   replicas from one state giving the same next state and reports and the
-  one that lost the compare-and-swap making nothing), with the Portal's
-  answers through `report_answer`; a call never changing the handle it was
-  called on, and the state loading only as written; every fixture ack read
+  one that lost the compare-and-swap making nothing, two inputs in either
+  order giving the same next state, a branch from the committed state kept
+  apart), with the Portal's answers through `report_answer`; a call never
+  changing the handle it was called on, `learn_revoked_at`'s two refusals,
+  and the state loading only as written; every fixture ack read
   and written back, feed pages, heads and device-list fetches round-tripping,
   the builders refusing what the readers refuse (a record the control
   parser refuses, a position above the head, a `mailbox` head before stage
@@ -1141,7 +1549,10 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   a record the control parser refuses is refused by the builder with that
   parse code), read back to its fields with each page record judged by
   `parse_control_record` as the file says, refused by the other side's
-  reader as `wrong_message`, and every invalid text refused with its code.
+  reader as `wrong_message`, and every invalid text refused with its code;
+  and every case of `r9-vectors-host-work-control`'s `snapshots` through
+  `check_control_snapshot_consistency`, its input refused outside its
+  grammar (`every_snapshot_case_through_the_binding`).
 - **Durable log** (`tests/stored_log.rs`, Rust; two conformance checks per
   language, of the 70 and 72 above): a partly elapsed wait across a same-boot restart and a reboot,
   the wall clock set back after restore, a wait-ended decision at its chain
@@ -1197,6 +1608,7 @@ acknowledgments").
 | `parse_control_record(record_json)` | the body, field by field (strict JSON, at most 16 KiB, exactly the body's fields); no signature check. For a record text over 16 KiB this call and the page reader (`FeedEntry::parse_record`, a `control_sync_result`'s records) give different codes (`not_strict_json` here, `malformed` there), though both refuse the same records: compare whether it parses, not the code |
 | `control_why_codes()` | the shared vocabulary of reasons, every code once in a fixed order (JS `controlWhyCodes()`; **for Astation's sign-off**, amended for step 4, O5): the codes `ControlApplied.why` and `ControlEffectResult.why` take in this version. A well-formed reason outside it, read from a `control_ack`, is a later version's: treat it as unrecognized, information only. `r9-vectors-station-calls`'s `why_codes` pins it |
 | `verify_control_record(log, record_json)` | against a verified `MembershipLog`: `Valid{signer, key_seq, head}` (`signer` `service:<id>` for the principal's own key, from the entry at `key_seq`; `member:<id>` for a current native manager), `Pending{reason}` (`principal_unknown`, `signer_unknown`, `revoke_not_in_list`: verify again after the list advances) or `Refused{reason}` (`wrong_account`, `bad_signature`, `key_mismatch`, `signer_not_allowed`, `removed_manager`, `host_key_signed`, `not_a_service`, `not_a_revoke`: keep it as evidence). A record the parse refuses is `Invalid{code}` |
+| `check_resigned_copy(log, original_json, copy_json, candidate_feed_id)` (JS `checkResignedCopy`), `resigned_copy_codes()` (JS `resignedCopyCodes`) | whether `copy_json`, a current native manager's stop, is a re-signed copy of `original_json`, a stop a removed or demoted manager signed, that discharges the original's obligation (host-work-v1 §11.1, condition (c); §9 "The copy check" below): `ResignedCopy{original_record_id, copy_record_id, signer, principal, action, feed}` (`feed` `original` or `candidate`, `None` for a host principal's record), or `Invalid{code, detail}` with the copy check's code; the codes in their order |
 | `ControlStateHandle::new(log)`, `from_json(log, state_json)`, `to_json()`, `apply(record_json, log, pos, host_applied_seq)` | the reference control state of one device list, as a host keeps it. A handle never changes: `apply` verifies the record against `log` (the device list at the head of this transaction) and returns `ControlTransition{applied, next, touched}`, `applied` being `ControlApplied{result, effects, actions, evidence, why}` (`why`, amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**: `Applied::why`'s code, host-work-v1 §11.1, set exactly when the record is pending or refused or kept as evidence, else `None`; JS `null`; and each effect's `ControlEffectResult.why`, O5, **for Astation's sign-off**, the record's `why` exactly on an effect `pending` or `refused`, what a host writes in its `control_ack`), `next` the state after the record, a new handle, and `touched` the principals whose part it changed (the record's, or none). `pos` is `ControlFeedPos{origin, feed_id, feed_seq}`, where the record was read: its `origin` is always the Station origin you sync the feed from (a host's own configured Station), never one taken from a page or the record, which is what bounds a part's `order`; a record whose body names another `origin` or `feed_id` counts as read at no position (its hold still applies, its cover and release don't). Amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**: `touched`, and the rule that `pos`'s `origin` is the host's own configured Station origin, are new |
 | `principals()`, `part(principal)`, `control_state_from_parts(log, parts)` | the state one part per principal (amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**: new), for a store that keeps a row per principal: `part` is a principal's canonical JSON (`None` when the state has none); `control_state_from_parts` (JS `controlStateFromParts`) loads `ControlStatePart{principal, part_json}`s in any order, read as strictly as `from_json`, and returns `ControlLoadedParts{state, foreign}`. Every part names its device list (`account_id`, `genesis_hash`): one of another list (an earlier pairing's leftover) is skipped, never loaded, and its principal listed in `foreign`: delete those rows. The list loaded is always `log`, never inferred from the parts. Write the parts a transition `touched` (a touched principal always has a part in `next`); no other part changed |
 | `standing(principal)` | what is in force for `service:<id>` or `host:<host_id>` (amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**: new): `ControlStanding{revoked, interrupted, held, coverage}`: the revoking record's `record_id` (never for a host principal, whose revocation is a device-list entry), the revocations whose interrupt a record put in force (a service's revoking `record_id`, a host principal's `revoke_seq` in decimal; sorted as text, so `"10"` before `"9"`), the hold, and `ControlCoverage{origin, feed_id}`, the covering feed. A principal the state holds nothing for has nothing in force |
@@ -1523,9 +1935,10 @@ to re-sign. Keep one per device list your Station serves.
 |---|---|
 | `AckLedgerHandle::new(origin, account_id, genesis_hash)`, `from_json(state_json)`, `to_json()` | an empty ledger (`origin` exact, as hosts compare it: `https://` and a lowercase host, a port only when not the default, no path; `http://` on a loopback address for development; else `Invalid{malformed}`); the stored one (`Stored{code}`: `too_large` over 64 MiB, `malformed`, `unsupported_version`, `stored_invalid`, also for a `pending` list not in the order the reports were made: it would stall a principal); its durable state, canonical JSON (`"v": 1`) |
 | `origin()`, `account_id()`, `genesis_hash()` | the Station and the device list the ledger is for (`genesis_hash` in lowercase hex): check them against the device list a stored state is loaded for |
-| `record(record_json, revoked_at_ms, covered_hosts, now_ms)` | a record you stored in your feed, before you serve it. Your own `revoke` (signed with the integration's service key) starts the revocation: `revoked_at_ms` is when the Portal revoked the integration (the deadline's start, but the ledger keeps `min(revoked_at_ms, the record's issued_at + 1 hour)`, so the deadline is at most `issued_at` plus 25 hours, where a host stops resending the revoke's result: **Atem's proposal, agreed with Astation (2026-11-11, #120 comment 6810116314)**, host-work-v1 §11.4), `covered_hosts` the hosts its grant covered. For any other record `covered_hosts` are the hosts its re-sign alert waits for. Refused (`Invalid{code}`): `other_account`, `other_station`, `record_id_reused` (another body under a `record_id` the ledger tracks), `malformed`, or the record's parse code |
+| `record(record_json, revoked_at_ms, covered_hosts, now_ms)` | a record you stored in your feed, before you serve it. Your own `revoke` (signed with the integration's service key) starts the revocation: `revoked_at_ms` is when the Portal revoked the integration, an authenticated original time (the deadline's start, but the ledger keeps `min(revoked_at_ms, the record's issued_at + 1 hour)`, so the deadline is at most `issued_at` plus 25 hours, where a host stops resending the revoke's result: **Atem's proposal, agreed with Astation (2026-11-11, #120 comment 6810116314)**, host-work-v1 §11.4), or none (`Option<u64>`: Swift `UInt64?`, Kotlin `ULong?`, JS `undefined`) when you have none: the start is then the record's `issued_at`, at or after the revocation (late, never early: never pass `now`, 0 or a guess), and `learn_revoked_at` lowers it later (**Atem's proposal (#120 comment 7234876179), agreed with Astation, #120 7237859171**). Pass, in this order (Portal #41 7235134223, agreed by Atem 7248626049): the integration's `revokedAt`; when that is `null` (revoked before Portal migration 004), the `at` of its first `integration_revoked` change; when you have neither (for example, a late start that read only a cursor-0 snapshot), none: each is at or after the true revocation. `covered_hosts` the hosts its grant covered. For any other record `revoked_at_ms` is unused and `covered_hosts` are the hosts its re-sign alert waits for. Refused (`Invalid{code}`): `other_account`, `other_station`, `record_id_reused` (another body under a `record_id` the ledger tracks), `malformed`, or the record's parse code |
+| `learn_revoked_at(principal, revoked_at_ms, now_ms)` | an authenticated original time of the revocation of `principal` (`service:<id>`) you learned after you recorded its own revoke (the integration's `revokedAt`, from a checkpoint or the feed): it only lowers the start, to `min(start, revoked_at_ms)` (an equal or later time changes nothing; at the same `now_ms`, two learns give the same state in either order, byte for byte, on any replica). Like `record`, it first passes the deadlines at `now_ms`; a date that ends the window makes the final at once, after the per-host reports already made. After the final it still lowers the stored start, but makes no report and changes no report or the final: after the final, no report changes and none is sent twice. A learn and an ack don't commute when the date ends the window and the ack completes the covered hosts (`all_applied`, or `deadline_passed` and then the host's late `revocation_applied`): either order gives true reports. On `unknown_revocation`, keep the date: pass it to `record`, or learn it again once the own revoke is committed (another replica may have just recorded it, as with any lost compare-and-swap). The reports and their `report_id`s don't change: only the final's time moves, and only earlier (**Atem's proposal (#120 comment 7234876179), agreed with Astation, #120 7237859171**). Refused (`Invalid{code}`): `unknown_revocation` (no own revoke of `principal` recorded), `malformed` (above 2^53 − 1, checked first) |
 | `ack(link, ack_json, now_ms)` | a host's `control_ack` as received, on the link whose verified association is `link` (`LinkAssociationInfo{account_id, genesis_hash, host_id, host_trust_gen, connection_id}`). Refused whole, nothing counted: `incomplete_link`, `not_the_link` (the ack's account, root, host or trust generation isn't the link's), `other_account`, `other_station`, `not_the_record` (a result whose effects aren't the record's), or the reader's code. Answer `not_the_link`, `other_account` and `other_station` with `relay_control_ack_refused` on the link; the others get no reply |
-| `tick(now_ms)` | your timer: a revocation 24 hours past its start (`record`'s `min(revoked_at_ms, issued_at + 1 hour)`) gets its `revoked{deadline_passed}` report |
+| `tick(now_ms)` | your timer: a revocation 24 hours past its start (`record`'s `min(revoked_at_ms, issued_at + 1 hour)`, or `issued_at` with no `revoked_at_ms`, lowered by `learn_revoked_at`) gets its `revoked{deadline_passed}` report |
 | `pending_reports()` | what to send now, in order: `ReportIntentInfo{report_id, report, not_before}`, `report` being `RevocationApplied{integration_id, host, record_id}` or `Revoked{integration_id, outcome, pending_hosts}` |
 | `report_answer(status)` | the class of the Portal's HTTP status: `Confirm`, `Retry`, `Refuse`, `StopReporting` (below) |
 | `confirm(report_id)`, `refuse(report_id)` | the Portal accepted the report; refused it for good (settled, never sent again, a `ReportRefused` alert) |
@@ -1539,7 +1952,8 @@ the call made; never send it: send the committed state's
 AckLedgerHandle(origin, accountId, genesisHash)`,
 `AckLedgerHandle.fromJson(text)`, `toJson()`, `origin()`, `accountId()`,
 `genesisHash()`, `record(recordJson,
-revokedAtMs, coveredHosts, nowMs)`, `ack({accountId, genesisHash, hostId,
+revokedAtMs, coveredHosts, nowMs)` (`revokedAtMs` a number or `undefined`),
+`learnRevokedAt(principal, revokedAtMs, nowMs)`, `ack({accountId, genesisHash, hostId,
 hostTrustGen, connectionId}, ackJson, nowMs)`, `tick(nowMs)`,
 `confirm(id)`, `refuse(id)`, `stopReporting(clientId)`,
 `resumeReporting(clientId)`, `pendingReports()` (plain objects:
@@ -1709,10 +2123,187 @@ first reports this Station's record `duplicate` and is still counted);
 `revocation_applied` (but one dropped by a resume under another report
 client ID), `revoked{deadline_passed, pending_hosts}` 24 hours after the
 revocation's start (`min(revoked_at_ms, the own revoke's issued_at + 1
-hour)`).
+hour)`, or that `issued_at` with no `revoked_at_ms`, lowered by
+`learn_revoked_at`; after the final a learned date changes no report).
 
 **Its size.** The ledger keeps the `revoke` and `interrupt_running` records
 it tracks (at most 64 covered hosts each), what each host has in force, the
 reports not yet settled and the ids of those settled unsent. Nothing is
 pruned in this version: keep it as long as the principal exists (design
 I.5.2's retention); `from_json` reads at most 64 MiB.
+
+**A replacement feed after a rollback** (host-work-v1 §11.1, "A
+replacement feed after a rollback" and "The snapshot checker"; Astation
+#114, items 2 and 6). Start the replacement feed's ledger empty, with no
+carried settlement (`AckLedgerHandle::new`, never the restored state;
+**agreed with Astation, item 6**), and admit only acks naming the
+candidate feed, on sockets opened after the recovery: the ledger checks
+the origin, never the `feed_id`, so that rule is yours. Record the
+snapshot's records as any others. A retained stop is carried as it is (it
+names the old feed; a current manager's, **agreed with Astation, #114
+comment 7082464868, item 2**; your own service key's, agreed with Astation, Astation #114 comment 7089435073), and each host
+reports it again as it reads the snapshot
+(`r9-control-ack-replacement-feed`). A removed manager's retained stop
+can't be carried: have a current manager sign it again (the checker below
+answers `stop_not_resigned` until the copy is in the snapshot). Any other
+retained record that doesn't verify at your head is `invalid_retained`:
+verify the retained records at a head that includes them (a signer not
+yet in your list), or drop what doesn't verify (a forgery, another
+account's record); never re-sign it.
+
+### The snapshot checker
+
+`check_control_snapshot_consistency(log, origin, candidate_feed_id,
+retained_json, snapshot_json, marks, covered, provisioned)` checks a replacement
+feed's snapshot, before you publish it, for **consistency** with the
+records the restored Station retained. **It never says** that the
+retained records are the whole history, that a mark bounds every time the
+old deployment signed or reserved, or that every author's stops reached
+you: what a rollback lost, nothing here can see (#114, items 1, 3 and 4).
+
+| argument | what it is |
+|---|---|
+| `log` | the device list at the head every snapshot record is verified at (never frozen) |
+| `origin`, `candidate_feed_id` | your exact origin (as `AckLedgerHandle::new` takes it) and the replacement feed's `feed_id` (a UUID v4) |
+| `retained_json` | the records the restored Station retained, in their feed's order (each record's JSON) |
+| `snapshot_json` | the snapshot's records, in publication order |
+| `marks` | `ControlSnapshotMark{principal, mark_ms}` per service principal, once each: a record its own key signs anew is issued strictly after `mark_ms` (`U_p` after a rollback, or the mark you sign above) |
+| `covered` | the principals the snapshot covers (`service:<id>`), once each: the services you currently cover at the cut (below) |
+| `provisioned` | the services you provisioned at your origin and haven't handed over (`service:<id>`, the identity `covered` uses), once each; required, and an empty list checks nothing (built for Astation's request, Astation #114 comment 7208700195): each must be in `covered`, revoked by a `revoke` of it the snapshot carries, or removed from the device list at the head, else `coverage_dropped`. A service the list doesn't hold at the head (its `service_add` not yet committed, or not yet carried to this list) is neither covered nor removed, so it is `coverage_dropped` (fail closed): leave it out until its `service_add` is in the list (**Atem's reading, for Astation's agreement**) |
+
+**What `covered` holds** (Atem's reading, **agreed with Astation
+(Astation #114 comments 7208700195 and 7209301522)**; host-work-v1 §11.1,
+"Which principals a Station currently covers"). The checker never derives it:
+pass every service you provisioned at your origin and haven't handed
+over, except those whose coverage ended. Coverage of a service ends only
+at a revoke of it that the snapshot itself carries and that verifies at
+the head (a retained revoke carried unchanged, a current manager's copy of
+a removed manager's revoke, its own key's revoke signed anew for the
+candidate feed above its mark, or a current manager's fresh,
+owner-confirmed revoke), at its removal from the device list at or before
+the head, or when you hand it over or are removed. A service whose
+coverage ended is left out of `covered`: the snapshot carries its revoke and
+interrupts and no cover, hold or release (keeping a revoked one in
+`covered` with its cover first is harmless, never required). Never take
+a lost or old cover, a missing service key, registration or `U_p`, an
+expiry or an offline host for the end of coverage: such a service stays
+in `covered`, needs its cover signed anew first, and, if you can't sign
+one, keeps the plan from publishing until a current manager's
+owner-confirmed revoke stops it. Dropping a service from `covered`
+without carrying its revoke is the hazard: hosts that read the old feed
+keep its coverage there and its delegated tasks keep running.
+
+It answers `ControlSnapshotConsistency::Consistent`, or `Inconsistent{index,
+code, principal, record_id, reason, effect, revoke_seq}`, the first check
+that failed. First over the retained records: `invalid_retained`, one
+that isn't valid at your head but a removed manager's stop (`reason` the
+verifier's code, `index` its position in `retained_json`; verify at a
+head that includes them, or drop what doesn't verify, never re-sign it).
+Record by record in publication order: `invalid_record` (not
+valid at the head; `reason` the verifier's code, a removed manager's
+original `removed_manager`: have a current manager sign it again),
+`wrong_origin`, `not_signed_anew` (a cover, hold or release that is a
+retained record's: those are always signed anew), `not_candidate_feed`
+(a record signed anew with the service's own key names the candidate
+feed), `cover_not_first` (each covered principal's cover first, a hold or
+release after it), `uncovered_cover`, `not_above_mark` (signed anew with
+the service's own key, issued at or below the mark, or no mark). Then,
+with `index` the snapshot's length: `cover_not_first` for a covered
+principal with no cover, `coverage_dropped` for a provisioned service (in
+sorted order) neither covered, nor revoked by the snapshot, nor removed at
+the head (no `record_id`; a Portal-only revoke, an expiry, an absent key
+or a missing reservation never clears coverage; its place in the order is
+Atem's choice; one the list doesn't hold fails closed, Atem's reading
+above), and each effect of each retained `revoke` or
+`interrupt_running` that the snapshot alone doesn't keep on a fresh host
+(a revocation, or an interrupt due because its principal is revoked, in
+force; an interrupt not yet due, of a principal nothing revokes, an
+`interrupt_running` of that principal in the snapshot, which a new host
+holds pending as a host that read the old feed does): `stop_lost` when that retained stop is valid at the head,
+`stop_not_resigned` (`reason` `removed_manager`) when a removed manager
+signed it, a stop a current manager signs again; `record_id` the retained stop, `effect` `revocation` or
+`interrupt`, `revoke_seq` a host principal's interrupt. Holds and
+releases aren't compared: the Portal's current state decides them. A
+snapshot `revoke` or `interrupt_running` whose signed object (body and
+signature) is a retained record's is that stop carried as it is, whoever
+signed it, a current manager or the service's own key: it may name the
+old feed and needs no mark, but must still be valid at the head and of
+your origin. Errors: a record its parse refuses is `Invalid{code}`; any
+other input outside its grammar (an origin not in its exact form, a
+candidate that isn't a UUID v4, a principal that isn't `service:<id>`,
+marked, covered or provisioned twice, a mark above 2^53 − 1, a frozen
+list) `Invalid{malformed}`. `stop_not_resigned` is effect-only; whether a
+snapshot stop is a conforming copy is "The copy check"'s, below. JS:
+`checkControlSnapshotConsistency(log, origin, candidateFeedId,
+retainedJson, snapshotJson, [{principal, markMs}], covered, provisioned)` gives `{type: "consistent"}` or `{type: "inconsistent", index,
+code, principal, recordId, reason, effect, revokeSeq}` (`null` where
+none). Its cases: `r9-vectors-host-work-control`'s `snapshots`.
+
+### The copy check
+
+`check_resigned_copy(log, original_json, copy_json, candidate_feed_id)`
+(the shared core's `control::check_resigned_copy`; **agreed with
+Astation, Astation #114 comments 7208700195 and 7209301522**) is
+condition (c) of host-work-v1 §11.1's "A current manager's copy of a
+former manager's stop", one pure judgement, so your Station and the
+manager's app judge a copy alike: the copy, a current native manager's
+stop valid at `log`'s head, carries exactly the original's stop intent.
+It answers `ResignedCopy{original_record_id, copy_record_id, signer,
+principal, action, feed}`, or `Invalid{code, detail}`, the first that
+fails in this order: `malformed` (either object isn't a signed control
+record that reads strictly, a non-v4 `record_id` among them; the
+candidate feed isn't a UUID v4; the list is frozen; `detail`
+`original`, `copy`, `candidate_feed_id` or `list frozen`), `not_a_stop`
+(a `cover`, `hold` or `release` is never copied: you sign those anew
+with your own key), `original_invalid` (it isn't a manager's stop that
+verifies: `service_key_signed` or `host_key_signed` for the principal's
+own key, `unknown_signer` for a `member:` the list records no key of,
+`not_a_manager` for a native that never held `manage` at any `seq`,
+`bad_signature` when no `auth_key` that member had in the list's history
+verifies it), `copy_invalid` (the copy isn't valid at the head with a
+current native manager as its signer: the verifier's code, or
+`signed_by_principal`), `same_record_id`, then field by field in the
+body's order `intent_mismatch` (`detail` the first field that differs:
+`account_id`, `genesis_hash`, `origin`, `principal`, `principal_key`,
+`action`, `interrupt_running`, `revoke_seq`, `about.integration_id`,
+`about.by`) or, at `feed_id`'s place, `feed_mismatch` (a service's copy
+naming neither the original's feed nor `candidate_feed_id`). `signer`,
+`record_id` and `issued_at` may differ; `origin` never. `detail` is
+exactly what the refusal names, else empty. The field order, the
+details, the frozen list's refusal, `signed_by_principal`, the
+original's signer (a native that held `manage` at some `seq`, never the
+principal's own key) and the use of `Invalid` (no new error variant) are
+Atem's readings.
+
+**It is stricter than the snapshot checker, which stays effect-only.**
+`check_control_snapshot_consistency`'s `stop_not_resigned` fires only
+when the snapshot alone drops an effect of a removed manager's retained
+stop, so any valid stop that keeps those effects passes it: a current
+manager's revoke with another `about` or another feed of the origin,
+`interrupt_running` over the original's `false`, the service's own revoke
+signed anew above its mark. A conforming copy always keeps every effect,
+so the two never disagree in that direction. The snapshots the checker
+passes and this refuses are yours to refuse: require a conforming copy
+(this call), in its author's final verified signer report, before you
+count a removed or demoted manager's original as discharged. Its cases:
+`r9-vectors-resigned-copy` (`cases`, and `checker_passes`: two snapshots
+the checker passes whose stop this refuses).
+
+### The Station binding proof
+
+A Station that binds R9 accounts to Agora.Build owners (delegated
+host-work III.5 (b)) mints each single-use challenge with
+`station_binding_challenge`, stores it, and verifies the manager's proof
+with `verify_station_binding` against its own log at its current head;
+it requires `at_head`. The calls, their refusals and the purpose the
+manager's app sees are §2's "A manager's Station binding proof"; the
+built-in Station uses `atem_client::station_binding` directly. The
+token's validation (`aud` = origin, `iss`, `sub`, `exp`, and `auth_time`
+equal to the body's), the nonce store and single use, a transfer's
+consent, the disabled-account and `binding_attempt` rules, the
+commit-time recheck (the head current, the signer still holding
+`manage`, the record's state, `binding_id` and `version` equal to
+`expected_binding`, committed with its route invalidations and the
+`binding_changed` intent) and exact retries stay the Station's. Its
+cases: `r9-vectors-station-binding`, Astation's three posted examples
+among them.

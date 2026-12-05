@@ -30,13 +30,25 @@
 //!   verify) and the reference control state with its per-effect results,
 //!   production exports for Station builders;
 //! - [`station`]: the Station's side of delegated host work: the relay
-//!   calls (strict readers and builders) and the reference acknowledgment
-//!   ledger with its reports to the Portal, production exports for Station
-//!   builders;
+//!   calls (strict readers and builders), the reference acknowledgment
+//!   ledger with its reports to the Portal, and a replacement feed's
+//!   snapshot checked for consistency (never completeness) with what a
+//!   restored Station retained, production exports for Station builders;
 //! - `host_mail` (feature `host`; planned, host role only): envelopes and
 //!   results between hosts, sealed and judged by the receiver's checks;
+//! - [`member_report`]: a member's signed verifier report (session-v1 R9.2,
+//!   Astation #101): the minter's challenge and verifier, the reporter's
+//!   synchronous signer and its immutable `VerifierReportRequest`; and its
+//!   [`member_report::signer`], a native manager's signed report of its
+//!   signing journal (host-work-v1 §11.1, Astation #114 item 4), with its
+//!   immutable `SignerReportRequest`;
+//! - [`station_binding`]: a native manager's Station binding proof
+//!   (delegated host-work III.5 (b)): the Station's challenge and verifier,
+//!   the manager's synchronous signer (a fresh confirmation every time) and
+//!   its immutable `StationBindingRequest`;
 //! - [`host_work`]: a task's `result_id` (host-work-v1 §11.5), the
-//!   derivation the connection checks a `reply_query`'s reply against;
+//!   derivation the connection checks a `reply_query`'s reply against, and
+//!   the request reader and result correlation the connection applies;
 //! - [`encoding`]: canonical JSON, `enc`, signing inputs and hashes;
 //! - [`framing`]: the prompt framing's escaping and marker check, the
 //!   Unicode version pinned for them and a task's preflight size check
@@ -68,11 +80,13 @@ pub mod host_mail;
 pub mod host_work;
 pub mod kit;
 pub mod log;
+pub mod member_report;
 pub mod provider;
 pub mod publish;
 pub mod push;
 pub mod service;
 pub mod station;
+pub mod station_binding;
 pub mod station_route;
 pub mod types;
 #[cfg(feature = "wasm")]

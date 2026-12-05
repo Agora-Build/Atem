@@ -339,7 +339,7 @@ fn a_key_that_cant_be_kept_fails_the_pin() {
 fn a_list_that_cant_be_pinned_is_refused() {
     let case = Case::new();
     let entries = case.membership();
-    // No list at all (an r8 Astation).
+    // No list at all (an Astation that sends none).
     assert!(
         case.verify(None, |_| {})
             .unwrap_err()
@@ -419,7 +419,7 @@ fn a_host_key_that_isnt_the_lists_fails() {
 }
 
 /// A pin interrupted after it began leaves only leftovers, which fail
-/// closed until the next pin or unpair, never an r8 host.
+/// closed until the next pin or unpair, never a host with no device list.
 #[test]
 fn an_interrupted_pin_fails_closed() {
     let case = Case::new();

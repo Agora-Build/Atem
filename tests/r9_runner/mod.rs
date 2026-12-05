@@ -122,6 +122,24 @@ pub fn not_expressible(scenario: &Value) -> Option<String> {
         (Some("vectors"), _) if name == "r9-vectors-station-calls" => {
             "known-answer Station call messages (exact bytes between a host and its Station), no host process: crates/atem-client/tests/vectors.rs (the shared builders and readers) and scripts/check-r9-vectors.py".into()
         }
+        (Some("vectors"), _) if name == "r9-vectors-mailbox-calls" => {
+            "known-answer mailbox calls (exact bytes between a host and its Station) and the Station's mailbox scenarios, no host process: crates/atem-client/tests/mailbox_calls.rs (the shared builders and readers, and the reference mailbox) and scripts/check-r9-vectors.py".into()
+        }
+        (Some("vectors"), _) if name == "r9-vectors-required-verifier" => {
+            "unsigned device-list entry bodies and the signing gate's requirement of each (R9.2), no host process: crates/atem-client/tests/required_verifier.rs (the shared core's required_version) and crates/atem-client-ffi/tests/required_verifier.rs (the production export); scripts/check-r9-vectors.py doesn't check it".into()
+        }
+        (Some("vectors"), _) if name == "r9-vectors-signer-report" => {
+            "a native manager's signed report of its control-record signing journal (host-work-v1 §11.1 \"The signer report\"), between a native app and the Station that minted its challenge, no host process: crates/atem-client/tests/signer_report.rs (the shared core's member_report::signer), crates/atem-client-ffi/tests/signer_report.rs (the production export) and scripts/check-r9-vectors.py".into()
+        }
+        (Some("vectors"), _) if name == "r9-vectors-resigned-copy" => {
+            "a current manager's re-signed copy of a removed or demoted manager's stop (host-work-v1 §11.1, condition (c)), judged by a Station or the native app, no host process: crates/atem-client/tests/resigned_copy.rs (the shared core's control::check_resigned_copy), crates/atem-client-ffi/tests/resigned_copy.rs (the production export) and scripts/check-r9-vectors.py".into()
+        }
+        (Some("vectors"), _) if name == "r9-vectors-station-binding" => {
+            "a native manager's Station binding proof (delegated host-work III.5 (b)), between a native app and the Station that minted its challenge, no host process (hosts never see it): crates/atem-client/tests/station_binding.rs (the shared core's station_binding), crates/atem-client-ffi/tests/station_binding.rs (the production export) and scripts/check-r9-vectors.py".into()
+        }
+        (Some("vectors"), _) if name == "r9-vectors-verifier-report" => {
+            "a member's signed verifier report (R9.2 \"How a verifier reports itself\"), between a native app, an SDK process or a bot and the signer that minted its challenge, no host process: crates/atem-client/tests/verifier_report.rs (the shared core's member_report), crates/atem-client-ffi/tests/verifier_report.rs (the production export) and scripts/check-r9-vectors.py".into()
+        }
         (Some("vectors"), _) => "known-answer vectors (exact bytes), no host process: crates/atem-client/tests/vectors.rs (and channel_fixtures.rs for the handshake)".into(),
         (_, Some("client")) if name == "r9-handshake-wrong-head" => {
             "the client refusing an accept with the wrong head: no host acts in it (crates/atem-client/tests/channel_fixtures.rs)".into()

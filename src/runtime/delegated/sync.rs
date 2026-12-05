@@ -105,10 +105,15 @@
 //!   #120). A link's association with its Station is the host identity
 //!   its socket was authenticated under, and its route proof that
 //!   identity's (session-v1 R9.7b): the account, device and trust
-//!   generation, and the device list's genesis ([`HostIdentity`]). When
-//!   the host's identity changes while the link is up (`atem pair verify`
-//!   rebinding on the live link, a new trust generation, account or
-//!   genesis), the old association is never relabelled the new one's: the
+//!   generation, the device list's genesis and the host's
+//!   `host_channel_key` ([`HostIdentity`]). When the host's identity
+//!   changes while the link is up (`atem pair verify` rebinding on the
+//!   live link, a new trust generation, account, genesis or key), or
+//!   while Astation authenticates it again (the link is down until
+//!   Astation answers, then back on the same socket: the socket, its
+//!   identity and a move are kept across the drop, so a change before or
+//!   during the window counts against it), the old association is never
+//!   relabelled the new one's: the
 //!   live call is retired, its page drained when it comes, a read from 0
 //!   included (never the new identity's store's first read, however full),
 //!   and nothing more is asked or applied on that socket, a new generation
@@ -228,6 +233,11 @@ pub enum Closed {
     /// authenticated: nothing more on it, until a link authenticated under
     /// the new identity.
     IdentityMoved,
+    /// The Station suspended this host's service (the delegated host-work
+    /// design III.5, `service_suspended`): on a relay or routed link
+    /// nothing more on its socket, until a new one; on Astation's local
+    /// link as a refusal, until a page asked after the backoff reads.
+    Suspended { origin: String, text: String },
 }
 
 impl Closed {
@@ -257,6 +267,12 @@ impl Closed {
                 format!("reading the control feed (0 of {head})")
             }
             Closed::IdentityMoved => IDENTITY_MOVED.into(),
+            Closed::Suspended { origin, text } => {
+                format!(
+                    "{origin}: {}; retrying",
+                    crate::app::suspension::shown(text)
+                )
+            }
         }
     }
 }
@@ -275,12 +291,14 @@ pub const IDENTITY_MOVED: &str =
 
 /// The host identity a Station association is made under (host-work-v1
 /// §11.4, "An identity change"): the session host's account, device and
-/// trust generation, and the pinned device list's genesis (none without
-/// one).
+/// trust generation, the pinned device list's genesis (none without one),
+/// and the public half of the host's `host_channel_key` (none without one),
+/// whose route proof a relay link's association is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostIdentity {
     pub host: HostTarget,
     pub genesis: Option<Hash32>,
+    pub host_key: Option<atem_client::PublicKey>,
 }
 
 /// Decision 12's alert for a page that isn't strict JSON.
@@ -475,8 +493,10 @@ enum Alert {
 /// The host's sync of its own Station's control feed (the module docs).
 #[derive(Debug)]
 pub struct FeedSync {
-    /// The link generation, its socket and its Station's origin (none: no
-    /// link).
+    /// The link generation and its Station's origin (none: no link), and
+    /// its socket: kept while the link is down, so a link that comes back
+    /// on the same socket (Astation authenticating it again) is still that
+    /// socket's association (§11.4 "An identity change").
     link_gen: Option<u64>,
     socket: Option<u64>,
     own: Option<String>,
@@ -508,13 +528,32 @@ pub struct FeedSync {
     loaded: bool,
     /// The host's identity, as the bridge last handed it over, and the one
     /// the link's socket was authenticated under (its first: a new socket
-    /// takes the identity then; §11.4 "An identity change").
+    /// takes the identity then; §11.4 "An identity change"), kept with the
+    /// socket while the link is down.
     identity: Option<HostIdentity>,
     socket_identity: Option<HostIdentity>,
-    /// The host's identity moved since the link's socket was authenticated:
-    /// nothing is asked or applied on it again, whatever link generation
-    /// it carries, until a new socket.
+    /// The host's identity moved since the link's socket was authenticated
+    /// (while the link was up, or down while Astation authenticated it
+    /// again): nothing is asked or applied on it again, whatever link
+    /// generation it carries, until a new socket.
     moved: bool,
+    /// The Station suspended this host's service on the link's socket, a
+    /// relay or routed one (the delegated host-work design III.5): as
+    /// `moved`, nothing is asked or applied on it again, until a new
+    /// socket.
+    suspended: bool,
+    /// The text of the Station's last suspension on this link (its socket
+    /// while `suspended`; on Astation's local link while its refusal's
+    /// backoff and resynchronization last).
+    suspension: Option<String>,
+    /// A suspension on Astation's local link is in effect on this link
+    /// generation: its end is owed, whatever refusal or fault comes
+    /// meanwhile (the suspended Station refuses the link's calls; review
+    /// N1), at the first page asked after the latest of them that reads.
+    suspension_hold: bool,
+    /// A local link's suspension ended with its resynchronization, not
+    /// taken yet ([`FeedSync::take_suspension_ended`]).
+    suspension_ended: bool,
     /// The live call (ruling C1b-a).
     in_flight: Option<Ask>,
     /// The ids of the calls retired, the latest [`RETIRED_KEPT`]: their
@@ -556,6 +595,8 @@ pub struct FeedSync {
     unsolicited: u64,
     /// Identity changes that ended a link's association.
     identity_moves: u64,
+    /// The Station's suspensions read on the link (III.5).
+    suspensions: u64,
 }
 
 impl Default for FeedSync {
@@ -585,6 +626,10 @@ impl FeedSync {
             identity: None,
             socket_identity: None,
             moved: false,
+            suspended: false,
+            suspension: None,
+            suspension_hold: false,
+            suspension_ended: false,
             in_flight: None,
             retired: std::collections::VecDeque::new(),
             unanswered: false,
@@ -608,6 +653,7 @@ impl FeedSync {
             drained: 0,
             unsolicited: 0,
             identity_moves: 0,
+            suspensions: 0,
         }
     }
 
@@ -629,11 +675,14 @@ impl FeedSync {
         self.retire_live();
         self.fresh_generation();
         // A new socket is authenticated under the identity now; a new
-        // generation on the same one (Astation authenticating it again)
-        // keeps the socket's (§11.4 "An identity change").
+        // generation on the same one (Astation authenticating it again,
+        // the link down meanwhile) keeps the socket's, and a move while it
+        // was down (§11.4 "An identity change").
         if self.socket != Some(link.socket) {
             self.socket_identity = self.identity.clone();
             self.moved = false;
+            self.suspended = false;
+            self.suspension = None;
         }
         self.link_gen = Some(link.link_gen);
         self.socket = Some(link.socket);
@@ -641,14 +690,15 @@ impl FeedSync {
     }
 
     /// The link went down: every gate it served closes, and its generation
-    /// ends: the live call is retired (ruling C1b-a).
+    /// ends: the live call is retired (ruling C1b-a). Its socket and the
+    /// identity that socket was authenticated under stay: Astation
+    /// authenticating the link again takes it down until it answers, and
+    /// the link then comes back on the same socket, still that identity's
+    /// association; a new socket starts afresh ([`FeedSync::on_link`]).
     pub fn on_link_down(&mut self) {
         self.retire_live();
         self.fresh_generation();
         self.link_gen = None;
-        self.socket = None;
-        self.socket_identity = None;
-        self.moved = false;
         self.own = None;
     }
 
@@ -660,6 +710,14 @@ impl FeedSync {
         self.resync = None;
         self.refused_at = None;
         self.unanswered = false;
+        // A suspended socket keeps its text; a local link's suspension
+        // ends with its generation (its holds were that connection's).
+        if !self.suspended {
+            self.suspension = None;
+            if std::mem::take(&mut self.suspension_hold) {
+                self.suspension_ended = true;
+            }
+        }
     }
 
     /// The live call, if any, retired by its id: a page that carries it is
@@ -680,15 +738,18 @@ impl FeedSync {
 
     /// The host's identity now (host-work-v1 §11.4, "An identity change";
     /// Astation's item 15 on #120): the bridge hands it over before every
-    /// Station step. While the link is up, an identity other than the one
-    /// its socket was authenticated under (a re-verify on the live link, a
-    /// new trust generation, account or genesis) ends that association for
-    /// the sync: the live call is retired by its id (its page, a read from
-    /// 0 included, drained when it comes), the generation's `heads`, the
-    /// announced feed and any refusal's backoff go, and nothing is asked on
-    /// that socket again (its `heads` ask nothing; the gate stays closed,
-    /// [`Closed::IdentityMoved`]) until a link on a new socket, which the
-    /// bridge has the App reconnect for ([`FeedSync::moved_socket`]).
+    /// Station step. An identity other than the one the link's socket was
+    /// authenticated under (a re-verify on the live link, a new trust
+    /// generation, account, genesis or `host_channel_key`) ends that
+    /// association for the sync, while the link is up and while it is down
+    /// with its socket kept (Astation authenticating it again, which brings
+    /// it back on the same socket): the live call is retired by its id (its
+    /// page, a read from 0 included, drained when it comes), the
+    /// generation's `heads`, the announced feed and any refusal's backoff
+    /// go, and nothing is asked on that socket again (its `heads` ask
+    /// nothing; the gate stays closed, [`Closed::IdentityMoved`]) until a
+    /// link on a new socket, which the bridge has the App reconnect for
+    /// ([`FeedSync::moved_socket`]).
     /// `true` when it did so now. The first identity a socket sees is its
     /// own (a link up before any identity was handed over).
     pub fn on_identity(&mut self, identity: HostIdentity) -> bool {
@@ -696,7 +757,7 @@ impl FeedSync {
             return false;
         }
         self.identity = Some(identity.clone());
-        if self.link_gen.is_none() || self.moved {
+        if self.socket.is_none() || self.moved {
             return false;
         }
         match &self.socket_identity {
@@ -715,10 +776,55 @@ impl FeedSync {
         }
     }
 
-    /// The link's socket, while its association is another host identity's
-    /// than the host's now ([`FeedSync::on_identity`]): the App reconnects
-    /// it, so the next link is authenticated, and proves its route, under
-    /// the new identity.
+    /// The Station suspended this host's service on the link (the delegated
+    /// host-work design III.5; its `service_suspended` notice, `text`).
+    /// `socket_ends` (a relay or routed link, which the Station closes
+    /// after it): the live call is retired, the generation's `heads` and
+    /// any backoff go, and nothing is asked or applied on that socket again
+    /// (its `heads` ask nothing, a late page is drained), until a link on a
+    /// new socket ([`Closed::Suspended`]). Else (Astation's local link,
+    /// which stays) as a refusal of the sync: the live call retired, the
+    /// gate closed until a page asked after the 30-second backoff reads.
+    /// Nothing durable moves either way: no cursor, no reset mark, no
+    /// trust.
+    pub fn on_suspended(&mut self, text: &str, socket_ends: bool) {
+        if self.link_gen.is_none() {
+            return;
+        }
+        // Not a sync alert (review L9): the App logs it, once per text an
+        // hour, and the gate's reason names it.
+        self.suspensions += 1;
+        self.retire_live();
+        self.epoch += 1;
+        self.suspension = Some(text.to_owned());
+        if socket_ends {
+            self.suspended = true;
+            self.fresh_generation();
+        } else {
+            self.resync = Some(Resync::Refused);
+            self.refused_at = Some(self.now);
+            self.suspension_hold = true;
+        }
+    }
+
+    /// Whether a local link's suspension ended since the last call (the
+    /// Station served its feed again: the resynchronization asked after the
+    /// backoff read), for the holds that end with it (review M2).
+    pub fn take_suspension_ended(&mut self) -> bool {
+        std::mem::take(&mut self.suspension_ended)
+    }
+
+    /// Whether nothing more is asked or applied on the link's socket: its
+    /// association is another identity's, or the Station suspended this
+    /// host's service there (III.5).
+    pub fn socket_ended(&self) -> bool {
+        self.moved || self.suspended
+    }
+
+    /// The link's socket (its last one while the link is down), while its
+    /// association is another host identity's than the host's now
+    /// ([`FeedSync::on_identity`]): the App reconnects it, so the next link
+    /// is authenticated, and proves its route, under the new identity.
     pub fn moved_socket(&self) -> Option<u64> {
         self.socket.filter(|_| self.moved)
     }
@@ -813,8 +919,9 @@ impl FeedSync {
         }
         self.heads += 1;
         // Another identity's association: no `heads` counts there (§11.4
-        // "An identity change").
-        if self.moved {
+        // "An identity change"); nor on a socket the Station suspended
+        // this host's service on (III.5).
+        if self.moved || self.suspended {
             return Vec::new();
         }
         self.heads_at = Some(Clocks {
@@ -1067,6 +1174,15 @@ impl FeedSync {
         // restart ends its resynchronization.
         if ask.epoch == self.epoch {
             self.resync = None;
+            // A local link's suspension ends with its resynchronization:
+            // the Station serves the link again (review N1: whatever
+            // refusals came meanwhile).
+            if !self.suspended {
+                self.suspension = None;
+                if std::mem::take(&mut self.suspension_hold) {
+                    self.suspension_ended = true;
+                }
+            }
         }
         let moved = self.synced != before;
         synced.next = if moved {
@@ -1102,6 +1218,13 @@ impl FeedSync {
         }
         self.refusals += 1;
         self.note_alert(REFUSED_STATUS.into());
+        // A refusal's own reason from now on, unless a local link's
+        // suspension is in effect: the suspended Station refuses the
+        // link's calls, and the suspension stays the reason and owes its
+        // end (review N1).
+        if !self.suspended && !self.suspension_hold {
+            self.suspension = None;
+        }
         self.resync = Some(Resync::Refused);
         self.refused_at = Some(self.now);
         self.epoch += 1;
@@ -1194,8 +1317,19 @@ impl FeedSync {
         if self.moved {
             return Some(Closed::IdentityMoved);
         }
+        let suspended = |text: &String| Closed::Suspended {
+            origin: self.own.clone().unwrap_or_default(),
+            text: text.clone(),
+        };
+        if self.suspended
+            && let Some(text) = &self.suspension
+        {
+            return Some(suspended(text));
+        }
         match self.resync {
-            Some(Resync::Refused) => return Some(Closed::Refused),
+            Some(Resync::Refused) => {
+                return Some(self.suspension.as_ref().map_or(Closed::Refused, suspended));
+            }
             Some(Resync::Fault(code)) => return Some(Closed::Fault(code)),
             _ => {}
         }
@@ -1285,6 +1419,8 @@ impl FeedSync {
             "other_origin": self.other_origin,
             "identity_moved": self.moved,
             "identity_moves": self.identity_moves,
+            "suspended": self.suspended,
+            "suspensions": self.suspensions,
         })
     }
 
@@ -1409,7 +1545,7 @@ impl FeedSync {
     fn ask(&mut self, paced: bool) -> Option<ControlSync> {
         let own = self.own.clone()?;
         let announced = self.announced.clone()?;
-        if !self.loaded || self.in_flight.is_some() || self.moved {
+        if !self.loaded || self.in_flight.is_some() || self.moved || self.suspended {
             return None;
         }
         // Nothing for a reset before its mark is written (ruling T33c).

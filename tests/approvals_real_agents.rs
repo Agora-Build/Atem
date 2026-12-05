@@ -2,7 +2,8 @@
 //! Code and Codex CLIs: `atem agent launch` in a PTY (the local frontend),
 //! the real `atem runtime` and `atem worker`s, and a fake Astation on the
 //! runtime's link that answers the approvals (`kind:"approval"`
-//! submissions), records the relay pushes and drives chat-v1.
+//! submissions) and drives chat-v1 over an authenticated r9 channel. The
+//! fake relay collects host-signed R9.9 approval hints for the native.
 //!
 //! Costs real API calls, so it never runs in a normal `cargo test`:
 //!
@@ -29,16 +30,23 @@
 
 mod support;
 
+use atem_client::SignedObject;
+use atem_client::connect::{Attached, Event as ChannelEvent, Identity};
+use atem_client::push::{self, ApprovalKey, Hint, HintState, Verifier};
+use atem_client::session::wire;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use support::astation::{Event, FakeAstation, write_verified_pairing};
+use support::astation::{FakeAstation, write_verified_pairing};
+use support::r9::{Router, client_ms, write_pin};
+use support::r9log::{MAC, TestLog, auth, enc, host_now, secret};
 use support::{Frontend, Sandbox};
 
 const ACCOUNT: &str = "account-real";
 const DEVICE: &str = "device-real";
 const TRUST_GEN: u64 = 1;
+const CHANNEL: &str = "real-agents-native";
 /// A real model turn: generous.
 const TURN: Duration = Duration::from_secs(180);
 
@@ -139,19 +147,19 @@ fn type_line(frontend: &mut Frontend, text: &str) {
 
 // ── The rig: sandbox, runtime, fake Astation attachment ──────────────────
 
-struct Rig {
+struct Rig<'a> {
     sb: Sandbox,
-    astation: FakeAstation,
     runtime: Child,
-    link: u64,
-    attachment_gen: String,
-    /// Everything the current link carried (session, terminal frames left
-    /// out, agentChat, relay).
+    router: Router<'a>,
+    channel: Attached,
+    members: TestLog,
+    hints: Vec<Hint>,
+    /// Application messages received on the native channel, except terminal frames.
     seen: Vec<Value>,
 }
 
-impl Rig {
-    fn new(codex_consent: bool) -> Self {
+impl<'a> Rig<'a> {
+    fn new(astation: &'a FakeAstation, codex_consent: bool) -> Self {
         let sb = Sandbox::new();
         let config = sb.config();
         if codex_consent {
@@ -159,7 +167,10 @@ impl Rig {
             std::fs::remove_file(config.join("config.toml")).unwrap();
         }
         write_verified_pairing(&config, ACCOUNT, DEVICE, TRUST_GEN);
-        let astation = FakeAstation::start();
+        let mut members = TestLog::genesis(ACCOUNT, &secret("real approval test Mac"));
+        let host_seed = secret("real approval test host");
+        members.add_host(DEVICE, TRUST_GEN, &host_seed);
+        write_pin(&config, &members, DEVICE, TRUST_GEN, &host_seed);
         let log = std::fs::File::create(sb.dir.path().join("runtime.out")).unwrap();
         let runtime = Command::new(env!("CARGO_BIN_EXE_atem"))
             .arg("runtime")
@@ -175,70 +186,93 @@ impl Rig {
             .stderr(log)
             .spawn()
             .unwrap();
+        let mut router = Router::new(astation);
+        let channel = router
+            .connect(CHANNEL, &members, DEVICE, &Identity::native(MAC, auth(MAC)))
+            .expect("authenticated native channel");
+        let welcome = channel.welcome();
+        assert_eq!(welcome.revision, 9);
+        assert_eq!(welcome.account_id, ACCOUNT);
+        assert_eq!(welcome.atem_device_id, DEVICE);
+        assert_eq!(welcome.host_trust_gen, TRUST_GEN);
         let mut rig = Self {
             sb,
-            astation,
             runtime,
-            link: 0,
-            attachment_gen: String::new(),
+            router,
+            channel,
+            members,
+            hints: Vec::new(),
             seen: Vec::new(),
         };
-        rig.attach();
+        let id = uuid();
+        rig.send(json!({"type": "session", "data": {"v": 1, "op": "list", "id": id}}));
+        rig.wait(Duration::from_secs(10), "sessions", |m| {
+            m["data"]["op"] == "sessions" && m["data"]["re"] == id
+        });
         rig
     }
 
-    /// The authenticated link, `hello` until attached, then `list`.
-    fn attach(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while self.link == 0 {
-            match self.astation.events.recv_timeout(Duration::from_secs(20)) {
-                Ok(Event::Authenticated(n)) => self.link = n,
-                Ok(_) => {}
-                Err(_) => panic!("the runtime's link never authenticated"),
-            }
-        }
-        loop {
-            let id = uuid();
-            self.send(json!({"type": "session",
-                "data": {"v": 1, "op": "hello", "id": id, "revision": 8}}));
-            let reply = self.wait(Duration::from_secs(10), "welcome", |m| {
-                m["type"] == "session" && m["data"]["re"] == id.as_str()
-            });
-            if reply["data"]["op"] == "welcome" {
-                assert_eq!(reply["data"]["account_id"], ACCOUNT);
-                assert_eq!(reply["data"]["atem_device_id"], DEVICE);
-                self.attachment_gen = reply["data"]["attachment_gen"].as_str().unwrap().into();
-                break;
-            }
-            assert!(Instant::now() < deadline, "never attached: {reply}");
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        let id = uuid();
-        self.send(json!({"type": "session", "data": {"v": 1, "op": "list", "id": id}}));
-        self.wait(Duration::from_secs(10), "sessions", |m| {
-            m["data"]["op"] == "sessions"
-        });
+    fn send(&mut self, message: Value) {
+        let frame = self.channel.send(&message, client_ms()).unwrap();
+        self.router.frame(CHANNEL, &frame);
     }
 
-    fn send(&self, message: Value) {
-        self.astation.send(self.link, message.to_string());
-    }
-
-    /// Takes in what arrived (for up to `time`).
     fn pump(&mut self, time: Duration) {
         let deadline = Instant::now() + time;
-        while let Ok(event) = self
-            .astation
-            .events
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        while !self
+            .router
+            .quiet(CHANNEL, deadline.saturating_duration_since(Instant::now()))
         {
-            if let Event::Message(n, value) = event
-                && n == self.link
-            {
-                if value["type"] == "terminal" && value["data"]["op"] == "frame" {
-                    continue;
+            let events = self
+                .router
+                .events(CHANNEL, &mut self.channel)
+                .expect("the native channel stayed open");
+            for event in events {
+                let message = match event {
+                    ChannelEvent::Session(m) => wire::to_value(&wire::Envelope::Session(m)),
+                    ChannelEvent::Family(m) => wire::to_value(&wire::Envelope::Family(m)),
+                    ChannelEvent::Error(e) | ChannelEvent::Fenced(e) => e.to_json(),
+                    ChannelEvent::Outgoing(frame) => {
+                        self.router.frame(CHANNEL, &frame);
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if message["type"] != "terminal" || message["data"]["op"] != "frame" {
+                    self.seen.push(message);
                 }
-                self.seen.push(value);
+            }
+        }
+
+        while let Some(message) = self.router.other.pop_front() {
+            assert!(
+                !matches!(
+                    message["type"].as_str(),
+                    Some("session" | "terminal" | "agentChat")
+                ),
+                "application message outside the native channel"
+            );
+            for op in [&message["type"], &message["op"], &message["data"]["op"]] {
+                assert!(
+                    !matches!(op.as_str(), Some("push_approval" | "push_resolved")),
+                    "clear approval push from a pinned host"
+                );
+            }
+            if message["type"] == "relay" && message["op"] == "push_hint" {
+                let mut acks = Vec::new();
+                for object in message["hints"].as_array().expect("R9.9 hints") {
+                    let signed = SignedObject::parse(object.to_string().as_bytes()).unwrap();
+                    let hint = Hint::verify(
+                        &signed,
+                        &self.members.log,
+                        host_now().wall_ms,
+                        Verifier::Client,
+                    )
+                    .expect("valid hint signed by the pinned host");
+                    acks.push(hint.identity());
+                    self.hints.push(hint);
+                }
+                self.router.send_raw(push::push_ack(&acks).to_string());
             }
         }
     }
@@ -324,7 +358,7 @@ impl Rig {
         json!({"target": {"account_id": ACCOUNT, "atem_device_id": DEVICE,
                           "host_trust_gen": TRUST_GEN, "session_id": sid,
                           "process_gen": generation},
-               "attachment_gen": self.attachment_gen})
+               "attachment_gen": self.channel.welcome().attachment_gen})
     }
 
     /// A lease on `sid` for this attachment; its epoch.
@@ -498,14 +532,58 @@ impl Rig {
             .to_string()
     }
 
-    fn push(&mut self, op: &str, approval_id: &str, time: Duration) -> Value {
-        let (op, aid) = (op.to_string(), approval_id.to_string());
-        self.wait(time, &op.clone(), |m| {
-            m["type"] == "relay"
-                && m["data"]["op"] == op.as_str()
-                && m["data"]["approval_id"] == aid.as_str()
-        })["data"]
-            .clone()
+    fn hint(&mut self, request: &Value, state: impl Fn(&HintState) -> bool) -> Hint {
+        let key = ApprovalKey::new(
+            &self.members.log,
+            DEVICE,
+            TRUST_GEN,
+            request["session_id"].as_str().unwrap(),
+            request["process_gen"].as_str().unwrap(),
+            request["approval_id"].as_str().unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(at) = self
+                .hints
+                .iter()
+                .position(|h| h.key() == &key && state(h.state()))
+            {
+                return self.hints.remove(at);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no matching signed hint for {key:?}"
+            );
+            self.pump(Duration::from_millis(100));
+        }
+    }
+
+    fn check_open_hint(&mut self, request: &Value, hook_secs: u64) -> u64 {
+        let hint = self.hint(
+            request,
+            |s| matches!(s, HintState::Open { device_id, .. } if device_id == MAC),
+        );
+        let plain = hint
+            .open(&self.members.keys, &enc(MAC), MAC)
+            .expect("Mac opens its own sealed hint");
+        assert_eq!(plain.tool, request["tool"].as_str().unwrap());
+        assert_eq!(plain.summary, request["summary"].as_str().unwrap());
+        assert!(plain.summary.len() <= 200 && !plain.summary.contains('\n'));
+        assert_eq!(hint.created_at(), request["created_at"].as_u64().unwrap());
+        let expires = hint.expires_at();
+        assert!(
+            expires.abs_diff(hint.created_at() + hook_secs * 1000) < 5_000,
+            "unexpected signed expiry {expires} for {hook_secs}s hook"
+        );
+        expires
+    }
+
+    fn check_resolved_hint(&mut self, request: &Value, expected: &str) {
+        let hint = self.hint(request, |state| matches!(state, HintState::Resolved { .. }));
+        let HintState::Resolved { reason, .. } = hint.state() else {
+            unreachable!()
+        };
+        assert_eq!(reason, expected, "signed resolution reason");
     }
 
     /// Waits until `sid`'s activity is `ready` (the turn ended).
@@ -533,7 +611,7 @@ impl Rig {
     }
 }
 
-impl Drop for Rig {
+impl Drop for Rig<'_> {
     /// The runtime, then every process carrying the sandbox's path in its
     /// command line or environment (workers, agents and their children) —
     /// only those.
@@ -568,26 +646,6 @@ impl Drop for Rig {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-}
-
-/// Checks a `push_approval` for `request` (an `approval_request`).
-fn check_push(push: &Value, request: &Value, sid: &str, hook_secs: u64) {
-    assert_eq!(push["atem_device_id"], DEVICE, "{push}");
-    assert_eq!(push["session_id"], sid, "{push}");
-    assert_eq!(push["tool"], request["tool"], "{push}");
-    assert_eq!(push["summary"], request["summary"], "{push}");
-    let expires = push["expires_at"].as_u64().expect("expires_at");
-    let created = request["created_at"].as_u64().expect("created_at");
-    let expected = created + hook_secs * 1000;
-    assert!(
-        expires.abs_diff(expected) < 5_000,
-        "expires_at {expires} vs created_at {created} + {hook_secs} s"
-    );
-    let summary = push["summary"].as_str().unwrap();
-    assert!(
-        summary.len() <= 200 && !summary.contains('\n'),
-        "{summary:?}"
-    );
 }
 
 // ── Claude Code ───────────────────────────────────────────────────────────
@@ -645,7 +703,8 @@ fn claude_approvals_end_to_end() {
     if !enabled() {
         return;
     }
-    let mut rig = Rig::new(false);
+    let astation = FakeAstation::start();
+    let mut rig = Rig::new(&astation, false);
     let work = rig.sb.home.join("proj");
     std::fs::create_dir_all(&work).unwrap();
     claude_first_run(&rig.sb, &work);
@@ -695,8 +754,7 @@ fn claude_approvals_end_to_end() {
     assert_eq!(request["tool"], "Bash", "{request}");
     assert_eq!(request["summary"], "touch allow-once.txt", "{request}");
     assert_eq!(request["process_gen"], generation.as_str());
-    let push = rig.push("push_approval", &aid, Duration::from_secs(10));
-    check_push(&push, &request, &sid, 600);
+    let expires = rig.check_open_hint(&request, 600);
     // The dialog is up in the terminal too.
     let from = rig.seen.len();
     let (_, rid) = rig.answer(
@@ -707,8 +765,7 @@ fn claude_approvals_end_to_end() {
     let (receipt, states) = rig.receipt_final(&rid, Duration::from_secs(30));
     assert_eq!(receipt["state"], "completed", "{receipt} {states:?}");
     assert_eq!(rig.closed(&aid, Duration::from_secs(10)), "answered_remote");
-    let resolved = rig.push("push_resolved", &aid, Duration::from_secs(10));
-    assert_eq!(resolved["reason"], "answered_remote");
+    rig.check_resolved_hint(&request, "answered_remote");
     let card_id = format!("approval-{aid}");
     let card = rig.wait(Duration::from_secs(10), "the allowed card", |m| {
         m["type"] == "agentChat"
@@ -737,8 +794,7 @@ fn claude_approvals_end_to_end() {
     );
     assert_eq!(rig.descriptor(&sid).unwrap()["controller"], Value::Null);
     report.push(format!(
-        "1 allow_once: receipt {states:?}; closed answered_remote; answered without the lease (none taken, controller still null); card pending→allowed (reason answered_remote); file created; push expires_at={}, resolved={}",
-        push["expires_at"], resolved["reason"]
+        "1 allow_once: receipt {states:?}; closed answered_remote; answered without the lease (none taken, controller still null); card pending→allowed (reason answered_remote); file created; sealed hint expires_at={expires}, signed resolution answered_remote"
     ));
 
     // 2. deny with a message: not run, the model sees the message.
@@ -753,8 +809,7 @@ fn claude_approvals_end_to_end() {
         request["summary"], "touch denied.txt # [redacted]",
         "{request}"
     );
-    let push = rig.push("push_approval", &aid, Duration::from_secs(10));
-    check_push(&push, &request, &sid, 600);
+    rig.check_open_hint(&request, 600);
     let card_id = format!("approval-{aid}");
     assert!(!rig.has(|m| m["data"]["messageId"] == card_id.as_str()
         && m.to_string().contains("AKIAIOSFODNN7EXAMPLE")));
@@ -786,10 +841,7 @@ fn claude_approvals_end_to_end() {
     let (receipt, states) = rig.receipt_final(&rid, Duration::from_secs(30));
     assert_eq!(receipt["state"], "completed", "{receipt} {states:?}");
     assert_eq!(rig.closed(&aid, Duration::from_secs(10)), "answered_remote");
-    assert_eq!(
-        rig.push("push_resolved", &aid, Duration::from_secs(10))["reason"],
-        "answered_remote"
-    );
+    rig.check_resolved_hint(&request, "answered_remote");
     let card_id = format!("approval-{aid}");
     rig.wait(Duration::from_secs(10), "the denied card", |m| {
         m["data"]["messageId"] == card_id.as_str() && m["data"]["parts"][0]["state"] == "denied"
@@ -850,10 +902,7 @@ fn claude_approvals_end_to_end() {
         rig.closed(&aid, Duration::from_secs(30)),
         "answered_terminal"
     );
-    assert_eq!(
-        rig.push("push_resolved", &aid, Duration::from_secs(10))["reason"],
-        "answered_terminal"
-    );
+    rig.check_resolved_hint(&request, "answered_terminal");
     let card_id = format!("approval-{aid}");
     rig.wait(Duration::from_secs(10), "the answered_terminal card", |m| {
         m["data"]["messageId"] == card_id.as_str()
@@ -876,7 +925,7 @@ fn claude_approvals_end_to_end() {
         work.join("terminal.txt").exists(),
         "terminal.txt was not created"
     );
-    report.push("4 terminal first: the terminal's Yes ran the tool, the prefix `a` closed it answered_terminal; push_resolved answered_terminal; card answered_terminal; late allow_once → error stale_target, no receipt".into());
+    report.push("4 terminal first: the terminal's Yes ran the tool, the prefix `a` closed it answered_terminal; signed resolution answered_terminal; card answered_terminal; late allow_once → error stale_target, no receipt".into());
 
     // 3. allow_always with an offered rule.
     ask_claude(&mut fe, "touch always.txt");
@@ -1127,7 +1176,8 @@ fn codex_approvals_end_to_end() {
     if !enabled() {
         return;
     }
-    let mut rig = Rig::new(true);
+    let astation = FakeAstation::start();
+    let mut rig = Rig::new(&astation, true);
     let CodexRun {
         mut fe,
         sid,
@@ -1158,8 +1208,7 @@ fn codex_approvals_end_to_end() {
             .is_some_and(|r| r.len() == 1 && r[0]["scope"] == "session"),
         "{request}"
     );
-    let push = rig.push("push_approval", &aid, Duration::from_secs(10));
-    check_push(&push, &request, &sid, 300);
+    let expires = rig.check_open_hint(&request, 300);
     let (_, rid) = rig.answer(
         &sid,
         &generation,
@@ -1167,18 +1216,15 @@ fn codex_approvals_end_to_end() {
     );
     let (receipt, states) = rig.receipt_final(&rid, Duration::from_secs(30));
     assert_eq!(rig.closed(&aid, Duration::from_secs(10)), "answered_remote");
-    assert_eq!(
-        rig.push("push_resolved", &aid, Duration::from_secs(10))["reason"],
-        "answered_remote"
-    );
+    rig.check_resolved_hint(&request, "answered_remote");
     within_secs("codex-allow.txt", 120, || {
         work.join("codex-allow.txt").exists()
     });
     screen_until(&fe, "Codex idle", TURN, codex_idle);
     report.push(format!(
-        "6 allow_once: request tool={} summary={:?} rules={}; receipt {states:?} (final {}); closed answered_remote; push expires_at-created_at={} ms; file created",
+        "6 allow_once: request tool={} summary={:?} rules={}; receipt {states:?} (final {}); closed answered_remote; sealed hint expires_at-created_at={} ms; file created",
         request["tool"], request["summary"], request["always_rules"], receipt["state"],
-        push["expires_at"].as_u64().unwrap_or(0).saturating_sub(request["created_at"].as_u64().unwrap_or(0))
+        expires - request["created_at"].as_u64().unwrap()
     ));
     assert_eq!(receipt["state"], "completed", "{receipt} {states:?}");
 
@@ -1229,7 +1275,7 @@ fn codex_approvals_end_to_end() {
     let dialog_before = fe.text().contains("Yes, proceed");
     fe.send(b"y");
     let reason = rig.closed(&aid, Duration::from_secs(10));
-    let resolved = rig.push("push_resolved", &aid, Duration::from_secs(10));
+    rig.check_resolved_hint(&request, "released");
     screen_until(&fe, "Codex's own dialog", Duration::from_secs(30), |t| {
         t.contains("Yes, proceed")
     });
@@ -1243,11 +1289,9 @@ fn codex_approvals_end_to_end() {
     fe.send(b"\x1da");
     screen_until(&fe, "Codex idle", TURN, codex_idle);
     report.push(format!(
-        "8 local key while the hook waits: dialog visible before: {dialog_before}; closed {reason}; push_resolved {}; first 'y' consumed: {consumed}; 'y' at Codex's own dialog created the file, the prefix `a` ended the wait",
-        resolved["reason"]
+        "8 local key while the hook waits: dialog visible before: {dialog_before}; closed {reason}; signed resolution released; first 'y' consumed: {consumed}; 'y' at Codex's own dialog created the file, the prefix `a` ended the wait"
     ));
     assert_eq!(reason, "released");
-    assert_eq!(resolved["reason"], "released");
     assert!(consumed, "the releasing key answered Codex's dialog");
 
     // 9. "Always allow this command" (an Atem session rule): the same
@@ -1348,7 +1392,8 @@ fn codex_chat_end_to_end() {
     if !enabled() {
         return;
     }
-    let mut rig = Rig::new(true);
+    let astation = FakeAstation::start();
+    let mut rig = Rig::new(&astation, true);
     let CodexRun {
         mut fe,
         sid,

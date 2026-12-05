@@ -2,7 +2,8 @@
 # Builds atem-client-ffi and runs the binding conformance suites over the
 # shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 # host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
-# framing-size-v1.json) and the host-work result_id vectors
+# framing-size-v1.json, framing-host-result-v1.json) and the host-work
+# request, result_id, answers and reply result vectors
 # (fixtures/host-work/requests-v1.json):
 #
 #   kotlin  UniFFI-generated Kotlin + JNA on the JVM (Linux, macOS)

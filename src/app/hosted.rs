@@ -19,6 +19,24 @@ pub const INBOX_LIMIT: usize = 1024;
 /// bound; the relay splits a larger `push_ack`, about 337 bytes an
 /// identity).
 pub const RELAY_MESSAGE_BYTES: usize = 256 * 1024;
+/// The bound of the relay message `text` (bytes): [`RELAY_MESSAGE_BYTES`],
+/// or, with the debug hook's `host.senders` on, 512 KiB for a mailbox
+/// message (host-work-v1 §11.5 rule 9), told by its top-level `type` and
+/// `op` (a scan that builds no tree). With the hook off, as on main.
+pub fn relay_bound(text: &str) -> usize {
+    relay_bound_with(text, crate::runtime::test_hooks::host_features().senders)
+}
+
+/// [`relay_bound`] with `host.senders` on or off.
+pub fn relay_bound_with(text: &str, senders: bool) -> usize {
+    use atem_client::host_mail::mailbox::{MAX_MAILBOX_MESSAGE_BYTES, is_mailbox_op};
+    if senders && crate::session_protocol::r9::peek::relay_op(text, is_mailbox_op) {
+        MAX_MAILBOX_MESSAGE_BYTES
+    } else {
+        RELAY_MESSAGE_BYTES
+    }
+}
+
 /// Relay messages kept for the broker per pass, at most (the rest are
 /// dropped: what they acknowledged is resent and acknowledged again).
 pub const RELAY_LIMIT: usize = 64;
@@ -133,7 +151,9 @@ impl App {
         let Some(hosted) = self.hosted.as_mut() else {
             return;
         };
-        if hosted.relay.len() < RELAY_LIMIT && text.len() <= RELAY_MESSAGE_BYTES {
+        if hosted.relay.len() < RELAY_LIMIT
+            && (text.len() <= RELAY_MESSAGE_BYTES || text.len() <= relay_bound(&text))
+        {
             hosted.relay.push_back((link, text));
             return;
         }
@@ -150,13 +170,29 @@ impl App {
     /// Astation's, never routed); a refusal keeps the link, which is
     /// owner-present Astation's, and the Station refuses the link's calls
     /// as it does today, so its gate stays closed.
-    pub(super) fn local_route_message(&mut self, text: &str) {
+    pub(super) fn local_route_message(&mut self, text: &str, read_at: Instant) {
         if !self.astation_connected || self.astation_reauth.is_some() {
             // Not authenticated now: ignored, with the route's line.
             self.astation_client.local_route_ignored(text);
             return;
         }
-        let _ = self.astation_client.local_route_message(text);
+        let verdict = self.astation_client.local_route_message(text, read_at);
+        self.local_route_verdict(verdict);
+    }
+
+    /// The local route's verdict on its proof, if one counted: the
+    /// Station's `service_suspended` refusal (III.5) records its text, the
+    /// link kept; an ok lifts one read on the local link.
+    pub(super) fn local_route_verdict(
+        &mut self,
+        verdict: Option<crate::session_protocol::r9::route::RouteResult>,
+    ) {
+        use crate::session_protocol::r9::route::RouteResult;
+        match verdict {
+            Some(RouteResult::Suspended(text)) => self.local_route_suspended(text),
+            Some(RouteResult::Routed { .. }) => self.local_route_ok(),
+            _ => {}
+        }
     }
 
     /// A relay message dropped unread (over its bound, or past this pass's
@@ -299,13 +335,17 @@ impl App {
     }
 
     /// host-work-v1 §11.4 "An identity change" (Astation's item 15 on
-    /// #120; `host.delegated` only: the broker asks only then,
-    /// `identity_reconnect`): the host's identity moved while its link was
-    /// up, so that socket's association (Astation's authentication of it,
-    /// and on the relay the route proof its challenge got) is the old
-    /// identity's, and the host never relabels it the new one's. Once
-    /// nothing is in flight (the waits of the route reconnect, above: the
-    /// re-verify's own operation first), the link is dropped and the normal
+    /// #120; the broker asks with `host.delegated` on, and in every build
+    /// when a relay link's route found another route identity at a fresh
+    /// challenge, §R9.7b: `identity_reconnect`): the host's identity moved
+    /// while its link was up, or while Astation authenticated it again (the
+    /// same socket), so that socket's association (Astation's
+    /// authentication of it, and on the relay the route proof its challenge
+    /// got) is the old identity's, and the host never relabels it the new
+    /// one's. Once nothing is in
+    /// flight (the waits of the route reconnect, above: the re-verify's own
+    /// operation first, and a re-authentication until Astation answered,
+    /// then the link is up again), the link is dropped and the normal
     /// reconnect opens a new socket, which Astation authenticates and whose
     /// challenge the host answers under the new identity; its Station link
     /// then reads the feed from 0. Once per event: no link, or a link on
@@ -405,6 +445,29 @@ mod tests {
         app.astation_routed = true;
         app.relay_dropped(RELAY_MESSAGE_BYTES + 1);
         assert_eq!(app.hosted.as_ref().unwrap().relay_dropped, 1);
+    }
+
+    /// host-work-v1 §11.5 rule 9: with `host.senders` on, a mailbox
+    /// message (told by its top-level `type` and `op`, scanned) keeps a
+    /// 512 KiB bound; every other relay message, `heads` included, and every
+    /// message with the hook off (as on main) keeps 256 KiB.
+    #[test]
+    fn mailbox_messages_keep_their_own_bound_only_with_host_senders() {
+        let padded = |op: &str, len: usize| {
+            let head = format!(r#"{{"type":"relay","op":"{op}","pad":""#);
+            let pad = "a".repeat(len - head.len() - 2);
+            format!(r#"{head}{pad}"}}"#)
+        };
+        let big = padded("mailbox_sync_result", RELAY_MESSAGE_BYTES + 1);
+        assert_eq!(big.len(), RELAY_MESSAGE_BYTES + 1);
+        assert_eq!(relay_bound_with(&big, true), 512 * 1024);
+        assert_eq!(relay_bound_with(&big, false), RELAY_MESSAGE_BYTES);
+        let heads = padded("heads", RELAY_MESSAGE_BYTES + 1);
+        assert_eq!(relay_bound_with(&heads, true), RELAY_MESSAGE_BYTES);
+        let not_relay = big.replacen(r#""relay""#, r#""other""#, 1);
+        assert_eq!(relay_bound_with(&not_relay, true), RELAY_MESSAGE_BYTES);
+        // In tests the hook is off: main's bound.
+        assert_eq!(relay_bound(&big), RELAY_MESSAGE_BYTES);
     }
 
     /// §R9.7b: the reconnect after a pin waits for a running operation (or

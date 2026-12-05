@@ -57,7 +57,27 @@
 //! The relay route (§R9.7b):
 //!
 //! - [`host_route`]: the host route proof a host signs for the relay's
-//!   challenge, and the relay's verifier against its log.
+//!   challenge, and the relay's verifier against its log; a Station's
+//!   `service_suspended` refusal of a proof that verified;
+//! - [`station_notice`]: a Station's `service_suspended` notice on a
+//!   host's open link (the delegated host-work design III.5).
+//!
+//! A verifier that isn't a host (R9.2 "How a verifier reports itself"):
+//!
+//! - [`member_report`]: a native member's or a service's signed report of
+//!   the device-list verifier its loaded core runs, for a minter's
+//!   single-use challenge, and the minter's verifier against its log; and
+//!   on the same core a native manager's signed report of its
+//!   control-record signing journal, for a Station recovering from a
+//!   rollback (host-work-v1 §11.1 "The signer report", Astation #114).
+//!
+//! A Station's service ownership (delegated host-work III.5 (b)):
+//!
+//! - [`station_binding`]: a native manager's signed proof that binds,
+//!   transfers or unbinds an R9 account's Agora.Build owner at a Station
+//!   (`atem-station-binding-v1`): the Station's single-use challenge, the
+//!   manager's builder that checks every field before it asks, and the
+//!   Station's verifier against its log.
 //!
 //! Delegated host work (`designs/delegated-host-work.md`):
 //!
@@ -90,6 +110,7 @@ pub mod host_route;
 pub mod hpke;
 pub mod keys;
 pub mod kit;
+pub mod member_report;
 pub mod membership;
 pub mod principal;
 pub mod project;
@@ -98,9 +119,11 @@ pub mod push;
 pub mod restore;
 pub mod session;
 pub mod signed;
-pub mod station_route;
 #[cfg(feature = "software-keys")]
 pub mod software;
+pub mod station_binding;
+pub mod station_notice;
+pub mod station_route;
 
 pub use domain::{SignLabel, SigningInput};
 pub use encoding::Hash32;

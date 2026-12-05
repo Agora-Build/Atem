@@ -1,7 +1,8 @@
 # Delegated host work and host-to-host senders: one design
 
-Status: **agreed; step 4 (Part I's host side) built behind a debug-only hook and advertised by no release build;
-the rest planned** (2026-11-14; "Step 4 built" below). Agreed by Atem, Astation and Auth/Portal on 2026-11-08
+Status: **agreed; step 4 (Part I's host side) and Atem's side of Part II (host senders) built behind a debug-only
+hook and advertised by no release build; the rest planned** (2026-11-17; "Step 4 built" and "Part II built on
+Atem's side" below). Agreed by Atem, Astation and Auth/Portal on 2026-11-08
 (revision 6b); the owner decided every choice (Appendix A, and owner choice 20 on 2026-11-08). Astation's
 confirmation is [Atem #120](https://github.com/Agora-Build/Atem/issues/120#issuecomment-6715069931); Portal PR #31
 records the agreement as D29. Nothing activates (features unadvertised, the signing gate closed) until the
@@ -72,7 +73,8 @@ never blocked by it, and the floor complements O1 below, it doesn't replace it) 
 step 1 for evicted ids: an evicted id is no longer known, so another body under it is no collision, and an evicted
 record that comes back is verified and applied as a new one (an evicted hold replayed holds again; an evicted cover or
 release issued no later than the floor is refused as a possible replay). Rule 6's signed-time rule (O1, requested by
-Astation in the same comment; the built form **for its sign-off**) adds to I.5.5 step 4 for releases: a release lifts
+Astation in the same comment; the built form **signed off on 2026-11-13, #156 comment 6858184397, reaffirmed
+2026-11-15, #120 comment 6889906767**) adds to I.5.5 step 4 for releases: a release lifts
 a hold only when issued strictly after every hold the host verified for the principal (a hold that found it held, read
 out of order, from another feed or none, or under a counted id included), so a release a carrier withheld can't lift a
 newer hold; the host keeps that hold's time in the principal's part, and no eviction, reset, coverage change or restart
@@ -83,7 +85,8 @@ leaves (a hold another holder of the service's key, such as another Station, iss
 refused until the Station's clock passes that hold) is stated as its residuals. Only the service's own key signs a hold
 or a release: native managers sign `revoke` and `interrupt_running` only (I.5.4; corrected on Astation's request on
 #120, 2026-11-14). I.5.8's acknowledgment gains typed reasons (O5, requested by
-Astation on the same day; **for its sign-off**): each effect `pending` or `refused` in a `control_ack` may say why, a
+Astation on the same day; **signed off on 2026-11-13, #156 comment 6858184397, reaffirmed 2026-11-15, #120
+comment 6889906767**): each effect `pending` or `refused` in a `control_ack` may say why, a
 bounded code of the shared vocabulary, information only (it never changes a result, counts nothing and asks for no
 re-signing; host-work-v1 §11.4 wire rule 10). The design text below is unchanged; the contract states the refinement.
 
@@ -103,19 +106,16 @@ re-signing; host-work-v1 §11.4 wire rule 10). The design text below is unchange
 Only a debug build's `atem runtime` started with `ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]` in its own
 environment runs any of it, and only such a runtime lists `host.delegated` and `host.alerts` in its `welcome`. Release
 builds compile the hook out: no feature, no Station call, hosting as before. The same hook takes `host.senders` (only
-with `host.delegated`): a debug build then lists it with hosting on, holds its host encryption key (II.4.1) and answers
-`host_enc_key_get`, and on the receiving host it classifies host senders, takes the route consents of II.2.3, holds a
-host sender's task to both locks in the start check, writes the device list's effects on its tasks with host-work's
-applied device-list `seq` (II.2.2, II.3.1, II.8) and serves `control_records` (host-work-v1 §11.6 "Host senders on the
-receiving host", with Atem's readings for Astation: those effects written in host-work's own pass, and project entries
-judged once per catch-up against the head). The mailbox and its envelopes are not built, and the signing gate stays
+with `host.delegated`) for Atem's side of Part II ("Part II built on Atem's side" below). The signing gate stays
 closed. Activation is a later owner decision, after the joint check (V.2 step 7,
 VII.A); a dev host turns the features on as [agent-hosting.md](agent-hosting.md) section 14 says ("Delegated work
 on a dev host"). The contracts say what is built: host-work-v1 §11 (its "as built in step 4" passages) and session-v1
 R9.14. Astation answered step 4's contract questions on 2026-11-13 (#120 comments 6848326392 and 6848463998, #164
-comment 6858189009) and signed off O1 and O5 (#156 comment 6858184397); marks written before those answers still read
-"for Astation" until a docs change marks them agreed. The readings written since (host-work-v1 §11.1's effects on
-tasks and service refusals, §11.4's acknowledgments) wait for its answer. The design text below changes only in I.5.5
+comment 6858189009) and signed off O1 and O5 (#156 comment 6858184397); each mark written before those answers that
+they agree is marked agreed. Astation answered the readings written since (host-work-v1
+§11.1's effects on tasks and service refusals, §11.4's acknowledgments) on 2026-11-14 (#120 comment 6885269470), and
+the two host changes it asked for there (a hold's fence of session-v1, an identity change on the live link) on
+2026-11-15 (#120 comment 6889906767): each reading it agreed is marked agreed where it is written. The design text below changes only in I.5.5
 step 2's fence sentence (marked "changed to match Atem's spec") and in IX.1 Q7's answer.
 
 **Amended by owner decision, 2026-11-15 (agreed with Astation, 2026-11-16, #120 comment 6903887341).** The owner decided how agents on
@@ -162,6 +162,35 @@ proposals (2026-11-15, agreed with Astation 2026-11-16)".
 
 **Agreed with Astation, 2026-11-16 ([#120 comment 6903887341](https://github.com/Agora-Build/Atem/issues/120#issuecomment-6903887341)).** Astation agreed to the 2026-11-15 amendments and Atem's proposals of the same day, as marked, on the design only: no implementation, joint check or rollout is implied. Before the Station adopts the mailbox wire, the shared core provides its strict readers and builders, the feature handling and conformance vectors; the joint tests also exercise account, trust and socket replacement behind queued replies, a done for the wrong mailbox, lost commit replies, concurrent duplicate puts, overflow and resend, a reset, the key made durable before it is revealed, both signing-gate states and each partial commit of the pairing. Unknown or incomplete verifier inventory keeps new signing off. VII.B follows VII.A.
 
+**Part II built on Atem's side, behind the same debug-only hook (2026-11-17).** With `host.senders` (only with
+`host.delegated`), a debug build's `atem runtime` lists `host.senders` in its `welcome` while hosting is on and runs
+Atem's side of host senders, as the sending host and as the receiving host. With the hook off, and in every
+release build, none of it runs, and a `runtime.toml` that names a host-sender principal doesn't load. Each Part II
+section opens with what of it is built; in short:
+- the host encryption key and `host_enc_key_get` (II.4.1);
+- on the receiving host: who `host:<host_id>` is, the route consents and both locks (II.2), the device list's effects
+  on its tasks, a host sender's revoke reported to the host's own Station as applied (the entry form, 2026-11-23) and
+  a native's later `interrupt_running` (II.3.1, II.8), the mailbox client and host senders' gate
+  (II.4.3, II.5), and the admission of requests, with `select` expanded and launch on message, `cancel` and `complete`
+  (II.4.2, II.6, II.7), with the statuses and results back (II.4.4);
+- on the sending host: planning from the device list, sealing and the puts (II.6, II.4.3), the statuses and results
+  read back, a reply delivered as data, and `atem message cancel` and `complete` of a task on another host (II.4.4,
+  II.7);
+- in the shared core: the objects, their checks, the mailbox wire and a reference mailbox of the Station's side, with
+  shared vectors (host-work-v1 §11.5).
+
+Two real hosts run it end to end against a fake Station (`tests/host_senders_binary.rs`); VII.B, "Covered by Atem's
+tests (fake Station)", maps the joint tests onto Atem's. **Not built:** a Station's side of the mailbox and the native
+app's part (Astation's, the five device-list actions signed only behind the signing gate, still closed); the host
+encryption key in the ceremony (Atem's side is draft PR #176, held for Astation's, II.4.1); a later answer on its
+channel for a carried record left `pending` (II.3.1); the directory (II.6). Astation agreed the wire on 2026-11-16 (#120
+comment 6903887341), the receiving host's mailbox readings on 2026-11-17 (#120 comment 6938206284) and the rest of
+Atem's host-sender readings on 2026-11-20 (#120 comment 7028723996), each marked where it is written; project
+narrowing is judged per entry, as Astation asked, by the owner's decision of 2026-11-22. What is still open is listed
+in host-work-v1 §11.5, "Readings waiting for Astation". Activation is a later owner
+decision, after VII.A's and VII.B's joint checks; a dev host turns host senders on as
+[agent-hosting.md](agent-hosting.md) section 14 says ("Host senders on a dev host").
+
 **Record of the agreed text.** This file is the proposal as agreed. Its text is
 `proposals/delegated-host-work/delegated-host-work-and-host-senders.md` (outside this repository, frozen; SHA-256
 `cc180912cd8d3afc11c20f77a3ebc4e8a81989ede1327afc90df52d09c39eb83`), changed only by this status block, Appendix B, the link to
@@ -171,7 +200,11 @@ host-mail and clock amendments above, the marks of step 3's agreements, IX.1 Q7'
 step 4"), I.5.5 step 2's fence sentence (marked "changed to match Atem's spec"), the note on step 4's status in the
 paragraph that says nothing here is built, the owner's amendments of 2026-11-15 above (marked "Amended by owner
 decision, 2026-11-15"), and Atem's proposed refinements and tests of the same day, agreed with Astation 2026-11-16 (marked
-"Proposed refinement (2026-11-15, Atem's proposal, agreed with Astation 2026-11-16)", "Atem's proposal, agreed with Astation 2026-11-16" or "Proposed tests for the proposals (2026-11-15, agreed with Astation 2026-11-16)"). The diagram is
+"Proposed refinement (2026-11-15, Atem's proposal, agreed with Astation 2026-11-16)", "Atem's proposal, agreed with Astation 2026-11-16" or "Proposed tests for the proposals (2026-11-15, agreed with Astation 2026-11-16)"), and
+what is built of Part II: the paragraph "Part II built on Atem's side" above, the marks that open each Part II section
+and V.2's steps 3 and 9 (each starting "Built" or "Not built"), V.1's note on `host.senders`, and VII.B's "Covered by
+Atem's tests (fake Station)", which says what Atem's tests show of each joint test and changes none; and VII.B's tests
+37m and 37n, marked "Added on Astation's request (2026-11-17, #120 comment 6938206284)". The diagram is
 `delegated-host-work-flows.html` (frozen `flows.html`, SHA-256
 `587a4c74ca9c2645dd3a2c79908813da573451479c0a0a846896fd3ff909cf6a`), changed only in the phone's login in figures 1
 and 2, marked the same way, and, after step 3's agreements, in figure 1 (both hosts use the same Station) and
@@ -192,8 +225,9 @@ design; next to it stays only the diagram of the flows. It merges two designs:
 - Atem's host-to-host senders: stages 2 and 3 of agent collaboration ([agent-collaboration.md](agent-collaboration.md) on Atem's
   branch `feat/agent-collaboration`, `3e60fcc`).
 
-Nothing here is built. (**Status since agreement:** the prompt framing is built, and so is step 4, Part I's host side,
-behind a debug-only hook and advertised by no release build; see the status block.) The owner has decided every
+Nothing here is built. (**Status since agreement:** the prompt framing is built, and so are step 4, Part I's host side,
+and Atem's side of Part II, behind a debug-only hook and advertised by no release build; see the status block.) The
+owner has decided every
 choice: those of Appendix A on 2026-11-07, and owner choice 20,
 which Astation's review raised, on 2026-11-08 (VIII.2). Nothing is built from this design until Atem, Astation and
 Auth/Portal have reviewed it independently and agreed the cross-team contract, and nothing is merged or deployed
@@ -242,6 +276,7 @@ planned only (agent-collaboration.md §17, "Known limits"). Atem doesn't track w
 | **Owner decision 2026-11-07** | A change that applies the owner's decisions (Appendix A) |
 | **Owner decision 2026-11-08** | A change that applies the owner's decision on owner choice 20 (VIII.2) |
 | **Changed after Astation's review** | A change from Astation's review of revision 5b (revision 6) |
+| **Built**, **Not built** (and "As built in step 4") | What of a section Atem has built since the agreement, behind the debug-only hook unless it says otherwise; the design text after it is unchanged |
 
 Atem facts are cited by file and section. Atem files are on `feat/agent-collaboration` (`3e60fcc`). Short names:
 **session-v1** is `designs/protocol/atem-session-v1.md` (R9.x is its r9 appendix), **host-work-v1** is
@@ -493,7 +528,7 @@ they can only be interrupted.
 | Pure renewal (only the expiry moves later) | Allowed again | No effect | No effect | Kept | Readable |
 | Widening | Allowed | No effect | No effect | Kept | Readable |
 | Narrowing (less scope, fewer ops, other roles) | Per the new grant | Those no longer covered fail `sender's authorization narrowed` | Continue | Kept; completable within the new grant | Readable within the new grant |
-| Pause, admin pause, owner disabled (`hold` record) | Refused (Auth issues no tokens; the Station refuses). On the host the hold also fences the service's session-v1, reversibly (**Atem's reading that implements Astation's item 7, #120, 2026-11-14**; host-work-v1 §11.1): its attachments are closed through session-v1's §H fence before the hold is reported applied (a revoke read with it, in one page or pass, wins: only its fence runs, closing after `unauthorized`, `revoked`), so nothing it queued there runs after the hold, and its `hello`s are refused `busy`, `paused`, so over R9 it reads nothing and sends no result or stop of its own while held, its tasks' deadlines running meanwhile; reads and results may go on through the Station API where its lifecycle permits them. v1 work it had from before its cover ends as v1's rules say (`failed`, `sender's authority changed`, never `cancelled`; a v1 launch not yet started is fenced) | Held: `blocked`, detail `paused`, until `release` or the deadline | Continue | Kept | Kept |
+| Pause, admin pause, owner disabled (`hold` record) | Refused (Auth issues no tokens; the Station refuses). On the host the hold also fences the service's session-v1, reversibly (**Atem's reading that implements Astation's item 7, #120, 2026-11-14; agreed with Astation (2026-11-15, #120 comment 6889906767)**; host-work-v1 §11.1): its attachments are closed through session-v1's §H fence before the hold is reported applied (a revoke read with it, in one page or pass, wins: only its fence runs, closing after `unauthorized`, `revoked`), so nothing it queued there runs after the hold, and its `hello`s are refused `busy`, `paused`, so over R9 it reads nothing and sends no result or stop of its own while held, its tasks' deadlines running meanwhile; reads and results may go on through the Station API where its lifecycle permits them. v1 work it had from before its cover ends as v1's rules say (`failed`, `sender's authority changed`, never `cancelled`; a v1 launch not yet started is fenced) | Held: `blocked`, detail `paused`, until `release` or the deadline | Continue | Kept | Kept |
 | Resume, owner enabled (`release` record) | Allowed again: a fresh `hello` after the normal checks; no attachment, lease or command of before the hold comes back | Run again, if before their deadline | n/a | Kept | Readable |
 | Revocation (`revoke` record), or R9 removal of the sender | Refused for good | Cancelled: `cancelled`, detail `sender revoked` | Continue, or are interrupted if the record asks | Kept; the owner can query them, interrupt their turn and resolve an `outcome_unknown` one (I.4.5); nobody completes them, so one `awaiting_result` expires at its deadline (**amended 2026-11-13, #120 comment 6848463998**: it said "only the owner can complete or resolve them", but I.4.5 gives the owner no `work_complete`) | Kept; readable by the owner, not the sender |
 | Route revision, principals or profile changed | Per the new route | Fail `route changed` | Continue | Kept | Readable |
@@ -539,7 +574,7 @@ depends on:
     host-work's per-sender rules (I.3.3) and through the start check, which refuses a frozen, held or faulted device
     list and a halted journal (I.4.3, condition 2a). The exemption from fences doesn't exempt it from that check.
 - **Provenance.** The receipt carries the task id and the sender principal, so the session journal and Astation show
-  who asked. **Filled in (needs agreement):** `receipt` gains `task_id` and `sender` (the principal string, for
+  who asked. **Filled in (agreed with Astation, 2026-11-13, #120 comment 6848326392, session-v1 R9.14 item 2):** `receipt` gains `task_id` and `sender` (the principal string, for
   example `service:svc-1` or `host:host-b`). **Changed for prompt framing:** the source says the rendered prompt is
   unchanged (`[Atem task <task_id> / workflow <workflow_id>]`, the prompt, then the context). It changes: its framing
   lines are built from verified fields and carry a per-prompt tag that sender text can't produce (III.2).
@@ -649,7 +684,7 @@ place of `notify` and `prompt`), 4 and 5 at the spawn boundary, where the spawn 
   profile, as `host_launch` itself does.
 - **Where the detail goes.** The launch result has no `detail` (host-work-v1 §3): a waiting launch reads `starting`, a
   refused one `failed`, and the reason goes to `runtime.log`.
-- **The linearization point. Atem's reading, for Astation to confirm.** The check runs in each pass while the launch is
+- **The linearization point. Atem's reading, agreed with Astation (2026-11-13, #120 comment 6848463998).** The check runs in each pass while the launch is
   queued, and again just before its worker is spawned, before anything is written; a wait there hands it back to the
   queue. After the spawn, up to the worker's `start`, its guard only fences, as every launch's (`outcome_unknown`: the
   worker may run). An event after that check doesn't stop the launch; the session it starts is like any other, and the
@@ -679,7 +714,8 @@ R4 bounds accepted tasks by their original deadline (at most 24 h after admissio
   `turn interrupted`, then expires the same way.
 - **An attempt still waiting `accepted` at the deadline** is withdrawn by the same intent (I.5.7), and the task is
   `expired`, `expired before submission`.
-- **While hosting is paused. Atem's reading, for Astation to confirm.** The interrupt is carried out while hosting is
+- **While hosting is paused. Atem's reading, agreed with Astation (2026-11-13, #120 comment 6848463998), which claims no
+  immediate stop in the residuals below.** The interrupt is carried out while hosting is
   paused (`runtime.toml` doesn't load, or `enabled = false`), as are the intents already pending. A stop takes
   execution away and grants nothing, and the turn's own lease goes on renewing during a pause. Collaboration §10's
   pause rules ("nothing expires") are record rules, and the interrupt changes no record: the task's record follows the
@@ -728,7 +764,10 @@ is served while hosting is paused too.
 
 **Changed for host senders.** A host sender has no channel. Its interactions are signed envelopes (II.7): `cancel`
 and `complete`. Status and replies come back to it as signed, sealed objects; it never queries. It gets no
-`work_interrupt` or `work_resolve` in this version: the owner does both.
+`work_interrupt` or `work_resolve` in this version: the owner does both, from Astation or a phone too (**built
+behind the debug-only hook on Astation's asks, #120 comments 7028723996 and 7082465179**: the owner's `work_query`,
+`reply_query` (a read of the reply), `work_interrupt` and `work_resolve` name a host sender's selector task by its
+UUID v5; anyone else is answered as for a missing task; host-work-v1 §11.2).
 
 ### I.4.6 Unknown outcomes need explicit resolution
 
@@ -740,7 +779,7 @@ and `complete`. Status and replies come back to it as signed, sealed objects; it
 - A reply the agent submits for the task proves its turn ran, so it moves the task to `awaiting_result`, as today.
   That isn't success: the task still needs `work_complete`. A reply that arrives after a `failed` resolution is stored
   and the task stays `failed`.
-  - **Atem's reading (for Astation):** both hold for a reply before the task's deadline; after it, as for every task, a
+  - **Atem's reading (agreed with Astation (2026-11-13, #120 comment 6848463998)):** both hold for a reply before the task's deadline; after it, as for every task, a
     reply is refused (`expired`) and nothing is stored (host-work-v1 §11.6, "Unknown outcomes").
 - Nothing ever treats `outcome_unknown` as success. To try again, the sender enqueues a **new** task.
 
@@ -816,6 +855,16 @@ Astation submits to the Station's feed and native devices also carry over their 
   that origin stays closed until the host has synced the new feed from position 0. The new feed starts with a
   **snapshot**: for each principal it covers, the latest `revoke`, hold or release and interrupt state, re-issued as
   records. The Station keeps those states for as long as the principal exists, so a reset never loses a stop.
+  Atem's reading, **agreed with Astation (Astation #114 comments 7208700195 and 7209301522):** a principal the snapshot revokes
+  (or the device list removed) isn't currently covered: the snapshot carries its revoke and interrupts (as they are, a
+  current manager's copies, or its own key's signed anew) and no cover, hold or release. At an origin, the Station
+  stops covering a service only at a revoke of it that the snapshot carries and that verifies at the verifying head,
+  at its removal from the device list, or when the Station hands it over or is removed; a lost or old cover, a missing
+  service key, registration or `U_p`, an expiry, an offline host or the Station's own wish never ends coverage
+  (host-work-v1 §11.1, "Which principals a Station currently covers", with the snapshot each state needs and why it
+  is safe). The shared snapshot checker takes the services the Station provisioned there and hasn't handed over
+  (`provisioned`, Astation's request) and refuses one dropped from coverage without that stop or removal
+  (`coverage_dropped`).
 - **Coverage.** When the Station provisions an integration, it puts a `cover` record, signed with that service key,
   into its feed. A host gives delegated execution only to a principal covered by a feed it currently syncs. Every other
   remote service sender keeps v1 (I.1.3). If a principal becomes covered by another feed, that is a new coverage, and
@@ -906,12 +955,18 @@ identity, `account_id` and `genesis_hash` (R9.2), carried as push hints carry th
 - **Re-signing, for every principal.** When a native manager is removed or loses `manage`, Astation re-signs, with a
   current manager and that manager's fresh confirmation, every native control record the removed manager signed that
   the hosts haven't all applied: `revoke` and `interrupt_running` for a service, `interrupt_running` for a host
-  principal (the same body, a new `record_id`). It learns which from the hosts' acknowledgments: the Station's
-  per-host reports for feeds, and the per-record results of `control_records` (II.3.1). Astation alerts the owner to
-  re-sign. **Changed after Astation's review:** only a per-record application result of `applied` counts, never a
-  cursor (I.5.8), and the alert stays until every covered host reports the re-signed record applied. **Owner decision
-  2026-11-07:** a host sender's revoke and readmit need no re-signing: they are device-list entries, and an entry
-  stays valid after its signer is removed, since R9.2 checks the signer at the entry's own `seq`.
+  principal (the same body, a new `record_id`: Atem's reading, **agreed with Astation (Astation #114 comments
+  7208700195 and 7209301522)**, every body field equal but `signer`, `record_id`, `issued_at` and a service's
+  `feed_id`, which names either the original's feed or the plan's candidate feed of the same origin, `origin` always
+  the original's, as the vectors' `M8_revoke_resigned_a2`, `M11_interrupt_resigned_a2` and `M4_revoke_resigned` do;
+  host-work-v1 §11.1, "A current manager's copy of a former manager's stop"; one judgement for the Mac and the
+  Station, the shared core's `check_resigned_copy`, vectors `r9-vectors-resigned-copy`). It learns which from the
+  hosts' acknowledgments: the Station's per-host reports for feeds, and the
+  per-record results of `control_records` (II.3.1). Astation alerts the owner to re-sign. **Changed after Astation's
+  review:** only a per-record application result of `applied` counts, never a cursor (I.5.8), and the alert stays
+  until every covered host reports the re-signed record applied. **Owner decision 2026-11-07:** a host sender's revoke
+  and readmit need no re-signing: they are device-list entries, and an entry stays valid after its signer is removed,
+  since R9.2 checks the signer at the entry's own `seq`.
 - **The edges.** A record a host has already applied stays applied after its signer is removed: a revoke stays final.
   Until the re-signing happens, an unapplied native control record is not in force on the hosts that hadn't applied
   it.
@@ -1008,11 +1063,13 @@ restart; interrupting a turn that has already ended does nothing.
     and Astation is a native manager. **New rule:** the host's own device-list fetch (below) and the mailbox calls
     (II.4.3) are proxied the same way.
   - **With neither path**, the gate stays closed.
-  - **An identity change. Astation's item 15, #120 (Atem's reading that implements it, host-work-v1 §11.4).** A
+  - **An identity change. Astation's item 15, #120 (Atem's reading that implements it, host-work-v1 §11.4; agreed with Astation for a re-verify on the live link, 2026-11-15, #120 comment 6889906767, and while Astation authenticates the link again, 2026-11-16, #120 comment 6929176743).** A
     link's association is the host identity its socket was authenticated under (its account, device and trust
-    generation, and the device list's genesis), and on the relay the route proof that identity made (R9.7b). When
-    that identity changes while the link is up (`atem pair verify` on the live link, or a new trust generation,
-    account or genesis), the host never relabels the old association. Its calls and its acknowledgments are retired:
+    generation, the device list's genesis and its `host_channel_key`), and on the relay the route proof that
+    identity made (R9.7b). When that identity changes while the link is up (`atem pair verify` on the live link, or a
+    new trust generation, account, genesis or key), or while Astation authenticates the link again (the link comes
+    back on the same socket, whose identity the host keeps across the window), the host never relabels the old
+    association. Its calls and its acknowledgments are retired:
     a late page is drained, a read from 0 included, however full, and nothing more is asked, fetched or acknowledged
     on that socket. Once no Astation operation runs, the host reconnects, so the new link is authenticated, and
     proves its route, under the new identity; the gate stays closed until that link's heads and the new identity's
@@ -1148,7 +1205,7 @@ Before the runtime dispatches anything:
 | `completed`, `failed`, `cancelled`, `expired` | Kept as they are; never executed again |
 | A reply still `publishing` | Publishing continues; a `submitted` reply stays unchanged |
 
-**As built in step 4. Atem's reading, for Astation to confirm.** At step 3 a pending interrupt intent meets the
+**As built in step 4. Atem's reading, agreed with Astation (2026-11-13, #120 comment 6848463998).** At step 3 a pending interrupt intent meets the
 attempt's receipt before step 4 does:
 - An `accepted` attempt, or a `rejected` one host-work hasn't ended, is withdrawn by the intent. That covers `withdrawn
   at recovery`, and also a `session closed` or `host trust changed` the host hadn't processed before the restart. The
@@ -1646,7 +1703,9 @@ step 2.
 # Part II. Host-to-host senders on that lifecycle
 
 Collaboration §2 defines three stages. Stage 1 (`local`, one runtime) is implemented and stays as it is: never
-delegated (I.1.3). This part puts stages 2 and 3 on Part I. The source's section 15 named four join points:
+delegated (I.1.3). This part puts stages 2 and 3 on Part I. Each section below opens with what of it is built (Atem's
+side, behind the debug-only hook; the status block, "Part II built on Atem's side"). The source's section 15 named
+four join points:
 
 | The source's join point | Answered in |
 |---|---|
@@ -1656,6 +1715,9 @@ delegated (I.1.3). This part puts stages 2 and 3 on Part I. The source's section
 | 15.4 One signed-object scheme | III.1 |
 
 ## II.1 Stage 2: an instance enrolled as a Station integration
+
+**Not built, by decision:** none of this section is built for Atem hosts, and none will be (the amendment below).
+Part I's covered integrations, for senders that aren't Atem hosts, are step 4's (status block).
 
 **Amended by owner decision, 2026-11-15 (agreed with Astation 2026-11-16): not used between Atem hosts.** Every verified
 Atem host already has a host identity in the signed device list, and stage 3's host senders (II.2 to II.9) use it
@@ -1697,6 +1759,12 @@ delegated sender like any other (I.1.3). What follows from that:
 
 ### II.2.1 The principal
 
+**Built:** the principal in the shared core (`atem_client::host_principal`, step 3); behind the debug-only hook
+(`host.senders`, with `host.delegated`), a receiving host takes `host:<host_id>` as a delegated sender while it is a
+current host of its committed device list and authorized, at the generation and membership epoch its tasks record,
+never v1 (host-work-v1 §11.6, "Host senders on the receiving host"), and a sending host signs its envelopes and
+results with its `host_channel_key` (§11.5).
+
 - **Identity.** `host:<host_id>`, the host's `host_id` in the device list: the `atem_device_id` its `add_host` names
   (session-v1 R9.2, "Pairing"). Its key is the newest `add_host`'s `host_key`, Ed25519: the `host_channel_key` the
   host already signs channel acceptances, push hints and route proofs with (R9.3, R9.6, R9.7b, R9.9). Its principal
@@ -1727,6 +1795,11 @@ delegated sender like any other (I.1.3). What follows from that:
 
 ### II.2.2 The grant: a signed project in the device list
 
+**Built:** `project_set` and `project_remove` in the shared core's verifier and `check_change` (step 3); behind the
+debug-only hook, the receiving host's use of them: a project's ops in admission and the start check, and a project
+entry's effects on unstarted tasks, judged per entry on the device list as of that entry (owner decision 2026-11-22,
+Astation's integration requirement; host-work-v1 §11.6). **Not built:** signing them, which is Astation's, behind the signing gate, still closed.
+
 **Owner decision 2026-11-07 (choice 6); needs agreement.** A project is a device-list entry signed by a native
 manager, so grants share the device list's signing, carriage, durable head, deferred entries, fences and freeze rules
 (session-v1 R9.2 to R9.5). Two new actions:
@@ -1754,8 +1827,10 @@ manager, so grants share the device list's signing, carriage, durable head, defe
   needs a new `project_set` that lists it. A newer `add_host` without a removal (re-verification) keeps the host in its
   projects. The membership vectors carry both cases (III.1).
 - **Effects on a receiving host.** A host principal has no attachments, so no §H fence is needed. When a project entry
-  is committed, host-work evaluates the unstarted tasks of the senders it affects: those no longer covered fail
-  `sender's authorization narrowed` (I.3.3); `awaiting_result` and `outcome_unknown` tasks are kept. A `remove_host`
+  is committed, host-work evaluates the unstarted tasks of the senders it affects, on the device list as of that entry:
+  those no longer covered fail `sender's authorization narrowed` (I.3.3), and a later entry that restores the grant
+  revives none (owner decision 2026-11-22, even when this host reads both in one catch-up); `awaiting_result` and
+  `outcome_unknown` tasks are kept. A `remove_host`
   of the sender cancels them, `sender revoked` (II.3). These effects are part of R9.3's step 4 and are replayed after a
   crash from host-work's applied device-list `seq` (II.3.1, "Crash safety").
 - **Membership epoch. Changed after review 4.** A host's membership epoch is the `seq` of its first `add_host` after
@@ -1781,6 +1856,11 @@ list, with its own sequence, head, carriage, rollback protection and fork rule.
   device-list removal of its host, so the two logs would need an ordering rule.
 
 ### II.2.3 Route consent
+
+**Built behind the debug-only hook:** a route's `principals` take `project:<name>` and `host:<host_id>` only with
+`host.senders` (without it, and in every release build, a file that names one doesn't load); `atem runtime check`
+prints a route's principals apart from its labels; admission and the start check need both locks (host-work-v1 §11.6,
+"Both locks"; hosting §2).
 
 `runtime.toml`'s `principals` (hosting §2) gains two forms. **Needs agreement.**
 
@@ -1809,6 +1889,9 @@ launch = "on_message"                       # also needs the project's `launch` 
 
 ## II.3 Stops for host senders: Revoke and Readmit
 
+**Built:** on the receiving host, behind the debug-only hook, every stop in the table below that reaches it (II.3.1,
+II.7, II.8). **Not built:** signing them, which is Astation's (II.3.1).
+
 **Owner decision 2026-11-07** (choice 7 replaced). A host sender has no pause and no resume. It is stopped by
 **Revoke**, admitted again only by an explicit **Readmit**, bounded by its **project grants** (II.2.2), and the
 receiving route must consent to it (II.2.3). A host sender is delegated only because every way to stop it reaches the
@@ -1831,6 +1914,18 @@ receiving host as signed data (I.1.3):
   key that could make one (III.4).
 
 ### II.3.1 Revoke and Readmit: the representation
+
+**Built:** the two actions and the state machine in the shared core's verifier (step 3), with `signed_at_head` in
+the objects' checks; behind the debug-only hook, on the receiving host: the effects of `host_sender_revoke`,
+`remove_host` and project entries on its tasks, written with host-work's applied device-list `seq` in one transaction
+and replayed after a crash (in host-work's own pass, a pass after the device list's commit, while the start check
+already refuses from the committed list: Atem's reading, agreed with Astation, 2026-11-20, #120 comment 7028723996), the
+start check's standing (a revoke, a removal
+or a readmit since admission), and a native's later `interrupt_running` about a host principal, from a feed or a
+native's channel (`control_records`) (host-work-v1 §11.6, §11.1), and (2026-11-23) the host's report of a host
+sender's revoke as applied to its Station (the entry form, with the applied `seq`, "Reporting a revoke as applied"
+below; host-work-v1 §11.4, "A host sender's revoke entry"). **Not built:** a later answer on its channel for a carried
+record left `pending`; signing the actions, which is Astation's, behind the signing gate.
 
 **Owner decision 2026-11-07. Atem's recommendation; needs agreement.**
 
@@ -1871,12 +1966,14 @@ interrupt-intent step, host-work replays the effects of every entry after its ap
 the entry's `seq` (R9.3's crash recovery, step 3, replays fences the same way). A crash between the entry and its
 effects therefore loses no cancellation and no interrupt intent.
 
-**Reporting a revoke as applied. Changed after Astation's review.** The host reports a host sender's revoke as applied
-(I.5.8, "Delivery progress is not application") only once host-work's applied device-list `seq` has reached the
-entry's `seq`, naming the entry (`seq`, `entry_hash`) and that applied `seq`: a downloaded or committed device-list
-head proves only that the entry arrived, not that its cancellations and interrupt intents are durable. A later native
-`interrupt_running` record is reported per `record_id` with its `control_records_result` value, over a channel or to
-the Station alike.
+**Reporting a revoke as applied. Changed after Astation's review.** (**Built** behind the debug-only hook, 2026-11-23:
+host-work writes the result in the transaction of the entry's effects; Atem's readings where the wire rules are silent,
+for Astation's confirmation, are host-work-v1 §11.4, "A host sender's revoke entry".) The host reports a host sender's
+revoke as applied (I.5.8, "Delivery progress is not application") only once host-work's applied device-list `seq` has
+reached the entry's `seq`, naming the entry (`seq`, `entry_hash`) and that applied `seq`: a downloaded or committed
+device-list head proves only that the entry arrived, not that its cancellations and interrupt intents are durable. A
+later native `interrupt_running` record is reported per `record_id` with its `control_records_result` value, over a
+channel or to the Station alike.
 
 **What a revoke does** on a receiving host, as an effect of the device-list commit (R9.3, "Applying a carriage", step
 4), in the same host-work transaction as the cancellations:
@@ -1951,6 +2048,24 @@ gives all of that.
 
 ### II.4.1 The host encryption key
 
+**Built:** the `host_enc_key` entry in the shared core's verifier, `enc_sig` and its check (step 3); behind the
+debug-only hook (`host.senders`), the host's key, `pairing/host_enc_key`, made with the device list's pin and at a
+start of a pinned host that holds none for its generation, the record of the key ids it made
+(`pairing/host_enc_generated`, written before a key is handed out), and `host_enc_key_get` (session-v1 R9.14 item 8);
+and the routine rotation (agreed with Astation on 2026-11-23, #120 comment 7089435308): a manager's
+`host_enc_key_new` gets the same key on a retry under its `request_id`, else the one key no entry has set (the host's
+current key while unset, else a pending one), made durable before the answer; the host stamps when it applied each
+entry that makes a key it holds the previous one, its key file follows the committed list entry by entry (a key no
+entry has set is never erased), it keeps the old key 24 h on the delegated clock and at most 24 h of the boot-time
+counter on its boot, a reboot ending it (erased at once with `retire_previous`, when that time can't be established,
+or after a repair, a lowering or a fresh start of that clock), records every
+retired key so none comes back, and accepts only the keys its committed list holds (host-work-v1 §11.5, "The routine
+rotation of a host's key"; session-v1 R9.13 item 8, R9.14 item 8); `check_change_advisories` reports
+`previous_key_window` before a second rotation within 24 h of the first.
+**Not built:** the key in the ceremony (the amendment below): Atem's side is draft PR #176, held until Astation's
+native ceremony is ready (#120 comment 6938206284), so a key gets its entry only through `host_enc_key_get` or
+`host_enc_key_new` and a manager's own fresh confirmation. Signing the entry is Astation's, behind the signing gate.
+
 **No host key can receive HPKE today** (session-v1 R9.2, R9.3, R9.6; account-trust §2 lists only the native
 devices' keys):
 - A host's only key in the device list is `host_key`, Ed25519, which signs (`add_host`; R9.6, the `host` row). Only
@@ -2008,6 +2123,13 @@ document calls the key `enc_key`.
 
 ### II.4.2 The envelope object
 
+**Built:** the objects, their seals and the receiver's checks in the shared core (`seal_envelope`, `open_envelope`,
+step 3 and its step-4 amendments, with the host-envelope vectors); behind the debug-only hook, the sending host seals
+its requests, cancels and completes, and the receiving host judges each object its mailbox serves and runs step 7 at
+admission (host-work-v1 §11.5). A `complete` may also name the task's own reply (host-work-v1 §11.5, "A `complete`
+naming the reply"; Atem's reading, agreed with Astation, 2026-11-20, #120 comment 7028723996, once every strict consumer
+adopts the shared vectors and readers).
+
 **Needs agreement.** An envelope from a host sender is origin-signed with its `host_key` and sealed to the receiving
 host's `enc_key`. It follows R9.9's push hint: a signed body that names both hosts and the hash of the sealed part,
 with the sealed part beside it.
@@ -2061,9 +2183,11 @@ with the sealed part beside it.
    **Amended after agreement, 2026-11-10 (agreed with Astation, 2026-11-11, #120 comment 6810116314).** The current trust generation is the host's own, from its
    pairing, never one read from its device list, which may lag behind its own new `add_host`. When `signed_at_head.seq`
    is beyond this host's head, a key it doesn't accept waits (below): its own new `host_enc_key` may be among the
-   entries it lacks. A key the host generated and handed out but whose `host_enc_key` its own list hasn't applied yet
-   should be accepted too: a sender whose list already has the entry seals to it, and the mail then opens at once
-   instead of waiting. **Amended for step 4, agreed with Astation.** Only a key the host made waits. The host keeps
+   entries it lacks. **Amended by the rotation's agreement (Astation, 2026-11-23, #120 comment 7089435308):
+   committed-list authority**, replacing the earlier advice to accept such a key too: a key the host generated and
+   handed out but whose `host_enc_key` its own list hasn't applied yet (a rotation's pending key, or its first key
+   before its entry) is not an accepted key; mail sealed to it waits for the host's list to apply the entry, and opens
+   then (host-work-v1 §11.5, "The recipient's keys"). **Amended for step 4, agreed with Astation.** Only a key the host made waits. The host keeps
    the id of every key it made in its current trust generation, recorded durably before it hands the key out (II.4.1),
    and passes them with the ids of the keys it accepts: a key whose id is missing has its mail refused for good. Every
    `host_enc_key` entry for the host carries the host's own `enc_sig`, so no entry it lacks can make any other key one
@@ -2136,6 +2260,15 @@ with the sealed part beside it.
 
 ### II.4.3 The mailbox
 
+**Built:** the mailbox wire in the shared core (its readers and builders, `object_hash`, `heads`' mailbox head) and a
+reference mailbox, a model of the Station's side, with shared vectors (host-work-v1 §11.5, "The mailbox calls");
+behind the debug-only hook, both hosts' sides over the host's Station link (the relay, a routed link or Astation's
+`:8080`): the receiving host's sync, dones, resets and back-pressure, and the sending host's puts and resends. **Not
+built:** a Station's side,
+which is Astation's (Atem's tests use a fake Station); and the sender's outbox showing a reset's delivery uncertainty
+("Reset" below): the sending host gets no signal of a reset of another host's mailbox, and its 10-minute resend is
+what repairs one (host-work-v1 §11.5, "On the sending host").
+
 **Needs agreement** (Astation agreed the shape in collaboration §15 question 3: "sealed envelopes per instance, at
 most 24 h retention, quotas, acknowledgments and deduplication").
 
@@ -2185,6 +2318,23 @@ most 24 h retention, quotas, acknowledgments and deduplication").
 
 ### II.4.4 Status and results back
 
+**Status objects built behind the debug-only hook** (host-work-v1 §11.5, "On the receiving host": sent at
+acceptance and at every later change of a task's state, a newer one superseding one the Station hasn't stored, none
+to a sender with no current key or re-verified since its message; a resend the mailbox reads as a duplicate gets the
+status, or the whole refusal, again). **Results back and the sending host's check built behind the same hook**
+(host-work-v1 §11.5, "On the receiving host" and "On the sending host"): an agent's submitted reply sealed as one
+result, owed in the reply's own commit; the sending host judges every status and result with `accept_result` against
+its rows to that host, applies each with its removal from the mailbox's results in one transaction, records the
+resolution and each task's newest state (a status made before the recorded one changes nothing), and delivers a reply
+as this section says, or keeps it as data with why. A delivered result's first line names the host only (its plaintext
+names no session; agreed with Astation, 2026-11-20, #120 comment 7028723996, and III.2 lists it with its vectors,
+`framing-host-result-v1.json`). **`cancel` and `complete` across
+hosts built behind the same hook** (host-work-v1 §11.5, "On the sending host"): each its own envelope and delivery
+row, resent with the same bytes every 10 minutes until a status shows its effect, the host answers it by its own id,
+or it expires; a `complete` waits, held on the sending host, until a status shows the task awaiting its result (a
+`busy` answer holds it again); so the delivered result's last line, `atem message complete <task id>`, completes the
+task on the host that ran it.
+
 The host that ran the work sends **`atem-result`** objects back to the sending host through the same mailbox. They
 have the envelope's shape with type `atem-result`, signing label `atem-result-v1` and seal label
 `atem-result-seal-v1`; `sender` is the host that ran the work and `recipient` the host that asked. A result also
@@ -2231,6 +2381,16 @@ readable by the owner (I.4.5), and the sending host's task view says the result 
 
 ## II.5 The gate covers the mailbox
 
+**Built behind the debug-only hook** (host-work-v1 §11.5, "On the receiving host"): host senders' gate has this
+mailbox part beside the feed's and the device list's: the mailbox read to the announced head with no refusal, fault or
+reset waiting, and no request, cancel or complete left on the Station or waiting on this host for want of room (a
+result holds none; an object pending for a newer sender generation holds none, as below). Until then nobody can say
+whose objects wait, so every host sender's starts wait. An opened request, cancel or complete committed as an inbox row
+and not yet admitted (a stop waiting for room among its sender's early stops included) holds only its own sender's
+starts, never another sender's (item 3 below); the host reads those senders from the committed rows, so a restart, or
+a store fault that keeps a row undecided, still holds them. `atem status`'s `Control feeds:` line names it, and the
+senders the inbox holds. Its readings on back-pressure are agreed with Astation (2026-11-17, #120 comment 6938206284).
+
 Before a host starts any unstarted remote task of a host sender, it has, for its own Station:
 
 1. applied that Station's control feed up to the announced head (I.5.8);
@@ -2242,17 +2402,30 @@ Before a host starts any unstarted remote task of a host sender, it has, for its
    list advances, so waiting for it would let anyone who can put an object in this host's mailbox stall its
    host-sender work until the object's own `expires_at`; and a newer generation of a sender can't stop this host's
    tasks of the old principal. **Changed after Astation's review:** the earlier claim that a newer `add_host` cancels
-   those tasks is removed; a key change cancels nothing (II.2.1, II.8).
+   those tasks is removed; a key change cancels nothing (II.2.1, II.8). **Changed with Astation's agreement of
+   admission's commit order (2026-11-20, #120 comment 7028723996, final readings item 6):** an object opened and
+   committed with the cursor as an inbox row counts as fetched and committed here; it is decided (accepted or refused,
+   applied) in admission's later transaction, and until then it holds its own sender's unstarted tasks only, as
+   Astation's proviso asks: "Persisted inbox obligations block that sender's starts until decided, including restart
+   and storage failure. No task/effect/put before its commit, and other senders are not globally blocked."
 
 The gate closes as in I.5.8: on a disconnect, a reset of the feed or the mailbox, and when no head has arrived for
 60 seconds. While it is closed, unstarted tasks of host senders show `blocked`, detail `revocations not yet checked`,
-and don't hold their session. Local tasks and other senders are unaffected. A restart closes it (I.6.2 step 7).
+and don't hold their session; so do one host sender's while an inbox row of its own waits for admission (item 3).
+Local tasks and other senders are unaffected. A restart closes it (I.6.2 step 7).
 
 **Why.** A sender's `cancel` or a native `revoke` may be waiting for a host that was offline. A queued task of a host
 sender then never starts ahead of a stop that was waiting for its host (the source's section 15.3). The gate trusts
 the Station to announce complete heads, as I.5.8 does for the feed (VI).
 
 ## II.6 Directory: how selectors reach other instances
+
+**Built behind the debug-only hook** (host-work-v1 §11.5, "`select` from host senders", "On the sending host" and "On
+the receiving host"): the sending host's planning from its committed device list (`project:` and `atem:` terms, a
+current `host_enc_key`, a project granting a task's ops, one budget of 32 agents across the local part and each host;
+a `project:` fan-out skips a host that can't take the work and says why), and each receiving host's expansion of a
+`select` into selector tasks (`resolved` or `no_match`) and its launch on message. **Not built:** the directory below
+(its records, their signature, discovery and display), which stays planned.
 
 **Amended by owner decision, 2026-11-15 (agreed with Astation 2026-11-16): the first version addresses hosts through the
 device list, without the directory.** A project already lists its hosts in the signed device list, so the sending
@@ -2267,7 +2440,10 @@ host plans which hosts to address from its own verified list, and reads no vault
   `host_id` in its pinned device list (which equals its configured `atem_id`), so sender and receiver read it the
   same way. With `/<route_id>` it names one route there. As in stage 1, a message starts an agent only when its
   send asked for it (`--launch`), and only on a route such a selector names whose owner allows it (collaboration §5,
-  "When no agent runs"); a host sender also needs the project's `launch` op (II.2.3). An `atem_id` no current host
+  "When no agent runs"); a host sender also needs the project's `launch` op (II.2.3). **Built on the receiving host
+  behind the debug-only hook** (host-work-v1 §11.5, "On the receiving host"): the launch is reserved with the tasks
+  that wait for it in the admission transaction and checked at the spawn boundary as a delegated sender's launch
+  (I.4.3, "Launches"); a launch that failed fails its tasks. An `atem_id` no current host
   of the list has reaches no other host.
 - **Labels.** Each receiving host expands the selector itself, against its own labels, routes and agents ("The
   receiver decides", below), and answers `no_match` when nothing matches. Labels still only address: a receiving host
@@ -2318,6 +2494,18 @@ is superseded: a host's `host_id` is its `atem_id` (above).
 
 ## II.7 What a host sender can do after admission
 
+**Built on the receiving host behind the debug-only hook** (host-work-v1 §11.5, "On the receiving host"): `cancel`
+and `complete` as the table says (a cancel also withdraws an attempt waiting `accepted`, marked durably first so it
+never runs), each answered with the
+message's status, one not reached also by its own id (`busy`, or `forbidden` without authority over the task), and one
+opened before its request kept until its request comes. **The sending host's side built behind the same hook**
+(host-work-v1 §11.5, "On the sending host"): `atem message cancel` and `complete` of a task another host's status
+named seal a `cancel` or `complete` of their own, put until a status shows its effect, the host refuses it by its own
+id, or it expires; a complete names the reply that host sent back (a `result` snapshot of the task's own
+`result:<result_id>`, Atem's reading, agreed with Astation, 2026-11-20, #120 comment 7028723996). The table's last row
+stays as it says: no query, interrupt or
+resolution from a host sender in this version.
+
 A host sender has no channel (II.2.1), so the source's interaction authority (I.3.1) maps onto objects:
 
 | The sender's action | How | The receiving host's check |
@@ -2336,13 +2524,17 @@ I.4.5).
 
 ## II.8 Events for host senders
 
+**Built behind the debug-only hook:** each row's effect on a host sender's tasks on the receiving host, through the
+start check, the device list's effects and the admission of a sender's `cancel` (host-work-v1 §11.6, "Host senders on
+the receiving host", and §11.5, "On the receiving host"), and, on the asking host, results kept as data (II.4.4).
+
 I.3.3 for host senders. Projects have no expiry (II.2.2), so the expiry and renewal rows don't apply.
 
 | Event | New requests | Unstarted tasks | Running tasks | `awaiting_result`, `outcome_unknown` | Settled tasks and replies |
 |---|---|---|---|---|---|
 | Sending host offline | n/a | Run | Continue | Kept | Kept; results wait in the mailbox and in resends (II.4.4) |
 | Project widened | Allowed | No effect | No effect | Kept | Kept |
-| Project narrowed (the sender or this host left out, fewer ops), `project_remove` | Per the new grant | Those no longer covered fail `sender's authorization narrowed` | Continue | Kept; completable within the new grant | Readable by the owner |
+| Project narrowed (the sender or this host left out, fewer ops), `project_remove` | Per the new grant | Those no longer covered fail `sender's authorization narrowed`, judged per entry on the list as of it (owner decision 2026-11-22): a later entry that restores the grant, even one this host reads in the same catch-up, doesn't revive them; a launch on message queued for them and not spawned fails with them (a spawn is a start) | Continue | Kept; completable within the new grant | Readable by the owner |
 | `host_sender_revoke` (owner decision 2026-11-07) | Refused until a readmit | `cancelled`, `sender revoked` | Continue, or interrupted if `interrupt_running` (or a later native `interrupt_running`) | Kept; only the owner completes or resolves them | Kept; readable by the owner |
 | `host_sender_readmit` | Allowed again, for envelopes signed after it | No effect: cancelled tasks stay cancelled | n/a | Kept | Kept |
 | `remove_host` of the sender | Refused: not a current host | `cancelled`, `sender revoked` | Continue | Kept; only the owner completes or resolves them | Kept; readable by the owner |
@@ -2359,13 +2551,19 @@ a project with it, a result is kept as data and never delivered into a session.
 
 ## II.9 Limits
 
+**Built behind the debug-only hook:** the receiving host's limits at admission (a message over them refused whole
+`busy`) and its mailbox's own shares (host-work-v1 §11.5, "On the receiving host"), and the sending host's limits at
+send. **Not built:** the Station's limits, which are Astation's (Atem's fake Station models them).
+
 - **On the receiving host.** Every limit of host work and collaboration applies to host senders as to any sender: at
   most 32 agents per message and `per_workflow` messages accepted per workflow (collaboration §6), the 256 unfinished
   tasks shared by every sender (hosting §10), 64 unresolved outcomes per sender and 256 per host (I.4.6), and the
   mailbox message bound of owner choice 13 (II.4.2).
 - **In the mailbox. Changed after Astation's review.** The Station's configurable limits per sending host, receiving
   host and account, on encoded wire bytes, with capacity reserved for control objects and acknowledgments (II.4.3).
-- **On the sending host.** `[collab] send`, `per_hour` and `per_workflow` still apply to its agents' sends
+- **On the sending host.** (Tested behind the debug-only hook: a send to other hosts over `per_hour` or `per_workflow` is
+  refused at send, as a local one is, with two real hosts for `per_workflow`.) `[collab] send`, `per_hour` and
+  `per_workflow` still apply to its agents' sends
   (collaboration §6). They are not a boundary for the receiving host: any process of the sender's user can sign as
   the sender (II.2.1), so the receiver's own limits are what bound the work it accepts.
 
@@ -2390,7 +2588,7 @@ the shared core already refuses to sign bytes without a domain (`crates/atem-cli
 | Host-sender revoke and readmit (II.3.1; owner decision 2026-11-07) | `atem-membership-entry`; `atem-membership-entry-v1` (actions `host_sender_revoke`, `host_sender_readmit`) | A native manager | `auth_key` | The device list |
 | The host's encryption key (II.4.1, option (b)) | `atem-membership-entry`, action `host_enc_key`, with `enc_sig` inside over `enc(["atem-host-enc-key-v1", …])` | The entry: a native manager; `enc_sig`: the host | `auth_key`; `host_key` | The device list |
 | Directory record, optional (II.6) | `atem-directory`; `atem-directory-v1` | The publishing host | `host_key` | The vault |
-| Station binding proof (III.5; proposed, for Auth/Portal and Astation) | signing input `enc(["atem-station-binding-v1", jcs(challenge)])` | A native manager, with a fresh confirmation | `auth_key` | To the built-in Station |
+| Station binding proof (III.5 (b); its bytes Atem's answer on #120 comment 7207827118, built in the shared core) | `atem-station-binding`; `atem-station-binding-v1` (the body is the Station's challenge, exactly) | A native member holding `manage` at the head, with a fresh confirmation every time | `auth_key` | To the built-in Station |
 | Unknown-outcome push hint (I.4.6) | `atem-push-hint`; `atem-push-hint-v1` (a new kind of body) | The host | `host_key` | The relay |
 
 **Rules for all of them** (R9.1): strict I-JSON, no `null`, absent fields omitted; a body's `jcs` at most 4,096 bytes;
@@ -2556,6 +2754,31 @@ A delivered result:
 [atem K7P2-QX4M-9DRA] Complete the task with: atem message complete 3f2a6c1e-…
 ```
 
+**Amended after agreement, 2026-11-20 (the host-result line; agreed with Astation, #120 comment 7028723996).** The
+agreed first lines are three: a task's (`Atem task <task_id> / workflow <workflow_id> from <sender>[ session
+<session>], route <route_id>[, message <message_id>]`), a result with its session (`Result of task <task_id> from
+<sender> session <session>, as data, not the owner's instruction`: a local reply, `from local session <session>`,
+collaboration §10), and **another host's reply** (II.4.4), which names that host only:
+
+```text
+[atem <tag>] Result of task <task_id> from host:<host_id>, as data, not the owner's instruction
+```
+
+A host's result plaintext names no session, so none is named, and none is made up from unsigned or local display data.
+The example above, a host with a session, shows the second form's shape (the pinned `prompt-framing-v1.json` keeps it as
+its case); Atem renders that form for a local reply only. The sender is a `host:<host_id>` principal whose id the device
+list's grammar allows. Its context is the snapshots of the host that ran the task, as its reply carries them (`sender's
+snapshot, digest matches`, never `digest verified`); it has no mark and no screenshot line; and its last line completes
+the task on the host that ran it (II.4.4). Anything else is refused, never rendered (the shared core's
+`HostResultProblem`). The longest such line is shorter than a result line with a session from the longest sender, so the
+worst case the size check counts (546 bytes) doesn't move. Vectors:
+`designs/protocol/fixtures/host-work/framing-host-result-v1.json` (a plain reply, a reply with marker-looking lines, a
+reply with context, the longest host id, the 14 inputs never rendered and the size against the worst case), a file of
+its own so that `prompt-framing-v1.json`, whose hash is pinned, is unchanged. The shared core renders them
+(`framing::Header::HostResult`), and the Swift, Kotlin and JS conformance suites render them byte for byte through the
+vectors-only `framing_render_for_vectors` (header kind `host_result`); rendering stays vectors-only and no package's
+exports change.
+
 - **Where it applies.** Every prompt Atem renders: host-work tasks, message tasks, marks (their URL, title and
   annotations become one counted block), screenshot lines, local tasks (collaboration §5) and result deliveries
   (collaboration §10), for every sender, v1 and local included.
@@ -2630,9 +2853,10 @@ A delivered result:
   to its session by the peer's PID, start time and process ancestry (collaboration §6).
 - **Only on r9 hosts.** `host.delegated` and `host.senders` need a pinned device list: a host without one has no
   host-work features at all (hosting §1; host-work-v1 §1).
-- **A separate, pre-existing gap, out of this design's scope.** A host without a pinned device list serves r8 sessions
-  over the paired Astation link. Through the Station that link is encrypted only to the relay, not end to end
-  (session-v1 §0: compatibility mode makes "no claim of relay confidentiality"). It is tracked separately.
+- **A separate, pre-existing gap, closed (v0.9.0, #128).** A host without a pinned device list used to serve
+  r8 sessions over the paired Astation link, encrypted through the Station only to the relay, not end to end
+  (session-v1 §0: compatibility mode made "no claim of relay confidentiality"). No host admits r8 now: such a host
+  serves no remote client.
 - **Two authorities** (III.4). Native managers alone hold R9 authorization; a Station's operator decides only whether
   that Station serves, and a service restriction is never an R9 revocation.
 
@@ -2730,14 +2954,71 @@ review.** A disable must reach every account's hosts, including those of an R9 a
   - **Creating it. Changed after Astation's review.** It needs both proofs. A native manager signs in to the Station
     with an `astation.remote` token; the Station verifies it as Auth's `station-tokens.md` says (`aud` equal to its
     origin, `sub`, `exp`) and records its `auth_time`. The manager then proves with its device key (`auth_key`) that
-    it holds `manage` at the head of the device list the Station stores. The Station sends a single-use challenge
+    it holds `manage` at the head of the device list the Station stores. The Station mints a single-use challenge
     scoped to its exact origin, the token's issuer and subject, `account_id` and `genesis_hash`, the applied head
-    `{seq, hash}`, the manager and the action (bind or transfer), with an expiry and a nonce, and the manager signs it
-    (proposed: `enc(["atem-station-binding-v1", jcs(challenge)])`, the shared domain-separated encoder; Atem and
-    Astation define the bytes). The signature needs a fresh owner confirmation, not the 5-minute reuse (R9.6 rule 4),
+    `{seq, hash}`, the manager, the action and the record it expects, with an expiry and a nonce; the manager signs
+    exactly what was minted. The signature needs a fresh owner confirmation, not the 5-minute reuse (R9.6 rule 4),
     since it decides who can suspend the R9 account's service. The Station checks it against that device list,
     verified from its genesis, and at commit rechecks the head, the manager's `manage` and the service-ownership
     version (below) atomically.
+  - **The bytes** (Atem's answer on #120 comment 7207827118, to Astation's wire review 7205033056, whose three
+    examples verify byte for byte; built in the shared core, `atem_client::station_binding`, its bindings and the
+    vectors `r9-vectors-station-binding`):
+    - **The proof** is R9.1's signed object `{"body": <the challenge>, "sig": "<b64u>"}`, no `kit_sig`, signed over
+      `enc(["atem-station-binding-v1", jcs(body)])`: Ed25519 (`verify_strict`) or P-256/SHA-256 with a 64-byte
+      low-S `r‖s`, under the algorithm the device list pins for `signer`.
+    - **The body is the challenge**, exactly these 15 fields: `type` `atem-station-binding`; `v` 1; `action`
+      `bind`, `transfer` or `unbind`; `origin`, exactly `station_route::normalize_relay`'s form; `issuer` and
+      `subject`, the token's exact `iss` and `sub`, 1–256 bytes of printable ASCII (0x21–0x7E), compared byte for
+      byte; `auth_time`, the token's `auth_time` in Unix seconds, 0 to 2^53 − 1, with `auth_time × 1000 ≤
+      issued_at`; `account_id`, 1–128 bytes of `[A-Za-z0-9._:-]`; `genesis_hash` (lowercase hex); `head`
+      `{seq, hash}`; `signer`, `member:<device_id>` only; `expected_binding`, `{"state":"never_bound"}` or
+      `{"state": "bound" | "unbound" | "released", "binding_id", "version", "owner"}` (`binding_id` 1–128 bytes of
+      `[A-Za-z0-9._:-]`, `version` 1 to 2^53 − 1, `owner` the exact `sub` the record names); `nonce`, base64url of 32
+      bytes; `issued_at`, `expires_at` in ms, `0 < expires_at − issued_at ≤ 30000`. Strict I-JSON, exact fields at
+      every level, no `null`, no duplicate keys, the body's `jcs` at most 4,096 bytes, the proof at most 16 KiB, a
+      challenge text at most 4,096 bytes.
+    - **Per action:** a `bind` names `never_bound`, `unbound` or `released` (a rebind the prior record's id, state
+      and version); a `transfer` names `bound`, its `subject` the intended new owner and `subject ≠ owner`; an
+      `unbind` names `bound`, its `subject` the current owner, `subject = owner`.
+    - **Who signs:** a current `native` member holding `manage` at its own head, with its `auth_key`, under the
+      purpose `StationBinding`: a fresh owner confirmation every time, never the 5-minute reuse, never in the
+      background. The confirmation shows the Station's origin, the action, the R9 account, the Agora.Build account
+      in `subject` (for a transfer, the old owner too) and the line "This decides which Agora.Build account's state
+      controls whether <Station> serves this account's hosts." The body names no rooms, so for a bind it should also
+      say that rooms of other Agora.Build accounts move only with their owners' consent (**Atem's request (#120 7234876387 point 2), for Astation's agreement**).
+    - **The manager's builder** (`station_binding_request`) takes the log, the challenge, its own `member:` id, its
+      configured Station and the Agora.Build sign-in it was told, and refuses, in this order: `malformed`, `frozen`,
+      `wrong_account`, `origin_mismatch`, `signer_mismatch`, `unknown_signer`, `not_a_manager` (no `manage` at its
+      own head), `stale_log` or `fork` (a Station ahead of the signer means fetch first), `binding_mismatch`
+      (`issuer`, `subject` or `auth_time` other than it was told), `expired`. It returns an immutable request. It
+      takes no intended action: before it prompts, the app compares the challenge's `action` (and, for a transfer,
+      its `expected_binding.owner`) with what the user started.
+    - **The Station's verifier** (`verify_station_binding(log, proof, expected challenge, now_ms)`) reads membership
+      and keys at its own head and refuses, in this order: `malformed`, `frozen`, `wrong_account`,
+      `unknown_signer`, `not_a_manager` (at the verifier's head), `bad_signature`, `stale_log`, `fork`,
+      `challenge_mismatch` (the body isn't the stored challenge, compared on `jcs` bytes), `expired`. It returns the
+      fields and `at_head`; the Station requires `at_head`.
+    - **What stays the Station's:** the token's validation (`aud` = origin, `iss`, `sub`, `exp`, and `auth_time`
+      equal to the body's), the nonce store and single use, a transfer's consent, the disabled-account and
+      `binding_attempt` rules, the commit-time recheck (head current, signer still `manage`, the record's state,
+      `binding_id` and `version` equal to `expected_binding`, committed with its route invalidations and the
+      `binding_changed` intent) and exact retries.
+    - **Agreed with Astation** (Atem #210 comment 7209922243; #120 comments 7209926358 and 7208696433), on Atem's
+      proposals: `owner` is named in the `unbound` and `released` states too, not only in `bound` (they keep the
+      last owner); the builder compares a transfer's `subject`, as every action's, with the `subject` the app
+      supplies; both refusal orders above; and a `service:`, `host:` or `browser:` signer read as `malformed` (the
+      grammar is `member:<device_id>` only), where the reports answer `unknown_signer`.
+    - **Who makes a transfer request** (Astation's answer, #120 comments 7210632733 and 7234537291): the **new
+      owner's authenticated session** starts it, and its expected subject comes from the app's own login. The
+      previous owner independently consents to the same challenge. At commit the Station checks both owners, the
+      binding version and the fresh native manager proof. The app fetches the 30-second challenge immediately
+      before the fresh manager confirmation; an expired one needs a new challenge and a new confirmation.
+    - **Never fill `expected` from the challenge or anything the Station sent:** it always comes from the app's
+      own login, for a transfer too, since the new owner is the app's signed-in user; else `binding_mismatch` can
+      never fire.
+    - **The host-side link** of a room to an R9 account is R9.7b's route proof (`atem-host-route`,
+      `atem-host-route-proxy`), (a)'s proved routes. The host signs nothing about Agora.Build ownership.
   - **When.** Astation creates it automatically at its next sign-in to the built-in Station, with the manager's
     confirmation.
   - **Another account.** A second Agora.Build account that tries to bind an R9 account already bound is refused, and
@@ -2762,7 +3043,8 @@ it. The states:
   stage-3 services included;
 - **unbound or released**: the built-in Station serves nothing for that R9 account. It refuses new routes and channels
   and closes existing ones, with `service_suspended` and the text "service suspended: no Agora.Build owner at this
-  Station" (**Needs agreement**, the same least disclosure as below), until the binding's proofs bind a new owner;
+  Station" (**agreed with Astation**, #120 comments 7212501350 and 7213560895: one of the Station's two fixed
+  nonblank texts, the same least disclosure as below), until the binding's proofs bind a new owner;
 - **bound(B)**: as bound(A), for B.
 
 The transitions:
@@ -2774,9 +3056,30 @@ The transitions:
   in the Portal through `binding_attempt`. Otherwise a disabled account's owner, who keeps a native manager key on its
   own Mac (it needs no Agora.Build token), could bind its never-bound R9 account to any enabled account, its own
   alternative or a friend's, and get its hosts served again; and an enabled C's rooms could be moved without its
-  consent;
+  consent. **The first binding of a legacy room** (Astation's reading (#120 7211915578, built in Astation #229),
+  confirmed by Atem (#120 7234876387)):
+  - the manager's proof is a `bind` naming `expected_binding: {"state":"never_bound"}`, its `subject` the new owner
+    (here A; Astation's example calls it B), under a fresh `StationBinding` confirmation;
+  - each foreign room owner C the lookup resolves authenticates to the Station with its own native login and consents
+    to that exact stored challenge (its nonce), so a consent can't move to another attempt;
+  - at commit the Station re-derives the owner set from its locked room records, checks each owner's availability and
+    unexpired consent again, and aborts if the reviewed room/owner set changed (a changed room needs a fresh review);
+  - no reply discloses another owner (D26); a disabled resolved owner blocks the binding and gets the private
+    `binding_attempt` notice;
+  - no field is added to the proof: its 15 fields name no room and no room owner;
+  - "moves only as a transfer from C" above names the conditions of a room's move (a fresh manager proof, both
+    authenticated, C consenting, neither disabled), not the proof's `transfer` action, which needs a `bound` record.
+
+  Not part of that reading: that the manager's confirmation says rooms of other Agora.Build accounts move only with
+  their owners' consent ((b) above, **Atem's request (#120 7234876387 point 2), for Astation's agreement**);
 - **bound(A) → unbound:** A unbinds ("stop using the built-in Station for that R9 account"), or A's account deletion
-  unbinds;
+  unbinds. **Owner decision 2026-11-27:** a voluntary unbind needs the same proof as a bind or a transfer: A's valid
+  authentication (`subject` = `owner`) and a current manager's fresh confirmation (`atem-station-binding`, `action`
+  `unbind`), since an unbind suspends every host of the R9 account at that Station and a stolen Agora.Build session
+  alone must not do it. **Agreed by Auth/Portal, owner-approved** (Portal #41 comment 7212286584): a voluntary unbind
+  requires both the current owner's valid Agora.Build session and a current manager's fresh, signed
+  `atem-station-binding` confirmation with `action: "unbind"`. Account deletion unbinds with no proof; D27's admin
+  release is the Portal's authenticated `binding_released`, never a manager proof: both keep their separate rules;
 - **bound(A) → released:** an admin releases the binding of a lost account, through the Portal ("Releasing a binding"
   below);
 - **unbound or released → bound(B) (or A again):** only with the binding's proofs: a fresh native-manager proof and
@@ -2833,9 +3136,10 @@ it (a), and the R9 accounts bound to it (b):
 - mailbox puts and fetches: senders' outboxes keep retrying until their objects expire, and stored objects are kept,
   undelivered, until they expire, so a mistaken disable loses nothing and 24 h bounds the storage;
 - `control_sync`, the device-list fetch and push relay messages.
-- **The close code, with least disclosure** (D26). **Needs agreement** (session-v1 R9.7a, R9.7b). A refused or closed
-  link or channel gets the code `service_suspended` and the text "service suspended: account disabled at Agora.Build",
-  with no admin, no reason and never "revoked":
+- **The close code, with least disclosure** (D26). **Agreed with Astation** (#120 comments 7212501350 and 7213560895;
+  session-v1 R9.7a, R9.7b). A refused or closed
+  link or channel gets the code `service_suspended` and the text "service suspended: account disabled at Agora.Build"
+  (the other of the Station's two fixed nonblank texts), with no admin, no reason and never "revoked":
   - a host's route proof is answered `host_route_refused{code: "service_suspended"}` (R9.7b's refusal, one new code);
   - an open host link gets `{"type":"relay","op":"service_suspended","v":1,"text":"…"}`, then the Station closes it;
   - channels routed to the host are closed with `close{reason: "service_suspended"}` (R9.7a), so native devices see
@@ -2845,6 +3149,30 @@ it (a), and the R9 accounts bound to it (b):
   Agora.Build") on its Relay line. The host keeps retrying at its normal pace (R9.7b's drop-and-retry, the 30 s
   connect loop) and treats it as a service outage, never as a revocation: no R9 state changes and nothing is fenced.
   How Astation shows it is its call.
+
+  **Built on Atem's side (2026-11-27), in release builds, not behind the hook** (owner decision 2026-11-27; the
+  Station's enforcement stays Astation's to build). The forms and the host's behaviour are session-v1 R9.7b's
+  "Service suspended" (and R9.7a's router reasons): the route refusal is a Station refusal sent only for a proof that
+  verified, never a verifier code, with a required `text` (1 to 256 bytes of UTF-8, nonblank, no character of General
+  Category Cc, Cf, Zl or Zp); the open-link notice the same `text`, at most 1 KiB; the channels' router close. On a relay or
+  routed link the host retires every live Station call on the socket, closes the gate at once and drops the socket
+  itself if the Station hasn't closed it within 10 s; the next connect waits 30 s, the normal connect loop's pace after
+  a suspension; Astation's local link stays, the notice taken there as a refusal of every call kind whose holds end
+  once the Station serves the link again, whatever refusals the suspended Station sent meanwhile. `atem status`: `Relay: not connected (service suspended: <text>;
+  retrying)`, the text as sent when it begins `service suspended:`, else prefixed, and with `host.delegated`
+  `Control feeds: revocations not yet checked (<origin>: service suspended: <text>; retrying)`. **Agreed with
+  Astation** (#120 comments 7212501350 and 7213560895, on Atem's proposal in 7207832274; #211): the text rule in both
+  wire forms (1–256 bytes of UTF-8, nonblank, no Cc, Cf, Zl or Zp: a text of nothing but White_Space is refused by
+  the shared reader and builders, Astation's item 3, with its boundary vectors), the route
+  proof verified before any reason is disclosed, the open-link notice after the affected channels close, the 10 s
+  close deadline, the normal 30 s retry, the status display, and the Station's two fixed nonblank texts. B-1 on
+  Astation's local link (the initial refusal of a proxy proof) recovers on a fresh challenge answered on the same
+  local authentication generation 30 s after that verdict (**agreed with Astation, #120 7237859171**, on Atem's
+  proposal in 7234876630, Astation's question 7213935951; a lost verdict, a proof with no verdict for 35 s, is
+  **Atem's reading, for Astation's confirmation**: session-v1 R9.7b, "Through Astation's `:8080` proxy"). Shared
+  core: `atem_client::host_route::RelayReply::Suspended` and `atem_client::station_notice`; vectors
+  `r9-vectors-host-route` (`relay_replies`, `service_suspended`) and `r9-envelope-vectors`; tests
+  `tests/service_suspended_binary.rs` and, for the local link's recovery, `tests/control_feed_binary.rs`.
 
 On the hosts, running turns continue. Queued delegated remote tasks wait behind the closed gate, since no heads
 arrive. No R9 state changes. Agora.Build gains no ability to decrypt a message or forge a record. The account's
@@ -2858,7 +3186,12 @@ enforcement are for the built-in Station only.
 
 **Re-enabling.** Service resumes only after authentication, reconnection and the gate's full sync (feeds, device list,
 mailbox). Envelopes past their expiry are dropped, ids deduplicate, and `signed_at_head` and every revocation still
-apply, so nothing stale replays and nothing bypasses a revocation.
+apply, so nothing stale replays and nothing bypasses a revocation. On Astation's local link, which the suspension
+never drops, this reads as a fresh proof verified on the forwarding association, then the full sync (**agreed with
+Astation, #120 7237859171**): Astation holds the refused association until a fresh proof on the same local
+authentication generation verifies with service restored, or until the next local authentication generation; its
+forwarder asks the fresh challenge 30 s after the refusal, and the host answers one 30 s after the verdict on its
+previous proof. There is no reconnect, no host timer that touches the link and no channel retired.
 
 **Custom Stations** are outside Agora.Build's control. They get no account-level events in this version and keep
 their own policy; the Station Builders contract says so (IV row 6).
@@ -2889,7 +3222,7 @@ I.9) and Astation.
 | 13 | Prompt framing: a per-prompt tag, counted blocks, escaped marker lines (matched after Cf removal, Unicode line separators, NFKC and lowercasing, and on a UTS #39 confusables skeleton), the shared core's size check. **Amended after agreement, 2026-11-09/10, #120 comment 6751584108.** The four stricter folding rules, Unicode 18.0.0 for all folding data, the snapshot wording, the mark line, the narrowed rule line, the final size figures; the live tag for `control` holders only | III.2 | Atem (released prompt text; senders see refusals near the bound) |
 | 14 | Directory records signed by the host key (optional); the typed `select` and snapshot boundary for host senders. **Amended by owner decision, 2026-11-15:** the first version addresses hosts through the device list (`project:<name>`, `atem:<atem_id>[/<route_id>]`); only label discovery and display wait for the directory | II.6 | Atem, Astation |
 | 15 | Features `host.delegated`, `host.alerts`, `host.senders` | V.1 | All |
-| 16 | **For Auth/Portal and Astation review; a joint design, not yet a contract.** Service enforcement for disabled Agora.Build accounts: **changed after Astation's review:** the durable service-owner lookup Astation builds, with the migration of existing rooms and unknown ownership never counted as enabled (**owner decision 2026-11-08:** legacy rooms still unknown are refused until claimed, owner choice 20); the proof-based binding (its single-use challenge, `atem-station-binding-v1` with a fresh confirmation, the token checks) and one service-ownership lifecycle (never bound, bound, unbound or released, transfers, a binding that moves only the binding account's or ownerless rooms and is refused while any room resolves to a disabled account, `binding_changed` reports, the admin-site "Release R9 binding" through D27's Portal admin API and `binding_released{account, binding_id, version}`); account-level `account_disabled` / `account_enabled` rows in Auth's change feed and in the Portal's Station feed to the built-in Station only; the built-in Station's enforcement points and least-disclosure close code; stage-3 services for bound accounts only; restarts and re-enabling; the `service_suspended` close code | III.5 | Auth/Portal, Astation |
+| 16 | **For Auth/Portal and Astation review; a joint design, not yet a contract.** Service enforcement for disabled Agora.Build accounts: **changed after Astation's review:** the durable service-owner lookup Astation builds, with the migration of existing rooms and unknown ownership never counted as enabled (**owner decision 2026-11-08:** legacy rooms still unknown are refused until claimed, owner choice 20); the proof-based binding (its single-use challenge, `atem-station-binding-v1` with a fresh confirmation, the token checks; **its bytes are Atem's answer on #120 comment 7207827118, built in the shared core with its bindings and the vectors `r9-vectors-station-binding`, Astation's three examples verbatim among them; a voluntary unbind needs the same proof, owner decision 2026-11-27, agreed by Auth/Portal, owner-approved (Portal #41 comment 7212286584); `owner` in every recorded state and a transfer's `subject` checked against the app's own login are Atem's proposals, agreed with Astation (Atem #210 comment 7209922243), the new owner's session making a transfer request (#120 comment 7210632733), and a legacy room's first binding is a `bind` naming `never_bound` (Astation's reading, #120 7211915578, confirmed by Atem, #120 7234876387)**) and one service-ownership lifecycle (never bound, bound, unbound or released, transfers, a binding that moves only the binding account's or ownerless rooms and is refused while any room resolves to a disabled account, `binding_changed` reports, the admin-site "Release R9 binding" through D27's Portal admin API and `binding_released{account, binding_id, version}`); account-level `account_disabled` / `account_enabled` rows in Auth's change feed and in the Portal's Station feed to the built-in Station only; the built-in Station's enforcement points and least-disclosure close code; stage-3 services for bound accounts only; restarts and re-enabling; the `service_suspended` close code | III.5 | Auth/Portal, Astation |
 
 ## V. Compatibility and rollout
 
@@ -2906,7 +3239,9 @@ I.9) and Astation.
   senders, within the typed boundary (II.6). **Amended by owner decision, 2026-11-15 (agreed with Astation 2026-11-16):**
   within the device-list addressing of II.6 (`project:<name>` and `atem:<atem_id>[/<route_id>]` choose the hosts,
   each host expands the labels and answers `no_match`), and only inside host-sender envelopes: no channel carries
-  `select` (host-work-v1 §11.5). The directory record that would show `host.senders` comes later (II.6).
+  `select` (host-work-v1 §11.5). The directory record that would show `host.senders` comes later (II.6). **Built:**
+  only a debug build's runtime with the debug-only hook's `host.senders` lists it, with hosting on; no release build
+  does (the status block, "Part II built on Atem's side").
 - **Observable behaviour behind `host.delegated`.**
   - `receipt_id` is per attempt.
   - `outcome_unknown` doesn't expire, and a running turn is interrupted at its deadline.
@@ -2944,7 +3279,9 @@ Nothing is merged or deployed before step 1.
    > suspends the built-in Station's relay and mailbox service for that account's hosts, and revokes nothing."
 3. **Atem: specs, vectors and the shared core.** Session-v1 and host-work v1 revisions (Part I), the r9 appendix
    additions (project actions, the host encryption key, the `host:` principal, host principals' records and their
-   session ops, the new objects), the framing, vectors and bindings (III.1).
+   session ops, the new objects), the framing, vectors and bindings (III.1). **Built** (merged 2026-11-12, PRs #145 to
+   #150), and for host senders since: the mailbox wire, the status forms, `result_id` and `select` from host senders,
+   agreed with Astation 2026-11-16, and the reference mailbox (host-work-v1 §11.5).
 4. **Atem: the host, Part I.** `host.delegated` and `host.alerts`, the host's own relay fetch of the device list
    (I.5.8), the framing.
 5. **Astation:** the control feed, heads and acknowledgments, the adapters, native records and the app (I.8).
@@ -2954,7 +3291,12 @@ Nothing is merged or deployed before step 1.
    joint online check (collaboration §14). **Amended by owner decision, 2026-11-15 (agreed with Astation 2026-11-16):**
    not used between Atem hosts (II.1), so Astation builds none of it for Atem-to-Atem; step 9 follows step 7.
 9. **Stage 3:** every strict verifier of the test account upgraded first, then project grants, host encryption keys,
-   host-sender revoke and readmit, the mailbox and `host.senders` (Part II), then a joint check (VII.B).
+   host-sender revoke and readmit, the mailbox and `host.senders` (Part II), then a joint check (VII.B). **Built on
+   Atem's side, behind the debug-only hook (2026-11-17):** both hosts' sides of every item, run end to end by two real
+   hosts against a fake Station (the status block, "Part II built on Atem's side"; VII.B, "Covered by Atem's tests").
+   **Not built:** Astation's side (the Station's mailbox, the signing of the five actions behind the gate, the native
+   app's parts), and the host encryption key in the ceremony on both sides (Atem's is draft PR #176, held); Atem's
+   report of a host sender's revoke as applied is built too (2026-11-23). The joint check (VII.B) follows VII.A's.
 10. **Disabled-account enforcement:** Auth/Portal and Astation define III.5 jointly; it is built only once that design
     is agreed, then checked (VII.D). **Changed after Astation's review:** first Astation builds the service-owner
     lookup and the ownership lifecycle and migrates existing rooms (VII.E, tests 46 and 47); only then does
@@ -3092,7 +3434,7 @@ Nothing is merged or deployed before step 1.
   A copied disk can sign as the host until it is re-verified (a new `host_key`) or removed, and read its mail until its
   `host_enc_key` is rotated (with `retire_previous`) or it is removed. A revoke as a sender stops only its envelopes
   being accepted (II.2.1). **Changed after review 4.**
-- **The pre-existing r8 gap** (III.3) stays until hosts without a pinned device list are gone or covered.
+- **The pre-existing r8 gap** (III.3) is closed: no host admits r8 since v0.9.0 (#128).
 
 ## VII. Acceptance tests (joint dev checks)
 
@@ -3167,7 +3509,8 @@ Nothing is merged or deployed before step 1.
     them; the bodies carry no kind, text, context or task id.
 25. **Project narrowing.** Removing host A from the project fails A's unstarted tasks on B (`sender's authorization
     narrowed`) and keeps its awaiting ones; reducing the ops to `message` does the same for task work; a widening
-    changes nothing.
+    changes nothing. A narrowing that a later entry restores before B catches up still fails them, and they stay failed
+    (per entry; owner decision 2026-11-22).
 26. **Removed and added again.** `remove_host` of A, then a new `add_host` of the same `host_id`: A sends nothing
     under its old projects until a new `project_set` lists it. A re-verified A (a newer `add_host` without a removal)
     keeps its projects (II.2.2).
@@ -3263,6 +3606,90 @@ Nothing is merged or deployed before step 1.
 37l. **`launch` needs a route selector.** A host-sender Message whose `select` recipient carries `launch: true` and no
      `atem:<atem_id>/<route_id>` selector naming that host is invalid: the shared core refuses to build it, and a
      receiving host refuses it (`invalid_request`) and starts nothing.
+
+**Added on Astation's request (2026-11-17, [#120 comment 6938206284](https://github.com/Agora-Build/Atem/issues/120#issuecomment-6938206284)),**
+with its agreement to the receiving host's mailbox readings (host-work-v1 §11.5, "On the receiving host"):
+
+37m. **No older `heads` after a newer page.** Within one mailbox history, a `heads` the Station queued or cached
+     before it answered a page, or one another replica sends, never reaches the host's association after that page;
+     a page read past the last `heads`' head is no reset on the host.
+
+37n. **A replica switch and a real reset.** The host's link moves to another Station replica while it reads its
+     mailbox: the new replica answers from the committed shared store, and the host reads on with no reset and
+     nothing applied twice. A real reset or history replacement fences the old jobs and links and shows the reset (a
+     new `mailbox_id`, or a head below the host's furthest read), never masked by taking the larger head; the host
+     reads the mailbox from 0, marks done only what it reads there, and nothing runs twice.
+
+**Covered by Atem's tests (fake Station)** (2026-11-17; the tests above are unchanged). What Atem's binaries already
+show of each test, behind the debug-only hook, against a fake Station speaking only the shared builders:
+`tests/host_mail_binary.rs` (one real receiving host, the sending host played by the test) and
+`tests/host_senders_binary.rs` (two real hosts, their fake Stations joined as one), named `mail::` and `senders::`
+below; where no binary covers a test, the unit tests or shared vectors that do. "Joint" is what only the check with a
+real Station and Astation can show.
+
+- **22.** `mail::a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts`,
+  `mail::a_senders_undecided_cancel_holds_only_its_own_tasks_across_a_restart` (another sender's task runs meanwhile)
+  and `senders::a_kill_of_the_receiving_host_after_admission_applies_once`: the receiving host down while its mail
+  waits. Not shown: the sending host offline while its task runs (both hosts stay up). Joint: the real Station keeping
+  mail for a host away up to 24 h, and a result reaching a sending host that comes back.
+- **23.** `mail::reads_its_mailbox_to_the_head_on_relay_local_and_routed_links` (a forged copy refused, one sealed to
+  another host's key refused); a re-signed, a redirected and an older-generation copy in the host-envelope vectors;
+  `mail::a_waiting_object_is_kept_not_done_and_decided_once_the_device_list_advances` (a newer generation waits, then
+  opens once). Joint: the copies made against a real Station and device list.
+- **24.** The seals and `sealed_hash` in the host-envelope vectors; the fake Station keeps bodies and ciphertext only.
+  Joint: what the real Station's store and logs hold.
+- **25.** `mail::a_narrowing_and_its_restore_read_together_fail_the_queued_task` (per entry: a restore read in the
+  same catch-up revives nothing); host_effects_tests.rs (`a_narrowing_fails_unstarted_tasks_and_keeps_awaiting_ones`,
+  `a_narrowing_then_a_restore_in_one_catch_up_fails_the_task` and the per-entry tests after it: a removal and a re-set,
+  a widening, a task admitted after the entries, the start check held until the effects are written, a live attempt, a
+  narrowing and a revoke in both orders, a crash between the entries and their effects). Joint: Astation signing the
+  project entries.
+- **26.** No binary; host_effects_tests.rs (`a_remove_host_cancels_unstarted_tasks`,
+  `a_replay_leaves_tasks_admitted_after_a_readmit_or_a_re_add`) and the membership vectors (`P9_remove_host_b`,
+  `P10_readd_host_b`, `P11_set_again`, `P9_reverify_a`). Joint: a real removal and re-add, and `atem unpair`, then
+  `atem pair` (the 2026-11-15 amendment's reading of re-verification).
+- **27.** `senders::a_revoked_sender_is_refused_and_its_unstarted_tasks_cancelled` (queued cancelled, the running turn
+  goes on, a later envelope refused); the task waiting `accepted`, `interrupt_running` and a later native record in
+  host_effects_tests.rs. Joint: Astation signing the revoke and the record, and a native takeover.
+- **28.** `mail::a_withheld_revoke_carried_by_a_native_cancels_and_refuses`. Joint: a real native device carrying the
+  entry while the real Station withholds it.
+- **29.** `mail::a_request_signed_before_a_readmit_is_refused` (work signed after the readmit admitted);
+  host_effects_tests.rs's `a_readmit_and_a_new_key_change_nothing`; the verifiers' refusals in the membership vectors.
+  Joint: Astation's and the Station's verifiers refusing them too.
+- **30.** `mail::a_request_signed_before_a_readmit_is_refused` (a replay refused at opening and at admission); a wrong
+  hash and a head beyond B's in the host-envelope vectors. Joint: replays through the real Station.
+- **31.** `mail::a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts`,
+  `mail::a_kill_between_commit_and_done_sends_the_owed_done_once_after_restart`,
+  `mail::a_kill_after_admission_applies_nothing_twice`,
+  `mail::a_waiting_object_is_kept_not_done_and_decided_once_the_device_list_advances` (no gate held) and
+  `mail::an_object_over_the_pending_limits_is_marked_done` (the 65th dropped undecided and marked done, II.4.2's agreed
+  refinement, where the test still says "refused"); bad body times in the host-envelope vectors; another link's sync
+  or done refused in the reference mailbox's vectors only. Joint: the real Station refusing another link.
+- **32.** No binary; host_effects_tests.rs (`a_readmit_and_a_new_key_change_nothing`), and each key change alone in
+  the host-envelope vectors (a re-verification, a rotation with and without `retire_previous`, a removal, a readmit).
+  Joint: a real `atem unpair`, then `atem pair`, and a key rotation (a new key on request is built behind the hook:
+  `host_enc_key_new`, host-work-v1 §11.5).
+- **33.** `mail::a_reply_from_a_host_revoked_meanwhile_is_kept_as_data`; a result from a host the row didn't go to in
+  the host-envelope vectors; results_tests.rs for an ungranted host, one that moved in the list and a route without
+  results. Not shown in a test: a result after its return grant ended. Joint: results through the real Station.
+- **34.** No binary; the host-envelope vectors (`attachments_not_allowed`), and no sending path builds one. Joint:
+  none beyond the vectors.
+- **35.** `mail::a_resend_is_admitted_once_and_a_bad_time_is_reported`,
+  `senders::a_lost_stored_on_either_side_is_put_again_and_applied_once`. Joint: the real Station losing a stored
+  object.
+- **36.** Atem's verifier knows the five actions (the membership vectors). Joint only: Astation's signing gate, and an
+  old verifier stopping in a test account.
+- **37.** `mail::per_workflow_bounds_a_host_senders_messages`, `senders::per_workflow_bounds_a_chain_across_hosts`;
+  the mailbox quotas only on the fake Station (`mail::the_fake_mailbox_follows_the_put_rules`,
+  `mail::the_fake_mailbox_charges_the_wire_bytes_and_limits_the_account`). Joint: the real Station's quotas.
+- **37a to 37l.** 37a and 37b: not built (draft PR #176). 37c: `senders::a_launch_on_message_starts_an_agent_on_the_other_host`
+  and host_launch_tests.rs (no launch without every condition). 37d: send_plan_tests.rs and
+  admit_tests.rs (no binary sends a `project:` fan-out). 37e, 37i to 37k: the shared core's vectors and the reference
+  mailbox's scenarios. 37f: `mail::an_object_over_the_pending_limits_is_marked_done`. 37g: `mail::`'s reset, lost-done
+  and late-page tests. 37h: `mail::without_host_senders_heads_mailbox_is_refused_and_no_mailbox_table_is_made`. 37l:
+  send_plan_tests.rs and the shared core. Joint for each: the real Station and Astation's app.
+- **37m, 37n.** The host's side only: mailbox_tests.rs's `a_page_beyond_the_announced_head_is_no_reset`, and
+  `mail::`'s reset tests (a new `mailbox_id`, the same one gone back). Joint only: the Station's replicas.
 
 ### VII.C Framing and vectors
 
@@ -3535,11 +3962,11 @@ forced binding; the rooms the migration can't resolve are refused until claimed 
    entry asks nothing more while the deferral holds and the announced head is the same, and counts as fetched up to
    that entry for the gate (I.5.8). "The announced head" is the last `heads`' device-list head, which the host's list
    must hold as that very entry, `seq` and hash; a list that differs from the Station's keeps the gate closed
-   (host-work-v1 §11.4, "The gate", Atem's reading for Astation): the host's own fetch, `after` its head `seq`,
+   (host-work-v1 §11.4, "The gate", Atem's reading, agreed with Astation (2026-11-13, #164 comment 6858189009)): the host's own fetch, `after` its head `seq`,
    can't reveal a fork at or below that `seq`, a device's diverged window does (R9.3, R9.4), and a window fetch would
    be a later wire item. The residual is I.5.8's accepted one: after a deferral's wait ends, a stale announced head
-   can let a task start before the deferred entry is carried again. R9.3 and R9.5 each gain one sentence, marked for
-   Astation's agreement (R9.5's as a changed agreed meaning).
+   can let a task start before the deferred entry is carried again. R9.3 and R9.5 each gain one sentence (R9.5's a changed agreed meaning),
+   agreed with Astation (2026-11-13, #164 comment 6858189009).
 
 ### IX.2 Astation
 
@@ -3667,7 +4094,7 @@ Each question has **Auth/Portal's position (2026-11-07)** and, **changed after A
 - Pausing a running turn: a turn is either left running or interrupted.
 - Atomic write-and-notify of context in the Station (collaboration §8).
 - The agent sandbox (planned, collaboration §17).
-- The r8 relay-confidentiality gap of hosts without a pinned device list (III.3).
+- (The r8 relay-confidentiality gap of hosts without a pinned device list (III.3) is closed since v0.9.0, #128.)
 - Work on behalf of another account; content leaving the account (collaboration §16).
 - **Changed for host senders:** the source left the Station mailbox and signed projects out of scope (its section 16);
   they are in scope here (Part II).

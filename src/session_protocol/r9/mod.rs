@@ -6,10 +6,10 @@
 //! `approval_seen`, and the fences: each attachment is fenced on its own
 //! (its `attachment_gen`), a principal's attachments together (its §H
 //! `control_gen`). An op of a feature the welcome doesn't list (such as
-//! `control_records` and `host_enc_key_get`, of `host.senders`, which only
-//! the debug-only hook lists) is `unsupported_version`; with it listed,
-//! `control_records` is handed to the runtime ([`ControlRecordsCall`]) and
-//! `host_enc_key_get` served.
+//! `control_records`, `host_enc_key_get` and `host_enc_key_new`, of
+//! `host.senders`, which only the debug-only hook lists) is
+//! `unsupported_version`; with it listed, `control_records` is handed to the
+//! runtime ([`ControlRecordsCall`]) and the two key ops served.
 //!
 //! Sans-I/O. The transport seam is the channel envelope ([`envelope`]):
 //! [`R9Host::link_up`]/[`R9Host::link_down`] for Atem's link, every
@@ -36,6 +36,8 @@ mod fixtures_tests;
 #[cfg(test)]
 mod hold_tests;
 pub mod host_enc;
+#[cfg(test)]
+mod host_enc_rotation_tests;
 #[cfg(test)]
 mod host_enc_tests;
 pub mod host_policy;
@@ -142,6 +144,10 @@ pub const DETAIL_UNCHECKED: &str = "revocations not yet checked";
 /// check's text for its held tasks (host-work-v1 §11.6).
 pub const DETAIL_PAUSED: &str = "paused";
 
+/// The detail of the refusal of a form session-v1 §0 removed (equal to
+/// `app::hosted::REMOVED_OP`, which the r8 link answers with).
+const REMOVED_OP_DETAIL: &str = "removed in atem-session r6";
+
 /// What the pairing directory vouches for, for the revoked grants (§R9.6).
 pub struct PairingVouch {
     /// `pairing/revoked_floor`: a copy of the revoked grants' bound
@@ -209,6 +215,36 @@ impl HostKey {
         let id = KeyId::new("host_channel_key");
         keys.insert_ed25519(id.clone(), seed);
         HostKey { keys, id }
+    }
+
+    /// The key's public half.
+    pub fn public_key(&self) -> Option<atem_client::PublicKey> {
+        use atem_client::KeyProvider;
+        self.keys.public_key(&self.id).ok()
+    }
+
+    /// An `atem-envelope` this host signs as a host sender (delegated
+    /// host-work II.4.2): `plain` sealed to `recipient_enc`, signed by this
+    /// key (the shared core's `seal_envelope`).
+    pub fn seal_envelope(
+        &self,
+        fields: &atem_client::host_mail::MailFields,
+        plain: &atem_client::host_mail::EnvelopePlain,
+        recipient_enc: &atem_client::PublicKey,
+    ) -> atem_client::Result<atem_client::SignedObject> {
+        atem_client::host_mail::seal_envelope(&self.keys, &self.id, fields, plain, recipient_enc)
+    }
+
+    /// An `atem-result` this host signs back to a host sender (delegated
+    /// host-work II.4.4): a status object sealed to `recipient_enc` (the
+    /// shared core's `seal_result`).
+    pub fn seal_result(
+        &self,
+        fields: &atem_client::host_mail::MailFields,
+        plain: &atem_client::host_mail::ResultPlain,
+        recipient_enc: &atem_client::PublicKey,
+    ) -> atem_client::Result<atem_client::SignedObject> {
+        atem_client::host_mail::seal_result(&self.keys, &self.id, fields, plain, recipient_enc)
     }
 }
 
@@ -557,6 +593,22 @@ pub(crate) fn is_station_message(op: &str) -> bool {
     .contains(&op)
 }
 
+/// A mailbox message the Station sends a host (host-work-v1 §11.5): the
+/// answers to its puts, syncs and dones, and their refusals; never the
+/// host's own calls.
+pub(crate) fn is_mailbox_message_to_host(op: &str) -> bool {
+    use atem_client::host_mail::mailbox::op;
+    [
+        op::MAILBOX_STORED,
+        op::MAILBOX_PUT_REFUSED,
+        op::MAILBOX_SYNC_RESULT,
+        op::MAILBOX_DONE_RESULT,
+        op::MAILBOX_SYNC_REFUSED,
+        op::MAILBOX_DONE_REFUSED,
+    ]
+    .contains(&op)
+}
+
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -581,12 +633,12 @@ fn close_reason(e: &ChannelError) -> &'static str {
 }
 
 /// The feature of an op that exists only for delegated host work (plan
-/// decision 4): `control_records` and `host_enc_key_get` are
-/// `host.senders`'s; `work_interrupt` and `work_resolve` are
-/// `host.delegated`'s; `alert_list` is `host.alerts`'s.
+/// decision 4): `control_records`, `host_enc_key_get` and
+/// `host_enc_key_new` are `host.senders`'s; `work_interrupt` and
+/// `work_resolve` are `host.delegated`'s; `alert_list` is `host.alerts`'s.
 fn delegated_feature_of(op: &str) -> Option<&'static str> {
     match op {
-        "control_records" | "host_enc_key_get" => {
+        "control_records" | "host_enc_key_get" | "host_enc_key_new" => {
             Some(atem_client::session::host_work::SENDERS_FEATURE)
         }
         "work_interrupt" | "work_resolve" => {
@@ -1130,7 +1182,20 @@ impl R9Host {
                 self.open(channel, transport, parts);
                 Vec::new()
             }
-            Event::Close { channel, .. } => self.router_closed(&channel, parts),
+            Event::Close { channel, reason } => {
+                // A reason of the router's own is named in runtime.log
+                // (R9.7a; a suspension's, the delegated host-work design
+                // III.5); any other reads as a plain router close.
+                if let Some(why) = reason
+                    .as_deref()
+                    .filter(|r| envelope::reason::ROUTER.contains(r))
+                    && self.chans.contains_key(&channel)
+                {
+                    self.input_log
+                        .log(mono, || format!("the router closed a channel ({why})"));
+                }
+                self.router_closed(&channel, parts)
+            }
             Event::Frame { channel, frame } => {
                 if !self.chans.contains_key(&channel) {
                     self.unknown_frame(&channel, parts.now.host.mono_ms);
@@ -2143,7 +2208,14 @@ impl R9Host {
         let re = data.get("id").and_then(Value::as_str).map(str::to_owned);
         let refuse = |me: &mut Self, code: &str, detail: Option<&str>| {
             let bytes = match family.as_str() {
-                "session" | "" => error(code, re.as_deref(), detail).to_bytes(),
+                // A retired family has no shape of its own (§0): the
+                // session `error` the client's reader takes.
+                f if f.is_empty()
+                    || f == "session"
+                    || atem_client::session::wire::REMOVED_FAMILIES.contains(&f) =>
+                {
+                    error(code, re.as_deref(), detail).to_bytes()
+                }
                 _ => family_error(&family, &data, code),
             };
             me.seal_to(att, &bytes, mono);
@@ -2162,6 +2234,22 @@ impl R9Host {
         let need = match Need::of_request(&family, &data) {
             Ok(need) => need,
             Err(denied) => {
+                // A form session-v1 §0 removed (a retired family, terminal-v1's
+                // `control`, ...) is answered as the r8 link answers it: a
+                // session `error`, `unsupported_version`, nothing run. The
+                // shared decoder's own classification, asked only here (the
+                // op is unknown to the authority check, so no right is
+                // spent); the hold's refusal above stays first.
+                if atem_client::session::wire::decode(plain).is_err_and(|e| e.removed.is_some()) {
+                    let bytes = error(
+                        code::UNSUPPORTED_VERSION,
+                        re.as_deref(),
+                        Some(REMOVED_OP_DETAIL),
+                    )
+                    .to_bytes();
+                    self.seal_to(att, &bytes, mono);
+                    return Vec::new();
+                }
                 refuse(self, denied.code(), None);
                 return Vec::new();
             }
@@ -2308,6 +2396,10 @@ impl R9Host {
                     self.host_enc_key_op(att, authority, plain, re.as_deref(), parts);
                     return Vec::new();
                 }
+                Some("host_enc_key_new") => {
+                    self.host_enc_key_new_op(att, authority, plain, re.as_deref(), parts);
+                    return Vec::new();
+                }
                 _ => {}
             }
         }
@@ -2381,6 +2473,87 @@ impl R9Host {
         let answer = atem_client::session::r9::HostEncKey {
             id: new_id(),
             re: request.id,
+            request_id: None,
+            host_id,
+            host_trust_gen: generation,
+            enc_key: enc.public,
+            enc_sig,
+        };
+        self.seal_to(att, answer.to_json().to_string().as_bytes(), mono);
+    }
+
+    /// `host_enc_key_new{request_id}` → `host_enc_key{re, request_id,
+    /// state: "pending"}` (the routine rotation, agreed with Astation on
+    /// 2026-11-23, #120 comment 7089435308; only while the welcome lists
+    /// `host.senders`): the welcome's trust generation's one pending key
+    /// and its `enc_sig`, for a native member holding `manage` at the
+    /// current head, checked here on every request and retry, as for
+    /// `host_enc_key_get`. The first request makes the key, its id in the
+    /// record and the key file written before the answer goes
+    /// ([`host_enc::new_pending`]); every later one, another manager's or a
+    /// retry, gets the same key, each answer echoing its own request. A
+    /// write that fails, a key file that can't be read, or a pending key
+    /// whose entry the list committed and the host hasn't promoted yet, is
+    /// `busy`, nothing handed out.
+    fn host_enc_key_new_op<J: Journal>(
+        &mut self,
+        att: &str,
+        authority: &Authority,
+        plain: &[u8],
+        re: Option<&str>,
+        parts: &mut Parts<'_, J>,
+    ) {
+        let mono = parts.now.host.mono_ms;
+        let refuse = |me: &mut Self, code: &str, detail: Option<&str>| {
+            me.seal_to(att, &error(code, re, detail).to_bytes(), mono);
+        };
+        let request = match atem_client::session::r9::HostEncKeyNew::decode(plain) {
+            Ok(request) => request,
+            Err(_) => return refuse(self, code::INVALID_REQUEST, None),
+        };
+        let DeviceList::Open { m, key } = &parts.list else {
+            return refuse(self, code::BUSY, Some(DETAIL_UNPAIRED));
+        };
+        if m.held().is_some() {
+            return refuse(self, code::BUSY, Some(DETAIL_NOT_RECONCILED));
+        }
+        if !holds_manage(m, authority) {
+            return refuse(self, code::FORBIDDEN, None);
+        }
+        let Some((pairing, journal)) = self.policy_paths.clone() else {
+            return refuse(self, code::BUSY, Some(host_enc::DETAIL_UNAVAILABLE));
+        };
+        let ctx = parts.host.context();
+        let (host_id, generation) = (ctx.atem_device_id.clone(), ctx.host_trust_gen);
+        let mut store = Store::new(&pairing, &journal);
+        #[cfg(test)]
+        if let Some(fault) = self.enc_fault.take() {
+            store.inject(fault);
+        }
+        let handed = host_enc::new_pending(
+            &mut store,
+            &pairing,
+            m.membership(),
+            key,
+            &host_id,
+            generation,
+            &request.request_id,
+        );
+        let (enc, enc_sig, lines) = match handed {
+            Ok(handed) => handed,
+            Err(why) => {
+                self.input_log
+                    .log(mono, || format!("host encryption key: {why}"));
+                return refuse(self, code::BUSY, Some(host_enc::DETAIL_UNAVAILABLE));
+            }
+        };
+        for line in lines {
+            log(&format!("host encryption key: {line}"));
+        }
+        let answer = atem_client::session::r9::HostEncKey {
+            id: new_id(),
+            re: request.id,
+            request_id: Some(request.request_id),
             host_id,
             host_trust_gen: generation,
             enc_key: enc.public,
@@ -2971,9 +3144,14 @@ impl R9Host {
             struct Peek {
                 op: Option<String>,
             }
+            // With `host.senders` too, the Station's mailbox messages to
+            // this host (host-work-v1 §11.5).
+            let senders = self.senders;
+            let is_station =
+                |op: &str| is_station_message(op) || (senders && is_mailbox_message_to_host(op));
             let station = match serde_json::from_str::<Peek>(text) {
-                Ok(Peek { op }) => op.as_deref().is_some_and(is_station_message),
-                Err(_) => peek::relay_op(text, is_station_message),
+                Ok(Peek { op }) => op.as_deref().is_some_and(is_station),
+                Err(_) => peek::relay_op(text, is_station),
             };
             if station {
                 // At most the App's relay messages of a pass (`RELAY_LIMIT`).

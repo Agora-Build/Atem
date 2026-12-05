@@ -320,8 +320,9 @@ pub async fn serve(
                 let admitting = server.bridge.as_ref().is_some_and(HostBridge::r9_admitting);
                 server.app.route_reconnect_due(op_running, admitting);
                 // §11.4 "An identity change": the host's identity moved on
-                // its live link (`host.delegated` only), once no operation
-                // runs.
+                // its live link (`host.delegated` only), or a relay route
+                // found another identity at a fresh challenge (§R9.7b, every
+                // build), once no operation runs.
                 server.app.identity_reconnect_due(op_running, admitting);
             }
             Some(call) = op_called.recv() => server.op_call(call),
@@ -1392,15 +1393,23 @@ impl Server {
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
                     .and_then(|b| {
-                        b.collab_send(
+                        let message_id = b.collab_send(
                             &self.app.astation_client.device_atem_id(),
                             &sid,
                             request,
                             &self.sessions,
-                        )
+                        )?;
+                        let skipped = b.remote_skipped(&message_id);
+                        Ok((message_id, skipped))
                     });
                 match result {
-                    Ok(message_id) => self.send(id, &RuntimeMsg::MessageSent { message_id }),
+                    Ok((message_id, skipped)) => self.send(
+                        id,
+                        &RuntimeMsg::MessageSent {
+                            message_id,
+                            skipped,
+                        },
+                    ),
                     Err(e) => self.error(id, e.to_string(), "message_send"),
                 }
             }
@@ -1437,7 +1446,7 @@ impl Server {
                     .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
                     .and_then(|b| b.collab_complete(caller.as_ref(), &task_id, &self.sessions));
                 match result {
-                    Ok(()) => self.send(id, &RuntimeMsg::MessageCompleted { task_id }),
+                    Ok(remote) => self.send(id, &RuntimeMsg::MessageCompleted { task_id, remote }),
                     Err(e) => self.error(id, e.to_string(), "message_complete"),
                 }
             }
@@ -1467,7 +1476,7 @@ impl Server {
                     .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
                     .and_then(|b| b.collab_cancel(caller.as_ref(), &task_id));
                 match result {
-                    Ok(()) => self.send(id, &RuntimeMsg::MessageCancelled { task_id }),
+                    Ok(remote) => self.send(id, &RuntimeMsg::MessageCancelled { task_id, remote }),
                     Err(e) => self.error(id, e.to_string(), "message_cancel"),
                 }
             }
@@ -1645,7 +1654,7 @@ impl Server {
         }
     }
 
-    /// What `status` reports: the link, the attachment, the journal, the
+    /// What `status` reports: the link, the device list pin, the journal, the
     /// sessions, the device list and the delegated clock.
     fn status(&self) -> super::protocol::RuntimeStatus {
         use super::protocol::{RuntimeStatus, Transport};
@@ -1659,7 +1668,6 @@ impl Server {
             Some(LinkVia::Relay { label }) => (Some(Transport::Relay), Some(label.clone())),
             None => (None, None),
         };
-        let link = self.bridge.as_ref().map(HostBridge::link_status);
         let host_error = self
             .host_error
             .clone()
@@ -1672,10 +1680,15 @@ impl Server {
                 && (app.astation_connect_rx.is_some() || app.astation_reconnect_at.is_some()),
             reauthenticating: connected && app.astation_reauth.is_some(),
             routed,
-            attachment: link.as_ref().is_some_and(|l| l.attachment),
-            welcomed: link.as_ref().and_then(|l| l.welcomed.clone()),
-            refused: link.as_ref().and_then(|l| l.refused.clone()),
-            journal_halted: link.as_ref().is_some_and(|l| l.journal_halted),
+            // III.5: the Station's suspension of this host's service; the
+            // relay's, while the local link is up, as its last answer.
+            suspended: app.service_suspension.as_ref().map(|s| {
+                s.status_text(
+                    connected && matches!(app.astation_client.via(), Some(LinkVia::Local)),
+                )
+            }),
+            list_pinned: self.bridge.as_ref().is_some_and(HostBridge::list_pinned),
+            journal_halted: self.bridge.as_ref().is_some_and(HostBridge::journal_halted),
             host_error,
             adopting: self.adopting,
             sessions: self.order.iter().map(|sid| self.summary(sid)).collect(),
@@ -1833,17 +1846,6 @@ impl Server {
                         && let Some(bridge) = self.bridge.as_mut()
                     {
                         bridge.check_list();
-                    }
-                    // A verification makes the link a verified pairing: the
-                    // host may attach it now.
-                    if ok
-                        && matches!(
-                            kind,
-                            super::protocol::OpKind::Pair | super::protocol::OpKind::PairVerify
-                        )
-                        && let Some(bridge) = self.bridge.as_mut()
-                    {
-                        bridge.reconsider();
                     }
                 }
             }

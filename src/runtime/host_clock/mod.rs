@@ -56,6 +56,7 @@ pub mod state;
 use self::os::{OsReading, Synced};
 use self::state::{Change, ChangeKind, ClockEvent, ClockState, StationStep, Step};
 use crate::runtime::host_work::Store;
+use crate::session_protocol::r9::host_enc::{BootAt, DNow};
 use rusqlite::types::Value;
 use std::sync::Arc;
 
@@ -113,6 +114,140 @@ fn system_reading() -> Option<OsReading> {
         Some(hook) => hook,
         None => Some(os::read()),
     }
+}
+
+/// The delegated clock as last observed, for a reading taken later without
+/// the clock itself (`HostClock::snapshot`): host senders' key stamps (a
+/// device-list commit made between two passes) read `D` fresh from it,
+/// with the latest repair or lowering the record keeps.
+#[derive(Clone)]
+pub struct ClockSnapshot {
+    state: ClockState,
+    read: Reader,
+    last: Option<OsReading>,
+}
+
+impl std::fmt::Debug for ClockSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClockSnapshot")
+            .field("change", &self.change())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClockSnapshot {
+    /// `D` at a reading taken now (the last reading observed when the
+    /// hook's file has none; none without either).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn d_ms(&self) -> Option<u64> {
+        self.key_now().map(|(d_ms, _)| d_ms)
+    }
+
+    /// `D` and the boot-time counter with its boot at one reading taken
+    /// now (as [`ClockSnapshot::d_ms`]): host senders' key stamps and every
+    /// check of a previous key's window read both from the same reading.
+    pub fn key_now(&self) -> Option<(u64, BootAt)> {
+        let r = (self.read)().or_else(|| self.last.clone())?;
+        Some((self.state.deadline_ms(&r), boot_at(&r)))
+    }
+
+    /// The latest repair or lowering the record keeps (§11.6): `D` just
+    /// after it.
+    pub fn change(&self) -> Option<u64> {
+        self.state.last_change().map(|c| c.at_ms)
+    }
+
+    /// The clock's mark ([`mark_of`]).
+    pub fn mark(&self) -> u64 {
+        mark_of(&self.state)
+    }
+}
+
+/// The clock's mark: 64 bits of SHA-256 over its record's epoch (drawn at
+/// every fresh start) and its latest repair or lowering, whole. Two
+/// readings share it only when no fresh start, repair or lowering came
+/// between them, the three ways `D` is lowered beyond the follow-downs (a
+/// fresh start: a damaged record started afresh, a record read as none).
+/// Host senders' key stamps keep it (host-work-v1 §11.5, the routine
+/// rotation: a mark that differs at a check retires the previous key at
+/// once).
+pub fn mark_of(state: &ClockState) -> u64 {
+    use sha2::Digest;
+    let bytes = serde_json::to_vec(&(state.epoch(), state.last_change()))
+        .expect("the clock's mark serializes");
+    let digest = sha2::Sha256::digest(&bytes);
+    u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"))
+}
+
+/// The boot's mark: 64 bits of SHA-256 over the boot id, the machine
+/// identity and the boot-time namespace offset of `r`, the three that make
+/// one boot for the clock (§11.6, "One boot"). Host senders' key stamps
+/// keep it with the boot-time counter (host-work-v1 §11.5, the routine
+/// rotation: the previous key's elapsed ceiling holds on the stamp's boot
+/// only, and another boot retires it at once).
+pub fn boot_mark(r: &OsReading) -> u64 {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(atem_client::encoding::enc(&[
+        BOOT_LABEL.as_bytes(),
+        r.boot_id.as_bytes(),
+        &r.machine,
+        &r.timens_boot_ns.to_be_bytes(),
+    ]));
+    u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"))
+}
+
+/// [`boot_mark`]'s domain label.
+const BOOT_LABEL: &str = "atem-host-clock-boot-v1";
+
+/// `r`'s boot-time counter (ms) and its boot ([`boot_mark`]).
+pub fn boot_at(r: &OsReading) -> BootAt {
+    BootAt {
+        boot: boot_mark(r),
+        ms: r.boot_ns / 1_000_000,
+    }
+}
+
+/// `atem status`'s reading for the `Host key:` line (taken only when a
+/// previous key's ceiling on the counter is to be shown): the boot-time
+/// counter with its boot, and the wall clock, at one reading of the OS (the
+/// debug hook's when it is set; none while its file has none). Read only.
+pub fn status_reading() -> Option<(BootAt, u64)> {
+    status_reading_of(&system_reading()?)
+}
+
+/// [`status_reading`] of `r`: none for a boot the OS can't name
+/// (`os::UNKNOWN_BOOT_PREFIX`, one id per process), whose mark the
+/// runtime's process doesn't share, so the status can't compare it with a
+/// stamp.
+fn status_reading_of(r: &OsReading) -> Option<(BootAt, u64)> {
+    (!r.boot_id.starts_with(os::UNKNOWN_BOOT_PREFIX)).then(|| (boot_at(r), r.wall_ms))
+}
+
+/// A fresh start's epoch (`ClockState::set_epoch`).
+fn new_epoch() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// `D`, the clock's mark and the boot-time counter with its boot at a
+/// runtime's start, before the host-work store opens (the device list's
+/// replay of a carriage record at its open): the clock's record read from
+/// the store at `state` (read only) and a reading taken now, observed as
+/// `HostClock` observes one (its follow-downs included: re-review I1), so
+/// `D` is the one the first pass reads. None without a store, a record, a
+/// readable record or a reading.
+pub fn start_reading(state: &std::path::Path) -> Option<DNow> {
+    start_reading_at(state, &system_reading()?)
+}
+
+/// [`start_reading`] at the reading `r`.
+fn start_reading_at(state: &std::path::Path, r: &OsReading) -> Option<DNow> {
+    let value = Store::clock_at(state).ok()??;
+    let next = parse(&value).ok()?.observe(r).next;
+    Some(DNow {
+        d_ms: next.deadline_ms(r),
+        clock: mark_of(&next),
+        boot: Some(boot_at(r)),
+    })
 }
 
 /// What became of a Station's `station_time` ([`HostClock::station_time`]).
@@ -173,8 +308,11 @@ impl HostClock {
 
     fn with_reader(store: &Store, read: Reader) -> Self {
         let last = read();
+        // A fresh start's epoch, replaced by the record's when one reads.
+        let mut state = ClockState::default();
+        state.set_epoch(new_epoch());
         let mut clock = HostClock {
-            state: ClockState::default(),
+            state,
             last,
             read,
             saved: None,
@@ -206,6 +344,7 @@ impl HostClock {
         match found {
             Ok(None) => {
                 if self.damaged.take().is_some() {
+                    self.state.set_epoch(new_epoch());
                     log("its record reads as none now; it starts afresh".into());
                 }
             }
@@ -331,6 +470,7 @@ impl HostClock {
         match &self.damaged {
             Some(d) if d.aside && r.synced == Synced::Yes => {
                 self.damaged = None;
+                self.state.set_epoch(new_epoch());
                 log(
                     "starts afresh at a synchronized reading; its damaged record stays kept aside"
                         .into(),
@@ -414,6 +554,7 @@ impl HostClock {
             None => verdict(self.persist(store, &r)),
             Some(true) if within_cap => {
                 self.damaged = None;
+                self.state.set_epoch(new_epoch());
                 log(format!(
                     "starts afresh at the Station time {} from {origin} (the wall clock read {}); its damaged record stays kept aside",
                     utc(station_time_ms),
@@ -438,15 +579,26 @@ impl HostClock {
     /// OS's, whose machine and boot aren't the hook's (PR 4 review D1). None
     /// without a record either.
     pub fn reading(&self) -> Option<DelegatedNow> {
+        self.reading_with_boot().map(|(now, _)| now)
+    }
+
+    /// [`HostClock::reading`] with the boot-time counter and its boot from
+    /// the same reading (none for the record's own values): the pass's
+    /// reading, which host senders' key pass compares with a previous
+    /// key's ceiling on the counter (review N5).
+    pub fn reading_with_boot(&self) -> Option<(DelegatedNow, Option<BootAt>)> {
         match (self.read)().or_else(|| self.last.clone()) {
-            Some(r) => Some(DelegatedNow {
-                h_ms: self.state.h_ms(&r),
-                d_ms: self.state.deadline_ms(&r),
-            }),
+            Some(r) => Some((
+                DelegatedNow {
+                    h_ms: self.state.h_ms(&r),
+                    d_ms: self.state.deadline_ms(&r),
+                },
+                Some(boot_at(&r)),
+            )),
             None => self
                 .state
                 .stored_ms()
-                .map(|(h_ms, d_ms)| DelegatedNow { h_ms, d_ms }),
+                .map(|(h_ms, d_ms)| (DelegatedNow { h_ms, d_ms }, None)),
         }
     }
 
@@ -458,6 +610,22 @@ impl HostClock {
             return Some(if d.aside { DAMAGED } else { DAMAGED_UNKEPT }.to_string());
         }
         status_text(&self.state, self.last.as_ref()?, cfg!(target_os = "macos"))
+    }
+
+    /// The clock as last observed, for a reading taken later (none while its
+    /// record is damaged).
+    pub fn snapshot(&self) -> Option<ClockSnapshot> {
+        self.damaged.is_none().then(|| ClockSnapshot {
+            state: self.state.clone(),
+            read: self.read.clone(),
+            last: self.last.clone(),
+        })
+    }
+
+    /// A forward jump's anchor is pending (§11.6 "Automatic repair"): `D`
+    /// may still be lowered, so nothing is pruned on it meanwhile.
+    pub fn anchored(&self) -> bool {
+        self.state.anchored()
     }
 
     /// The stored record was damaged and the clock hasn't started afresh:

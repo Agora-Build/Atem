@@ -379,27 +379,6 @@ pub enum Transport {
     Relay,
 }
 
-/// The link's session attachment was welcomed (session-v1 `hello`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Welcomed {
-    /// The atem-session revision it was welcomed under.
-    pub revision: u64,
-    /// When (wall clock, Unix ms).
-    pub at_ms: u64,
-    /// What is left of the link's authorization.
-    pub ms_left: u64,
-}
-
-/// The last `hello` the runtime refused for its revision.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Refusal {
-    /// The revision that `hello` named (`None`: none).
-    pub revision: Option<u64>,
-    /// The revision the runtime needs.
-    pub needs: u64,
-    pub at_ms: u64,
-}
-
 /// The r9 device list of the runtime (atem-session-v1.md §R9.3, §R9.5), as
 /// `atem status`, `atem agent list` and the terminal's status row show it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -462,13 +441,15 @@ pub struct RuntimeStatus {
     /// (§R9.7b): no Astation authenticated it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub routed: bool,
-    /// The link has a session attachment (a verified pairing).
+    /// The Station's suspension of this host's service, as `atem status`
+    /// shows it (`service suspended: <text>`; the delegated host-work
+    /// design III.5, `app/suspension.rs`), until it is lifted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended: Option<String>,
+    /// A device list is pinned and usable (`HostBridge::list_pinned`): the
+    /// only way remote sessions are served, over r9 channels.
     #[serde(default)]
-    pub attachment: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub welcomed: Option<Welcomed>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refused: Option<Refusal>,
+    pub list_pinned: bool,
     /// A journal write failed: nothing is admitted until a restart.
     #[serde(default)]
     pub journal_halted: bool,
@@ -505,6 +486,30 @@ pub struct RuntimeStatus {
 pub struct DelegatedStatus {
     /// Delegated tasks of unknown outcome nobody resolved yet.
     pub unresolved: u32,
+}
+
+/// `atem message cancel` or `complete` of a task on another host (host
+/// senders, behind the debug-only hook): its host and what became of the
+/// stop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteStop {
+    pub host: String,
+    pub outcome: StopOutcome,
+}
+
+/// What became of a stop of a task on another host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopOutcome {
+    /// Sealed and committed now; put until the host's status shows it.
+    Sent,
+    /// A `complete` of a task the host's status doesn't show awaiting its
+    /// result yet: held, sent once a status does.
+    Queued,
+    /// An earlier one of the task still stands (held or sent): nothing new.
+    Pending,
+    /// The host's status already shows its effect: nothing sent.
+    Done,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -566,6 +571,10 @@ pub enum RuntimeMsg {
     },
     MessageSent {
         message_id: String,
+        /// The hosts a `project:` fan-out skipped, each `<host>: <why>`
+        /// (host senders, behind the debug-only hook).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skipped: Vec<String>,
     },
     /// The task's one reply as recorded: `publishing`, `submitted`, or
     /// `refused` (`detail` says why; a corrected reply replaces it).
@@ -577,12 +586,20 @@ pub enum RuntimeMsg {
     },
     MessageCompleted {
         task_id: String,
+        /// A task on another host (host senders, behind the debug-only
+        /// hook): its host, and what became of the `complete`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<RemoteStop>,
     },
     MessageStatus {
         messages: Vec<super::collab::MessageView>,
     },
     MessageCancelled {
         task_id: String,
+        /// A task on another host: its host, and what became of the
+        /// `cancel`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<RemoteStop>,
     },
     MessageDirectory {
         rows: Vec<super::collab::DirectoryRow>,

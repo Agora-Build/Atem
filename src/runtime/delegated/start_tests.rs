@@ -139,6 +139,8 @@ fn task(log: &TestLog, principal: &str, deadline: u64) -> StartTask {
             profile_revision: 1,
             project: "local:project".into(),
         },
+        cancelled: false,
+        list_stop: None,
     }
 }
 
@@ -1023,13 +1025,17 @@ fn host_task(log: &TestLog, principals: &[&str], deadline: u64) -> StartTask {
             profile_revision: 1,
             project: "local:project".into(),
         },
+        cancelled: false,
+        list_stop: None,
     }
 }
 
-/// [`view`], with `host.senders` on and route `rh` naming `principals`.
+/// [`view`], with `host.senders` on, host-work's device-list effects
+/// written up to `log`'s head, and route `rh` naming `principals`.
 fn host_view(log: &TestLog, principals: &[&str]) -> StartView {
     let mut v = view(log);
     v.senders = true;
+    v.host_applied = Some((log.log.genesis_hash(), log.log.head().seq));
     let mut route = v.config.routes[0].clone();
     route.id = "rh".into();
     route.principals = principals.iter().map(|p| p.to_string()).collect();
@@ -1207,7 +1213,10 @@ fn a_host_senders_task_follows_its_route_and_the_own_stations_gate() {
         may_start(&host_view(&log, &["project:build"]), &bare, Some(0)),
         Err(Event::Narrowed)
     );
-    // No host sender's launch exists (a host opens no channel): fail.
+    // A host sender's launch comes only with a `select`'s `launch` (it
+    // opens no channel), on its route, launching on message, with the
+    // project's `launch` op (`HostOp::LaunchOnMessage`): a route that
+    // doesn't launch on message, or a project without `launch`, fails it.
     let launch = StartLaunch {
         admission: task.admission.clone(),
         profile: v.config.profiles[0].clone(),
@@ -1215,8 +1224,121 @@ fn a_host_senders_task_follows_its_route_and_the_own_stations_gate() {
     };
     assert_eq!(
         launch_check(&host_view(&log, &["project:build"]), &launch, 0),
+        LaunchVerdict::Fail(details::ROUTE_CHANGED)
+    );
+    let mut v = host_view(&log, &["project:build"]);
+    v.config.routes[1].launch = crate::runtime::host_work::RouteLaunch::OnMessage;
+    assert_eq!(
+        launch_check(&v, &launch, 0),
         LaunchVerdict::Fail(details::AUTHORIZATION_NARROWED)
     );
+}
+
+/// Final readings item 6's proviso (#120 comment 7028723996): the start
+/// check asks the gate for the task's own sender. A host sender with an
+/// inbox row waiting for admission (a request, cancel or complete
+/// committed, not yet decided) waits, `blocked` without holding its
+/// session, and so does its launch at the spawn boundary; another host
+/// sender's rows hold neither; the mailbox part closed holds both.
+#[test]
+fn a_host_senders_task_waits_for_its_own_undecided_inbox_rows_only() {
+    use atem_client::membership::{ProjectOp, project_set};
+    let log = host_log(|log| {
+        log.append(
+            crate::session_protocol::membership::r9log::MAC,
+            project_set(
+                "build",
+                [HOST, "host-b"],
+                [
+                    ProjectOp::Message,
+                    ProjectOp::Notify,
+                    ProjectOp::Prompt,
+                    ProjectOp::Launch,
+                ],
+                0,
+            )
+            .unwrap(),
+        );
+    });
+    let task = host_task(&log, &["project:build"], LATER);
+    let with = |undecided: &[&str], part: bool| {
+        let mut v = host_view(&log, &["project:build"]);
+        v.gates
+            .set_mailbox_undecided(undecided.iter().map(|s| s.to_string()).collect());
+        v.gates.set_mailbox(part);
+        v
+    };
+    assert_eq!(may_start(&with(&[], true), &task, Some(0)), Ok(()));
+    let own = with(&["host-b"], true);
+    assert_eq!(may_start(&own, &task, Some(0)), Err(Event::GateClosed));
+    assert!(!Event::GateClosed.holds_session());
+    assert_eq!(
+        may_start(&with(&["host-c"], true), &task, Some(0)),
+        Ok(()),
+        "another sender's rows"
+    );
+    assert_eq!(
+        may_start(&with(&["host-c"], false), &task, Some(0)),
+        Err(Event::GateClosed),
+        "the mailbox part closed"
+    );
+    // A launch on message of the sender waits at the spawn boundary.
+    let mut v = with(&["host-b"], true);
+    v.config.routes[1].launch = crate::runtime::host_work::RouteLaunch::OnMessage;
+    let launch = StartLaunch {
+        admission: task.admission.clone(),
+        profile: v.config.profiles[0].clone(),
+        expires_at: LATER,
+    };
+    assert!(matches!(
+        launch_check(&v, &launch, 0),
+        LaunchVerdict::Wait(_)
+    ));
+    v.gates.set_mailbox_undecided(BTreeSet::new());
+    assert_eq!(launch_check(&v, &launch, 0), LaunchVerdict::Go);
+}
+
+/// No start crosses a missing stop (the owner's decision, 2026-11-22; design
+/// II.8): while host-work's device-list effects aren't written up to the
+/// committed head (none read yet, behind it, or another list's), a host
+/// sender's task waits, `device list update pending` (it doesn't hold its
+/// session), even with the head covering it, as after a narrowing a later
+/// entry restored; written up to the head (or beyond, never lower), it
+/// starts. What settles a task comes first: a revoke at the head cancels
+/// it however far the effects are.
+#[test]
+fn a_host_senders_task_waits_for_the_device_lists_effects() {
+    use crate::session_protocol::membership::r9log::MAC;
+    use atem_client::membership::host_sender_revoke;
+    let log = host_log(|_| {});
+    let task = host_task(&log, &["project:build"], LATER);
+    let head = log.log.head().seq;
+    let genesis = log.log.genesis_hash();
+    let with = |applied: Option<(atem_client::encoding::Hash32, u64)>| {
+        let mut v = host_view(&log, &["project:build"]);
+        v.host_applied = applied;
+        may_start(&v, &task, Some(0))
+    };
+    assert_eq!(with(Some((genesis, head))), Ok(()));
+    assert_eq!(with(Some((genesis, head + 1))), Ok(()));
+    for behind in [
+        None,
+        Some((genesis, head - 1)),
+        Some((atem_client::encoding::Hash32([7; 32]), head)),
+    ] {
+        assert_eq!(with(behind), Err(Event::EffectsPending), "{behind:?}");
+    }
+    assert!(!Event::EffectsPending.holds_session());
+    // Host-work's own lag: a withdrawal for it isn't counted (review L1),
+    // nor a hold's; every other event's is (design I.6.4).
+    assert!(!Event::EffectsPending.counts_withdrawal());
+    assert!(!Event::Held.counts_withdrawal());
+    assert!(Event::Deferred.counts_withdrawal() && Event::GateClosed.counts_withdrawal());
+    let mut revoked = host_log(|_| {});
+    revoked.append(MAC, host_sender_revoke("host-b", false, 0).unwrap());
+    let mut v = host_view(&revoked, &["project:build"]);
+    v.host_applied = Some((genesis, head));
+    assert_eq!(may_start(&v, &task, Some(0)), Err(Event::Revoked));
 }
 
 /// The admission record of a host sender's task (design I.4.1, "Changed for

@@ -1,8 +1,9 @@
 # atem-session v1: sessions, control leases, receipts and approvals (r8: revision admission, chat history pages, receipt results, chat Send acquire, lease-free approvals)
 
 Status: **r8 and r9 are implemented in Atem and released in Atem v0.8.0 (2026-10-31)**; r9
-(the appendix "r9") is authoritative on a host with a device list, which
-refuses r8; r8 (2026-10-18) stays for hosts without one. The
+(the appendix "r9") is authoritative for remote clients. r8 (2026-10-18)
+is the inner protocol of `atem-ch1`: no host admits r8 on its Astation link
+since v0.9.0 (#128). The
 appendix "r8" at the end is the contract wherever it differs from the r7.3
 text above it: required `hello.revision: 8` and `welcome.features` (§A),
 history pages in the sequenced stream with bounded selectors and coverage
@@ -10,12 +11,11 @@ history pages in the sequenced stream with bounded selectors and coverage
 chat Send that acquires the lease with the prompt (`chat.send_acquire`, §F),
 lease-free approval answers (`approval.lease_free`, §G), the submitter
 principal and its durable control fence (§H) and one admission persistence
-rule (§I, which removes §6's double-I/O exception). Without a device list
-Atem's host speaks only r8: a `hello` without `revision: 8` is refused.
-**Planned (owner decision 2026-11-08), not implemented:** no host speaks r8
-on the Astation link. Remote sessions are served only over r9 (appendix "r9",
-"No r8 admission"), and r8's rules stay as the inner protocol the channel
-carries.
+rule (§I, which removes §6's double-I/O exception). No host speaks r8
+on the Astation link (removed in v0.9.0, #128; owner decision
+2026-11-08, Astation agreed the timing on #128, 2026-12-04): remote sessions
+are served only over r9 (appendix "r9", "No r8 admission"), and r8's rules
+are the inner protocol the channel carries.
 The shared fixtures and where they run: [README.md](README.md).
 **r9 (signed off 2026-10-19; implemented by Atem 2026-10-20, PR #89, merged
 into `main` and released in v0.8.0 on 2026-10-31; joint live tests with
@@ -67,9 +67,11 @@ submission. New fixture: `approval-rule-revoke-needs-the-lease-and-an-active-rul
 Clarified the same day (no new field): a `completed` `prompt` receipt's
 `detail` is its turn's outcome, `"done"` or `"interrupted"` (§6, §7).
 r7.1 (2026-10-17) lets a second `hello` on a welcomed attachment
-replace it instead of refusing it `unauthorized` (§3, compatibility mode):
+replace it instead of refusing it `unauthorized` (§3):
 after a client reset (e.g. the Mac slept) the client says `hello` again on
-the same authenticated transport and gets a new attachment, with no lease
+the same authenticated transport (the r8 link, gone since v0.9.0, #128; an
+r9 client opens a new channel instead, and a `hello` inside an open channel
+is refused `invalid_request`, R9.8) and gets a new attachment, with no lease
 carried over and the old `attachment_gen` `stale_target`; at most one
 replacement a second (`busy`). New fixture:
 `second-hello-replaces-the-attachment`.
@@ -108,14 +110,12 @@ accept it and the fixtures in `fixtures/` pass in Rust, Swift and the browser.
 
 - Direct and relay are thin transports; messages are identical on both and the
   host deduplicates across them.
-- **Compatibility mode** (until §9 is implemented): the messages run inside
-  today's authenticated Astation socket for isolated tests and for the one
-  Astation already verified with this host. In this mode: no resume (§3), no
-  browser clients, no account-wide native access, and no claim of relay
-  confidentiality. Admission fails closed; no placeholder trust decision is
-  exposed as production authorization. **Planned (owner decision 2026-11-08),
-  not implemented:** compatibility mode is removed with r8 admission (appendix
-  "r9", "No r8 admission").
+- **Compatibility mode** (removed in v0.9.0, #128): the messages
+  once ran inside the authenticated Astation socket for isolated tests and
+  for the one Astation already verified with this host, with no resume (§3),
+  no browser clients, no account-wide native access and no claim of relay
+  confidentiality. No host admits r8 on the link any more (appendix "r9",
+  "No r8 admission"); the messages run only inside an r9 `atem-ch1` channel.
 - **One session authority, no legacy paths** (r6). Atem and Astation are
   updated together; there is no backward compatibility. Every remote mutation
   of a session — terminal input/resize/stop, chat submit, interrupt — is a
@@ -219,7 +219,8 @@ Every request that targets a session carries one **binding** object:
   `attachment_gen`; the host fences the old attachment (closes it and rejects
   anything still arriving on it) before accepting mutations on the new one.
   Resume never re-acquires a lease and never revives an expired one.
-- Compatibility mode: no `challenge`/`resume_proof`; every `hello` gets a new
+- Compatibility mode (removed with r8 admission, v0.9.0; the rule is kept
+  for the in-process conformance harness): no `challenge`/`resume_proof`; every `hello` gets a new
   `controller_session` and `attachment_gen` and holds no lease. A `hello`
   with `resume`, and any `resume_proof`, is refused `unauthorized`. A second
   `hello` (without `resume`) on an attachment that was already welcomed
@@ -512,8 +513,6 @@ refused.
 | `approval_request` | H→C | `approval_id` (UUID), `session_id`, `process_gen`, `tool`, `summary`, `created_at`, `always_rules: [{rule_id, label, scope}]` |
 | `approval_closed` | H→C | `approval_id`, `reason`: `answered_remote`, `answered_terminal`, `interrupted`, `timed_out`, `released`, `process_ended` |
 | `submit` | C→H | §6 with `kind:"approval"`, `payload: {approval_id, decision, rule_id?, message?, acquire?}` |
-| `push_approval` | H→relay | `approval_id`, `atem_device_id`, `session_id`, `tool`, `summary`, `expires_at` |
-| `push_resolved` | H→relay | `approval_id`, `reason` (an `approval_closed` reason) |
 | `approval_rules` | H→C | `session_id`, `process_gen`, `rules: [{rule_id, label, scope}]` (r7.2; ≤ 32) |
 | `submit` | C→H | §6 with `kind:"approval_rule_revoke"`, `payload: {rule_id}` (r7.2); `control` only, `lease_epoch` optional and ignored (r7.3) |
 
@@ -528,10 +527,6 @@ refused.
 {"type":"session","data":{"v":1,"op":"submit","id":"…","binding":{…},
   "request_id":"45454545-…","kind":"approval",
   "payload":{"approval_id":"88888888-…","decision":"allow_once","acquire":true}}}
-{"type":"relay","data":{"v":1,"op":"push_approval","approval_id":"88888888-…",
-  "atem_device_id":"host-a","session_id":"ses-aaaaaaaaaaaa","tool":"Bash","summary":"npm test",
-  "expires_at":1760500600000}}
-{"type":"relay","data":{"v":1,"op":"push_resolved","approval_id":"88888888-…","reason":"answered_terminal"}}
 ```
 
 - **Opening.** The host opens an approval for the session's current process
@@ -554,25 +549,13 @@ refused.
   in conversations of attachments with `control`, live and in history — the
   same audience the push targets. An approval belongs to one
   (`session_id`, `process_gen`).
-- **Push (host → relay).** On opening, the host asks the relay over its own
-  authenticated Astation link to push the approval to every device on the
-  account with `control`, online or not (APNs/FCM; the relay and Astation
-  own credentials, device tokens, delivery and the notification UI):
-  `{"type":"relay","data":{"v":1,"op":"push_approval",…}}` with the redacted
-  `tool`/`summary` only (never full inputs), this host's `atem_device_id`
-  and `expires_at` (wall ms when the agent's hook gives up: Claude 600 s,
-  Codex 300 s). When it stops being pending — answered here or in the
-  terminal, interrupted, timed out, released, the process ended — the host
-  sends `push_resolved{approval_id, reason}`; the relay replaces the
-  notification (collapse id / FCM tag = `approval_id`). Best effort: a push
-  never blocks or changes an approval. Only a verified pairing's link carries
-  them; while it is down the host keeps the latest state per approval
-  (bounded) and on reconnect sends `push_approval` only for approvals still
-  pending and `push_resolved` only for ones whose `push_approval` went out.
-  Beyond 64 kept entries an unsent one is dropped (an expired one first,
-  else the oldest); one already pushed is never dropped, so its
-  `push_resolved` still goes out. Relay messages are not session messages:
-  no `id`, no reply.
+- **Push (host → relay).** The clear relay messages `push_approval` and
+  `push_resolved` (redacted `tool`/`summary`, sent by r8 hosts over the
+  Astation link) were removed in v0.9.0 (#128). A device that is
+  offline is told only by the sealed hints of R9.9 (`push_hint`, `seen`),
+  one per native member with `control`; the relay and Astation own
+  credentials, device tokens, delivery and the notification UI. A push never
+  blocks or changes an approval.
 - **Payload** (strict; anything else is `unsupported_version`): `approval_id`
   a UUID; `decision` one of `allow_once`, `allow_always`, `deny`; `rule_id`
   present iff `allow_always` (an opaque id); `message` only with `deny` (≤ 512
@@ -810,7 +793,7 @@ receipt query scoped to target. r7 adds approvals (§6a): allow once, allow
 always with an offered and an unknown rule, deny with a message, the terminal
 answering first, an approval staying pending when the lease ends, one opened
 with no lease holder and answered with `acquire`, an answer with `acquire`
-taking control from the holder, a late answer after `push_resolved`, a
+taking control from the holder, a late answer after the approval closed, a
 view-only attachment, a duplicate answer, and pending approvals after `list`
 on a new attachment. r7.1 adds a second `hello` replacing the attachment (old
 lease gone, old `attachment_gen` → `stale_target`, the receipt still
@@ -1010,9 +993,12 @@ the refusal is explicit at admission rather than a silent misreading later.
   one opens), the `status.page` marker (replaced by `history_end`), a
   `hello` without `revision`, and `acquire` on an approval answer (r7 §6a;
   in the payload or beside it, §G).
-- **Planned (owner decision 2026-11-08), not implemented:** an r8 `hello` on
-  the Astation link is refused by every host, with or without a device list.
-  §A–§I keep their force inside an r9 channel (appendix "r9", "No r8
+- An r8 `hello` on the Astation link is refused by every host, with or
+  without a device list (v0.9.0, #128). Inside an r9 channel the channel's
+  own `hello` (`revision: 9`, R9.8) is the admission, its `welcome` naming
+  `revision: 9` and these features with r9's; §A's feature rule and removed
+  forms (a `hello` excepted: inside the channel it is `invalid_request`,
+  R9.8) and §B–§I keep their force there (appendix "r9", "No r8
   admission").
 
 ### B. History pages in the ordered conversation stream
@@ -1366,9 +1352,9 @@ principal that loses `control` is fenced durably (§H): leases held by any
 of its attachments are revoked (`lease_changed{revoked}`), and its
 `accepted` work not yet `executing`, from any of its attachments, live or
 gone, is rejected (`detail:"control revoked"`), now or at dispatch after a
-restart; executing work isn't cancelled. In compatibility mode this
-happens when the link re-authenticates with fewer permissions, before the
-new attachment is welcomed.
+restart; executing work isn't cancelled. On an r9
+host this happens when the principal's grant is removed or lapses, before a
+new attachment of it is welcomed.
 
 Fixtures: `r8-send-acquires-an-unowned-session`,
 `r8-send-under-the-own-lease-checks-the-epoch`,
@@ -1483,11 +1469,11 @@ authenticated principal, not of an attachment, and accepted work keeps the
 authority it was accepted under only while that principal keeps `control`.
 
 - **Principal.** The authenticated identity an attachment speaks for, set
-  by the host from the link's authentication, never from message fields
-  and never from the relay (relay labels are display only). Today
-  (compatibility mode) there is exactly one: the paired Astation the link
-  captured and `cred/state.json` verified, under the current
-  `host_trust_gen`. With account trust (`../account-trust.md` §3.3) each
+  by the host from the channel's authentication, never from message fields
+  and never from the relay (relay labels are display only). The link
+  principal of earlier builds (`astation:<account>:<astation id>`, the one
+  paired Astation under the current `host_trust_gen`) was removed in v0.9.0
+  (#128). With account trust (`../account-trust.md` §3.3) each
   device with a signed grant on the account is its own principal (its
   verified device id); Astation's native and API callers stay inside
   Astation's principal, and Astation arbitrates them (§F). `attachment_gen`
@@ -1505,8 +1491,7 @@ authority it was accepted under only while that principal keeps `control`.
   immutable request (§6), so duplicates and `request_id_reused` are
   unchanged (a duplicate needs only view).
 - **Revocation is a durable fence.** When the host learns that a principal
-  lost `control` (today: its link re-authenticates with fewer permissions;
-  with account trust also: its grant is removed or lapses,
+  lost `control` (its grant is removed or lapses,
   `../account-trust.md` §3.4), it does in one step of the pass:
   1. write the fence `control_revoked{principal, control_gen}` (the raised
      value) durably (fsync);
@@ -1676,8 +1661,7 @@ and every later append refused until the journal is reopened.
    within 8 MiB, `MAX_RECORD_BYTES`): an entry that would is refused, and
    nothing is written (R9.14 item 4 says what that means for a withdrawal;
    a failed admission write has halted the journal first, so it never
-   meets a full list in practice). (**Changed agreed meaning, needs
-   Astation's agreement**: §I.2 named neither rule. Before them the only
+   meets a full list in practice). (**Changed agreed meaning, agreed with Astation (2026-11-13, #120 comment 6848326392)**: §I.2 named neither rule. Before them the only
    writer was this one, which halts first, so neither changes r8's
    outcomes.)
 3. **Resolved at restart, never executed.** When the journal reopens,
@@ -1756,11 +1740,9 @@ crash before the grant: no lease, and after the restart `rejected`
 ## Appendix: r9 (signed off 2026-10-19; implemented by Atem 2026-10-20)
 
 Status: **implemented by Atem and released in v0.8.0** (2026-10-31:
-`crates/atem-client`, its bindings and the runtime host; PR #89). A host
-with a pinned device list speaks r9 and refuses r8; one without speaks r8
-(above). **Planned (owner decision 2026-11-08), not implemented:** every host
-refuses r8, and a host without a pinned list serves no remote client
-("No r8 admission", below).
+`crates/atem-client`, its bindings and the runtime host; PR #89). No host
+admits r8 on the Astation link, and a host without a pinned list serves no
+remote client ("No r8 admission", below; built in v0.9.0, #128).
 r9 adds remote clients that reach Atem independently of the Mac: native
 members (Mac, iPhone, iPad, Android), scoped bots (`service`) and short
 browser grants, all over one end-to-end channel (`atem-ch1`) whose
@@ -1789,49 +1771,76 @@ Mac is the genesis member using the same channel as every other client
 channel envelope of R9.7a). Its link stays for pairing,
 `cred unlock`, `credentialSync`, key grants and relay messages.
 
-**No r8 admission.** *Planned (owner decision 2026-11-08), not implemented.*
-Atem will serve remote sessions only over r9.
+**No r8 admission.** *Built in v0.9.0 (#128, PR #221); the owner decided it
+2026-11-08 and Astation agreed the timing on #128 (comment 7397698916,
+2026-12-04).* Atem serves remote sessions only over r9.
 
-Today a host with no pinned device list (a pairing verified before device
-lists were pinned and not verified since) still welcomes an r8 `hello` on the
+Before, a host with no pinned device list (a pairing verified before device
+lists were pinned and not verified since) welcomed an r8 `hello` on the
 Astation link: one attachment for the paired Astation (`link_principal`), with
 `view` and `control` (`link_permissions`), authorized for 24 h. That link is
 not end to end through the relay, and Atem doesn't authenticate Astation on
-it. Atem answers the challenge and then accepts `authenticated` or
+it: Atem answers the challenge and then accepts `authenticated` or
 `auth{granted}` with no proof in return (`auth_response_saving`), and takes the
 challenge's `transport` on the peer's word. So the relay operator, an active
 attacker on a direct `ws://` link, or another local listener on
-`127.0.0.1:8080` can pose as the paired Astation for session-v1, terminal-v1
-and chat-v1. Hosts with a device list are not exposed this way: their clients
-come through `atem-ch1`, which authenticates both ends.
+`127.0.0.1:8080` could pose as the paired Astation for session-v1, terminal-v1
+and chat-v1. Hosts with a device list were not exposed this way: their clients
+come through `atem-ch1`, which authenticates both ends. That gap is closed.
 
-Planned:
+What it does now:
 
-- **Every host refuses an r8 `hello`**, as a host with a device list does
-  today (`unsupported_version`, `revision: 9`), with a `detail` that names a
-  missing pin where there is none. The link then has no session authority of
-  its own, so §H's link principal (`astation:<account>:<astation id>`) and
-  the 24 h link attachment go. Compatibility mode (§0, §3) goes with them.
+- **Every host refuses an r8 `hello` on the link**: session `error`
+  `unsupported_version`, `revision: 9`, with the `detail` `this host has a
+  device list: connect with atem-session revision 9` when a list is pinned
+  and `no device list pinned: Atem serves remote sessions only over r9 (run
+  atem pair verify)` when none is. Every other session-family message on the
+  Astation-authenticated link gets `unsupported_version` too (with `re` when
+  it has an id); on a routed link, which no Astation authenticated, they are
+  dropped unanswered (R9.7b). The link
+  has no session authority of its own: no attachment, no link principal
+  (`astation:<account>:<astation id>`, §H) and no 24 h authorization;
+  compatibility mode (§0, §3) is gone. `SessionHost` keeps an in-process r8
+  `hello` for the conformance harness only, and refuses an inner `hello`
+  inside a channel as before.
 - **A host without a pinned list serves no remote client** until one is
   pinned: r9 channels need the list, and r8 is gone. Local agents, the
   terminal and the Astation operations (`atem pair`, `atem pair verify`,
   `atem cred …`) are unaffected.
-- **`atem pair verify` pins one.** Today it prints `Already verified` and does
-  nothing for a pairing verified earlier. It will run the ceremony again when
-  the verified pairing has no pinned list (`atem unpair`, then `atem pair`,
-  also works).
+- **`atem pair verify` pins one.** On a verified pairing with no
+  device-list file at all it says why and what starting does, then asks
+  `Continue? [y/N]` before anything moves: starting moves the host to its
+  next trust generation even if cancelled, so the paired Astation's earlier
+  sessions on it end (leases revoked, queued work not started rejected,
+  session rules dropped) when the list is pinned or, after a cancelled or
+  failed rerun, at the link's next connection. Then the ceremony:
+  commit-then-reveal, the same
+  Astation's pin updated over the device's sealed keys (the cred agent
+  unlocked, checked before anything moves; never fresh keys), and the list
+  the certificate carries pinned (R9.2 "Pairing"). A list in any state
+  (frozen, held, damaged) is never verified over, a host that froze on a list
+  before is refused offline, a `verifyCommit` unanswered within 15 s fails,
+  and a failed rerun keeps the earlier verification with no list. `atem
+  status` says what such a pairing needs first (`atem pair verify`, or `atem
+  cred unlock` then `atem pair verify`, or the reset). `atem unpair`, then
+  `atem pair`, also works.
 - **Atem says why.** `atem status` shows `Authorization: not authorized (no
   device list pinned; Atem serves remote sessions only over r9: run atem pair
-  verify)`, and runtime.log gets one line when the runtime starts (it already
-  has one per `hello`, welcomed or refused).
+  verify)`, `r9 only (each client's channel is authorized by the device
+  list)` with a list, or `not authorized (the device list failed to open;
+  see Device list)` with one that failed to open. On a paired host
+  runtime.log gets one line at start and again when a list goes away
+  (`atem runtime: no device list pinned; remote sessions are served only
+  over r9 (run atem pair verify)`; an unpaired host says nothing: `atem
+  pair` comes first), and one per refused `hello`.
 - **The clear relay push** (`push_approval`, `push_resolved`, sent by r8 hosts
-  only) goes with r8; the sealed `push_hint` and `seen` of R9.9 stay.
+  only) is gone; the sealed `push_hint` and `seen` of R9.9 stay.
 - **r8's wire contract stays.** §A–§I are the inner protocol r9 carries
   inside the channel (R9 "What r9 keeps"); only the admission of an r8 `hello`
-  on the link goes.
+  on the link went.
 - **No Station change.** Astation's apps already reach hosts over r9 channels.
-  The timing needs Astation's agreement: an Astation that still reaches such
-  a host over r8 stops working when it ships.
+  An Astation that still reached a host over r8 stops working with this
+  release (v0.9.0 is a breaking release).
 
 ### R9.1 Encodings and signed objects
 
@@ -1854,11 +1863,12 @@ Planned:
 | `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`) |
 | `atem-seen` | `atem-seen-v1` | the host's `host_channel_key` (R9.9) |
 | `atem-host-route` | `atem-host-route-v1` | the host's `host_channel_key` (R9.7b) |
-| `atem-host-route-proxy` (proposed, for Astation's agreement) | `atem-host-route-proxy-v1` | the host's `host_channel_key` (R9.7b, "Through Astation's `:8080` proxy": the host route proof's fields, its own kind, never a relay route) |
+| `atem-host-route-proxy` (agreed with Astation 2026-11-16, #174 comment 6919776085) | `atem-host-route-proxy-v1` | the host's `host_channel_key` (R9.7b, "Through Astation's `:8080` proxy": the host route proof's fields, its own kind, never a relay route) |
 | (`enc_sig` inside a `host_enc_key` entry; planned, R9.2 "Host senders and projects") | `atem-host-enc-key-v1` over fields, never a body: `enc([label, account_id, genesis_hash, host_id, u64(host_trust_gen), enc_pub])` | the host's `host_channel_key` (its newest `add_host`'s `host_key`) |
 | `atem-host-work-control` (control records; planned, host-work-v1 §11.1) | `atem-host-work-control-v1` | the principal's own key (a service: an `auth_key` it had in the list, the one the body's `principal_key` names; the Station that hosts the integration holds it), any action; or a native member holding `manage` at the verifier's head (`member:<device_id>`), `revoke` and `interrupt_running` only. A host's key signs none |
 | `atem-envelope` (a host sender's request, cancel or complete; planned, host-work-v1 §11.5) | `atem-envelope-v1`; its sealed part's HPKE `info` begins with the seal label `atem-envelope-seal-v1` | the sending host's `host_channel_key` (its newest `add_host`'s `host_key`) |
 | `atem-result` (the status or result sent back; planned, host-work-v1 §11.5) | `atem-result-v1`; seal label `atem-result-seal-v1` | the `host_channel_key` of the host that ran the work |
+| `atem-station-binding` (a native manager's Station binding proof; delegated host-work III.5 (b), Atem's answer on #120 comment 7207827118) | `atem-station-binding-v1` | a current native member holding `manage` at the verifier's head (`member:<device_id>`), its `auth_key`, with a fresh confirmation every time; the body is the Station's challenge, exactly (`atem_client::station_binding`). A host signs none |
 
 Other domain strings (never signing inputs of another kind):
 `atem-membership-hash-v1`, `atem-browser-grant-hash-v1`,
@@ -2008,8 +2018,7 @@ unconfirmed verifier keeps signing off, removing an obsolete verifier is
 an explicit manager action, and no feature flag alone is proof
 (delegated host work II.2.2 "The signing gate", I.8).
 
-*How a verifier reports itself* (**Atem's proposal, for Astation's
-agreement**). A verifier describes itself with an inventory
+*How a verifier reports itself* (**Atem's proposal, agreed with Astation (2026-11-13, #120 comment 6848326392)**). A verifier describes itself with an inventory
 `{version, actions}`, so a signer's gate can tell which verifiers accept
 which entries:
 
@@ -2064,8 +2073,9 @@ which entries:
   update. The signer's gate keeps its rules: an unknown, offline or
   unconfirmed verifier keeps signing off, and a host whose welcome carries
   no `verifier` is unconfirmed.
-- *How the signing gate uses it* (**Atem's proposal, for Astation's
-  agreement**). This says when a verifier is confirmed, and it extends the
+- *How the signing gate uses it* (**Atem's proposal, agreed with Astation (2026-11-13, #120 comment 6848326392); the shared
+  `required_version` helper its adoption waited on is built (below; its API agreed with Astation on 2026-11-22, Atem #120
+  comment 7082465179, item 3), and adoption stays Astation's, from a pinned SDK publication**). This says when a verifier is confirmed, and it extends the
   gate to three scope ops (below). It removes none of the rules above.
   - Versions only widen. Version N lists every action of version N − 1,
     and it accepts every entry N − 1 accepts, with the same derived state.
@@ -2095,13 +2105,124 @@ which entries:
   - Hosts report in `welcome`. How the signer learns the inventories of
     verifiers that aren't hosts (native controllers, Station replicas,
     other SDK consumers, each of which can call `verifier_inventory()`) is
-    Astation's.
+    Astation's; a native member or a service reports with the signed
+    verifier report below, whose carriage is Astation's too.
+  - The shared helper (built; **agreed with Astation on 2026-11-22**, #120
+    comment 7082465179, item 3: the API Astation asked for on #120,
+    comments 7030456149 and 7040054791, built in Atem #190) gives a signer each entry's
+    requirement, so no app keeps its own table of actions and ops:
+    `atem_client::membership::required_version(body)`, in the bindings
+    `membership_required_version(body_json)` (JS
+    `membershipRequiredVersion`). It takes the entry's unsigned body as
+    JSON text, reads it strictly and gives it the same `SignedObject` and
+    `Entry` parse as a received entry (after the strict parse and JCS).
+    It returns no requirement for an entry every release from v0.8.0 to
+    v0.8.5 accepts, or `{action, minimum_version}`: the entry's action and
+    the first version that accepts it. Its table is the one above:
+    - version 2 for `project_set`, `project_remove`,
+      `host_sender_revoke`, `host_sender_readmit` and `host_enc_key`;
+    - version 1 for a service `add` or `set_roles` whose scope carries
+      `launch`, `message` or `notify` (a scope needs the highest of its
+      ops' versions);
+    - none for every other entry, among them a native member's `add` or
+      `set_roles` and a service's whose scope carries only R9.6's seven
+      ops.
+
+    A body that doesn't parse as an entry is refused with the verifier's
+    reason (`Invalid`; in the bindings `Membership{membership_invalid,
+    detail}`), never read as needing none. An action the helper's build
+    doesn't know is `malformed`, like any malformed field: a signer tells
+    it from a damaged body by the body's `action` against
+    `verifier_inventory()`. The helper checks no signature or chain,
+    authenticates no verifier and confirms no inventory: every other
+    condition of the gate stays the signer's. A new verifier version
+    changes it with its rules (`VERIFIER_VERSION`'s doc). Vectors:
+    `r9-vectors-required-verifier` (R9.12).
 - Vectors: `r9-vectors-delegated-wire`. Its `verifier` is this release's
   own (version 2). Its `welcome` cases cover:
   - a welcome with a `verifier`, and one without;
   - a newer host's, naming an action this release doesn't know;
   - the bounds, at versions above 2, each listing the sixteen actions;
   - one refused case per rule.
+- *A member's signed verifier report* (**agreed for implementation on
+  Astation #101, comment 7082464613**; built in the shared core,
+  `atem_client::member_report`, and in every binding; nothing carries it
+  yet). How a verifier that isn't a host (a native app, an SDK process, a
+  service bot) reports its inventory to a signer. The primitive is
+  Atem's; carriage, challenge storage and single use, the roster of slots
+  and every lifecycle rule are Astation's.
+  - The minter (the signer, or a Station on its behalf) issues and stores
+    a single-use challenge `{signer, slot, origin, connection, nonce,
+    issued_at, expires_at}`: `signer` `member:<device_id>` or
+    `service:<device_id>`; `slot` 1–128 bytes of `[A-Za-z0-9._:-]`;
+    `origin` the Station, exact as `normalize_relay` writes it;
+    `connection` the slot's generation, 1 to 2^53 − 1; `nonce` 32 random
+    bytes, base64url; `0 < expires_at − issued_at ≤ 30000` ms. A challenge
+    is read strictly, in at most 4,096 bytes (that bound is **agreed with Astation, Astation #101 comment 7089434853**).
+  - The reporter answers with a signed object in R9.1's form: type
+    `atem-verifier-report`, `v` 1, label `atem-verifier-report-v1`, the
+    body `{account_id, genesis_hash, head{seq, hash}, signer, slot,
+    process, challenge{origin, connection, nonce, issued_at, expires_at},
+    verifier{version, actions}}`. `signer` and `slot` sit at the top and the
+    rest of the challenge is echoed in `challenge`. The body's `jcs` is at
+    most 4,096 bytes and the object 16 KiB; no `kit_sig`, no `null`, no
+    field beyond these at any level, and no duplicate key (escaped ones
+    included). `verifier` is read for its shape only, as a welcome's is.
+  - Signers: a current `native` member with its own `auth_key`, or a
+    current, unexpired `service` with its own key, under the algorithm
+    the list pins. Nothing else: no browser grant, host, `recovery` or
+    delegation; none reports for another member. A native member whose
+    roles changed is still a current native member and reports; the
+    subject of a `recovery_add` still waiting is no current member
+    (`unknown_signer`).
+  - The builder takes nothing that matters from its caller. The head,
+    account and genesis are the reporter's own verified log's (a frozen log
+    refuses; a client's log has no held state, held being a host's
+    recorded device-list fault (R9.3), so only frozen refuses: **agreed with Astation, Astation #101 comment 7089434853**); `verifier` is the
+    loaded core's `VerifierInventory::ours()`; `process` is 16 CSPRNG
+    bytes drawn once per loaded core (per process image, per WASM
+    instance), readable for logs. A process image means what it says: a
+    child forked without `exec` shares its parent's `process`; a native
+    app never forks, and an SDK consumer that forks workers after loading
+    the core must not count them as separate reporters. It refuses a
+    challenge whose `origin` isn't its configured Station normalized
+    (`origin_mismatch`, a refusal of the reporter's own that the verifier
+    never gives: **agreed with Astation, Astation #101 comment 7089434853**),
+    whose `signer` isn't itself or whose `slot` isn't its configured slot,
+    whose lease is out of range, or that has expired. The signing purpose
+    `VerifierReport` never prompts: the provider signs only with a key
+    that needs no interaction (R9.6 rule 3's live window included), else
+    it returns `Cancelled` and the slot stays unconfirmed. Before it signs
+    without a prompt, the provider checks that the request's `label` is
+    `atem-verifier-report-v1` and its `purpose` `VerifierReport`, and it
+    never signs a request of any other label without its prompt. Nothing
+    creates, rekeys or enrolls a key for it, and the report API builds the
+    signing input only from its typed body.
+  - The verifier, `verify_verifier_report(log, report, expected challenge,
+    now_ms)`, reads membership and keys at its own current head. The first
+    failure is the code: `malformed`, `frozen`, `wrong_account` (account
+    or genesis), `unknown_signer`, `signer_expired`, `bad_signature`,
+    `stale_log`, `fork`, `signer_mismatch`, `slot_mismatch`,
+    `challenge_mismatch` (any other challenge field), `expired` (`now_ms ≥
+    expires_at`). A cryptographically valid report for another member or
+    slot fails. It returns `{signer, kind (native or service), slot,
+    process, connection, head, at_head, inventory, expires_at}`; a report
+    at an ancestor head verifies with `at_head: false`, and the consumer
+    decides whether that suffices (Astation's signer requires `at_head`).
+  - What it proves: the member key's authority over that report, for that
+    challenge, at that head. Not process uniqueness: two processes in one
+    slot, a missing slot, a replaced process and the single use of a
+    challenge are the consumer's to judge. A live browser grant runs the
+    verifier and has no report, so it stays unconfirmed.
+  - Freshness is the minter's. The primitive checks only the lease and
+    `now_ms < expires_at` on the caller's clock: the builder on the
+    reporter's, the verifier on the minter's. It doesn't compare
+    `issued_at` with the reporter's clock, so a challenge whose
+    `issued_at` is far from it would still be signed; such a challenge is
+    the minter's never to mint. The minter's stored expectation and its
+    own monotonic deadline for the challenge are what bound how long a
+    report counts.
+  - Vectors: `r9-vectors-verifier-report` (R9.12).
 
 Each of the five is signed by a native manager, like every
 entry but `recovery_add` (the recovery key signing one is
@@ -2558,8 +2679,7 @@ fenced). Atem sends every attachment `membership_head{head,
 pending_recovery}` (no `re`) when its head moves or a pending entry
 starts, takes effect or is cancelled, so clients fetch. Atem may also fetch the suffix
 from the relay over its own link; it gets no more trust than any
-carrier. **Amended in step 4, 2026-11-13 (Atem's proposal, for
-Astation's agreement):** Atem does so behind `host.delegated` until its
+carrier. **Amended in step 4, 2026-11-13 (Atem's proposal, agreed with Astation (2026-11-13, #164 comment 6858189009)):** Atem does so behind `host.delegated` until its
 activation (a host without it fetches nothing), with `membership_fetch{after}`
 (host-work-v1 §11.4) whenever its Station's `heads` name a device-list head
 beyond its own, the result applied as a carriage; a fetch that stops at a
@@ -2821,7 +2941,7 @@ estimate on the host's clock, recomputed on every report. The 100 ms
 asks the relay over its link for the suffix after its head every 15
 minutes and 5 minutes before `effective_at` (a fetch never delays
 activation: a relay that fails it gains nothing). **Amended in step 4,
-2026-11-13 (changed agreed meaning, needs Astation's agreement):** that
+2026-11-13 (changed agreed meaning, agreed with Astation (2026-11-13, #164 comment 6858189009)):** that
 fetch is R9.3's, run at its Station's `heads` (every (re)connection, every
 30 s, and at once when it stores a control record; host-work-v1 §11.4) in
 place of this schedule, and at once, with no `heads`, when a deferral it
@@ -3099,10 +3219,11 @@ substitute chain `SUB1`–`SUB3`) and the kits in `r9-vectors-keys`
 | `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the host policy, R9.8a, and `host_enc_key_get`, R9.14, built behind the debug-only hook's `host.senders` and advertised by no release build) |
 | `service` | member of kind `service`, not expired, host in `scope.hosts`; `sig_c` by its `auth_key` | `service:<device_id>` | `view`; `control` if `scope.ops` has any of `prompt`, `interrupt`, `stop`, `terminal`, `approval`, `rule_revoke`; each op checked separately |
 | `browser` | grant (below) whose issuer is a native member with `control` at Atem's head; `sig_c` by the grant's `browser_key` | `browser:<grant_id>` (issuer recorded) | `view`; `control` if the grant's `ops` have a control op; never more than the issuer |
-| `host` | newest `add_host` of `host_id`; `sig_h` | — (never a client). **Planned** (delegated host work, step 3; nothing advertised): `host:<host_id>`, a sender in envelopes and route principals only | — |
+| `host` | newest `add_host` of `host_id`; `sig_h` | — (never a client). Delegated host work (step 3's shared core; a host uses it only behind the debug-only hook's `host.senders`, nothing advertised): `host:<host_id>`, a sender in envelopes and route principals only | — |
 
-**The `host:<host_id>` principal** (planned, delegated host work II.2.1;
-nothing advertised). It names a host as the signer of an envelope and in
+**The `host:<host_id>` principal** (delegated host work II.2.1; defined in
+the shared core, used by a host only behind the debug-only hook's
+`host.senders`, nothing advertised). It names a host as the signer of an envelope and in
 a route's principals, never as a client: it isn't an `atem-ch1` principal
 kind and no admission reads it. `host_id` is the `atem_device_id` of the
 host's `add_host`, with the device list's id grammar (1–128 bytes of
@@ -3395,10 +3516,9 @@ id only, distinct from the cryptographic `channel_id = hex(th4[0..16])`
 7. Dispatch order on Atem: an incoming message whose `type` is
    `channel` is demultiplexed before any other handling of the link's
    messages. Once a device list exists (R9.3), r8 admission is refused
-   (`hello` → `unsupported_version`, `revision: 9`): neither the link
-   itself nor routing possession bypasses r9 admission. **Planned (owner
-   decision 2026-11-08), not implemented:** it is refused whether or not a
-   list exists.
+   (`hello` → `unsupported_version`, `revision: 9`), and since v0.9.0
+   (#128) whether or not a list exists: neither the link itself nor
+   routing possession bypasses r9 admission.
 
 **Bounds** (each exceeded bound closes the channel, or refuses a new
 one, with a `close` naming the reason; records are never silently
@@ -3444,6 +3564,18 @@ ends Atem's **whole link**, every channel on it (each device reconnects),
 so a router that forwarded one would cut off every device, not just the
 sender. Between 2 and 4 MiB Atem applies the bound itself (the row above).
 
+**The router's reasons.** The router's own `close` names `too_large` (a
+client frame over the envelope bound, refused at the router) or
+`service_suspended` (the built-in Station closes every channel routed to a
+host whose account's service it suspended, to both ends, before it closes
+the host's link: the delegated host-work design III.5; **Atem's proposal
+(#120 7207832274), agreed with Astation, #120 7212501350 and
+7213560895**); any other valid reason reads
+as a plain router close. Either way only that channel's attachment is
+fenced (lifecycle 4), and a reason of the router's own gets a runtime.log
+line naming it (rate-limited per link). Vectors: `r9-envelope-vectors`'s
+`close_service_suspended`.
+
 Atem's `close` reasons: `closed` (Atem ended it: after a refusal or a
 fence), `unknown_channel`, `busy`, `too_large`, `malformed`,
 `handshake_failed` (a clear handshake error frame was sent first),
@@ -3455,11 +3587,11 @@ unadvertised `host.delegated`, so are a service a control record revoked
 (after `unauthorized`, `revoked`), a service a control record holds (after
 `busy`, `paused`; reversible: its `hello` is admitted again after a
 `release`; **Atem's reading that implements Astation's item 7, #120,
-2026-11-14**; a service held and revoked in one page or pass, in either
+2026-11-14; agreed with Astation (2026-11-15, #120 comment 6889906767)**; a service held and revoked in one page or pass, in either
 order, gets only the revoke's close, after `unauthorized`, `revoked`), and
 every service's channel when the host's control state
 becomes unchecked (after `busy`, `revocations not yet checked`): each a
-fence preceded by its error frame. (Atem's reading, for Astation.)
+fence preceded by its error frame. (Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470).)
 
 **Clients and bindings.** A client implementation holds one
 `ClientConnection` (the shared core's per-channel state) per virtual
@@ -3501,7 +3633,9 @@ answers no challenge, so it only ever has carrier (A).
 **Wire.**
 
 1. Challenge (relay → host), on every new host connection, before
-   anything is routed over (B):
+   anything is routed over (B), and, after a temporary admission failure,
+   again on the same connection with a fresh nonce (below, "A fresh
+   challenge on the same connection"):
    `{"type":"relay","op":"host_challenge","v":1,"nonce":"<b64u, 32 random bytes>","room":"<room code>"}`
 2. Proof (host → relay), at most once per challenge, only by a host with
    a pinned device list:
@@ -3512,7 +3646,10 @@ answers no challenge, so it only ever has carrier (A).
    bound the route, or
    `{"type":"relay","op":"host_route_refused","v":1,"code":"…"}` (one of
    the verifier's codes below), after which the relay closes the
-   connection.
+   connection; or, for a proof that verified, the Station's own refusal
+   `{"type":"relay","op":"host_route_refused","v":1,"code":"service_suspended","text":"…"}`
+   (below, "Service suspended"), after which it closes the connection
+   too.
 
 The body is a signed object of type `atem-host-route` (R9.1), exactly
 these fields:
@@ -3616,13 +3753,15 @@ route) and push relay messages (`push_hint`, `push_seen`, `push_ack`,
 R9.9), nothing else: r8 session-family messages are dropped unanswered, no Astation
 operation (pair, pair verify, cred unlock/projects, the token refresh)
 runs on it, no `credentialSync` or encryption message is applied, no mark
-task is taken or reported. **Planned (delegated host work; changed for
-host senders; the Station calls are agreed with Astation (2026-11-11, #120
-comment 6810116314), the stage-3 mailbox calls wait for stage 3):** a routed link also carries the
+task is taken or reported. **Delegated host work, built on the host
+behind the debug-only hook (changed for host senders; the Station calls
+agreed with Astation (2026-11-11, #120 comment 6810116314), the mailbox
+calls (2026-11-16, #120 comment 6903887341)):** a routed link also carries the
 Station calls of host-work-v1 §11.4 (`control_sync`,
 `control_sync_result`, `heads`, `control_ack`, `membership_fetch`,
 `membership_fetch_result`, and the refusals `control_sync_refused`,
-`membership_fetch_refused`, `control_ack_refused`) and, in stage 3, the mailbox calls (delegated
+`membership_fetch_refused`, `control_ack_refused`) and, with
+`host.senders`, the mailbox calls of host-work-v1 §11.5 (delegated
 host-work design II.4.3), because unattended hosts are where delegated and
 host-sender work runs. The Station takes the calling host from the route
 the host proved (its verified root, host and connection binding), never
@@ -3639,19 +3778,151 @@ Astation-only reason never drops the r9 carrier): the session advice
 waiting Astation operation, and nothing is retried until Astation sends
 another `auth_required`. A routed link that drops within 10 s of its
 verdict or of a failed Astation authentication reconnects after the usual
-30 s, never at once (no connect/prove/close loop). A verdict counts only for this link's own proof,
+30 s, never at once (no connect/prove/close loop). A verdict counts only for this link's latest proof,
 once: a `host_route_ok` or `host_route_refused` that is malformed,
 unsolicited (no proof sent on this link, e.g. a late one on a retried
-link, or any on a host without a list), a second one, an `ok` for another
-host or for a head the host doesn't hold is ignored with a log line and
-holds or drops nothing. A valid `host_route_refused`, a closed socket, or
+link, or any on a host without a list), a second one for the same proof,
+an `ok` for another host or for a head the host doesn't hold is ignored
+with a log line and holds or drops nothing. A verdict for the link's
+latest proof counts however late it comes ("A fresh challenge on the
+same connection" below). A valid `host_route_refused`, a closed socket, or
 neither Astation's
 `auth_required` nor a valid `host_route_ok` within 10 s: dropped and
-retried as before. A new link (a new route) fences the old one's channels
+retried as before (a `service_suspended` refusal, or the Station's
+`service_suspended` notice while the link is authenticated, fails the
+connect with its text, retried after the usual 30 s: "Service suspended"
+below). A new link (a new route) fences the old one's channels
 as any link loss does. `atem status` shows `Authorization: r9 routed (no
 Astation)` and `Relay: routed via relay (<relay host> as <atem_id>; no
 Astation)`; runtime.log gets one line per verdict (`host_route ok at head
-N`, `host_route refused: <code>`).
+N`, `host_route refused: <code>`; one that repeats the previous proof's on
+the connection isn't written again).
+
+**Service suspended** (the delegated host-work design III.5: the built-in
+Station refuses relay service to the hosts of an account disabled at
+Agora.Build, or with no Agora.Build owner at this Station; built on
+Atem's side in every build, not behind a hook; the `text` field, its
+disclosure order and the host's 10 s drop are Atem's proposal, #120
+7207832274, **agreed with Astation, #120 7212501350 and 7213560895, and
+#211**: the text rule in both forms, the route proof verified before any
+reason is disclosed, the open-link notice after the affected channels
+close, the 10 s close deadline, the normal 30 s retry, the status display
+and the Station's two fixed nonblank texts, below; B-1 on Astation's local
+link recovers on a fresh challenge answered on the same local
+authentication generation 30 s after the previous verdict, Atem's
+proposal in #120 7234876630, **agreed with Astation, #120 7237859171**;
+a lost verdict there is Atem's reading, **confirmed by Astation, #120 7250396716**:
+"Through Astation's `:8080` proxy" below).
+Three forms, each from the shared core
+(`atem_client::host_route::RelayReply::Suspended`,
+`atem_client::station_notice::ServiceSuspended`):
+
+- **B-1, the route refusal**:
+  `{"type":"relay","op":"host_route_refused","v":1,"code":"service_suspended","text":"…"}`.
+  A Station refusal, never a verifier code (`verify_host_route` never
+  returns it; the ten codes stay the verifier's and carry no `text`). The
+  Station sends it **only for a proof that verified** (every check above
+  passed), when its service-owner lookup or the account's service-ownership
+  record says it doesn't serve that route's account; a proof that fails
+  verification gets its verifier code, so no unverified connection learns
+  an account's service state (least disclosure, D26). `text` is required
+  with `service_suspended` and absent with every verifier code: 1–256 bytes
+  of UTF-8, nonblank (not every character White_Space, Unicode 18.0.0's:
+  the framing module's generated table, #120 7213560895 item 3; whitespace
+  around a visible character stays, as sent), with no character of
+  General Category Cc, Cf, Zl or Zp (`host_route::service_text_ok`, which
+  every reader and builder of both forms checks), so no terminal escape,
+  bidi control, line break or text of nothing but White_Space reaches
+  `atem status` (a text of invisible characters that aren't White_Space,
+  such as U+3164 or U+2800, still reads, within Astation's rule; `atem
+  status` puts `service suspended: ` before any text that doesn't begin
+  with it, so its line is never empty). The
+  Station's two fixed texts are "service suspended: account disabled at
+  Agora.Build" and "service suspended: no Agora.Build owner at this
+  Station". Then the relay closes the connection. A reply or notice the
+  shared reader refuses (a blank text among them) is no suspension, as any
+  unreadable Station message: a refused verdict is ignored with a
+  runtime.log line (the connect then fails as the relay closes it, with no
+  text recorded), a refused notice is dropped and counted, and nothing of
+  trust or state changes. Vectors: `r9-vectors-host-route`'s blank cases
+  in `relay_replies` and `service_suspended`.
+- **B-2, the open-link notice**:
+  `{"type":"relay","op":"service_suspended","v":1,"text":"…"}`, exactly
+  these fields, the same `text`, at most 1 KiB as received.
+  Relay-originated only, never forwarded between room members. On a relay
+  or routed host link the Station sends it after closing that host's
+  channels (B-3), then closes the host's socket.
+- **B-3, the channels**: `{"type":"channel","event":"close","channel":"<h>","reason":"service_suspended"}`
+  from the router to both ends of every channel routed to the host, before
+  the host's link closes (R9.7a, "The router's reasons").
+
+What the host does:
+
+| event | the host |
+|---|---|
+| B-1 on a relay link (its own proof's verdict, once, as above) | the connect fails: no route, no Astation authentication on that socket (an authentication waiting for Astation's reply ends there); the text recorded; the next attempt 30 s after it, the normal connect loop's pace after a suspension, never at once; one runtime.log line per text an hour (`relay: service suspended: <text>; retrying`), at most 4 such lines an hour in all |
+| B-1 through Astation's `:8080` proxy (`host.delegated`) | as every refusal there: the link stays, the Station refuses its calls, its gate stays closed; the text recorded. It recovers on the same local authentication generation (**agreed with Astation, #120 7237859171**, on Atem's proposal in 7234876630, Astation's question 7213935951): once the Station serves the account again, Astation's forwarder asks a fresh challenge 30 s after the verdict, the host answers it, the proof verifies, and the host's next paced page reads and opens the gate; no reconnect, no host timer that touches the link, no channel closed. Astation holds the refused forwarding association until a fresh proof on this generation verifies with service restored, or until the next local authentication generation |
+| B-2 on a relay or routed link | the text recorded with its socket; with `host.delegated`, every live Station call on that socket retired (the control sync, the device-list fetch, the mailbox's syncs and dones, the puts; the acknowledgments sent on any connection of that socket go again on the next link), the origin's gate closed at once, nothing more asked on that socket and nothing read on it reopening the gate; if the Station hasn't closed the socket within 10 s the host drops it; the next attempt 30 s later, the normal connect loop's pace after a suspension (even when the link had been up for more than 10 s), never at once |
+| B-2 on Astation's local link | as a Station refusal of every call kind (`host.delegated`: retired, the gate closed, the 30 s backoff, acknowledgments held on that connection and mailbox dones held); the text recorded; the link (Astation's) stays; the suspended Station keeps announcing its `heads` and refuses each call, and those refusals are the suspension's (the holds stay the suspension's, and its text the gate's reason); once the Station serves the link again (the first page asked after the latest refusal's backoff that reads) or the link generation ends, the holds end, and what they held goes, once |
+| B-3 | as any router close: only that channel's attachment fenced, a runtime.log line naming the reason |
+
+It is a service outage, never a revocation: no fence, revoke, unpair,
+re-pair, reset or identity change, nor a route-proof reconnect; every
+piece of r9 state stays (the pairing and trust generation,
+`host_channel_key` and the host encryption key, the device list and its
+carriage, freeze and fault files, the session journal, the control parts,
+cursors and reset marks, the mailbox cursor and owed dones, outbox rows,
+owed acknowledgments and push hints). (A dropped Astation link stamps
+its `disconnected_at` in the pairing record, as any link loss does:
+session bookkeeping, not trust.) Delegated tasks: queued ones wait
+(`revocations not yet checked`), running turns go on, deadlines run.
+
+**The hand-over** (with `host.delegated`). The notice is handed to the
+host's Station link by its socket, whatever the link's generation (a
+suspension is the socket's): one read in the same tick as the link is
+installed or Astation authenticates it again still applies before
+anything of that socket is read or acknowledged. A notice whose socket
+closes before any Station link took it (Astation authenticating the link
+again at that moment) still makes what was acknowledged on that socket go
+again on the next link. On a relay or routed link, Station messages read
+in the same pass before the notice are dropped with it (fail closed:
+their records are read again from the unmoved cursor after the restore);
+on Astation's local link they are neutralized the same way (a page's call
+retired, a fetch result unasked, a `heads` asking nothing in the
+backoff).
+
+**`atem status`** shows `Relay: not connected (service suspended:
+<text>; retrying)`, and on a link still up the text inside its
+parentheses. The text is shown as sent when it begins `service
+suspended:` (III.5's texts do), otherwise with `service suspended: `
+before it (**Atem's reading, #120 7207832274, agreed with Astation, #120
+7212501350 and 7213560895**). With `host.delegated` on it also shows `Control feeds:
+revocations not yet checked (<origin>: service suspended: <text>;
+retrying)`, as the gate's reason only while no Station link is up or for
+the link the suspension came on (never a relay's as the local link's
+reason). `Authorization` keeps its rules. The text clears:
+- at the next `host_route_ok` or Astation authentication on a relay link;
+- one read on the local link, also at the next local connect or when its
+  proof is accepted;
+- with `host.delegated`, any (the relay's too) once the Station serves the
+  host again: its feed gate open, on whatever link.
+
+With the hook off, a relay's text while Astation's local link is up is
+shown as history, `Relay: connected locally (the relay last answered:
+service suspended: <text>)`: a local link says nothing of the relay's
+service.
+When service returns, the next attempt (within 30 s of the last refusal)
+gets a challenge, proves its route and is routed or authenticated, reads
+`heads`, and the gate opens only after the full sync (the feeds from their
+cursors, the device list to the head, the mailbox): nothing replays. On
+Astation's local link the link stays up: the attempt is Astation's
+forwarder's fresh challenge on the same local authentication generation
+(30 s after the refusal, "Through Astation's `:8080` proxy" below), and
+III.5's "authentication, reconnection and the gate's full sync" reads
+there as a fresh proof verified on the forwarding association, then the
+full sync (**agreed with Astation, #120 7237859171**).
+**Pace (a flag, no change proposed):** 30 s is about 2,880 attempts a day
+per suspended host; a capped backoff would be a new rule to agree.
 
 **The host (Atem).** The runtime's relay identity link
 (`/ws?role=atem&code=<room>&atem_id=<atem_id>`) answers the challenge in
@@ -3660,15 +3931,81 @@ authentication, signed at the device list's current head for the link's
 own room and `atem_id`. It answers only with a pinned list that can
 serve: not held, frozen or faulted, the session journal not halted, the
 host key loaded; a challenge that arrives while the broker is still
-opening its list waits for it (at most 5 s). Exactly one challenge is
-answered per link, and only before the link is routed or authenticated by
-Astation; a later one is ignored and logged, as is a malformed one, one naming another room than
-the link's, or any challenge on a host without a list is ignored, with
-one bounded runtime.log line and never its content. The challenge is
-authority for nothing else and is never passed on. A relay that sends no
-challenge changes nothing. A local (loopback/LAN) link never answers the
-relay's challenge (it gets none); with `host.delegated` on it answers a
-Station's that Astation's proxy forwards, below.
+opening its list waits for it (at most 5 s). One proof is outstanding
+at a time: the link's first challenge is answered only before the link is
+routed or authenticated by Astation, and a later one only as a fresh
+challenge (below); any other is ignored and logged, as is a malformed
+one, one naming another room than the link's, or any challenge on a host
+without a list, with one bounded runtime.log line and never its content.
+The challenge is authority for nothing else and is never passed on. A
+relay that sends no challenge changes nothing.
+
+- **A fresh challenge on the same connection** (**agreed with Astation,
+  #120 7273981239**, on Atem's proposal 7273963031, option 1; the
+  Station's side, Astation PR #268: after a temporary admission failure it
+  sends a fresh `host_challenge`, with a fresh nonce, on the same
+  connection 65 s after the failed attempt, retires its retries after a
+  proof, a suspension, a definitive rejection or a disconnect, and never
+  sends an earlier attempt's verdict once it issued the next challenge).
+  While the link isn't routed, Astation's authentication of it included
+  (the owner-present carrier stays up; nothing reconnects), the host
+  answers a fresh challenge once its latest proof has a verdict, or has
+  had none for 35 s, and at least 30 s have passed since that verdict or
+  that 35 s mark. A proof with no verdict 35 s after it went counts as
+  unanswered, and the host logs it once (`host_route proof unanswered for
+  35 s; a fresh challenge is answered from 30 s after that`), at that
+  mark, from the link's reader (nothing need come on the link). The mark
+  only enables a fresh challenge: on the relay a verdict counts for the
+  link's latest proof whenever it comes, 35 s after it or later (the
+  Station never sends an earlier attempt's verdict once it issued the next
+  challenge: its socket reader serializes admission and challenge
+  emission, #120 7273981239), so a late `host_route_ok` before any fresh
+  proof (a slow admission that succeeded) still counts for that proof, on
+  a link Astation authenticated or while Astation still authenticates it
+  (a link with neither Astation nor a verdict within 10 s is dropped and
+  retried before, as above), and after a fresh proof a verdict answers the
+  fresh one. (A local link's verdict for a proof that counted as
+  unanswered is ignored, below: Astation's forwarder gives no such
+  ordering.) Every interval is on the monotonic clock, from when the
+  link's reader answered the challenge (the reader answers it itself,
+  after the at most 5 s wait for the device list at startup), or read the
+  verdict, so the Station's challenge 65 s after the proof is answered;
+  one earlier is ignored with a line saying why, never queued. So at most
+  one proof every 30 s, never two outstanding. A verdict counts once, only
+  for the link's latest proof (a duplicate for the same proof is ignored;
+  a verdict names no proof, so the first after a fresh proof went is that
+  proof's). The fresh proof's `host_route_ok` routes the link as a first
+  proof's does (the link proved its route, the Station's association for
+  its calls; on a link Astation authenticated, the link stays Astation's),
+  with no reconnect; `host_route_refused` is handled as before. A routed
+  link answers no challenge. The fresh proofs are of the same kind
+  (relay), for the same room and `atem_id`, and speak for the route
+  identity of the link's first proof (its account, genesis, host and
+  `host_channel_key`; before this rule a relay socket gave one proof, so
+  it was one identity's by construction): a challenge under another one (a
+  re-verify's `host_channel_key`) isn't answered and retires the link's
+  route, and so is one on a socket the host's identity rules retired
+  (host-work-v1 §11.4, "An identity change": the bridge's `retire_route`,
+  which retires a local link's route and a relay link's reader's alike). A
+  route that retires itself so has the host reconnect that link once, in
+  every build, as §11.4's identity change does (after any running Astation
+  operation, and only while it is still the current socket), so the new
+  connection proves its route under the new identity. A relay link's route
+  takes no trust generation of its own (a proof names none, and its reader
+  holds no capture): a trust generation moving alone with the same key is
+  caught only through the bridge's rules, with `host.delegated` on. A held
+  or unpinned host answers nothing, as before. The lines stay within the
+  link's bounds (8 per proof, its first and each fresh one, and 32 per
+  socket); a fresh proof's answer and outcome lines that repeat the
+  previous proof's on the connection aren't written again, nor a
+  challenge's `not answered` or early line that the latest proof's or the
+  previous proof's lines already hold (each carried to the next proof), so
+  lost verdicts at the Station's pace, or challenges while the device list
+  can't serve, spend no lines.
+
+A local (loopback/LAN) link never answers the relay's challenge (it gets
+none); with `host.delegated` on it answers a Station's that Astation's
+proxy forwards, below.
 
 **Through Astation's `:8080` proxy** (**Atem's reading** of the delegated
 host-work design I.5.8, "Which host is calling": where a call through
@@ -3680,7 +4017,7 @@ Station's `host_challenge{nonce, room}`, the host's `host_route{proof}`
 and the Station's verdict unchanged; a native login or session proof is
 never promoted into host authority.
 
-- **A proof of its own kind** (**proposed, for Astation's agreement**).
+- **A proof of its own kind** (**agreed with Astation 2026-11-16, #174 comment 6919776085**).
   The host answers through the same code and for the same inputs as its
   relay link (`room` the relay room, the pairing's Astation id, a
   challenge naming another room ignored with one runtime.log line;
@@ -3716,10 +4053,63 @@ never promoted into host authority.
   authentication (so a long-lived local link keeps logging its answers and
   verdicts) and 32 per socket. A local link another Astation authenticated
   (the loopback bootstrap proof names any Astation id) answers none.
-- **Once per authenticated link generation.** A re-authentication on the
-  same socket is a new generation and answers a fresh challenge; a second
-  challenge in one generation is ignored, as on the relay. A verdict counts
-  only for the proof of the link's current generation, once.
+- **One proof at a time in an authenticated link generation** (**agreed
+  with Astation, #120 7237859171**, on Atem's proposal in 7234876630). A
+  generation answers its first challenge at once, and a re-authentication
+  on the same socket is a new generation, which answers a fresh challenge
+  at once. In one generation the host answers a fresh challenge only once
+  the generation's previous proof has its verdict and at least 30 s have
+  passed since that verdict, on the monotonic clock (the relay's retry
+  pace after a suspension), measured between when the link's reader read
+  the verdict and the challenge (the host's client takes both in a later
+  pass, with those times, so a pass that handles the verdict late never
+  makes the forwarder's next challenge early); one that comes earlier (no
+  verdict yet, or within 30 s of it) is ignored with a line saying why,
+  never queued. So in a generation the host gives at most one proof every
+  30 s and never has two outstanding; it starts nothing itself (no
+  reconnect, no timer that touches the link). This is how a Station that
+  refused the generation's proof (B-1, "Service suspended" above), or
+  whose association a transfer or a release cleared or whose forwarding
+  connection was established again upstream, gets a fresh proof on the
+  same local generation: Astation's forwarder asks for it (when and how
+  often is Astation's). Whoever holds the local link can already get a
+  proof per re-authentication, and a proxy proof is accepted only on
+  Astation's native-bound forwarding connection, so one answer per
+  verdict, 30 s apart, adds no reach. A verdict counts once, and only for
+  the generation's latest proof: one that comes after that proof's
+  verdict, or for an earlier generation's proof, is ignored with a line.
+  An `ok` names its proof's head (step 3 above), so one naming another
+  head than the generation's latest proof's is an earlier proof's, held
+  back past the latest proof's answer: ignored with a line (`host_route ok
+  ignored: a verdict for an earlier proof`), the latest proof still
+  waiting for its own. A refusal names no proof, so the first refusal
+  after a fresh proof went is that proof's, and so is an earlier proof's
+  `ok` at the same head: the limit (full correlation would need the
+  Station to echo the nonce).
+- **A lost verdict** (Atem's reading, **confirmed by Astation, #120
+  7250396716**). A proof with no verdict 35 s after the link's
+  reader read its challenge (the host's client hands the proof to the
+  link's writer in the pass that takes it; the Station calls' retirement
+  window, host-work-v1 §11.4) counts as unanswered: a verdict the link's
+  reader reads for it later is ignored (it is no longer the generation's
+  live proof; one read before the mark counts, even when the host's pass
+  found the mark first), and a fresh challenge is answered once 30 s have
+  passed since that 35 s mark, so the pace stays at most one proof every
+  30 s. The host logs it once (`host_route proof unanswered for 35 s; a
+  fresh challenge is answered from 30 s after that`), at that mark, from
+  its own pass (no message on the link needed). Astation holds the
+  forwarding attempt after a lost verdict (#120 7237859171), so a fresh
+  challenge comes only when its forwarder asks again.
+- **The lines.** Within the link's bounds (8 per authentication, 32 per
+  socket), a fresh proof's answer and outcome lines that repeat the
+  previous proof's in the same generation aren't written again, nor a
+  challenge's `not answered` or early line (`ignored: … no verdict yet`,
+  `ignored: within 30 s …`) that the latest proof's or the previous
+  proof's lines already hold (each carried to the next proof): a Station
+  refusing at its 30 s pace for days, asking while the device list is
+  held, or asking early in a loop spends no lines, and what changes (an
+  `ok` once service returns, another code, a proof gone unanswered) is
+  still written.
 - **The verdict is informational on the host:** it changes nothing there
   but a runtime.log line. `host_route_ok` is the Station's association for
   the Station calls on that link (host-work-v1 §11.4): the link stays an
@@ -3729,24 +4119,29 @@ never promoted into host authority.
   Astation's local link: <code>; the link stays, and the Station refuses
   its calls`); the Station refuses that link's calls as it refuses any
   caller it can't tie to a host, so the host's revocation gate for that
-  Station stays closed, and `atem status`'s `Control feeds:` line shows
+  Station stays closed until a fresh proof on the generation verifies
+  (above), and `atem status`'s `Control feeds:` line shows
   the Station's refusal (on the relay a refused proof closes the link, and
   the line says there is no Station link; neither names the proof).
 - **An identity change** (host-work-v1 §11.4). A change the host's
-  identity rules see while the link is up (a re-verify, a new trust
-  generation, account or genesis) retires the socket's proof: nothing
-  more is answered on that socket, whatever its later authentication.
-  The route also checks its own identity (account, genesis, host and
-  `host_channel_key`) at each challenge and each re-authentication, and
-  one that moved retires it the same way. Either way the host reconnects
-  that link as §11.4 says, and the new socket answers under the new
-  identity. **Open (before activation):** a trust-generation-only change
-  (no new key) while Astation re-authenticates the link isn't caught yet,
-  on a local or a relay link: the identity rules forget the socket while
-  its Station link is down.
+  identity rules see (a re-verify, a new trust generation, account,
+  genesis or `host_channel_key`), while the link is up, before Astation
+  authenticates it again or while it does (a trust generation alone
+  included), retires the socket's proof: nothing more is answered on that
+  socket, whatever its later authentication. The route also checks its
+  own identity at each challenge and each re-authentication: the account,
+  genesis, host and `host_channel_key`, and, since a proof names no trust
+  generation, the pairing's host trust generation its socket was first
+  authenticated under (the link's capture, which `atem pair verify`'s
+  rebind moves). One that moved retires it the same way, so a challenge
+  read with Astation's re-authentication reply is never answered after
+  the pairing's trust generation moved, even before the host has taken
+  it. Either way the host reconnects that link as §11.4 says, and the new
+  socket answers under the new identity.
 
 With the hook off a local link ignores the challenge, as before (one
-runtime.log line per link).
+runtime.log line per link): it gives no proof, so no fresh challenge is
+answered either.
 
 A held, frozen or faulted host answers no challenge, so it proves no
 route and only has carrier (A): reconciling a held host (R9.3, a
@@ -3758,7 +4153,8 @@ verification (no pinned list yet).
 **After enrollment or reconciliation the host reconnects once to prove
 its route.** The link that carried the pairing, first verification or
 reconciliation answered no challenge (the list was unpinned or held when
-it connected), and a link answers only one challenge, at connect. So
+it connected), and a link answers its first challenge only before Astation
+authenticated it (a fresh one only after a proof of its own). So
 when the host becomes able to answer (its list pinned, or a held list
 reconciled) and its current relay link sent no proof and got no
 `host_route_ok` (the link `atem pair` itself opened and installed counts:
@@ -3787,14 +4183,21 @@ body, message and proof, a short nonce, `head.seq` 0, duplicate keys,
 another account, another genesis, an unknown host, another host's key, a
 tampered field, `stale_log`, `fork`, each mismatch, a removed host and a
 replaced key, also for a proof at an ancestor head; `relay_replies`:
-`host_route_ok` and `host_route_refused`, and malformed ones).
+`host_route_ok`, `host_route_refused` with a verifier code and with
+`service_suspended` and its text, and malformed ones: no text, an empty
+or 257-byte text, a C0, ESC, C1, U+202E, U+200B, U+2028 or U+2029 in it,
+a text on a verifier code, an unknown field, a duplicate key;
+`service_suspended`: the open link's notice, valid at the 1 KiB bound and
+refused with the shared core's code past it and for each bad text, field
+and key). The relay replies and the notices are checked by
+`scripts/check-r9-vectors.py` with readers of its own.
 
 ### R9.8 r9 hello, welcome and new session ops
 
 | op | dir | fields |
 |---|---|---|
 | `hello` | C→H (the `finish` plaintext) | `revision: 9` (required), `proof{principal, sig}` (`sig` = `sig_c`, b64u), `membership{head{seq,hash}, entries, more?}`, `grant?` (signed grant, browser only); no `resume` |
-| `welcome` | H→C (first record) | r8 fields (`revision: 9`, `features`) plus `principal` (string), `client_kind` (`native`/`service`/`browser`), `permissions`, `scope?` (service/browser: `{ops, sessions?, projects?}`), `head{seq,hash}` (after the carriage), `pending_recovery` (always present, possibly empty: `[{entry_hash, seq, action, subject, effective_at}]`, R9.5), `channel_id`, `authorization_ms_left`, `verifier?` (`{version, actions}`, the host verifier's inventory, read strictly, absent rather than `null`; R9.2 "How a verifier reports itself"; **Atem's proposal, for Astation's agreement**) |
+| `welcome` | H→C (first record) | r8 fields (`revision: 9`, `features`) plus `principal` (string), `client_kind` (`native`/`service`/`browser`), `permissions`, `scope?` (service/browser: `{ops, sessions?, projects?}`), `head{seq,hash}` (after the carriage), `pending_recovery` (always present, possibly empty: `[{entry_hash, seq, action, subject, effective_at}]`, R9.5), `channel_id`, `authorization_ms_left`, `verifier?` (`{version, actions}`, the host verifier's inventory, read strictly, absent rather than `null`; R9.2 "How a verifier reports itself"; **Atem's proposal, agreed with Astation (2026-11-13, #120 comment 6848326392)**) |
 | `membership` | C→H | `entries` (R9.3) → `membership_head{re, head}` |
 | `membership_head` | H→C | `head`, `pending_recovery` (event when Atem's head moves or a pending entry changes state; reply with `re`) |
 | `revoke_grant` | C→H | `grant_id` → `grant_revoked{re}` (issuer or a member with `control`) |
@@ -3811,6 +4214,11 @@ replaced key, also for a proof at an ancestor head; `relay_replies`:
 - A `hello` without `revision: 9` gets `error{code:"unsupported_version",
   revision: 9}` and nothing else (as §A). Any session message outside a
   channel, or before `welcome`, is refused as before `welcome`.
+- Inside an admitted channel a session `hello` is no request: it is
+  refused `invalid_request` and nothing else happens (no new attachment,
+  the channel and its attachment as they were). A client that wants a fresh
+  attachment opens a new channel; §3's second-`hello` replacement (r7.1)
+  isn't r9's.
 - `features`: the nine r8 features plus `membership.carry`,
   `push.sealed`, `approval.seen`, `grant.revoke`, `recovery.wait`,
   `host.policy`.
@@ -4015,7 +4423,7 @@ Other results never confirm:
 ### R9.9 Push hints, seen, and the relay's schedule
 
 Atem never sends tool or summary in clear (the r8 `push_approval` and
-`push_resolved` are removed). For each approval Atem sends the relay,
+`push_resolved` were removed in v0.9.0, #128). For each approval Atem sends the relay,
 over its link, `{"type":"relay","op":"push_hint","hints":[…]}`: one
 **open** envelope per recipient — every native member with `control` at
 Atem's head (each has an `enc_key`) — and later one **resolved** hint.
@@ -4123,8 +4531,9 @@ it has neither `state` nor `session_id`, `process_gen` or `approval_id`:
   for an alert: nothing cancels a stage, and an alert's own state is read
   with `alert_list` (it lasts until its task is resolved). The daily reminder
   is Astation's. **Atem's choice, for Astation to confirm.**
-- **When Atem makes and sends it** (**Atem's choices, for Astation to
-  confirm**):
+- **When Atem makes and sends it** (**Atem's choices, agreed with Astation (2026-11-13, #120 comment 6848463998),
+  with suppression, the recipients' current authorization, the relay's and
+  provider's expiry checks and pairing resets still applying**):
   - The host makes an alert's hints once, when the alert is committed. Their
     `created_at` is the alert's, and their window is exactly 900 000 ms.
   - It resends them until acknowledged or until `expires_at + 300 000`. The
@@ -4177,8 +4586,10 @@ several `push_hint` messages (one hint, about 0.8–1.5 KiB, always fits),
 and the relay splits its acknowledgments over several `push_ack`
 messages (about 340 bytes an identity). Atem drops a larger relay
 message unread (counted in its log); what it would have acknowledged is
-resent and acknowledged again. **Planned (delegated host work, stage 3;
-owner choice 13; changed agreed meaning, needs Astation's agreement):**
+resent and acknowledged again. **Delegated host work, stage 3, built on
+the host only behind the debug-only hook's `host.senders` (owner choice
+13; changed agreed meaning, agreed with Astation (2026-11-16, #120 comment
+6903887341) with the mailbox calls' rule 9):**
 mailbox calls (design II.4.3: put, stored, sync, done) carry one object
 each and may be up to 524,288 bytes (512 KiB) as sent, so a host sender's
 Message keeps host-work-v1 §5's 240 KiB bound; the drop-unread rule
@@ -4321,18 +4732,19 @@ key, head and fences don't depend on the Mac or the cred agent. Fixtures:
 | `recovery_pending` | session | the principal is the subject of a `recovery_add` pending on this host, or is added only behind one; carries `entry_hash`, `effective_at` (R9.5) |
 | `membership_invalid` | session | a carried entry failed (R9.3); carries `head` (after the valid prefix), `index`, `detail` (e.g. `signer_not_manager`, `recovery_key_retired`, `kit_sig_missing`, `self_approval`, `not_a_recovery_entry`, `blob_version_not_increasing`, `array_not_canonical`; planned actions: the details of R9.2 "Host senders and projects"), and `need_before` when the window starts after a divergence |
 | `membership_incomplete` | session | `more` and the principal isn't in the chain yet; carries `head`; reconnect with the next window |
-| `unauthorized` | session | not a current member, removed, expired, grant revoked or issuer fenced (detail says which; the principal is authenticated); with the unadvertised `host.delegated` on, a service a control record revoked on this host (`revoked`: its attachments when it is fenced, and its later `hello`s; host-work-v1 §11.1, **Atem's reading, for Astation**) |
+| `unauthorized` | session | not a current member, removed, expired, grant revoked or issuer fenced (detail says which; the principal is authenticated); with the unadvertised `host.delegated` on, a service a control record revoked on this host (`revoked`: its attachments when it is fenced, and its later `hello`s; host-work-v1 §11.1, **Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**) |
 | `forbidden` | session | also: an op outside a service's or grant's `ops` |
 | `unknown_session` | all | also: a session outside a service's or grant's scope |
-| `busy` | channel/session | also: `init` rate; a device list that exists but can't be opened (clear, at `init`); a failed device-list write ("device list not recorded"), then the journal halt; a held host (a recorded device-list fault, or a carriage record the start can't reconcile): every `hello` but a manager's reconciliation ("device list not reconciled", R9.3); with the unadvertised `host.delegated` on, on a host that keeps a control state (a host-work store with the control tables, whichever identity it is bound to and whatever hosting's state; a host that never had one, hosting never enabled included, refuses no service), every service's `hello` the device list would admit while that state is damaged, doesn't load, was never read (a new store's, a first pairing's or a re-verify's, until its first complete read of the host's own Station's feed), is another identity's (hosting paused across a re-verify or a re-pair: until hosting makes this identity's store and it reads in full; a service revoked under the old identity included), or can't be checked because the host's receipt database faulted (until `atem runtime restart`), and its attachments when that state begins ("revocations not yet checked"; it comes after the device-list decision, so a removed or expired service gets its final `unauthorized`; host-work-v1 §11.1, **Atem's reading, for Astation**); with it on, a service a control record holds on this host (a `hold` not released since), its `hello`s and its attachments when the hold is applied, and any request of such an attachment that reaches the host before its close ("paused"; reversible: a `release` admits its next `hello`; host-work-v1 §11.1, **Atem's reading that implements Astation's item 7, #120, 2026-11-14**) |
+| `busy` | channel/session | also: `init` rate; a device list that exists but can't be opened (clear, at `init`); a failed device-list write ("device list not recorded"), then the journal halt; a held host (a recorded device-list fault, or a carriage record the start can't reconcile): every `hello` but a manager's reconciliation ("device list not reconciled", R9.3); with the unadvertised `host.delegated` on, on a host that keeps a control state (a host-work store with the control tables, whichever identity it is bound to and whatever hosting's state; a host that never had one, hosting never enabled included, refuses no service), every service's `hello` the device list would admit while that state is damaged, doesn't load, was never read (a new store's, a first pairing's or a re-verify's, until its first complete read of the host's own Station's feed), is another identity's (hosting paused across a re-verify or a re-pair: until hosting makes this identity's store and it reads in full; a service revoked under the old identity included), or can't be checked because the host's receipt database faulted (until `atem runtime restart`), and its attachments when that state begins ("revocations not yet checked"; it comes after the device-list decision, so a removed or expired service gets its final `unauthorized`; host-work-v1 §11.1, **Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**); with it on, a service a control record holds on this host (a `hold` not released since), its `hello`s and its attachments when the hold is applied, and any request of such an attachment that reaches the host before its close ("paused"; reversible: a `release` admits its next `hello`; host-work-v1 §11.1, **Atem's reading that implements Astation's item 7, #120, 2026-11-14; agreed with Astation (2026-11-15, #120 comment 6889906767)**) |
 | `unsupported_version` | session | also: `hello` without `revision: 9`; the removed outer `transportPolicy`/`transportPolicyAck` (R9.8a) |
 | `request_id_reused` | session | also: a `host_policy_set` reusing a `request_id` with another body (R9.8a); a `request_id` recorded under another submitter when either is the `host-work` principal (R9.14 item 7; built, behind the unadvertised `host.delegated`) |
 | relay `push_hint` refusals | relay | `skew`, `invalid_times`, `duplicate`, `bad_signature`, `stale` |
-| relay `host_route` refusals | relay | `malformed`, `frozen`, `wrong_account`, `unknown_host`, `bad_signature`, `stale_log`, `fork`, `nonce_mismatch`, `room_mismatch`, `atem_id_mismatch` (R9.7b; the verifier's codes, sent to the host in `host_route_refused`) |
+| relay `host_route` refusals | relay | `malformed`, `frozen`, `wrong_account`, `unknown_host`, `bad_signature`, `stale_log`, `fork`, `nonce_mismatch`, `room_mismatch`, `atem_id_mismatch` (R9.7b; the verifier's codes, sent to the host in `host_route_refused` with no `text`); and the Station's own `service_suspended` with its required `text`, only for a proof that verified (R9.7b "Service suspended"; **Atem's proposal, #120 7207832274, agreed with Astation, #120 7212501350 and 7213560895**) |
+| relay `service_suspended` | relay | the Station's notice on an open host link, `{"type":"relay","op":"service_suspended","v":1,"text"}` (R9.7b "Service suspended"); channels routed to the host close with the router's reason `service_suspended` (R9.7a) |
 
 **The order of a service's `hello` refusals** (with the unadvertised
 `host.delegated` on; **Atem's reading that implements Astation's item 7,
-#120, 2026-11-14**): the device list's own first (a removed, expired or
+#120, 2026-11-14; agreed with Astation (2026-11-15, #120 comment 6889906767)**): the device list's own first (a removed, expired or
 out-of-scope service gets its final `unauthorized`), then a control
 record's revoke (`unauthorized`, `revoked`: final, it wins over a hold),
 then the unchecked control state (`busy`, `revocations not yet checked`:
@@ -4346,7 +4758,7 @@ host's pinned list (another account's list, a different genesis, is `stale_targe
 that list admits at its committed head, after the carriage. The control
 state they come from is the current identity's. So they never answer for
 a principal of another account (Astation's condition on #120, 2026-11-14:
-no cross-account revocation oracle; **Atem's reading, as built**).
+no cross-account revocation oracle; **Atem's reading, as built, agreed with Astation (2026-11-15, #120 comment 6889906767)**).
 
 ### R9.12 Fixtures
 
@@ -4356,7 +4768,9 @@ the crate's own dependencies and cross-checked independently):
 `r9-vectors-keys`, `r9-vectors-encoding`, `r9-vectors-membership-log`,
 `r9-vectors-recovery`, `r9-vectors-channel-handshake`,
 `r9-vectors-browser-grant`, `r9-vectors-push-hint`, `r9-vectors-pairing`,
-`r9-vectors-host-route`, `r9-vectors-delegated-wire` (planned: R9.14's
+`r9-vectors-host-route` (with the Station's `service_suspended`: its
+route refusal among `relay_replies`, and the open link's notice,
+`service_suspended`; R9.7b), `r9-vectors-delegated-wire` (planned: R9.14's
 shapes, `host_enc_key_get`, `host_enc_key`, receipts with and without
 provenance; and, not planned, the r9 welcome's `verifier`, R9.2 and R9.8,
 with this release's own inventory), `r9-vectors-host-work-control`
@@ -4364,7 +4778,7 @@ with this release's own inventory), `r9-vectors-host-work-control`
 native managers' and a host principal's records, a record signed by a
 manager removed before the host received it, every verification reason
 and parse code, records reusing another record's id, and `ControlState`
-sequences with their per-effect results) and `r9-vectors-host-envelope`
+sequences with their per-effect results), `r9-vectors-host-envelope`
 (host-work-v1 §11.5: envelopes and results between hosts on device lists
 the file carries after log L, each `built` one reproduced by the shared
 core's builders, and checks naming every verdict and reason of the
@@ -4380,10 +4794,44 @@ expiry and every time
 check, mismatched plaintext ids, attachments, a plaintext with `null`, a
 retired previous key, a result from a host the row didn't go to, a dropped
 reply, results of revoked and removed hosts kept as data, and an object at
-each plaintext bound). The membership log also carries the planned
-actions of R9.2 "Host senders and projects" (signed only behind the
-signing gate): projects (`P7_add_host_b`, `P8_set`, the replacing
-`P9_narrow`, `P10_remove`; a host removed and added again,
+each plaintext bound) and `r9-vectors-required-verifier` (R9.2 "How the
+signing gate uses it": unsigned entry bodies only, nothing signed, each with
+the requirement `required_version` gives it or its refusal's `reason`: every
+action and every scope op, the strict reader's refusals, the 16 KiB input
+and 4,096-byte body bounds, and a refused shape of each of the five actions;
+its runners are `crates/atem-client/tests/required_verifier.rs`, the FFI's
+and the binding conformance suites, and `scripts/check-r9-vectors.py`
+doesn't check it, since it holds no cryptographic value) and
+`r9-vectors-verifier-report` (R9.2 "A member's signed verifier report",
+agreed for implementation on Astation #101: the minter's challenges read
+or refused; native P-256 and Ed25519 reports at the head and at an
+ancestor, a service's, an inventory naming a later action, a native whose
+roles changed; every malformed shape, signed where the body allows; every
+refusal in its order, substitution by another member and another slot, the
+subject of a recovery still waiting and a high-S signature included; the builder's
+bodies and refusals; and the immutable request's finishes; its runners
+are `crates/atem-client/tests/verifier_report.rs`, the FFI's, the binding
+conformance suites and `scripts/check-r9-vectors.py`, which derives every
+verdict) and `r9-vectors-signer-report` (host-work-v1 §11.1 "The signer
+report", a native manager's signed report of its control-record signing
+journal on the same core, agreed with Astation, #114 comment 7089435073;
+version 2, its process roster, agreed with Astation, #114 comment
+7208700195; its runners are `crates/atem-client/tests/signer_report.rs`, the FFI's, the
+binding conformance suites and `scripts/check-r9-vectors.py`) and
+`r9-vectors-station-binding` (delegated host-work III.5 (b), a native
+manager's Station binding proof: Astation's three posted examples verbatim,
+verify-only; the challenges read or refused; P-256 and Ed25519 managers'
+proofs of each action at the head and at an ancestor; every grammar form
+and per-action rule, signed where the body allows; every refusal in the
+verifier's order, a demoted manager, high S and relabelled bodies included,
+and each field against the stored challenge; the builder's refusals in its
+order; the immutable request's finishes; its runners are
+`crates/atem-client/tests/station_binding.rs`, the FFI's, the binding
+conformance suites and `scripts/check-r9-vectors.py`, which derives every
+verdict). The membership
+log also carries the planned actions of R9.2 "Host senders and projects"
+(signed only behind the signing gate): projects (`P7_add_host_b`,
+`P8_set`, the replacing `P9_narrow`, `P10_remove`; a host removed and added again,
 `P9_remove_host_b`, `P10_readd_host_b`, `P11_set_again`; a project
 emptied by `remove_host` and still removable, `P10_remove_host_a`,
 `P11_remove_emptied`; a re-verified host, `P9_reverify_a`; refused:
@@ -4440,7 +4888,10 @@ input, every signature by the key its chain names for the signer, the
 digests a sequence's state keeps (each the body of a record of that
 principal with that `record_id`) and each step's position against the
 file's stations), every Station report id of the acknowledgment
-fixtures `r9-control-ack-*` (host-work-v1 §11.4),
+fixtures `r9-control-ack-*` (host-work-v1 §11.4) and their
+`expect_counts` and reports (every report each step makes, in order, a
+final's `not_before` included, what the Station sends at each
+`expect_report`, and each `expect_start`), derived from the steps,
 and of `r9-vectors-host-envelope` (its entries' chain, hashes and
 signatures, each object's `jcs`, signing input, signature, seal `info`,
 `sealed_hash`, the open with the recipient key, the seal again from the
@@ -4450,6 +4901,10 @@ package's X25519, HKDF and ChaCha20-Poly1305), and of
 `r9-vectors-station-calls` (each message of the Station calls and their
 refusals as strict I-JSON whose compact form in RFC 8785 key order is its
 text, its fields, and what it names in the control vectors and log L), and
+of `r9-vectors-mailbox-calls` (each mailbox call and answer the same way,
+each object's signature, `object_hash` and size, and every scenario run
+against a model of the Station's mailbox written there from host-work-v1
+§11.5, "The mailbox calls": each outcome, answer and state), and
 exits non-zero on a mismatch; it grows a checker per file. It derives no
 verdict, but those of `r9-vectors-host-envelope`, which it recomputes from
 the bytes, the device list and the receiver (host-work-v1 §11.5's checks,
@@ -4465,11 +4920,14 @@ alone (the evicted ids, the floor, the final order and every possible
 replay) and checks that each step's `why` is a code of its result's kind,
 present exactly when due; the exact code among codes of one kind is pinned
 by the Rust runner and the suites. It also derives each release's O1
-verdict from the steps' signed times (the hold time kept per principal) and
-reads the acknowledgments' typed reasons (O5). (Amended for step 4: the
+verdict from the steps' signed times (the hold time kept per principal),
+reads the acknowledgments' typed reasons (O5), and derives each case of
+its `snapshots` (the snapshot checker, host-work-v1 §11.1; #114, items 2
+and 6) from the records' verdicts on its chain: the answer and the stops
+in force. (Amended for step 4: the
 Station-calls checker and the control vectors' bound and `why` checks are
 **agreed with Astation (2026-11-13, #120 comment 6848326392)**; the O1 and O5 checks
-are **for Astation's sign-off**.) Scenarios
+are **signed off by Astation (2026-11-13, #156 comment 6858184397; reaffirmed 2026-11-15, #120 comment 6889906767)**.) Scenarios
 (`kind: "scenario"`): chain (`valid-suffix`, `rollback`,
 `removed-signer-conflict`, `current-manager-conflict`, `unknown-carrier`,
 `honest-concurrent-appends`, `relay-cas-failure`, `signature-retry`,
@@ -4509,7 +4967,8 @@ expiry, browser grant, push hints (sign and verify,
 `seen-after-resolution-reopens-nothing`,
 `seen-lost-delivery-is-retried-until-acked`), and the multi-device set
 (Mac and phone online, Mac off, takeover, approval while another holds
-the lease), and the channel envelope (R9.7a): `r9-envelope-vectors`,
+the lease), and the channel envelope (R9.7a): `r9-envelope-vectors` (its
+`close_service_suspended`, the router's reason, too),
 `r9-envelope-several-channels`, `r9-envelope-unknown-and-duplicate`,
 `r9-envelope-link-loss`, `r9-envelope-bounds`, and the host policy
 (R9.8a): `r9-host-policy-set-get-and-retry`,
@@ -4526,9 +4985,15 @@ Station's acknowledgments (delegated host work, host-work-v1 §11.4;
 `side: "relay"`, run against atem-client's reference ledger):
 `r9-control-ack-resign`, `r9-control-ack-per-effect`,
 `r9-control-ack-deadline`, `r9-control-ack-durable`,
-`r9-control-ack-portal-refusals`, and (**for Astation's sign-off**,
+`r9-control-ack-portal-refusals`, and (**signed off by Astation (2026-11-13, #156 comment 6858184397; reaffirmed 2026-11-15, #120 comment 6889906767)**,
 amended for step 4: typed reasons, host-work-v1 §11.4 wire rule 10)
-`r9-control-ack-reasons`.
+`r9-control-ack-reasons`, and (**agreed with Astation (2026-11-22, #114
+comment 7082464868, items 2 and 6)**: a replacement feed after a
+Station's rollback, a current manager's original stop carried unchanged,
+a fresh ledger's counts) `r9-control-ack-replacement-feed`, and (**Atem's
+proposal (#120 comment 7234876179), agreed with Astation, #120
+7237859171**: a revocation's start unknown at intake and lowered later by
+a learned original time) `r9-control-ack-late-start`.
 
 ### R9.13 Open questions for Astation
 
@@ -4583,15 +5048,19 @@ sets versus sequences (R9.2). Still open:
    an older backup. Astation's clients should reconnect a manager
    promptly when a host reports held; services and view-only devices
    wait.
-8. **A new host encryption key on request** (planned, delegated host work;
-   R9.14 item 8). `host_enc_key_get` returns the key a host holds, and a
-   host makes one only at pairing, at `atem pair verify` and at the first
-   start of a build that knows it. The agreed design's rotation within a
-   trust generation (II.4.1), its answer to `enc_key_reused`, and its
-   compromise remedy (`retire_previous`) need a way to ask the host for a
-   new key: a flag on the op, or a local command. Needed before step 4.
+8. **A new host encryption key on request** (delegated host work; R9.14
+   item 8). `host_enc_key_get` returns the key a host holds, and a host
+   makes one only at pairing, at `atem pair verify` and at the first start
+   of a build that knows it. The agreed design's rotation within a trust
+   generation (II.4.1), its answer to `enc_key_reused`, and its compromise
+   remedy (`retire_previous`) needed a way to ask the host for a new key.
+   Asked for on 2026-11-20 (#120 comment 7028723996), proposed on
+   2026-11-22 (#120 comment 7086542274: a separate op, `host_enc_key_new`)
+   and agreed with Astation on 2026-11-23 (#120 comment 7089435308):
+   **built behind the debug-only hook** (R9.14 item 8; host-work-v1 §11.5,
+   "The routine rotation of a host's key").
 
-### R9.14 Delegated host work (items 1-7 and item 8's `host_enc_key_get` built behind a debug-only hook; not advertised by release builds)
+### R9.14 Delegated host work (items 1-7 and item 8's `host_enc_key_get` and `host_enc_key_new` built behind a debug-only hook; not advertised by release builds)
 
 The delegated host-work design ([../delegated-host-work.md](../delegated-host-work.md),
 agreed revision 6b, I.7) revises session-v1 so that Atem runs a delegated
@@ -4625,8 +5094,8 @@ and item 6's reconciliation of `executing` prompts (changed agreed
 meaning, needs Astation's agreement). Astation then agreed items 1 to 7
 with those step-4 amendments, and answered item 1's UI question (a generic
 controller label until receipt provenance names the task; no holder
-field), on 2026-11-13 (#120 comment 6848326392): the marks below predate
-that answer. Item 8's request stays open.
+field), on 2026-11-13 (#120 comment 6848326392): each is marked agreed
+below. Item 8's request stays open.
 
 1. **The `host-work` principal.** Its name is `host-work`
    (`atem_client::session::wire::HOST_WORK_PRINCIPAL`), a bare word like
@@ -4654,17 +5123,18 @@ that answer. Item 8's request stays open.
      §F's rules. Except for item 5, the host-work principal never takes
      over a lease. Clients see it as any controller (`controller{
      controller_session, lease_epoch}`, `lease_held`); the receipts of
-     item 2 say which task holds it. (**Needs Astation's agreement:**
-     whether its UI needs to tell the host-work holder apart from a device;
-     this revision adds no field for it.)
-   - **Leases, as built** (**Atem's choice, for Astation to confirm**). A
+     item 2 say which task holds it. (**Answered by Astation (2026-11-13, #120 comment 6848326392):** its UI
+     shows a generic controller label until receipt provenance names the
+     task, never guessing that an opaque controller session is a named
+     device; no holder field is needed, and this revision adds none.)
+   - **Leases, as built** (**Atem's choice, agreed with Astation (2026-11-13, #120 comment 6848326392)**). A
      prompt it submits without `acquire: true`, or with `takeover`, is
      `invalid_request`, and nothing is recorded. After a restart a turn
      still running and rebound (item 6) holds no lease: leases aren't
      persisted and host-work doesn't acquire again, so a native may
      acquire it without a takeover.
    - **How long it holds the lease, as built** (**changed agreed
-     meaning, needs Astation's agreement**: the agreed text above says it
+     meaning, agreed with Astation (2026-11-13, #120 comment 6848326392)**: the agreed text above says it
      holds the lease "for that turn"). It keeps the lease while any
      request of its on that session is open (`accepted` or `executing`),
      not only for one turn, and releases it at the first pass after the
@@ -4679,7 +5149,7 @@ that answer. Item 8's request stays open.
 
    | Field | Value |
    |---|---|
-   | `task_id` | the delegated task this attempt runs (host-work-v1 §11.6): a UUID v4 |
+   | `task_id` | the delegated task this attempt runs (host-work-v1 §11.6): a UUID v4, or for a `host:` sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, agreed with Astation (2026-11-20, #120 comment 7028723996, "Admission" item 1) for `host:` senders only: this row named a UUID v4 before host senders' `select` existed, and every other sender's task id stays one) |
    | `sender` | the principal that enqueued the task: `member:<device_id>`, `service:<device_id>` or `host:<host_id>`, the id 1–128 bytes of `[A-Za-z0-9._:-]` |
 
    - **Both or neither, and only on a `prompt` receipt**, the one kind the
@@ -4722,7 +5192,7 @@ that answer. Item 8's request stays open.
    device list. The requests of every other principal keep §H's dispatch
    check only, which the `host-work` principal passes trivially (item 1).
 
-   As built (**Atem's choice, for Astation to confirm**): with no check
+   As built (**Atem's choice, agreed with Astation (2026-11-13, #120 comment 6848326392)**): with no check
    installed, every request of the `host-work` principal is withdrawn
    (`withdrawn by the host`, fail closed). A refusal whose `rejected`
    write fails halts the journal (§I), and the request goes on the refusal
@@ -4753,7 +5223,7 @@ that answer. Item 8's request stays open.
    applies only to the `host-work` principal's own requests, and is seen
    only as the receipt's `rejected` state.
 
-   As built (**changed agreed meaning, needs Astation's agreement**: the
+   As built (**changed agreed meaning, agreed with Astation (2026-11-13, #120 comment 6848326392)**: the
    refusal list's own rules, §I.2):
    - **One entry per `request_id`.** The first entry stays, whoever
      submitted it. A withdrawal of an id already listed writes nothing and
@@ -4834,7 +5304,7 @@ that answer. Item 8's request stays open.
      - After a restart a pending intent is carried out again, delivering
        once more if that turn is still the session's current turn; a
        turn that has already ended makes it do nothing. **As built
-       (changed agreed meaning, needs Astation's agreement):** the host
+       (changed agreed meaning, agreed with Astation (2026-11-13, #120 comment 6848326392)):** the host
        knows that turn is still current only when the prompt's turn was
        journaled (item 6's `turn_started`) and the adopted worker's chat
        shows it running: then the attempt stays `executing`, rebound to
@@ -4882,8 +5352,7 @@ that answer. Item 8's request stays open.
    refusal list first, as §I.7 rules for every principal) is **Atem's
    choice, agreed with Astation (2026-11-11, #120 comment 6810116314)**.
 
-   **The reconciliation, as built (changed agreed meaning, needs
-   Astation's agreement):**
+   **The reconciliation, as built (changed agreed meaning, agreed with Astation (2026-11-13, #120 comment 6848326392)):**
    - **The turn a prompt started is journaled** (`turn_started`): ids
      only, the turn and the user message, written durably at the chat's
      acceptance (after the paste, while `executing`), for the `host-work`
@@ -5001,8 +5470,9 @@ that answer. Item 8's request stays open.
        unavailable`, nothing handed out (**changed to match the design's
        amendment for step 4, agreed with Astation 2026-11-13, #120 comment
        6848326392; this op's handling of it, a record written on request
-       and `busy` when that write fails, is Atem's reading, for
-       Astation**).
+       and `busy` when that write fails, is Atem's reading, agreed with
+       Astation (2026-11-20, #120 comment 7028723996, final readings item
+       11)**).
      - **The client** takes an answer only for a request it sent on that
        channel, from the channel's host (`atem_device_id`) at its trust
        generation. Anything else is a malformed host message (`unbound
@@ -5027,19 +5497,80 @@ that answer. Item 8's request stays open.
          `bad_enc_sig`).
        - A relay or a channel can't offer a key the host didn't vouch for
          in this generation.
-     - **Open (needs Astation's agreement before step 4):** how a manager
-       asks a host for a *new* key.
-       - **What needs it.** The agreed design relies on a new key for a
-         routine rotation (II.4.1), after `enc_key_reused`, and after a
-         suspected compromise (`retire_previous`, VI "Plain host keys";
-         VII.B test 32).
-       - **Today a host makes a key** only at pairing, at `atem pair
-         verify` (which voids the old one anyway) and at the first start
-         of a build that knows the key. This op returns the key the host
-         holds.
-       - **What it would take:** rotation within a trust generation needs
-         a request flag (for example `rotate: true`, made by a manager) or
-         a local command.
+     - **`host_enc_key_new`** (agreed with Astation on 2026-11-23, #120
+       comment 7089435308, on Atem's proposal in #120 comment
+       7086542274; **built behind the hook**): how a manager asks a host
+       for a *new* key, for a routine rotation (II.4.1), after
+       `enc_key_reused`, and after a suspected compromise
+       (`retire_previous`, VI "Plain host keys"; VII.B test 32).
+
+       ```json
+       {"type":"session","data":{"v":1,"op":"host_enc_key_new","id":"<UUID v4>","request_id":"<UUID v4>"}}
+       {"type":"session","data":{"v":1,"op":"host_enc_key","id":"<UUID v4>","re":"<the request's id>",
+         "request_id":"<the request's request_id>","state":"pending",
+         "host_id":"host-a","host_trust_gen":2,
+         "enc_key":{"alg":"x25519","pub":"<b64u, 32 bytes>"},"enc_sig":"<b64u, 64 bytes>"}}
+       ```
+
+       Both have exactly these fields, strict (`atem_client::session::r9::
+       {host_enc_key_new, HostEncKeyNew, HostEncKey}`: the answer is
+       `host_enc_key`'s with `request_id` and `state` both or neither,
+       `state` only `pending`; a get's answer has neither).
+       - **Who may ask**, as for `host_enc_key_get`: native members
+         holding `manage` at the host's head, checked on every request and
+         retry; the channel refuses services and browsers before decoding
+         (`Need::HostEncKey`).
+       - **A retry under the same `request_id` gets the same key**, before
+         or after an entry set it (the host records the last 64 requests it
+         answered, written with the key before the answer; a request past
+         them is a new one, which can get a different key: **Atem's
+         reading, agreed with Astation, #120 comment 7208696433**). `state:
+         "pending"` names a key handed out for a rotation, on a retry after
+         an entry set it too, so a retry after the promotion can still read
+         `pending` (**Atem's reading, agreed with Astation, #120 comment
+         7208696433**); whether the list holds it by now is for the
+         manager's own log to say (no other wire value).
+       - **One key no entry has set, per trust generation.** A new request
+         gets the host's current key while no entry has set it (**Atem's
+         reading, for Astation's confirmation**: a stale `host_enc_key_get`
+         answer then names the key the host will promote), else the pending
+         key, else a fresh one made pending; every answer echoes its own
+         request's `id` (`re`) and `request_id`. The key is kept with no
+         expiry until an entry sets it or its generation goes; never
+         replaced or minted in the background. While the list has committed
+         the entry setting the pending key and the host hasn't followed it
+         yet, a new request is `busy`, `host encryption key unavailable`
+         (**Atem's reading, agreed with Astation, #120 comment
+         7208696433**).
+       - **Before the answer**: a fresh key's `enc_kid` is neither in the
+         host's record nor among the keys the committed list set for it
+         since its `add_host`; the request (and a fresh key's id) is
+         appended to the record and synced; then a fresh key is written
+         pending into the key file, one atomic replace (a key already held
+         is synced). Any write that fails is `busy`, `host encryption key
+         unavailable`, nothing handed out.
+       - **The client** (`Attached::send_host_enc_key_new(request_id, …)`,
+         the bindings' `ClientConnection::send_host_enc_key_new`; the
+         generic `send` checks a hand-built one the same way) takes an
+         answer only for the request it echoes (both ids), from the
+         channel's host at its trust generation, never a get's answer for
+         it nor the other way round (`unbound host enc key`). Before asking
+         the owner, the manager verifies `enc_sig` and runs `check_change`
+         and `check_change_advisories` (`previous_key_window`: the host's
+         previous key isn't retired and was replaced by an entry signed
+         less than 24 h earlier, so this rotation cuts its window short; an
+         advisory with an explicit confirmation, never a refusal; in every
+         binding as `change_advisories`, which returns `check_change`'s
+         refusal with it).
+       - **What the host does with the entry** (the key file following the
+         committed list entry by entry, the stamp, the 24 h window on the
+         delegated clock, its elapsed ceiling (24 h of the boot-time counter
+         on the stamp's boot, a reboot ending it: Atem's follow-up to
+         Astation's review, #120 comment 7208696433) and what ends it
+         early, retirement and the record
+         of retired keys, the receiver's view following the committed list
+         only, mail in flight and results back under `retire_previous`):
+         host-work-v1 §11.5, "The routine rotation of a host's key".
        - Listed in R9.13 (item 8).
 
 **Errors and details (additions).** Receipt details: `withdrawn by the
@@ -5054,7 +5585,10 @@ is not advertised` (item 8, while unadvertised).
 **Tests and fixtures.**
 - **The shapes:** `fixtures/r9-vectors-delegated-wire.json`, valid and
   refused, for `host_enc_key_get`, `host_enc_key` (its binding verified
-  against log L) and receipts with and without provenance. The shared
+  against log L), `host_enc_key_new` and its pending answer (its binding
+  verified too), the exchanges of two managers and a retry getting one
+  pending key, each answer echoing its own request, and receipts with and
+  without provenance. The shared
   core's runner and the independent checker read it, and the binding
   packages ship it.
 - **The shared core's own tests:** `receipt_provenance.rs` (every
@@ -5079,6 +5613,24 @@ is not advertised` (item 8, while unadvertised).
   (`host_senders_hand_a_manager_the_host_encryption_key`: the real
   runtime makes the key at start, a manager gets it, a restart keeps
   it).
+- **`host_enc_key_new` and the rotation:** the shared core's
+  `session::r9` unit tests, `client_e2e.rs`'s `host_enc_key_new` module
+  (each answer echoing its own request, two managers and a retry one
+  key, unbound answers refused) and `membership_host_enc_key.rs`
+  (`previous_key_window`); the host's `host_enc_tests.rs` (`op`: a manager
+  and a retry and a second manager one pending key, others `forbidden`,
+  `busy` on a failed write, main's refusal with the hook off) and
+  `host_enc_rotation_tests.rs` (each crash point: after the record and
+  before `pending`, after `pending` and before the answer, after the
+  list's commit and before the promotion with and without its stamp,
+  mid-retirement; the window on `D`, the clock below the application, an
+  early second rotation, `retire_previous`, a voided generation, no
+  retired key coming back); the bridge's `host_key_tests.rs` (sleep and a
+  clock set back on the delegated clock, mail in flight opened or
+  refused through the mailbox); and `tests/host_senders_binary.rs` (two
+  real hosts: a routine rotation opens mail in flight to the old key, a
+  `retire_previous` one refuses it and the sender never re-seals it, new
+  mail uses the new key).
 - **Scenario fixtures for items 1 to 7:** `fixtures/r9-delegated-*.json`
   (`provenance`, `start-check-withdraws`, `withdrawal-refusal-list`,
   `host-interrupt`, `recovery-withdrawn`,

@@ -25,13 +25,19 @@
 //!   persists in one transaction before any HTTP, and adopts only once
 //!   that committed; it sends that state's `pending_reports()`, never the
 //!   transition's `made`.
+//! - **A replacement feed's snapshot.** `check_control_snapshot_consistency`
+//!   checks the snapshot of a feed a Station publishes after a rollback
+//!   against the records it retained (host-work-v1 §11.1, "Resets";
+//!   Astation #114, items 2 and 6): consistency only, never that a
+//!   history, a clock or an author's stops are complete.
 //!
 //! Errors: input a reader, a builder or the ledger refuses is
 //! `Invalid{code}` (the relay's `too_large`, `not_strict`, `wrong_message`,
 //! `unknown_field`, `malformed`; a record's parse codes; the ledger's
 //! `incomplete_link`, `not_the_link`, `other_account`, `other_station`,
-//! `not_the_record`, `record_id_reused`); a state that doesn't load is
-//! `Stored{code}`.
+//! `not_the_record`, `record_id_reused`, `unknown_revocation`); a state
+//! that doesn't load is `Stored{code}`.
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use atem_client::canonical::{Numbers, parse_strict};
@@ -39,19 +45,20 @@ use atem_client::control::{
     AckLedger, AckResult, ApplicationResult, CallRefused, ControlAck, ControlRecord, ControlSync,
     ControlSyncResult, EffectKind, EffectResult, EffectWhy, EntryRef, FeedEntry, FeedHead, Heads,
     LedgerAlert, LedgerTransition, LinkAssociation, MembershipFetch, MembershipFetchResult,
-    RefusalCode, RefusedCall, Report, ReportAnswer, ReportIntent, SyncMismatch, ToHost, ToStation,
+    RefusalCode, RefusedCall, Report, ReportAnswer, ReportIntent, SnapshotConsistency,
+    SnapshotInput, SyncMismatch, ToHost, ToStation, check_snapshot_consistency,
 };
 use serde_json::Value;
 
 use crate::control::{effect_kind, result_kind};
 use crate::encoding::{canonical, canonical_lossy, hash_of};
 use crate::error::{AtemError, Result};
-use crate::log::{object_json, objects_of};
+use crate::log::{MembershipLog, object_json, objects_of};
 use crate::types::{
-    ControlAckInfo, ControlEffectKind, ControlEffectResult, ControlResultKind, LedgerAlertInfo,
-    LinkAssociationInfo, LogHead, RelayAckResult, RelayFeedHead, RelayFeedRecord, RelayRefusalCode,
-    RelaySyncVerdict, RelayToHost, RelayToStation, ReportAnswerKind, ReportIntentInfo,
-    StationReport,
+    ControlAckInfo, ControlEffectKind, ControlEffectResult, ControlResultKind,
+    ControlSnapshotConsistency, ControlSnapshotMark, LedgerAlertInfo, LinkAssociationInfo, LogHead,
+    RelayAckResult, RelayFeedHead, RelayFeedRecord, RelayRefusalCode, RelaySyncVerdict,
+    RelayToHost, RelayToStation, ReportAnswerKind, ReportIntentInfo, StationReport,
 };
 
 fn refusal_code(code: RefusalCode) -> RelayRefusalCode {
@@ -535,10 +542,10 @@ pub fn report_answer(status: u16) -> ReportAnswerKind {
 /// (`revocation_applied` per host and integration, `revoked` per
 /// revocation) and the native-signed records still to re-sign.
 ///
-/// **A handle never changes.** `record`, `ack`, `tick`, `confirm`,
-/// `refuse`, `stop_reporting` and `resume_reporting` return an
-/// `AckTransition`; the handle they were called on stays as it was, so it
-/// is safe to share across threads.
+/// **A handle never changes.** `record`, `learn_revoked_at`, `ack`,
+/// `tick`, `confirm`, `refuse`, `stop_reporting` and `resume_reporting`
+/// return an `AckTransition`; the handle they were called on stays as it
+/// was, so it is safe to share across threads.
 ///
 /// **Persistence.** In one transaction, store `next.to_json()` (it holds
 /// every report not yet settled). Only once it committed, use `next`, then
@@ -678,16 +685,24 @@ impl AckLedgerHandle {
     /// parser reads it), before it serves it, at `now_ms`. For the
     /// Station's own `revoke` (signed with the integration's service key),
     /// the first of its principal starts the revocation: `revoked_at_ms` is
-    /// when the Portal revoked the integration (the deadline's start, but at
-    /// most an hour after the record's `issued_at`: the start kept is
-    /// `min(revoked_at_ms, issued_at + 1 hour)`) and `covered_hosts` the
-    /// hosts its grant covered. For any other record `revoked_at_ms` is
-    /// unused and `covered_hosts` are the hosts its re-sign alert waits
-    /// for. The same record again changes nothing.
+    /// when the Portal revoked the integration, an authenticated original
+    /// time (the deadline's start, but at most an hour after the record's
+    /// `issued_at`: the start kept is `min(revoked_at_ms, issued_at + 1
+    /// hour)`), or none when you have none: the start is then the record's
+    /// `issued_at` (late, never early; never pass `now`, 0 or a guess), and
+    /// `learn_revoked_at` lowers it later. Pass, in this order (Portal #41
+    /// 7235134223, agreed by Atem 7248626049): the integration's
+    /// `revokedAt`; when that is `null` (revoked before Portal migration
+    /// 004), the `at` of its first `integration_revoked` change; when you
+    /// have neither (for example, a late start that read only a cursor-0
+    /// snapshot), none.
+    /// `covered_hosts` are the hosts its grant covered. For any other
+    /// record `revoked_at_ms` is unused and `covered_hosts` are the hosts
+    /// its re-sign alert waits for. The same record again changes nothing.
     pub fn record(
         &self,
         record_json: String,
-        revoked_at_ms: u64,
+        revoked_at_ms: Option<u64>,
         covered_hosts: Vec<String>,
         now_ms: u64,
     ) -> Result<AckTransition> {
@@ -696,6 +711,34 @@ impl AckLedgerHandle {
             &record,
             revoked_at_ms,
             &covered_hosts,
+            now_ms,
+        )?))
+    }
+
+    /// An authenticated original revocation time of `principal`
+    /// (`service:<id>`) learned after its own revoke was recorded (the
+    /// integration's `revokedAt`, from a checkpoint or the feed), at
+    /// `now_ms`: it only lowers the start (`min(start, revoked_at_ms)`; an
+    /// equal or later time changes nothing; at the same `now_ms`, two learns
+    /// give the same state in either order); a date that ends the window
+    /// makes the final at once, after the per-host reports already made.
+    /// After the final it still lowers the stored start, but makes no report
+    /// and changes no report or the final: no report changes and none is
+    /// sent twice. The reports and their ids don't change. `Invalid{code}`:
+    /// `malformed` for a value above 2^53 − 1, `unknown_revocation` for a
+    /// principal with no own revoke recorded: keep the date, and pass it to
+    /// `record`, or learn it again once the own revoke is committed (another
+    /// replica may have just recorded it, as with any lost
+    /// compare-and-swap).
+    pub fn learn_revoked_at(
+        &self,
+        principal: String,
+        revoked_at_ms: u64,
+        now_ms: u64,
+    ) -> Result<AckTransition> {
+        Ok(transition(self.ledger.learn_revoked_at(
+            &principal,
+            revoked_at_ms,
             now_ms,
         )?))
     }
@@ -722,7 +765,8 @@ impl AckLedgerHandle {
     }
 
     /// The Station's timer at `now_ms`: a revocation whose deadline (24 h
-    /// after its start, `record`'s clamped `revoked_at_ms`) passed gets its
+    /// after its start: `record`'s clamped `revoked_at_ms`, or the own
+    /// revoke's `issued_at`, lowered by `learn_revoked_at`) passed gets its
     /// `revoked` report.
     pub fn tick(&self, now_ms: u64) -> AckTransition {
         transition(self.ledger.tick(now_ms))
@@ -812,4 +856,135 @@ impl AckLedgerHandle {
     pub fn stopped_client_id(&self) -> Option<String> {
         self.ledger.stopped_client_id().map(str::to_owned)
     }
+}
+
+// ------------------------------------------- the replacement feed's snapshot
+
+/// Checks the snapshot of a replacement feed (a new `feed_id` a Station
+/// publishes after a rollback) for **consistency** with the records the
+/// restored Station retained (`atem_client::control::check_snapshot_consistency`;
+/// host-work-v1 §11.1, "Resets"; Astation #114, items 2 and 6). It never
+/// says that the retained records are the whole history, that a mark
+/// bounds every time the old deployment signed or reserved, or that every
+/// author's stops reached the Station: those stay the Station's and the
+/// owner's to establish.
+///
+/// `log` is the device list at the verifying head (never frozen);
+/// `origin` the Station's exact origin (`normalize_relay`'s form);
+/// `candidate_feed_id` the replacement feed's (a UUID v4);
+/// `retained_json` the retained records in their feed's order and
+/// `snapshot_json` the snapshot's in publication order (each record's
+/// JSON, as the control parser reads it); `marks` each service
+/// principal's mark, once each; `covered` the principals the snapshot
+/// covers (`service:<id>`), once each; `provisioned` the services you
+/// provisioned at `origin` and haven't handed over (`service:<id>`, once
+/// each; may be empty, then nothing is checked against it).
+///
+/// Checked first over the retained records: `invalid_retained` for one
+/// that isn't valid at the head, but a removed manager's stop (`reason` the
+/// verifier's code, `index` its position in `retained_json`): verify them
+/// at a head that includes them, or drop what doesn't verify from what you
+/// pass as retained; it is never a request to re-sign. Then record by
+/// record in publication order, then over the whole snapshot, the first
+/// failure answered: `invalid_record` (not valid at the head; a removed
+/// manager's original is `removed_manager`: a current manager signs it
+/// again), `wrong_origin`, `not_signed_anew` (a cover, hold or release
+/// whose signed object is a retained record's: those are always signed
+/// anew), `not_candidate_feed` (a record signed anew with the service's
+/// own key names the candidate feed), `cover_not_first` (a covered
+/// principal's cover comes first, a hold or release after it),
+/// `uncovered_cover`, `not_above_mark` (signed anew with the service's own
+/// key, issued at or below its principal's mark or with none); then a
+/// covered principal with no cover (`cover_not_first`); then
+/// `coverage_dropped` for a provisioned service (in sorted order) that is
+/// neither covered, nor revoked by a `revoke` of it the snapshot carries,
+/// nor removed from the device list at the head (a Portal-only revoke, an
+/// expiry, an absent key or a missing reservation never clears coverage;
+/// agreed with Astation, Astation #114 comments 7208700195 and
+/// 7209301522; its place in the order Atem's choice; and Atem's reading,
+/// for Astation's agreement: a provisioned service the list doesn't hold
+/// at the head is neither covered nor removed, so it fails closed: leave a
+/// service out of `provisioned` until its `service_add` is in the list);
+/// then each effect of each retained `revoke` or `interrupt_running` that
+/// the snapshot alone doesn't keep on a fresh state (a revocation, or an
+/// interrupt due because its principal is revoked, in force; an interrupt
+/// not yet due, of a principal nothing revokes, an `interrupt_running` of
+/// that principal in the snapshot, which a new host holds pending as a
+/// host that read the old feed does): `stop_lost` when that retained stop
+/// is valid at the head,
+/// `stop_not_resigned` (`reason` `removed_manager`) when a removed manager
+/// signed it, a genuine stop a current manager signs again (I.5.4). It is
+/// effect-only: whether a snapshot stop is a conforming copy of a removed
+/// or demoted manager's original is `check_resigned_copy`'s, stricter.
+/// Holds and releases aren't compared: the Portal's current state
+/// decides them. A snapshot `revoke` or `interrupt_running` whose signed
+/// object (body and signature) is a retained record's is that stop
+/// carried as it is, whoever signed it (a current manager or the service's
+/// own key): it needs neither the candidate feed nor the mark, but is
+/// still valid at the head and of your origin.
+///
+/// Errors: a record its parse refuses is `Invalid{code}` (its parse code);
+/// any other input outside its grammar (an origin not in its exact form, a
+/// candidate feed that isn't a UUID v4, a mark, covered or provisioned
+/// principal that isn't `service:<id>`, a principal marked, covered or
+/// provisioned twice, a mark above 2^53 − 1, a frozen list) is
+/// `Invalid{malformed}`.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+#[allow(clippy::too_many_arguments)]
+pub fn check_control_snapshot_consistency(
+    log: Arc<MembershipLog>,
+    origin: String,
+    candidate_feed_id: String,
+    retained_json: Vec<String>,
+    snapshot_json: Vec<String>,
+    marks: Vec<ControlSnapshotMark>,
+    covered: Vec<String>,
+    provisioned: Vec<String>,
+) -> Result<ControlSnapshotConsistency> {
+    let records = |jsons: &[String]| -> Result<Vec<ControlRecord>> {
+        jsons
+            .iter()
+            .map(|json| Ok(ControlRecord::parse(json.as_bytes())?))
+            .collect()
+    };
+    let (retained, snapshot) = (records(&retained_json)?, records(&snapshot_json)?);
+    let mut by_principal = BTreeMap::new();
+    for mark in marks {
+        if by_principal.insert(mark.principal, mark.mark_ms).is_some() {
+            return Err(AtemError::malformed("a principal marked twice"));
+        }
+    }
+    let count = covered.len();
+    let covered: BTreeSet<String> = covered.into_iter().collect();
+    if covered.len() != count {
+        return Err(AtemError::malformed("a principal covered twice"));
+    }
+    let count = provisioned.len();
+    let provisioned: BTreeSet<String> = provisioned.into_iter().collect();
+    if provisioned.len() != count {
+        return Err(AtemError::malformed("a principal provisioned twice"));
+    }
+    let list = log.lock();
+    let answer = check_snapshot_consistency(&SnapshotInput {
+        list: &list,
+        origin: &origin,
+        candidate_feed_id: &candidate_feed_id,
+        retained: &retained,
+        snapshot: &snapshot,
+        marks: &by_principal,
+        covered: &covered,
+        provisioned: &provisioned,
+    })?;
+    Ok(match answer {
+        SnapshotConsistency::Consistent => ControlSnapshotConsistency::Consistent,
+        SnapshotConsistency::Inconsistent(i) => ControlSnapshotConsistency::Inconsistent {
+            index: i.index as u64,
+            code: i.code.code().into(),
+            principal: i.principal,
+            record_id: i.record_id,
+            reason: i.reason,
+            effect: i.effect.map(|e| e.code().into()),
+            revoke_seq: i.revoke_seq,
+        },
+    })
 }

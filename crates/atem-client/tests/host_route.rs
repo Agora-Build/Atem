@@ -211,7 +211,7 @@ fn every_refusal_code_is_a_reply_code_and_replies_round_trip() {
 }
 
 /// The proxy kind (the delegated host-work design I.5.8 through Astation's
-/// `:8080`; proposed, for Astation's agreement) is domain separated from the
+/// `:8080`; agreed with Astation 2026-11-16, #174) is domain separated from the
 /// relay's: its own body `type` (`atem-host-route-proxy`) and signing label
 /// (`atem-host-route-proxy-v1`) over the same fields. A proof a host gives
 /// on a local link verifies only as a proxy proof: the relay's verifier
@@ -297,4 +297,152 @@ fn a_proxy_proof_is_its_own_kind_and_never_a_relay_route() {
         verify(RouteKind::Proxy, &relabel(&relay, "atem-host-route-proxy")),
         Err(HostRouteRefusal::BadSignature)
     );
+}
+
+/// `service_suspended` (the delegated host-work design III.5; its `text`
+/// and the disclosure order are Atem's proposal, #120 7207832274, agreed
+/// with Astation, #120 7212501350 and 7213560895): a Station's refusal of a
+/// proof that verified, not a verifier code. It carries a required `text`
+/// (1 to 256 bytes of UTF-8, no Cc, Cf, Zl or Zp), and a verifier code
+/// carries none.
+#[test]
+fn a_service_suspended_refusal_carries_its_text_and_is_no_verifier_code() {
+    use atem_client::host_route::{
+        MAX_SERVICE_TEXT_BYTES, REFUSAL_CODES, RelayReply, SERVICE_SUSPENDED,
+        STATION_REFUSAL_CODES, service_text_ok,
+    };
+    let text = "service suspended: account disabled at Agora.Build";
+    let reply = RelayReply::suspended(text).unwrap();
+    assert_eq!(
+        reply,
+        RelayReply::Suspended {
+            text: text.to_owned()
+        }
+    );
+    assert_eq!(
+        reply.to_json(),
+        json!({"type": "relay", "op": "host_route_refused", "v": 1,
+               "code": "service_suspended", "text": text})
+    );
+    let wire = reply.to_json().to_string();
+    assert_eq!(RelayReply::parse(wire.as_bytes()), Some(Ok(reply)));
+    // A Station's code, never the verifier's.
+    assert_eq!(STATION_REFUSAL_CODES, [SERVICE_SUSPENDED]);
+    assert!(!REFUSAL_CODES.contains(&SERVICE_SUSPENDED));
+
+    // The text's grammar: bytes, not characters.
+    assert_eq!(MAX_SERVICE_TEXT_BYTES, 256);
+    assert!(service_text_ok("x"));
+    assert!(service_text_ok(&"a".repeat(256)));
+    assert!(!service_text_ok(&"a".repeat(257)));
+    assert!(service_text_ok(&"é".repeat(128)));
+    assert!(!service_text_ok(&format!("{}a", "é".repeat(128))));
+    assert!(service_text_ok("服务已暂停: 账户已停用"));
+    for bad in [
+        "",
+        "a\u{1b}[31mred",
+        "a\u{0}b",
+        "line\nbreak",
+        "a\tb",
+        "a\u{7f}b",
+        "a\u{85}b",
+        "a\u{202e}b",
+        "a\u{200b}b",
+        "\u{feff}a",
+        "a\u{2028}b",
+        "a\u{2029}b",
+    ] {
+        assert!(!service_text_ok(bad), "{bad:?}");
+        assert!(RelayReply::suspended(bad).is_err(), "{bad:?}");
+    }
+
+    // Read strictly: per code, exactly its fields.
+    let refused =
+        |fields: &str| format!(r#"{{"type":"relay","op":"host_route_refused","v":1,{fields}}}"#);
+    for bad in [
+        refused(r#""code":"service_suspended""#),
+        refused(r#""code":"service_suspended","text":"""#),
+        refused(&format!(
+            r#""code":"service_suspended","text":"{}""#,
+            "a".repeat(257)
+        )),
+        refused(r#""code":"service_suspended","text":"a\u001bb""#),
+        refused(&format!(
+            r#""code":"service_suspended","text":"a{}b""#,
+            '\u{202e}'
+        )),
+        refused(&format!(
+            r#""code":"service_suspended","text":"a{}b""#,
+            '\u{2028}'
+        )),
+        refused(r#""code":"service_suspended","text":7"#),
+        refused(r#""code":"stale_log","text":"service suspended""#),
+        refused(r#""code":"service_suspended","text":"t","extra":1"#),
+        refused(r#""code":"service_suspended","text":"t","text":"u""#),
+    ] {
+        let parsed = RelayReply::parse(bad.as_bytes());
+        assert!(
+            matches!(parsed, Some(Err(ref e)) if e.code() == "malformed"),
+            "{bad}: {parsed:?}"
+        );
+    }
+}
+
+/// A Station's text must be nonblank (Astation's item 3, #120 7213560895):
+/// a text of nothing but White_Space (Unicode 18.0.0, the framing module's
+/// table) is refused as an empty one is, by both readers and both builders
+/// (the route refusal and the open-link notice). The new refusal is the
+/// all-Zs case: the other White_Space characters are Cc, Zl or Zp, already
+/// refused. Whitespace around a visible character stays valid, as sent.
+#[test]
+fn a_blank_service_text_is_refused_by_every_reader_and_builder() {
+    use atem_client::host_route::{RelayReply, service_text_ok};
+    use atem_client::station_notice::ServiceSuspended;
+    let blank = [
+        "\u{20}".to_owned(),
+        "\u{3000}".to_owned(),
+        "\u{a0}".to_owned(),
+        "\u{1680}".to_owned(),
+        "\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}"
+            .to_owned(),
+        "\u{202f}\u{205f}".to_owned(),
+        "\u{20}\u{a0}\u{1680}\u{2005}\u{3000}".to_owned(),
+        "\u{a0}".repeat(128),
+    ];
+    assert_eq!(blank[7].len(), 256);
+    for text in &blank {
+        assert!(!service_text_ok(text), "{text:?}");
+        assert!(RelayReply::suspended(text).is_err(), "{text:?}");
+        assert!(ServiceSuspended::new(text).is_err(), "{text:?}");
+        let reply = json!({"type": "relay", "op": "host_route_refused", "v": 1,
+            "code": "service_suspended", "text": text})
+        .to_string();
+        let parsed = RelayReply::parse(reply.as_bytes());
+        assert!(
+            matches!(parsed, Some(Err(ref e)) if e.code() == "malformed"),
+            "{text:?}: {parsed:?}"
+        );
+        let notice =
+            json!({"type": "relay", "op": "service_suspended", "v": 1, "text": text}).to_string();
+        assert_eq!(
+            ServiceSuspended::parse(notice.as_bytes()).map_err(|e| e.code()),
+            Err("malformed"),
+            "{text:?}"
+        );
+    }
+    for text in [
+        "x",
+        "\u{3000} x \u{a0}",
+        "  service suspended: account disabled at Agora.Build  ",
+        "\u{a0}.",
+    ] {
+        assert!(service_text_ok(text), "{text:?}");
+        let reply = RelayReply::suspended(text).unwrap();
+        let wire = reply.to_json().to_string();
+        assert_eq!(RelayReply::parse(wire.as_bytes()), Some(Ok(reply)));
+        let notice = ServiceSuspended::new(text).unwrap();
+        assert_eq!(notice.text(), text, "kept as sent");
+        let wire = notice.to_json().to_string();
+        assert_eq!(ServiceSuspended::parse(wire.as_bytes()), Ok(notice));
+    }
 }

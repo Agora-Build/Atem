@@ -25,7 +25,7 @@ pub enum SignLabel {
     /// `atem-host-route` bodies (§R9.7b).
     HostRoute,
     /// `atem-host-route-proxy` bodies (§R9.7b, a Station's challenge through
-    /// Astation's `:8080` proxy; proposed, for Astation's agreement): the
+    /// Astation's `:8080` proxy; agreed with Astation 2026-11-16, #174): the
     /// host route proof's fields under their own domain, so a proof given
     /// on a local link is never a relay route.
     HostRouteProxy,
@@ -42,6 +42,24 @@ pub enum SignLabel {
     /// `atem-result` bodies (II.4.4): the status or result the host that ran
     /// the work sends back, signed by its `host_key`.
     Result,
+    /// `atem-verifier-report` bodies (`member_report`; session-v1 R9.2 "How
+    /// a verifier reports itself", agreed for implementation on Astation
+    /// #101): a native member's or a service's signed report of the
+    /// verifier its loaded core runs, for a minter's challenge.
+    VerifierReport,
+    /// `atem-signer-report` bodies (`member_report::signer`; host-work-v1
+    /// §11.1 "The signer report", agreed with Astation, #114 comment
+    /// 7089435073): a native manager's signed report of its control-record
+    /// signing journal, for a Station's recovery from a rollback. Version
+    /// 2 (its process roster, Astation #114 comment 7208700195): the only
+    /// body with `v: 2`, under `atem-signer-report-v2`; v1 is refused.
+    SignerReport,
+    /// `atem-station-binding` bodies (`station_binding`; delegated
+    /// host-work design III.5 (b) "Creating it", Atem's answer on #120
+    /// comment 7207827118): a native manager's signed proof that binds,
+    /// transfers or unbinds an R9 account's Agora.Build owner at a
+    /// Station. The body is the Station's challenge, exactly.
+    StationBinding,
 }
 
 impl SignLabel {
@@ -60,6 +78,27 @@ impl SignLabel {
             SignLabel::HostWorkControl => "atem-host-work-control-v1",
             SignLabel::Envelope => "atem-envelope-v1",
             SignLabel::Result => "atem-result-v1",
+            SignLabel::VerifierReport => "atem-verifier-report-v1",
+            SignLabel::SignerReport => "atem-signer-report-v2",
+            SignLabel::StationBinding => "atem-station-binding-v1",
+        }
+    }
+
+    /// The `v` a body of this label carries: 1, but a signer report's 2 (its
+    /// process roster; the v1 report is refused, no compatibility path).
+    pub const fn body_version(self) -> u64 {
+        match self {
+            SignLabel::SignerReport => 2,
+            _ => 1,
+        }
+    }
+
+    /// What a body of this label at another `v` is refused with: its
+    /// [`body_version`](Self::body_version), in words.
+    pub const fn version_refusal(self) -> &'static str {
+        match self.body_version() {
+            2 => "v must be 2",
+            _ => "v must be 1",
         }
     }
 
@@ -76,6 +115,9 @@ impl SignLabel {
             "atem-host-work-control" => Some(SignLabel::HostWorkControl),
             "atem-envelope" => Some(SignLabel::Envelope),
             "atem-result" => Some(SignLabel::Result),
+            "atem-verifier-report" => Some(SignLabel::VerifierReport),
+            "atem-signer-report" => Some(SignLabel::SignerReport),
+            "atem-station-binding" => Some(SignLabel::StationBinding),
             _ => None,
         }
     }
@@ -143,6 +185,17 @@ pub const RECOVERY_SIGN: &str = "atem-recovery-sign-v1";
 pub const SAFETY_CODE: &str = "atem-safety-code-v2";
 /// A Station's report ids to the Portal (`control::ledger`).
 pub const STATION_REPORT_ID: &str = "atem-station-report-id-v1";
+/// The `mailbox_id`s the reference mailbox mints from its seed
+/// (`host_mail::reference`).
+pub const REFERENCE_MAILBOX_ID: &str = "atem-reference-mailbox-id-v1";
+/// A signer report's `journal.records_hash`: SHA-256 over this label and
+/// the sorted SHA-256 of each record body (`member_report::signer`).
+pub const SIGNER_REPORT_RECORDS: &str = "atem-signer-report-records-v1";
+/// A signer report's `journal.drafts_hash`, the same over its drafts.
+pub const SIGNER_REPORT_DRAFTS: &str = "atem-signer-report-drafts-v1";
+/// A signer report's `journal.processes_hash`: SHA-256 over this label and
+/// the attached process generations (16 raw bytes each), sorted by bytes.
+pub const SIGNER_REPORT_PROCESSES: &str = "atem-signer-report-processes-v1";
 
 #[cfg(test)]
 mod tests {
@@ -150,7 +203,7 @@ mod tests {
 
     /// Every label, in one list. The match fails to compile until a new
     /// label is listed here too, so the distinctness test covers it.
-    const LABELS: [SignLabel; 13] = [
+    const LABELS: [SignLabel; 16] = [
         SignLabel::MembershipEntry,
         SignLabel::RecoveryCosign,
         SignLabel::BrowserGrant,
@@ -164,6 +217,9 @@ mod tests {
         SignLabel::Envelope,
         SignLabel::Result,
         SignLabel::HostRouteProxy,
+        SignLabel::VerifierReport,
+        SignLabel::SignerReport,
+        SignLabel::StationBinding,
     ];
 
     const fn listed(label: SignLabel) -> usize {
@@ -181,6 +237,9 @@ mod tests {
             SignLabel::Envelope => 10,
             SignLabel::Result => 11,
             SignLabel::HostRouteProxy => 12,
+            SignLabel::VerifierReport => 13,
+            SignLabel::SignerReport => 14,
+            SignLabel::StationBinding => 15,
         }
     }
 
@@ -223,6 +282,65 @@ mod tests {
         assert_eq!(RESULT_SEAL, "atem-result-seal-v1");
     }
 
+    /// A member's signed verifier report (Astation #101): its own body
+    /// type and label, distinct from every route, channel, control and
+    /// membership label (`every_domain_string_is_distinct`).
+    #[test]
+    fn the_verifier_report_has_its_own_label() {
+        assert_eq!(
+            SignLabel::of_body_type("atem-verifier-report"),
+            Some(SignLabel::VerifierReport)
+        );
+        assert_eq!(
+            SignLabel::VerifierReport.as_str(),
+            "atem-verifier-report-v1"
+        );
+    }
+
+    /// A native manager's signed report of its signing journal (Astation
+    /// #114 item 4): its own body type and label, version 2 (its process
+    /// roster, #114 comment 7208700195), and its three set-hash domains,
+    /// distinct from every other domain string
+    /// (`every_domain_string_is_distinct`). The set-hash labels keep `-v1`:
+    /// only the report's own label moved.
+    #[test]
+    fn the_signer_report_has_its_own_label() {
+        assert_eq!(
+            SignLabel::of_body_type("atem-signer-report"),
+            Some(SignLabel::SignerReport)
+        );
+        assert_eq!(SignLabel::SignerReport.as_str(), "atem-signer-report-v2");
+        assert_eq!(SignLabel::SignerReport.body_version(), 2);
+        assert_eq!(SIGNER_REPORT_RECORDS, "atem-signer-report-records-v1");
+        assert_eq!(SIGNER_REPORT_DRAFTS, "atem-signer-report-drafts-v1");
+        assert_eq!(SIGNER_REPORT_PROCESSES, "atem-signer-report-processes-v1");
+        // Every other body is still v1.
+        for label in LABELS {
+            if label != SignLabel::SignerReport {
+                assert_eq!(label.body_version(), 1, "{label:?}");
+            }
+        }
+    }
+
+    /// A native manager's Station binding proof (delegated host-work III.5
+    /// (b)): its own body type and label, distinct from every report,
+    /// route, channel, control and membership label
+    /// (`every_domain_string_is_distinct`).
+    #[test]
+    fn the_station_binding_has_its_own_label() {
+        assert_eq!(
+            SignLabel::of_body_type("atem-station-binding"),
+            Some(SignLabel::StationBinding)
+        );
+        assert_eq!(
+            SignLabel::StationBinding.as_str(),
+            "atem-station-binding-v1"
+        );
+        // Neither the label nor a near spelling is another body's type.
+        assert_eq!(SignLabel::of_body_type("atem-station-binding-v1"), None);
+        assert_eq!(SignLabel::of_body_type("atem-station-binding-2"), None);
+    }
+
     #[test]
     fn every_domain_string_is_distinct() {
         let signing = LABELS.map(SignLabel::as_str);
@@ -248,6 +366,12 @@ mod tests {
             RECOVERY_SIGN,
             SAFETY_CODE,
             STATION_REPORT_ID,
+            REFERENCE_MAILBOX_ID,
+            SIGNER_REPORT_RECORDS,
+            SIGNER_REPORT_DRAFTS,
+            SIGNER_REPORT_PROCESSES,
+            // The signer report's retired v1 label: never reused.
+            "atem-signer-report-v1",
         ];
         let mut all: Vec<&str> = signing.iter().chain(others.iter()).copied().collect();
         let n = all.len();

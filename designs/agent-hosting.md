@@ -42,7 +42,7 @@ no shell command a client sends.
 Hosting needs:
 
 - A verified pairing with a pinned device list (r9). The host-work features
-  exist only in r9's `welcome`; an r8 host has none.
+  exist only in r9's `welcome`; a host without a pinned list serves no remote client.
 - `atem runtime` running, with `enabled = true` in `runtime.toml` and no
   configuration or database error.
 - The selected CLI installed and set up on this machine.
@@ -124,8 +124,9 @@ forms existed. Labels never authorize:
 `labels = ["project:astation"]` addresses agents, `principals =
 ["project:astation"]` consents to the signed project's hosts; `atem runtime
 check` prints them on separate lines and says so for a route that names one.
-Nothing sends as a host sender yet: the mailbox that would carry its work is
-planned.
+Behind the same hook, host senders' work travels through each receiving
+host's mailbox on the Station, sealed end to end (host-work-v1 §11.5; a dev
+host sets it up as section 14 says, "Host senders on a dev host").
 
 **Environment.** A remote request never carries paths, commands, arguments or
 environment values. The agent gets `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL`,
@@ -266,7 +267,7 @@ owner's local consent in `runtime.toml`.
   `busy` while that state is unchecked (damaged, not yet read for this
   host identity, or the receipt database faulted until `atem runtime
   restart`), and a revoked service's `hello` is refused `unauthorized`,
-  `revoked` (**Atem's readings, for Astation's agreement**; host-work-v1
+  `revoked` (**Atem's readings, agreed with Astation (2026-11-14, #120 comment 6885269470)**; host-work-v1
   §11.1, session-v1 R9.11).
 - Memory or vault access gives no execution right. Vault `writer_id` and relay
   room names are labels, not authority.
@@ -283,13 +284,12 @@ owner's local consent in `runtime.toml`.
   `local`), Memory, skills and the vault. Atem doesn't track who prompted an
   agent, so listing a principal, or granting it `control`, lets it act as you
   through your agents. The agent's own tool approvals still apply to each
-  command (agent collaboration, section 6). This holds for r9 hosts. A host
-  verified by an earlier build that never pinned a device list still serves
-  r8 sessions to the paired Astation over its Astation link, which is neither
-  end to end nor authenticated at Atem's end (Atem takes Astation's word for
-  being authenticated), so whoever ends that socket can act as the paired
-  Astation there; agent collaboration refuses to run on such a host until
-  `atem pair verify` pins a list. Atem's own lines in a rendered prompt are
+  command (agent collaboration, section 6). This holds on every host: since
+  v0.9.0 (#128) a host without a pinned device list serves no remote client
+  (earlier builds served r8 sessions to the paired Astation over a link that
+  is neither end to end nor authenticated at Atem's end), and agent
+  collaboration refuses to run there until `atem pair verify` pins a list.
+  Atem's own lines in a rendered prompt are
   framed (a tag per prompt, counted blocks, look-alikes of its marker escaped;
   the delegated host-work design, III.2, and host-work v1 §4 "Rendering"), so
   sender text can't imitate them; a principal with `control` can still write
@@ -558,8 +558,7 @@ unresolved unknown outcome drops its payloads a day after its deadline and
 keeps its alert. A new host identity's database starts with an empty control
 state and reads its Station's feed from position 0; until that read reaches
 the head the Station announced, and while a stored control state doesn't
-read, every service is `busy` (section 4; **Atem's reading, for Astation's
-agreement**).
+read, every service is `busy` (section 4; **Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**).
 
 ## 10. Limits
 
@@ -610,27 +609,34 @@ release build):
 
 - **Not implemented:** automatic launch when remote work arrives. A coordinator
   can launch, wait for readiness, then enqueue. Local collaboration supports
-  `launch = "on_message"` on an explicitly approved route.
+  `launch = "on_message"` on an explicitly approved route, and so, behind the
+  debug-only hook, does a host sender's message that asks for it
+  (host-work-v1 §11.5, "A `select`'s `launch`").
 - **Not implemented:** durable delivery through the Station: atomic
   write-and-notify with memory or vault, an outbox, replay with cursors across
   replicas, and delivery to an offline host. Today a sender must reach the host
   while it is online.
 - **Not implemented:** work from an offline sender. Dispatch uses the sender's
   live channel, so its tasks wait until it reconnects. There is no origin proof
-  that would let the Station replay an envelope. Cross-instance sending is
-  planned in [delegated-host-work.md](delegated-host-work.md). Behind the
-  debug-only hook, a delegated sender's accepted task runs while the sender
-  is offline (section 7); it still has to reach the host to send it.
+  that would let the Station replay an envelope. Behind the debug-only hook, a
+  delegated sender's accepted task runs while the sender is offline (section
+  7); it still has to reach the host to send it. Cross-instance sending, as
+  host senders whose sealed envelopes wait in the receiving host's mailbox,
+  is built only behind that hook
+  ([delegated-host-work.md](delegated-host-work.md), Part II).
 - **Not implemented:** remote selector routing and context subscriptions.
   Remote senders resolve recipients (host, route, session, process) themselves.
-  Local collaboration expands selectors once and persists that resolution.
+  Local collaboration expands selectors once and persists that resolution, and
+  so, behind the debug-only hook, does a host sender's receiving host.
 - **Not implemented:** cross-instance result routing and workflow limits.
   A remote sender reads an agent's reply with `reply_query` (feature
   `host.reply`) and completes the task with `work_complete`; progress goes back
   through `work_query`/`message_query`. Local collaboration has durable workflow
   limits counted in messages and one correlated reply per task for every
   sender, delivered into a local sender's agent only with origin-route
-  consent.
+  consent. Behind the debug-only hook, a host sender's results come back
+  through the mailbox and are delivered the same way, and its workflow's
+  limits count across hosts (host-work-v1 §11.5).
 - **Not implemented:** progress push. Launch and task status are query-only.
 - **Not implemented:** resolving an `outcome_unknown` task by hand. It holds
   its session's queue until it expires at its deadline ("expired with its
@@ -668,9 +674,10 @@ fences launches not yet started; a halted session journal holds local tasks
 the same way until that restart; `[collab] send = false` only refuses new
 sends. A session is launched only for `atem message send --launch` on a route
 with `launch = "on_message"`, and only for a Claude Code profile.
-**Not implemented:** cross-instance transport, the shared Station directory
-and mailbox, and the stages 2-3 permission agreements
-([delegated-host-work.md](delegated-host-work.md)).
+Cross-instance sending, as host senders through the Station mailbox, is
+built only behind the debug-only hook ([delegated-host-work.md](delegated-host-work.md),
+Part II; section 14, "Host senders on a dev host"). **Not implemented:** the
+shared directory, and anything of it in a release build.
 
 ### OS service and boot startup (not implemented)
 
@@ -721,6 +728,19 @@ real Station and Astation are not exercised: that is the joint check.
 
 ```bash
 cargo test --test delegated_binary --test control_feed_binary -- --test-threads=1
+```
+
+Host senders run the same way, with `host.senders` in the hook:
+`tests/host_mail_binary.rs` covers one real receiving host's mailbox and
+admission against the fake Station's mailbox (the sending host played by the
+test), `tests/host_senders_binary.rs` two real hosts end to end (sends,
+replies delivered as data, cancel, complete, launch on message, lost
+answers, a kill, a revoke, the limits, hook off). The delegated design's
+VII.B, "Covered by Atem's tests (fake Station)", maps them onto its joint
+tests.
+
+```bash
+cargo test --test host_mail_binary --test host_senders_binary -- --test-threads=1
 ```
 
 ## 14. Delegated work on a dev host (debug builds only)
@@ -792,7 +812,8 @@ its environment holds.
      moves the host's records aside and starts a fresh store for the new
      identity. The live link is never carried over to the new identity
      (host-work-v1 §11.4, "An identity change", Atem's reading of
-     Astation's item 15 on #120): once the verification's operation ends,
+     Astation's item 15 on #120, agreed with Astation for a re-verify on
+     the live link, 2026-11-15, #120 comment 6889906767): once the verification's operation ends,
      the runtime drops its Astation link and reconnects (`runtime.log`:
      `this host's identity changed on its Astation link; reconnecting …`),
      so the new link is authenticated, and proves its route, under the new
@@ -820,10 +841,100 @@ its environment holds.
        - the same over Astation's `:8080`;
        - the relay's handling of a host connection's route binding once
          the device list grows with the host's new `add_host`, hook or
-         no hook. Atem's reading of a local relay checkout, which may not
-         be what is deployed: the relay checks the binding again at each
-         delivery and closes a host connection whose proof no longer
-         verifies (`host route changed`). If Astation publishes the new
-         `add_host` before it delivers `deviceVerified`, that close could
-         come during the ceremony and fail it. Check which behaviour the
-         deployed relay has, and the order of the two.
+         no hook. Astation confirmed what is deployed (#120 comment
+         6889906767): the dev Station checks a route proof again at each
+         delivery and closes a bound socket whose proof no longer verifies
+         (`host route changed`), and the native app appends the new
+         `add_host` durably before it sends `deviceVerified`, so the old
+         proved socket can close before the certificate is delivered. That
+         ceremony-ordering risk is Astation's, tracked in Astation #80.
+
+### Host senders on a dev host
+
+For the joint check of host senders (the delegated host-work design's
+VII.B, after VII.A): agents on two dev hosts of the same account sending
+each other work through the Station mailbox (the design's Part II;
+host-work-v1 §11.5). Each host is set up as above, plus:
+
+1. **The hook** in each host's `env.sh`:
+   `ATEM_TEST_HOST_FEATURES=host.delegated,host.senders` (add `host.alerts`
+   for the alerts' checks; `host.senders` without `host.delegated` is
+   ignored). The runtime's start line then ends `host.senders on`, and its
+   `welcome` lists `host.senders` while hosting is on. At its start a
+   pinned host that holds no host encryption key for its trust generation
+   makes one (`pairing/host_enc_key`, its id recorded in
+   `pairing/host_enc_generated`). Run `atem runtime check` with the same
+   variable in its environment (source `env.sh` first): without it a debug
+   build reads `runtime.toml` as a release build does, and a route that
+   names a host-sender principal doesn't load.
+2. **`runtime.toml`.** A route takes work from other hosts only when its
+   `principals` consent: `project:<name>` (every host of that signed
+   project) or `host:<host_id>` (that host; a host's `host_id` is its
+   `atem_id`), beside its other principals (section 2). To send, `[collab]
+   send = true` and a route for the sending agents that lists `local`; with
+   `results = true` on that route, replies come back into the session that
+   sent. Labels only address: a `project:` selector reaches the agents of
+   routes or instances labelled `project:<name>`, and an `atem:<atem_id>`
+   selector every agent of that host. For example, on both hosts (each
+   sends and receives), with the profiles of section 2:
+
+   ```toml
+   [collab]
+   send = true
+
+   [[routes]]
+   id = "backend"
+   revision = 1
+   profile_id = "backend"
+   principals = ["local", "project:build"]  # local agents, and the hosts of the signed project "build"
+   results = true                           # replies to what this route's agents sent come back to them
+
+   [[routes]]
+   id = "launcher"
+   revision = 1
+   profile_id = "launched"
+   principals = ["project:build"]
+   launch = "on_message"                    # `--launch` with `atem:<this host>/launcher` starts its agent
+   ```
+3. **The device list** (Astation signs these, behind its signing gate for
+   an enumerated test account; Atem signs none):
+   - each host's `host_enc_key` entry: a native manager reads the key with
+     `host_enc_key_get` over its channel and signs the entry with a fresh
+     confirmation (the ceremony's way, draft PR #176, isn't on main);
+   - a `project_set` listing both hosts with `message`, `notify` and
+     `prompt`, and `launch` for launch on message.
+
+   A sending host plans only hosts its own list gives a current key and a
+   shared project covering the work (`atem message send` says which hosts
+   a `project:` fan-out skipped, and why), and sends only while its list
+   shows it a current host at its trust generation, not revoked.
+4. **The Station.** Both hosts use the same one. It adds `mailbox` to the
+   `heads` of a host whose `welcome` lists `host.senders`, stores what one
+   host puts for another, and serves each host its own mailbox
+   (host-work-v1 §11.5, "The mailbox calls"). Until it announces a host's
+   mailbox, that host puts nothing and reads nothing, and host senders'
+   gate stays closed.
+5. **What to check.**
+   - `atem status`'s `Control feeds:` line adds `host senders' mailbox
+     read to its head`; or, while opened objects wait for admission,
+     `host senders' mailbox read to its head; N mailbox object(s) wait for
+     admission, holding the tasks of host:<host_id> only` (only those
+     senders' tasks wait, every other host sender's start); or `host
+     senders' mailbox not checked (<why>)` (every host sender's tasks
+     wait); with the mailbox's alerts since the start.
+   - On the sending host, `atem message status <message id>` (from the
+     sending session, or the owner's terminal) shows a row per host:
+     `ready` (`waiting for the Station to announce this host's mailbox`
+     while it hasn't), `sent`, `accepted` or `refused (<code>)`; `status
+     pending` until the first status; then that host's tasks, each with its
+     state and detail, its reply with whether it was delivered (or why
+     not), and the `cancel` and `complete` sent for it.
+   - On the receiving host the task runs as a delegated task of
+     `host:<sending host>`: its prompt names that host, and an unknown
+     outcome raises an owner alert like any delegated task's (`atem task
+     list --unknown`).
+6. **Turning `host.senders` off** (the variable without it, started
+   again through `env.sh`): nothing is put, synced or admitted; a host
+   sender's tasks wait (`revocations not yet checked`) and a reply waiting
+   for delivery waits too (`host senders are off on this host`), until
+   their deadlines. The store keeps its tables.

@@ -3,7 +3,7 @@
 //! runtime` binary on a temp profile, real `atem worker` processes with a
 //! fake agent in their PTYs, a frontend on the runtime's local socket for
 //! local input, and a fake Astation WebSocket peer that authenticates the
-//! runtime's link and plays the fixture's client on it. Everything goes
+//! runtime's link and opens an authenticated r9 channel for the fixture's client. Everything goes
 //! broker → SessionHost → FileJournal → worker → PTY.
 //!
 //! The fixture's identifiers are the runtime's: the profile is paired and
@@ -53,12 +53,12 @@
 //!   `opened`/`close` the link carried (and the client's own `close`).
 //!
 //! Not honoured (the scenario is reported, with the reason, and not run):
-//! more than one client (the runtime holds one Astation link, so one
-//! attachment at a time), `close_session` (the runtime never closes a
-//! running session), `disconnect`/`resume` (no resume in compatibility
-//! mode), `fail_next_fsync`/`fail_fsync_of`/`crash_after_accepted` (no
-//! journal faults in the real runtime), `set_permissions` (the link's one
-//! principal always has `control`), `drop`, `replace_process`,
+//! more than one client (this runner opens one native channel),
+//! `close_session` (the runtime never closes a running session),
+//! `disconnect`/`resume` (the legacy resume operation),
+//! `fail_next_fsync`/`fail_fsync_of`/`crash_after_accepted` (no
+//! journal faults in the real runtime), `set_permissions` (the test native keeps
+//! its signed roles), `drop`, `replace_process`,
 //! `change_trust_gen`, `approval_rules` (session
 //! rules come only from a Codex session), `chat_evict` (retention evicts
 //! only past 500 messages / 8 MiB), `worker_gap` (no backlog fault in the
@@ -68,8 +68,8 @@
 //! false`. An `r8-*` scenario runs once the host work it needs is
 //! implemented (`src/session_protocol/revision.rs`, shared with the core
 //! runner), else it is reported as not run with what it still needs.
-//! The harness's `hello` carries `revision: 8` and the welcome must echo it
-//! and advertise exactly this host's features.
+//! The shared client authenticates the r9 welcome against the pinned list.
+//! The runner checks the advertised features before sending fixture operations.
 //!
 //! The `r9-*` fixtures run in `r9_fixtures_run_against_the_real_runtime`
 //! (the runner is `r9_runner/`: several clients over the §R9.7a channel
@@ -89,10 +89,11 @@
 //! used, the `written` acks, the agent's signals (a stop reaches it while its
 //! worker lives; SIGWINCH is a resize), the runtime's local `list` (lease
 //! holder), what the hooks answered (decisions handed over, which are also
-//! dispatches), and what the link carried: `approval_request`/`approval_closed`
-//! (pending approvals), the relay's push requests, and the receipts the
+//! dispatches), and what the channel carried: `approval_request`/`approval_closed`
+//! (pending approvals) and the receipts the
 //! client was told about (`receipts_visible`). Counters are re-read for up
-//! to 60 s until they match (`SETTLE_COUNTERS`).
+//! to 60 s until they match (`SETTLE_COUNTERS`). Legacy clear-push assertions
+//! are reported individually; the other assertions in those scenarios run.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -106,6 +107,8 @@ mod r9_runner;
 #[path = "../crates/atem-client/src/session/revision.rs"]
 mod revision;
 
+use atem_client::connect::{Attached, Event as ChannelEvent, Identity};
+use atem_client::session::{r9, wire};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -117,6 +120,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use support::astation::{Event, FakeAstation, write_verified_pairing};
+use support::r9::{Router, client_ms, write_pin};
+use support::r9log::{TestLog, auth, secret};
+
+const NATIVE: &str = "fixture-client";
 
 /// The longest a "wait until" helper waits. A passing run never gets near it;
 /// a slow runner (the Intel macOS CI one takes ~340 s for ~45 s of tests) needs
@@ -295,9 +302,15 @@ impl Sandbox {
 
     /// Paired with `ASTATION` in `trust_gen` and verified as `account` /
     /// `device`; the next runtime epoch is `epoch`.
-    fn profile(&self, account: &str, device: &str, trust_gen: u64, epoch: u64) {
+    fn profile(&self, account: &str, device: &str, trust_gen: u64, epoch: u64) -> TestLog {
         write_verified_pairing(&self.config(), account, device, trust_gen);
+        let seed = secret(device);
+        let mut log = TestLog::genesis(account, &secret("fixture manager"));
+        log.add_native(NATIVE, &["control", "view"]);
+        log.add_host(device, trust_gen, &seed);
+        write_pin(&self.config(), &log, device, trust_gen, &seed);
         self.next_epoch(epoch);
+        log
     }
 
     /// The runtime that starts next takes `epoch` (it adds one to the file).
@@ -419,10 +432,12 @@ impl Drop for Sandbox {
 
 // ── The host under test ───────────────────────────────────────────────────
 
-struct Host {
+struct Host<'a> {
     sandbox: Sandbox,
-    astation: FakeAstation,
-    link: u64,
+    router: Router<'a>,
+    log: TestLog,
+    handle: String,
+    channel: Option<Attached>,
     /// The newest link that authenticated.
     authenticated: u64,
     frontend: Frontend,
@@ -447,12 +462,8 @@ struct Host {
     /// Approval ids the link opened, and how each closed.
     approvals_opened: Vec<String>,
     approvals_closed: HashMap<String, String>,
-    /// Push requests the link carried for the relay.
-    pushes: Vec<Value>,
     /// Request ids of the receipts the client was told about.
     receipts_seen: Vec<String>,
-    /// The current link was welcomed (its one attachment).
-    welcomed: bool,
     /// agentChat `opened`/`close` the link carried, and the conversations
     /// open on it (the client's own `close` ends one too).
     chat_opens: u64,
@@ -554,10 +565,21 @@ fn uuid() -> String {
 
 /// Why a scenario can't run against the real runtime, if it can't.
 fn unsupported(scenario: &Value) -> Option<String> {
+    match scenario["name"].as_str() {
+        Some("r8-hello-without-revision-8-is-refused-before-any-attachment") => {
+            return Some("r8 link admission; r9 revision is checked in r9-hello-needs-revision-9-inside-the-channel".into());
+        }
+        Some("second-hello-replaces-the-attachment") => {
+            return Some(
+                "r8 replaces an attachment with a second hello; r9 opens a new channel".into(),
+            );
+        }
+        _ => {}
+    }
     let clients = scenario["setup"]["clients"].as_array().map_or(0, Vec::len);
     if clients != 1 {
         return Some(format!(
-            "{clients} clients: the runtime holds one Astation link, so one attachment at a time"
+            "{clients} clients: this fixture runner opens one native channel"
         ));
     }
     for step in scenario["steps"].as_array().into_iter().flatten() {
@@ -566,8 +588,8 @@ fn unsupported(scenario: &Value) -> Option<String> {
                 "close_session",
                 "the runtime never closes a running session",
             ),
-            ("disconnect", "no resume in compatibility mode"),
-            ("resume", "no resume in compatibility mode"),
+            ("disconnect", "the fixture uses the legacy resume operation"),
+            ("resume", "the fixture uses the legacy resume operation"),
             ("fail_next_fsync", "no fsync fault on the real journal"),
             ("fail_fsync_of", "no fsync fault on the real journal"),
             (
@@ -576,7 +598,7 @@ fn unsupported(scenario: &Value) -> Option<String> {
             ),
             (
                 "set_permissions",
-                "the runtime's one principal (the paired Astation) always has control",
+                "this fixture runner keeps the native member's signed roles",
             ),
             ("drop", "the fake Astation link loses no message"),
             (
@@ -639,19 +661,18 @@ fn unsupported(scenario: &Value) -> Option<String> {
     None
 }
 
-impl Host {
-    fn start(scenario: &Value) -> Result<Self, String> {
+impl<'a> Host<'a> {
+    fn start(scenario: &Value, astation: &'a FakeAstation) -> Result<Self, String> {
         let setup = &scenario["setup"];
         let host = setup["host"].clone();
         let client_setup = setup["clients"][0].clone();
         let mut sandbox = Sandbox::new();
-        sandbox.profile(
+        let log = sandbox.profile(
             host["account_id"].as_str().unwrap(),
             host["atem_device_id"].as_str().unwrap(),
             host["host_trust_gen"].as_u64().unwrap(),
             host["runtime_epoch"].as_u64().unwrap(),
         );
-        let astation = FakeAstation::start();
         sandbox.start_runtime(&astation.url);
         let mut frontend = Frontend::connect(&sandbox.socket());
         let work = sandbox.home.join("work");
@@ -708,8 +729,10 @@ impl Host {
         }
         let mut me = Self {
             sandbox,
-            astation,
-            link: 0,
+            router: Router::on(astation, 0),
+            log,
+            handle: String::new(),
+            channel: None,
             authenticated: 0,
             frontend,
             client: client_setup["name"].as_str().unwrap().into(),
@@ -728,9 +751,7 @@ impl Host {
             asks: Vec::new(),
             approvals_opened: Vec::new(),
             approvals_closed: HashMap::new(),
-            pushes: Vec::new(),
             receipts_seen: Vec::new(),
-            welcomed: false,
             chat_opens: 0,
             chat_closes: 0,
             conversations: Vec::new(),
@@ -747,13 +768,7 @@ impl Host {
             .as_str()
             .unwrap()
             .to_string();
-        if me.client_setup["welcome"] == false {
-            // r8: the steps send this client's `hello`.
-            me.authenticated_link()?;
-            me.attached_unwelcomed()?;
-        } else {
-            me.attach(&attachment)?;
-        }
+        me.attach(&attachment)?;
         if let Some(epoch) = me.client_setup["holds_lease_epoch"].as_u64() {
             me.setup_lease(epoch)?;
         }
@@ -784,123 +799,85 @@ impl Host {
         }
     }
 
-    /// The next authenticated link, then hello → welcome on it (retried
-    /// until the runtime attached the link); maps the attachment to the
-    /// fixture's `attachment_gen`.
-    /// Waits for the runtime's next authenticated link and makes it the
-    /// client's (not welcomed yet).
-    fn authenticated_link(&mut self) -> Result<(), String> {
-        // Short-lived authenticated links back off for 30 seconds.
-        let deadline = Instant::now() + Duration::from_secs(30) + WAIT;
-        while self.authenticated <= self.link {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.astation.events.recv_timeout(left) {
-                Ok(event) => self.event_in(event),
-                Err(_) => return Err("the runtime's link never authenticated".into()),
-            }
-        }
-        self.link = self.authenticated;
-        self.welcomed = false;
-        Ok(())
-    }
-
-    /// Waits until the runtime attached the link (a session request is
-    /// then refused as before `welcome`, not `unauthorized`); sends no
-    /// `hello`.
-    fn attached_unwelcomed(&mut self) -> Result<(), String> {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let id = uuid();
-            let probe = json!({"type": "session", "data": {"v": 1, "op": "list", "id": id}});
-            self.astation.send(self.link, probe.to_string());
-            let reply = self.raw_reply(&id)?;
-            match reply["code"].as_str() {
-                Some("unsupported_version") => return Ok(()),
-                Some("unauthorized") if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(100))
-                }
-                _ => return Err(format!("probe: {reply}")),
-            }
-        }
-    }
-
+    /// Each connected transport gets a fresh channel and authenticated welcome.
     fn attach(&mut self, attachment_gen: &str) -> Result<(), String> {
-        self.authenticated_link()?;
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let id = uuid();
-            let hello = json!({"type": "session",
-                "data": {"v": 1, "op": "hello", "id": id, "revision": 8}});
-            self.astation.send(self.link, hello.to_string());
-            let reply = self.raw_reply(&id)?;
-            if reply["op"] == "error" && reply["code"] == "unauthorized" {
-                if Instant::now() > deadline {
-                    return Err("the link was never attached".into());
-                }
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
-            }
-            if reply["op"] != "welcome" {
-                return Err(format!("hello: {reply}"));
-            }
-            if reply["revision"] != revision::REVISION
-                || reply["features"] != json!(revision::FEATURES)
-            {
-                return Err(format!(
-                    "welcome revision {} features {}",
-                    reply["revision"], reply["features"]
-                ));
-            }
-            for key in ["account_id", "atem_device_id", "host_trust_gen"] {
-                if reply[key] != self.host[key] {
-                    return Err(format!(
-                        "welcome {key}: {} vs {}",
-                        reply[key], self.host[key]
-                    ));
-                }
-            }
-            if reply["client_kind"] != self.client_setup["client_kind"] {
-                return Err(format!("welcome client_kind {}", reply["client_kind"]));
-            }
-            let granted: Vec<&Value> = reply["permissions"].as_array().unwrap().iter().collect();
-            for p in self.client_setup["permissions"].as_array().unwrap() {
-                if !granted.contains(&p) {
-                    return Err(format!("welcome lacks permission {p}"));
-                }
-            }
-            let real_gen = reply["runtime_gen"].as_str().unwrap().to_string();
-            if !self.ids.iter().any(|(_, r)| *r == real_gen) {
-                self.ids.push((self.next_runtime_gen.clone(), real_gen));
-            }
-            let real_attachment = reply["attachment_gen"].as_str().unwrap().to_string();
-            self.ids.push((attachment_gen.to_string(), real_attachment));
-            self.welcomed = true;
-            return Ok(());
-        }
-    }
-
-    /// The session reply to the harness's own request `id` (runtime ids),
-    /// taken out of the stream; other messages are queued as usual.
-    fn raw_reply(&mut self, id: &str) -> Result<Value, String> {
-        let deadline = Instant::now() + WAIT;
-        loop {
+        self.channel = None;
+        let deadline = Instant::now() + Duration::from_secs(30) + WAIT;
+        while self.authenticated <= self.router.link {
             let left = deadline.saturating_duration_since(Instant::now());
             let event = self
+                .router
                 .astation
                 .events
                 .recv_timeout(left)
-                .map_err(|_| format!("no reply to {id}"))?;
-            match event {
-                Event::Message(n, value)
-                    if n == self.link
-                        && value["type"] == "session"
-                        && value["data"]["re"] == id =>
-                {
-                    return Ok(value["data"].clone());
-                }
-                event => self.event_in(event),
+                .map_err(|_| "the runtime's link never authenticated")?;
+            self.event_in(event);
+        }
+        self.router = Router::on(self.router.astation, self.authenticated);
+        self.handle = uuid();
+        let host_id = self.host["atem_device_id"].as_str().unwrap();
+        let channel = self
+            .router
+            .connect_via(
+                &self.handle,
+                "direct",
+                &self.log,
+                host_id,
+                &Identity::native(NATIVE, auth(NATIVE)),
+            )
+            .map_err(|e| format!("r9 handshake: {e:?}"))?;
+        let welcome = channel.welcome();
+        let features = revision::FEATURES.iter().chain(r9::R9_FEATURES).copied();
+        if welcome.revision != r9::REVISION
+            || !welcome.features.iter().map(String::as_str).eq(features)
+        {
+            return Err(format!(
+                "unexpected welcome revision {} features {:?}",
+                welcome.revision, welcome.features
+            ));
+        }
+        let reply = welcome.to_json();
+        for key in ["account_id", "atem_device_id", "host_trust_gen"] {
+            if reply["data"][key] != self.host[key] {
+                return Err(format!(
+                    "welcome {key}: {} vs {}",
+                    reply["data"][key], self.host[key]
+                ));
             }
         }
+        if reply["data"]["client_kind"] != self.client_setup["client_kind"] {
+            return Err(format!(
+                "unexpected welcome client kind {:?}",
+                welcome.client_kind
+            ));
+        }
+        let expected_permissions = self.client_setup["permissions"].as_array().unwrap();
+        if expected_permissions.len() != welcome.permissions.len() {
+            return Err(format!(
+                "unexpected welcome permissions {:?}",
+                welcome.permissions
+            ));
+        }
+        for permission in expected_permissions {
+            if !welcome.permissions.iter().any(|p| permission == p.as_str()) {
+                return Err(format!("welcome lacks permission {permission}"));
+            }
+        }
+        if !self
+            .ids
+            .iter()
+            .any(|(_, real)| real == &welcome.runtime_gen)
+        {
+            self.ids
+                .push((self.next_runtime_gen.clone(), welcome.runtime_gen.clone()));
+        }
+        self.ids
+            .push((attachment_gen.to_string(), welcome.attachment_gen.clone()));
+        self.channel = Some(channel);
+        while let Some(other) = self.router.other.pop_front() {
+            self.event_in(Event::Message(self.router.link, other));
+        }
+        Ok(())
     }
 
     fn setup_lease(&mut self, epoch: u64) -> Result<(), String> {
@@ -908,14 +885,15 @@ impl Host {
             return Err("holds_lease_epoch needs exactly one session".into());
         };
         let id = uuid();
-        let mut acquire = json!({"type": "session", "data": {"v": 1, "op": "acquire", "id": id,
+        let acquire = json!({"type": "session", "data": {"v": 1, "op": "acquire", "id": id,
             "takeover": false, "binding": self.binding(session)}});
-        replace_strings(&mut acquire, &self.ids, true);
-        self.astation.send(self.link, acquire.to_string());
-        let reply = self.raw_reply(&id)?;
-        if reply["op"] != "lease" || reply["binding"]["lease_epoch"] != epoch {
-            return Err(format!("setup acquire: {reply}"));
-        }
+        self.send(&acquire);
+        self.expect(
+            Some("session"),
+            json!({"op":"lease", "re":id, "binding.lease_epoch":epoch})
+                .as_object()
+                .unwrap(),
+        )?;
         Ok(())
     }
 
@@ -932,15 +910,6 @@ impl Host {
     fn incoming(&mut self, mut value: Value) {
         let family = value["type"].as_str().unwrap_or_default().to_string();
         let op = value["data"]["op"].as_str().unwrap_or_default().to_string();
-        if family == "relay" {
-            let mut push = json!({"op": op, "approval_id": value["data"]["approval_id"]});
-            if op == "push_resolved" {
-                push["reason"] = value["data"]["reason"].clone();
-            }
-            replace_strings(&mut push, &self.ids, false);
-            self.pushes.push(push);
-            return;
-        }
         if !matches!(family.as_str(), "session" | "terminal" | "agentChat") {
             return;
         }
@@ -976,7 +945,6 @@ impl Host {
                 let reason = data["reason"].as_str().unwrap_or_default().to_string();
                 self.approvals_closed.insert(id, reason);
             }
-            ("session", "welcome") => self.welcomed = true,
             ("session", "receipt") => {
                 let rid = data["request_id"].as_str().unwrap_or_default().to_string();
                 if !self.receipts_seen.contains(&rid) {
@@ -1007,6 +975,7 @@ impl Host {
     fn pump(&mut self, time: Duration) {
         let deadline = Instant::now() + time;
         while let Ok(event) = self
+            .router
             .astation
             .events
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -1018,8 +987,48 @@ impl Host {
     fn event_in(&mut self, event: Event) {
         match event {
             Event::Authenticated(n) => self.authenticated = self.authenticated.max(n),
-            // Only the current link's messages reach the client.
-            Event::Message(n, value) if n == self.link => self.incoming(value),
+            Event::Message(n, value) if n == self.router.link => {
+                for op in [&value["type"], &value["op"], &value["data"]["op"]] {
+                    assert!(
+                        !matches!(op.as_str(), Some("push_approval" | "push_resolved")),
+                        "a pinned host emitted a clear push"
+                    );
+                }
+                assert!(
+                    !matches!(
+                        value["type"].as_str(),
+                        Some("session" | "terminal" | "agentChat")
+                    ),
+                    "host sent application traffic outside the authenticated channel"
+                );
+                if value["type"] != "channel" || value["channel"] != self.handle {
+                    return;
+                }
+                if value["event"] == "close" {
+                    self.channel = None;
+                    return;
+                }
+                let Some(channel) = self.channel.as_mut() else {
+                    return;
+                };
+                let frame = serde_json::to_vec(&value["frame"]).unwrap();
+                for event in channel
+                    .on_frame(&frame, client_ms())
+                    .expect("authenticated host record")
+                {
+                    let message = match event {
+                        ChannelEvent::Session(m) => wire::to_value(&wire::Envelope::Session(m)),
+                        ChannelEvent::Family(f) => wire::to_value(&wire::Envelope::Family(f)),
+                        ChannelEvent::Error(e) | ChannelEvent::Fenced(e) => e.to_json(),
+                        ChannelEvent::Outgoing(frame) => {
+                            self.router.frame(&self.handle, &frame);
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    self.incoming(message);
+                }
+            }
             Event::Message(..) => {}
         }
     }
@@ -1038,7 +1047,13 @@ impl Host {
             }
         }
         replace_strings(&mut message, &self.ids, true);
-        self.astation.send(self.link, message.to_string());
+        let frame = self
+            .channel
+            .as_mut()
+            .expect("a welcomed channel")
+            .send(&message, client_ms())
+            .expect("seal fixture message");
+        self.router.frame(&self.handle, &frame);
     }
 
     fn real(&self, fixture: &str) -> String {
@@ -1147,7 +1162,7 @@ impl Host {
                 self.sandbox
                     .next_epoch(arg["runtime_epoch"].as_u64().ok_or("runtime_epoch")?);
                 self.next_runtime_gen = arg["runtime_gen"].as_str().ok_or("runtime_gen")?.into();
-                let url = self.astation.url.clone();
+                let url = self.router.astation.url.clone();
                 self.sandbox.start_runtime(&url);
                 self.frontend = Frontend::connect(&self.sandbox.socket());
                 // `list` answers once the surviving workers are adopted.
@@ -1162,7 +1177,7 @@ impl Host {
             "reconnect" => {
                 let attachment = step["attachment_gen"].as_str().ok_or("attachment_gen")?;
                 // After a restart the old link is gone already.
-                self.astation.close(self.link);
+                self.router.astation.close(self.router.link);
                 self.attach(attachment)?;
             }
             "hold_pty_writes" => self.marker("hold", true),
@@ -1703,10 +1718,8 @@ impl Host {
                     })
                     .count()
             ),
-            "pushes" => json!(self.pushes),
             "receipts_visible" => json!({self.client.clone(): self.receipts_seen.len()}),
-            // The runtime holds one link: its attachment, once welcomed.
-            "attachments" => json!(u64::from(self.welcomed)),
+            "attachments" => json!(u64::from(self.channel.is_some())),
             "chat_opens" => json!(self.chat_opens),
             "chat_closes" => json!(self.chat_closes),
             "chat_conversations" => json!(self.conversations.len()),
@@ -1731,7 +1744,7 @@ impl Host {
         })
     }
 
-    fn step(&mut self, raw: &Value) -> Result<(), String> {
+    fn step(&mut self, raw: &Value, scenario: &str, index: usize) -> Result<(), String> {
         let mut step = raw.clone();
         substitute(&mut step, &self.vars)?;
         let Value::Object(step) = step else {
@@ -1868,6 +1881,20 @@ impl Host {
             "assert" => {
                 self.pump(SETTLE);
                 for (key, expected) in arg.as_object().ok_or("assert must be an object")? {
+                    if key == "pushes"
+                        && matches!(
+                            scenario,
+                            "approval-pending-is-sent-again-after-list"
+                                | "r8-approval-opens-without-a-lease-holder"
+                                | "r8-approval-stays-pending-when-the-lease-ends"
+                                | "r8-approval-late-answer-after-push-resolved-is-stale-target"
+                        )
+                    {
+                        eprintln!(
+                            "NOT EXPRESSIBLE  {scenario} step {index} pushes: no clear push over r9"
+                        );
+                        continue;
+                    }
                     let got = self.counter_settled(key, expected)?;
                     if &got != expected {
                         let all: Vec<String> = [
@@ -1954,10 +1981,12 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn run(scenario: &Value) -> Result<(), String> {
-    let mut host = Host::start(scenario)?;
+    let name = scenario["name"].as_str().unwrap();
+    let astation = FakeAstation::start();
+    let mut host = Host::start(scenario, &astation)?;
     let result = (|| {
         for (i, step) in scenario["steps"].as_array().unwrap().iter().enumerate() {
-            host.step(step)
+            host.step(step, name, i)
                 .map_err(|e| format!("step {i} {step}: {e}"))?;
         }
         host.finish()
@@ -2030,8 +2059,21 @@ fn r9_fixtures_run_against_the_real_runtime() {
     // `r9-vectors-host-envelope` (host-work-v1 §11.5) and
     // `r9-vectors-station-calls` (§11.4's six Station calls and three
     // refusals, byte for byte); 102 with the six `r9-delegated-*` host
-    // scenarios (R9.14 items 1-7).
-    assert_eq!(files.len(), 102, "the r9 fixture files");
+    // scenarios (R9.14 items 1-7); 103 with `r9-vectors-mailbox-calls`
+    // (§11.5's mailbox calls and the reference mailbox's scenarios); 104 with
+    // `r9-vectors-required-verifier` (the shared signing-version classifier);
+    // 105 with `r9-vectors-verifier-report` (a member's signed verifier
+    // report, R9.2); 106 with `r9-control-ack-replacement-feed` (a
+    // Station's replacement feed, Astation #114); 107 with
+    // `r9-vectors-signer-report` (a native manager's signed report of its
+    // signing journal, Astation #114 item 4); 108 with
+    // `r9-vectors-station-binding` (a native manager's Station binding
+    // proof, delegated host-work III.5 (b)); 109 with
+    // `r9-control-ack-late-start` (a revocation's start unknown at intake
+    // and lowered by a learned original time, host-work-v1 §11.4); 110 with
+    // `r9-vectors-resigned-copy` (a current manager's re-signed copy of a
+    // former manager's stop, Astation #114).
+    assert_eq!(files.len(), 110, "the r9 fixture files");
     let only = std::env::var("ATEM_FIXTURE").ok();
     let mut not_expressible = Vec::new();
     let mut runnable = Vec::new();
@@ -2118,6 +2160,8 @@ fn waiting(scenario: &Value) -> Option<String> {
 /// The host scenarios that can't be honoured against real processes (the
 /// reason is printed); every other scenario runs.
 const NOT_RUN: &[&str] = &[
+    "r8-hello-without-revision-8-is-refused-before-any-attachment",
+    "second-hello-replaces-the-attachment",
     "approval-needs-control-and-the-lease",
     "approval-rule-revoke-needs-control-not-the-lease",
     "closed-session-refuses-work-before-the-lease-check",
