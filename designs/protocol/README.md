@@ -138,7 +138,7 @@ wins, unless it contradicts the contract text: then stop and report.
 
 | Runner | What it runs | Command |
 |---|---|---|
-| Core runner (`src/session_protocol/fixtures.rs`) | every base and `r8-*` scenario: host ones against `SessionHost` in a fake runtime (with the memory journal and with the `FileJournal`), client ones against the client machines; reports `r9-*` as not run | `cargo test --bin atem session_protocol::fixtures` |
+| Core runner (`src/session_protocol/fixtures.rs`) | every base and `r8-*` scenario: host ones against `SessionHost` in a fake runtime (with the memory journal and with the `FileJournal`), each client attached through `welcome_r9` as an r9 channel is; client ones against the client machines (registry, lease, chat); reports `r9-*` and r8's four admission scenarios as not run | `cargo test --bin atem session_protocol::fixtures` |
 | atem-client (`crates/atem-client/tests/`) | the r9 vectors, client and relay scenarios (against a reference relay; the Station's acknowledgment scenarios `r9-control-ack-*` against the reference ledger; the mailbox calls' scenarios of `r9-vectors-mailbox-calls` against the reference mailbox), and host scenarios against a test host | `cargo test -p atem-client -p atem-client-ffi` |
 | r9 engine (`src/session_protocol/r9/fixtures_tests.rs`) | the `r9-envelope-*` fixtures in process | `cargo test --bin atem session_protocol::r9::fixtures_tests` |
 | r9 host, in process (`src/session_protocol/membership/fixtures_tests.rs`) | every r9 host scenario but the envelope's, against the real r9 admission engine, device-list store and session host over a `FileJournal` (the fake runtime's PTY and dispatcher); in the `r9-delegated-*` ones the harness plays host-work (session-v1 R9.14) | `cargo test --bin atem session_protocol::membership::fixtures_tests -- --nocapture` (`ATEM_R9_FIXTURE=<name>`) |
@@ -164,6 +164,19 @@ Notes:
   longer sends a clear `hello` on the link of a host with no device list (no
   host welcomes one); its scenarios run inside r9 channels, as the r9
   runner's do.
+- `SessionHost` admits no `hello` at all (after v0.9.0, #128), so the core
+  runner creates each fixture attachment through `welcome_r9` for the
+  modeled principal; `reconnect` and `resume` create a fresh attachment of
+  the same principal. A core-harness attachment exercises the host state
+  machine; the real-runtime runner supplies the encrypted-handshake
+  evidence. Both host runners report
+  `r8-hello-without-revision-8-is-refused-before-any-attachment` and
+  `second-hello-replaces-the-attachment` as NOT RUN (retired outer
+  admission). atem-client's r8 client admission machine is retired too, so
+  the core runner reports `r8-client-refuses-a-host-without-revision-8` and
+  `r8-client-enables-only-advertised-features` as NOT RUN; the other
+  client scenarios still run against the registry, lease and chat
+  machines. The fixture files stay as they are (historical).
 - The `r9-delegated-*` host scenarios (session-v1 R9.14) run in the two
   host runners above only. No client-side runner (atem-client, the
   bindings, Astation's) runs them: their `host_work_*` and `adopted_chat`

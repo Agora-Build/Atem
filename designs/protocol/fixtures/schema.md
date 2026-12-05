@@ -16,8 +16,9 @@ implementation; the fixture plays the host with `deliver_to_client`).
 - `clients[]`: `{name, attachment_gen, permissions, client_kind, holds_lease_epoch?}` — the client's authenticated identity, permissions and connection mode, set by the harness (never derived from message fields).
 
 Host scenarios start with every client already welcomed: the harness connects
-each client, sends `hello` itself and consumes (and checks) the `welcome`
-before step 0; `reconnect` does the same on the new attachment. With
+and welcomes each client before step 0 (see "r8 fixture rules and r9
+transport" for how each runner does it); `reconnect` does the same on the new
+attachment. With
 `holds_lease_epoch: n` the harness then sends a real `acquire` for the
 scenario's only session and requires a `lease` at epoch `n`. None of these
 setup messages is visible to the steps.
@@ -75,22 +76,40 @@ lists it as not run.
 (`src/session_protocol/fixtures.rs`, `tests/runtime_fixtures_binary.rs`)
 gate each one on the host work it needs (`R8_FIXTURE_NEEDS` in
 `src/session_protocol/revision.rs`); every r8 feature and the §H/§I work
-are implemented, so the core runner runs all of them. The real-runtime
+are implemented, so the core runner runs all of them but the four admission
+scenarios below (the host's outer admission and the client's, both retired).
+The real-runtime
 runner reports the ones it can't express as NOT RUN with the reason (more
 than one client, journal faults, `chat_evict`, `worker_gap`, …); see
 `../README.md` for where they run.
 
-- The in-process core harness models historical admission. Its setup
-  `hello` carries `"revision": 8` and checks the welcome's revision and
-  features. With `clients[].welcome: false`, the steps drive admission.
-- The v0.9.0 real-runtime runner pins a device list and opens one native
-  `atem-ch1` channel. Its handshake and welcome use revision 9. The r8
-  session, terminal and chat operations travel inside that channel. The
-  runner reports the link-admission and second-`hello` replacement
-  scenarios as `NOT RUN`. A fresh attachment requires a fresh channel.
+- The in-process core harness creates fixture attachments through
+  `SessionHost::welcome_r9` for the modeled principal. The real-runtime
+  runner pins a device list and establishes a native `atem-ch1` channel
+  with revision 9 `hello`/`welcome`. In the core harness `reconnect` and
+  `resume` create a fresh attachment for the same principal; the
+  real-runtime runner's `reconnect` opens a fresh channel, and it doesn't
+  run `resume` (no fixture uses it). The r8 session, chat and terminal
+  fixtures exercise the operations carried inside that channel. Both host
+  runners report
+  `r8-hello-without-revision-8-is-refused-before-any-attachment` and
+  `second-hello-replaces-the-attachment` as NOT RUN (retired outer
+  admission). A client with `clients[].welcome: false` is connected and
+  never welcomed (only the first of those uses it). The fixture files
+  remain historical. A core-harness attachment exercises the host state
+  machine; the real-runtime runner supplies the encrypted-handshake
+  evidence.
+- The client side's r8 revision admission (atem-client's
+  `AdmissionClient`) is retired too: an r9 client reads the channel's
+  welcome. The core runner reports
+  `r8-client-refuses-a-host-without-revision-8` and
+  `r8-client-enables-only-advertised-features` as NOT RUN (they exercised
+  only that admission); the other client scenarios run against the
+  registry, lease and chat machines, where a client `hello` starts a new
+  attachment and a `welcome` is that attachment's.
 - Each client `name` models one authenticated principal (§H). In the
-  core harness, `reconnect`, `resume`, `set_permissions` and a second
-  `hello` preserve that principal across changes of `attachment_gen`.
+  core harness, `reconnect`, `resume` and `set_permissions` preserve that
+  principal across changes of `attachment_gen`.
   On a live host the channel's authenticated identity supplies the principal.
   After `restart_runtime`, `crash_runtime` or
   `crash_after_accepted` the host's start is the current clock (§H's 60 s
@@ -111,7 +130,7 @@ than one client, journal faults, `chat_evict`, `worker_gap`, …); see
 | `{"open_approval": …, "turn_id": t}` | as before; `turn_id` is the card's `turnId` |
 | `{"expect_live": client, "message_ids": [id], "sequence_from": n}` | takes that many chat `message`s (no `history`), with those ids in order and consecutive sequences from `n` |
 | `{"recover": client, "request": msg, "message_ids": [id], "min_pages": n, "max_count": c, "max_content_bytes": b, "max_wire_bytes": w, "end": {path: value}}` | sends `request` (a chat `history` or `open`), takes its page (`opened` first for an `open`; `message{history:true}`s then `history_end`), and while `page.end` is false sends `history{next}` with the same binding and conversation (page id `<page_id>-2`, `<page_id>-3`, …; `open-2`, `open-3`, … after an `open`, which has no `page_id`) and takes the next page. Every page: consecutive sequences, ≤ `c` messages, ≤ `b` content bytes, ≤ `w` serialized bytes (the sum of its envelopes), and no `end: true` before the last. Newest-first selections are reassembled oldest first. The messages taken equal `message_ids` exactly (no gap, no duplicate); the last `history_end` matches `end`; at least `n` pages |
-| `{"client_try": client, "json": msg, "refused": text}` | client side: the client is asked to send `msg` and must refuse locally with that reason (nothing is sent) |
+| `{"client_try": client, "json": msg, "refused": text}` | client side: the client is asked to send `msg` and must refuse locally with that reason (nothing is sent); retired with the client's r8 admission (only its NOT RUN scenario uses it) |
 | `{"client_open_chat": client, "conversation": id, "session_id": s}` | client side: the client opens a chat (its `open` is consumed by the fixture) |
 | `{"drop": {"to": client, "op": op}}` | the next matching host→client message is lost in transit: never delivered and not expected (repeat the step to lose several) |
 | `{"set_permissions": client, "permissions": [p], "attachment_gen": uuid}` | the client's principal re-authenticates with these permissions on a new attachment, whether or not its old one is still live (after `disconnect` too). Losing `control` follows §H: the fence is written, live attachments are fenced, a lease held by any of its attachments is revoked (`lease_changed{revoked}` to the other viewers) and its `accepted` work not yet executing, from any of its attachments, is rejected (`control revoked`); then the harness welcomes the new attachment. The permissions stay with the principal: later `reconnect`s use them |
@@ -137,7 +156,8 @@ conversations), `chat_conversations` (open conversations).
 New `assert_client` keys (r8): `admitted` (the welcome passed the
 revision check), `revision`, `features_enabled` (advertised features the
 client knows and enabled), `lookup_enabled`, `coverage_enabled`,
-`chat_enabled`, `chat_loaded` (a `history_end` arrived), `chat_truncated`,
+`chat_enabled` (these six retired with the client's r8 admission: only its
+NOT RUN scenarios use them), `chat_loaded` (a `history_end` arrived), `chat_truncated`,
 `chat_messages` (ids in timeline order), `chat_reopens` (opens the client
 sent after the first), `sent` (messages sent since the last check).
 
@@ -151,9 +171,9 @@ The r8 scenarios:
 
 | fixture | side | checks |
 |---|---|---|
-| `r8-hello-without-revision-8-is-refused-before-any-attachment` | host | r7/missing/other revision refused `unsupported_version` before any attachment or session work |
-| `r8-client-refuses-a-host-without-revision-8` | client | r8 client against an older host: no attachment, no feature |
-| `r8-client-enables-only-advertised-features` | client | a missing required feature is never used |
+| `r8-hello-without-revision-8-is-refused-before-any-attachment` | host | r7/missing/other revision refused `unsupported_version` before any attachment or session work (NOT RUN: retired outer admission) |
+| `r8-client-refuses-a-host-without-revision-8` | client | r8 client against an older host: no attachment, no feature (NOT RUN: retired client admission) |
+| `r8-client-enables-only-advertised-features` | client | a missing required feature is never used (NOT RUN: retired client admission) |
 | `r8-open-with-before-is-refused` | host | `open.before` refused explicitly, never read as a newest-page open |
 | `r8-history-page-and-live-events-share-one-ordered-stream` | host | page snapshot and enqueue are one step in the sequenced stream |
 | `r8-long-turn-is-recovered-in-bounded-pages` | host | > 50 messages / > 256 KiB / escaping overhead, bounded pages, `next` |

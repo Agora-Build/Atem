@@ -83,8 +83,7 @@ use crate::session_protocol::file_journal::FileJournal;
 use crate::session_protocol::host::{
     AdoptedChat, Attach, ChatReply, DETAIL_TURN_DONE, DETAIL_TURN_INTERRUPTED, DispatchReport,
     Effect, HostConfig, HostContext, HostInterrupt, LEASE_EPOCH_BLOCK, LEASE_MS, Origin,
-    R8_REFUSED, R8_REFUSED_NO_PIN, RECONCILE_MS, Reconciled, SessionHost, SessionSpec, random_ids,
-    reconcile_turn,
+    RECONCILE_MS, Reconciled, SessionHost, SessionSpec, random_ids, reconcile_turn,
 };
 use crate::session_protocol::journal::TurnIds;
 use crate::session_protocol::membership::{
@@ -643,9 +642,9 @@ pub struct HostBridge {
     /// runtime.log lines for the link's refused requests, rate-limited per
     /// link.
     refusal_log: RefusalLog,
-    /// The detail an r8 `hello` is refused with (`R8_REFUSED`, or
-    /// `R8_REFUSED_NO_PIN` with no device list), as the session host was
-    /// last told (`sync_r8_refusal`).
+    /// The detail the link's r8 `hello` is refused with (`R8_REFUSED`, or
+    /// `R8_REFUSED_NO_PIN` with no device list; `receive`), as
+    /// `sync_r8_refusal` last set it.
     r8_refusal: &'static str,
     /// The r9 device list (§R9.3; `session_protocol::membership`), when this
     /// host has one.
@@ -881,11 +880,10 @@ impl HostBridge {
                 m.set_commit_watch(host_work_bridge::commit_watch(&start_view));
             }
         }
-        // Every r8 `hello` is refused (session-v1 "No r8 admission"), naming
-        // a device list (even one that failed to open) or the missing pin;
-        // with none on a paired host, runtime.log says why once now.
+        // The link's r8 `hello` is refused (session-v1 "No r8 admission"),
+        // naming a device list (even one that failed to open) or the missing
+        // pin; with none on a paired host, runtime.log says why once now.
         let r8_refusal = r8_refusal_for(membership.is_some() || membership_error.is_some());
-        host.set_r8_refusal(Some(r8_refusal));
         if r8_refusal == R8_REFUSED_NO_PIN && profile.is_some_and(paired) {
             say_no_list();
         }
@@ -1873,17 +1871,16 @@ impl HostBridge {
         self.sync_r8_refusal();
     }
 
-    /// Every r8 `hello` is refused (session-v1 "No r8 admission"), naming
-    /// the device list (open or failed) while one exists and the missing
-    /// pin otherwise; when a list goes away while the host is still paired,
-    /// runtime.log says why again.
+    /// The link's r8 `hello` is refused (session-v1 "No r8 admission"),
+    /// naming the device list (open or failed) while one exists and the
+    /// missing pin otherwise; when a list goes away while the host is still
+    /// paired, runtime.log says why again.
     fn sync_r8_refusal(&mut self) {
         let refusal = r8_refusal_for(self.membership.is_some() || self.membership_error.is_some());
         if refusal == self.r8_refusal {
             return;
         }
         self.r8_refusal = refusal;
-        self.host.set_r8_refusal(Some(refusal));
         if refusal == R8_REFUSED_NO_PIN && self.profile.as_ref().is_some_and(paired) {
             say_no_list();
         }
@@ -2766,9 +2763,6 @@ impl HostBridge {
                         self.forget_r9(&attachment);
                     }
                 }
-                // Only a welcomed r8 `hello` replaces an attachment, and this
-                // host refuses every one (`set_r8_refusal`).
-                Effect::Replaced { .. } => {}
                 Effect::PtyWrite {
                     session_id,
                     bytes,
@@ -4864,8 +4858,17 @@ impl HostBridge {
     }
 }
 
-/// Why an r8 `hello` is refused: this host has a device list (`listed`:
-/// open, or one that failed to open), or none is pinned.
+/// The link's r8 `hello` on a host with a device list (r9 "No
+/// compatibility").
+pub(crate) const R8_REFUSED: &str =
+    "this host has a device list: connect with atem-session revision 9";
+/// The link's r8 `hello` on a host with no device list (session-v1 "No r8
+/// admission"): no remote client is served until one is pinned.
+pub(crate) const R8_REFUSED_NO_PIN: &str =
+    "no device list pinned: Atem serves remote sessions only over r9 (run atem pair verify)";
+
+/// Why the link's r8 `hello` is refused: this host has a device list
+/// (`listed`: open, or one that failed to open), or none is pinned.
 fn r8_refusal_for(listed: bool) -> &'static str {
     if listed {
         R8_REFUSED

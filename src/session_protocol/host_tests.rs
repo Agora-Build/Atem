@@ -1,11 +1,12 @@
 //! Host authority rules beyond the shared fixtures (contract §8 first set):
-//! hello/welcome, takeover, repeat acquire, stale epochs and the write
-//! boundary, trust change before dispatch, closed sessions, receipt-query
-//! scoping and limits, fenced attachments, runtime restarts, the registry's
-//! per-attachment `seq`, durable-write failures and the crash rules.
+//! the welcome and the refused `hello`, takeover, repeat acquire, stale
+//! epochs and the write boundary, trust change before dispatch, closed
+//! sessions, receipt-query scoping and limits, fenced attachments, runtime
+//! restarts, the registry's per-attachment `seq`, durable-write failures and
+//! the crash rules.
 
 use super::client::{RegistryClient, RegistryOutcome};
-use super::fake_runtime::{AUTHORIZATION_MS, FailFsync, FakeRuntime};
+use super::fake_runtime::{AUTHORIZATION_MS, FailFsync, FakeRuntime, connect_welcomed};
 use super::file_journal::FileJournal;
 use super::host::*;
 use super::journal::{Journal, MemJournal, Record};
@@ -240,10 +241,10 @@ fn st(state: &str, detail: &str) -> (String, String) {
     (state.to_string(), detail.to_string())
 }
 
-// ── hello / welcome (§3) ──
+// ── welcome and the refused `hello` (§3, "No r8 admission") ──
 
 #[test]
-fn hello_gets_a_welcome_and_nothing_works_before_it() {
+fn nothing_works_before_the_welcome() {
     let mut rt = setup();
     let fresh = "88888888-8888-4888-8888-888888888888";
     rt.connect_only("n", fresh, vec![Permission::View], AUTHORIZATION_MS);
@@ -252,87 +253,83 @@ fn hello_gets_a_welcome_and_nothing_works_before_it() {
     let m = terminal(&rt, "n", "subscribe", None, json!({}));
     rt.send("n", &m);
     assert_error(&only(&mut rt, "n"), "unsupported_version");
-
-    // Compatibility mode: resume and resume_proof are refused, never trusted.
-    let resume = session(
-        "hello",
-        json!({"revision": 8,
-               "resume": {"controller_session": "12345678-1234-4234-8234-123456789012"}}),
-    );
-    rt.send("n", &resume);
-    assert_error(&only(&mut rt, "n"), "unauthorized");
+    // No resume: a resume_proof is refused, never trusted.
     rt.send("n", &session("resume_proof", json!({"proof": "x"})));
     assert_error(&only(&mut rt, "n"), "unauthorized");
 
     rt.set_now(1000);
-    let hello = session("hello", json!({"revision": 8}));
-    rt.send("n", &hello);
-    let w = only(&mut rt, "n");
-    assert_eq!(w["op"], "welcome");
-    assert_eq!(w["re"], hello["data"]["id"]);
-    assert_eq!(w["attachment_gen"], fresh);
-    assert_eq!(w["account_id"], "account-a");
-    assert_eq!(w["host_trust_gen"], 1);
-    assert_eq!(w["runtime_gen"], "55555555-5555-4555-8555-555555555555");
-    assert_eq!(w["permissions"], json!(["view"]));
-    assert_eq!(w["client_kind"], "native");
-    assert_eq!(w["authorization_ms_left"], AUTHORIZATION_MS - 1000);
-    assert!(wire::is_uuid_v4(w["controller_session"].as_str().unwrap()));
-    // A second hello replaces the attachment (r7.1); one more within a
-    // second is busy.
-    rt.send("n", &session("hello", json!({"revision": 8})));
-    let w2 = only(&mut rt, "n");
-    assert_eq!(w2["op"], "welcome");
-    assert_ne!(w2["attachment_gen"], fresh);
-    assert_ne!(w2["controller_session"], w["controller_session"]);
-    assert_eq!(w2["authorization_ms_left"], AUTHORIZATION_MS - 1000);
-    rt.send("n", &session("hello", json!({"revision": 8})));
-    assert_error(&only(&mut rt, "n"), "busy");
+    let (controller_session, ms_left) = rt.host.welcome_r9(fresh, 1000).unwrap();
+    assert!(wire::is_uuid_v4(&controller_session));
+    assert_eq!(ms_left, AUTHORIZATION_MS - 1000);
+    assert_eq!(
+        rt.host.welcome_r9(fresh, 1000),
+        Err(wire::ErrorCode::InvalidRequest),
+        "welcomed once"
+    );
+    rt.send("n", &session("list", json!({})));
+    assert_eq!(only(&mut rt, "n")["op"], "sessions");
     // Host-only ops are not requests.
     rt.send("n", &session("lease_released", json!({})));
     assert_error(&only(&mut rt, "n"), "unsupported_version");
 }
 
-/// r8 §A: only `hello{revision: 8}` is welcomed; anything else gets
-/// `unsupported_version` naming the host's revision and changes nothing,
-/// on a fresh attachment or a welcomed one (no replacement).
+/// Session-v1 "No r8 admission": every `hello` (revision 8 or 9, none,
+/// another, with `resume`, or one that doesn't decode), on an attachment
+/// never welcomed or a welcomed one, is `unsupported_version` naming
+/// revision 9 with `R8_REMOVED`, and nothing else happens: nothing is
+/// welcomed or replaced, no lease or stream ends, nothing is dispatched.
 #[test]
-fn only_a_hello_naming_revision_8_is_welcomed() {
+fn every_hello_is_refused_and_changes_nothing() {
     let mut rt = setup();
     let fresh = "88888888-8888-4888-8888-888888888888";
     rt.connect_only("n", fresh, vec![Permission::View], AUTHORIZATION_MS);
-    for fields in [
-        json!({}),
-        json!({"revision": 7}),
-        json!({"revision": 9}),
-        json!({"revision": "r8"}),
-        json!({"revision": 8.5}),
-        json!({"revision": null}),
-    ] {
-        let hello = session("hello", fields.clone());
-        rt.send("n", &hello);
-        let e = only(&mut rt, "n");
-        assert_error(&e, "unsupported_version");
-        assert_eq!(e["re"], hello["data"]["id"], "{fields}");
-        assert_eq!(e["revision"], 8, "{fields}");
-        assert_eq!(rt.host.welcomed_attachments(), 3, "{fields}");
+    subscribe(&mut rt, "c1");
+    let e = hold(&mut rt, "c1", S1);
+    for client in ["c1", "c2", "v", "n"] {
+        got(&mut rt, client);
     }
+    rt.effects.clear();
+    let dispatched = rt.pty.dispatch_attempts;
+    for client in ["n", "c1"] {
+        for fields in [
+            json!({"revision": 8}),
+            json!({"revision": 9}),
+            json!({}),
+            json!({"revision": 7}),
+            json!({"revision": null}),
+            json!({"revision": 8,
+                   "resume": {"controller_session": "12345678-1234-4234-8234-123456789012"}}),
+            json!({"revision": "r8"}),
+            json!({"revision": 8.5}),
+        ] {
+            let hello = session("hello", fields.clone());
+            rt.send(client, &hello);
+            let e = only(&mut rt, client);
+            assert_error(&e, "unsupported_version");
+            assert_eq!(e["re"], hello["data"]["id"], "{client} {fields}");
+            assert_eq!(e["revision"], 9, "{client} {fields}");
+            assert_eq!(e["detail"], R8_REMOVED, "{client} {fields}");
+        }
+    }
+    assert_eq!(rt.effects.len(), 16, "{:?}", rt.effects);
+    assert!(
+        rt.effects.iter().all(|x| matches!(x,
+            Effect::Send { message: Envelope::Session(m), .. } if matches!(m.op, Op::Error { .. }))),
+        "{:?}",
+        rt.effects
+    );
+    assert_eq!(rt.pty.dispatch_attempts, dispatched);
+    assert!(got(&mut rt, "c2").is_empty());
+    assert!(got(&mut rt, "v").is_empty());
+    assert_eq!(rt.host.welcomed_attachments(), 3);
+    assert_eq!(rt.attachment("c1"), C1);
+    assert_eq!(rt.host.lease_holder(S1), Some(C1));
+    // The welcomed attachment goes on as it was; the other is still not.
+    let m = renew(&rt, "c1", S1, e);
+    rt.send("c1", &m);
+    assert_eq!(only(&mut rt, "c1")["op"], "lease");
     rt.send("n", &session("list", json!({})));
     assert_error(&only(&mut rt, "n"), "unsupported_version");
-    let hello = session("hello", json!({"revision": 8}));
-    rt.send("n", &hello);
-    let w = only(&mut rt, "n");
-    assert_eq!(w["op"], "welcome");
-    assert_eq!(w["revision"], 8);
-    assert_eq!(w["features"], json!(super::revision::FEATURES));
-    assert_eq!(rt.host.welcomed_attachments(), 4);
-    // On the welcomed attachment: refused, not replaced.
-    rt.send("n", &session("hello", json!({})));
-    let e = only(&mut rt, "n");
-    assert_error(&e, "unsupported_version");
-    assert_eq!(rt.attachment("n"), fresh);
-    rt.send("n", &session("list", json!({})));
-    assert_eq!(only(&mut rt, "n")["op"], "sessions");
 }
 
 /// r8 §A: `open.before`/`open.generation` are removed: each is refused in
@@ -391,7 +388,7 @@ fn removed_chat_forms_are_refused_and_history_is_forwarded() {
 }
 
 #[test]
-fn every_hello_gets_its_own_controller_and_no_lease() {
+fn every_attachment_gets_its_own_controller_and_no_lease() {
     let mut rt = setup();
     hold(&mut rt, "c1", S1);
     rt.event_reconnect("c1", C1B);
@@ -403,95 +400,15 @@ fn every_hello_gets_its_own_controller_and_no_lease() {
 }
 
 #[test]
-fn a_second_hello_replaces_the_attachment() {
-    let mut rt = setup();
-    let stream = subscribe(&mut rt, "c1");
-    let e = hold(&mut rt, "c1", S1);
-    let m = submit(&rt, "c1", S1, e, 1, "interrupt");
-    rt.send("c1", &m);
-    got(&mut rt, "c1");
-    rt.set_now(2000);
-    rt.effects.clear();
-    let hello = session("hello", json!({"revision": 8}));
-    rt.send("c1", &hello);
-    // Only the welcome reaches the client: the old attachment's lease end
-    // and stream close are not sent to it.
-    let w = only(&mut rt, "c1");
-    assert_eq!(w["op"], "welcome");
-    assert_eq!(w["re"], hello["data"]["id"]);
-    let new = w["attachment_gen"].as_str().unwrap().to_string();
-    assert_ne!(new, C1);
-    assert_eq!(rt.attachment("c1"), new);
-    assert_eq!(w["permissions"], json!(["view", "control"]));
-    // Same authorization deadline, not renewed.
-    assert_eq!(w["authorization_ms_left"], AUTHORIZATION_MS - 2000);
-    assert!(
-        rt.effects
-            .iter()
-            .any(|e| matches!(e, Effect::Replaced { old, new: n } if old == C1 && *n == new))
-    );
-    assert!(rt.effects.iter().any(
-        |e| matches!(e, Effect::StreamClosed { attachment, stream_id, .. } if attachment == C1 && *stream_id == stream)
-    ));
-    // The lease ended (no carry-over); the old attachment is fenced.
-    assert_eq!(rt.host.lease_holder(S1), None);
-    rt.effects.clear();
-    let old_renew = renew(&rt, "c1", S1, e);
-    rt.send_on(C1, &old_renew);
-    assert!(rt.effects.iter().any(|e| matches!(e,
-        Effect::Send { attachment, message: Envelope::Session(s) }
-            if attachment == C1 && matches!(s.op, Op::Error { code: wire::ErrorCode::Unauthorized, .. }))));
-    // Naming the old attachment_gen on the new attachment is stale_target.
-    let mut stale = renew(&rt, "c1", S1, e);
-    stale["data"]["binding"]["attachment_gen"] = json!(C1);
-    rt.send("c1", &stale);
-    assert_error(&only(&mut rt, "c1"), "stale_target");
-    // The receipt is still there for the new attachment.
-    let q = query(&rt, "c1", target_with(S1, 1), vec![rid(1)]);
-    rt.send("c1", &q);
-    let r = only(&mut rt, "c1");
-    assert_eq!(r["receipts"].as_array().unwrap().len(), 1, "{r}");
-    // A new lease without takeover, at the next epoch.
-    assert_eq!(hold(&mut rt, "c1", S1), e + 2);
-    // At most one replacement a second.
-    rt.set_now(2999);
-    got(&mut rt, "c1");
-    rt.send("c1", &session("hello", json!({"revision": 8})));
-    assert_error(&only(&mut rt, "c1"), "busy");
-    assert_eq!(rt.attachment("c1"), new);
-    assert!(rt.host.lease_holder(S1).is_some());
-    rt.set_now(3000);
-    got(&mut rt, "c1");
-    rt.send("c1", &session("hello", json!({"revision": 8})));
-    assert_eq!(only(&mut rt, "c1")["op"], "welcome");
-    assert_ne!(rt.attachment("c1"), new);
-}
-
-#[test]
-fn a_second_hello_after_the_authorization_deadline_is_paused() {
-    let mut rt = setup();
-    let short = "88888888-8888-4888-8888-888888888888";
-    rt.connect_only("s", short, vec![Permission::View], 5000);
-    rt.send("s", &session("hello", json!({"revision": 8})));
-    got(&mut rt, "s");
-    rt.set_now(5000);
-    got(&mut rt, "s");
-    rt.send("s", &session("hello", json!({"revision": 8})));
-    assert_error(&only(&mut rt, "s"), "paused");
-    assert_eq!(rt.attachment("s"), short);
-}
-
-#[test]
 fn authorization_bounds_leases_and_then_pauses() {
     let mut rt = setup();
     let short = "88888888-8888-4888-8888-888888888888";
-    rt.connect_only(
+    rt.connect_welcomed(
         "s",
         short,
         vec![Permission::View, Permission::Control],
         5000,
     );
-    rt.send("s", &session("hello", json!({"revision": 8})));
     got(&mut rt, "s");
     rt.set_now(1000);
     let m = acquire(&rt, "s", S1, false);
@@ -503,6 +420,11 @@ fn authorization_bounds_leases_and_then_pauses() {
     assert_eq!(changed["reason"], "expired");
     rt.send("s", &session("list", json!({})));
     assert_error(&only(&mut rt, "s"), "paused");
+    // Past its deadline an attachment is welcomed no more.
+    let late = "99999999-9999-4999-8999-888888888888";
+    rt.connect_only("t", late, vec![Permission::View], 1);
+    rt.set_now(5001);
+    assert_eq!(rt.host.welcome_r9(late, 5001), Err(wire::ErrorCode::Paused));
 }
 
 // ── leases (§5) ──
@@ -778,8 +700,7 @@ fn registry_seq_is_per_attachment_and_a_gap_recovers_with_a_new_snapshot() {
     assert!(rt.host.add_session(spec(S2, P2)).is_err(), "tombstoned id");
     // A viewer without `view` gets no registry.
     let blind = "88888888-8888-4888-8888-888888888888";
-    rt.connect_only("b", blind, vec![Permission::Control], AUTHORIZATION_MS);
-    rt.send("b", &session("hello", json!({"revision": 8})));
+    rt.connect_welcomed("b", blind, vec![Permission::Control], AUTHORIZATION_MS);
     got(&mut rt, "b");
     rt.send("b", &session("list", json!({})));
     assert_error(&only(&mut rt, "b"), "forbidden");
@@ -1007,18 +928,17 @@ fn welcome_principal<J: Journal>(
     principal: &str,
     att: &str,
 ) -> Vec<Effect> {
-    let mut fx = host
-        .connect(Attach {
-            client: principal.into(),
-            principal: principal.into(),
-            attachment_gen: att.into(),
-            permissions: vec![Permission::View, Permission::Control],
-            client_kind: wire::ClientKind::Native,
-            authorization_ms: AUTHORIZATION_MS,
-        })
-        .unwrap();
-    let hello = session("hello", json!({"revision": 8}));
-    fx.extend(host.receive(att, &serde_json::to_vec(&hello).unwrap(), host.now()));
+    let attach = Attach {
+        client: principal.into(),
+        principal: principal.into(),
+        attachment_gen: att.into(),
+        permissions: vec![Permission::View, Permission::Control],
+        client_kind: wire::ClientKind::Native,
+        authorization_ms: AUTHORIZATION_MS,
+    };
+    let now = host.now();
+    let (fx, refused) = connect_welcomed(host, attach, now).unwrap();
+    assert_eq!(refused, None);
     fx
 }
 
@@ -1452,8 +1372,7 @@ fn receipt_query_is_scoped_to_the_exact_target() {
     rt.send("v", &q);
     assert_eq!(only(&mut rt, "v")["receipts"][0]["request_id"], rid(2));
     let blind = "88888888-8888-4888-8888-888888888888";
-    rt.connect_only("b", blind, vec![Permission::Control], AUTHORIZATION_MS);
-    rt.send("b", &session("hello", json!({"revision": 8})));
+    rt.connect_welcomed("b", blind, vec![Permission::Control], AUTHORIZATION_MS);
     got(&mut rt, "b");
     let q = query(&rt, "b", target_with(S1, 1), vec![rid(1)]);
     rt.send("b", &q);

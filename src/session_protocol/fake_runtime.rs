@@ -1,14 +1,15 @@
 //! A fake runtime around `SessionHost` for the shared fixtures and the host
 //! unit tests: it performs the host's effects against a fake PTY and
 //! dispatcher (with the fixtures' failure injection), keeps a `MemJournal`,
-//! and plays each fixture client's transport (connect, `hello`/`welcome`,
-//! reconnect).
+//! and plays each fixture client's transport (connect, welcome, reconnect).
 //!
-//! The fixtures describe clients that are already attached; the harness does
-//! the `hello`/`welcome` itself (checking the welcome) and, for
-//! `holds_lease_epoch`, a real `acquire`, so every lease and attachment comes
-//! from the host's own rules. Each client name is its own principal (r8
-//! §H).
+//! The fixtures describe clients that are already attached; the harness
+//! attaches each one as the runtime attaches an admitted r9 channel
+//! (`connect_welcomed`: `connect`, then `welcome_r9`; the session host
+//! admits no r8 `hello`, session-v1 "No r8 admission") and, for
+//! `holds_lease_epoch`, sends a real `acquire`, so every lease and
+//! attachment comes from the host's own rules. Each client name is its own
+//! principal (r8 §H).
 //!
 //! Sessions with `chat` get a `ChatSession` the r8 steps feed
 //! (`chat_history`, `chat_message`, `chat_evict`, `chat_turn`,
@@ -32,10 +33,9 @@ use super::host::{
     StartRequest, StartVerdict, random_ids, reconcile_turn,
 };
 use super::journal::{Journal, MemJournal, TurnIds};
-use super::revision::{FEATURES, REVISION};
 use super::wire::{
-    self, ApprovalCloseReason, ApprovalDecision, Binding, ClientKind, DecodeError, Envelope, Op,
-    Permission, ReceiptKind, SessionMessage, Target,
+    self, ApprovalCloseReason, ApprovalDecision, Binding, ClientKind, DecodeError, Envelope,
+    ErrorCode, Op, Permission, ReceiptKind, SessionMessage, Target,
 };
 use crate::chat::adapter::{ApprovalCard, ApprovalCardState, Outcome, Part};
 use crate::chat::history::{self, Conversations, HistoryCall, HistoryKey, Opening, is_card};
@@ -51,6 +51,24 @@ pub const AUTHORIZATION_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The adapter's draft check refusing a prompt (`chat::session`).
 pub const DRAFT_REFUSAL: &str = "the terminal has unsent input; finish or clear it there";
+
+/// Attaches a client as the runtime attaches an admitted r9 channel:
+/// `connect`, then `welcome_r9` (session-v1 R9.8; the session host admits
+/// no r8 `hello`, "No r8 admission"). How the harness and the tests attach
+/// every client. Returns the effects of both, in order, and the welcome's
+/// refusal, if any (`busy` once the journal halted, r8 §I: the attachment
+/// then stays connected, unwelcomed). `Err`: the host refused the connect.
+pub fn connect_welcomed<J: Journal>(
+    host: &mut SessionHost<J>,
+    attach: Attach,
+    now: u64,
+) -> Result<(Vec<Effect>, Option<ErrorCode>), String> {
+    let att = attach.attachment_gen.clone();
+    let mut fx = host.connect(attach)?;
+    let refused = host.welcome_r9(&att, now).err();
+    fx.extend(host.take_effects());
+    Ok((fx, refused))
+}
 
 /// The fake PTY and dispatcher.
 #[derive(Debug)]
@@ -471,7 +489,8 @@ impl<J: Journal> FakeRuntime<J> {
                 },
             );
             if c.welcome == Some(false) {
-                // r8: the steps send this client's `hello`.
+                // Connected, never welcomed: nothing the steps send it is a
+                // request (no `hello` welcomes it).
                 rt.connect_unwelcomed(&c.name, &c.attachment_gen)?;
             } else {
                 rt.attach(&c.name, &c.attachment_gen)?;
@@ -491,7 +510,7 @@ impl<J: Journal> FakeRuntime<J> {
         Self::with_journal(&setup, config, journal).expect("fake runtime")
     }
 
-    /// Connects `client` on a new attachment without `hello`.
+    /// Connects `client` on a new attachment, unwelcomed.
     pub fn connect_only(
         &mut self,
         client: &str,
@@ -499,24 +518,55 @@ impl<J: Journal> FakeRuntime<J> {
         permissions: Vec<Permission>,
         authorization_ms: u64,
     ) {
+        let attach = self.new_client(client, attachment_gen, permissions, authorization_ms);
+        let fx = self.host.connect(attach).expect("connect");
+        self.register(client, attachment_gen);
+        self.apply(fx);
+    }
+
+    /// Connects `client` on a new attachment and welcomes it
+    /// (`connect_welcomed`), which must succeed.
+    pub fn connect_welcomed(
+        &mut self,
+        client: &str,
+        attachment_gen: &str,
+        permissions: Vec<Permission>,
+        authorization_ms: u64,
+    ) {
+        let attach = self.new_client(client, attachment_gen, permissions, authorization_ms);
+        let (fx, refused) = connect_welcomed(&mut self.host, attach, self.now).expect("connect");
+        self.register(client, attachment_gen);
+        self.apply(fx);
+        assert_eq!(refused, None, "{client} not welcomed");
+    }
+
+    /// A native client of these permissions on `attachment_gen`, and its
+    /// `Attach` (its name its principal).
+    fn new_client(
+        &mut self,
+        client: &str,
+        attachment_gen: &str,
+        permissions: Vec<Permission>,
+        authorization_ms: u64,
+    ) -> Attach {
         let c = Client {
             attachment_gen: attachment_gen.to_string(),
             permissions: permissions.clone(),
             client_kind: ClientKind::Native,
         };
         self.clients.insert(client.to_string(), c);
-        let fx = self
-            .host
-            .connect(Attach {
-                client: client.to_string(),
-                principal: client.to_string(),
-                attachment_gen: attachment_gen.to_string(),
-                permissions,
-                client_kind: ClientKind::Native,
-                authorization_ms,
-            })
-            .expect("connect");
-        self.apply(fx);
+        Attach {
+            client: client.to_string(),
+            principal: client.to_string(),
+            attachment_gen: attachment_gen.to_string(),
+            permissions,
+            client_kind: ClientKind::Native,
+            authorization_ms,
+        }
+    }
+
+    /// Messages to `attachment_gen` go to `client` from now on.
+    fn register(&mut self, client: &str, attachment_gen: &str) {
         self.names
             .insert(attachment_gen.to_string(), client.to_string());
         self.live
@@ -531,73 +581,44 @@ impl<J: Journal> FakeRuntime<J> {
         self.clients[client].attachment_gen.clone()
     }
 
-    /// A new attachment for `client` without `hello` (fencing the previous
-    /// one).
-    fn connect_unwelcomed(&mut self, client: &str, attachment_gen: &str) -> Result<(), String> {
+    /// `client`'s `Attach` on a new attachment `attachment_gen` (fencing
+    /// the previous one when connected): its permissions and kind as set.
+    fn reattach(&mut self, client: &str, attachment_gen: &str) -> Result<Attach, String> {
         let c = self.clients.get_mut(client).ok_or("unknown client")?;
         c.attachment_gen = attachment_gen.to_string();
-        let attach = Attach {
+        Ok(Attach {
             client: client.to_string(),
             principal: client.to_string(),
             attachment_gen: attachment_gen.to_string(),
             permissions: c.permissions.clone(),
             client_kind: c.client_kind,
             authorization_ms: AUTHORIZATION_MS,
-        };
+        })
+    }
+
+    /// A new attachment for `client`, never welcomed (fencing the previous
+    /// one).
+    fn connect_unwelcomed(&mut self, client: &str, attachment_gen: &str) -> Result<(), String> {
+        let attach = self.reattach(client, attachment_gen)?;
         let fx = self.host.connect(attach)?;
+        self.register(client, attachment_gen);
         self.apply(fx);
-        self.names
-            .insert(attachment_gen.to_string(), client.to_string());
-        self.live
-            .insert(attachment_gen.to_string(), client.to_string());
         Ok(())
     }
 
-    /// A new attachment for `client`: connect (fencing the previous one),
-    /// `hello{revision: 8}`, and the checked `welcome` (r8: it echoes the
-    /// revision and advertises `revision::FEATURES`) taken off the queue. A
-    /// halted journal welcomes nobody (r8 §I): the client stays connected,
-    /// unwelcomed.
+    /// A new attachment for `client`, connected and welcomed
+    /// (`connect_welcomed`, fencing the previous one), as a fresh r9
+    /// channel of the same principal is. A halted journal welcomes nobody
+    /// (r8 §I): the client stays connected, unwelcomed.
     pub fn attach(&mut self, client: &str, attachment_gen: &str) -> Result<(), String> {
-        self.connect_unwelcomed(client, attachment_gen)?;
-        let hello = Op::Hello {
-            revision: Some(REVISION),
-            resume: None,
-        };
-        let fx = self
-            .host
-            .receive_decoded(attachment_gen, Ok(message(hello)), self.now);
+        let attach = self.reattach(client, attachment_gen)?;
+        let (fx, refused) = connect_welcomed(&mut self.host, attach, self.now)?;
+        self.register(client, attachment_gen);
         self.apply(fx);
-        let i = self.out.iter().rposition(|(n, m)| {
-            n == client && matches!(m, Envelope::Session(s) if matches!(s.op, Op::Welcome { .. }))
-        });
-        let i = match i {
-            Some(i) => i,
-            None if self.host.journal_halted() => return Ok(()),
-            None => return Err("no welcome".into()),
-        };
-        let (_, welcome) = self.out.remove(i);
-        match welcome {
-            Envelope::Session(SessionMessage {
-                op:
-                    Op::Welcome {
-                        attachment_gen: g,
-                        revision,
-                        features,
-                        ..
-                    },
-                ..
-            }) if g == attachment_gen => {
-                let advertised: Vec<&str> = FEATURES.to_vec();
-                let got: Option<Vec<&str>> = features
-                    .as_ref()
-                    .map(|f| f.iter().map(String::as_str).collect());
-                if revision != Some(REVISION) || got.as_ref() != Some(&advertised) {
-                    return Err(format!("welcome revision {revision:?} features {got:?}"));
-                }
-                Ok(())
-            }
-            other => Err(format!("unexpected welcome {other:?}")),
+        match refused {
+            None => Ok(()),
+            Some(ErrorCode::Busy) if self.host.journal_halted() => Ok(()),
+            Some(code) => Err(format!("{client} not welcomed: {code:?}")),
         }
     }
 
@@ -697,17 +718,6 @@ impl<J: Journal> FakeRuntime<J> {
                 Effect::Close { attachment } => {
                     if self.live.remove(&attachment).is_none() {
                         self.foreign.push(Effect::Close { attachment });
-                    }
-                }
-                // A second `hello` replaced the client's attachment on the
-                // same transport: its messages go to the new one.
-                Effect::Replaced { old, new } => {
-                    if let Some(name) = self.live.remove(&old) {
-                        if let Some(c) = self.clients.get_mut(&name) {
-                            c.attachment_gen = new.clone();
-                        }
-                        self.names.insert(new.clone(), name.clone());
-                        self.live.insert(new, name);
                     }
                 }
                 Effect::PtyWrite { ref origin, .. } => {
@@ -1380,18 +1390,12 @@ impl<J: Journal> FakeRuntime<J> {
     /// until `HostWorkVerdict` says otherwise.
     pub fn host_work_connect(&mut self) {
         let att = uuid::Uuid::new_v4().to_string();
-        self.connect_only(
+        self.connect_welcomed(
             wire::HOST_WORK_PRINCIPAL,
             &att,
             vec![Permission::View, Permission::Control],
             AUTHORIZATION_MS,
         );
-        let now = self.now;
-        self.host
-            .welcome_r9(&att, now)
-            .expect("host-work is welcomed");
-        let fx = self.host.take_effects();
-        self.apply(fx);
         self.host_work_go.store(true, Ordering::SeqCst);
         let check = HostWorkCheck(self.host_work_go.clone());
         self.host.set_start_check(Box::new(check));
@@ -1527,37 +1531,13 @@ impl<J: Journal + FailFsync> HostUnderTest for FakeRuntime<J> {
                 self.live.remove(&att);
                 self.host.disconnect(&att)
             }
+            // No resume in r9: a fresh channel, a new attachment of the
+            // same principal, as a reconnect.
             HostEvent::Resume {
                 client,
                 attachment_gen,
-            } => {
-                // Compatibility mode has no resume: the host refuses it and
-                // the new attachment stays unwelcomed.
-                let c = self.clients.get_mut(client).ok_or("unknown client")?;
-                c.attachment_gen = attachment_gen.clone();
-                let attach = Attach {
-                    client: client.clone(),
-                    principal: client.clone(),
-                    attachment_gen: attachment_gen.clone(),
-                    permissions: c.permissions.clone(),
-                    client_kind: c.client_kind,
-                    authorization_ms: AUTHORIZATION_MS,
-                };
-                let fx = self.host.connect(attach)?;
-                self.apply(fx);
-                self.names.insert(attachment_gen.clone(), client.clone());
-                self.live.insert(attachment_gen.clone(), client.clone());
-                let resume = Some(wire::Resume {
-                    controller_session: uuid::Uuid::new_v4().to_string(),
-                });
-                let hello = Op::Hello {
-                    revision: Some(REVISION),
-                    resume,
-                };
-                self.host
-                    .receive_decoded(attachment_gen, Ok(message(hello)), self.now)
             }
-            HostEvent::Reconnect {
+            | HostEvent::Reconnect {
                 client,
                 attachment_gen,
             } => return self.attach(client, attachment_gen),

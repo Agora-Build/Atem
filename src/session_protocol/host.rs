@@ -1,12 +1,12 @@
 //! The host authority for atem-session v1 (contract r8, the inner protocol
-//! of r9's channels): revision admission (r8 §A: only `hello{revision: 8}`
-//! is welcomed, `welcome` names the revision and `revision::FEATURES`, and
-//! only where no r8 refusal is set: the runtime refuses every r8 `hello`,
-//! `set_r8_refusal`, and welcomes r9 channels with `welcome_r9`; ops of
-//! unadvertised features and the forms r8 removed are `unsupported_version`),
-//! attachments and hello/welcome (§3), the session registry with a
-//! per-attachment `seq` (§4), control leases with input-epoch fencing (§5),
-//! submissions with durable receipts (§6) and errors without disclosure (§7).
+//! of r9's channels): attachments, welcomed only as r9 channels are
+//! (`welcome_r9`, R9.8; session-v1 "No r8 admission": every `hello` it
+//! reads, one that doesn't decode included, is `unsupported_version` naming
+//! revision 9, [`R8_REMOVED`], and nothing else happens; ops of unadvertised
+//! features and the forms r8 removed are `unsupported_version`), the session
+//! registry with a per-attachment `seq` (§4), control leases with
+//! input-epoch fencing (§5), submissions with durable receipts (§6) and
+//! errors without disclosure (§7).
 //!
 //! `SessionHost` is pure: it never touches sockets, PTYs, processes or files.
 //! Time is the injected monotonic clock (`advance`, and the `now` passed with
@@ -48,27 +48,28 @@
 //! (`close_approval(answered_terminal)`), and lease changes never close one.
 //!
 //! Principals and the control fence (r8 §H): every attachment speaks for
-//! the principal its link authenticated (`Attach::principal`; today one per
-//! link, the paired, verified Astation, while the fixture harness gives each
-//! client its own). Per principal the journal keeps whether it holds
-//! `control` and a `control_gen` that only rises; accepted work records its
-//! submitter's principal and generation and runs only while that principal
-//! holds `control` at that generation. A connect that takes `control` away
-//! writes the fence first (`Record::Control`), then fences the principal's
-//! attachments with `control`, revokes its leases and rejects its queued
-//! work (`control revoked`); if a write of that step fails it does the same
-//! in memory and the journal halts.
+//! the principal its channel authenticated (`Attach::principal`: the one r9
+//! admission named, or the host's own internal ones; the fixture harness
+//! gives each client its own). Per principal the journal keeps whether it
+//! holds `control` and a `control_gen` that only rises; accepted work
+//! records its submitter's principal and generation and runs only while that
+//! principal holds `control` at that generation. A connect that takes
+//! `control` away writes the fence first (`Record::Control`), then fences
+//! the principal's attachments with `control`, revokes its leases and
+//! rejects its queued work (`control revoked`); if a write of that step
+//! fails it does the same in memory and the journal halts.
 //!
 //! Persistence (r8 §I): a request is accepted only once its `accepted`
 //! record is durable. Any failed journal write halts the journal: every
-//! session request but `hello` is `busy` (`journal halted; restart Atem`), a
-//! `hello` is not welcomed, nothing queued is dispatched and no remote byte
-//! passes `admit_write`, until the runtime restarts (`restart_at`, or a new
-//! process over the reopened journal). A failed admission write is put on
-//! the refusal list before its `busy` (`acceptance not recorded`); if even
-//! that fails the link is closed without a reply. An orderly stop with a
-//! healthy journal writes the clean-close record (`close_cleanly`). At start
-//! (`recover`) recovered queued work is resolved in the appendix's order:
+//! session request but `hello` is `busy` (`journal halted; restart Atem`),
+//! nothing is welcomed (`welcome_r9` is `busy`), nothing queued is
+//! dispatched and no remote byte passes `admit_write`, until the runtime
+//! restarts (`restart_at`, or a new process over the reopened journal). A
+//! failed admission write is put on the refusal list before its `busy`
+//! (`acceptance not recorded`); if even that fails the link is closed
+//! without a reply. An orderly stop with a healthy journal writes the
+//! clean-close record (`close_cleanly`). At start (`recover`) recovered
+//! queued work is resolved in the appendix's order:
 //! refused (the detail its refusal-list entry records: `acceptance not
 //! confirmed`, or `withdrawn by the host`), no clean close or lost control
 //! history (`authorization history unknown`: a queued request whose
@@ -93,7 +94,7 @@
 //! Delegated host work (session-v1 R9.14, planned; only behind the
 //! runtime's debug-only hook): the host-local `host-work` principal has one
 //! internal attachment, connected and welcomed by the runtime (`welcome_r9`;
-//! an r8 `hello` never welcomes it) with `view` and `control`. It is no
+//! a `hello` on it is `unauthorized`) with `view` and `control`. It is no
 //! remote principal and is never fenced: its `control_gen` stays 1 through
 //! device-list fences, freezes and faults. It submits only through
 //! `submit_host_work`, whose provenance (`task_id`, `sender`) is recorded
@@ -122,7 +123,7 @@
 use super::canonical::{self, MAX_SAFE_INTEGER};
 pub use super::journal::Provenance;
 use super::journal::{self, ControlState, Journal, JournalError, Record, Refusal, Stored, TurnIds};
-use super::revision::{FEATURES, RECEIPT_RESULT, REVISION};
+use super::revision::{FEATURES, RECEIPT_RESULT};
 use super::wire::{
     self, Activity, AlwaysRule, ApprovalAnswer, ApprovalCloseReason, ApprovalDecision,
     ApprovalRequest, Binding, ClientKind, Controller, Coverage, DecodeError, Descriptor, Envelope,
@@ -146,9 +147,6 @@ pub const TOMBSTONE_MS: u64 = 10 * 60 * 1000;
 pub const RECEIPT_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// An interrupt or stop that shows no effect within this is `outcome_unknown`.
 pub const OBSERVE_MS: u64 = 10_000;
-/// A transport's attachment is replaced by a second `hello` at most once per
-/// this interval (r7.1); more often is `busy`.
-pub const REPLACE_INTERVAL_MS: u64 = 1_000;
 /// Lease epochs are reserved durably in blocks, so an epoch is never issued
 /// twice across restarts without an fsync per grant.
 pub const LEASE_EPOCH_BLOCK: u64 = 64;
@@ -192,13 +190,14 @@ pub const DETAIL_REPAIR: &str = "host counters exhausted; pair again";
 /// A completed `prompt` receipt's `detail`: its turn's outcome (chat-v1
 /// `complete.outcome`), kept in the journal as one of these two words.
 pub const DETAIL_TURN_DONE: &str = "done";
-/// An r8 `hello` on a host with a device list (r9 "No compatibility").
-pub const R8_REFUSED: &str = "this host has a device list: connect with atem-session revision 9";
-/// An r8 `hello` on a host with no device list (session-v1 "No r8
-/// admission"): no remote client is served until one is pinned.
-pub const R8_REFUSED_NO_PIN: &str =
-    "no device list pinned: Atem serves remote sessions only over r9 (run atem pair verify)";
 pub const DETAIL_TURN_INTERRUPTED: &str = "interrupted";
+/// The detail of every `hello` the session host reads (session-v1 "No r8
+/// admission"): `unsupported_version`, `revision: 9`, nothing else happens.
+/// It can't tell a host with a device list from one without; no remote
+/// `hello` reaches it (the runtime answers the link's itself, and r9
+/// admission refuses one inside a channel).
+pub const R8_REMOVED: &str =
+    "atem-session r8 admission is removed: connect through an atem-ch1 channel (revision 9)";
 /// A `host-work` request its start check refused, or host-work withdrew
 /// (session-v1 R9.14 items 3, 4): `rejected` before any effect.
 pub const DETAIL_WITHDRAWN_BY_HOST: &str = "withdrawn by the host";
@@ -302,14 +301,6 @@ pub enum Effect {
     /// The attachment is fenced: close its transport.
     Close {
         attachment: String,
-    },
-    /// A second `hello` on the welcomed attachment `old` fenced it and
-    /// replaced it with `new` on the same transport (r7.1; only where r8
-    /// `hello`s are welcomed, never in the runtime): route that transport's
-    /// messages to `new` from now on. Comes before anything sent to `new`.
-    Replaced {
-        old: String,
-        new: String,
     },
     PtyWrite {
         session_id: String,
@@ -811,9 +802,6 @@ struct Attachment {
     registry_seq: Option<u64>,
     /// session_id → terminal-v1 stream id.
     streams: HashMap<String, String>,
-    /// When this attachment replaced an earlier one with a second `hello`
-    /// (host clock); a replacement within `REPLACE_INTERVAL_MS` is `busy`.
-    replaced_at: Option<u64>,
 }
 
 impl Attachment {
@@ -897,12 +885,6 @@ pub struct SessionHost<J: Journal> {
     /// How the request being refused is answered beyond its code.
     refused: Refused,
     out: Vec<Effect>,
-    /// An r8 `hello` is refused (`unsupported_version`, `revision: 9`) with
-    /// this detail, and nothing is welcomed outside the channel: the
-    /// runtime refuses every one (session-v1 "No r8 admission"; r9 §R9.7a
-    /// 7, "No compatibility"). `None`, the default: welcomed as r8 §A says
-    /// (the in-process harnesses).
-    r8_refusal: Option<&'static str>,
     /// The provenance of the `host-work` submit being admitted
     /// (`submit_host_work`, session-v1 R9.14 item 2), recorded with its
     /// `accepted`; `None` for every other request.
@@ -982,7 +964,6 @@ impl<J: Journal> SessionHost<J> {
             waiting: BTreeSet::new(),
             refused: Refused::default(),
             out: Vec::new(),
-            r8_refusal: None,
             admitting: None,
             start_check: None,
             listed: HashMap::new(),
@@ -1266,7 +1247,8 @@ impl<J: Journal> SessionHost<J> {
 
     /// A new authenticated attachment. Any earlier attachment of the same
     /// client is fenced first (closed; anything still arriving on it is
-    /// refused). It holds no lease and must `hello` before anything else.
+    /// refused). It holds no lease, and nothing it sends is a request until
+    /// `welcome_r9` welcomed it.
     ///
     /// The link's permissions are what its principal holds now (r8 §H): a
     /// principal that loses `control` is fenced first (`revoke_control`),
@@ -1311,7 +1293,6 @@ impl<J: Journal> SessionHost<J> {
                 authorization_deadline: deadline,
                 registry_seq: None,
                 streams: HashMap::new(),
-                replaced_at: None,
             },
         );
         Ok(self.take())
@@ -2859,10 +2840,7 @@ impl<J: Journal> SessionHost<J> {
         match msg {
             // Removed ops (§0) and invalid representations: no effect. A
             // `hello` that doesn't decode is refused as any `hello` is.
-            Err(e) if e.hello => match self.r8_refusal {
-                Some(detail) => self.refuse_r8_hello(attachment, e.id, detail),
-                None => self.refuse_hello(attachment, e.id),
-            },
+            Err(e) if e.hello => self.refuse_hello(attachment, e.id),
             Err(e) => self.error(attachment, e.id, e.code, None),
             Ok(Envelope::Session(m)) => self.on_session(attachment, m),
             Ok(Envelope::Family(f)) => self.on_family(attachment, f),
@@ -3148,48 +3126,31 @@ impl<J: Journal> SessionHost<J> {
         self.send(att, re, op);
     }
 
-    /// r8 §A, where no r8 refusal is set (the in-process harnesses): a
-    /// `hello` without `revision: 8` (absent, another number or not an
-    /// integer) gets `unsupported_version` naming the host's revision, and
-    /// nothing else happens: no attachment is welcomed or replaced.
+    /// A `hello` (any revision, or one that doesn't decode) is
+    /// `unsupported_version` naming revision 9, with [`R8_REMOVED`], and
+    /// nothing else happens (session-v1 "No r8 admission": r9 clients come
+    /// through `atem-ch1`, §R9.7a, and are welcomed with `welcome_r9`). Only
+    /// the `host-work` attachment's decoded `hello` is `unauthorized` instead
+    /// (R9.14 item 1).
     fn refuse_hello(&mut self, attachment: &str, re: Option<String>) {
         let op = Op::Error {
             code: ErrorCode::UnsupportedVersion,
-            detail: Some(format!("atem-session revision {REVISION} required")),
-            revision: Some(REVISION),
-            controller: None,
-        };
-        self.send(attachment, re, op);
-    }
-
-    /// An r8 `hello` (any revision, or one that doesn't decode) on a host
-    /// that refuses them is `unsupported_version` naming revision 9, with
-    /// `detail` (why), and nothing else happens: r9 clients come through
-    /// `atem-ch1` (§R9.7a).
-    fn refuse_r8_hello(&mut self, attachment: &str, re: Option<String>, detail: &str) {
-        let op = Op::Error {
-            code: ErrorCode::UnsupportedVersion,
-            detail: Some(detail.to_string()),
+            detail: Some(R8_REMOVED.to_string()),
             revision: Some(atem_client::session::r9::REVISION),
             controller: None,
         };
         self.send(attachment, re, op);
     }
 
-    /// Refuses every r8 `hello` (one that doesn't decode included) with
-    /// `detail` ([`R8_REFUSED`] on a host with a device list,
-    /// [`R8_REFUSED_NO_PIN`] without one), or (`None`) welcomes them as r8
-    /// §A says: the in-process harnesses only.
-    pub fn set_r8_refusal(&mut self, detail: Option<&'static str>) {
-        self.r8_refusal = detail;
-    }
-
     /// r9 (§R9.8): welcomes the connected attachment `att` admitted through
-    /// `atem-ch1` (no r8 `hello`: the channel's `hello` was judged by the
-    /// r9 admission). Returns its new `controller_session` and the
-    /// authorization left. Refused like an r8 `hello`: `busy` once the
-    /// journal halted (r8 §I), `paused` past the authorization deadline.
-    /// A principal welcomed with `control` is confirmed (r8 §H).
+    /// `atem-ch1` (the channel's `hello` was judged by the r9 admission),
+    /// the only way an attachment is welcomed. Returns its new
+    /// `controller_session` and the authorization left. Refused:
+    /// `unauthorized` for an attachment it doesn't know, `busy` once the
+    /// journal halted (r8 §I) or the host's counters ran out,
+    /// `invalid_request` for one welcomed already, `paused` past the
+    /// authorization deadline. A principal welcomed with `control` is
+    /// confirmed (r8 §H).
     pub fn welcome_r9(&mut self, att: &str, now: u64) -> Result<(String, u64), ErrorCode> {
         self.tick(now);
         let Some(a) = self.attachments.get(att) else {
@@ -3253,16 +3214,10 @@ impl<J: Journal> SessionHost<J> {
             Op::Hello { .. } if is_host_work(&self.attachments[att].principal) => {
                 Err(ErrorCode::Unauthorized)
             }
-            Op::Hello { .. } if self.r8_refusal.is_some() => {
-                let detail = self.r8_refusal.unwrap_or_default();
-                self.refuse_r8_hello(att, re, detail);
-                return;
-            }
-            Op::Hello { revision, .. } if revision != Some(REVISION) => {
+            Op::Hello { .. } => {
                 self.refuse_hello(att, re);
                 return;
             }
-            Op::Hello { resume, .. } => self.hello(att, re.clone(), resume.is_some()),
             Op::ResumeProof { .. } => Err(ErrorCode::Unauthorized),
             op => self.admit_request(att).and_then(|()| match op {
                 Op::List {} => self.list(att, re.clone()),
@@ -3299,102 +3254,6 @@ impl<J: Journal> SessionHost<J> {
             self.refuse(att, re, code);
         }
         self.refused = Refused::default();
-    }
-
-    /// Compatibility mode (§3, r7.1): no resume; every `hello` gets a new
-    /// `controller_session` and holds no lease. A `hello` on an attachment
-    /// that was already welcomed replaces it (`replace`); each attachment is
-    /// still welcomed once.
-    fn hello(&mut self, att: &str, re: Option<String>, resume: bool) -> Checked {
-        if resume {
-            return Err(ErrorCode::Unauthorized);
-        }
-        if self.journal_halted {
-            // r8 §I: not welcomed until the restart (every other request on
-            // the link is `busy`).
-            return Ok(());
-        }
-        if self.now >= self.attachments[att].authorization_deadline {
-            return Err(ErrorCode::Paused);
-        }
-        let replaced;
-        let att = if self.attachments[att].welcomed() {
-            replaced = self.replace(att)?;
-            replaced.as_str()
-        } else {
-            att
-        };
-        let controller_session = self.new_id();
-        let (now, wall) = (self.now, self.wall());
-        let a = self.attachments.get_mut(att).unwrap();
-        a.controller_session = Some(controller_session.clone());
-        let op = Op::Welcome {
-            account_id: self.ctx.account_id.clone(),
-            atem_device_id: self.ctx.atem_device_id.clone(),
-            host_trust_gen: self.ctx.host_trust_gen,
-            runtime_gen: self.ctx.runtime_gen.clone(),
-            controller_session,
-            attachment_gen: att.to_string(),
-            client_kind: a.client_kind,
-            permissions: a.permissions.clone(),
-            authorization_ms_left: a.authorization_deadline - now,
-            server_time: wall,
-            revision: Some(REVISION),
-            features: Some(FEATURES.iter().map(|f| f.to_string()).collect()),
-        };
-        self.send(att, re, op);
-        // r8 §H: a principal welcomed with `control` is confirmed in this
-        // run; its recovered work may run.
-        if self.attachments[att].can(Permission::Control) {
-            let principal = self.attachments[att].principal.clone();
-            self.confirm(&principal);
-        }
-        Ok(())
-    }
-
-    /// Fences the welcomed attachment `old` as a transport drop would, and
-    /// puts a new, unwelcomed attachment of the same client in its place:
-    /// same permissions, kind and authorization deadline (not renewed). Its
-    /// leases end now (none is carried over); its streams close and its
-    /// replies stop. Receipts and pending approvals stay. At most one
-    /// replacement per `REPLACE_INTERVAL_MS` and transport (`busy`).
-    fn replace(&mut self, old: &str) -> Checked<String> {
-        let a = self.attachments[old].clone();
-        if a.replaced_at
-            .is_some_and(|t| self.now < t.saturating_add(REPLACE_INTERVAL_MS))
-        {
-            return Err(ErrorCode::Busy);
-        }
-        let new = uuid::Uuid::new_v4().to_string();
-        self.out.push(Effect::Replaced {
-            old: old.to_string(),
-            new: new.clone(),
-        });
-        let held: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|(_, s)| s.lease.as_ref().is_some_and(|l| l.attachment == old))
-            .map(|(id, _)| id.clone())
-            .collect();
-        self.drop_attachment(old);
-        for sid in held {
-            self.end_lease(&sid, LeaseChangeReason::Released, None);
-        }
-        self.attachments.insert(
-            new.clone(),
-            Attachment {
-                client: a.client,
-                principal: a.principal,
-                controller_session: None,
-                permissions: a.permissions,
-                client_kind: a.client_kind,
-                authorization_deadline: a.authorization_deadline,
-                registry_seq: None,
-                streams: HashMap::new(),
-                replaced_at: Some(self.now),
-            },
-        );
-        Ok(new)
     }
 
     /// The binding names this host, this attachment and a live session the

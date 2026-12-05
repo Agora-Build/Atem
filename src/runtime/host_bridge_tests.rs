@@ -1838,7 +1838,7 @@ fn interrupts_write_esc_only_while_a_turn_is_known_to_run() {
 /// detail naming the missing pin, and runtime.log said why at the start.
 #[test]
 fn an_unpinned_host_refuses_r8_and_names_the_missing_pin() {
-    use crate::session_protocol::host::R8_REFUSED_NO_PIN;
+    use super::R8_REFUSED_NO_PIN;
     local(async {
         super::NO_LIST_SAID.with(|said| said.set(0));
         let mut rt = Runtime::start(true).await;
@@ -1909,7 +1909,7 @@ fn an_unpinned_host_refuses_r8_and_names_the_missing_pin() {
 /// paired (`atem pair verify` would answer "Not paired").
 #[test]
 fn the_runtime_says_why_once_at_start() {
-    use crate::session_protocol::host::{R8_REFUSED, R8_REFUSED_NO_PIN};
+    use super::{R8_REFUSED, R8_REFUSED_NO_PIN};
     let said = || super::NO_LIST_SAID.with(std::cell::Cell::get);
     local(async {
         super::NO_LIST_SAID.with(|n| n.set(0));
@@ -4876,8 +4876,8 @@ fn host_work_attachment_exists_only_with_the_hook() {
 }
 
 /// A new attachment (and so a new `controller_session`) at every start,
-/// the session host's restart under a new identity included; an r8 `hello`
-/// never welcomes it, and nothing addressed to it leaves the host.
+/// the session host's restart under a new identity included; a `hello` on
+/// it is `unauthorized`, and nothing addressed to it leaves the host.
 #[test]
 fn host_work_attachment_is_new_at_each_start_and_never_welcomed_over_a_link() {
     use crate::session_protocol::host::Effect;
@@ -4895,18 +4895,15 @@ fn host_work_attachment_is_new_at_each_start_and_never_welcomed_over_a_link() {
     let mut bridge = open();
     pass(&mut bridge, &mut app);
     let first = bridge.host_work_attachment().unwrap().to_string();
-    // Welcomed only through the internal path: an r8 `hello` on it is
-    // refused and replaces nothing.
+    // Welcomed only through the internal path: a `hello` on it is refused
+    // `unauthorized` (R9.14 item 1), and nothing else happens.
     let hello = json!({"type": "session", "data": {"v": 1, "op": "hello",
         "id": uuid::Uuid::new_v4().to_string(), "revision": 8}});
     let now = bridge.clock.now();
     let effects = bridge
         .host
         .receive(&first, hello.to_string().as_bytes(), now);
-    assert!(
-        !effects.iter().any(|e| matches!(e, Effect::Replaced { .. })),
-        "{effects:?}"
-    );
+    assert_eq!(effects.len(), 1, "{effects:?}");
     let sent: Vec<&Op> = effects
         .iter()
         .filter_map(|e| match e {
