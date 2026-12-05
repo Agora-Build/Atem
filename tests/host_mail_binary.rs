@@ -322,7 +322,11 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
         if self.via == Via::Local && self.hook == Hook::Off {
             return;
         }
-        support::station::proved(&self.station, self.link(), self.hook == Hook::Senders);
+        support::station::serve_until_verified(
+            &self.station,
+            self.link(),
+            self.hook == Hook::Senders,
+        );
     }
 
     /// `atem runtime` with the rig's hooks, its output appended to

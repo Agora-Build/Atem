@@ -110,9 +110,10 @@ impl HostFeatures {
                 e => Error::Strict(e),
             })?;
         let o = value.as_object().ok_or(Error::Malformed("not an object"))?;
-        if o.get("type").and_then(Value::as_str) != Some("relay")
-            || o.get("op").and_then(Value::as_str) != Some(OP_HOST_FEATURES)
-        {
+        if o.get("type").and_then(Value::as_str) != Some("relay") {
+            return Err(Error::Malformed("type"));
+        }
+        if o.get("op").and_then(Value::as_str) != Some(OP_HOST_FEATURES) {
             return Err(Error::Malformed("op"));
         }
         if o.get("v").and_then(Value::as_u64) != Some(1) {
@@ -139,8 +140,14 @@ impl HostFeatures {
 
 /// Whether `text` names the message's `op` at its top level: a peek that
 /// builds no tree (the other fields are skipped, not kept), for a reader to
-/// route a relay message to [`HostFeatures::parse`].
+/// route a relay message to [`HostFeatures::parse`]. Text over
+/// [`MAX_HOST_FEATURES_BYTES`] is no `host_features` (the reader would
+/// refuse it `TooLarge`), and isn't peeked at all: the peek's cost stays
+/// bounded whatever the caller read.
 pub fn is_host_features(text: &str) -> bool {
+    if text.len() > MAX_HOST_FEATURES_BYTES {
+        return false;
+    }
     #[derive(Deserialize)]
     struct Peek<'a> {
         #[serde(borrow, rename = "type")]
@@ -183,6 +190,10 @@ mod tests {
             r#"{"type":"channel","op":"host_features"}"#
         ));
         assert!(!is_host_features("nope"));
+        // Over the bound: not peeked, no `host_features`; at it, peeked.
+        let at_bound = format!("{WIRE}{}", " ".repeat(MAX_HOST_FEATURES_BYTES - WIRE.len()));
+        assert!(is_host_features(&at_bound));
+        assert!(!is_host_features(&format!("{at_bound} ")));
     }
 
     #[test]
@@ -252,6 +263,24 @@ mod tests {
         for (text, want) in cases {
             assert_eq!(code(&text), want, "{text}");
         }
+        // `type` and `op` are told apart, and a key's case counts.
+        let refusal = |text: &str| HostFeatures::parse(text.as_bytes()).unwrap_err();
+        assert_eq!(
+            refusal(r#"{"type":"channel","op":"host_features","v":1,"features":[]}"#),
+            Error::Malformed("type")
+        );
+        assert_eq!(
+            refusal(r#"{"type":"relay","op":"service_suspended","v":1,"features":[]}"#),
+            Error::Malformed("op")
+        );
+        assert_eq!(
+            refusal(r#"{"Type":"relay","op":"host_features","v":1,"features":[]}"#),
+            Error::Malformed("type")
+        );
+        assert_eq!(
+            refusal(r#"{"type":"relay","op":"host_features","v":1,"Features":[]}"#),
+            Error::Malformed("fields")
+        );
         // 64 bytes and 8 names are the limits and read; 1 KiB exactly reads.
         let max = HostFeatures::new(&["a".repeat(64)]).unwrap();
         assert!(HostFeatures::parse(max.to_json().as_bytes()).is_ok());

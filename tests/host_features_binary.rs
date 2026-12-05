@@ -31,7 +31,7 @@ use support::delegated::{WAIT, hosting_toml, private};
 use support::host_clock::HostClock;
 use support::r9::write_pin;
 use support::r9log::{MAC, TestLog, secret};
-use support::station::{FakeStation, FeaturesSeen, FeaturesTaken, proved};
+use support::station::{FakeStation, FeaturesSeen, FeaturesTaken, serve_until_verified};
 use support::{Sandbox, within};
 use tokio_tungstenite::tungstenite::{self, Message as WsMessage, stream::MaybeTlsStream};
 
@@ -576,18 +576,36 @@ impl Rig {
 
     /// A round trip on the host's link that a release build observes too:
     /// a session `hello` the host must answer (an r9 host with a pinned
-    /// list refuses it, `unsupported_version`), sent again each second
-    /// until its answer comes back. The link is one ordered socket: what
-    /// the host sent before that answer (a `host_features` after a
-    /// verdict) reached the fake Station's tap first.
+    /// list refuses it, `unsupported_version`), or on a routed link, which
+    /// carries no session message (r9 channels only, §R9.7b), a channel
+    /// `frame` for a handle the host doesn't hold, answered `close`
+    /// `unknown_channel` (§R9.7a); sent again each second, a new id or
+    /// handle each time, until its answer comes back. The link is one
+    /// ordered socket: what the host sent before that answer (a
+    /// `host_features` after a verdict) reached the fake Station's tap
+    /// first.
     #[track_caller]
     fn round_trip(&self) {
         let deadline = Instant::now() + WAIT;
         loop {
             let id = uuid::Uuid::new_v4().to_string();
-            let hello = json!({"type": "session",
-                "data": {"v": 1, "op": "hello", "id": id, "revision": 8}});
-            self.astation.send(self.link, hello.to_string());
+            let ask = if self.via == Via::Routed {
+                json!({"type": "channel", "event": "frame",
+                    "channel": format!("rt-{id}"), "frame": {}})
+            } else {
+                json!({"type": "session",
+                    "data": {"v": 1, "op": "hello", "id": id, "revision": 8}})
+            };
+            let answers = |reply: &Value| {
+                if self.via == Via::Routed {
+                    reply["type"] == "channel"
+                        && reply["event"] == "close"
+                        && reply["channel"] == format!("rt-{id}").as_str()
+                } else {
+                    reply["type"] == "session" && reply["data"]["re"] == id.as_str()
+                }
+            };
+            self.astation.send(self.link, ask.to_string());
             let answered = Instant::now() + Duration::from_secs(1);
             while let Ok(event) = self
                 .astation
@@ -596,15 +614,14 @@ impl Rig {
             {
                 if let Event::Message(link, reply) = event
                     && link == self.link
-                    && reply["type"] == "session"
-                    && reply["data"]["re"] == id.as_str()
+                    && answers(&reply)
                 {
                     return;
                 }
             }
             assert!(
                 Instant::now() < deadline,
-                "the host never answered a hello\n{}",
+                "the host never answered the round trip\n{}",
                 self.runtime_log()
             );
         }
@@ -634,7 +651,7 @@ fn sleep_until(at: Instant) {
 fn announces_after_its_verified_proof(via: Via) {
     let rig = Rig::start(via, Hook::Senders);
     rig.require();
-    proved(&rig.station, rig.link, true);
+    serve_until_verified(&rig.station, rig.link, true);
     {
         let mut station = rig.station();
         assert_eq!(station.host_features(), [recorded(rig.link)]);
@@ -649,8 +666,11 @@ fn announces_after_its_verified_proof(via: Via) {
     let mailbox_id = rig.station().mailbox_id();
     assert_eq!(rig.heads(), Some(mailbox_id), "{via:?}");
     assert_eq!(rig.dump()["station"]["link"]["kind"], via.kind());
-    // Once: nothing more after two passes.
+    // Once: nothing more after two passes, and a round trip on the link
+    // after them, so whatever the host sent before its answer reached the
+    // Station's tap.
     rig.two_passes();
+    rig.round_trip();
     rig.station().serve(rig.link);
     assert_eq!(rig.station().host_features().len(), 1, "{via:?}");
 }
@@ -697,7 +717,7 @@ fn through_astations_local_proxy_the_host_announces_host_senders_after_its_verif
 fn a_fresh_proof_on_the_same_connection_retires_the_announcement_until_announced_again() {
     let rig = Rig::start(Via::Local, Hook::Senders);
     rig.require();
-    proved(&rig.station, rig.link, true);
+    serve_until_verified(&rig.station, rig.link, true);
     let verdict_seen = Instant::now();
     let mailbox_id = rig.station().mailbox_id();
     assert_eq!(rig.heads(), Some(mailbox_id.clone()));
@@ -716,7 +736,7 @@ fn a_fresh_proof_on_the_same_connection_retires_the_announcement_until_announced
         station["heads"].as_u64() > Some(before) && station["mailbox"]["announced"].is_null()
     });
     // Proved again and announced again, on the same socket.
-    proved(&rig.station, rig.link, true);
+    serve_until_verified(&rig.station, rig.link, true);
     assert_eq!(rig.heads(), Some(mailbox_id));
     let station = rig.station();
     assert_eq!(
@@ -754,6 +774,7 @@ fn a_refused_proof_gets_no_announcement_and_no_mailbox_head() {
         )
     });
     rig.two_passes();
+    rig.round_trip();
     assert_eq!(rig.heads(), None);
     let mut station = rig.station();
     assert!(station.host_features().is_empty(), "nothing announced");
@@ -791,6 +812,7 @@ fn a_suspended_proof_gets_no_announcement_until_a_fresh_proof_verifies() {
     });
     let verdict_seen = Instant::now();
     rig.two_passes();
+    rig.round_trip();
     assert_eq!(rig.heads(), None);
     assert!(
         rig.station().host_features().is_empty(),
@@ -800,7 +822,7 @@ fn a_suspended_proof_gets_no_announcement_until_a_fresh_proof_verifies() {
     rig.station().restore();
     sleep_until(verdict_seen + Duration::from_millis(30_500));
     rig.station().challenge(rig.link);
-    proved(&rig.station, rig.link, true);
+    serve_until_verified(&rig.station, rig.link, true);
     assert_eq!(rig.station().host_features(), [recorded(rig.link)]);
     let mailbox_id = rig.station().mailbox_id();
     assert_eq!(rig.heads(), Some(mailbox_id));
@@ -817,7 +839,7 @@ fn a_suspended_proof_gets_no_announcement_until_a_fresh_proof_verifies() {
 fn with_the_hook_off_the_host_never_announces_host_senders() {
     let rig = Rig::start(Via::Relay, Hook::Off);
     rig.require();
-    proved(&rig.station, rig.link, false);
+    serve_until_verified(&rig.station, rig.link, false);
     rig.round_trip();
     {
         let mut station = rig.station();

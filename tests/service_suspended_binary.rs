@@ -21,6 +21,7 @@ mod support;
 
 use atem_client::connect::Identity;
 use atem_client::control::{AckResult, ControlAck, ControlAction, ToStation};
+use atem_client::host_mail::mailbox::MailboxToStation;
 use atem_client::membership::ServiceScope;
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -193,7 +194,7 @@ impl Rig {
         if self.via == Via::Local && !self.delegated {
             return;
         }
-        support::station::proved(&self.station, self.link(), self.senders);
+        support::station::serve_until_verified(&self.station, self.link(), self.senders);
     }
 
     fn spawn(&self) -> Child {
@@ -752,8 +753,9 @@ fn a_router_close_for_a_suspended_service_fences_only_its_channel() {
 /// acks on that connection and the mailbox's dones held), both status lines
 /// show the text, and nothing of the host's state moves. The suspension
 /// retires the link's `host_features` (#120 7428460136): the suspended
-/// Station keeps announcing its heads, with no mailbox, and refuses the
-/// calls the host asks past the backoff; the holds stay. Restored,
+/// Station keeps announcing its heads, with no mailbox (no `mailbox_sync`
+/// reaches it), and refuses the calls the host asks past the backoff; the
+/// holds stay. Restored,
 /// the host asks again after the backoff on its clock, the gate opens, the
 /// text is gone, the Station's fresh challenge 30 s after the link's last
 /// verdict is proved and `host.senders` announced again on the same link,
@@ -775,6 +777,17 @@ fn on_the_local_link_a_suspension_keeps_the_link() {
     let kept = rig.kept();
     let link = rig.link();
     let proofs = rig.station().proofs().len();
+    // The `mailbox_sync`s that reached the Station on the link so far.
+    let syncs = |rig: &Rig| {
+        let mut station = rig.station();
+        station.serve(link);
+        station
+            .mailbox_calls()
+            .iter()
+            .filter(|(on, call)| *on == link && matches!(call, MailboxToStation::Sync(_)))
+            .count()
+    };
+    let syncs_before = syncs(&rig);
     rig.station().suspend(TEXT, &[]);
     assert!(!rig.station().announced(link), "a suspension retires it");
     rig.within("the gate closed", || {
@@ -817,6 +830,9 @@ fn on_the_local_link_a_suspension_keeps_the_link() {
         v
     };
     assert_eq!(without_pairing(rig.kept()), without_pairing(kept));
+    // No `mailbox_sync` reached the Station on the link while suspended:
+    // its `heads` named no mailbox once the announcement was retired.
+    assert_eq!(syncs(&rig), syncs_before, "a mailbox_sync while suspended");
     rig.station().restore();
     // The refusal's backoff on the host's clock, then the full sync.
     rig.clock.add_mono(31_000);

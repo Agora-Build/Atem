@@ -215,7 +215,7 @@ results = true
     /// the host answers no local challenge (nothing to wait for).
     fn prove(&self) {
         if self.hook == Hook::On {
-            support::station::proved(&self.station, self.link, true);
+            support::station::serve_until_verified(&self.station, self.link, true);
         }
     }
 

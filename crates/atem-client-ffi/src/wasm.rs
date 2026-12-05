@@ -2148,8 +2148,8 @@ pub fn relay_decode_host_features(message: String) -> JsResult<Vec<String>> {
 
 /// A Station's message to a host, read strictly with the fields `accept`
 /// turns on (`relay_decode_to_host_with`): `accept` is `{mailbox}` (a
-/// boolean: `true` on a connection whose host lists `host.senders`). Gives
-/// `{message, mailbox}`: `message` as `relayDecodeToHost` gives it,
+/// boolean: `true` on a connection whose host announced `host.senders`).
+/// Gives `{message, mailbox}`: `message` as `relayDecodeToHost` gives it,
 /// `mailbox` `{mailboxId, head}` beside a `heads` that announces one, else
 /// `null`.
 #[wasm_bindgen(js_name = relayDecodeToHostWith)]

@@ -17,8 +17,8 @@
 #                                    waits for it to exit. Its workers keep running; the next
 #                                    start adopts them.
 #   env.sh fake run <command...>     the fake agent runs <command> as its own child (so
-#                                    `atem message send|reply` run inside its session) and
-#                                    env.sh prints what it returned
+#                                    `atem message send|reply` run inside its session);
+#                                    env.sh prints what it printed and exits with its status
 #   env.sh fake complete             ends the fake agent's oldest open turn
 #   env.sh <atem args>               any other atem command in this host's environment, e.g.
 #                                    `env.sh status`, `env.sh pair`, `env.sh runtime check`,
@@ -212,7 +212,7 @@ setup() {
 
 # The fake agent's control files (tests/fixtures/approvals/fake-agent.py's header).
 fake() {
-  local name out i py
+  local name out i py status
   [ -n "$FAKE_DIR" ] && [ -d "$FAKE_DIR" ] || die "run \`$ROOT/env.sh setup p2-genie|p2-truck\` first"
   case "${1-}" in
     run)
@@ -234,10 +234,17 @@ fake() {
         die "the fake agent didn't run it within 30 s: is an agent session of this host running (README.md, \"Launch the agent\")?"
       fi
       rm -f "$FAKE_DIR/$name.json"
+      # What it printed, then env.sh exits with its status (1 for one that isn't 0 to 255:
+      # killed by a signal, or never run); its run-*.out is removed once read.
       py='import json, sys
 r = json.load(open(sys.argv[1]))
-sys.stdout.write(r["stdout"]); sys.stderr.write(r["stderr"]); sys.exit(0 if r["code"] == 0 else 1)'
-      /usr/bin/python3 -I -c "$py" "$out"
+sys.stdout.write(r["stdout"]); sys.stderr.write(r["stderr"])
+code = r["code"]
+sys.exit(code if isinstance(code, int) and 0 <= code <= 255 else 1)'
+      status=0
+      /usr/bin/python3 -I -c "$py" "$out" || status=$?
+      rm -f "$out"
+      exit "$status"
       ;;
     complete | interrupt)
       [ $# -eq 1 ] || die "usage: env.sh fake $1"

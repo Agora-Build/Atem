@@ -1795,9 +1795,9 @@ record! {
     /// turned a field on.
     pub struct RelayAccept {
         /// `heads.mailbox` (host-work-v1 §11.5 rule 6): only a host that
-        /// lists `host.senders` reads it (a Station sends it only on a
-        /// connection that announced it, `host_features`); any other host
-        /// refuses it.
+        /// announced `host.senders` on the connection (`host_features`)
+        /// reads it (a Station sends it on no other connection); any other
+        /// host refuses it.
         pub mailbox: bool,
     }
 }

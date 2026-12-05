@@ -1,7 +1,8 @@
 //! Control records (delegated host-work design I.5.3 to I.5.5, I.5.8;
 //! `designs/protocol/atem-host-work-v1.md` §11.1): signed stops of a
 //! service or a host sender, which hosts apply to the delegated work they
-//! hold for it. Planned: no host advertises `host.senders` yet.
+//! hold for it. Planned: no release build announces `host.senders` yet
+//! (debug hook only).
 //!
 //! These are production exports for Station builders (plan decision 6): a
 //! Station that isn't written in Rust uses them instead of reimplementing

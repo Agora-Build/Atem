@@ -45,12 +45,13 @@ TARGET="$(rustc -vV | sed -n 's/^host: //p')"
 PREFIX="atem-dev-host-NONPRODUCTION-${VERSION}-${TARGET}"
 
 # The source: the commit, and whether the tree differs from it (a tracked change anywhere, or
-# an untracked file in what this package ships).
+# an untracked file, not ignored, among the build's inputs or in what this package ships).
 COMMIT="$(git rev-parse HEAD)"
 TREE="$(git rev-parse 'HEAD^{tree}')"
 DIRTY=false
 if [ -n "$(git status --porcelain --untracked-files=no)" ] ||
-  [ -n "$(git status --porcelain --untracked-files=all -- scripts/dev-host scripts/package-dev-host.sh tests/fixtures/approvals/fake-agent.py)" ]; then
+  [ -n "$(git status --porcelain --untracked-files=all -- src crates build.rs native \
+    scripts/dev-host scripts/package-dev-host.sh tests/fixtures/approvals/fake-agent.py)" ]; then
   DIRTY=true
 fi
 

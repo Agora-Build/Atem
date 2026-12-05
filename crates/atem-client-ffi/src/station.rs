@@ -1,7 +1,8 @@
 //! The Station's side of delegated host work (design I.5.8;
 //! `designs/protocol/atem-host-work-v1.md` §11.4): the relay calls a host
 //! makes to its Station and their answers, and the Station's reference
-//! acknowledgment ledger. Planned: no host advertises `host.senders` yet.
+//! acknowledgment ledger. Planned: no release build announces
+//! `host.senders` yet (debug hook only).
 //!
 //! These are production exports for Station builders (plan decision 6): a
 //! Station that isn't written in Rust uses them instead of reimplementing
@@ -328,7 +329,7 @@ pub fn relay_decode_to_host(message: String) -> Result<RelayToHost> {
 }
 
 /// `relay_decode_to_host` with the fields `accept` turns on: on a
-/// connection whose host lists `host.senders` (announced with
+/// connection whose host announced `host.senders` (with
 /// `host_features`), read `heads` with `RelayAccept{mailbox: true}` to get
 /// the host's own mailbox (`mailbox_id`, `head`) beside it when the Station
 /// announces one (host-work-v1 §11.5 rule 6; the shared core's

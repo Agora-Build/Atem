@@ -3,8 +3,8 @@
 //! strict readers of both directions, the one correlation decision and an
 //! object's identity in its mailbox, for Astation's `:8080` proxy (which
 //! forwards the original bytes and matches each answer to the call it
-//! forwarded) and for Station builders. Planned: no release host advertises
-//! `host.senders` yet.
+//! forwarded) and for Station builders. Planned: no release build announces
+//! `host.senders` yet (debug hook only).
 //!
 //! - **Readers.** `relay_mailbox_decode_to_station` reads a host's call
 //!   (`mailbox_put`, `mailbox_sync`, `mailbox_done`) and

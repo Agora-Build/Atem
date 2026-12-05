@@ -120,7 +120,7 @@ relay. Both have one profile and one route, named after the host, for the fake a
 | `env.sh setup <profile>` | once: as in "Install" |
 | `env.sh` | `atem runtime` in the foreground (run it in tmux); its output is appended to `$ROOT/home/.config/atem/runtime.log` |
 | `env.sh stop` | SIGTERM to the runtime (the pid in `runtime.lock`, checked with `ps`), then waits up to 10 s; its workers keep running and the next start adopts them |
-| `env.sh fake run <command…>` | the fake agent runs the command as its own child, so `atem message send` and `reply` run inside its session; prints what it returned (`atem` is `$ROOT/bin/atem`) |
+| `env.sh fake run <command…>` | the fake agent runs the command as its own child, so `atem message send` and `reply` run inside its session; prints what it printed and exits with its status, its `run-<n>.out` removed once read (`atem` is `$ROOT/bin/atem`) |
 | `env.sh fake complete` | the fake agent's oldest open turn ends (`fake interrupt`: ends interrupted) |
 | `env.sh --version` | atem's version line, then the commit and target from `SOURCE.json` |
 | `env.sh <atem args>` | any other atem command in this host's environment; `agent launch` runs in `$ROOT/work/<profile>` |

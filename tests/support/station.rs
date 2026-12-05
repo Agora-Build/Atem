@@ -104,7 +104,10 @@
 //!   suspended account is restored, a link the Station kept (Astation's
 //!   local link) is challenged afresh 30 s after its last verdict (as
 //!   Astation's forwarder does), and again every 5 s until the host
-//!   proves: the host proves again and announces again.
+//!   proves: the host proves again and announces again. The nonces of the
+//!   earlier of those challenges stay good until a proof comes, so a slow
+//!   host's proof of one of them isn't refused (the host answers one at a
+//!   time and ignores the others).
 //!
 //! Host senders' mailboxes (host-work-v1 §11.5, "The mailbox calls"),
 //! read and answered with `atem_client::host_mail::mailbox`'s readers and
@@ -199,9 +202,13 @@ const WAIT: Duration = Duration::from_secs(60);
 /// A fresh challenge on a link the Station kept through a suspension goes
 /// this long after the link's last verdict (Astation's forwarder's 30 s,
 /// #120 7237859171, and a margin), and again this often until the host
-/// proves (one it takes as too early is ignored, never queued).
+/// proves (one it takes as too early is ignored, never queued). The
+/// nonces of the last [`KEPT_NONCES`] such challenges stay good until a
+/// proof comes: a slow host's proof of an earlier one may still be on its
+/// way (the host answers one challenge at a time and ignores the others).
 const FRESH_CHALLENGE: Duration = Duration::from_secs(31);
 const FRESH_CHALLENGE_AGAIN: Duration = Duration::from_secs(5);
+const KEPT_NONCES: usize = 8;
 
 /// What a `control_sync` naming the account's feed from before a reset
 /// gets (the module docs).
@@ -320,7 +327,9 @@ pub struct FeaturesSeen {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeaturesTaken {
     /// Taken: the link's latest proof verified. Its `heads` carry the
-    /// host's mailbox while it lists `host.senders`.
+    /// host's mailbox once it announced `host.senders`, until a new
+    /// challenge or proof, a refusal, a suspension or the link's end
+    /// retires it.
     Recorded,
     /// Ignored: no verified proof on the link (none yet, its latest one
     /// refused, suspended or its verdict lost, or retired since by a new
@@ -484,10 +493,12 @@ pub struct FakeStation {
     minted: u64,
     /// While set, each link must prove its host first
     /// ([`FakeStation::require_proof`]): the challenges open, by link, the
-    /// links whose proof verified, and every proof the host sent.
+    /// links where a proof ever verified (the Station's `heads` go there
+    /// from then on, suspended or not; never retired, unlike `verified`
+    /// below), and every proof the host sent.
     proof: Option<ProofRule>,
     challenges: HashMap<u64, [u8; 32]>,
-    proved: HashSet<u64>,
+    ever_verified: HashSet<u64>,
     proofs: Vec<ProofSeen>,
     /// The links the Station challenged itself, and the nonces of the
     /// relay's challenges at connect that are the Station's (a relay fake's
@@ -507,6 +518,9 @@ pub struct FakeStation {
     /// restored).
     verdict_at: HashMap<u64, Instant>,
     reprove: HashMap<u64, Instant>,
+    /// The nonces of the earlier fresh challenges on a kept link, still
+    /// good until a proof comes there ([`KEPT_NONCES`]).
+    reprove_nonces: HashMap<u64, Vec<[u8; 32]>>,
     /// The host's trust generation its links below `retired_below` are
     /// associated with ([`FakeStation::reassociate`]): their mailbox calls
     /// name that generation's mailbox.
@@ -577,7 +591,7 @@ impl FakeStation {
             minted: 0,
             proof: None,
             challenges: HashMap::new(),
-            proved: HashSet::new(),
+            ever_verified: HashSet::new(),
             proofs: Vec::new(),
             challenged: HashSet::new(),
             relay_nonces: astation.relay_nonces(),
@@ -586,6 +600,7 @@ impl FakeStation {
             features: Vec::new(),
             verdict_at: HashMap::new(),
             reprove: HashMap::new(),
+            reprove_nonces: HashMap::new(),
             prior_gen: host_trust_gen,
             mailboxes: BTreeMap::new(),
             mailboxes_minted: 0,
@@ -698,12 +713,16 @@ impl FakeStation {
     /// On a relay fake: from now on a link's calls are served, and its
     /// `heads` announced, only once a relay proof for `room` and `atem_id`
     /// verified on it (session-v1 R9.7b). The link's first challenge is the
-    /// relay's own, at connect, whose proof the relay fake's plan answers
-    /// (`Reply::AstationFirst { ok: None, .. }`: no verdict, the Station's
-    /// admission unavailable); the Station asks a fresh one only when the
-    /// test says ([`FakeStation::challenge`], as the Station does 65 s after
-    /// the failed attempt, Astation PR #268), checks its proof with the
-    /// relay's verifier and answers the verdict.
+    /// relay's own, at connect. Its proof is answered by the relay fake's
+    /// plan (`Reply::AstationFirst { ok: None, .. }`: no verdict, the
+    /// Station's admission unavailable) or, with `Reply::Station`, by this
+    /// Station: the relay hands it the challenge's nonce and the proof, and
+    /// it checks the proof with the relay's verifier and answers the
+    /// verdict, the relay sending none of its own. The Station asks a fresh
+    /// challenge on the same socket only when the test says
+    /// ([`FakeStation::challenge`], as the Station does 65 s after the
+    /// failed attempt, Astation PR #268), and checks and answers its proof
+    /// the same way.
     pub fn require_relay_proof(&mut self, room: &str, atem_id: &str) {
         self.proof = Some(ProofRule {
             room: room.to_owned(),
@@ -739,6 +758,7 @@ impl FakeStation {
         self.retire(link);
         self.challenged.insert(link);
         self.relay_nonces.lock().unwrap().remove(&link);
+        self.reprove_nonces.remove(&link);
         self.challenges.insert(link, challenge.nonce);
         challenge
     }
@@ -1275,7 +1295,7 @@ impl FakeStation {
             .as_ref()
             .is_some_and(|rule| rule.kind == RouteKind::Proxy)
             && !self.challenged.contains(&link)
-            && !self.proved.contains(&link)
+            && !self.ever_verified.contains(&link)
             && !self.challenges.contains_key(&link)
             && self.out.authenticated(link)
         {
@@ -1305,7 +1325,7 @@ impl FakeStation {
     /// Whether the Station announces its `heads` on `link`: no proof
     /// required, or the link's verified (suspended or not).
     fn announces(&self, link: u64) -> bool {
-        self.proof.is_none() || self.proved.contains(&link)
+        self.proof.is_none() || self.ever_verified.contains(&link)
     }
 
     /// Whether the Station serves `link`'s calls: not suspended, and it
@@ -1324,21 +1344,37 @@ impl FakeStation {
         // A new proof retires the link's announcement (#120 7428460136).
         self.retire(link);
         self.reprove.remove(&link);
-        let nonce = self
+        let earlier = self.reprove_nonces.remove(&link).unwrap_or_default();
+        let mut nonce = self
             .challenges
             .remove(&link)
             .or_else(|| self.relay_nonces.lock().unwrap().remove(&link));
-        let verdict = match (&self.proof, nonce) {
-            (Some(rule), Some(nonce)) => verify_host_route_message_as(
+        let verify = |nonce: &[u8; 32]| match &self.proof {
+            Some(rule) => verify_host_route_message_as(
                 rule.kind,
                 &self.own.membership,
                 message.as_bytes(),
-                &nonce,
+                nonce,
                 &rule.room,
                 &rule.atem_id,
             ),
-            _ => Err(HostRouteRefusal::Malformed("no challenge on this link")),
+            None => Err(HostRouteRefusal::Malformed("no challenge on this link")),
         };
+        let mut verdict = match &nonce {
+            Some(nonce) => verify(nonce),
+            None => Err(HostRouteRefusal::Malformed("no challenge on this link")),
+        };
+        // A slow host's proof of an earlier fresh challenge on a kept link
+        // (the module docs: its nonce stays good until a proof comes).
+        if verdict.is_err()
+            && let Some((kept, route)) = earlier
+                .iter()
+                .rev()
+                .find_map(|kept| verify(kept).ok().map(|route| (*kept, route)))
+        {
+            nonce = Some(kept);
+            verdict = Ok(route);
+        }
         // A suspended account's proof that verified gets the suspension
         // (III.5); one that doesn't its verifier code (least disclosure).
         let reply = match (&verdict, &self.suspended) {
@@ -1361,7 +1397,7 @@ impl FakeStation {
             verdict,
         });
         if verified {
-            self.proved.insert(link);
+            self.ever_verified.insert(link);
             self.verified.insert(link);
             if self.link == Some(link) && !self.silent {
                 self.send_heads();
@@ -1412,6 +1448,7 @@ impl FakeStation {
         if self.out.ended(link) {
             self.retire(link);
             self.reprove.remove(&link);
+            self.reprove_nonces.remove(&link);
         }
     }
 
@@ -1448,9 +1485,17 @@ impl FakeStation {
         for link in due {
             if self.out.ended(link) {
                 self.reprove.remove(&link);
+                self.reprove_nonces.remove(&link);
                 continue;
             }
+            // The challenge this one replaces stays good until a proof
+            // comes ([`KEPT_NONCES`]).
+            let mut earlier = self.reprove_nonces.remove(&link).unwrap_or_default();
+            earlier.extend(self.challenges.get(&link).copied());
+            let drop = earlier.len().saturating_sub(KEPT_NONCES);
+            earlier.drain(..drop);
             self.challenge(link);
+            self.reprove_nonces.insert(link, earlier);
             self.reprove.insert(link, now + FRESH_CHALLENGE_AGAIN);
         }
     }
@@ -2346,12 +2391,13 @@ pub fn atem_id(config: &Path) -> String {
     value["atem_id"].as_str().expect("an atem_id").to_owned()
 }
 
-/// The Station serves `link` (as [`FakeStation::serve`]) until the host
-/// proved itself there (its latest proof verified) and, with `announced`,
-/// announced `host.senders` there, as a real host does after its proof (at
+/// The Station serves `link` (as [`FakeStation::serve`]) until its latest
+/// proof verified and nothing retired it ([`FakeStation::verified`]) and,
+/// with `announced`, the host announced `host.senders` there
+/// ([`FakeStation::announced`]), as a real host does after its proof (at
 /// most a minute): a rig's link ready before the test drives it.
 #[track_caller]
-pub fn proved(station: &std::sync::Mutex<FakeStation>, link: u64, announced: bool) {
+pub fn serve_until_verified(station: &std::sync::Mutex<FakeStation>, link: u64, announced: bool) {
     let deadline = Instant::now() + WAIT;
     loop {
         {
