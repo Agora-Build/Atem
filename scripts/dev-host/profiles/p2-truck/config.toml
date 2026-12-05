@@ -1,0 +1,16 @@
+# config.toml of the dev host profile "p2-truck" (NON-PRODUCTION; README.md).
+# `env.sh setup` installs it as $ROOT/home/.config/atem/config.toml (0600) when none is there,
+# and never replaces it: atem adds this install's identity (instance_id, atem_id) and rewrites
+# the file without these comments. The keys are AtemConfig's (src/config.rs); env.sh unsets
+# ASTATION_WS and ASTATION_RELAY_URL, which would override them.
+
+# The dev Station. Every link of this host goes through it, pairing included (the relay's
+# pairing room). A Station Astation selects later (pairing/station_route.json) wins over it.
+astation_relay_url = "https://station-dev.agora.build"
+
+# No local endpoint. config.toml has no key that skips the local step: each connect tries
+# astation_ws first. This points it at a loopback port nothing listens on, so the attempt is
+# refused at once and the link goes to the relay. Nothing on this host's :8080 is ever tried.
+# (The relay-only host policy, session-v1 R9.8a, skips the local step altogether; a native
+# member holding `manage` sets it over its r9 channel once the device list is pinned.)
+astation_ws = "ws://127.0.0.1:1/ws"
