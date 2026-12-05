@@ -48,6 +48,7 @@ use atem_client::control::{
     RefusalCode, RefusedCall, Report, ReportAnswer, ReportIntent, SnapshotConsistency,
     SnapshotInput, SyncMismatch, ToHost, ToStation, check_snapshot_consistency,
 };
+use atem_client::host_features::HostFeatures;
 use serde_json::Value;
 
 use crate::control::{effect_kind, result_kind};
@@ -473,6 +474,28 @@ pub fn relay_heads(feeds: Vec<RelayFeedHead>, membership: LogHead) -> Result<Str
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn relay_control_ack(ack: ControlAckInfo) -> Result<String> {
     Ok(wire(ack.to_ack()?.to_json()?))
+}
+
+/// `host_features{features}` (host → Station): what this connection
+/// supports, sent once after each verified route proof on that connection
+/// (`host.senders` is the one defined name; #120 7428460136). Each name is
+/// 1 to 64 bytes of `[a-z0-9._-]`, at most 8, distinct (`Invalid` otherwise).
+/// Unsigned: the proof already authenticated the connection.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn relay_host_features(features: Vec<String>) -> Result<String> {
+    Ok(HostFeatures::new(&features)?.to_json())
+}
+
+/// A host's `host_features` read strictly (Station side; at most 1 KiB,
+/// exactly its four keys): the listed names this build defines, today
+/// `["host.senders"]` or none. A name it doesn't know is ignored; anything
+/// that isn't a valid `host_features` is `Invalid{code}` (`too_large`,
+/// `not_strict_json`, `malformed`), which a Station ignores and logs. Only
+/// accept it on a link whose latest route proof verified.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn relay_decode_host_features(message: String) -> Result<Vec<String>> {
+    let parsed = HostFeatures::parse(message.as_bytes())?;
+    Ok(parsed.known().into_iter().map(str::to_owned).collect())
 }
 
 /// `membership_fetch{after}` (host → Station): the host's own device-list

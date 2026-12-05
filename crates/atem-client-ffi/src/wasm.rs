@@ -2132,6 +2132,20 @@ pub fn relay_control_ack_refused(code: String) -> JsResult<String> {
     )?))
 }
 
+/// `host_features{features}` (`relay_host_features`): `features` an array of
+/// names (`host.senders`).
+#[wasm_bindgen(js_name = relayHostFeatures)]
+pub fn relay_host_features(features: Vec<String>) -> JsResult<String> {
+    err(crate::station::relay_host_features(features))
+}
+
+/// A host's `host_features` read strictly (`relay_decode_host_features`):
+/// the listed names this build knows.
+#[wasm_bindgen(js_name = relayDecodeHostFeatures)]
+pub fn relay_decode_host_features(message: String) -> JsResult<Vec<String>> {
+    err(crate::station::relay_decode_host_features(message))
+}
+
 /// `membership_fetch{after}` (`relay_membership_fetch`).
 #[wasm_bindgen(js_name = relayMembershipFetch)]
 pub fn relay_membership_fetch(after: f64) -> JsResult<String> {

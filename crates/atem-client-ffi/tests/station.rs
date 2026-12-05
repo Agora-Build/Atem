@@ -18,9 +18,10 @@ use atem_client_ffi::AtemError;
 use atem_client_ffi::station::{
     AckLedgerHandle, AckTransition, check_control_snapshot_consistency, relay_control_ack,
     relay_control_ack_refused, relay_control_sync, relay_control_sync_answers,
-    relay_control_sync_refused, relay_control_sync_result, relay_decode_to_host,
-    relay_decode_to_station, relay_heads, relay_membership_fetch, relay_membership_fetch_refused,
-    relay_membership_fetch_result, report_answer,
+    relay_control_sync_refused, relay_control_sync_result, relay_decode_host_features,
+    relay_decode_to_host, relay_decode_to_station, relay_heads, relay_host_features,
+    relay_membership_fetch, relay_membership_fetch_refused, relay_membership_fetch_result,
+    report_answer,
 };
 use atem_client_ffi::types::{
     ControlAckInfo, ControlEffectKind, ControlEffectResult, ControlResultKind,
@@ -1529,4 +1530,60 @@ fn every_snapshot_case_through_the_binding() {
         "malformed",
     );
     refused(&|a| a.marks.push(a.marks[0].clone()), "malformed");
+}
+
+/// `host_features` (#120 7428460136): the builder and the strict reader
+/// agree, an unknown name is ignored, and each refuses what the other does.
+#[test]
+fn host_features_builder_and_reader_agree_and_refuse_alike() {
+    let wire = relay_host_features(vec!["host.senders".into()]).unwrap();
+    let v: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(
+        v,
+        json!({"type": "relay", "op": "host_features", "v": 1, "features": ["host.senders"]})
+    );
+    assert_eq!(
+        relay_decode_host_features(wire).unwrap(),
+        vec!["host.senders"]
+    );
+    let both = relay_host_features(vec!["host.future".into(), "host.senders".into()]).unwrap();
+    assert_eq!(
+        relay_decode_host_features(both).unwrap(),
+        vec!["host.senders"]
+    );
+    let none = relay_host_features(vec![]).unwrap();
+    assert!(relay_decode_host_features(none).unwrap().is_empty());
+    let unknown = relay_host_features(vec!["host.future".into()]).unwrap();
+    assert!(relay_decode_host_features(unknown).unwrap().is_empty());
+    for bad in [
+        vec!["".to_owned()],
+        vec!["Host".into()],
+        vec!["a".repeat(65)],
+    ] {
+        assert_eq!(code(relay_host_features(bad).unwrap_err()), "malformed");
+    }
+    assert_eq!(
+        code(relay_host_features(vec!["a".into(), "a".into()]).unwrap_err()),
+        "malformed"
+    );
+    for (text, want) in [
+        (
+            r#"{"type":"relay","op":"host_features","v":1}"#,
+            "malformed",
+        ),
+        (
+            r#"{"type":"relay","op":"host_features","v":1,"features":[],"x":1}"#,
+            "malformed",
+        ),
+        (
+            r#"{"type":"relay","op":"host_features","v":1.0,"features":[]}"#,
+            "not_strict_json",
+        ),
+    ] {
+        assert_eq!(
+            code(relay_decode_host_features(text.into()).unwrap_err()),
+            want,
+            "{text}"
+        );
+    }
 }
