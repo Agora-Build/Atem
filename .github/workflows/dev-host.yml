@@ -158,12 +158,13 @@ jobs:
       - name: Build the release binary
         run: cargo build --locked --release --bin atem --target ${{ matrix.target }}
       - name: Check the authenticated reader and the startup setting
-        run: cargo test --locked --release --target ${{ matrix.target }} --bin atem host_senders_status
-      - name: Check config-only messaging against the isolated Station fixtures
         if: runner.os == 'Linux'
-        run: |
-          cargo test --locked --release --target ${{ matrix.target }} --test host_features_binary ordinary_host_opt_in
-          cargo test --locked --release --target ${{ matrix.target }} --test host_senders_binary a_message_to_another_host_runs_there_and_its_reply_comes_back
+        run: cargo test --locked --release --target ${{ matrix.target }} --bin atem host_senders_status
+      - name: Check config-only status against the isolated Station fixture
+        run: cargo test --locked --release --target ${{ matrix.target }} --test host_features_binary ordinary_host_opt_in
+      - name: Check two-host messaging against the isolated Station fixture
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release --target ${{ matrix.target }} --test host_senders_binary a_message_to_another_host_runs_there_and_its_reply_comes_back
       - name: Package the acceptance candidate
         shell: bash
         env:

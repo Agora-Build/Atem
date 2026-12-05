@@ -1292,6 +1292,13 @@ impl Store {
     /// Keep enforcing previously loaded control feeds after opting out of
     /// host messaging. An unreadable store is handled fail-closed at startup.
     pub(super) fn keeps_control_state(state: &Path) -> Result<bool> {
+        // Paths on macOS can traverse the system's `/var` alias. Resolve
+        // the directory before checking the database file for symlinks.
+        let state = match state.canonicalize() {
+            Ok(state) => state,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
         let path = state.join(STORE_FILE);
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
@@ -5605,13 +5612,18 @@ enabled = true
     #[test]
     fn host_senders_status_opt_out_retains_service_control_enforcement() {
         let dir = tempfile::tempdir().unwrap();
-        let state = crate::runtime::state_dir(dir.path());
-        assert_eq!(startup_features(dir.path()), HostFeatures::default());
+        let profile = dir.path().join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&profile, &alias).unwrap();
+        let state = crate::runtime::state_dir(&alias);
+        assert_eq!(startup_features(&alias), HostFeatures::default());
         let store = Store::open(&state).unwrap();
-        assert!(!startup_features(dir.path()).delegated);
+        assert!(!Store::keeps_control_state(&state).unwrap());
+        assert!(!startup_features(&alias).delegated);
         super::super::delegated::feeds::FeedStore::prepare(&store).unwrap();
         drop(store);
-        let features = startup_features(dir.path());
+        let features = startup_features(&alias);
         assert!(features.delegated);
         assert!(!features.senders);
     }
