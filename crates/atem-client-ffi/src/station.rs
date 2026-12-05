@@ -529,7 +529,9 @@ pub fn relay_host_features(features: Vec<String>) -> Result<String> {
 /// `["host.senders"]` or none. A name it doesn't know is ignored; anything
 /// that isn't a valid `host_features` is `Invalid{code}` (`too_large`,
 /// `not_strict_json`, `malformed`), which a Station ignores and logs. Only
-/// accept it on a link whose latest route proof verified.
+/// accept it on a link whose latest route proof verified, and keep it only
+/// for that connection: a new proof, a refusal, a suspension or the
+/// connection's end retires it.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn relay_decode_host_features(message: String) -> Result<Vec<String>> {
     let parsed = HostFeatures::parse(message.as_bytes())?;
