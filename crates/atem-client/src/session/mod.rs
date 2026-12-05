@@ -2,8 +2,8 @@
 //!
 //! - [`wire`]: atem-session v1's wire types and strict decoder (r8, §1–§7);
 //! - [`client`]: the r8 client machines ([`client::LeaseClient`],
-//!   [`client::RegistryClient`], [`client::ChatClient`],
-//!   [`client::AdmissionClient`]); they moved here from the atem binary
+//!   [`client::RegistryClient`], [`client::ChatClient`]); they moved here
+//!   from the atem binary
 //!   (`src/session_protocol/`, which re-exports them) so apps and their
 //!   bindings run the same code inside the channel;
 //! - [`terminal`], [`chat`]: terminal-v1's wire types and chat-v1's inbound

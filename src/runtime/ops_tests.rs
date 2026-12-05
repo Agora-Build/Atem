@@ -935,7 +935,7 @@ fn pair_verify_runs_on_the_runtimes_link_and_sessions_stay_attached() {
         assert_eq!(refused["code"], "unsupported_version", "{refused}");
         assert_eq!(
             refused["detail"],
-            crate::session_protocol::host::R8_REFUSED_NO_PIN,
+            crate::runtime::host_bridge::R8_REFUSED_NO_PIN,
             "{refused}"
         );
 
@@ -2319,9 +2319,8 @@ async fn pass_until_dropped(app: &mut App, limit: Duration) {
 /// One pass. It never waits for the result: the tests whose writer holds
 /// it check that passes return with the link kept, which a pass waiting for
 /// the write (or for the 5 s) couldn't. No time bound on the pass itself: it
-/// reads the profile's files (the first pass derives the machine key five
-/// times for the pairing record, each an `ioreg` run on macOS), which took
-/// over 1 s on a loaded runner. `WAIT` only turns a pass that awaits
+/// reads the profile's files (the pairing record among them, decrypted with
+/// the machine key), which took over 1 s on a loaded runner. `WAIT` only turns a pass that awaits
 /// something into a failure instead of a hang.
 async fn pass(app: &mut App) {
     tokio::time::timeout(WAIT, app.process_astation_messages())
@@ -3908,7 +3907,7 @@ fn a_rerun_is_confirmed_before_anything_moves() {
             let refused = peer.hello().await;
             assert_eq!(
                 refused["detail"],
-                crate::session_protocol::host::R8_REFUSED_NO_PIN,
+                crate::runtime::host_bridge::R8_REFUSED_NO_PIN,
                 "{answer:?}: {refused}"
             );
             assert!(
@@ -4016,7 +4015,7 @@ fn a_cancelled_or_failed_rerun_keeps_the_old_verification_and_no_list() {
             let refused = peer.hello().await;
             assert_eq!(
                 refused["detail"],
-                crate::session_protocol::host::R8_REFUSED_NO_PIN,
+                crate::runtime::host_bridge::R8_REFUSED_NO_PIN,
                 "refuse {refuse}: {refused}"
             );
             rt.shutdown().await;

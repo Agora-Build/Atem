@@ -219,8 +219,9 @@ Every request that targets a session carries one **binding** object:
   `attachment_gen`; the host fences the old attachment (closes it and rejects
   anything still arriving on it) before accepting mutations on the new one.
   Resume never re-acquires a lease and never revives an expired one.
-- Compatibility mode (removed with r8 admission, v0.9.0; the rule is kept
-  for the in-process conformance harness): no `challenge`/`resume_proof`; every `hello` gets a new
+- Compatibility mode (removed with r8 admission, v0.9.0, #128; no host
+  keeps it, the conformance harness included: attachments are welcomed
+  only as r9 channels, R9.8): no `challenge`/`resume_proof`; every `hello` gets a new
   `controller_session` and `attachment_gen` and holds no lease. A `hello`
   with `resume`, and any `resume_proof`, is refused `unauthorized`. A second
   `hello` (without `resume`) on an attachment that was already welcomed
@@ -1800,9 +1801,12 @@ What it does now:
   dropped unanswered (R9.7b). The link
   has no session authority of its own: no attachment, no link principal
   (`astation:<account>:<astation id>`, §H) and no 24 h authorization;
-  compatibility mode (§0, §3) is gone. `SessionHost` keeps an in-process r8
-  `hello` for the conformance harness only, and refuses an inner `hello`
-  inside a channel as before.
+  compatibility mode (§0, §3) is gone. `SessionHost` admits no `hello`
+  either, the conformance harness's included: it welcomes an attachment
+  only as an r9 channel (R9.8) and answers any `hello` it reads
+  `unsupported_version`, `revision: 9` (on the internal `host-work`
+  attachment, `unauthorized`, R9.14); an inner `hello` inside a channel
+  is refused `invalid_request` before it (R9.8).
 - **A host without a pinned list serves no remote client** until one is
   pinned: r9 channels need the list, and r8 is gone. Local agents, the
   terminal and the Astation operations (`atem pair`, `atem pair verify`,

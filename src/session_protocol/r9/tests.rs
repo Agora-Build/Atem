@@ -164,8 +164,6 @@ impl Rig {
         });
         let file_journal = FileJournal::open(&journal).unwrap();
         let mut rt = FakeRuntime::from_json_with(setup, HostConfig::default(), file_journal);
-        rt.host
-            .set_r8_refusal(Some(crate::session_protocol::host::R8_REFUSED));
         rt.set_now(now.mono);
         let mut fences = HostFences::new(&mut rt.host);
         let opened = MembershipHost::open(&profile.pairing, &journal, 1, &now.host, &mut fences)
@@ -662,6 +660,9 @@ fn welcome_features_unchanged() {
     rig.advance(1000);
     rig.connect("ch-bot", bot());
     let before = welcome(&mut rig, "ch-phone").features;
+    // r8's nine features come first, in order, then r9's.
+    let r8 = crate::session_protocol::revision::FEATURES;
+    assert_eq!(&before[..r8.len()], r8);
     assert!(before.iter().any(|f| f == "membership.carry"));
     for feature in NEVER {
         assert!(!before.iter().any(|f| f == feature), "{feature}");
@@ -938,52 +939,6 @@ fn a_removal_carried_in_a_hello_fences_before_admission() {
     let _ = events;
     assert_eq!(rig.refused("ch-bot").0, "closed");
     assert_eq!(rig.m.as_ref().unwrap().head(), client_log.head());
-}
-
-/// An r8 `hello` is refused once a device list exists (no compatibility),
-/// one that doesn't decode (here a `revision` that isn't an integer) too:
-/// `unsupported_version`, revision 9, the refusal's detail, never r8 §A's.
-#[test]
-fn an_r8_hello_is_refused_once_a_list_exists() {
-    let mut rig = Rig::new();
-    let attach = Attach {
-        client: "astation-1".into(),
-        principal: "astation:acct-r9:astation-1".into(),
-        attachment_gen: "44444444-4444-4444-8444-444444444444".into(),
-        permissions: vec![r8::Permission::View, r8::Permission::Control],
-        client_kind: r8::ClientKind::Native,
-        authorization_ms: 86_400_000,
-    };
-    let fx = rig.rt.host.connect(attach).unwrap();
-    rig.rt.apply(fx);
-    for (id, revision) in [
-        ("aaaaaaaa-0000-4000-8000-000000000001", json!(8)),
-        ("aaaaaaaa-0000-4000-8000-000000000002", json!("8")),
-    ] {
-        let hello = json!({"type": "session", "data": {"v": 1, "op": "hello",
-            "id": id, "revision": revision}});
-        let fx = rig.rt.host.receive(
-            "44444444-4444-4444-8444-444444444444",
-            hello.to_string().as_bytes(),
-            rig.now.mono,
-        );
-        let sent: Vec<Value> = fx
-            .iter()
-            .filter_map(|e| match e {
-                Effect::Send { message, .. } => Some(r8::to_value(message)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(sent.len(), 1, "{sent:?}");
-        assert_eq!(sent[0]["data"]["re"], id, "{sent:?}");
-        assert_eq!(sent[0]["data"]["code"], "unsupported_version");
-        assert_eq!(sent[0]["data"]["revision"], 9);
-        assert_eq!(
-            sent[0]["data"]["detail"],
-            crate::session_protocol::host::R8_REFUSED
-        );
-    }
-    assert_eq!(rig.rt.host.welcomed_attachments(), 0);
 }
 
 // ── Refused device lists ──

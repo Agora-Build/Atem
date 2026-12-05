@@ -209,6 +209,28 @@ fn clients_share_the_link_and_are_fenced_one_by_one() {
     assert!(router.list("ph", &mut ph).contains(&sid));
     assert!(router.list("bot", &mut bt).contains(&sid));
 
+    // A second session `hello` inside an open channel is no request
+    // (R9.8): `invalid_request`, and the channel keeps serving. This is
+    // what replaces r8's second-`hello` replacement, which neither runner
+    // runs any more.
+    for (n, revision) in [8, 9].into_iter().enumerate() {
+        let hello = json!({"type": "session", "data": {"v": 1, "op": "hello",
+            "id": format!("aaaaaaaa-0000-4000-8000-0000000000c{n}"), "revision": revision}});
+        let frame = ph.send(&hello, client_ms()).unwrap();
+        let events = router.round("ph", &mut ph, &frame).unwrap();
+        let refused = events.iter().find_map(|e| match e {
+            CEvent::Error(e) => Some((e.code.as_str(), e.re.as_deref(), e.detail.is_none())),
+            _ => None,
+        });
+        let id = format!("aaaaaaaa-0000-4000-8000-0000000000c{n}");
+        assert_eq!(
+            refused,
+            Some(("invalid_request", Some(id.as_str()), true)),
+            "revision {revision}: {events:?}"
+        );
+        assert!(router.list("ph", &mut ph).contains(&sid));
+    }
+
     // The link itself can't come in through r8 any more.
     router.send_raw(
         json!({"type": "session", "data": {"v": 1, "op": "hello",
