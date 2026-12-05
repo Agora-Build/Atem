@@ -5,7 +5,7 @@
 use crate::paths::ProfilePaths;
 use crate::session_protocol::membership::pairing::pin_at_pairing_locked;
 use crate::session_protocol::membership::r9log::{self, TestLog};
-use crate::session_protocol::r9::envelope;
+use crate::session_protocol::r9::{envelope, host_enc};
 use atem_client::connect::{Attached, Connecting, Connector, Event, Identity};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -48,7 +48,20 @@ pub(super) fn pin_list_with(
     extend(&mut log);
     let seed = r9log::secret("test-r9 host");
     log.add_host(host_id, trust_gen, &seed);
-    pin_at_pairing_locked(&profile.pairing, &log.log, host_id, trust_gen, &seed, false)
+    // Every verification brings its host encryption key (host-work-v1
+    // §11.5), kept with the pin.
+    let key = host_enc::make_for_ceremony_locked(
+        &profile.pairing,
+        &host_enc::Vouch {
+            account_id: account,
+            genesis_hash: &log.genesis_hash(),
+            host_id,
+            host_trust_gen: trust_gen,
+            host_seed: &seed,
+        },
+    )
+    .expect("the ceremony's key");
+    pin_at_pairing_locked(&profile.pairing, &log.log, host_id, trust_gen, &seed, &key)
         .expect("the list pins");
     log
 }

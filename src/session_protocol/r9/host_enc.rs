@@ -1,13 +1,22 @@
 //! The host encryption key (delegated host-work design II.4.1, option (b);
-//! session-v1 R9.14 item 8; host-work-v1 §11.5, "The recipient's keys"), on
-//! the host, behind the debug-only hook's `host.senders`: the X25519 keys
-//! other hosts seal host-sender mail to, the record of every key id this
-//! host made at its trust generation, of those it retired and of the
-//! requests it answered, what `host_enc_key_get` and `host_enc_key_new`
-//! answer a native manager, the routine rotation (agreed with Astation on
-//! 2026-11-23, #120 comment 7089435308), and this host as the receiver of
-//! that mail. With the hook off nothing here runs: no file is made and both
-//! ops keep their refusal.
+//! session-v1 R9.14 item 8; host-work-v1 §11.5, "The recipient's keys",
+//! "The host encryption key in the ceremony" and "The routine rotation of
+//! a host's key"), on the host: the X25519 keys other hosts seal
+//! host-sender mail to, the record of every key id this host made at its
+//! trust generation, of those it retired and of the requests it answered,
+//! what `host_enc_key_get` and `host_enc_key_new` answer a native manager,
+//! the routine rotation (agreed with Astation on 2026-11-23, #120 comment
+//! 7089435308), and this host as the receiver of that mail.
+//!
+//! - **In every build:** the verification ceremony's key
+//!   ([`make_for_ceremony_locked`], [`keep_at_pin`]), since its reveal
+//!   requires it (agreed with Astation 2026-11-16, no compatibility): it
+//!   becomes the key file's `current` key for the ceremony's trust
+//!   generation.
+//! - **Behind the debug-only hook's `host.senders`:** everything else (a
+//!   key made at a start, `host_enc_key_get`, `host_enc_key_new`, the stamp,
+//!   following the list, the receiver). With the hook off none of it runs:
+//!   both ops keep their refusal.
 //!
 //! ```text
 //! <profile>/pairing/host_enc_key        {"v":2,"host_trust_gen":N,
@@ -34,15 +43,27 @@
 //!
 //! - **The keys.** Plain, 0600, replaced whole like `host_channel_key`
 //!   (`membership::store`: temp, fsync, rename, directory fsync), so a host
-//!   whose cred agent is locked still opens its mail. Made with the device
-//!   list's pin when a pairing is verified and at `atem pair verify` (the
-//!   next generation, beside the new `host_channel_key`), and at a runtime
-//!   start (or a reopen of the list) on a pinned host that holds none for
-//!   its generation. One of an earlier generation is replaced then; one
-//!   that can't be read is left as it is (the ops answer `busy`, and the
-//!   start says why). Every pin, a pin taken back and `atem unpair` delete
-//!   both files; one left without the list (by a build that doesn't know
-//!   them) grants nothing and is no device-list leftover.
+//!   whose cred agent is locked still opens its mail. A generation's first
+//!   key is
+//!   - made in the verification ceremony (`atem pair`, and `atem pair
+//!     verify` in the next generation), after `verifyKeys`, vouched for by
+//!     the ceremony's new `host_channel_key` (`enc_sig`), its id recorded
+//!     before the reveal carries it, and kept with the device list's pin as
+//!     the `current` key (in every build);
+//!   - with the hook, made at a runtime start (or a reopen of the list) on
+//!     a pinned host that holds none for its generation (pinned before the
+//!     ceremony carried a key, or its key file lost or moved aside since).
+//!     One of an earlier generation is replaced then; one that can't be
+//!     read is left as it is (the ops answer `busy`, and the start says
+//!     why).
+//!
+//!   Later keys of the generation come from `host_enc_key_new` (the
+//!   routine rotation, below), and with the hook from `ensure` too, after a
+//!   lost key file. A pin replaces both files with its
+//!   ceremony's; a pin taken back removes the key and keeps the record (the
+//!   reveal handed the key's id out); `atem unpair` deletes both. One left
+//!   without the list (by a build that doesn't know them, or an aborted
+//!   ceremony's record) grants nothing and is no device-list leftover.
 //! - **The slots follow the committed list, entry by entry** (fix round 1,
 //!   ruling R61). `current` is the list's current key when the host holds
 //!   it, else the key the host offers (one no entry has set yet);
@@ -56,14 +77,16 @@
 //!   or its generation ended.
 //! - **The record.** The `enc_kid` (R9.9's, `atem_client::keys::enc_kid`)
 //!   of every key made at the current generation, written (fsync, rename)
-//!   before the key file, and checked again before a key is handed out (one
-//!   that lists it already is synced, file and directory, first): II.4.2's
-//!   receiver refuses for good mail sealed to a key id the host made but
-//!   the record lacks. `retired`: the id of every key whose secret this
-//!   host erased, written durably before the erasure, only ever growing in
-//!   the generation; a retired id is never accepted and never waits again,
-//!   whatever a restored or rolled-back key file holds (no resurrection; a
-//!   restore of all of `pairing/` from a backup is the accepted residual).
+//!   before the key is handed out (the ceremony's reveal,
+//!   `host_enc_key_get`, `host_enc_key_new`) or its file written, and
+//!   checked again before a key is handed out (one that lists it already is
+//!   synced, file and directory, first): II.4.2's receiver refuses for good
+//!   mail sealed to a key id the host made but the record lacks.
+//!   `retired`: the id of every key whose secret this host erased, written
+//!   durably before the erasure, only ever growing in the generation; a
+//!   retired id is never accepted and never waits again, whatever a
+//!   restored or rolled-back key file holds (no resurrection; a restore of
+//!   all of `pairing/` from a backup is the accepted residual).
 //!   `requests`: the last 64 `host_enc_key_new` requests answered, each
 //!   `request_id` with the key's id and public half (R62). Only the current
 //!   generation is kept. A lost or unreadable record, or one of another
@@ -73,7 +96,10 @@
 //!   `enc_sig`, the host vouching for it with its `host_channel_key` (the
 //!   shared core's `sign_host_enc_key`). A pure read: nothing is made or
 //!   rotated for it; the key's id is recorded first when the record lacks
-//!   it, and a failed write is `busy`, nothing handed out.
+//!   it, and a failed write is `busy`, nothing handed out. After a ceremony
+//!   whose entries ended at the `add_host`, it is the ceremony's key, with
+//!   the same `enc_sig` (no entry has set it, so `host_enc_key_new` hands
+//!   it out too, R61 rule 2).
 //! - **`host_enc_key_new`** ([`new_pending`]): a retry under a `request_id`
 //!   the record names gets that same key, before or after an entry set it,
 //!   while the host holds it or the list has set it. Otherwise the key no
@@ -795,6 +821,69 @@ impl Prior {
     }
 }
 
+/// Tests: a record write held while a test looks (the order of the record
+/// and the reveal, host-work-v1 §11.5). Keyed by the record's path, so tests
+/// in parallel never hold each other's.
+#[cfg(test)]
+pub(crate) mod record_gate {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    /// Open, and whether a writer waits.
+    type Gate = Arc<(Mutex<(bool, bool)>, Condvar)>;
+
+    static GATES: Mutex<Vec<(PathBuf, Gate)>> = Mutex::new(Vec::new());
+
+    /// A held record write: open again when released or dropped.
+    pub struct Held(PathBuf, Gate);
+
+    /// Holds every write of the record at `path` until released.
+    pub fn hold(path: &Path) -> Held {
+        let gate: Gate = Arc::default();
+        GATES
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), gate.clone()));
+        Held(path.to_path_buf(), gate)
+    }
+
+    impl Held {
+        /// Whether a write waits at the gate now.
+        pub fn writer_waits(&self) -> bool {
+            self.1.0.lock().unwrap().1
+        }
+
+        pub fn release(self) {}
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            GATES.lock().unwrap().retain(|(p, _)| p != &self.0);
+            let (state, opened) = &*self.1;
+            state.lock().unwrap().0 = true;
+            opened.notify_all();
+        }
+    }
+
+    /// A record write at `path` waits here while a test holds it (at most a
+    /// minute, so a test that forgets never hangs).
+    pub(super) fn wait(path: &Path) {
+        let gate = GATES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, g)| g.clone());
+        let Some(gate) = gate else { return };
+        let (state, opened) = &*gate;
+        let mut held = state.lock().unwrap();
+        held.1 = true;
+        let _ = opened
+            .wait_timeout_while(held, std::time::Duration::from_secs(60), |(open, _)| !*open)
+            .unwrap();
+    }
+}
+
 /// Makes the record of generation `generation` list every id in `add` and,
 /// with `request`, that request's key (the oldest of more than
 /// [`MAX_REQUESTS`] dropped), durably (fsync, rename, directory fsync), its
@@ -807,6 +896,8 @@ fn record_kids(
     add: &[[u8; 8]],
     request: Option<&Request>,
 ) -> Result<Prior, WriteError> {
+    #[cfg(test)]
+    record_gate::wait(&store.path(DlFile::HostEncGenerated));
     let (prior, mut kept) = match read_record(store) {
         Record::Of {
             host_trust_gen,
@@ -924,25 +1015,163 @@ fn made_lines(key: &HostEncKey, replaced: Option<u64>, prior: &Prior) -> Vec<Str
     lines
 }
 
-/// With the device list's pin (`atem pair` and `atem pair verify`; the
-/// caller holds `trust_gen.lock` and just pinned the list, which removed
-/// any earlier key and record): the key of the pin's `generation`, beside
-/// its new `host_channel_key`. What happened, as runtime.log lines.
-pub fn make_at_pin_locked(pairing: &PairingPaths, generation: u64) -> Result<Vec<String>, String> {
-    let mut store = Store::new(pairing, &journal_of(pairing));
-    #[cfg(test)]
-    if let Some(fault) = PIN_FAULT.with(|f| f.take()) {
-        store.inject(fault);
+/// What a verification ceremony's key is vouched for (host-work-v1 §11.5):
+/// the account and genesis `verifyKeys` named, and this host's id and trust
+/// generation (`verifyCommit`'s), by the ceremony's new `host_channel_key`.
+pub struct Vouch<'a> {
+    pub account_id: &'a str,
+    pub genesis_hash: &'a Hash32,
+    pub host_id: &'a str,
+    pub host_trust_gen: u64,
+    /// The new `host_channel_key`'s seed (revealed as `host_channel_pub`).
+    pub host_seed: &'a [u8; 32],
+}
+
+/// A host encryption key made in a verification ceremony (host-work-v1
+/// §11.5), after `verifyKeys` and before the reveal: its `enc_sig` by the
+/// ceremony's new `host_channel_key`, and its id durably in the record
+/// before anything hands it out (only [`make_for_ceremony_locked`] makes
+/// one, so a reveal built from it always follows the record). The private
+/// key stays here, wiped on drop, until the pin keeps it as the `current`
+/// key of `pairing/host_enc_key` ([`keep_at_pin`]).
+pub struct CeremonyKey {
+    slot: Slot,
+    host_trust_gen: u64,
+    host_id: String,
+    enc_sig: [u8; 64],
+}
+
+impl std::fmt::Debug for CeremonyKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CeremonyKey")
+            .field("host_trust_gen", &self.host_trust_gen)
+            .field("kid", &hex(&self.slot.kid))
+            .field("host_id", &self.host_id)
+            .finish_non_exhaustive()
     }
-    let (key, prior) = make(&mut store, generation).map_err(|e| format!("cannot make it: {e}"))?;
-    Ok(made_lines(&key, None, &prior))
+}
+
+impl CeremonyKey {
+    /// `verifyCommit.device_id`: this host's id in the device list.
+    pub fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    /// `verifyCommit.host_trust_gen`.
+    pub fn host_trust_gen(&self) -> u64 {
+        self.host_trust_gen
+    }
+
+    /// The X25519 public half.
+    pub fn enc_pub(&self) -> &[u8; 32] {
+        &self.slot.public
+    }
+
+    /// Ed25519 by the ceremony's `host_channel_key` over
+    /// `enc(["atem-host-enc-key-v1", account_id, genesis_hash, host_id,
+    /// u64(host_trust_gen), enc_pub])`.
+    pub fn enc_sig(&self) -> &[u8; 64] {
+        &self.enc_sig
+    }
+
+    /// Its `enc_kid` (16 hex).
+    pub fn enc_kid(&self) -> String {
+        hex(&self.slot.kid)
+    }
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Tests: the next write at a pin that fails.
-    pub(crate) static PIN_FAULT: std::cell::Cell<Option<store::Injected>> =
+    /// Tests: the next record write of a ceremony's key that fails.
+    pub(crate) static CEREMONY_FAULT: std::cell::Cell<Option<store::Injected>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// In a verification ceremony, after `verifyKeys` (host-work-v1 §11.5;
+/// `atem pair` and `atem pair verify`, in every build: the reveal carries
+/// the key, required): a new key for the ceremony's trust generation (its
+/// id neither made nor retired in that generation's record), its `enc_sig`
+/// by the ceremony's new `host_channel_key` (the shared core's
+/// `sign_host_enc_key`), and its id durably in the record (fsync, rename,
+/// directory fsync; a record of another generation, or one that can't be
+/// read, is replaced by this generation's), before the reveal hands it out.
+/// The caller holds `trust_gen.lock`, under the pairing the ceremony runs
+/// in. A ceremony over a device list that is still pinned (only when the
+/// verification state was lost while the list stayed: a re-verify on the
+/// live link) replaces the live generation's record too; with the hook on,
+/// a reconcile at the old generation can rebuild that record until the pin
+/// adds the revealed id again. That is within the accepted residual for a
+/// record of another generation, and no behaviour here changes for it. Nothing else is written: the key file only at the pin. `Err`: why
+/// (the ceremony aborts before the reveal).
+pub fn make_for_ceremony_locked(
+    pairing: &PairingPaths,
+    vouch: &Vouch<'_>,
+) -> Result<CeremonyKey, String> {
+    let generation = vouch.host_trust_gen;
+    if generation == 0 {
+        return Err("no trust generation".into());
+    }
+    let mut store = Store::new(pairing, &journal_of(pairing));
+    #[cfg(test)]
+    if let Some(fault) = CEREMONY_FAULT.with(|f| f.take()) {
+        store.inject(fault);
+    }
+    let kept = read_record(&store).of(generation);
+    let slot = (0..16)
+        .map(|_| Slot::of(draw()))
+        .find(|slot| !kept.kids.contains(&slot.kid) && !kept.retired.contains(&slot.kid))
+        .ok_or("no fresh key drawn")?;
+    let host_key = HostKey::new(vouch.host_seed);
+    let enc_sig = sign_host_enc_key(
+        &host_key.keys,
+        &host_key.id,
+        vouch.account_id,
+        vouch.genesis_hash,
+        vouch.host_id,
+        generation,
+        &slot.public,
+    )
+    .map_err(|e| format!("cannot sign it: {e}"))?
+    .try_into()
+    .map_err(|_| "cannot sign it: not a 64-byte signature".to_string())?;
+    let prior = record_kids(&mut store, generation, &[slot.kid], None)
+        .map_err(|e| format!("cannot record its id: {e}"))?;
+    if let Prior::Unreadable(why) = prior {
+        eprintln!(
+            "atem: host encryption key: the record of keys made was unreadable ({why}); it now lists trust generation {generation}'s key (enc_kid {}) only",
+            hex(&slot.kid)
+        );
+    }
+    Ok(CeremonyKey {
+        slot,
+        host_trust_gen: generation,
+        host_id: vouch.host_id.to_string(),
+        enc_sig,
+    })
+}
+
+/// With the device list's pin (`atem pair` and `atem pair verify`;
+/// `MembershipHost::pin_locked`, under `trust_gen.lock`, before the list
+/// itself is written): the ceremony's key is kept as the `current` key of
+/// `pairing/host_enc_key` for its trust generation (a new v2 file: no
+/// pending or previous key, no stamp), its id in the record first (synced
+/// when it lists it already; a record lost or of another generation since
+/// the reveal is rebuilt). A write that fails fails the pin. What happened,
+/// as runtime.log lines.
+pub(crate) fn keep_at_pin(store: &mut Store, key: &CeremonyKey) -> Result<Vec<String>, WriteError> {
+    let generation = key.host_trust_gen;
+    let prior = record_kids(store, generation, &[key.slot.kid], None)?;
+    let ring = Ring {
+        current: Some(Slot::of(key.slot.secret.clone())),
+        ..Ring::new(generation)
+    };
+    store.replace(DlFile::HostEncKey, &ring_bytes(&ring))?;
+    let mut lines = vec![format!(
+        "kept for trust generation {generation} (enc_kid {}), made in the verification",
+        key.enc_kid()
+    )];
+    lines.extend(prior.rebuilt(&[key.slot.kid], generation));
+    Ok(lines)
 }
 
 /// At a runtime start, or a reopen of the pinned device list, with the
@@ -1715,7 +1944,10 @@ pub(crate) fn recipient_with(
 /// without one reads no clock; none (no reading, or a boot the OS can't
 /// name) shows the end on `D` only, as such. A reboot since the stamp, or
 /// the counter below it, says it goes at the next check. `None` without a
-/// key file (the hook never made one).
+/// key file (whichever build made it). `atem status` shows it only while the
+/// debug hook's `host.senders` is on: only then does a runtime reconcile
+/// the file with the list, so in a release build it could name a key the
+/// list has voided.
 pub fn status_text(
     pairing: &PairingPaths,
     now: impl FnOnce() -> Option<(BootAt, u64)>,

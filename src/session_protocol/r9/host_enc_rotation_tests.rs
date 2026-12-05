@@ -41,8 +41,9 @@ fn rot() -> Rot {
     r
 }
 
-/// A pinned host holding the key it made at the pin, no entry having set
-/// it yet (its first key, or a key the list hasn't caught up with).
+/// A pinned host holding a key `ensure` made after the pin (the hook's
+/// start-time key, not the ceremony's), no entry having set it yet (its
+/// first key, or a key the list hasn't caught up with).
 fn unset_rot() -> Rot {
     let dir = tempfile::tempdir().unwrap();
     let pairing = crate::profile::Sources::in_dir(dir.path()).paths.pairing;
@@ -70,6 +71,69 @@ fn unset_rot() -> Rot {
         log,
         host_key: HostKey::new(&secret(SEED)),
     }
+}
+
+/// host-work-v1 §11.5: a key kept by the ceremony at the pin, the list
+/// ending at the `add_host`: `host_enc_key_new` hands out that key with the
+/// ceremony's own `enc_sig` and makes no pending slot; once an entry sets
+/// it, the receiver accepts it.
+#[test]
+fn the_ceremonys_key_is_handed_out_unset_and_accepted_once_an_entry_sets_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let pairing = crate::profile::Sources::in_dir(dir.path()).paths.pairing;
+    let mut log = TestLog::genesis(ACCOUNT, &secret("rot astation"));
+    log.add_host(HOST, 1, &secret(SEED));
+    let ceremony = host_enc::make_for_ceremony_locked(
+        &pairing,
+        &host_enc::Vouch {
+            account_id: ACCOUNT,
+            genesis_hash: &log.genesis_hash(),
+            host_id: HOST,
+            host_trust_gen: 1,
+            host_seed: &secret(SEED),
+        },
+    )
+    .unwrap();
+    crate::session_protocol::membership::pairing::pin_at_pairing_locked(
+        &pairing,
+        &log.log,
+        HOST,
+        1,
+        &secret(SEED),
+        &ceremony,
+    )
+    .unwrap();
+    let mut r = Rot {
+        _dir: dir,
+        pairing,
+        log,
+        host_key: HostKey::new(&secret(SEED)),
+    };
+    let public = *ceremony.enc_pub();
+    assert_eq!(pub_of(&r, "current"), public);
+    let mut store = dl_store(&r);
+    let (key, sig, _) = host_enc::new_pending(
+        &mut store,
+        &r.pairing,
+        &r.log.log,
+        &r.host_key,
+        HOST,
+        1,
+        REQUEST,
+    )
+    .unwrap();
+    assert_eq!(*key.enc_pub(), public);
+    assert_eq!(sig, ceremony.enc_sig().to_vec());
+    assert!(file(&r).get("pending").map_or(true, |v| v.is_null()));
+    assert_eq!(view(&r, D0).0, Vec::<String>::new());
+    set(&mut r, &public, false);
+    assert_eq!(
+        view(&r, D0).0,
+        vec![hex(&atem_client::keys::enc_kid_bytes(
+            &PublicKey::new(Alg::X25519, &public).unwrap()
+        )
+        .unwrap())]
+    );
 }
 
 fn dl_store(r: &Rot) -> Store {

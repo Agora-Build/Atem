@@ -898,9 +898,11 @@ host-work-v1 §11.5). Each host is set up as above, plus:
    ```
 3. **The device list** (Astation signs these, behind its signing gate for
    an enumerated test account; Atem signs none):
-   - each host's `host_enc_key` entry: a native manager reads the key with
+   - each host's `host_enc_key` entry: signed in the verification ceremony
+     right after its `add_host` (host-work-v1 §11.5) once Astation's
+     ceremony does, or a native manager reads the key with
      `host_enc_key_get` over its channel and signs the entry with a fresh
-     confirmation (the ceremony's way, draft PR #176, isn't on main);
+     confirmation;
    - a `project_set` listing both hosts with `message`, `notify` and
      `prompt`, and `launch` for launch on message.
 
