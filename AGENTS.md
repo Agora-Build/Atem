@@ -184,7 +184,7 @@ src/
 ├── sso_auth.rs          # OAuth 2.0 + PKCE login flow, token refresh; `valid_token` (which login's Agora tokens)
 ├── credentials.rs       # `Login` behaviour (`agora_tokens`, issuer allowlist, load/save login.enc)
 ├── records.rs           # the stored types (`Login`, `Tokens`, `PairingRecord`, `SavedSession`, `BindingRecord`); serde only, included by tests/support
-├── machine_key.rs       # machine-bound AES-256-GCM, each file's purpose as associated data (login.enc, pairing.enc, project_cache.enc); included by tests/support
+├── machine_key.rs       # machine-bound AES-256-GCM, each file's purpose as associated data (login.enc, pairing.enc, project_cache.enc), under a key from the machine's id, derived once per process and reading no environment variable: Linux `/etc/machine-id` (else `/var/lib/dbus/machine-id`), macOS the platform UUID from `/usr/sbin/ioreg` (else `gethostuuid`), else the system's hostname and the real uid; included by tests/support
 ├── paths.rs             # `ProfilePaths`/`PairingPaths`/`CredPaths`: the one definition of the profile's layout (std only, included by tests/support)
 ├── profile.rs           # `Sources` (a profile: config + paths + which running processes to ask) and this user's default paths
 ├── agora_api.rs         # BFF API client (BffProject, fetch_projects with Bearer auth)

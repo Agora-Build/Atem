@@ -34,10 +34,11 @@ fn derive_key(id: &str) -> [u8; 32] {
 }
 
 /// This machine's id:
-/// - Linux: `/etc/machine-id`, trimmed, whatever it holds (as before);
-///   without one, `/var/lib/dbus/machine-id` when it holds an id;
-/// - macOS: what `/usr/sbin/ioreg` gives for `IOPlatformUUID` (by its
-///   absolute path, parsed as before);
+/// - Linux: `/etc/machine-id`, trimmed, whatever it holds; without one,
+///   `/var/lib/dbus/machine-id` when it holds an id;
+/// - macOS: the platform UUID, from `/usr/sbin/ioreg` (by its absolute
+///   path), else from `gethostuuid` (a process that can't run `ioreg`), both
+///   written uppercase with hyphens: one id on one Mac whichever reads;
 /// - else, or when those don't read, [`fallback_id`] from the system's
 ///   hostname and the real uid.
 fn machine_id() -> String {
@@ -54,7 +55,7 @@ fn machine_id() -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(id) = ioreg_id() {
+        if let Some(id) = ioreg_id().or_else(host_uuid) {
             return id;
         }
     }
@@ -67,23 +68,67 @@ fn machine_id() -> String {
 #[cfg(target_os = "macos")]
 const IOREG: &str = "/usr/sbin/ioreg";
 
-/// The id from `ioreg -rd1 -c IOPlatformExpertDevice`, parsed exactly as
-/// before, so every Mac where `ioreg` ran derives the key it had.
+/// The platform UUID `ioreg -rd1 -c IOPlatformExpertDevice` prints.
 #[cfg(target_os = "macos")]
 fn ioreg_id() -> Option<String> {
     let out = std::process::Command::new(IOREG)
         .args(["-rd1", "-c", "IOPlatformExpertDevice"])
         .output()
         .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout);
-    for line in s.lines() {
-        if let Some((_, rest)) = line.split_once("IOPlatformUUID")
-            && let Some(v) = rest.split('"').nth(1)
-        {
-            return Some(v.to_string());
-        }
-    }
-    None
+    ioreg_uuid(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The value of the `"IOPlatformUUID" = "<uuid>"` line in `ioreg`'s output,
+/// uppercase; none when there is no such line or its value isn't a UUID.
+#[cfg(any(target_os = "macos", test))]
+fn ioreg_uuid(out: &str) -> Option<String> {
+    let value = out.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "\"IOPlatformUUID\"").then_some(value)
+    })?;
+    let uuid = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+    is_uuid(uuid).then(|| uuid.to_ascii_uppercase())
+}
+
+/// 36 characters: hex digits in groups of 8, 4, 4, 4 and 12, joined by
+/// hyphens.
+#[cfg(any(target_os = "macos", test))]
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// The platform UUID from `gethostuuid`, which reads the same UUID `ioreg`
+/// prints, for a process that can't run `ioreg`.
+#[cfg(target_os = "macos")]
+fn host_uuid() -> Option<String> {
+    let mut uuid = [0u8; 16];
+    // At most 2 s (a zero timespec would wait indefinitely).
+    let wait = libc::timespec {
+        tv_sec: 2,
+        tv_nsec: 0,
+    };
+    // SAFETY: `uuid` is the 16-byte `uuid_t` the call fills; `wait` is a
+    // valid timespec.
+    let rc = unsafe { libc::gethostuuid(uuid.as_mut_ptr(), &wait) };
+    (rc == 0).then(|| uuid_upper(&uuid))
+}
+
+/// A UUID's 16 bytes as `ioreg` prints one: uppercase, with hyphens.
+#[cfg(any(target_os = "macos", test))]
+fn uuid_upper(uuid: &[u8; 16]) -> String {
+    let hex: String = uuid.iter().map(|b| format!("{b:02X}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
 }
 
 /// The system's hostname (`gethostname`, never `HOSTNAME`), if it has one.
@@ -247,12 +292,80 @@ mod tests {
         assert!(system_hostname().is_some_and(|h| !h.is_empty() && !h.contains('\0')));
     }
 
+    /// `ioreg -rd1 -c IOPlatformExpertDevice`'s output on a Mac, its UUID
+    /// line given.
+    fn ioreg_output(uuid_line: &str) -> String {
+        format!(
+            "+-o MacBookPro18,3  <class IOPlatformExpertDevice, id 0x100000214, registered, matched, active, busy 0 (12 ms), retain 39>\n\
+             {{\n\
+             \x20 \"IOPolledInterface\" = \"AppleARMWatchdogTimerHibernateHandler is not serializable\"\n\
+             \x20 \"#address-cells\" = <02000000>\n\
+             \x20 \"IOPlatformSerialNumber\" = \"C02XL0GHJG5J\"\n\
+             {uuid_line}\n\
+             \x20 \"IOPlatformSystemSleepPolicy\" = <534c505402000a00>\n\
+             }}\n"
+        )
+    }
+
+    #[test]
+    fn ioreg_gives_the_platform_uuid() {
+        let uuid = "0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9";
+        let line = format!("    \"IOPlatformUUID\" = \"{uuid}\"");
+        assert_eq!(ioreg_uuid(&ioreg_output(&line)).as_deref(), Some(uuid));
+        // Written as `ioreg` writes it, whatever case it came in.
+        let lower = format!("    \"IOPlatformUUID\" = \"{}\"", uuid.to_lowercase());
+        assert_eq!(ioreg_uuid(&ioreg_output(&lower)).as_deref(), Some(uuid));
+        // No UUID line, no value, not a UUID: `ioreg` gave none.
+        assert_eq!(ioreg_uuid(&ioreg_output("")), None);
+        assert_eq!(ioreg_uuid(""), None);
+        for line in [
+            "    \"IOPlatformUUID\" = ",
+            "    \"IOPlatformUUID\" = \"\"",
+            "    \"IOPlatformUUID\"",
+            "    \"IOPlatformUUID\" = <0a1b2c3d4e5f60718293a4b5c6d7e8f9>",
+            "    \"IOPlatformUUID\" = \"0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F\"",
+            "    \"IOPlatformUUID\" = \"0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8FG\"",
+            "    \"IOPlatformUUID\" = \"0A1B2C3D4E5F-6071-8293-A4B5C6D7E8F9-\"",
+            "    \"IOPlatformUUID\" = \"0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9\" junk",
+            // The id this file took before: the text between the name's
+            // closing quote and the value's opening one.
+            "    \"IOPlatformUUID\" = \" = \"",
+        ] {
+            assert_eq!(ioreg_uuid(&ioreg_output(line)), None, "{line}");
+        }
+        // Another key that names it isn't the UUID line.
+        let other = format!("    \"IOPlatformUUIDHint\" = \"{uuid}\"");
+        assert_eq!(ioreg_uuid(&ioreg_output(&other)), None);
+    }
+
+    #[test]
+    fn a_host_uuid_reads_as_ioreg_prints_it() {
+        let uuid = [
+            0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x60, 0x71, 0x82, 0x93, 0xa4, 0xb5, 0xc6, 0xd7,
+            0xe8, 0xf9,
+        ];
+        let id = uuid_upper(&uuid);
+        assert_eq!(id, "0A1B2C3D-4E5F-6071-8293-A4B5C6D7E8F9");
+        assert!(is_uuid(&id));
+        let line = format!("    \"IOPlatformUUID\" = \"{id}\"");
+        assert_eq!(ioreg_uuid(&ioreg_output(&line)), Some(id));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn ioreg_is_run_by_its_absolute_path() {
         assert_eq!(IOREG, "/usr/sbin/ioreg");
         assert!(std::path::Path::new(IOREG).is_absolute());
-        // Read with the test's own environment, whatever its `PATH`.
-        assert!(ioreg_id().is_some(), "no id from {IOREG}");
+    }
+
+    /// On a Mac the id is the platform UUID, and `ioreg` and `gethostuuid`
+    /// give the same one (compared, never printed).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_s_id_is_its_platform_uuid() {
+        let id = machine_id();
+        assert!(is_uuid(&id), "the id isn't a UUID");
+        assert!(ioreg_id().as_ref() == Some(&id), "not ioreg's UUID");
+        assert!(host_uuid().as_ref() == Some(&id), "not gethostuuid's UUID");
     }
 }
