@@ -34,8 +34,8 @@ fn derive_key(id: &str) -> [u8; 32] {
 }
 
 /// This machine's id:
-/// - Linux: `/etc/machine-id`, trimmed, whatever it holds; without one,
-///   `/var/lib/dbus/machine-id` when it holds an id;
+/// - Linux: `/etc/machine-id`, trimmed, else `/var/lib/dbus/machine-id`;
+///   an empty or `uninitialized` one is no id;
 /// - macOS: the platform UUID, from `/usr/sbin/ioreg` (by its absolute
 ///   path), else from `gethostuuid` (a process that can't run `ioreg`), both
 ///   written uppercase with hyphens: one id on one Mac whichever reads;
@@ -44,13 +44,15 @@ fn derive_key(id: &str) -> [u8; 32] {
 fn machine_id() -> String {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(s) = std::fs::read_to_string("/etc/machine-id") {
-            return s.trim().to_string();
-        }
-        if let Ok(s) = std::fs::read_to_string("/var/lib/dbus/machine-id")
-            && !s.trim().is_empty()
-        {
-            return s.trim().to_string();
+        // An empty or `uninitialized` machine-id (systemd before first boot
+        // completes) is no id: every such machine would share one key.
+        for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+            if let Ok(s) = std::fs::read_to_string(path) {
+                let id = s.trim();
+                if !id.is_empty() && id != "uninitialized" {
+                    return id.to_string();
+                }
+            }
         }
     }
     #[cfg(target_os = "macos")]
