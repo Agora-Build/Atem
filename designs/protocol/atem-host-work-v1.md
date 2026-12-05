@@ -4695,7 +4695,8 @@ added the elapsed ceiling below as its follow-up to that review.
   of its end on the delegated clock and its elapsed ceiling, placed on the
   wall clock of the status's own reading of the counter, and that a reboot
   ends it; after one, that it goes at the next check), from the key file,
-  while the hook made one.
+  only while the debug hook's `host.senders` is on (a release build never
+  reconciles the file with the list, so it prints no such line).
 - **What a rotation can't do**: static-key HPKE gives no forward secrecy
   across a key compromise (design VI); `retire_previous` stops new exposure
   only.
@@ -5981,7 +5982,12 @@ Astation requires, so a build without it couldn't pair.
   (`r9::host_enc::make_for_ceremony_locked`). A record that can't be
   written aborts the ceremony with nothing revealed, as does a pairing
   changed meanwhile (`atem unpair`, a new `atem pair`), with its own
-  reason. The private key stays in memory until the pin.
+  reason. A ceremony over a device list still pinned (only when the
+  verification state was lost while the list stayed, as a re-verify on the
+  live link) replaces the live generation's record too; with the hook on,
+  a reconcile at the old generation can rebuild it until the pin adds the
+  revealed id again, within the accepted residual for a record of another
+  generation. The private key stays in memory until the pin.
 - **At the pin** the key is kept as the `current` key of
   `pairing/host_enc_key` (the v2 key file of "The routine rotation of a
   host's key": no pending or previous key, no stamp), written before the
@@ -5994,7 +6000,9 @@ Astation requires, so a build without it couldn't pair.
   anything else fails the verification. Ending at the `add_host`,
   `host_enc_key_get` later answers the same key with the same `enc_sig`,
   and so does a manager's `host_enc_key_new` (no entry has set it: the
-  routine rotation's rule for the host's unset current key). Every later
+  routine rotation's rule for the host's unset current key, which is
+  still for Astation's confirmation, listed in §11.5 under the readings
+  waiting for Astation). Every later
   key of the generation comes from the routine rotation, unchanged.
 - **Failures.** An aborted or failed ceremony pins nothing and keeps the
   record (the key's id was handed out); a pin taken back removes the key

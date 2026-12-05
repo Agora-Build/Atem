@@ -448,13 +448,24 @@ pub fn gather_full(
         clock,
         feeds,
         delegated,
-        host_key: crate::session_protocol::r9::host_enc::status_text(
-            &src.paths.pairing,
-            crate::runtime::host_clock::status_reading,
-        )
-        .map(Line::new),
+        host_key: host_key_line(src, crate::runtime::test_hooks::host_features().senders),
         notes,
     }
+}
+
+/// `Host key:` (host-work-v1 §11.5): only while the debug hook's
+/// `host.senders` is on (`senders`; release builds never turn it on, and
+/// never reconcile the key file, so a line there could name a key the list
+/// voided), from the key file, whichever build made it.
+fn host_key_line(src: &Sources, senders: bool) -> Option<Line> {
+    if !senders {
+        return None;
+    }
+    crate::session_protocol::r9::host_enc::status_text(
+        &src.paths.pairing,
+        crate::runtime::host_clock::status_reading,
+    )
+    .map(Line::new)
 }
 
 /// `Delegated:` (host-work-v1 §11.6 "On the host"): how many delegated
@@ -1321,10 +1332,11 @@ pub(crate) mod tests {
     }
 
     /// `Host key:` (host senders' encryption key and its routine rotation,
-    /// host-work-v1 §11.5): read from the key file the debug-only hook
-    /// made, the current key's id, a pending one and the previous one with
-    /// its deadline; no line without a key file, and only the line is
-    /// added.
+    /// host-work-v1 §11.5): only while the debug-only hook's `host.senders`
+    /// is on (never in a release build); then read from the key file, the
+    /// current key's id, a pending one and the previous one with its
+    /// deadline; no line without a key file or with the hook off, and only
+    /// the line is added.
     #[test]
     fn the_host_key_line_reads_the_key_file() {
         use atem_client::encoding::b64u;
@@ -1333,6 +1345,7 @@ pub(crate) mod tests {
         assert_eq!(quiet.host_key, None);
         assert!(!render(&quiet).contains("Host key"));
         let src = Sources::in_dir(dir.path());
+        assert_eq!(host_key_line(&src, true), None);
         let secret = [7u8; 32];
         let public =
             *x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret)).as_bytes();
@@ -1347,7 +1360,11 @@ pub(crate) mod tests {
             .to_string(),
         );
         let text = format!("enc_kid {kid} (current)");
-        let got = report(dir.path());
+        // The hook off (and every release build): no line, key file or not.
+        assert_eq!(host_key_line(&src, false), None);
+        assert_eq!(report(dir.path()).host_key, None);
+        let mut got = report(dir.path());
+        got.host_key = host_key_line(&src, true);
         assert_eq!(got.host_key, Some(Line::new(text.clone())));
         let rendered = render(&got);
         assert!(

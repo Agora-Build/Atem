@@ -57,8 +57,9 @@
 //!     read is left as it is (the ops answer `busy`, and the start says
 //!     why).
 //!
-//!   Later keys of the generation come from `host_enc_key_new` only (the
-//!   routine rotation, below). A pin replaces both files with its
+//!   Later keys of the generation come from `host_enc_key_new` (the
+//!   routine rotation, below), and with the hook from `ensure` too, after a
+//!   lost key file. A pin replaces both files with its
 //!   ceremony's; a pin taken back removes the key and keeps the record (the
 //!   reveal handed the key's id out); `atem unpair` deletes both. One left
 //!   without the list (by a build that doesn't know them, or an aborted
@@ -1095,7 +1096,12 @@ thread_local! {
 /// directory fsync; a record of another generation, or one that can't be
 /// read, is replaced by this generation's), before the reveal hands it out.
 /// The caller holds `trust_gen.lock`, under the pairing the ceremony runs
-/// in. Nothing else is written: the key file only at the pin. `Err`: why
+/// in. A ceremony over a device list that is still pinned (only when the
+/// verification state was lost while the list stayed: a re-verify on the
+/// live link) replaces the live generation's record too; with the hook on,
+/// a reconcile at the old generation can rebuild that record until the pin
+/// adds the revealed id again. That is within the accepted residual for a
+/// record of another generation, and no behaviour here changes for it. Nothing else is written: the key file only at the pin. `Err`: why
 /// (the ceremony aborts before the reveal).
 pub fn make_for_ceremony_locked(
     pairing: &PairingPaths,
@@ -1938,7 +1944,10 @@ pub(crate) fn recipient_with(
 /// without one reads no clock; none (no reading, or a boot the OS can't
 /// name) shows the end on `D` only, as such. A reboot since the stamp, or
 /// the counter below it, says it goes at the next check. `None` without a
-/// key file (the hook never made one).
+/// key file (whichever build made it). `atem status` shows it only while the
+/// debug hook's `host.senders` is on: only then does a runtime reconcile
+/// the file with the list, so in a release build it could name a key the
+/// list has voided.
 pub fn status_text(
     pairing: &PairingPaths,
     now: impl FnOnce() -> Option<(BootAt, u64)>,
