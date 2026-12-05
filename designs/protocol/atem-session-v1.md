@@ -5558,10 +5558,13 @@ below. Item 8's request stays open.
          7208696433**); whether the list holds it by now is for the
          manager's own log to say (no other wire value).
        - **One key no entry has set, per trust generation.** A new request
-         gets the host's current key while no entry has set it (**Atem's
-         reading, agreed with Astation, #120 comment 7430346822**: a stale
-         `host_enc_key_get` answer then names the key the host will
-         promote, and no second pending key is made), else the pending
+         gets the host's current key while no entry has set it, such as
+         the key a verification ceremony kept when its entries ended at
+         the `add_host` (**Atem's reading, agreed with Astation, #120
+         comment 7430346822**: `host_enc_key_get` returns it with the
+         ceremony's `enc_sig`, a stale answer then names the key the host
+         will promote, no second pending key is made, and mail for it is
+         accepted only after the signed entry), else the pending
          key, else a fresh one made pending; every answer echoes its own
          request's `id` (`re`) and `request_id`. The key is kept with no
          expiry until an entry sets it or its generation goes; never

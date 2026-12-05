@@ -1492,8 +1492,8 @@ impl FakeStation {
             // comes ([`KEPT_NONCES`]).
             let mut earlier = self.reprove_nonces.remove(&link).unwrap_or_default();
             earlier.extend(self.challenges.get(&link).copied());
-            let drop = earlier.len().saturating_sub(KEPT_NONCES);
-            earlier.drain(..drop);
+            let excess = earlier.len().saturating_sub(KEPT_NONCES);
+            earlier.drain(..excess);
             self.challenge(link);
             self.reprove_nonces.insert(link, earlier);
             self.reprove.insert(link, now + FRESH_CHALLENGE_AGAIN);

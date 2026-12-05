@@ -168,9 +168,11 @@ same ROOT (the host keeps its pairing), `env.sh setup`, then `env.sh`.
 
 §14, "Host senders on a dev host", step 3:
 
-- each host's `host_enc_key` entry: a native manager reads the host's key with
-  `host_enc_key_get` over its channel and signs the entry. At its start a pinned host with no
-  key for its trust generation makes one; `env.sh status` shows it on `Host key:`.
+- each host's `host_enc_key` entry: the verification ceremony appends it right after the
+  `add_host` while the account's signing gate is open; else a native manager reads the host's
+  key with `host_enc_key_get` over its channel (the key the host revealed in the ceremony and
+  kept with the pin, with the same `enc_sig`) and signs the entry. A pinned host with no key
+  for its trust generation makes one at its start; `env.sh status` shows it on `Host key:`.
 - a `project_set` of `atem-p2-dev` listing both hosts with `message`, `notify` and `prompt`
   (and `launch` only for a launch on message).
 

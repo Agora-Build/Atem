@@ -9,8 +9,10 @@ rotation of its key, §11.5) and `control_records`, judges
 what a host sender may do on the receiving host (§11.6 "Host senders on the
 receiving host"), and runs both hosts' sides of host senders' mail (§11.5).
 The host's side of the host encryption key in the verification ceremony is
-built in every build, since the reveal requires it (§11.5). Not built: a
-Station's side of the mailbox.
+built in every build, since the reveal requires it (§11.5). A Station's side
+of the mailbox is Astation's, running on station-dev (Astation #309, #311
+and #312) for the physical two-host run (#120 comment 7433924199); its
+production activation is pending.
 
 This extension of atem-session r9 lets an admitted client create sessions
 through launch profiles the host owner approved, queue directed work, publish
@@ -891,8 +893,9 @@ them, behind the same hook, and so is Atem's side of host senders: the
 receiving host's authority and the device list's effects on their tasks
 (§11.6 "Host senders on the receiving host"), and the envelopes, the
 mailbox and both hosts' sides of it (§11.5). A Station's side of the
-mailbox isn't built; the host's side of the encryption key in the
-verification ceremony is, in every build (§11.5).
+mailbox is Astation's, running on station-dev; the host's side of the
+encryption key in the verification ceremony is built in every build
+(§11.5).
 
 **Contract status (2026-11-12).** Step 3 of the design's order of work
 (PRs #145 to #150, the shared-core contracts behind this section) merged on
@@ -4117,8 +4120,10 @@ with shared vectors; and, behind the debug-only hook, both hosts' sides,
 run end to end by two real hosts against a fake Station
 (`tests/host_senders_binary.rs`); in every build, the host's side of the
 host encryption key in the verification ceremony ("The host encryption key
-in the ceremony"). **Not built:** a Station's side of the mailbox and of
-the ceremony's key (Astation's). Atem's
+in the ceremony"). Astation's side is built: a Station's side of the
+mailbox, running on station-dev (Astation #309, #311 and #312), and
+the native ceremony's key (Astation #310), which the physical two-host run
+used (#120 comment 7433924199); production activation is pending. Atem's
 readings that still wait for Astation's agreement are listed at the end of
 this section ("Readings waiting for Astation").
 
@@ -4528,9 +4533,11 @@ the two ends the agreed text names).
     Astation's "a retry discovers the same durable key", for a host that
     answers many requests, and an evicted id can get a different key).
   - **Otherwise the key no entry has set**, at most one at a time: the host's
-    current key while no entry has set it (**agreed with Astation, #120
-    comment 7430346822, 2026-12-05**: `host_enc_key_get` returns it with
-    the same `enc_sig`, and a fresh
+    current key while no entry has set it, such as the key a verification
+    ceremony kept when its entries ended at the `add_host` ("The host
+    encryption key in the ceremony") (**agreed with Astation, #120 comment
+    7430346822, 2026-12-05**: `host_enc_key_get` returns it with the
+    ceremony's same `enc_sig`, and a fresh
     authorized `host_enc_key_new` can return that same key with the
     request's correlation and `state: "pending"`, creating no second
     pending key; the receiver accepts mail for it only after the signed list
@@ -4753,10 +4760,10 @@ host"). **Built on the sending host, behind the same hook:** its planning,
 sealing and puts, its reading of the statuses and results, and its
 `cancel` and `complete` of a task on another host ("On the sending host"),
 and `select`'s `launch` in the shared core. Two real hosts run end to end
-behind the hook (`tests/host_senders_binary.rs`). **Not built:** a
-Station's side (Astation's; Atem's tests run against a fake Station), and
-Astation's side of the ceremony's fields. **Built on the host, in every
-build** (the reveal requires it): Atem's side of the ceremony's fields ("The
+behind the hook (`tests/host_senders_binary.rs`). A Station's side and
+Astation's side of the ceremony's fields are Astation's (Astation #309 to
+#312; Atem's tests run against a fake Station). **Built on the host, in
+every build** (the reveal requires it): Atem's side of the ceremony's fields ("The
 host encryption key in the ceremony", below). The status forms
 and the sending host's `result_id` check have their shared vectors in
 `fixtures/r9-vectors-host-envelope.json` (a result failing both the
@@ -4789,7 +4796,7 @@ answer, every refused form, the `heads` mailbox head accepted and refused,
 mailbox (each event's outcome, exact answer and state), checked by the
 Rust runner (`crates/atem-client/tests/mailbox_calls.rs`) and
 independently by `scripts/check-r9-vectors.py`, which models the mailbox
-from these rules. Not built: a Station's side.
+from these rules. A Station's side is Astation's (running on station-dev).
 
 **The reference mailbox's readings** (Atem's, **agreed with Astation
 2026-11-16, #120 comment 6930157163**; where the rules below leave a
@@ -6038,10 +6045,15 @@ Astation requires, so a build without it couldn't pair.
   `retire_previous`, which changes nothing right after the `add_host`);
   anything else fails the verification. Ending at the `add_host`,
   `host_enc_key_get` later answers the same key with the same `enc_sig`,
-  and so does a manager's `host_enc_key_new` (no entry has set it: the
-  routine rotation's rule for the host's unset current key, which is
-  still for Astation's confirmation, listed in §11.5 under the readings
-  waiting for Astation). Every later
+  and so does a fresh authorized `host_enc_key_new`, with the request's
+  correlation and `state: "pending"` and no second pending key (no entry
+  has set it: the routine rotation's rule for the host's unset current
+  key, **agreed with Astation, #120 comment 7430346822, 2026-12-05**); the
+  host accepts mail for it only once a signed entry sets it (tests:
+  `r9/host_enc_tests.rs` `the_kept_key_is_the_one_handed_out_later`,
+  `r9/host_enc_rotation_tests.rs`
+  `the_ceremonys_key_is_handed_out_unset_and_accepted_once_an_entry_sets_it`).
+  Every later
   key of the generation comes from the routine rotation, unchanged.
 - **Failures.** An aborted or failed ceremony pins nothing and keeps the
   record (the key's id was handed out); a pin taken back removes the key
