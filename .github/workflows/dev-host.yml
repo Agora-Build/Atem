@@ -112,9 +112,11 @@ jobs:
             LOG="$ROOT/home/.config/atem/runtime.log"
             /bin/bash "$ROOT/env.sh" &
             RUNTIME=$!
-            for _ in $(seq 1 300); do grep -q "listening on" "$LOG" 2>/dev/null && break; sleep 0.1; done
+            # The hook line is written after "listening on": wait for it.
+            HOOK="ATEM_TEST_HOST_FEATURES (debug build): host.delegated on, host.alerts on, host.senders on"
+            for _ in $(seq 1 300); do grep -qF "$HOOK" "$LOG" 2>/dev/null && break; sleep 0.1; done
             grep -q "listening on" "$LOG" || { cat "$LOG" || true; echo "the runtime didn't start" >&2; exit 1; }
-            grep -F "ATEM_TEST_HOST_FEATURES (debug build): host.delegated on, host.alerts on, host.senders on" "$LOG"
+            grep -qF "$HOOK" "$LOG" || { cat "$LOG" || true; echo "the runtime didn't log the hook" >&2; exit 1; }
             /bin/bash "$ROOT/env.sh" agent list
             if /bin/bash "$ROOT/env.sh"; then exit 1; fi
             /bin/bash "$ROOT/env.sh" stop
