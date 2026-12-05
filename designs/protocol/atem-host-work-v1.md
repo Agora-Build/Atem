@@ -8,8 +8,9 @@ with hosting on, answers `host_enc_key_get`, `host_enc_key_new` (the routine
 rotation of its key, §11.5) and `control_records`, judges
 what a host sender may do on the receiving host (§11.6 "Host senders on the
 receiving host"), and runs both hosts' sides of host senders' mail (§11.5).
-Not built: a Station's side of the mailbox, and the host encryption key in
-the verification ceremony (§11.5).
+The host's side of the host encryption key in the verification ceremony is
+built in every build, since the reveal requires it (§11.5). Not built: a
+Station's side of the mailbox.
 
 This extension of atem-session r9 lets an admitted client create sessions
 through launch profiles the host owner approved, queue directed work, publish
@@ -890,8 +891,8 @@ them, behind the same hook, and so is Atem's side of host senders: the
 receiving host's authority and the device list's effects on their tasks
 (§11.6 "Host senders on the receiving host"), and the envelopes, the
 mailbox and both hosts' sides of it (§11.5). A Station's side of the
-mailbox and the host encryption key in the verification ceremony aren't
-built (§11.5).
+mailbox isn't built; the host's side of the encryption key in the
+verification ceremony is, in every build (§11.5).
 
 **Contract status (2026-11-12).** Step 3 of the design's order of work
 (PRs #145 to #150, the shared-core contracts behind this section) merged on
@@ -4114,9 +4115,10 @@ sending host").
 their checks, the mailbox wire and a reference mailbox in the shared core,
 with shared vectors; and, behind the debug-only hook, both hosts' sides,
 run end to end by two real hosts against a fake Station
-(`tests/host_senders_binary.rs`). **Not built:** a Station's side of the
-mailbox (Astation's), and the host encryption key in the verification
-ceremony (Atem's side is draft PR #176, held for Astation's). Atem's
+(`tests/host_senders_binary.rs`); in every build, the host's side of the
+host encryption key in the verification ceremony ("The host encryption key
+in the ceremony"). **Not built:** a Station's side of the mailbox and of
+the ceremony's key (Astation's). Atem's
 readings that still wait for Astation's agreement are listed at the end of
 this section ("Readings waiting for Astation").
 
@@ -4468,8 +4470,9 @@ head the object names. Amended for step
 its current trust generation (`generated`), from its own record, never
 from its device list; a key it accepts counts as made, listed there or
 not. It writes
-each id to that record durably before `host_enc_key_get` or
-`host_enc_key_new` hands the key out, and keeps it for the generation; a
+each id to that record durably before the verification ceremony's reveal,
+`host_enc_key_get` or `host_enc_key_new` hands the key out, and keeps it
+for the generation; a
 lost record is rebuilt from the private keys it still holds for that
 generation (design II.4.1). Every
 `host_enc_key` entry for a host carries the host's own `enc_sig`, so no
@@ -4692,7 +4695,8 @@ added the elapsed ceiling below as its follow-up to that review.
   of its end on the delegated clock and its elapsed ceiling, placed on the
   wall clock of the status's own reading of the counter, and that a reboot
   ends it; after one, that it goes at the next check), from the key file,
-  while the hook made one.
+  only while the debug hook's `host.senders` is on (a release build never
+  reconciles the file with the list, so it prints no such line).
 - **What a rotation can't do**: static-key HPKE gives no forward secrecy
   across a key compromise (design VI); `retire_previous` stops new exposure
   only.
@@ -4740,9 +4744,9 @@ sealing and puts, its reading of the statuses and results, and its
 and `select`'s `launch` in the shared core. Two real hosts run end to end
 behind the hook (`tests/host_senders_binary.rs`). **Not built:** a
 Station's side (Astation's; Atem's tests run against a fake Station), and
-the ceremony's fields (Atem's side is draft
-PR #176, held until Astation's native ceremony is ready, #120 comment
-6938206284). The status forms
+Astation's side of the ceremony's fields. **Built on the host, in every
+build** (the reveal requires it): Atem's side of the ceremony's fields ("The
+host encryption key in the ceremony", below). The status forms
 and the sending host's `result_id` check have their shared vectors in
 `fixtures/r9-vectors-host-envelope.json` (a result failing both the
 `result_id` check and the row's included); the mailbox calls' are
@@ -5885,13 +5889,9 @@ none runs and the route allows it.
 
 #### The host encryption key in the ceremony (agreed with Astation 2026-11-16)
 
-**Not built on main.** Atem's side (the fields below, the key recorded
-before the reveal, the entries' check at the pin) is draft PR #176, held:
-it merges only with Astation's native ceremony, which isn't ready
-(#120 comment 6938206284), since it keeps no path for a ceremony without
-these fields (no compatibility, as below). Until then a host's key gets its entry only through
-`host_enc_key_get` and a manager's own fresh confirmation (session-v1
-R9.14 item 8).
+**Built on the host, in every build** ("Built on the host" below): it
+keeps no path for a ceremony without these fields (no compatibility, as
+below).
 
 The owner decided (2026-11-15) that a host's new `host_enc_key` is signed
 inside the verification ceremony, under the same fresh confirmation that
@@ -5965,6 +5965,61 @@ R9.2's ("Pairing (ceremony changes)"):
 - **What stays:** R9.2's rules for the entry, and `host_enc_key_get`, for
   rotation, for hosts paired before this change, and for the two cases
   above with no key entry.
+
+**Built on the host** (Atem's side; Astation builds its own). In every
+build, not behind the debug hook: the reveal carries the key, which
+Astation requires, so a build without it couldn't pair.
+- **`verifyKeys.account_id`** is read strictly: missing, `null` or not an
+  opaque id (R9.1) aborts the ceremony before the reveal
+  (`pair_verify::verify_keys_account`). A `deviceVerified` whose signed
+  certificate names another account is refused before anything is pinned.
+- **The key, the record, the reveal.** After `verifyKeys` (and the frozen
+  device lists' check), under the pairing the ceremony runs in, the host
+  makes the key for the `verifyCommit`'s trust generation, signs `enc_sig`
+  with the new `host_channel_key` through the shared core's
+  `sign_host_enc_key`, and writes the key's id to the `generated` record
+  (fsync, rename, directory fsync) before the reveal goes
+  (`r9::host_enc::make_for_ceremony_locked`). A record that can't be
+  written aborts the ceremony with nothing revealed, as does a pairing
+  changed meanwhile (`atem unpair`, a new `atem pair`), with its own
+  reason. A ceremony over a device list still pinned (only when the
+  verification state was lost while the list stayed, as a re-verify on the
+  live link) replaces the live generation's record too; with the hook on,
+  a reconcile at the old generation can rebuild it until the pin adds the
+  revealed id again, within the accepted residual for a record of another
+  generation. The private key stays in memory until the pin.
+- **At the pin** the key is kept as the `current` key of
+  `pairing/host_enc_key` (the v2 key file of "The routine rotation of a
+  host's key": no pending or previous key, no stamp), written before the
+  device list itself (`r9::host_enc::keep_at_pin`): a key that can't be
+  kept fails the pin, as any other pin write does. The record stays (its
+  id added to it, synced). Atem takes entries ending at its `add_host`, or
+  at the `host_enc_key` at the `add_host`'s `seq` + 1 naming exactly the
+  revealed key, its generation and its `enc_sig` (with or without
+  `retire_previous`, which changes nothing right after the `add_host`);
+  anything else fails the verification. Ending at the `add_host`,
+  `host_enc_key_get` later answers the same key with the same `enc_sig`,
+  and so does a manager's `host_enc_key_new` (no entry has set it: the
+  routine rotation's rule for the host's unset current key, which is
+  still for Astation's confirmation, listed in §11.5 under the readings
+  waiting for Astation). Every later
+  key of the generation comes from the routine rotation, unchanged.
+- **Failures.** An aborted or failed ceremony pins nothing and keeps the
+  record (the key's id was handed out); a pin taken back removes the key
+  and keeps the record. The next ceremony, in the next trust generation,
+  makes a new key and replaces the record with its generation's.
+- **Tests:** `pair_verify` and `runtime/ops_tests.rs` (the account
+  required, the reveal's object and `enc_sig` as Astation checks them, no
+  reveal while the record write is held, a record that can't be written, a
+  pairing changed meanwhile, another account refused by that check alone,
+  `deviceVerified` with and without the key entry, an entry for another
+  key, an aborted ceremony and the next one),
+  `membership/pairing_tests.rs` (where the entries may end, the key kept
+  with the pin or failing it), `r9/host_enc_tests.rs`, and
+  `tests/astation_op_binary.rs` (through the real binary, Astation's side
+  signed as it signs it, `tests/support/astation.rs` `Ceremony`: a full
+  `atem pair verify` with and without the key entry, a record that can't be
+  written aborting with no reveal, another account refused).
 
 #### Readings waiting for Astation
 
