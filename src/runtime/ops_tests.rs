@@ -2268,9 +2268,8 @@ async fn pass_until_dropped(app: &mut App, limit: Duration) {
 /// One pass. It never waits for the result: the tests whose writer holds
 /// it check that passes return with the link kept, which a pass waiting for
 /// the write (or for the 5 s) couldn't. No time bound on the pass itself: it
-/// reads the profile's files (the first pass derives the machine key five
-/// times for the pairing record, each an `ioreg` run on macOS), which took
-/// over 1 s on a loaded runner. `WAIT` only turns a pass that awaits
+/// reads the profile's files (the pairing record among them, decrypted with
+/// the machine key), which took over 1 s on a loaded runner. `WAIT` only turns a pass that awaits
 /// something into a failure instead of a hang.
 async fn pass(app: &mut App) {
     tokio::time::timeout(WAIT, app.process_astation_messages())
