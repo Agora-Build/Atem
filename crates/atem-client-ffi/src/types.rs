@@ -1789,6 +1789,39 @@ data_enum! {
     }
 }
 
+record! {
+    /// The optional fields a reader takes beyond §11.4's
+    /// (`relay_decode_to_host_with`). Every reader is strict unless its host
+    /// turned a field on.
+    pub struct RelayAccept {
+        /// `heads.mailbox` (host-work-v1 §11.5 rule 6): only a host that
+        /// lists `host.senders` reads it (a Station sends it only on a
+        /// connection that announced it, `host_features`); any other host
+        /// refuses it.
+        pub mailbox: bool,
+    }
+}
+
+record! {
+    /// The calling host's own mailbox, as `heads` announces it: its id, a
+    /// lowercase UUID v4, and its last position (0: none yet).
+    pub struct RelayMailboxHead {
+        pub mailbox_id: String,
+        pub head: u64,
+    }
+}
+
+record! {
+    /// A Station's message to a host as `relay_decode_to_host_with` reads it:
+    /// the message, and beside a `heads` the calling host's mailbox when
+    /// the Station announces one (`None` for every other message, and for a
+    /// `heads` that announces none).
+    pub struct RelayToHostWithMailbox {
+        pub message: RelayToHost,
+        pub mailbox: Option<RelayMailboxHead>,
+    }
+}
+
 unit_enum! {
     /// Whether a `control_sync_result` answers a `control_sync`
     /// (`relay_control_sync_answers`): `Answers`, or the first field that
