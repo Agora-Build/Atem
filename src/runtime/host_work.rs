@@ -5484,21 +5484,22 @@ profile_id = "backend-codex"
     /// A route's principal error names `local` among the valid ones; a
     /// profile's (which never takes `local`) does not.
     #[test]
-    fn the_route_principal_error_lists_local() {
+    fn the_route_principal_error_lists_route_only_principals() {
         let error = collaboration_error("principals = [\"anyone\"]");
         assert!(
             error.starts_with("route `backend`: `anyone` is not a principal"),
             "{error}"
         );
-        assert!(
-            error.contains("`member:<id>`, `service:<id>`, `browser:<id>` or `local`"),
-            "{error}"
-        );
+        for principal in ["`local`", "`project:<name>`", "`host:<host_id>`"] {
+            assert!(error.contains(principal), "{error}");
+        }
         let mut config: Config = toml::from_str(PROFILE).unwrap();
         config.inherit(Some("member:owner".into()));
         config.profiles[0].principals = vec!["anyone".into()];
         let error = config.validate().err().unwrap().to_string();
-        assert!(!error.contains("`local`"), "{error}");
+        for principal in ["`local`", "`project:<name>`", "`host:<host_id>`"] {
+            assert!(!error.contains(principal), "{error}");
+        }
     }
 
     /// [`PROFILE`] whose route names `principals` (a TOML array).
