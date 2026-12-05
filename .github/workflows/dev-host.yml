@@ -1,0 +1,130 @@
+name: dev-host
+
+# The NON-PRODUCTION dev hosts for the joint Part II run of host senders
+# (scripts/dev-host/README.md): a debug build of atem (the delegated
+# host-work test hook compiled in) with env.sh, the scripted fake agent and
+# the p2-genie and p2-truck profiles, for Linux x86_64 (Genie) and macOS
+# arm64 (Truck) from one commit (scripts/package-dev-host.sh). Each is
+# checked by unpacking it into a fresh ROOT and running env.sh there with the
+# shell the host has (macOS: bash 3.2), an unpaired runtime with the hook
+# included. Uploaded as workflow artifacts only: no tag, no release, no
+# secret.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "scripts/dev-host/**"
+      - "scripts/package-dev-host.sh"
+      - ".github/workflows/dev-host.yml"
+      - "tests/fixtures/approvals/fake-agent.py"
+      - "src/**"
+      - "crates/**"
+      - "build.rs"
+      - "native/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-host-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  dev-host:
+    name: dev host ${{ matrix.target }} (non-production)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The package is built from (and its pin names) the commit under
+          # review: a pull request's head, never GitHub's synthetic merge.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          CRATE=$(cargo metadata --format-version 1 --no-deps \
+            | python3 -I -c 'import json,sys; print([p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "atem"][0])')
+          HEAD_SHA=$(git rev-parse HEAD)
+          test "$HEAD_SHA" = "${{ github.event.pull_request.head.sha || github.sha }}"
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "${{ matrix.target }}"
+          echo "DEV_HOST_HEAD=$HEAD_SHA" >> "$GITHUB_ENV"
+          echo "DEV_HOST_VERSION=${CRATE}-${HEAD_SHA::12}" >> "$GITHUB_ENV"
+
+      - name: Package
+        shell: bash
+        run: ./scripts/package-dev-host.sh "$DEV_HOST_VERSION" "$RUNNER_TEMP/dev-host"
+
+      - name: Check sums and pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          P="atem-dev-host-NONPRODUCTION-$DEV_HOST_VERSION-${{ matrix.target }}"
+          cd "$RUNNER_TEMP/dev-host"
+          if command -v sha256sum >/dev/null; then sha256sum -c "$P-SHA256SUMS.txt"; else shasum -a 256 -c "$P-SHA256SUMS.txt"; fi
+          python3 -I -c '
+          import json, sys
+          p = json.load(open(sys.argv[1]))
+          assert p["commit"] == sys.argv[2] and p["tree_dirty"] is False, p
+          assert p["target"] == sys.argv[3] and p["profile"] == "debug", p
+          assert p["features"] == "debug build, test hook compiled in", p
+          ' "$P-SOURCE.json" "$DEV_HOST_HEAD" "${{ matrix.target }}"
+          file "$P.tar.gz"
+
+      - name: Unpack into a fresh ROOT and run env.sh there (unpaired)
+        shell: bash
+        run: |
+          set -euo pipefail
+          P="atem-dev-host-NONPRODUCTION-$DEV_HOST_VERSION-${{ matrix.target }}"
+          for profile in p2-genie p2-truck; do
+            ROOT="$(cd "$(mktemp -d /tmp/dh.XXXXXX)" && pwd -P)"
+            tar xzf "$RUNNER_TEMP/dev-host/$P.tar.gz" -C "$ROOT"
+            # The shell the host has: macOS's /bin/bash is 3.2.
+            /bin/bash "$ROOT/env.sh" setup "$profile"
+            /bin/bash "$ROOT/env.sh" --version
+            /bin/bash "$ROOT/env.sh" status
+            test "$(cat "$ROOT/profile")" = "$profile"
+            grep -qF "cwd = \"$ROOT/work/$profile\"" "$ROOT/home/.config/atem/runtime.toml"
+            # Refused: each would start a runtime without the hook.
+            if /bin/bash "$ROOT/env.sh" pair; then exit 1; fi
+            if /bin/bash "$ROOT/env.sh" runtime restart; then exit 1; fi
+            if /bin/bash "$ROOT/env.sh" agent launch claude; then exit 1; fi
+            test ! -e "$ROOT/home/.config/atem/runtime.lock"
+            # The runtime through env.sh: unpaired, it connects nowhere (its
+            # only Astation endpoint is the closed loopback port), and env.sh
+            # finds it by runtime.lock and ps, lets a client through, stops it.
+            LOG="$ROOT/home/.config/atem/runtime.log"
+            /bin/bash "$ROOT/env.sh" &
+            RUNTIME=$!
+            for _ in $(seq 1 300); do grep -q "listening on" "$LOG" 2>/dev/null && break; sleep 0.1; done
+            grep -q "listening on" "$LOG" || { cat "$LOG" || true; echo "the runtime didn't start" >&2; exit 1; }
+            grep -F "ATEM_TEST_HOST_FEATURES (debug build): host.delegated on, host.alerts on, host.senders on" "$LOG"
+            /bin/bash "$ROOT/env.sh" agent list
+            if /bin/bash "$ROOT/env.sh"; then exit 1; fi
+            /bin/bash "$ROOT/env.sh" stop
+            wait "$RUNTIME" || echo "the runtime exited with status $?"
+            cat "$LOG"
+          done
+
+      - name: Upload the dev host (non-production)
+        uses: actions/upload-artifact@v4
+        with:
+          name: atem-dev-host-NONPRODUCTION-${{ env.DEV_HOST_VERSION }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/dev-host/
+          if-no-files-found: error

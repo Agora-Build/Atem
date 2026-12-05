@@ -1,0 +1,50 @@
+# runtime.toml of the dev host profile "p2-genie" (NON-PRODUCTION; README.md): the receiving
+# host of the joint Part II run (host senders: designs/delegated-host-work.md Part II,
+# host-work-v1 §11.5). It is a template: `env.sh setup p2-genie` installs it as
+# $ROOT/home/.config/atem/runtime.toml (0600), each @ROOT@ replaced by this host's ROOT, and
+# never replaces it once there. Check it with `env.sh runtime check` once the host is paired
+# and verified: the check refuses an unpaired profile, and env.sh sets the hook for it.
+# Rules: designs/agent-hosting.md §2, and §14 "Host senders on a dev host".
+version = 1
+enabled = true
+
+# The scripted fake agent: a Claude Code stand-in ($ROOT/bin/fake-agent.py) with Claude-like
+# hooks and transcript and no model calls. Its turns are driven through files in
+# $ROOT/fake/p2-genie (README.md, "Driving the fake agent").
+#
+# No `principals`: launching with this profile is open to the paired Astation only
+# (`member:<astation id>`, the id `env.sh status` shows on its Pairing line). A profile never
+# takes `project:` or `host:` principals.
+[[profiles]]
+id = "p2-genie"
+revision = 1
+label = "Part II receiver (scripted fake agent)"
+provider = "claude"
+cwd = "@ROOT@/work/p2-genie"
+project = "local:p2-genie"
+env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
+env_file = "@ROOT@/p2-genie.env"
+
+# Who may send work to this profile's agents: the hosts of the signed project "atem-p2-dev".
+#
+# Host-sender principals (a route only): `project:<name>` accepts every host the signed
+# project lists, when this host is in it too; `host:<host_id>` accepts that host only (a
+# host's host_id is its atem_id). Both load only on a debug build's runtime started with
+# host.senders in ATEM_TEST_HOST_FEATURES (env.sh sets it, for `runtime check` too): without
+# the hook, and in every release build, a file that names one doesn't load.
+#
+# This file holds the consent only. The ops come from the signed device list: the project
+# "atem-p2-dev" must list both hosts with `message`, `notify` and `prompt` (Astation signs
+# it; README.md, "The device list").
+#
+# A list of its own replaces the paired-Astation default: to let Astation send work here too,
+# add "member:<paired Astation id>". Whenever a route's approvals change, raise its
+# `revision`: work queued under the old one fails (`route changed`).
+[[routes]]
+id = "p2-genie"
+revision = 1
+profile_id = "p2-genie"
+principals = ["project:atem-p2-dev"]
+# The reverse direction (this host's agent sending to p2-truck): add a `[collab]` table with
+# `send = true` above `[[profiles]]`, add "local" to `principals`, set `results = true`, and
+# raise `revision` (p2-truck's runtime.toml has the same shape).

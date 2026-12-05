@@ -5620,6 +5620,76 @@ profile_id = "backend-codex"
         assert_eq!(config.routes[0].principals, ["project:astation"]);
     }
 
+    /// The dev-host artifact's two profiles (`scripts/dev-host/profiles`,
+    /// packaged by `scripts/package-dev-host.sh`), installed under a ROOT as
+    /// `env.sh setup` installs them: on a paired host they load with the
+    /// hook's `host.senders` and only with it (their routes consent to the
+    /// signed project), and each profile passes the launch check `atem
+    /// runtime check` runs (its directory, project and env file).
+    #[test]
+    fn dev_host_profiles_load_with_host_senders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let profiles = [
+            (
+                "p2-genie",
+                include_str!("../../scripts/dev-host/profiles/p2-genie/runtime.toml"),
+                include_str!("../../scripts/dev-host/profiles/p2-genie/p2-genie.env"),
+            ),
+            (
+                "p2-truck",
+                include_str!("../../scripts/dev-host/profiles/p2-truck/runtime.toml"),
+                include_str!("../../scripts/dev-host/profiles/p2-truck/p2-truck.env"),
+            ),
+        ];
+        for (name, runtime_toml, env) in profiles {
+            let installed = |text: &str| text.replace("@ROOT@", root.to_str().unwrap());
+            std::fs::create_dir_all(root.join("work").join(name)).unwrap();
+            let env_file = root.join(format!("{name}.env"));
+            std::fs::write(&env_file, installed(env)).unwrap();
+            std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut config: Config = toml::from_str(&installed(runtime_toml)).unwrap();
+            config.inherit(Some("member:owner".into()));
+            config.validate_for(senders_on()).unwrap();
+            let error = config
+                .validate_for(HostFeatures::default())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with(&format!(
+                    "route `{name}`: `project:atem-p2-dev` is not a principal"
+                )),
+                "{error}"
+            );
+            assert!(config.enabled);
+            let profile = config.profile(name).unwrap();
+            assert_eq!(profile.provider, "claude");
+            assert_eq!(profile.project, format!("local:{name}"));
+            assert_eq!(profile.principals, ["member:owner"]);
+            let (spawn, launch_env) = profile
+                .launch(
+                    crate::session::SessionId::new().to_string(),
+                    uuid::Uuid::new_v4().to_string(),
+                )
+                .unwrap();
+            assert_eq!(spawn.cwd, root.join("work").join(name));
+            let fake_dir = root.join("fake").join(name);
+            assert!(launch_env.0.contains(&(
+                "FAKE_DIR".to_string(),
+                fake_dir.to_str().unwrap().to_string()
+            )));
+            let route = config.route(name).unwrap();
+            assert_eq!(route.profile_id, name);
+            if name == "p2-genie" {
+                assert_eq!(route.principals, ["project:atem-p2-dev"]);
+                assert!(!config.collab.send && !route.results);
+            } else {
+                assert_eq!(route.principals, ["local", "project:atem-p2-dev"]);
+                assert!(config.collab.send && route.results);
+            }
+        }
+    }
+
     /// `atem runtime check` (design II.2.3): a route's principals (who may
     /// send: consent) and its labels (how agents address it) on lines of
     /// their own, as before; a host-sender principal says what it accepts,
