@@ -1,0 +1,837 @@
+//! `host_features` (#120 7428460136, agreed with Astation): with the debug
+//! hook's `host.senders` a host announces it on a connection right after
+//! each route proof the Station verified there, and the Station takes it
+//! only on a link whose latest proof verified; a new challenge or proof, a
+//! refusal, a suspension and the link's end retire it, and the Station's
+//! `heads` carry the host's own mailbox only on a link that announced it
+//! (host-work-v1 §11.5 rule 6). Against the fake Station
+//! (tests/support/station.rs): first the fake itself, a raw client playing
+//! the host on Astation's local link; then the real runtime on the relay
+//! with Astation in the room, on a routed relay link and through
+//! Astation's local proxy, a fresh proof on the same connection, a refused
+//! proof, a suspended proof, and the hook off (release builds too: the hook
+//! compiles out, so the host never announces and no `heads` carries its
+//! mailbox).
+#![cfg(target_os = "linux")]
+mod support;
+
+use atem_client::control::{Accept, Heads};
+use atem_client::host_features::HostFeatures;
+use atem_client::host_route::{
+    HostChallenge, HostRouteBody, RelayReply, RouteKind, host_route_message, sign_host_route_as,
+};
+use atem_client::{KeyId, SoftwareKeys};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::time::{Duration, Instant};
+use support::astation::{ASTATION, Event, FakeAstation, RelayEvent, Reply, write_verified_pairing};
+use support::delegated::{WAIT, hosting_toml, private};
+use support::host_clock::HostClock;
+use support::r9::write_pin;
+use support::r9log::{MAC, TestLog, secret};
+use support::station::{FakeStation, FeaturesSeen, FeaturesTaken, proved};
+use support::{Sandbox, within};
+use tokio_tungstenite::tungstenite::{self, Message as WsMessage, stream::MaybeTlsStream};
+
+const ACCOUNT: &str = "acct-host-features";
+const HOST: &str = "host-features";
+/// The host's `host_channel_key` seed.
+const HOST_SEED: &str = "host features host";
+/// The local link's relay setting (refused: the link is Astation's
+/// `:8080`); the selected Station's origin is this, normalized.
+const NO_RELAY: &str = "http://127.0.0.1:1";
+/// The Station's text when it suspends the account (III.5).
+const TEXT: &str = "service suspended: account disabled at Agora.Build";
+
+/// The announcement a host with `host.senders` sends.
+fn senders() -> String {
+    HostFeatures::senders().to_json()
+}
+
+/// `host_features` taken from `link`, as the host sent it.
+fn recorded(link: u64) -> FeaturesSeen {
+    FeaturesSeen {
+        link,
+        message: senders(),
+        taken: FeaturesTaken::Recorded,
+    }
+}
+
+// ── The fake Station itself ──
+
+/// The host's side of Astation's local link, played by the test: an
+/// authenticated raw client of the fake Astation.
+struct RawHost {
+    ws: tungstenite::WebSocket<MaybeTlsStream<std::net::TcpStream>>,
+    link: u64,
+}
+
+impl RawHost {
+    fn connect(astation: &FakeAstation) -> RawHost {
+        let (ws, _) = tungstenite::connect(astation.url.as_str()).unwrap();
+        let MaybeTlsStream::Plain(stream) = ws.get_ref() else {
+            unreachable!("ws://")
+        };
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut host = RawHost { ws, link: 0 };
+        assert!(host.text().contains("auth_required"));
+        let auth = json!({"type": "statusUpdate", "data": {"status": "auth", "data": {}}});
+        host.send(auth.to_string());
+        assert!(host.text().contains("authenticated"));
+        host.link = astation.sender().latest().unwrap();
+        within("the link authenticated", || {
+            astation.sender().authenticated(host.link)
+        });
+        host
+    }
+
+    fn send(&mut self, text: String) {
+        self.ws.send(WsMessage::Text(text)).unwrap();
+    }
+
+    fn text(&mut self) -> String {
+        loop {
+            match self.ws.read().unwrap() {
+                WsMessage::Text(text) => return text,
+                WsMessage::Close(_) => panic!("the link closed"),
+                _ => {}
+            }
+        }
+    }
+
+    /// The Station's next message, a `host_challenge`.
+    fn challenge(&mut self) -> HostChallenge {
+        let text = self.text();
+        HostChallenge::parse(text.as_bytes()).unwrap_or_else(|e| panic!("{text}: {e}"))
+    }
+
+    /// The Station's next message, its verdict on a proof.
+    fn verdict(&mut self) -> RelayReply {
+        let text = self.text();
+        RelayReply::parse(text.as_bytes())
+            .unwrap_or_else(|| panic!("not a verdict: {text}"))
+            .unwrap()
+    }
+
+    /// The Station's next message, `heads`: the mailbox it names.
+    fn heads(&mut self) -> Option<String> {
+        let text = self.text();
+        Heads::decode_with(text.as_bytes(), Accept { mailbox: true })
+            .unwrap_or_else(|e| panic!("not heads: {text}: {e}"))
+            .mailbox
+            .map(|m| m.mailbox_id)
+    }
+
+    /// The host's proof of the proxy kind for `challenge`, at `log`'s head,
+    /// naming `atem_id`.
+    fn prove(&mut self, log: &TestLog, challenge: &HostChallenge, atem_id: &str) {
+        let mut keys = SoftwareKeys::new();
+        let key = KeyId::new("host_key");
+        keys.insert_ed25519(key.clone(), &secret(HOST_SEED));
+        let body = HostRouteBody::at(&log.log, HOST, atem_id, challenge);
+        let proof = sign_host_route_as(RouteKind::Proxy, &keys, &key, &body).unwrap();
+        self.send(host_route_message(&proof).to_string());
+    }
+}
+
+/// The fake Station on its own (no runtime), a raw client playing the host
+/// on Astation's local link: a `host_features` before any proof, or one the
+/// shared reader refuses, is ignored (kept as ignored); after a verified
+/// proof it is taken and the link's `heads` name the host's mailbox (a
+/// list without `host.senders` is taken but announces nothing); a fresh
+/// challenge retires it until the next verified proof; after a refused or
+/// a suspended proof it is ignored; a suspension retires it; one from
+/// another link than the proved one is ignored; and the link's end retires
+/// it.
+#[test]
+fn the_fake_station_takes_host_features_only_after_a_verified_proof() {
+    const ATEM_ID: &str = "host-features-1a2b3c4d";
+    let astation = FakeAstation::start();
+    let mut log = TestLog::genesis(ACCOUNT, &secret("host features astation"));
+    log.add_host(HOST, 1, &secret(HOST_SEED));
+    let mut station = FakeStation::new(&astation, NO_RELAY, &log, HOST, 1);
+    station.silence_heads(true);
+    station.require_proof(ASTATION, ATEM_ID);
+    let mut host = RawHost::connect(&astation);
+    let link = host.link;
+    let mailbox_id = station.mailbox_id();
+    // The Station's challenge, once Astation authenticated the link.
+    station.on_link(link);
+    let challenge = host.challenge();
+    // Before any proof: ignored, and no mailbox in `heads`.
+    host.send(senders());
+    let invalid = r#"{"type":"relay","op":"host_features","v":2,"features":["host.senders"]}"#;
+    host.send(invalid.into());
+    within("both read", || {
+        station.serve(link);
+        station.host_features().len() == 2
+    });
+    assert_eq!(
+        station.host_features()[0].taken,
+        FeaturesTaken::NotProved,
+        "before any proof"
+    );
+    assert_eq!(
+        station.host_features()[1].taken,
+        FeaturesTaken::Invalid("malformed")
+    );
+    assert!(!station.announced(link) && !station.verified(link));
+    station.heads_now();
+    assert_eq!(host.heads(), None);
+    // A verified proof: taken, and `heads` name the mailbox.
+    host.prove(&log, &challenge, ATEM_ID);
+    within("the proof read", || {
+        station.serve(link);
+        station.verified(link)
+    });
+    assert!(matches!(host.verdict(), RelayReply::Ok { .. }));
+    // A list without `host.senders` is taken and announces nothing.
+    host.send(HostFeatures::new(&["host.future"]).unwrap().to_json());
+    host.send(senders());
+    within("both read", || {
+        station.serve(link);
+        station.host_features().len() == 4
+    });
+    assert!(
+        station.host_features()[2..]
+            .iter()
+            .all(|seen| seen.taken == FeaturesTaken::Recorded)
+    );
+    assert!(station.announced(link));
+    station.heads_now();
+    assert_eq!(host.heads(), Some(mailbox_id.clone()));
+    // A fresh challenge retires it: no mailbox, and an announcement now is
+    // ignored, until the next proof verified.
+    station.challenge(link);
+    let challenge = host.challenge();
+    assert!(!station.announced(link) && !station.verified(link));
+    station.heads_now();
+    assert_eq!(host.heads(), None);
+    host.send(senders());
+    within("read", || {
+        station.serve(link);
+        station.host_features().len() == 5
+    });
+    assert_eq!(station.host_features()[4].taken, FeaturesTaken::NotProved);
+    host.prove(&log, &challenge, ATEM_ID);
+    host.send(senders());
+    within("read", || {
+        station.serve(link);
+        station.host_features().len() == 6
+    });
+    assert!(matches!(host.verdict(), RelayReply::Ok { .. }));
+    assert_eq!(station.host_features()[5], recorded(link));
+    station.heads_now();
+    assert_eq!(host.heads(), Some(mailbox_id.clone()));
+    // A refused proof (another `atem_id` than the Station expects).
+    station.require_proof(ASTATION, "another-atem-id");
+    station.challenge(link);
+    let challenge = host.challenge();
+    host.prove(&log, &challenge, ATEM_ID);
+    host.send(senders());
+    within("read", || {
+        station.serve(link);
+        station.host_features().len() == 7
+    });
+    assert_eq!(
+        host.verdict(),
+        RelayReply::Refused {
+            code: "atem_id_mismatch".into()
+        }
+    );
+    assert_eq!(station.host_features()[6].taken, FeaturesTaken::NotProved);
+    assert!(!station.announced(link));
+    station.heads_now();
+    assert_eq!(host.heads(), None);
+    // Verified again, then a suspension (on Astation's local link: the
+    // notice, the link kept) retires it.
+    station.require_proof(ASTATION, ATEM_ID);
+    station.challenge(link);
+    let challenge = host.challenge();
+    host.prove(&log, &challenge, ATEM_ID);
+    host.send(senders());
+    within("read", || {
+        station.serve(link);
+        station.host_features().len() == 8
+    });
+    assert!(matches!(host.verdict(), RelayReply::Ok { .. }));
+    assert!(station.announced(link));
+    station.suspend(TEXT, &[]);
+    assert!(host.text().contains("service_suspended"), "the notice");
+    assert!(!station.announced(link) && !station.verified(link));
+    station.heads_now();
+    assert_eq!(host.heads(), None);
+    // A suspended proof: ignored after it too.
+    station.challenge(link);
+    let challenge = host.challenge();
+    host.prove(&log, &challenge, ATEM_ID);
+    host.send(senders());
+    within("read", || {
+        station.serve(link);
+        station.host_features().len() == 9
+    });
+    assert_eq!(host.verdict(), RelayReply::suspended(TEXT).unwrap());
+    assert_eq!(station.host_features()[8].taken, FeaturesTaken::NotProved);
+    // Restored: a fresh proof, taken again.
+    station.restore();
+    station.challenge(link);
+    let challenge = host.challenge();
+    host.prove(&log, &challenge, ATEM_ID);
+    host.send(senders());
+    within("read", || {
+        station.serve(link);
+        station.host_features().len() == 10
+    });
+    assert!(matches!(host.verdict(), RelayReply::Ok { .. }));
+    assert_eq!(station.host_features()[9], recorded(link));
+    // Another link's announcement: no proof there, ignored; the first link
+    // keeps its own.
+    let mut other = RawHost::connect(&astation);
+    other.send(senders());
+    within("read", || {
+        station.serve(link);
+        station.host_features().len() == 11
+    });
+    assert_eq!(
+        station.host_features()[10],
+        FeaturesSeen {
+            link: other.link,
+            message: senders(),
+            taken: FeaturesTaken::NotProved,
+        }
+    );
+    assert!(!station.announced(other.link));
+    assert!(station.announced(link));
+    // The link's end retires it.
+    drop(host);
+    within("the link's end", || !station.announced(link));
+    assert!(!station.verified(link));
+    assert!(station.sent().is_empty(), "no Station call among them");
+}
+
+// ── The real runtime ──
+
+/// How the host reaches its Station.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Via {
+    /// The relay, Astation authenticating the link in the room.
+    Relay,
+    /// The relay, routed on the host's route proof, no Astation (§R9.7b).
+    Routed,
+    /// Astation's local link (`ASTATION_WS`), through its `:8080` proxy.
+    Local,
+}
+
+impl Via {
+    /// The kind of the host's Station link, as its state dump names it.
+    fn kind(self) -> &'static str {
+        match self {
+            Via::Relay => "relay",
+            Via::Routed => "routed",
+            Via::Local => "local",
+        }
+    }
+}
+
+/// The debug-only hook's features the runtime runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hook {
+    /// None (as every release build).
+    Off,
+    /// `host.delegated,host.senders`.
+    Senders,
+}
+
+struct Rig {
+    sandbox: Sandbox,
+    astation: FakeAstation,
+    relay_events: Option<mpsc::Receiver<RelayEvent>>,
+    station: Arc<Mutex<FakeStation>>,
+    clock: HostClock,
+    runtime: Option<Child>,
+    link: u64,
+    via: Via,
+    hook: Hook,
+    relay_url: String,
+}
+
+impl Rig {
+    /// A verified host whose pinned list is the Mac and this host, agent
+    /// hosting on, the runtime running `hook`; the fake Station (its own
+    /// `heads` silenced) holds the same list and requires no proof until
+    /// the test says ([`Rig::require`]). On the relay its challenge at
+    /// connect is the Station's: the fake Station answers the proof.
+    fn start(via: Via, hook: Hook) -> Rig {
+        let sandbox = Sandbox::new();
+        write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
+        let host_seed = secret(HOST_SEED);
+        let mut log = TestLog::genesis(ACCOUNT, &secret("host features astation"));
+        log.add_host(HOST, 1, &host_seed);
+        write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
+        let fake = sandbox.dir.path().join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/approvals/fake-agent.py");
+        let env_file = sandbox.dir.path().join("provider.json");
+        private(
+            &env_file,
+            &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": fake}).to_string(),
+        );
+        private(
+            &sandbox.config().join("runtime.toml"),
+            &hosting_toml(&sandbox.home, &env_file, &[format!("member:{MAC}")]),
+        );
+        let (astation, relay_events) = match via {
+            Via::Local => (FakeAstation::start(), None),
+            Via::Relay | Via::Routed => {
+                let astation = via == Via::Relay;
+                let (relay, events) =
+                    FakeAstation::start_relay(move |_| Reply::Station { astation });
+                (relay, Some(events))
+            }
+        };
+        let relay_url = match via {
+            Via::Local => NO_RELAY.to_owned(),
+            Via::Relay | Via::Routed => astation.url.clone(),
+        };
+        let mut station = FakeStation::new(&astation, &relay_url, &log, HOST, 1);
+        station.silence_heads(true);
+        let clock = HostClock::start(sandbox.dir.path(), "host-clock");
+        let mut rig = Rig {
+            sandbox,
+            astation,
+            relay_events,
+            station: Arc::new(Mutex::new(station)),
+            clock,
+            runtime: None,
+            link: 0,
+            via,
+            hook,
+            relay_url,
+        };
+        rig.runtime = Some(rig.spawn());
+        rig.link = rig.next_link();
+        rig
+    }
+
+    /// `atem runtime` with the rig's hook, its output appended to
+    /// `runtime.log`.
+    fn spawn(&self) -> Child {
+        let output = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.sandbox.dir.path().join("runtime.log"))
+            .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
+        command.env_clear();
+        // A release build compiles the hook out: it runs with it set, and
+        // nothing may change.
+        if self.hook == Hook::Senders || !cfg!(debug_assertions) {
+            command.env("ATEM_TEST_HOST_FEATURES", "host.delegated,host.senders");
+        }
+        let local = match self.via {
+            Via::Local => self.astation.url.clone(),
+            Via::Relay | Via::Routed => "ws://127.0.0.1:1/ws".into(),
+        };
+        let faults = self.sandbox.dir.path().join("faults");
+        std::fs::create_dir_all(&faults).unwrap();
+        command
+            .arg("runtime")
+            .env("ATEM_TEST_PTY_FAULTS", faults)
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &self.sandbox.home)
+            .env("XDG_RUNTIME_DIR", &self.sandbox.run)
+            .env("ASTATION_WS", local)
+            .env("ASTATION_RELAY_URL", &self.relay_url)
+            .env("ATEM_TEST_STATE_DUMP", self.dump_file())
+            .env("ATEM_TEST_HOST_CLOCK", &self.clock.path)
+            .env("ATEM_TEST_NO_INIT_LIMIT", "1")
+            .stdin(Stdio::null())
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .spawn()
+            .unwrap()
+    }
+
+    /// The runtime's link: the one Astation authenticated, or the one the
+    /// relay took the proof of (routed).
+    fn next_link(&self) -> u64 {
+        let deadline = Instant::now() + WAIT;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        match self.via {
+            Via::Local | Via::Relay => loop {
+                match self.astation.events.recv_timeout(left()) {
+                    Ok(Event::Authenticated(link)) => break link,
+                    Ok(_) if !left().is_zero() => {}
+                    _ => panic!("the runtime's link never authenticated"),
+                }
+            },
+            Via::Routed => loop {
+                match self.relay_events.as_ref().unwrap().recv_timeout(left()) {
+                    Ok(RelayEvent::Proof { link, .. }) => break link,
+                    Ok(_) if !left().is_zero() => {}
+                    _ => panic!("no route proof\n{}", self.runtime_log()),
+                }
+            },
+        }
+    }
+
+    /// The Station requires the host's proof of the link's kind, for the
+    /// relay room (the paired Astation's id) and the host's `atem_id`.
+    fn require(&self) {
+        let atem_id = support::station::atem_id(&self.sandbox.config());
+        let mut station = self.station();
+        match self.via {
+            Via::Local => station.require_proof(ASTATION, &atem_id),
+            Via::Relay | Via::Routed => station.require_relay_proof(ASTATION, &atem_id),
+        }
+    }
+
+    fn station(&self) -> MutexGuard<'_, FakeStation> {
+        self.station.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn runtime_log(&self) -> String {
+        std::fs::read_to_string(self.sandbox.dir.path().join("runtime.log")).unwrap_or_default()
+    }
+
+    fn dump_file(&self) -> PathBuf {
+        self.sandbox.dir.path().join("state.json")
+    }
+
+    /// The host's state after its last pass (the debug state dump).
+    fn dump(&self) -> Value {
+        std::fs::read(self.dump_file())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null)
+    }
+
+    /// Waits up to a minute for `done`; a timeout shows the host's Station
+    /// state and the end of its log.
+    #[track_caller]
+    fn within(&self, what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !done() {
+            if Instant::now() >= deadline {
+                let log = self.runtime_log();
+                let tail: Vec<_> = log.lines().rev().take(30).collect();
+                panic!(
+                    "timed out waiting for {what}\nstation: {}\nlog (newest first):\n{}",
+                    self.dump()["station"],
+                    tail.join("\n")
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits for two passes of the broker begun after now.
+    fn two_passes(&self) {
+        let pass = |rig: &Rig| rig.dump()["pass"].as_u64().unwrap_or(0);
+        let now = pass(self);
+        self.within("two passes", || pass(self) >= now + 2);
+    }
+
+    /// The Station answers what the host sent so far, then announces its
+    /// `heads` on the host's link; waits until the host read them, and
+    /// returns the mailbox the host then holds as announced (none: the
+    /// `heads` named none).
+    #[track_caller]
+    fn heads(&self) -> Option<String> {
+        let before = self.dump()["station"]["heads"].as_u64().unwrap_or(0);
+        {
+            let mut station = self.station();
+            station.serve(self.link);
+            station.heads_now();
+        }
+        let mut station = Value::Null;
+        self.within("the heads read", || {
+            station = self.dump()["station"].clone();
+            station["heads"].as_u64() > Some(before)
+        });
+        station["mailbox"]["announced"]["mailbox_id"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    /// The host's first `host_route` on its link among the fake Station's
+    /// proofs from `after` on, the Station serving the link meanwhile.
+    #[track_caller]
+    fn proof_seen(&self, after: usize) -> support::station::ProofSeen {
+        let mut found = None;
+        self.within("a route proof", || {
+            let mut station = self.station();
+            station.serve(self.link);
+            found = station.proofs()[after..]
+                .iter()
+                .find(|proof| proof.link == self.link)
+                .cloned();
+            found.is_some()
+        });
+        found.unwrap()
+    }
+
+    /// A round trip on the host's link that a release build observes too:
+    /// a session `hello` the host must answer (an r9 host with a pinned
+    /// list refuses it, `unsupported_version`), sent again each second
+    /// until its answer comes back. The link is one ordered socket: what
+    /// the host sent before that answer (a `host_features` after a
+    /// verdict) reached the fake Station's tap first.
+    #[track_caller]
+    fn round_trip(&self) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let id = uuid::Uuid::new_v4().to_string();
+            let hello = json!({"type": "session",
+                "data": {"v": 1, "op": "hello", "id": id, "revision": 8}});
+            self.astation.send(self.link, hello.to_string());
+            let answered = Instant::now() + Duration::from_secs(1);
+            while let Ok(event) = self
+                .astation
+                .events
+                .recv_timeout(answered.saturating_duration_since(Instant::now()))
+            {
+                if let Event::Message(link, reply) = event
+                    && link == self.link
+                    && reply["type"] == "session"
+                    && reply["data"]["re"] == id.as_str()
+                {
+                    return;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the host never answered a hello\n{}",
+                self.runtime_log()
+            );
+        }
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.sandbox.track();
+        if let Some(mut child) = self.runtime.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Waits, on the real clock, until `at`.
+fn sleep_until(at: Instant) {
+    std::thread::sleep(at.saturating_duration_since(Instant::now()));
+}
+
+/// On `via`, with `host.senders`: the host announces it once, right after
+/// the Station verified its proof on that link (the exact agreed bytes,
+/// taken: never before the verdict, which it would be ignored for); the
+/// Station's `heads` then carry the host's own mailbox, and the host reads
+/// it there.
+fn announces_after_its_verified_proof(via: Via) {
+    let rig = Rig::start(via, Hook::Senders);
+    rig.require();
+    proved(&rig.station, rig.link, true);
+    {
+        let mut station = rig.station();
+        assert_eq!(station.host_features(), [recorded(rig.link)]);
+        assert!(
+            station
+                .proofs()
+                .iter()
+                .any(|proof| proof.link == rig.link && proof.verdict.is_ok())
+        );
+        assert!(station.announced(rig.link));
+    }
+    let mailbox_id = rig.station().mailbox_id();
+    assert_eq!(rig.heads(), Some(mailbox_id), "{via:?}");
+    assert_eq!(rig.dump()["station"]["link"]["kind"], via.kind());
+    // Once: nothing more after two passes.
+    rig.two_passes();
+    rig.station().serve(rig.link);
+    assert_eq!(rig.station().host_features().len(), 1, "{via:?}");
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn on_the_relay_the_host_announces_host_senders_after_its_verified_proof() {
+    announces_after_its_verified_proof(Via::Relay);
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn on_a_routed_relay_link_the_host_announces_host_senders_after_its_verified_proof() {
+    announces_after_its_verified_proof(Via::Routed);
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn through_astations_local_proxy_the_host_announces_host_senders_after_its_verified_proof() {
+    announces_after_its_verified_proof(Via::Local);
+}
+
+/// A fresh proof on the same connection, through Astation's local proxy
+/// (the relay never challenges a routed link again): the Station's fresh
+/// challenge 30 s after the verdict retires the announcement, and its
+/// `heads` right behind it name no mailbox (the host holds none); the host
+/// proves again, announces again on the same socket, and the mailbox's
+/// head is back. No reconnect. On the real clock (the route's 30 s is the
+/// monotonic clock's): about 31 s.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_fresh_proof_on_the_same_connection_retires_the_announcement_until_announced_again() {
+    let rig = Rig::start(Via::Local, Hook::Senders);
+    rig.require();
+    proved(&rig.station, rig.link, true);
+    let verdict_seen = Instant::now();
+    let mailbox_id = rig.station().mailbox_id();
+    assert_eq!(rig.heads(), Some(mailbox_id.clone()));
+    // 30 s after the verdict, the Station's fresh challenge with its heads
+    // right behind it.
+    sleep_until(verdict_seen + Duration::from_millis(30_500));
+    let before = rig.dump()["station"]["heads"].as_u64().unwrap();
+    {
+        let mut station = rig.station();
+        station.challenge(rig.link);
+        assert!(!station.announced(rig.link), "retired at the challenge");
+        station.heads_now();
+    }
+    rig.within("the heads without the mailbox read", || {
+        let station = rig.dump()["station"].clone();
+        station["heads"].as_u64() > Some(before) && station["mailbox"]["announced"].is_null()
+    });
+    // Proved again and announced again, on the same socket.
+    proved(&rig.station, rig.link, true);
+    assert_eq!(rig.heads(), Some(mailbox_id));
+    let station = rig.station();
+    assert_eq!(
+        station.host_features(),
+        [recorded(rig.link), recorded(rig.link)]
+    );
+    let proofs: Vec<_> = station.proofs().iter().map(|p| p.link).collect();
+    assert_eq!(proofs, [rig.link, rig.link]);
+    assert!(station.proofs().iter().all(|p| p.verdict.is_ok()));
+    drop(station);
+    assert_eq!(
+        rig.astation.sender().latest(),
+        Some(rig.link),
+        "no reconnect"
+    );
+}
+
+/// A refused proof (the Station expects another `atem_id`) through
+/// Astation's local proxy: the host announces nothing, the Station records
+/// nothing, and its `heads` name no mailbox.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_refused_proof_gets_no_announcement_and_no_mailbox_head() {
+    let rig = Rig::start(Via::Local, Hook::Senders);
+    rig.station().require_proof(ASTATION, "another-atem-id");
+    rig.station().on_link(rig.link);
+    let proof = rig.proof_seen(0);
+    assert!(proof.verdict.is_err(), "{:?}", proof.verdict);
+    rig.within("the refusal's line", || {
+        rig.runtime_log().contains(
+            "host_route refused through Astation's local link: atem_id_mismatch; the link stays",
+        )
+    });
+    rig.two_passes();
+    assert_eq!(rig.heads(), None);
+    let mut station = rig.station();
+    assert!(station.host_features().is_empty(), "nothing announced");
+    assert!(!station.announced(rig.link) && !station.verified(rig.link));
+}
+
+/// A suspended proof (B-1 through Astation's local proxy: the proof
+/// verified, the account suspended): the host announces nothing and the
+/// Station's `heads` name no mailbox. Restored, the Station's fresh
+/// challenge 30 s after that verdict is proved, the host announces, and the
+/// mailbox's head comes. On the real clock: about 31 s.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_suspended_proof_gets_no_announcement_until_a_fresh_proof_verifies() {
+    let rig = Rig::start(Via::Local, Hook::Senders);
+    rig.require();
+    {
+        let mut station = rig.station();
+        station.suspend_at_proof(TEXT);
+        station.on_link(rig.link);
+    }
+    let refused = rig.proof_seen(0);
+    assert!(
+        refused.verdict.is_ok(),
+        "it verified: {:?}",
+        refused.verdict
+    );
+    rig.within("the suspension's line", || {
+        rig.runtime_log().contains(
+            "host_route refused through Astation's local link: service_suspended; the link stays",
+        )
+    });
+    let verdict_seen = Instant::now();
+    rig.two_passes();
+    assert_eq!(rig.heads(), None);
+    assert!(
+        rig.station().host_features().is_empty(),
+        "nothing announced"
+    );
+    // Restored: the fresh challenge 30 s after the verdict.
+    rig.station().restore();
+    sleep_until(verdict_seen + Duration::from_millis(30_500));
+    rig.station().challenge(rig.link);
+    proved(&rig.station, rig.link, true);
+    assert_eq!(rig.station().host_features(), [recorded(rig.link)]);
+    let mailbox_id = rig.station().mailbox_id();
+    assert_eq!(rig.heads(), Some(mailbox_id));
+}
+
+/// Hook off = main (and every release build, which runs this with the
+/// hook's variable set: compiled out): on the relay the Station verifies
+/// the host's proof and the host sends no `host_features` after it; through
+/// Astation's local proxy the host answers no challenge at all. The
+/// Station records nothing and its `heads` never carry the host's mailbox.
+/// Observed through the link (a round trip after the verdict), so a release
+/// build runs it too.
+#[test]
+fn with_the_hook_off_the_host_never_announces_host_senders() {
+    let rig = Rig::start(Via::Relay, Hook::Off);
+    rig.require();
+    proved(&rig.station, rig.link, false);
+    rig.round_trip();
+    {
+        let mut station = rig.station();
+        station.serve(rig.link);
+        assert!(station.host_features().is_empty(), "nothing announced");
+        assert!(station.verified(rig.link) && !station.announced(rig.link));
+    }
+    let rig = Rig::start(Via::Local, Hook::Off);
+    rig.require();
+    rig.station().on_link(rig.link);
+    rig.round_trip();
+    let mut station = rig.station();
+    station.serve(rig.link);
+    assert!(station.proofs().is_empty(), "no challenge answered");
+    assert!(station.host_features().is_empty(), "nothing announced");
+    assert!(!station.announced(rig.link));
+}

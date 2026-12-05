@@ -4,7 +4,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -57,8 +57,14 @@ pub struct FakeAstation {
     pub auth: Arc<Mutex<AuthReply>>,
     /// The command channel of each connection, by number.
     links: Arc<Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<Cmd>>>>,
-    /// Where the host's Station calls go once a fake Station took them.
-    station: StationTap,
+    /// The connections that ended (either side).
+    ended: LinkSet,
+    /// Where the host's Station calls go once a fake Station took them,
+    /// and the connections Astation authenticated.
+    tap: Tap,
+    /// The nonce of each connection's challenge at connect that is the
+    /// Station's ([`Reply::Station`]), until the fake Station takes it.
+    relay_nonces: RelayNonces,
     /// A relay fake ([`FakeAstation::start_relay`]), not Astation's local
     /// link.
     relay: bool,
@@ -75,20 +81,42 @@ pub type Suspension = Arc<Mutex<Option<String>>>;
 
 /// The host's Station calls (host-work-v1 §11.4: `control_sync`,
 /// `control_ack`, `membership_fetch`; §11.5: `mailbox_sync`,
-/// `mailbox_done`, `mailbox_put`; and a `host_route` answering the
-/// Station's challenge on a local link) once a fake Station took them
+/// `mailbox_done`, `mailbox_put`; a `host_route` answering the Station's
+/// challenge; and `host_features`, the host's announcement after a
+/// verified proof, #120 7428460136) once a fake Station took them
 /// ([`FakeAstation::station_calls`]): each with its link, as the bytes Atem
 /// sent, instead of an `Event::Message`.
 type StationTap = Arc<Mutex<Option<mpsc::Sender<(u64, String)>>>>;
 
+/// A set of connection numbers, shared with the links' tasks.
+type LinkSet = Arc<Mutex<HashSet<u64>>>;
+
+/// The nonce of a connection's challenge at connect when it is the
+/// Station's ([`Reply::Station`]), by connection, for the fake Station to
+/// check the host's proof against (tests/support/station.rs).
+pub type RelayNonces = Arc<Mutex<HashMap<u64, [u8; 32]>>>;
+
+/// What every link shares with the fake Station: the tap of the host's
+/// Station calls, and the connections Astation authenticated.
+#[derive(Clone, Default)]
+struct Tap {
+    calls: StationTap,
+    authenticated: LinkSet,
+}
+
 /// Sends on a fake's links, as [`FakeAstation::send`] does, without
-/// borrowing the fake (a fake Station keeps one).
+/// borrowing the fake (a fake Station keeps one), and tells what became of
+/// them.
 #[derive(Clone)]
-pub struct LinkSender(Arc<Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<Cmd>>>>);
+pub struct LinkSender {
+    links: Arc<Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<Cmd>>>>,
+    ended: LinkSet,
+    authenticated: LinkSet,
+}
 
 impl LinkSender {
     pub fn send(&self, link: u64, text: String) {
-        if let Some(tx) = self.0.lock().unwrap().get(&link) {
+        if let Some(tx) = self.links.lock().unwrap().get(&link) {
             let _ = tx.send(Cmd::Send(text));
         }
     }
@@ -96,21 +124,33 @@ impl LinkSender {
     /// `texts`, in order, in one write on `link` (one flush): the host
     /// reads them together.
     pub fn send_all(&self, link: u64, texts: Vec<String>) {
-        if let Some(tx) = self.0.lock().unwrap().get(&link) {
+        if let Some(tx) = self.links.lock().unwrap().get(&link) {
             let _ = tx.send(Cmd::SendAll(texts));
         }
     }
 
     /// The newest link the fake took (connection numbers only grow).
     pub fn latest(&self) -> Option<u64> {
-        self.0.lock().unwrap().keys().max().copied()
+        self.links.lock().unwrap().keys().max().copied()
     }
 
     /// Closes `link` (as [`FakeAstation::close`]).
     pub fn close(&self, link: u64) {
-        if let Some(tx) = self.0.lock().unwrap().remove(&link) {
+        if let Some(tx) = self.links.lock().unwrap().remove(&link) {
             let _ = tx.send(Cmd::Close);
         }
+    }
+
+    /// Whether connection `link` ended (either side closed it, or the fake
+    /// did).
+    pub fn ended(&self, link: u64) -> bool {
+        self.ended.lock().unwrap().contains(&link)
+    }
+
+    /// Whether Astation authenticated connection `link` (an `auth` the fake
+    /// answered accepted).
+    pub fn authenticated(&self, link: u64) -> bool {
+        self.authenticated.lock().unwrap().contains(&link)
     }
 }
 
@@ -123,8 +163,10 @@ impl FakeAstation {
         let shared = links.clone();
         let auth: Arc<Mutex<AuthReply>> = Arc::default();
         let answers = auth.clone();
-        let station: StationTap = Arc::default();
-        let tap = station.clone();
+        let tap = Tap::default();
+        let shared_tap = tap.clone();
+        let ended: LinkSet = Arc::default();
+        let shared_ended = ended.clone();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -145,8 +187,19 @@ impl FakeAstation {
                     let events = events_tx.clone();
                     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
                     shared.lock().unwrap().insert(n, cmd_tx);
-                    let link = link(n, stream, events, cmd_rx, answers.clone(), tap.clone());
-                    tokio::spawn(link);
+                    let link = link(
+                        n,
+                        stream,
+                        events,
+                        cmd_rx,
+                        answers.clone(),
+                        shared_tap.clone(),
+                    );
+                    let ended = shared_ended.clone();
+                    tokio::spawn(async move {
+                        link.await;
+                        ended.lock().unwrap().insert(n);
+                    });
                 }
             });
         });
@@ -156,7 +209,9 @@ impl FakeAstation {
             events,
             auth,
             links,
-            station,
+            ended,
+            tap,
+            relay_nonces: RelayNonces::default(),
             relay: false,
             suspension: Suspension::default(),
         }
@@ -179,7 +234,17 @@ impl FakeAstation {
 
     /// A sender on this fake's links.
     pub fn sender(&self) -> LinkSender {
-        LinkSender(self.links.clone())
+        LinkSender {
+            links: self.links.clone(),
+            ended: self.ended.clone(),
+            authenticated: self.tap.authenticated.clone(),
+        }
+    }
+
+    /// The nonces of the relay's challenges at connect that are the
+    /// Station's ([`Reply::Station`]), which a fake Station takes.
+    pub fn relay_nonces(&self) -> RelayNonces {
+        self.relay_nonces.clone()
     }
 
     /// From now on the host's Station calls on every link of this fake go
@@ -189,7 +254,7 @@ impl FakeAstation {
     /// over. Once the receiver is dropped they arrive as events again.
     pub fn station_calls(&self) -> mpsc::Receiver<(u64, String)> {
         let (tx, rx) = mpsc::channel();
-        *self.station.lock().unwrap() = Some(tx);
+        *self.tap.calls.lock().unwrap() = Some(tx);
         rx
     }
 
@@ -207,7 +272,7 @@ async fn link(
     events: mpsc::Sender<Event>,
     commands: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
     auth: Arc<Mutex<AuthReply>>,
-    tap: StationTap,
+    tap: Tap,
 ) {
     let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
         return;
@@ -233,11 +298,33 @@ pub fn auth_required(transport: &str) -> Value {
 /// `authenticated`), the test's commands sent.
 async fn serve(
     n: u64,
+    socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    events: mpsc::Sender<Event>,
+    commands: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
+    auth: Arc<Mutex<AuthReply>>,
+    tap: Tap,
+) {
+    serve_reporting(n, socket, events, commands, (auth, tap), None).await;
+}
+
+/// The connection's proof to report as the relay's, once it comes
+/// ([`Reply::Station`]).
+struct ProofReport {
+    relay: mpsc::Sender<RelayEvent>,
+    query: Vec<(String, String)>,
+    room: String,
+    nonce: [u8; 32],
+}
+
+/// [`serve`], the first `host_route` Atem sends reported as `report` says
+/// (as well as handed to the fake Station).
+async fn serve_reporting(
+    n: u64,
     mut socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
     events: mpsc::Sender<Event>,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
-    auth: Arc<Mutex<AuthReply>>,
-    tap: StationTap,
+    (auth, tap): (Arc<Mutex<AuthReply>>, Tap),
+    mut report: Option<ProofReport>,
 ) {
     loop {
         tokio::select! {
@@ -246,11 +333,26 @@ async fn serve(
                 let Message::Text(text) = frame else { continue };
                 match serde_json::from_str::<Value>(&text) {
                     Ok(value) if is_auth(&value) => {
-                        if !answer_auth(n, &mut socket, &events, &auth, value).await {
+                        if !answer_auth(n, &mut socket, &events, (&auth, &tap), value).await {
                             return;
                         }
                     }
-                    value => deliver(n, &text, value.ok(), &events, &tap),
+                    value => {
+                        if let Ok(proof) = &value
+                            && proof["type"] == "relay"
+                            && proof["op"] == "host_route"
+                            && let Some(report) = report.take()
+                        {
+                            let _ = report.relay.send(RelayEvent::Proof {
+                                link: n,
+                                query: report.query,
+                                nonce: report.nonce,
+                                room: report.room,
+                                message: text.to_string(),
+                            });
+                        }
+                        deliver(n, &text, value.ok(), &events, &tap.calls)
+                    }
                 }
             }
             command = commands.recv() => match command {
@@ -294,6 +396,7 @@ fn deliver(
     tap: &StationTap,
 ) {
     use atem_client::control::relay::op;
+    use atem_client::host_features::OP_HOST_FEATURES;
     use atem_client::host_mail::mailbox::op as mailbox;
     // The host's calls to its Station: §11.4's, and host senders' mailbox
     // calls (host-work-v1 §11.5).
@@ -308,12 +411,14 @@ fn deliver(
     let call = match &value {
         // A `host_route` past the relay's own challenge too: the proof a
         // Station's challenge got through Astation's local proxy (design
-        // I.5.8), for the fake Station to verify.
+        // I.5.8), for the fake Station to verify; and `host_features`, the
+        // host's announcement after a verified proof (#120 7428460136),
+        // for the fake Station to take or ignore.
         Some(value) => {
             value["type"] == "relay"
-                && value["op"]
-                    .as_str()
-                    .is_some_and(|op| CALLS.contains(&op) || op == "host_route")
+                && value["op"].as_str().is_some_and(|op| {
+                    CALLS.contains(&op) || op == "host_route" || op == OP_HOST_FEATURES
+                })
         }
         // Not JSON, but naming a call: its bytes reach the fake Station
         // (whose strict reader refuses them), for the goldens.
@@ -343,12 +448,13 @@ pub static QUERIES: Mutex<Vec<Vec<(String, String)>>> = Mutex::new(Vec::new());
 pub static AUTHS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
 /// Answers Atem's `auth` (`value`) as `auth` says: `Event::Authenticated`
-/// when accepted, else the `auth` as a message. `false`: the socket failed.
+/// when accepted (the connection marked authenticated in `tap` first),
+/// else the `auth` as a message. `false`: the socket failed.
 async fn answer_auth(
     n: u64,
     socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
     events: &mpsc::Sender<Event>,
-    auth: &Arc<Mutex<AuthReply>>,
+    (auth, tap): (&Arc<Mutex<AuthReply>>, &Tap),
     value: Value,
 ) -> bool {
     AUTHS.lock().unwrap().push(value["data"]["data"].clone());
@@ -370,6 +476,9 @@ async fn answer_auth(
             return true;
         }
     };
+    if accepted {
+        tap.authenticated.lock().unwrap().insert(n);
+    }
     if socket.send(Message::Text(reply.to_string())).await.is_err() {
         return false;
     }
@@ -483,6 +592,16 @@ pub enum Reply {
         ok: Option<(String, Value)>,
         reply_first: bool,
     },
+    /// The challenge at connect is the Station's: its nonce handed to the
+    /// fake Station ([`FakeAstation::relay_nonces`]), and the proof (still
+    /// reported as [`RelayEvent::Proof`]) handed to it with the host's
+    /// other calls, the verdict the fake Station's once it serves the link
+    /// (tests/support/station.rs, `require_relay_proof`): the relay sends
+    /// none of its own. `astation`: Astation is in the room (its
+    /// `auth_required` at once after the challenge, Atem's `auth` answered
+    /// as `auth` says); else none, the link routed on the Station's
+    /// verdict.
+    Station { astation: bool },
 }
 
 /// What the fake relay saw of one host connection.
@@ -517,8 +636,12 @@ impl FakeAstation {
         let shared = links.clone();
         let auth: Arc<Mutex<AuthReply>> = Arc::default();
         let answers = auth.clone();
-        let station: StationTap = Arc::default();
-        let tap = station.clone();
+        let tap = Tap::default();
+        let shared_tap = tap.clone();
+        let ended: LinkSet = Arc::default();
+        let shared_ended = ended.clone();
+        let relay_nonces = RelayNonces::default();
+        let nonces = relay_nonces.clone();
         let plan = Arc::new(plan);
         let suspension = Suspension::default();
         let suspended = suspension.clone();
@@ -553,15 +676,20 @@ impl FakeAstation {
                         Some(text) => Reply::Suspended(text),
                         None => plan(n),
                     };
-                    tokio::spawn(relay_link(
+                    let link = relay_link(
                         n,
                         stream,
                         reply,
                         events_tx.clone(),
                         relay_tx.clone(),
                         cmd_rx,
-                        (answers.clone(), tap.clone()),
-                    ));
+                        (answers.clone(), shared_tap.clone(), nonces.clone()),
+                    );
+                    let ended = shared_ended.clone();
+                    tokio::spawn(async move {
+                        link.await;
+                        ended.lock().unwrap().insert(n);
+                    });
                 }
             });
         });
@@ -572,7 +700,9 @@ impl FakeAstation {
                 events,
                 auth,
                 links,
-                station,
+                ended,
+                tap,
+                relay_nonces,
                 relay: true,
                 suspension,
             },
@@ -633,7 +763,7 @@ async fn relay_link(
     events: mpsc::Sender<Event>,
     relay: mpsc::Sender<RelayEvent>,
     commands: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
-    (auth, tap): (Arc<Mutex<AuthReply>>, StationTap),
+    (auth, tap, nonces): (Arc<Mutex<AuthReply>>, Tap, RelayNonces),
 ) {
     let mut query = String::new();
     let callback = |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
@@ -664,11 +794,36 @@ async fn relay_link(
         let _ = socket.send(Message::Text(refused.to_string())).await;
     }
     let challenge = atem_client::host_route::HostChallenge::new(&room);
+    // The Station's challenge: its nonce for the fake Station before the
+    // host can answer it.
+    if let Reply::Station { .. } = reply {
+        nonces.lock().unwrap().insert(n, challenge.nonce);
+    }
     if socket
         .send(Message::Text(challenge.to_json().to_string()))
         .await
         .is_err()
     {
+        let _ = relay.send(RelayEvent::Closed(n));
+        return;
+    }
+    if let Reply::Station { astation } = reply {
+        if astation
+            && socket
+                .send(Message::Text(auth_required("relay").to_string()))
+                .await
+                .is_err()
+        {
+            let _ = relay.send(RelayEvent::Closed(n));
+            return;
+        }
+        let report = ProofReport {
+            relay: relay.clone(),
+            query,
+            room,
+            nonce: challenge.nonce,
+        };
+        serve_reporting(n, socket, events, commands, (auth, tap), Some(report)).await;
         let _ = relay.send(RelayEvent::Closed(n));
         return;
     }
@@ -701,7 +856,7 @@ async fn relay_link(
             break Some(text);
         }
         let value = serde_json::from_str::<Value>(&text).ok();
-        deliver(n, &text, value, &events, &tap);
+        deliver(n, &text, value, &events, &tap.calls);
     };
     let Some(message) = proof else {
         let _ = socket.close(None).await;
@@ -751,8 +906,11 @@ async fn relay_link(
             let _ = relay.send(RelayEvent::Closed(n));
             return;
         }
-        Reply::Unsolicited { .. } | Reply::Nothing | Reply::AstationFirst { .. } | Reply::Serve => {
-        }
+        Reply::Unsolicited { .. }
+        | Reply::Nothing
+        | Reply::AstationFirst { .. }
+        | Reply::Serve
+        | Reply::Station { .. } => {}
     }
     serve(n, socket, events, commands, auth, tap).await;
     let _ = relay.send(RelayEvent::Closed(n));
@@ -773,7 +931,7 @@ async fn astation_first(
         mpsc::Sender<RelayEvent>,
         tokio::sync::mpsc::UnboundedReceiver<Cmd>,
         Arc<Mutex<AuthReply>>,
-        StationTap,
+        Tap,
     ),
 ) {
     if socket
@@ -798,7 +956,7 @@ async fn astation_first(
         };
         let Message::Text(text) = frame else { continue };
         let Ok(value) = serde_json::from_str::<Value>(&text) else {
-            deliver(n, &text, None, &events, &tap);
+            deliver(n, &text, None, &events, &tap.calls);
             continue;
         };
         if value["op"] == "host_route" {
@@ -813,7 +971,7 @@ async fn astation_first(
         } else if is_auth(&value) {
             pending_auth = Some(value);
         } else {
-            deliver(n, &text, Some(value), &events, &tap);
+            deliver(n, &text, Some(value), &events, &tap.calls);
         }
         // Astation answers at once without a verdict to order; else once
         // the proof and the `auth` both arrived, in the planned order.
@@ -823,7 +981,7 @@ async fn astation_first(
             if !reply_first && let Some(verdict) = &verdict {
                 let _ = socket.send(Message::Text(verdict.clone())).await;
             }
-            if !answer_auth(n, &mut socket, &events, &auth, value).await {
+            if !answer_auth(n, &mut socket, &events, (&auth, &tap), value).await {
                 let _ = relay.send(RelayEvent::Closed(n));
                 return;
             }
