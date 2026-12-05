@@ -45,6 +45,7 @@ python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures # independent c
 cargo test --test runtime_fixtures_binary r9_fixtures -- --nocapture # r9 host scenarios against the real runtime (ATEM_FIXTURE=<name>[,…], ATEM_R9_PARALLEL)
 cargo test --test r9_harness -- --nocapture # headless multi-device harness: one real host, phones/bots/browsers through atem-client (ATEM_HARNESS_PHONES/BOTS/BROWSERS, ATEM_HARNESS_OUT)
 ./scripts/package-atem-r9-harness.sh <ver> <out> # the harness prebuilt for Astation (NON-PRODUCTION: test binary + atem + fake agent + run script, sample transcript, SHA256SUMS, SOURCE.json); CI artifact of `.github/workflows/r9-harness.yml`
+./scripts/package-dev-host.sh <ver> <out> # a dev host for the joint Part II run (NON-PRODUCTION: debug atem with the test hook, env.sh, fake agent, the p2-genie/p2-truck profiles; SHA256SUMS, SOURCE.json; scripts/dev-host/README.md); CI artifacts of `.github/workflows/dev-host.yml` (Linux x86_64, macOS arm64; no tag)
 cargo check                              # Type-check without building
 rustfmt --edition 2024 <file>            # Format the files you touch; not project-wide: app.rs, main.rs, cli.rs, websocket_client.rs and memory/{mod,crypto,secrets}.rs aren't rustfmt-clean
 cargo clippy --all-targets --all-features  # Lint
@@ -282,6 +283,8 @@ scripts/
 ├── check-atem-client-bindings.sh, package-atem-client-bindings.sh, package-atem-client-apple.sh, check-atem-client-packages.sh, atem-client-source-pin.sh # atem-client bindings: conformance, packages (WASM, Kotlin/JVM, Android, SwiftPM), their check, the source pin
 ├── check-r9-vectors.py   # independent check of the r9 vectors (session-v1 R9.12), one checker per file; Python `cryptography` only
 ├── package-atem-r9-harness.sh # NON-PRODUCTION: the r9 harness prebuilt (Linux x86_64) with atem, the fake agent, a run script and a sample transcript
+├── package-dev-host.sh   # NON-PRODUCTION: a dev host for the joint Part II run of host senders (debug build with the test hook; Linux x86_64, macOS arm64; no tag)
+├── dev-host/             # its env.sh (portable, bash 3.2+), README.md and profiles (p2-genie receives, p2-truck sends; relay-only to station-dev)
 ├── update-convoai-toolkit.sh # Refresh vendored assets/convo/ (pinned upstream commit; deps from scripts/convoai-toolkit/package-lock.json, esbuild pinned; UPDATE_LOCK=1 re-resolves)
 └── test-create-agent.sh # ConvoAI agent creation (requires env vars)
 designs/                      # Design only: current design and planned work (README.md is the index); implementation plans and handoffs are in git history
