@@ -164,20 +164,17 @@
 //! drive hook would take and answer files in that directory), so run the
 //! bin's tests without them (PR 5 review M11).
 
-/// The delegated host-work features this runtime runs (session-v1 R9.14,
-/// host-work-v1 §11.6): off unless the debug-only hook turns them on
-/// (`host_features`). `alerts` and `senders` are never on without
-/// `delegated`.
+/// The delegated features this runtime runs (session-v1 R9.14,
+/// host-work-v1 §11.6). Startup combines private config, retained control
+/// state and the debug hook. `alerts` and `senders` require `delegated`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HostFeatures {
     /// `host.delegated`: the host-work principal, delegated tasks.
     pub delegated: bool,
     /// `host.alerts`: owner alerts (`alert_list`).
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub alerts: bool,
     /// `host.senders`: host senders (delegated host-work design Part II):
     /// the host encryption key and `host_enc_key_get`.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub senders: bool,
 }
 

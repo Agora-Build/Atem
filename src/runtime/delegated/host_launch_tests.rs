@@ -456,7 +456,7 @@ fn hl_configure(rig: &LocalRig, root: &Path) {
     let path = root.join("runtime.toml");
     std::fs::write(&path, text).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let loaded = Config::load_for(root, rig.bridge.features).unwrap();
+    let loaded = Config::load(root).unwrap();
     assert!(
         loaded.profile("pl") == Some(p),
         "the file has the bridge's profile"

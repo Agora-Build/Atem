@@ -3139,6 +3139,10 @@ impl ClientConnection {
     pub fn host_policy_ready(&self) -> bool {
         self.0.host_policy_ready()
     }
+    #[wasm_bindgen(js_name = hostSendersStatus)]
+    pub fn host_senders_status(&self, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.host_senders_status(ms(now_ms)?))
+    }
     #[wasm_bindgen(js_name = sendHostEncKeyNew)]
     pub fn send_host_enc_key_new(&self, request_id: String, now_ms: f64) -> JsResult<JsValue> {
         ok(self.0.send_host_enc_key_new(request_id, ms(now_ms)?))

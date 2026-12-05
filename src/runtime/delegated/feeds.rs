@@ -559,7 +559,7 @@ impl FeedStore {
         Self::kept_in_db(&store.db)
     }
 
-    fn kept_in_db(db: &Connection) -> Result<bool> {
+    pub(in crate::runtime) fn kept_in_db(db: &Connection) -> Result<bool> {
         Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_principals')",
             [],

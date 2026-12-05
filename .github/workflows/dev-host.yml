@@ -9,9 +9,15 @@ name: dev-host
 # shell the host has (macOS: bash 3.2), an unpaired runtime with the hook
 # included. Uploaded as workflow artifacts only: no tag, no release, no
 # secret.
+# The ordinary_host dispatch builds release-mode opt-in candidates instead.
 
 on:
   workflow_dispatch:
+    inputs:
+      ordinary_host:
+        description: Build ordinary host acceptance candidates
+        type: boolean
+        default: false
   pull_request:
     paths:
       - "scripts/dev-host/**"
@@ -38,6 +44,7 @@ env:
 jobs:
   dev-host:
     name: dev host ${{ matrix.target }} (non-production)
+    if: inputs.ordinary_host != true
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -129,4 +136,81 @@ jobs:
         with:
           name: atem-dev-host-NONPRODUCTION-${{ env.DEV_HOST_VERSION }}-${{ matrix.target }}
           path: ${{ runner.temp }}/dev-host/
+          if-no-files-found: error
+
+  ordinary-host:
+    name: Ordinary host candidate (${{ matrix.target }})
+    if: inputs.ordinary_host == true
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the release binary
+        run: cargo build --locked --release --bin atem --target ${{ matrix.target }}
+      - name: Check the authenticated reader and the startup setting
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release --target ${{ matrix.target }} --bin atem host_senders_status
+      - name: Check config-only status against the isolated Station fixture
+        run: cargo test --locked --release --target ${{ matrix.target }} --test host_features_binary ordinary_host_opt_in
+      - name: Check two-host messaging against the isolated Station fixture
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release --target ${{ matrix.target }} --test host_senders_binary a_message_to_another_host_runs_there_and_its_reply_comes_back
+      - name: Package the acceptance candidate
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          test -z "$(git status --porcelain)"
+          binary="target/$TARGET/release/atem"
+          out="$RUNNER_TEMP/ordinary-host"
+          mkdir -p "$out"
+          name="atem-ordinary-host-NONPRODUCTION-${commit:0:12}-$TARGET"
+          python3 -I - "$out" "$name" "$binary" "$commit" "$TARGET" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tarfile
+
+          out, name, binary, commit, target = sys.argv[1:]
+          out, binary = Path(out), Path(binary)
+          pin = out / f"{name}-SOURCE.json"
+          pin.write_text(json.dumps({
+              "commit": commit,
+              "tree": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip(),
+              "target": target,
+              "profile": "release",
+              "host_senders_default": False,
+              "rustc": subprocess.check_output(["rustc", "-V"], text=True).strip(),
+              "atem_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+          }, indent=2) + "\n")
+          archive = out / f"{name}.tar.gz"
+          with tarfile.open(archive, "w:gz") as tar:
+              tar.add(binary, arcname="atem")
+              tar.add(pin, arcname="SOURCE.json")
+          with tarfile.open(archive, "r:gz") as tar:
+              assert hashlib.sha256(tar.extractfile("atem").read()).hexdigest() == json.loads(pin.read_text())["atem_sha256"]
+          (out / f"{name}-SHA256SUMS.txt").write_text("".join(
+              f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+              for path in (archive, pin)
+          ))
+          PY
+          echo "CANDIDATE=$name" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.CANDIDATE }}
+          path: ${{ runner.temp }}/ordinary-host/
           if-no-files-found: error

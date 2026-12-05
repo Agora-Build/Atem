@@ -718,26 +718,19 @@ impl R9Host {
             .is_some_and(|c| matches!(&c.phase, Phase::Open(a) if a.offered_senders))
     }
 
-    /// The delegated features the runtime runs (`host.delegated`,
-    /// `host.alerts`): off unless its debug-only hook turned them on (step 4
-    /// of delegated host work, Decision 10; never in a release build).
-    /// `alerts` counts only with `delegated`.
+    /// The runtime's delegated features. `alerts` requires `delegated`.
     pub fn set_delegated_features(&mut self, delegated: bool, alerts: bool) {
         self.delegated = delegated;
         self.alerts = alerts && delegated;
     }
 
-    /// `host.senders` (host senders, delegated host-work design Part II):
-    /// off unless the runtime's debug-only hook turned it on with
-    /// `host.delegated` (never in a release build). It counts only with
-    /// `delegated` ([`R9Host::set_delegated_features`]), whichever is set
-    /// first.
+    /// The runtime's host-sender opt-in. It requires `delegated`
+    /// ([`R9Host::set_delegated_features`]).
     pub fn set_senders_feature(&mut self, senders: bool) {
         self.senders = senders;
     }
 
-    /// Whether this host's welcome lists `host.senders`: hosting on, and the
-    /// hook's `host.delegated` and `host.senders`.
+    /// Whether this host currently offers `host.senders` in its welcome.
     fn senders_advertised(&self) -> bool {
         self.host_work_enabled && self.delegated && self.senders
     }
@@ -754,15 +747,14 @@ impl R9Host {
 
     /// The features a welcome lists: the one source of what this host takes
     /// (an op of a feature not listed here is `unsupported_version`,
-    /// session-v1 §A). `host.delegated`, `host.alerts` and `host.senders`
-    /// only as the runtime's debug-only hook turned them on, and like the
-    /// other host-work features only with hosting on.
+    /// session-v1 §A). `host.senders.status` is also available with hosting off.
     pub(crate) fn advertised_features(&self) -> Vec<String> {
         let mut features: Vec<String> = crate::session_protocol::revision::FEATURES
             .iter()
             .map(|f| f.to_string())
             .collect();
         features.extend(R9_FEATURES.iter().map(|f| f.to_string()));
+        features.push(atem_client::session::host_senders_status::FEATURE.to_owned());
         if self.host_work_enabled {
             features.extend([
                 atem_client::session::host_work::LAUNCH_FEATURE.to_owned(),
@@ -2389,6 +2381,36 @@ impl R9Host {
                 }
                 Some("host_policy_set" | "host_policy_get") => {
                     self.host_policy_op(att, authority, &data, re.as_deref(), parts);
+                    return Vec::new();
+                }
+                Some(atem_client::session::host_senders_status::REQUEST) => {
+                    use atem_client::session::host_senders_status::{State, Status, read_request};
+                    let DeviceList::Open { m, .. } = &parts.list else {
+                        refuse(self, code::BUSY, Some(DETAIL_UNPAIRED));
+                        return Vec::new();
+                    };
+                    if m.held().is_some() {
+                        refuse(self, code::BUSY, Some(DETAIL_NOT_RECONCILED));
+                        return Vec::new();
+                    }
+                    if !holds_manage(m, authority) {
+                        refuse(self, code::FORBIDDEN, None);
+                        return Vec::new();
+                    }
+                    match read_request(plain) {
+                        Ok(re) => {
+                            let state = if self.senders_advertised() {
+                                State::Enabled
+                            } else if self.senders {
+                                State::Paused
+                            } else {
+                                State::Disabled
+                            };
+                            let status = Status { id: new_id(), re, state };
+                            self.seal_to(att, status.to_json().to_string().as_bytes(), mono);
+                        }
+                        Err(_) => refuse(self, code::INVALID_REQUEST, None),
+                    }
                     return Vec::new();
                 }
                 // Only with `host.senders` listed (refused above otherwise).

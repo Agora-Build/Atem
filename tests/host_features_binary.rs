@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 use support::astation::{ASTATION, Event, FakeAstation, RelayEvent, Reply, write_verified_pairing};
 use support::delegated::{WAIT, hosting_toml, private};
 use support::host_clock::HostClock;
-use support::r9::write_pin;
-use support::r9log::{MAC, TestLog, secret};
+use support::r9::{Router, client_ms, write_pin};
+use support::r9log::{MAC, TestLog, auth, secret};
 use support::station::{FakeStation, FeaturesSeen, FeaturesTaken, serve_until_verified};
 use support::{Sandbox, within};
 use tokio_tungstenite::tungstenite::{self, Message as WsMessage, stream::MaybeTlsStream};
@@ -355,6 +355,7 @@ struct Rig {
     via: Via,
     hook: Hook,
     relay_url: String,
+    log: TestLog,
 }
 
 impl Rig {
@@ -410,6 +411,7 @@ impl Rig {
             via,
             hook,
             relay_url,
+            log,
         };
         rig.runtime = Some(rig.spawn());
         rig.link = rig.next_link();
@@ -428,7 +430,7 @@ impl Rig {
         command.env_clear();
         // A release build compiles the hook out: it runs with it set, and
         // nothing may change.
-        if self.hook == Hook::Senders || !cfg!(debug_assertions) {
+        if self.hook == Hook::Senders {
             command.env("ATEM_TEST_HOST_FEATURES", "host.delegated,host.senders");
         }
         let local = match self.via {
@@ -625,6 +627,59 @@ impl Rig {
                 self.runtime_log()
             );
         }
+    }
+}
+
+#[test]
+fn ordinary_host_opt_in_retires_live_status_and_mailbox_on_restart() {
+    use atem_client::connect::{Event as ClientEvent, Identity};
+    use atem_client::session::host_senders_status::{FEATURE, State};
+    let mut rig = Rig::start(Via::Relay, Hook::Off);
+    rig.require();
+    let config = rig.sandbox.config().join("runtime.toml");
+    let base = std::fs::read_to_string(&config).unwrap();
+    // Preserve a valid host and project consent through both restarts.
+    let (profiles, routes) = base.split_once("[[routes]]").unwrap();
+    let routes = routes.replace(
+        &format!("principals = [\"member:{MAC}\"]"),
+        &format!("principals = [\"member:{MAC}\", \"project:acceptance\", \"host:peer\"]"),
+    );
+    let base = format!("{profiles}[[routes]]{routes}");
+    support::delegated::replace(&config, &base);
+    let mut last_runtime = None;
+    for (index, state) in [State::Disabled, State::Enabled, State::Disabled]
+        .into_iter()
+        .enumerate()
+    {
+        let enabled = state == State::Enabled;
+        if index != 0 {
+            let mut child = rig.runtime.take().unwrap();
+            // The normal shutdown boundary for this isolated runtime.
+            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+            assert!(child.wait().unwrap().success());
+            private(&config, &format!("{base}\n[host_senders]\nenabled = {enabled}\n"));
+            rig.runtime = Some(rig.spawn());
+            rig.link = rig.next_link();
+        }
+        serve_until_verified(&rig.station, rig.link, enabled);
+        rig.round_trip();
+        assert_eq!(rig.station().announced(rig.link), enabled);
+        let mut router = Router::on(&rig.astation, rig.link);
+        let mut manager = router
+            .connect("status", &rig.log, HOST, &Identity::native(MAC, auth(MAC)))
+            .unwrap();
+        let welcome = manager.welcome();
+        assert!(welcome.features.iter().any(|f| f == FEATURE));
+        assert_eq!(welcome.features.iter().any(|f| f == "host.senders"), enabled);
+        assert_ne!(last_runtime.as_deref(), Some(welcome.runtime_gen.as_str()));
+        last_runtime = Some(welcome.runtime_gen.clone());
+        let (id, frame) = manager.host_senders_status(client_ms()).unwrap();
+        let events = router.round("status", &mut manager, &frame).unwrap();
+        assert!(matches!(
+            &events[..],
+            [ClientEvent::HostSendersStatus(result)] if result.re == id && result.state == state
+        ));
+        router.close("status");
     }
 }
 

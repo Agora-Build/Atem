@@ -131,6 +131,8 @@ pub enum Need {
     /// request (roles change under a live channel, and `manage` is no
     /// permission here).
     HostPolicy,
+    /// Read the host-sender setting as a native manager at the current head.
+    HostSendersStatus,
     /// `control_records` (delegated host work, II.3.1): a `native` member;
     /// the records' own signatures carry the authority.
     ControlRecords,
@@ -175,6 +177,7 @@ impl Need {
             ("session", "approval_seen") => Need::Seen,
             ("session", "revoke_grant") => Need::RevokeGrant,
             ("session", "host_policy_set" | "host_policy_get") => Need::HostPolicy,
+            ("session", crate::session::host_senders_status::REQUEST) => Need::HostSendersStatus,
             ("session", "control_records") => Need::ControlRecords,
             ("session", "alert_list") => Need::Alerts,
             ("session", "host_enc_key_get" | "host_enc_key_new") => Need::HostEncKey,
@@ -780,7 +783,7 @@ impl Authority {
         match (&self.scope, need) {
             (_, Need::Control) => control,
             (_, Need::RevokeGrant) => self.client_kind != ClientKind::Browser && control,
-            (_, Need::HostPolicy | Need::ControlRecords | Need::HostEncKey) => {
+            (_, Need::HostPolicy | Need::ControlRecords | Need::HostEncKey | Need::HostSendersStatus) => {
                 self.client_kind == ClientKind::Native
             }
             (_, Need::Alerts) => self.client_kind == ClientKind::Native && control,
