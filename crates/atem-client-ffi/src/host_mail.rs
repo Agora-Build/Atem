@@ -54,15 +54,8 @@ use atem_client::{Error, SignedObject};
 use crate::encoding::safe_int;
 use crate::error::{AtemError, Result};
 use crate::log::{MembershipLog, object_json};
+use crate::mailbox::MailHostData;
 use crate::types::{LogHead, PublicKeyData};
-
-record! {
-    /// A host at a trust generation (a body's `sender` or `recipient`).
-    pub struct MailHostData {
-        pub host_id: String,
-        pub host_trust_gen: u64,
-    }
-}
 
 record! {
     /// An envelope's or a result's body before the seal names its
@@ -206,15 +199,6 @@ impl MailHostData {
             host_id: self.host_id.clone(),
             host_trust_gen: safe_int(self.host_trust_gen, "host_trust_gen")?,
         })
-    }
-}
-
-impl From<HostRef> for MailHostData {
-    fn from(host: HostRef) -> Self {
-        MailHostData {
-            host_id: host.host_id,
-            host_trust_gen: host.host_trust_gen,
-        }
     }
 }
 

@@ -3383,6 +3383,44 @@ fn host_route() {
             s(case, "code")
         ));
     }
+    // A host's announcement of what its connection supports, after a
+    // verified route proof (#120 7428460136).
+    let announcements = run.get("host_features");
+    for case in announcements["valid"].as_array().unwrap() {
+        use atem_client::host_features::HostFeatures;
+        let label = s(case, "label");
+        let bytes = match case.get("text") {
+            Some(text) => text.as_str().unwrap().to_owned(),
+            None => case["message"].to_string(),
+        };
+        let parsed = HostFeatures::parse(bytes.as_bytes())
+            .unwrap_or_else(|e| panic!("host_features {label}: {e:?}"));
+        let known: Vec<Value> = parsed.known().into_iter().map(Value::from).collect();
+        assert_eq!(Value::Array(known), case["expect"]["features"], "{label}");
+        assert_eq!(
+            parsed.lists_senders(),
+            case["expect"]["lists_senders"].as_bool().unwrap(),
+            "{label}"
+        );
+        if let Some(message) = case.get("message") {
+            let rebuilt: Value = serde_json::from_str(&parsed.to_json()).unwrap();
+            assert_eq!(rebuilt, *message, "{label}");
+        }
+        run.pass(format!("host_features {label}: parsed, rebuilt"));
+    }
+    for case in announcements["invalid"].as_array().unwrap() {
+        let label = s(case, "label");
+        let parsed = atem_client::host_features::HostFeatures::parse(s(case, "text").as_bytes());
+        assert_eq!(
+            parsed.as_ref().map_err(|e| e.code()),
+            Err(s(case, "code")),
+            "host_features {label}: {parsed:?}"
+        );
+        run.pass(format!(
+            "host_features {label}: refused {}",
+            s(case, "code")
+        ));
+    }
     run.finish();
 }
 

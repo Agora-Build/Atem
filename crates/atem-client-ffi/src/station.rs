@@ -16,7 +16,11 @@
 //!   host's reader checks it. The host side (`relay_control_sync`,
 //!   `relay_control_ack`, `relay_membership_fetch`, `relay_decode_to_host`)
 //!   is exported too, for tests and other hosts. The calling host is the
-//!   link's verified association, never a field of a call.
+//!   link's verified association, never a field of a call. With host
+//!   senders, `relay_decode_to_host_with` reads `heads` with the host's own
+//!   mailbox (the mailbox calls themselves: [`crate::mailbox`]), and
+//!   `relay_host_features`/`relay_decode_host_features` write and read the
+//!   host's announcement of `host.senders`.
 //! - **The ledger.** `AckLedgerHandle` is one device list's
 //!   acknowledgments at one Station: what each covered host has in force,
 //!   the reports owed to the Portal and the re-sign alerts. A handle never
@@ -42,12 +46,14 @@ use std::sync::Arc;
 
 use atem_client::canonical::{Numbers, parse_strict};
 use atem_client::control::{
-    AckLedger, AckResult, ApplicationResult, CallRefused, ControlAck, ControlRecord, ControlSync,
-    ControlSyncResult, EffectKind, EffectResult, EffectWhy, EntryRef, FeedEntry, FeedHead, Heads,
-    LedgerAlert, LedgerTransition, LinkAssociation, MembershipFetch, MembershipFetchResult,
-    RefusalCode, RefusedCall, Report, ReportAnswer, ReportIntent, SnapshotConsistency,
-    SnapshotInput, SyncMismatch, ToHost, ToStation, check_snapshot_consistency,
+    Accept, AckLedger, AckResult, ApplicationResult, CallRefused, ControlAck, ControlRecord,
+    ControlSync, ControlSyncResult, EffectKind, EffectResult, EffectWhy, EntryRef, FeedEntry,
+    FeedHead, Heads, LedgerAlert, LedgerTransition, LinkAssociation, MembershipFetch,
+    MembershipFetchResult, RefusalCode, RefusedCall, Report, ReportAnswer, ReportIntent,
+    SnapshotConsistency, SnapshotInput, SyncMismatch, ToHost, ToStation,
+    check_snapshot_consistency,
 };
+use atem_client::host_features::HostFeatures;
 use serde_json::Value;
 
 use crate::control::{effect_kind, result_kind};
@@ -57,8 +63,9 @@ use crate::log::{MembershipLog, object_json, objects_of};
 use crate::types::{
     ControlAckInfo, ControlEffectKind, ControlEffectResult, ControlResultKind,
     ControlSnapshotConsistency, ControlSnapshotMark, LedgerAlertInfo, LinkAssociationInfo, LogHead,
-    RelayAckResult, RelayFeedHead, RelayFeedRecord, RelayRefusalCode, RelaySyncVerdict,
-    RelayToHost, RelayToStation, ReportAnswerKind, ReportIntentInfo, StationReport,
+    RelayAccept, RelayAckResult, RelayFeedHead, RelayFeedRecord, RelayMailboxHead,
+    RelayRefusalCode, RelaySyncVerdict, RelayToHost, RelayToHostWithMailbox, RelayToStation,
+    ReportAnswerKind, ReportIntentInfo, StationReport,
 };
 
 fn refusal_code(code: RefusalCode) -> RelayRefusalCode {
@@ -317,7 +324,39 @@ pub fn relay_decode_to_station(message: String) -> Result<RelayToStation> {
 /// `parse_control_record`), `heads` or `membership_fetch_result`.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn relay_decode_to_host(message: String) -> Result<RelayToHost> {
-    Ok(match ToHost::decode(message.as_bytes())? {
+    Ok(to_host(ToHost::decode(message.as_bytes())?))
+}
+
+/// `relay_decode_to_host` with the fields `accept` turns on: on a
+/// connection whose host lists `host.senders` (announced with
+/// `host_features`), read `heads` with `RelayAccept{mailbox: true}` to get
+/// the host's own mailbox (`mailbox_id`, `head`) beside it when the Station
+/// announces one (host-work-v1 §11.5 rule 6; the shared core's
+/// `Heads::decode_with`). Every other message
+/// reads as `relay_decode_to_host` reads it, with no mailbox; with
+/// `mailbox: false` a `heads` that carries one is
+/// `Invalid{unknown_field}`. `heads` keeps §11.4's 256 KiB bound; the
+/// mailbox calls themselves are `relay_mailbox_decode_to_host`'s.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn relay_decode_to_host_with(
+    message: String,
+    accept: RelayAccept,
+) -> Result<RelayToHostWithMailbox> {
+    let accept = Accept {
+        mailbox: accept.mailbox,
+    };
+    let (message, mailbox) = ToHost::decode_with(message.as_bytes(), accept)?;
+    Ok(RelayToHostWithMailbox {
+        message: to_host(message),
+        mailbox: mailbox.map(|m| RelayMailboxHead {
+            mailbox_id: m.mailbox_id,
+            head: m.head,
+        }),
+    })
+}
+
+fn to_host(message: ToHost) -> RelayToHost {
+    match message {
         ToHost::ControlSyncResult(page) => RelayToHost::ControlSyncResult {
             request_id: page.request_id,
             origin: page.origin,
@@ -360,7 +399,7 @@ pub fn relay_decode_to_host(message: String) -> Result<RelayToHost> {
         ToHost::ControlAckRefused(code) => RelayToHost::ControlAckRefused {
             code: refusal_code(code),
         },
-    })
+    }
 }
 
 /// `control_sync{request_id, origin, feed_id?, after}` (host → Station).
@@ -473,6 +512,30 @@ pub fn relay_heads(feeds: Vec<RelayFeedHead>, membership: LogHead) -> Result<Str
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn relay_control_ack(ack: ControlAckInfo) -> Result<String> {
     Ok(wire(ack.to_ack()?.to_json()?))
+}
+
+/// `host_features{features}` (host → Station): what this connection
+/// supports, sent once after each verified route proof on that connection
+/// (`host.senders` is the one defined name; #120 7428460136). Each name is
+/// 1 to 64 bytes of `[a-z0-9._-]`, at most 8, distinct (`Invalid` otherwise).
+/// Unsigned: the proof already authenticated the connection.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn relay_host_features(features: Vec<String>) -> Result<String> {
+    Ok(HostFeatures::new(&features)?.to_json())
+}
+
+/// A host's `host_features` read strictly (Station side; at most 1 KiB,
+/// exactly its four keys): the listed names this build defines, today
+/// `["host.senders"]` or none. A name it doesn't know is ignored; anything
+/// that isn't a valid `host_features` is `Invalid{code}` (`too_large`,
+/// `not_strict_json`, `malformed`), which a Station ignores and logs. Only
+/// accept it on a link whose latest route proof verified, and keep it only
+/// for that connection: a new proof, a refusal, a suspension or the
+/// connection's end retires it.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn relay_decode_host_features(message: String) -> Result<Vec<String>> {
+    let parsed = HostFeatures::parse(message.as_bytes())?;
+    Ok(parsed.known().into_iter().map(str::to_owned).collect())
 }
 
 /// `membership_fetch{after}` (host → Station): the host's own device-list

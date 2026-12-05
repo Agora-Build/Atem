@@ -4491,6 +4491,7 @@ STATION_ROUTE_REFUSALS = ["service_suspended"]
 ROUTE_MESSAGE_MAX = 16 * 1024
 SERVICE_TEXT_MAX = 256
 SERVICE_NOTICE_MAX = 1024
+HOST_FEATURES_MAX = 1024
 
 
 def service_text_ok(text):
@@ -4573,6 +4574,23 @@ def service_notice(text):
     return o["text"]
 
 
+def host_features(text):
+    """A host's host_features announcement, exactly: the listed names this
+    reader knows (only host.senders is defined); raises Refused (too_large
+    over 1024 bytes as received, not_strict_json, malformed)."""
+    o = relay_object(text, "host_features", HOST_FEATURES_MAX)
+    names = o.get("features")
+    if (
+        set(o) != {"type", "op", "v", "features"}
+        or not isinstance(names, list)
+        or len(names) > 8
+        or len(set(n for n in names if isinstance(n, str))) != len(names)
+        or not all(isinstance(n, str) and re.fullmatch(r"[a-z0-9._-]{1,64}", n) for n in names)
+    ):
+        raise Refused("malformed")
+    return [n for n in ["host.senders"] if n in names]
+
+
 def check_route_replies(file, data, report):
     """Every relay reply's verdict and every service_suspended notice's,
     from the readers above: a valid case reads to its `expect`, an invalid
@@ -4612,6 +4630,22 @@ def check_route_replies(file, data, report):
                 case.check(False, "refused")
             except Refused as refused:
                 case.equal(refused.code, vector["code"], "the refusal's code")
+    announcements = data["host_features"]
+    for vector in announcements["valid"]:
+        with report.case(file, f"host_features {vector['label']}") as case:
+            text = vector["text"] if "text" in vector else json.dumps(vector["message"], ensure_ascii=False)
+            got = host_features(text)
+            case.equal(got, vector["expect"]["features"], "the known features")
+            case.equal("host.senders" in got, vector["expect"]["lists_senders"], "lists_senders")
+    for vector in announcements["invalid"]:
+        with report.case(file, f"host_features {vector['label']}") as case:
+            try:
+                host_features(vector["text"])
+                case.check(False, "refused")
+            except Refused as refused:
+                case.equal(refused.code, vector["code"], "the refusal's code")
+    with report.case(file, "host_features coverage") as case:
+        case.check(len(announcements["valid"]) >= 4 and len(announcements["invalid"]) >= 10, "enough cases")
 
 
 # ------------------------------------------------ r9-vectors-verifier-report

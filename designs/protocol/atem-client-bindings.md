@@ -1058,6 +1058,23 @@ them, but for its `:8080` proxy, which matches a feed result to the call it
 forwarded with `relay_control_sync_answers` (correlation, §9 "Station
 calls").
 
+### Host senders' mailbox calls (delegated host work; planned)
+
+`relay_mailbox_decode_to_station` and `relay_mailbox_decode_to_host` (the
+strict readers of a host's `mailbox_put`, `mailbox_sync`, `mailbox_done`
+and of its Station's answers and refusals, each object as its exact text
+as received), `relay_mailbox_answers` (whether an answer answers a call:
+the same `request_id`, then the echoed object id, mailbox id, `after` or
+`position`), `mailbox_object_hash` (an object's identity in its mailbox),
+`relay_decode_to_host_with` (`heads` with the host's own mailbox,
+`RelayAccept{mailbox: true}`) and `relay_host_features` /
+`relay_decode_host_features` (a host's announcement of `host.senders` on
+its connection): host-work-v1 §11.5's mailbox calls and rule 6's `heads`.
+An app (Astation) uses them in its `:8080` proxy, which forwards the
+original bytes and matches each answer to the call it forwarded; a
+Station builder too (§9 "Mailbox calls"). Production exports, in the
+default UniFFI build and in the `wasm`-only package.
+
 ### Mail between hosts (delegated host work; host role, used only behind the debug-only hook)
 
 The `atem-envelope` a host sender seals to another host of the account (a
@@ -1552,7 +1569,23 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   reader as `wrong_message`, and every invalid text refused with its code;
   and every case of `r9-vectors-host-work-control`'s `snapshots` through
   `check_control_snapshot_consistency`, its input refused outside its
-  grammar (`every_snapshot_case_through_the_binding`).
+  grammar (`every_snapshot_case_through_the_binding`); and
+  `r9-vectors-host-route`'s `host_features` through `relay_host_features`
+  and `relay_decode_host_features`
+  (`host_features_vectors_through_the_bindings`).
+- **Mailbox calls** (`tests/mailbox.rs`, Rust only: the conformance suites
+  run no relay vectors): every golden of `r9-vectors-mailbox-calls` read
+  back to its fields by its direction's reader (a put's body field by
+  field, its `object_hash`, each object as its exact text in the message)
+  and refused `wrong_message` by the other direction's and by Part I's
+  readers; an object respaced kept as it came; every invalid text and
+  bound with its code; its `heads` cases and the scenarios' through
+  `relay_decode_to_host_with` (strictly, exactly `relay_decode_to_host`);
+  the known `object_hash` answers; and every answer of the scenarios
+  against the call it answers through `relay_mailbox_answers`, each echoed
+  field changed giving its verdict (the request id first), and an answer
+  of another kind, a refusal, a text of the wrong direction or not JSON
+  refused.
 - **Durable log** (`tests/stored_log.rs`, Rust; two conformance checks per
   language, of the 70 and 72 above): a partly elapsed wait across a same-boot restart and a reboot,
   the wall clock set back after restore, a wait-ended decision at its chain
@@ -1873,6 +1906,8 @@ and opens no gate.
 | `relay_membership_fetch_result(head, entries)` | the device list's head and the entries after the host's `after` (signed objects' JSON), at most 64: an R9.3 carriage |
 | `relay_control_sync_refused(code)`, `relay_membership_fetch_refused(code)`, `relay_control_ack_refused(code)` | a refusal of that call on this link (`code`: `RelayRefusalCode::Forbidden`, the only one); never send an empty page or an ack instead. `relay_decode_to_host` reads them as `ControlSyncRefused{code}`, `MembershipFetchRefused{code}`, `ControlAckRefused{code}` |
 | `relay_control_sync(request_id, origin, feed_id, after)`, `relay_control_ack(ack)`, `relay_membership_fetch(after)`, `relay_decode_to_host(message)` | the host's side, for tests and other hosts (`request_id`: the caller's, a fresh lowercase UUID v4 for every call; `relay_decode_to_host` reads a page as `ControlSyncResult{request_id, origin, feed_id, after, head, station_time, records}`) |
+| `relay_decode_to_host_with(message, accept)` | `relay_decode_to_host` with the fields `RelayAccept{mailbox}` turns on: `RelayToHostWithMailbox{message, mailbox}`, `message` as `relay_decode_to_host` reads it and, beside a `heads` read with `mailbox: true` on a connection whose host lists `host.senders`, the host's own `RelayMailboxHead{mailbox_id, head}` when the Station announces one (`None` otherwise; host-work-v1 §11.5 rule 6, the core's `Heads::decode_with`). With `mailbox: false` it is `relay_decode_to_host` exactly (a `heads` carrying `mailbox` is `Invalid{unknown_field}`). The mailbox calls are `relay_mailbox_decode_to_host`'s (below) |
+| `relay_host_features(features)`, `relay_decode_host_features(message)` | a host's `host_features{features}`, sent once after each verified route proof on its connection (`host.senders`, the one defined name): the builder (each name 1 to 64 bytes of `[a-z0-9._-]`, at most 8, distinct) and the Station's strict reader (at most 1 KiB, exactly its four keys), which gives the listed names this build defines and ignores the others; `Invalid{code}` (`too_large`, `not_strict_json`, `malformed`) for anything else, which a Station ignores and logs. Accept it only on a link whose latest route proof verified, and keep it only for that connection: a new proof, a refusal, a suspension or the connection's end retires it |
 
 **Known answers.** `fixtures/r9-vectors-station-calls.json` holds every
 message of the six calls and the three refusals as the exact text these
@@ -1920,8 +1955,50 @@ costs only itself, never the page. JS: `relayDecodeToStation(message)`,
 entryHash, appliedSeq, effects}`, each effect `{effect, result}`),
 `relayMembershipFetch(after)`, `relayMembershipFetchResult({seq, hash}, entries)`,
 `relayControlSyncRefused("forbidden")`, `relayMembershipFetchRefused("forbidden")`,
-`relayControlAckRefused("forbidden")` (read back as `{type: "control_sync_refused", code: "forbidden"}` and so on);
+`relayControlAckRefused("forbidden")` (read back as `{type: "control_sync_refused", code: "forbidden"}` and so on),
+`relayDecodeToHostWith(message, {mailbox})` (`{message, mailbox}`, `mailbox` `{mailboxId, head}` or `null`),
+`relayHostFeatures(features)`, `relayDecodeHostFeatures(message)`;
 an object with a key outside these is refused (`malformed`).
+
+### Mailbox calls
+
+A host sender's mailbox calls (host-work-v1 §11.5, "The mailbox calls";
+**planned**: no release build advertises `host.senders`) go over the same
+link: a host puts a sealed object into another host's mailbox
+(`mailbox_put`), reads its own (`mailbox_sync`) and marks each object done
+(`mailbox_done`); the Station answers each, echoing its `request_id`. The
+readers take the bytes as received (at most 512 KiB, checked before any
+parse; one strict I-JSON parse; exactly each message's fields, never
+`null`) and give every field correlation needs. Forward the original
+bytes: an object is given as its exact text as received (`object_json`),
+never a value serialized again.
+
+| call | what it does |
+|---|---|
+| `relay_mailbox_decode_to_station(message)` | a host's call: `MailboxPut{request_id, object_json, object_hash, body}`, `MailboxSync{request_id, mailbox_id, after}` (`after` the host's cursor) or `MailboxDone{request_id, mailbox_id, position}`. A put's object is read as the Station reads it (rule 3): an `atem-envelope` or `atem-result` whose body reads, with a sealed part of the right shape, at most 524,013 bytes as received (`too_large`); otherwise the put is `malformed` and the Station drops it unanswered. `body` (`MailBodyData{kind, account_id, genesis_hash, sender, recipient, enc_kid, id, created_at, expires_at, signed_at_head, sealed_hash}`, hosts as `MailHostData{host_id, host_trust_gen}`) is what the Station routes, checks against the calling host and charges, never authority; `object_hash` the put's idempotency key under the calling host and `body.id`. Nothing is verified or opened. Another relay message is `Invalid{wrong_message}` |
+| `relay_mailbox_decode_to_host(message)` | a Station's answer: `MailboxStored{request_id, id}`, `MailboxPutRefused{request_id, id, code}` (`RelayPutRefusal`: `Quota`, `IdReused`, `Expired`, `Forbidden`), `MailboxSyncResult{request_id, mailbox_id, after, head, through, objects}` (at most one `RelayMailboxEntry{position, object_json}` in `after + 1 ..= through`, `through` the page's scan boundary, each object of any JSON type, judged by the receiving host alone; a `head` below `after` is a reset, with no objects and `through` equal to `head`), `MailboxDoneResult{request_id, mailbox_id, position}`; or a refusal, `MailboxSyncRefused{code}` or `MailboxDoneRefused{code}` (exactly `forbidden`, naming no request: a sync refusal retires the live sync, a done refusal every live done on the link). Another relay message (`heads` included: `relay_decode_to_host_with`) is `Invalid{wrong_message}` |
+| `relay_mailbox_answers(call, answer)` | whether the Station's `answer` text answers the host's `call` text (each read strictly by its reader, the call first): `RelayMailboxVerdict::Answers`, else the first echoed field that differs (rule 8): `RequestId`, then `Id` for a `mailbox_stored` or `mailbox_put_refused` against a `mailbox_put`, `MailboxId` then `After` for a `mailbox_sync_result` against a `mailbox_sync`, `MailboxId` then `Position` for a `mailbox_done_result` against a `mailbox_done`. An answer of another call's kind, and a refusal, is `Invalid{wrong_message}`: it answers no call. The caller compares the link generation, account and genesis it captured with the call and keeps which calls are live; an id is a correlation value, never authorization |
+| `mailbox_object_hash(object_json)` | an object's identity in its mailbox, lowercase hex: `SHA-256(enc([jcs(body), sig, enc, ct]))` of the parsed object (a copy serialized again is the same object), read as a mailbox object (`Invalid{code}` otherwise). The function the Station and the hosts share |
+
+**Known answers.** `fixtures/r9-vectors-mailbox-calls.json` holds every
+message of the calls, answers and refusals as the exact text the shared
+core's builders write, with its decoded fields; the invalid texts and the
+bounds each reader refuses with its code; `heads` with and without the
+mailbox; `object_hash`'s known answers; and scenarios against the
+Station's reference mailbox, whose answers each answer the call they
+were given for. A reader that gives the same fields and codes agrees with
+Atem's host. JS: `relayMailboxDecodeToStation(message)` (`{type:
+"mailbox_put", requestId, objectJson, objectHash, body: {kind:
+"atem_envelope" | "atem_result", accountId, genesisHash, sender: {hostId,
+hostTrustGen}, recipient, encKid, id, createdAt, expiresAt, signedAtHead:
+{seq, hash}, sealedHash}}`, `{type: "mailbox_sync", …}`, `{type:
+"mailbox_done", …}`), `relayMailboxDecodeToHost(message)` (`{type:
+"mailbox_stored" | "mailbox_put_refused" | "mailbox_sync_result" |
+"mailbox_done_result" | "mailbox_sync_refused" | "mailbox_done_refused",
+…}`, a put refusal's `code` `"quota"`, `"id_reused"`, `"expired"` or
+`"forbidden"`, a page's `objects` `[{position, objectJson}]`),
+`relayMailboxAnswers(call, answer)` (`"answers"`, `"request_id"`, `"id"`,
+`"mailbox_id"`, `"after"` or `"position"`), `mailboxObjectHash(objectJson)`.
 
 ### The acknowledgment ledger
 

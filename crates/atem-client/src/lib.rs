@@ -60,7 +60,9 @@
 //!   challenge, and the relay's verifier against its log; a Station's
 //!   `service_suspended` refusal of a proof that verified;
 //! - [`station_notice`]: a Station's `service_suspended` notice on a
-//!   host's open link (the delegated host-work design III.5).
+//!   host's open link (the delegated host-work design III.5);
+//! - [`host_features`]: a host's `host_features` announcement to its Station
+//!   after a verified route proof (`host.senders`; #120).
 //!
 //! A verifier that isn't a host (R9.2 "How a verifier reports itself"):
 //!
@@ -106,6 +108,7 @@ pub mod encoding;
 pub mod error;
 pub mod host_mail;
 pub mod host_principal;
+pub mod host_features;
 pub mod host_route;
 pub mod hpke;
 pub mod keys;

@@ -87,6 +87,270 @@
       "note": "add_host host-b (host-evil's key), host_trust_gen 1, on E6, by dev-mac"
     }
   ],
+  "host_features": {
+    "invalid": [
+      {
+        "code": "malformed",
+        "label": "no_features",
+        "reason": "no features key",
+        "text": "{\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "no_v",
+        "reason": "no v",
+        "text": "{\"features\":[],\"op\":\"host_features\",\"type\":\"relay\"}"
+      },
+      {
+        "code": "malformed",
+        "label": "extra_key",
+        "reason": "an extra key",
+        "text": "{\"extra\":1,\"features\":[],\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "wrong_type",
+        "reason": "type not relay",
+        "text": "{\"features\":[],\"op\":\"host_features\",\"type\":\"channel\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "wrong_op",
+        "reason": "another op",
+        "text": "{\"features\":[],\"op\":\"service_suspended\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "v_2",
+        "reason": "v 2",
+        "text": "{\"features\":[],\"op\":\"host_features\",\"type\":\"relay\",\"v\":2}"
+      },
+      {
+        "code": "malformed",
+        "label": "v_string",
+        "reason": "v a string",
+        "text": "{\"features\":[],\"op\":\"host_features\",\"type\":\"relay\",\"v\":\"1\"}"
+      },
+      {
+        "code": "not_strict_json",
+        "label": "v_float",
+        "reason": "v 1.0 (not an integer)",
+        "text": "{\"features\":[],\"op\":\"host_features\",\"type\":\"relay\",\"v\":1.0}"
+      },
+      {
+        "code": "malformed",
+        "label": "features_string",
+        "reason": "features a string",
+        "text": "{\"features\":\"host.senders\",\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "features_null",
+        "reason": "features null",
+        "text": "{\"features\":null,\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "features_object",
+        "reason": "features an object",
+        "text": "{\"features\":{},\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "non_string_entry",
+        "reason": "a non-string entry",
+        "text": "{\"features\":[7],\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "duplicate",
+        "reason": "a name twice",
+        "text": "{\"features\":[\"host.senders\",\"host.senders\"],\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "nine_entries",
+        "reason": "nine names",
+        "text": "{\"features\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\"],\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "empty_name",
+        "reason": "an empty name",
+        "text": "{\"features\":[\"\"],\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "name_65_bytes",
+        "reason": "a 65-byte name",
+        "text": "{\"features\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"],\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "uppercase",
+        "reason": "an upper-case letter",
+        "text": "{\"features\":[\"Host.senders\"],\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "space",
+        "reason": "a space",
+        "text": "{\"features\":[\"host senders\"],\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "non_ascii",
+        "reason": "a non-ASCII letter",
+        "text": "{\"features\":[\"h\\u00e9\"],\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "not_strict_json",
+        "label": "duplicate_key",
+        "reason": "a key twice",
+        "text": "{\"features\":[],\"features\":[],\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}"
+      },
+      {
+        "code": "malformed",
+        "label": "not_an_object",
+        "reason": "an array",
+        "text": "[]"
+      },
+      {
+        "code": "too_large",
+        "label": "over_1_kib",
+        "reason": "1 KiB and one byte",
+        "text": "{\"features\":[],\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        "
+      }
+    ],
+    "note": "A host's announcement to its Station after a verified route proof (#120 7428460136): valid cases read to `expect` (`features`: the listed names this build defines, `lists_senders`); invalid ones are raw `text` refused with the shared core's `code`.",
+    "valid": [
+      {
+        "expect": {
+          "features": [
+            "host.senders"
+          ],
+          "lists_senders": true
+        },
+        "label": "senders",
+        "message": {
+          "features": [
+            "host.senders"
+          ],
+          "op": "host_features",
+          "type": "relay",
+          "v": 1
+        }
+      },
+      {
+        "expect": {
+          "features": [],
+          "lists_senders": false
+        },
+        "label": "empty_list",
+        "message": {
+          "features": [],
+          "op": "host_features",
+          "type": "relay",
+          "v": 1
+        }
+      },
+      {
+        "expect": {
+          "features": [],
+          "lists_senders": false
+        },
+        "label": "unknown_name_ignored",
+        "message": {
+          "features": [
+            "host.future"
+          ],
+          "op": "host_features",
+          "type": "relay",
+          "v": 1
+        }
+      },
+      {
+        "expect": {
+          "features": [
+            "host.senders"
+          ],
+          "lists_senders": true
+        },
+        "label": "senders_and_unknown",
+        "message": {
+          "features": [
+            "host.future",
+            "host.senders"
+          ],
+          "op": "host_features",
+          "type": "relay",
+          "v": 1
+        }
+      },
+      {
+        "expect": {
+          "features": [],
+          "lists_senders": false
+        },
+        "label": "name_64_bytes",
+        "message": {
+          "features": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          "op": "host_features",
+          "type": "relay",
+          "v": 1
+        }
+      },
+      {
+        "expect": {
+          "features": [
+            "host.senders"
+          ],
+          "lists_senders": true
+        },
+        "label": "eight_names",
+        "message": {
+          "features": [
+            "host.senders",
+            "a",
+            "b",
+            "c",
+            "d",
+            "e",
+            "f",
+            "g"
+          ],
+          "op": "host_features",
+          "type": "relay",
+          "v": 1
+        }
+      },
+      {
+        "expect": {
+          "features": [],
+          "lists_senders": false
+        },
+        "label": "name_charset",
+        "message": {
+          "features": [
+            "a-b_c.0"
+          ],
+          "op": "host_features",
+          "type": "relay",
+          "v": 1
+        }
+      },
+      {
+        "expect": {
+          "features": [],
+          "lists_senders": false
+        },
+        "label": "exactly_1_kib",
+        "text": "{\"features\":[],\"op\":\"host_features\",\"type\":\"relay\",\"v\":1}                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       "
+      }
+    ]
+  },
   "invalid": [
     {
       "chain": [],
