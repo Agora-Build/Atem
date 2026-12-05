@@ -2,15 +2,29 @@
 //! machine's id, so a copied file can't be opened on another machine. Used by
 //! `login.enc`, `pairing/pairing.enc` and `project_cache.enc`.
 //!
-//! Dependency-light (aes-gcm, hmac, sha2, rand), so binary tests include
-//! this file (`#[path]`) to write fixtures the binary can read.
+//! The id reads no environment variable and runs no program found through
+//! `PATH`, so every process of a user on one machine derives the same key
+//! whatever its environment (#120: a runtime's `pairing.enc` that `atem
+//! status` from a shell couldn't open, its `ioreg` not found and its
+//! `HOSTNAME`/`USER` other than the runtime's). A process derives it once.
+//!
+//! Dependency-light (aes-gcm, hmac, sha2, rand, libc), so binary tests
+//! include this file (`#[path]`) to write fixtures the binary can read.
+use std::sync::OnceLock;
+
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use anyhow::{Result, anyhow, bail};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-fn derive_key() -> [u8; 32] {
-    let id = machine_id();
+/// The key, derived from this machine's id once per process: a process
+/// never sees two keys, however its environment changes.
+fn key() -> [u8; 32] {
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    *KEY.get_or_init(|| derive_key(&machine_id()))
+}
+
+fn derive_key(id: &str) -> [u8; 32] {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(b"atem-credentials-v1").expect("hmac");
     mac.update(id.as_bytes());
     let out = mac.finalize().into_bytes();
@@ -19,32 +33,79 @@ fn derive_key() -> [u8; 32] {
     key
 }
 
+/// This machine's id:
+/// - Linux: `/etc/machine-id`, trimmed, whatever it holds (as before);
+///   without one, `/var/lib/dbus/machine-id` when it holds an id;
+/// - macOS: what `/usr/sbin/ioreg` gives for `IOPlatformUUID` (by its
+///   absolute path, parsed as before);
+/// - else, or when those don't read, [`fallback_id`] from the system's
+///   hostname and the real uid.
 fn machine_id() -> String {
     #[cfg(target_os = "linux")]
     {
         if let Ok(s) = std::fs::read_to_string("/etc/machine-id") {
             return s.trim().to_string();
         }
+        if let Ok(s) = std::fs::read_to_string("/var/lib/dbus/machine-id")
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_string();
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = std::process::Command::new("ioreg")
-            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-            .output()
-        {
-            let s = String::from_utf8_lossy(&out.stdout);
-            for line in s.lines() {
-                if let Some((_, rest)) = line.split_once("IOPlatformUUID")
-                    && let Some(v) = rest.split('"').nth(1)
-                {
-                    return v.to_string();
-                }
-            }
+        if let Some(id) = ioreg_id() {
+            return id;
         }
     }
-    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into());
-    let user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
-    format!("{host}-{user}")
+    // SAFETY: `getuid` has no preconditions and never fails.
+    fallback_id(system_hostname().as_deref(), unsafe { libc::getuid() })
+}
+
+/// `ioreg`, by its absolute path: never another program found through `PATH`,
+/// and found when `PATH` lacks `/usr/sbin`.
+#[cfg(target_os = "macos")]
+const IOREG: &str = "/usr/sbin/ioreg";
+
+/// The id from `ioreg -rd1 -c IOPlatformExpertDevice`, parsed exactly as
+/// before, so every Mac where `ioreg` ran derives the key it had.
+#[cfg(target_os = "macos")]
+fn ioreg_id() -> Option<String> {
+    let out = std::process::Command::new(IOREG)
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    for line in s.lines() {
+        if let Some((_, rest)) = line.split_once("IOPlatformUUID")
+            && let Some(v) = rest.split('"').nth(1)
+        {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// The system's hostname (`gethostname`, never `HOSTNAME`), if it has one.
+fn system_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    // Not NUL-terminated when it was cut short.
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = String::from_utf8_lossy(&buf[..end]);
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The id of a machine whose own id doesn't read: its hostname (`unknown`
+/// without one) and the user's real uid, both from the system, so the same
+/// for every process of that user on that machine.
+fn fallback_id(host: Option<&str>, uid: libc::uid_t) -> String {
+    format!("host:{}/uid:{uid}", host.unwrap_or("unknown"))
 }
 
 /// The purpose of each machine-bound file, bound into its ciphertext as
@@ -57,7 +118,7 @@ pub const PROJECT_CACHE: &str = "atem-project-cache-v1";
 pub fn encrypt(purpose: &str, plain: &[u8]) -> Result<Vec<u8>> {
     use aes_gcm::aead::Payload;
     use rand::RngCore;
-    let key = derive_key();
+    let key = key();
     let cipher = Aes256Gcm::new((&key).into());
     let mut nonce_bytes = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce_bytes);
@@ -84,7 +145,7 @@ pub fn decrypt(purpose: &str, raw: &[u8]) -> Result<Vec<u8>> {
         bail!("ciphertext too short");
     }
     let (nonce_bytes, ct) = raw.split_at(12);
-    let key = derive_key();
+    let key = key();
     let cipher = Aes256Gcm::new((&key).into());
     cipher
         .decrypt(
@@ -100,6 +161,7 @@ pub fn decrypt(purpose: &str, raw: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
 
     #[test]
     fn a_file_opens_only_for_its_own_purpose() {
@@ -107,5 +169,90 @@ mod tests {
         assert_eq!(decrypt(LOGIN, &sealed).unwrap(), b"secret");
         assert!(decrypt(PAIRING, &sealed).is_err());
         assert!(decrypt(LOGIN, b"short").is_err());
+    }
+
+    /// The id the child must derive, as a digest: never the id itself in a
+    /// test's output, since it keys the credentials.
+    const EXPECTED: &str = "ATEM_TEST_MACHINE_ID_DIGEST";
+
+    fn digest(id: &str) -> String {
+        Sha256::digest([b"atem-machine-key-test\0".as_slice(), id.as_bytes()].concat())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// The child of `the_id_reads_no_environment`; passes when not one.
+    #[test]
+    fn child_derives_the_expected_id() {
+        if let Some(expected) = std::env::var_os(EXPECTED) {
+            assert_eq!(digest(&machine_id()), expected.to_string_lossy());
+        }
+    }
+
+    /// The same id in a process with `PATH`, `HOSTNAME`, `USER` and `HOME`
+    /// changed, and in one with no environment at all.
+    #[test]
+    fn the_id_reads_no_environment() {
+        let expected = digest(&machine_id());
+        // This module's path in this test binary, its crate left out (`atem`,
+        // or a binary test's crate, which includes this file).
+        let module = module_path!().split_once("::").map_or("", |(_, rest)| rest);
+        let child = format!("{module}::child_derives_the_expected_id");
+        let changed = [
+            ("PATH", "/nonexistent"),
+            ("HOSTNAME", "elsewhere"),
+            ("USER", "someone-else"),
+            ("HOME", "/nonexistent"),
+        ];
+        for env in [&changed[..], &[]] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &child, "--nocapture", "--test-threads=1"])
+                .env_clear()
+                .envs(env.iter().copied())
+                .env(EXPECTED, &expected)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(" 1 passed"),
+                "child with {env:?}: {stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// Unchanged for every Linux machine that has one: `/etc/machine-id`,
+    /// trimmed (compared, never printed).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_reads_etc_machine_id_first() {
+        if let Ok(s) = std::fs::read_to_string("/etc/machine-id") {
+            assert!(machine_id() == s.trim(), "not /etc/machine-id");
+        }
+    }
+
+    #[test]
+    fn the_fallback_is_the_hostname_and_the_uid() {
+        assert_eq!(fallback_id(Some("genie"), 1000), "host:genie/uid:1000");
+        assert_eq!(fallback_id(None, 501), "host:unknown/uid:501");
+        assert_ne!(
+            fallback_id(Some("genie"), 1000),
+            fallback_id(Some("genie"), 1001)
+        );
+        assert_ne!(
+            fallback_id(Some("genie"), 1000),
+            fallback_id(Some("truck"), 1000)
+        );
+        assert!(system_hostname().is_some_and(|h| !h.is_empty() && !h.contains('\0')));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ioreg_is_run_by_its_absolute_path() {
+        assert_eq!(IOREG, "/usr/sbin/ioreg");
+        assert!(std::path::Path::new(IOREG).is_absolute());
+        // Read with the test's own environment, whatever its `PATH`.
+        assert!(ioreg_id().is_some(), "no id from {IOREG}");
     }
 }
