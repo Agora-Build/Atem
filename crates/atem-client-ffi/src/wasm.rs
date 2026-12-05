@@ -2146,6 +2146,69 @@ pub fn relay_decode_host_features(message: String) -> JsResult<Vec<String>> {
     err(crate::station::relay_decode_host_features(message))
 }
 
+/// A Station's message to a host, read strictly with the fields `accept`
+/// turns on (`relay_decode_to_host_with`): `accept` is `{mailbox}` (a
+/// boolean: `true` on a connection whose host lists `host.senders`). Gives
+/// `{message, mailbox}`: `message` as `relayDecodeToHost` gives it,
+/// `mailbox` `{mailboxId, head}` beside a `heads` that announces one, else
+/// `null`.
+#[wasm_bindgen(js_name = relayDecodeToHostWith)]
+pub fn relay_decode_to_host_with(message: String, accept: JsValue) -> JsResult<JsValue> {
+    #[derive(Deserialize)]
+    struct A {
+        mailbox: bool,
+    }
+    only_fields(&accept, &["mailbox"], "accept {mailbox}")?;
+    let a: A = serde_wasm_bindgen::from_value(accept).map_err(|_| bad("accept {mailbox}"))?;
+    ok(crate::station::relay_decode_to_host_with(
+        message,
+        crate::types::RelayAccept { mailbox: a.mailbox },
+    ))
+}
+
+/// A host's mailbox call, read strictly
+/// (`relay_mailbox_decode_to_station`): `{type: "mailbox_put", requestId,
+/// objectJson, objectHash, body}` (`objectJson` the object's exact text as
+/// received; `body` `{kind: "atem_envelope" | "atem_result", accountId,
+/// genesisHash, sender: {hostId, hostTrustGen}, recipient, encKid, id,
+/// createdAt, expiresAt, signedAtHead: {seq, hash}, sealedHash}`), `{type:
+/// "mailbox_sync", requestId, mailboxId, after}` or `{type: "mailbox_done",
+/// requestId, mailboxId, position}`.
+#[wasm_bindgen(js_name = relayMailboxDecodeToStation)]
+pub fn relay_mailbox_decode_to_station(message: String) -> JsResult<JsValue> {
+    ok(crate::mailbox::relay_mailbox_decode_to_station(message))
+}
+
+/// A Station's mailbox message to a host, read strictly
+/// (`relay_mailbox_decode_to_host`): `{type: "mailbox_stored", requestId,
+/// id}`, `{type: "mailbox_put_refused", requestId, id, code: "quota" |
+/// "id_reused" | "expired" | "forbidden"}`, `{type: "mailbox_sync_result",
+/// requestId, mailboxId, after, head, through, objects: [{position,
+/// objectJson}]}`, `{type: "mailbox_done_result", requestId, mailboxId,
+/// position}`, `{type: "mailbox_sync_refused", code: "forbidden"}` or
+/// `{type: "mailbox_done_refused", code: "forbidden"}`.
+#[wasm_bindgen(js_name = relayMailboxDecodeToHost)]
+pub fn relay_mailbox_decode_to_host(message: String) -> JsResult<JsValue> {
+    ok(crate::mailbox::relay_mailbox_decode_to_host(message))
+}
+
+/// Whether the Station's answer text answers the host's mailbox call text
+/// (`relay_mailbox_answers`): `"answers"`, or the first echoed field that
+/// differs, `"request_id"`, `"id"`, `"mailbox_id"`, `"after"` or
+/// `"position"`. An answer of another call's kind, or a refusal, throws
+/// `wrong_message`.
+#[wasm_bindgen(js_name = relayMailboxAnswers)]
+pub fn relay_mailbox_answers(call: String, answer: String) -> JsResult<JsValue> {
+    ok(crate::mailbox::relay_mailbox_answers(call, answer))
+}
+
+/// A mailbox object's `object_hash`, lowercase hex
+/// (`mailbox_object_hash`).
+#[wasm_bindgen(js_name = mailboxObjectHash)]
+pub fn mailbox_object_hash(object_json: String) -> JsResult<String> {
+    err(crate::mailbox::mailbox_object_hash(object_json))
+}
+
 /// `membership_fetch{after}` (`relay_membership_fetch`).
 #[wasm_bindgen(js_name = relayMembershipFetch)]
 pub fn relay_membership_fetch(after: f64) -> JsResult<String> {
@@ -3409,7 +3472,7 @@ fn mail_keys_only(v: &JsValue, fields: &[&str], what: &str) -> JsResult<()> {
 
 /// `{hostId, hostTrustGen}`.
 #[cfg(all(feature = "software-keys", feature = "host"))]
-fn mail_host(v: JsValue, what: &str) -> JsResult<crate::host_mail::MailHostData> {
+fn mail_host(v: JsValue, what: &str) -> JsResult<crate::mailbox::MailHostData> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct H {
@@ -3419,7 +3482,7 @@ fn mail_host(v: JsValue, what: &str) -> JsResult<crate::host_mail::MailHostData>
     mail_keys_only(&v, &["hostId", "hostTrustGen"], what)?;
     let h: H = serde_wasm_bindgen::from_value(v)
         .map_err(|_| bad(&format!("{what} {{hostId, hostTrustGen}}")))?;
-    Ok(crate::host_mail::MailHostData {
+    Ok(crate::mailbox::MailHostData {
         host_id: h.host_id,
         host_trust_gen: ms(h.host_trust_gen)?,
     })

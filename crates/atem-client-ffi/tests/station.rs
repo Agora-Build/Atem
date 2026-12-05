@@ -1587,3 +1587,51 @@ fn host_features_builder_and_reader_agree_and_refuse_alike() {
         );
     }
 }
+
+/// `r9-vectors-host-route`'s `host_features` through the bindings: each
+/// valid case read to the names this build defines (a message case built
+/// again from its names to the same message), each invalid text refused
+/// with its code.
+#[test]
+fn host_features_vectors_through_the_bindings() {
+    let file = load("r9-vectors-host-route");
+    let cases = &file["host_features"];
+    for case in cases["valid"].as_array().unwrap() {
+        let label = s(&case["label"]);
+        let text = match case.get("message") {
+            Some(message) => {
+                let names = message["features"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(s)
+                    .collect();
+                let built = relay_host_features(names).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&built).unwrap(),
+                    *message,
+                    "{label}"
+                );
+                built
+            }
+            None => s(&case["text"]),
+        };
+        let want: Vec<String> = case["expect"]["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(s)
+            .collect();
+        assert_eq!(relay_decode_host_features(text).unwrap(), want, "{label}");
+    }
+    let invalid = cases["invalid"].as_array().unwrap();
+    assert!(invalid.len() >= 10);
+    for case in invalid {
+        assert_eq!(
+            code(relay_decode_host_features(s(&case["text"])).unwrap_err()),
+            s(&case["code"]),
+            "{}",
+            case["label"]
+        );
+    }
+}
