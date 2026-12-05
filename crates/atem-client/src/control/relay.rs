@@ -782,9 +782,10 @@ impl Heads {
 /// none: every reader is strict unless its host turned a field on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Accept {
-    /// `heads.mailbox` (host-work-v1 §11.5 rule 6): only a host whose
-    /// `welcome` lists `host.senders` reads it; the Station sends it to no
-    /// other host, and any other host refuses it.
+    /// `heads.mailbox` (host-work-v1 §11.5 rule 6): only a connection
+    /// whose host announced `host.senders` (`host_features`) reads it; the
+    /// Station sends it on no other connection, and any other reader
+    /// refuses it.
     pub mailbox: bool,
 }
 

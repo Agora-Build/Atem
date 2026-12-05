@@ -3741,6 +3741,26 @@ went out, the host waits for the verdict up to 10 s more and is routed
 on an `ok`. The verdict rules are unchanged: only after this link's
 proof, only the first one.
 
+**Host features** (agreed with Astation, #120 comment 7428460136,
+2026-12-05, on Atem's proposal in comment 7397689262; wire in host-work-v1
+§11.5, "The mailbox calls", rule 6). After a verdict its route counts for
+the link's latest proof (`host_route_ok`, in either order relative to
+`auth_required`), the host sends once, on that same socket,
+`{"type":"relay","op":"host_features","v":1,"features":["host.senders"]}`:
+on a relay link, a routed relay link and, through Astation's proxy, the
+local link (its verdict counting as on the local-link rules below). It is
+strict (exactly `type`, `op`, `v` and `features`; at most 8 distinct names
+of 1 to 64 bytes of `[a-z0-9._-]`; at most 1,024 bytes; unknown names
+ignored), unsigned and grants nothing: the verified proof is what
+authenticated the connection. A new proof, a refusal (`service_suspended`
+included), a suspension or a disconnect retires the announcement, and the
+host announces again after the next verdict that counts; it never sends
+one on a socket whose host identity changed. The Station's `mailbox` in
+`heads` follows the announcement, not the `welcome`; mailbox calls are
+still authorized against the current route and device list on their own
+claim, including at reply delivery. Debug hook only (`host.senders`)
+until activation: release builds send none.
+
 **The held link.** The verdict sustains the r9 carrier only. On
 `host_route_ok` (strictly parsed; its `host_id` this host's and its `head`
 the host's applied head or an ancestor; sent after this link's own proof)
@@ -4110,8 +4130,11 @@ never promoted into host authority.
   `ok` once service returns, another code, a proof gone unanswered) is
   still written.
 - **The verdict is informational on the host:** it changes nothing there
-  but a runtime.log line. `host_route_ok` is the Station's association for
-  the Station calls on that link (host-work-v1 §11.4): the link stays an
+  but a runtime.log line. With `host.senders` on, the verdict that
+  counts for the latest proof also sends the `host_features` announcement
+  on that socket (above), and a refusal or a fresh proof retires it.
+  `host_route_ok` is the Station's association for the Station calls on
+  that link (host-work-v1 §11.4): the link stays an
   Astation-authenticated local link, never routed (`host_route ok at head
   N through Astation's local link`). `host_route_refused` keeps the link,
   which is owner-present Astation's (`host_route refused through
@@ -5531,8 +5554,9 @@ below. Item 8's request stays open.
          manager's own log to say (no other wire value).
        - **One key no entry has set, per trust generation.** A new request
          gets the host's current key while no entry has set it (**Atem's
-         reading, for Astation's confirmation**: a stale `host_enc_key_get`
-         answer then names the key the host will promote), else the pending
+         reading, agreed with Astation, #120 comment 7430346822**: a stale
+         `host_enc_key_get` answer then names the key the host will
+         promote, and no second pending key is made), else the pending
          key, else a fresh one made pending; every answer echoes its own
          request's `id` (`re`) and `request_id`. The key is kept with no
          expiry until an entry sets it or its generation goes; never
@@ -5565,7 +5589,9 @@ below. Item 8's request stays open.
          committed list entry by entry, the stamp, the 24 h window on the
          delegated clock, its elapsed ceiling (24 h of the boot-time counter
          on the stamp's boot, a reboot ending it: Atem's follow-up to
-         Astation's review, #120 comment 7208696433) and what ends it
+         Astation's review, #120 comment 7208696433; the stamp as the
+         window's evidence and the ceiling agreed with Astation, #120
+         comment 7430346822) and what ends it
          early, retirement and the record
          of retired keys, the receiver's view following the committed list
          only, mail in flight and results back under `retire_previous`):
