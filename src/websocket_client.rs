@@ -690,6 +690,12 @@ pub struct AstationClient {
     /// connect then fails ([`ServiceSuspendedError`]); a local link keeps
     /// it for the App (`take_connect_suspension`).
     connect_suspension: Option<String>,
+    /// The debug hook's `host.senders` (`test_hooks::host_features`, read
+    /// for the runtime's links by `with_host_route` and
+    /// `with_local_host_route`; off in every release build): its links
+    /// announce `host_features` after each verified route proof, on the
+    /// same socket (#120 7428460136; `LinkRoute::announcement`).
+    announce_senders: bool,
 }
 
 /// A relay link's connect the Station refused with `service_suspended`
@@ -855,6 +861,7 @@ impl AstationClient {
             local_room: None,
             local_route: None,
             connect_suspension: None,
+            announce_senders: false,
         }
     }
 
@@ -865,6 +872,7 @@ impl AstationClient {
         handle: crate::session_protocol::r9::route::RouteHandle,
     ) -> Self {
         self.host_route = Some(handle);
+        self.announce_senders = crate::runtime::test_hooks::host_features().senders;
         self
     }
 
@@ -879,6 +887,7 @@ impl AstationClient {
     ) -> Self {
         self.host_route = Some(handle);
         self.local_room = Some(room.to_owned());
+        self.announce_senders = crate::runtime::test_hooks::host_features().senders;
         self
     }
 
@@ -887,7 +896,9 @@ impl AstationClient {
     /// reader at `read_at`, in order with Astation's messages: a challenge
     /// is answered from the link's route while Astation has authenticated
     /// the link (one proof at a time: the authentication's first at once, a
-    /// fresh one 30 s after the previous one's verdict), a verdict checked.
+    /// fresh one 30 s after the previous one's verdict), a verdict checked;
+    /// a verified proof's `ok` followed on the link by `host_features` with
+    /// the debug hook's `host.senders` (#120 7428460136).
     /// The verdict, when one counted.
     pub(crate) fn local_route_message(
         &mut self,
@@ -902,7 +913,14 @@ impl AstationClient {
             }
             return None;
         }
-        route.on_reply_at(text, read_at)
+        let verdict = route.on_reply_at(text, read_at);
+        // #120 7428460136: after a verified proof, on the same socket, in
+        // order with what the host sends next (Astation's proxy forwards it
+        // unchanged).
+        if let Some(features) = route.announcement(verdict.as_ref(), self.announce_senders) {
+            let _ = self.try_send_wire(features, false);
+        }
+        verdict
     }
 
     /// A `host_challenge` or a verdict the Station sent through Astation's
@@ -1294,6 +1312,14 @@ impl AstationClient {
         route
     }
 
+    /// Pretend the debug hook's `host.senders` is `on` for this client's
+    /// links (`with_host_route` and `with_local_host_route` read the hook,
+    /// which no unit test sets).
+    #[cfg(test)]
+    pub(crate) fn announce_senders_for_test(&mut self, on: bool) {
+        self.announce_senders = on;
+    }
+
     /// Pretend Astation began authenticating this local link again, as
     /// `answer_auth_required` takes its `auth_required`: its route answers
     /// nothing until Astation's reply (`upgrade_routed`, as the App's
@@ -1545,6 +1571,7 @@ impl AstationClient {
         });
 
         let route_tx = msg_tx.clone();
+        let announce_senders = self.announce_senders;
         let mut route_ignored = false;
         let mut unread_notices: u64 = 0;
         // The peer's close code, once the reader read its close frame.
@@ -1677,8 +1704,19 @@ impl AstationClient {
                                 }
                             }
                             // §R9.7b: the relay's reply to this link's proof,
-                            // checked here (never passed on raw).
-                            None if is_relay_message(&text) => match route.as_mut().map(|route| (route.on_reply(&text), atem_client::host_route::RelayReply::parse(text.as_bytes()).is_some())) {
+                            // checked here (never passed on raw). After a
+                            // verified proof, with the debug hook's
+                            // `host.senders`, `host_features` goes on this
+                            // socket's own queue before anything the App
+                            // sends once it hears of the verdict (#120
+                            // 7428460136).
+                            None if is_relay_message(&text) => match route.as_mut().map(|route| {
+                                let verdict = route.on_reply(&text);
+                                if let Some(features) = route.announcement(verdict.as_ref(), announce_senders) {
+                                    let _ = route_tx.send(OutboundMessage { message: AstationMessage::SessionWire(features), delivered: None });
+                                }
+                                (verdict, atem_client::host_route::RelayReply::parse(text.as_bytes()).is_some())
+                            }) {
                                 Some((Some(crate::session_protocol::r9::route::RouteResult::Routed { .. }), _)) => Some(AstationMessage::HostRouted),
                                 Some((Some(crate::session_protocol::r9::route::RouteResult::Refused(code)), _)) => Some(AstationMessage::HostRouteRefused(code)),
                                 Some((Some(crate::session_protocol::r9::route::RouteResult::Suspended(text)), _)) => Some(AstationMessage::HostRouteSuspended(text)),
@@ -3505,6 +3543,148 @@ mod tests {
         }
     }
 
+    /// A test relay that challenges for `room`, waits for Atem's proof,
+    /// answers it with `reply`, then keeps the socket 500 ms and returns
+    /// every `host_features` Atem sent after the proof (#120 7428460136).
+    async fn announcement_relay(
+        room: &'static str,
+        reply: String,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let challenge = atem_client::host_route::HostChallenge::new(room);
+            socket
+                .send(Message::Text(challenge.to_json().to_string()))
+                .await
+                .unwrap();
+            let mut announced = Vec::new();
+            let proved = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(Ok(frame)) = socket.next().await {
+                    if let Message::Text(text) = frame {
+                        if atem_client::host_features::is_host_features(&text) {
+                            announced.push(text);
+                        } else if text.contains("\"host_route\"") {
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            assert!(proved, "the proof went out");
+            assert!(announced.is_empty(), "nothing before the verdict");
+            let _ = socket.send(Message::Text(reply)).await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                while let Some(Ok(frame)) = socket.next().await {
+                    if let Message::Text(text) = frame
+                        && atem_client::host_features::is_host_features(&text)
+                    {
+                        announced.push(text);
+                    }
+                }
+            })
+            .await;
+            let _ = socket.close(None).await;
+            announced
+        });
+        (format!("http://{address}"), server)
+    }
+
+    /// The announcement follows the debug hook alone: the runtime's links
+    /// (`with_host_route`, `with_local_host_route`) take its `host.senders`,
+    /// which release builds compile out, so their links never announce;
+    /// any other client never does.
+    #[test]
+    fn links_announce_only_with_the_hooks_host_senders() {
+        use crate::session_protocol::r9::route;
+        let hook = crate::runtime::test_hooks::host_features().senders;
+        #[cfg(not(debug_assertions))]
+        assert!(!hook, "release builds: never");
+        let (_state, client) = isolated_client("hosta-0000000-1a2b3c4d");
+        assert!(!client.announce_senders);
+        assert_eq!(
+            client.with_host_route(route::new_handle()).announce_senders,
+            hook
+        );
+        let (_state, client) = isolated_client("hosta-0000000-1a2b3c4d");
+        let local = client.with_local_host_route(route::new_handle(), "mac-local");
+        assert_eq!(local.announce_senders, hook);
+    }
+
+    /// #120 7428460136 on the relay: with the debug hook's `host.senders`, a
+    /// relay identity link whose proof the relay verified (`host_route_ok`,
+    /// the link routed) sends `host_features` listing `host.senders` on that
+    /// socket, once; after a refusal or a `service_suspended` refusal
+    /// nothing; with the hook off nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_relay_link_announces_host_features_after_its_verified_proof() {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::r9::route;
+        use atem_client::host_features::HostFeatures;
+        use atem_client::host_route::{HostRouteRefusal, RelayReply};
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        let handle = route::new_handle();
+        route::set(&handle, route_ready(&log, "ws host"));
+        let ok = RelayReply::Ok {
+            host_id: "host-1".into(),
+            head: log.log.head(),
+        }
+        .to_json()
+        .to_string();
+        let (state, client) = isolated_client("hosta-0000000-1a2b3c4d");
+        let _profile = crate::test_profile::use_dir(state.path());
+        let mut client = client.with_host_route(handle);
+        client.announce_senders_for_test(true);
+        // Verified: routed, and announced once on that socket.
+        let (base, server) = announcement_relay("mac-room", ok.clone()).await;
+        client
+            .connect_relay_identity_without_pairing(&base, "mac-room")
+            .await
+            .unwrap();
+        assert!(client.routed());
+        let announced = server.await.unwrap();
+        assert_eq!(announced, vec![HostFeatures::senders().to_json()]);
+        assert!(
+            HostFeatures::parse(announced[0].as_bytes())
+                .unwrap()
+                .lists_senders()
+        );
+        // Refused, or suspended: nothing.
+        for reply in [
+            RelayReply::refused(&HostRouteRefusal::UnknownHost)
+                .to_json()
+                .to_string(),
+            RelayReply::suspended("service suspended: account disabled at Agora.Build")
+                .unwrap()
+                .to_json()
+                .to_string(),
+        ] {
+            let (base, server) = announcement_relay("mac-room", reply.clone()).await;
+            assert!(
+                client
+                    .connect_relay_identity_without_pairing(&base, "mac-room")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(server.await.unwrap(), Vec::<String>::new(), "{reply}");
+        }
+        // The hook off: routed, nothing announced.
+        client.announce_senders_for_test(false);
+        let (base, server) = announcement_relay("mac-room", ok).await;
+        client
+            .connect_relay_identity_without_pairing(&base, "mac-room")
+            .await
+            .unwrap();
+        assert!(client.routed());
+        assert_eq!(server.await.unwrap(), Vec::<String>::new());
+    }
+
     /// §R9.7b: a relay identity link answers the relay's `host_challenge` as
     /// it arrives, before (and without) any Astation authentication, with a
     /// proof the shared verifier accepts; with no device list, or on a link
@@ -3971,6 +4151,92 @@ mod tests {
         assert!(!client.local_route_retired());
         play_app(&mut client, &server).await;
         assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    /// #120 7428460136 through Astation's `:8080` proxy: with the debug
+    /// hook's `host.senders`, each verified proof's `ok` the local route
+    /// counts is followed on the link by `host_features` listing
+    /// `host.senders` (a fresh proof's on the same socket too); a duplicate
+    /// `ok`, a refusal and a `service_suspended` refusal send nothing, and
+    /// nothing goes with the hook off.
+    #[test]
+    fn a_local_link_announces_host_features_after_each_verified_proof() {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::r9::route::{self, RouteResult};
+        use atem_client::host_features::{HostFeatures, is_host_features};
+        use atem_client::host_route::{HostChallenge, HostRouteRefusal, RelayReply};
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        let handle = route::new_handle();
+        route::set(&handle, route_ready(&log, "ws host"));
+        let state = tempfile::tempdir().unwrap();
+        let _profile = crate::test_profile::use_dir(state.path());
+        let mut client = local_client(state.path());
+        client.local_route_for_test(handle, "mac-local");
+        client.announce_senders_for_test(true);
+        let mut sent = client.capture_sent_for_test();
+        let challenge = || HostChallenge::new("mac-local").to_json().to_string();
+        let ok = RelayReply::Ok {
+            host_id: "host-1".into(),
+            head: log.log.head(),
+        }
+        .to_json()
+        .to_string();
+        let refused = RelayReply::refused(&HostRouteRefusal::StaleLog)
+            .to_json()
+            .to_string();
+        let suspended = RelayReply::suspended("service suspended: account disabled at Agora.Build")
+            .unwrap()
+            .to_json()
+            .to_string();
+        let announced = vec![HostFeatures::senders().to_json()];
+        let t0 = std::time::Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // A proof, its `ok`: announced, after the proof.
+        assert_eq!(client.local_route_message(&challenge(), at(0)), None);
+        let proof = sent.texts();
+        assert_eq!(proof.len(), 1);
+        assert!(!is_host_features(&proof[0]), "the proof");
+        assert!(matches!(
+            client.local_route_message(&ok, at(1_000)),
+            Some(RouteResult::Routed { .. })
+        ));
+        assert_eq!(sent.texts(), announced);
+        // A duplicate `ok`: not counted, nothing sent.
+        assert_eq!(client.local_route_message(&ok, at(2_000)), None);
+        assert!(sent.texts().is_empty());
+        // A fresh proof refused, then one suspended: nothing.
+        assert_eq!(client.local_route_message(&challenge(), at(31_000)), None);
+        assert_eq!(sent.texts().len(), 1, "a fresh proof");
+        assert_eq!(
+            client.local_route_message(&refused, at(32_000)),
+            Some(RouteResult::Refused("stale_log".into()))
+        );
+        assert!(sent.texts().is_empty(), "refused");
+        assert_eq!(client.local_route_message(&challenge(), at(62_000)), None);
+        assert_eq!(sent.texts().len(), 1, "a fresh proof");
+        assert!(matches!(
+            client.local_route_message(&suspended, at(63_000)),
+            Some(RouteResult::Suspended(_))
+        ));
+        assert!(sent.texts().is_empty(), "suspended");
+        // A fresh proof's `ok` on the same socket: announced again.
+        assert_eq!(client.local_route_message(&challenge(), at(93_000)), None);
+        assert_eq!(sent.texts().len(), 1, "a fresh proof");
+        assert!(matches!(
+            client.local_route_message(&ok, at(94_000)),
+            Some(RouteResult::Routed { .. })
+        ));
+        assert_eq!(sent.texts(), announced, "again");
+        // The hook off: the `ok` counts, nothing is announced.
+        client.announce_senders_for_test(false);
+        assert_eq!(client.local_route_message(&challenge(), at(124_000)), None);
+        assert_eq!(sent.texts().len(), 1, "a fresh proof");
+        assert!(matches!(
+            client.local_route_message(&ok, at(125_000)),
+            Some(RouteResult::Routed { .. })
+        ));
+        assert!(sent.texts().is_empty(), "hook off");
     }
 
     /// The local route's times are its link reader's (#215's review L2): a

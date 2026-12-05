@@ -67,6 +67,13 @@
 //! informational: a runtime.log line; an `ok` naming another head than the
 //! latest proof's is an earlier proof's, ignored (a refusal names none, so
 //! a late one still counts).
+//!
+//! On either carrier, each `ok` that counts for the link's latest proof is
+//! followed on the same socket, with the debug hook's `host.senders`, by
+//! `host_features` listing `host.senders` ([`LinkRoute::announcement`];
+//! agreed with Astation, #120 7428460136): the Station takes it only on a
+//! connection whose latest proof verified, and a new proof, a refusal, a
+//! suspension or a disconnect retires it there.
 use super::HostKey;
 use atem_client::encoding::Hash32;
 use atem_client::host_route::{
@@ -955,6 +962,22 @@ impl LinkRoute {
             self.proof_line(format!("host_route ok at head {}", head.seq));
         }
         Some(RouteResult::Routed { host_id, head })
+    }
+
+    /// What the host sends on this link's socket right after `verdict`, its
+    /// latest proof's as [`LinkRoute::on_reply_at`] counted it (agreed with
+    /// Astation, #120 7428460136): with `senders` on (the debug hook's
+    /// `host.senders`), after a verified proof's `ok` ([`RouteResult::Routed`],
+    /// counted once per proof, so a fresh proof's `ok` on the same socket
+    /// sends it again), `host_features` listing `host.senders`, which the
+    /// Station takes only on a connection whose latest proof verified.
+    /// Nothing after a refusal, a suspension or a reply the route didn't
+    /// count (a duplicate, an earlier proof's), nothing on a socket where
+    /// this host's identity changed ([`LinkRoute::retired`]), and nothing
+    /// with `senders` off (every release build).
+    pub fn announcement(&self, verdict: Option<&RouteResult>, senders: bool) -> Option<String> {
+        (senders && !self.retired() && matches!(verdict, Some(RouteResult::Routed { .. })))
+            .then(|| atem_client::host_features::HostFeatures::senders().to_json())
     }
 
     /// The verdict for the link's latest proof came at `now`.
@@ -2735,6 +2758,119 @@ mod tests {
         assert_eq!(
             UNANSWERED_AFTER,
             Duration::from_millis(crate::runtime::delegated::sync::SYNC_TIMEOUT_MS)
+        );
+    }
+
+    /// #120 7428460136: `host_features` listing `host.senders` follows each
+    /// `ok` the route counts for its latest proof, with the hook's
+    /// `host.senders` on, on relay and local links alike: once per proof (a
+    /// fresh proof's `ok` on the same socket again), never for a duplicate,
+    /// an earlier proof's `ok`, a refusal or a suspension, never on a
+    /// retired socket, and never with the hook off.
+    #[test]
+    fn host_features_follow_each_verified_proof_only() {
+        use atem_client::host_features::HostFeatures;
+        let mut log = TestLog::genesis("acct-1", &secret("route astation"));
+        log.add_host("host-1", 1, &secret("route host"));
+        let head = log.log.head();
+        let t0 = Instant::now();
+        let at = |ms| after(t0, ms);
+        let announced = Some(HostFeatures::senders().to_json());
+        let parsed = HostFeatures::parse(announced.as_deref().unwrap().as_bytes()).unwrap();
+        assert!(parsed.lists_senders(), "the wire form the Station reads");
+        let refused = RelayReply::refused(&HostRouteRefusal::StaleLog)
+            .to_json()
+            .to_string();
+
+        // A relay link: its proof's `ok`, once.
+        let mut relay = LinkRoute::new(ready(&log), ROOM, "atem-x");
+        assert_eq!(relay.announcement(None, true), None, "no verdict");
+        assert!(relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        let verdict = relay.on_reply_at(&ok("host-1", head), at(1_000));
+        assert!(matches!(verdict, Some(RouteResult::Routed { .. })));
+        assert_eq!(relay.announcement(verdict.as_ref(), true), announced);
+        assert_eq!(
+            relay.announcement(verdict.as_ref(), false),
+            None,
+            "hook off"
+        );
+        let duplicate = relay.on_reply_at(&ok("host-1", head), at(2_000));
+        assert_eq!(duplicate, None);
+        assert_eq!(
+            relay.announcement(duplicate.as_ref(), true),
+            None,
+            "a duplicate"
+        );
+        relay.retire();
+        assert_eq!(relay.announcement(verdict.as_ref(), true), None, "retired");
+
+        // A relay link whose proof was refused (Astation authenticated it,
+        // so the relay left it open): nothing; its fresh proof's `ok`: sent.
+        let mut relay = LinkRoute::new(ready(&log), ROOM, "atem-x");
+        assert!(relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        relay.authenticated_flag().store(true, Ordering::SeqCst);
+        let verdict = relay.on_reply_at(&refused, at(1_000));
+        assert_eq!(verdict, Some(RouteResult::Refused("stale_log".into())));
+        assert_eq!(relay.announcement(verdict.as_ref(), true), None, "refused");
+        assert!(
+            relay
+                .answer_at(&challenge_for(ROOM).1, at(31_000))
+                .is_some()
+        );
+        let verdict = relay.on_reply_at(&ok("host-1", head), at(32_000));
+        assert_eq!(
+            relay.announcement(verdict.as_ref(), true),
+            announced,
+            "a fresh proof"
+        );
+
+        // A local link: an `ok`, a fresh proof suspended, another fresh
+        // proof's `ok` on the same socket, and an earlier proof's late `ok`.
+        let handle = ready(&log);
+        let mut local = LinkRoute::local(handle.clone(), ROOM, "atem-x");
+        local.authenticated();
+        assert!(local.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        let verdict = local.on_reply_at(&ok("host-1", head), at(1_000));
+        assert_eq!(local.announcement(verdict.as_ref(), true), announced);
+        assert!(
+            local
+                .answer_at(&challenge_for(ROOM).1, at(31_000))
+                .is_some()
+        );
+        let verdict = local.on_reply_at(&suspended(), at(32_000));
+        assert_eq!(verdict, Some(RouteResult::Suspended(TEXT.into())));
+        assert_eq!(
+            local.announcement(verdict.as_ref(), true),
+            None,
+            "suspended"
+        );
+        assert!(
+            local
+                .answer_at(&challenge_for(ROOM).1, at(62_000))
+                .is_some()
+        );
+        // The list moves on before the next fresh proof.
+        local.check_unanswered_at(at(97_000));
+        log.add_native("dev-phone", &["control", "view"]);
+        set(&handle, ready_with(&log, "route host"));
+        let second = log.log.head();
+        assert!(
+            local
+                .answer_at(&challenge_for(ROOM).1, at(127_000))
+                .is_some()
+        );
+        let late = local.on_reply_at(&ok("host-1", head), at(128_000));
+        assert_eq!(late, None);
+        assert_eq!(
+            local.announcement(late.as_ref(), true),
+            None,
+            "an earlier proof's"
+        );
+        let verdict = local.on_reply_at(&ok("host-1", second), at(129_000));
+        assert_eq!(
+            local.announcement(verdict.as_ref(), true),
+            announced,
+            "the same socket again"
         );
     }
 }
