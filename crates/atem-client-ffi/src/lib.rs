@@ -34,6 +34,11 @@
 //!   ledger with its reports to the Portal, and a replacement feed's
 //!   snapshot checked for consistency (never completeness) with what a
 //!   restored Station retained, production exports for Station builders;
+//! - [`mailbox`]: host senders' mailbox calls (host-work-v1 §11.5): the
+//!   strict readers of a host's calls and of its Station's answers, their
+//!   correlation and an object's `object_hash`, for Astation's `:8080`
+//!   proxy and Station builders (a mailbox-aware `heads` is
+//!   [`station::relay_decode_to_host_with`]'s);
 //! - `host_mail` (feature `host`; planned, host role only): envelopes and
 //!   results between hosts, sealed and judged by the receiver's checks;
 //! - [`member_report`]: a member's signed verifier report (session-v1 R9.2,
@@ -80,6 +85,7 @@ pub mod host_mail;
 pub mod host_work;
 pub mod kit;
 pub mod log;
+pub mod mailbox;
 pub mod member_report;
 pub mod provider;
 pub mod publish;

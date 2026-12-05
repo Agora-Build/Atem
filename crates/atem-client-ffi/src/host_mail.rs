@@ -2,8 +2,8 @@
 //! `designs/protocol/atem-host-work-v1.md` §11.5): the `atem-envelope` a host
 //! sender seals to the receiving host (a request, a cancel or a complete) and
 //! the `atem-result` the host that ran the work sends back (a status, a
-//! refusal or a result). **Planned:** no host advertises `host.senders`, and
-//! nothing sends these yet.
+//! refusal or a result). **Planned:** no release build announces
+//! `host.senders` yet (debug hook only), and no release build sends these.
 //!
 //! Host role only (feature `host`, never in an app build, like `sign_seen`):
 //! sealing signs with a host's `host_key`, opening uses its host encryption
@@ -54,15 +54,8 @@ use atem_client::{Error, SignedObject};
 use crate::encoding::safe_int;
 use crate::error::{AtemError, Result};
 use crate::log::{MembershipLog, object_json};
+use crate::mailbox::MailHostData;
 use crate::types::{LogHead, PublicKeyData};
-
-record! {
-    /// A host at a trust generation (a body's `sender` or `recipient`).
-    pub struct MailHostData {
-        pub host_id: String,
-        pub host_trust_gen: u64,
-    }
-}
 
 record! {
     /// An envelope's or a result's body before the seal names its
@@ -206,15 +199,6 @@ impl MailHostData {
             host_id: self.host_id.clone(),
             host_trust_gen: safe_int(self.host_trust_gen, "host_trust_gen")?,
         })
-    }
-}
-
-impl From<HostRef> for MailHostData {
-    fn from(host: HostRef) -> Self {
-        MailHostData {
-            host_id: host.host_id,
-            host_trust_gen: host.host_trust_gen,
-        }
     }
 }
 

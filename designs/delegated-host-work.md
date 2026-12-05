@@ -180,10 +180,12 @@ section opens with what of it is built; in short:
   shared vectors (host-work-v1 §11.5).
 
 Two real hosts run it end to end against a fake Station (`tests/host_senders_binary.rs`); VII.B, "Covered by Atem's
-tests (fake Station)", maps the joint tests onto Atem's. **Not built:** a Station's side of the mailbox and the native
-app's part (Astation's, the five device-list actions signed only behind the signing gate, still closed), and Astation's
-side of the host encryption key in the ceremony (the host's side is built in every build, II.4.1); a later answer on its
-channel for a carried record left `pending` (II.3.1); the directory (II.6). Astation agreed the wire on 2026-11-16 (#120
+tests (fake Station)", maps the joint tests onto Atem's. The host's side of the host encryption key in the ceremony is
+built in every build (II.4.1). Astation's side is built: the Station's mailbox, running on station-dev
+(Astation #309, #311 and #312), and the native app's part the physical run in VII.B used (the key in the ceremony,
+Astation #310; the five device-list actions signed only behind the signing gate, open on station-dev for an enumerated
+test account); its production activation is pending. **Not built:** a later answer on its channel for a carried record
+left `pending` (II.3.1); the directory (II.6). Astation agreed the wire on 2026-11-16 (#120
 comment 6903887341), the receiving host's mailbox readings on 2026-11-17 (#120 comment 6938206284) and the rest of
 Atem's host-sender readings on 2026-11-20 (#120 comment 7028723996), each marked where it is written; project narrowing
 is judged per entry, as Astation asked, by the owner's decision of 2026-11-22. What is still open is listed in
@@ -202,8 +204,9 @@ paragraph that says nothing here is built, the owner's amendments of 2026-11-15 
 decision, 2026-11-15"), and Atem's proposed refinements and tests of the same day, agreed with Astation 2026-11-16 (marked
 "Proposed refinement (2026-11-15, Atem's proposal, agreed with Astation 2026-11-16)", "Atem's proposal, agreed with Astation 2026-11-16" or "Proposed tests for the proposals (2026-11-15, agreed with Astation 2026-11-16)"), and
 what is built of Part II: the paragraph "Part II built on Atem's side" above, the marks that open each Part II section
-and V.2's steps 3 and 9 (each starting "Built" or "Not built"), V.1's note on `host.senders`, and VII.B's "Covered by
-Atem's tests (fake Station)", which says what Atem's tests show of each joint test and changes none; and VII.B's tests
+and V.2's steps 3 and 9 (each starting "Built" or "Not built"), V.1's note on `host.senders`, and VII.B's "Shown on two
+physical hosts" and "Covered by Atem's tests (fake Station)", which say what the physical run of 2026-12-05 and Atem's
+tests show of each joint test and change none; and VII.B's tests
 37m and 37n, marked "Added on Astation's request (2026-11-17, #120 comment 6938206284)". The diagram is
 `delegated-host-work-flows.html` (frozen `flows.html`, SHA-256
 `587a4c74ca9c2645dd3a2c79908813da573451479c0a0a846896fd3ff909cf6a`), changed only in the phone's login in figures 1
@@ -1798,7 +1801,8 @@ results with its `host_channel_key` (§11.5).
 **Built:** `project_set` and `project_remove` in the shared core's verifier and `check_change` (step 3); behind the
 debug-only hook, the receiving host's use of them: a project's ops in admission and the start check, and a project
 entry's effects on unstarted tasks, judged per entry on the device list as of that entry (owner decision 2026-11-22,
-Astation's integration requirement; host-work-v1 §11.6). **Not built:** signing them, which is Astation's, behind the signing gate, still closed.
+Astation's integration requirement; host-work-v1 §11.6). Signing them is Astation's: built, behind the signing gate,
+open only for an enumerated test account on station-dev (the physical run in VII.B signed its project there).
 
 **Owner decision 2026-11-07 (choice 6); needs agreement.** A project is a device-list entry signed by a native
 manager, so grants share the device list's signing, carriage, durable head, deferred entries, fences and freeze rules
@@ -2063,9 +2067,11 @@ committed list holds (host-work-v1 §11.5, "The routine rotation of a host's key
 8); `check_change_advisories` reports `previous_key_window` before a second rotation within 24 h of the first. **Built
 in every build:** the host's side of the key in the ceremony (the amendment below; "Built on the host"): the key made
 and its id recorded before the reveal, kept with the pin as the key file's current key; from then on the routine
-rotation applies unchanged. **Not built:** Astation's side of the ceremony; signing the entry is Astation's, behind the
-signing gate, and until its ceremony signs it a key gets its entry through `host_enc_key_get` or `host_enc_key_new` and
-a manager's own fresh confirmation.
+rotation applies unchanged. Astation's side of the ceremony is built (Astation #310, merged; its release goes with
+Atem's). Signing the entry is Astation's, behind the signing gate: with the gate open the ceremony appends it
+right after the `add_host`; else a key gets its entry through `host_enc_key_get` or `host_enc_key_new` and a manager's
+own fresh confirmation, as on the physical run in VII.B (both hosts verified with their lists ending at the `add_host`,
+then their keys confirmed by the owner).
 
 **No host key can receive HPKE today** (session-v1 R9.2, R9.3, R9.6; account-trust §2 lists only the native
 devices' keys):
@@ -2264,9 +2270,9 @@ with the sealed part beside it.
 **Built:** the mailbox wire in the shared core (its readers and builders, `object_hash`, `heads`' mailbox head) and a
 reference mailbox, a model of the Station's side, with shared vectors (host-work-v1 §11.5, "The mailbox calls");
 behind the debug-only hook, both hosts' sides over the host's Station link (the relay, a routed link or Astation's
-`:8080`): the receiving host's sync, dones, resets and back-pressure, and the sending host's puts and resends. **Not
-built:** a Station's side,
-which is Astation's (Atem's tests use a fake Station); and the sender's outbox showing a reset's delivery uncertainty
+`:8080`): the receiving host's sync, dones, resets and back-pressure, and the sending host's puts and resends. A
+Station's side is Astation's, running on station-dev (Astation #309, #311 and #312; Atem's tests use a fake Station).
+**Not built:** the sender's outbox showing a reset's delivery uncertainty
 ("Reset" below): the sending host gets no signal of a reset of another host's mailbox, and its 10-minute resend is
 what repairs one (host-work-v1 §11.5, "On the sending host").
 
@@ -3295,10 +3301,12 @@ Nothing is merged or deployed before step 1.
    host-sender revoke and readmit, the mailbox and `host.senders` (Part II), then a joint check (VII.B). **Built on
    Atem's side, behind the debug-only hook (2026-11-17):** both hosts' sides of every item, run end to end by two real
    hosts against a fake Station (the status block, "Part II built on Atem's side"; VII.B, "Covered by Atem's tests").
-   **Not built:** Astation's side (the Station's mailbox, the signing of the five actions behind the gate, the native
-   app's parts), and Astation's side of the host encryption key in the ceremony (the host's side is built, in every
-   build); Atem's report of a host sender's revoke as applied is built too (2026-11-23). The joint check (VII.B)
-   follows VII.A's.
+   The host's side of the host encryption key in the ceremony is built in every build, and Atem's report of a host
+   sender's revoke as applied too (2026-11-23). Astation's side is built: the Station's mailbox, running on
+   station-dev (Astation #309, #311 and #312), the native app's parts with the key in the ceremony (Astation #310),
+   and the signing of the five actions behind the gate (open on station-dev for an enumerated test account). The
+   joint check (VII.B) follows VII.A's: its physical run passed on 2026-12-05 (VII.B), what else it owes is open as
+   VII.B says, and activation in production is pending.
 10. **Disabled-account enforcement:** Auth/Portal and Astation define III.5 jointly; it is built only once that design
     is agreed, then checked (VII.D). **Changed after Astation's review:** first Astation builds the service-owner
     lookup and the ownership lifecycle and migrates existing rooms (VII.E, tests 46 and 47); only then does
@@ -3589,9 +3597,10 @@ Nothing is merged or deployed before step 1.
      cursor) reads the mailbox from 0, with nothing applied twice; a late page of a retired call is drained; another
      link's `mailbox_sync` or `mailbox_done` is refused `forbidden`; a `quota` refusal never counts as stored.
 
-37h. **`heads.mailbox` only toward `host.senders` hosts.** The Station adds `mailbox` to the `heads` of a host whose
-     `welcome` lists `host.senders`, and never to a host without it, such as a step-4 debug host of the Part I joint
-     check (VII.A), whose gate keeps opening as before.
+37h. **`heads.mailbox` only toward `host.senders` hosts.** The Station adds `mailbox` to the `heads` of a connection
+     whose host announced `host.senders` with `host_features` after its verified proof (agreed 2026-12-05, #120
+     7428460136; host-work-v1 §11.5 rule 6), and never to one without it, such as a step-4 debug host of the Part I
+     joint check (VII.A), whose gate keeps opening as before.
 
 37i. **Canonical identity and the re-charge.** The same object put again serialized differently (other key order or
      whitespace) is answered `mailbox_stored` and charged nothing while the first copy is stored; once that copy is
@@ -3622,80 +3631,162 @@ with its agreement to the receiving host's mailbox readings (host-work-v1 §11.5
      new `mailbox_id`, or a head below the host's furthest read), never masked by taking the larger head; the host
      reads the mailbox from 0, marks done only what it reads there, and nothing runs twice.
 
-**Covered by Atem's tests (fake Station)** (2026-11-17; the tests above are unchanged). What Atem's binaries already
-show of each test, behind the debug-only hook, against a fake Station speaking only the shared builders:
-`tests/host_mail_binary.rs` (one real receiving host, the sending host played by the test) and
-`tests/host_senders_binary.rs` (two real hosts, their fake Stations joined as one), named `mail::` and `senders::`
-below; where no binary covers a test, the unit tests or shared vectors that do. "Joint" is what only the check with a
-real Station and Astation can show.
+**Shown on two physical hosts (2026-12-05, [#120 comment
+7433924199](https://github.com/Agora-Build/Atem/issues/120#issuecomment-7433924199)).** Truck (macOS arm64) → Genie
+(Linux x86_64) → Truck on station-dev (running Astation #312, which sends a host its mailbox only after its
+`host_features`, #120 comment 7430811531), native Astation #310 at `351d4a6`, both hosts on the Part II candidate
+`15b2a180` (draft PR #224: this host side with #176, merged since), scripted agents, the device list at `seq` 7 and project
+`atem-p2-dev`.
+Message `5930cce8-bacb-4a46-8b76-a80df3a0a676`, task `195cdfce-447e-55eb-acee-d75fbdb20c53`, result
+`a3e760b0-8c04-5a42-9111-d6a88abe7499`; Truck's session `ses-ogfbaczxjsfm`, Genie's `ses-qwsh7m4ehsv6`. It shows, with
+a real Station and Astation, the round trip every test above builds on:
+- **a host sender's request run on the other host**: Truck submitted once; Genie dispatched it once to its `p2-genie`
+  route's session, whose agent replied;
+- **the reply delivered once, as data, to the originating session**: the framed reply reached Truck once, its
+  persisted return destination the sending session and its process generation;
+- **the explicit completion**, from the originating agent: Genie's task `completed` (`explicit correlated result
+  published`), Truck's row `delivered` and `complete accepted`, both hosts naming the same task and result;
+- **the key in the ceremony, on both platforms**: each host verified with native Astation #310, its `verifyReveal`
+  carrying the signed `host_enc_key` Astation checks before the safety code; each list ended at the `add_host`
+  (Truck's pinned at `seq` 2, [#120 comment
+  7433753843](https://github.com/Agora-Build/Atem/issues/120#issuecomment-7433753843)), a manager then read each key
+  with `host_enc_key_get` and the owner confirmed both ([#120 comment
+  7433877486](https://github.com/Agora-Build/Atem/issues/120#issuecomment-7433877486)), and each host opened the mail
+  sealed to the key it had revealed.
+
+Atem's tests of the same path (named as below):
+`senders::a_message_to_another_host_runs_there_and_its_reply_comes_back`,
+`senders::a_complete_while_the_other_hosts_turn_runs_goes_once_it_ends`,
+`mail::a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back`,
+`mail::a_reply_goes_back_to_its_host_sender_once_stored` and `mail::a_reply_from_another_host_is_delivered_and_shown`.
+Of the tests above, the run shows 37h's first half and the live part of 37a and 37b named there (below); every other
+one stays open as its entry says.
+
+**Covered by Atem's tests (fake Station)** (2026-11-17, evidence linked per test 2026-12-05; the tests above are
+unchanged). What Atem's binaries show of each test, behind the debug-only hook, against a fake Station speaking only
+the shared builders: `tests/host_mail_binary.rs` (one real receiving host, the sending host played by the test),
+`tests/host_senders_binary.rs` (two real hosts, their fake Stations joined as one), `tests/host_features_binary.rs`
+(the announcement, on each kind of link) and `tests/service_suspended_binary.rs`, named `mail::`, `senders::`,
+`features::` and `suspended::` below; where no binary covers a test, the unit tests or shared vectors that do. Each
+named test passes on this branch. **Open** says what is still missing: mostly what only the joint check with a real
+Station and Astation can show ("joint").
 
 - **22.** `mail::a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts`,
   `mail::a_senders_undecided_cancel_holds_only_its_own_tasks_across_a_restart` (another sender's task runs meanwhile)
   and `senders::a_kill_of_the_receiving_host_after_admission_applies_once`: the receiving host down while its mail
-  waits. Not shown: the sending host offline while its task runs (both hosts stay up). Joint: the real Station keeping
-  mail for a host away up to 24 h, and a result reaching a sending host that comes back.
+  waits. **Open:** the sending host offline while its task runs (both hosts stay up in every test); joint: the real
+  Station keeping mail for a host away up to 24 h, and a result reaching a sending host that comes back.
 - **23.** `mail::reads_its_mailbox_to_the_head_on_relay_local_and_routed_links` (a forged copy refused, one sealed to
   another host's key refused); a re-signed, a redirected and an older-generation copy in the host-envelope vectors;
   `mail::a_waiting_object_is_kept_not_done_and_decided_once_the_device_list_advances` (a newer generation waits, then
-  opens once). Joint: the copies made against a real Station and device list.
+  opens once). **Open (joint):** the copies made against a real Station and device list.
 - **24.** The seals and `sealed_hash` in the host-envelope vectors; the fake Station keeps bodies and ciphertext only.
-  Joint: what the real Station's store and logs hold.
+  **Open (joint):** what the real Station's store and logs hold.
 - **25.** `mail::a_narrowing_and_its_restore_read_together_fail_the_queued_task` (per entry: a restore read in the
   same catch-up revives nothing); host_effects_tests.rs (`a_narrowing_fails_unstarted_tasks_and_keeps_awaiting_ones`,
   `a_narrowing_then_a_restore_in_one_catch_up_fails_the_task` and the per-entry tests after it: a removal and a re-set,
   a widening, a task admitted after the entries, the start check held until the effects are written, a live attempt, a
-  narrowing and a revoke in both orders, a crash between the entries and their effects). Joint: Astation signing the
-  project entries.
+  narrowing and a revoke in both orders, a crash between the entries and their effects). **Open (joint):** Astation
+  signing the project entries.
 - **26.** No binary; host_effects_tests.rs (`a_remove_host_cancels_unstarted_tasks`,
   `a_replay_leaves_tasks_admitted_after_a_readmit_or_a_re_add`) and the membership vectors (`P9_remove_host_b`,
-  `P10_readd_host_b`, `P11_set_again`, `P9_reverify_a`). Joint: a real removal and re-add, and `atem unpair`, then
-  `atem pair` (the 2026-11-15 amendment's reading of re-verification).
+  `P10_readd_host_b`, `P11_set_again`, `P9_reverify_a`). **Open (joint):** a real removal and re-add, and `atem
+  unpair`, then `atem pair` (the 2026-11-15 amendment's reading of re-verification).
 - **27.** `senders::a_revoked_sender_is_refused_and_its_unstarted_tasks_cancelled` (queued cancelled, the running turn
   goes on, a later envelope refused); the task waiting `accepted`, `interrupt_running` and a later native record in
-  host_effects_tests.rs. Joint: Astation signing the revoke and the record, and a native takeover.
-- **28.** `mail::a_withheld_revoke_carried_by_a_native_cancels_and_refuses`. Joint: a real native device carrying the
-  entry while the real Station withholds it.
+  host_effects_tests.rs; `mail::a_host_sender_revoke_reaches_the_station_as_an_entry_result` (the revoke's effects
+  written, then reported to the Station as applied). **Open (joint):** Astation signing the revoke and the record, and
+  a native takeover.
+- **28.** `mail::a_withheld_revoke_carried_by_a_native_cancels_and_refuses`. **Open (joint):** a real native device
+  carrying the entry while the real Station withholds it.
 - **29.** `mail::a_request_signed_before_a_readmit_is_refused` (work signed after the readmit admitted);
   host_effects_tests.rs's `a_readmit_and_a_new_key_change_nothing`; the verifiers' refusals in the membership vectors.
-  Joint: Astation's and the Station's verifiers refusing them too.
+  **Open (joint):** Astation's and the Station's verifiers refusing them too.
 - **30.** `mail::a_request_signed_before_a_readmit_is_refused` (a replay refused at opening and at admission); a wrong
-  hash and a head beyond B's in the host-envelope vectors. Joint: replays through the real Station.
+  hash and a head beyond B's in the host-envelope vectors. **Open (joint):** replays through the real Station.
 - **31.** `mail::a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts`,
   `mail::a_kill_between_commit_and_done_sends_the_owed_done_once_after_restart`,
   `mail::a_kill_after_admission_applies_nothing_twice`,
-  `mail::a_waiting_object_is_kept_not_done_and_decided_once_the_device_list_advances` (no gate held) and
+  `mail::a_waiting_object_is_kept_not_done_and_decided_once_the_device_list_advances` (no gate held),
+  `mail::the_gates_mailbox_part_waits_for_the_head_and_the_inbox` and
   `mail::an_object_over_the_pending_limits_is_marked_done` (the 65th dropped undecided and marked done, II.4.2's agreed
   refinement, where the test still says "refused"); bad body times in the host-envelope vectors; another link's sync
-  or done refused in the reference mailbox's vectors only. Joint: the real Station refusing another link.
-- **32.** No binary; host_effects_tests.rs (`a_readmit_and_a_new_key_change_nothing`), and each key change alone in
-  the host-envelope vectors (a re-verification, a rotation with and without `retire_previous`, a removal, a readmit).
-  Joint: a real `atem unpair`, then `atem pair`, and a key rotation (a new key on request is built behind the hook:
-  `host_enc_key_new`, host-work-v1 §11.5).
+  or done refused in the reference mailbox's vectors only. **Open (joint):** the real Station refusing another link.
+- **32.** No binary for the revoke across key changes; host_effects_tests.rs (`a_readmit_and_a_new_key_change_nothing`),
+  and each key change alone in the host-envelope vectors (a re-verification, a rotation with and without
+  `retire_previous`, a removal, a readmit). The rotation itself between two real hosts:
+  `senders::a_routine_rotation_still_opens_mail_in_flight_to_the_old_key`,
+  `senders::a_retire_previous_rotation_refuses_mail_in_flight_to_the_old_key` and
+  `senders::a_kill_after_the_list_commit_keeps_the_stamps_window` (`host_enc_key_new`, host-work-v1 §11.5). **Open
+  (joint):** a real `atem unpair`, then `atem pair`, and a rotation signed by Astation, on a revoked sender.
 - **33.** `mail::a_reply_from_a_host_revoked_meanwhile_is_kept_as_data`; a result from a host the row didn't go to in
   the host-envelope vectors; results_tests.rs for an ungranted host, one that moved in the list and a route without
-  results. Not shown in a test: a result after its return grant ended. Joint: results through the real Station.
-- **34.** No binary; the host-envelope vectors (`attachments_not_allowed`), and no sending path builds one. Joint:
-  none beyond the vectors.
+  results. **Open:** a result after its return grant ended (no test); joint: results through the real Station.
+- **34.** No binary; the host-envelope vectors (`attachments_not_allowed`), and no sending path builds one. **Open
+  (joint):** none beyond the vectors.
 - **35.** `mail::a_resend_is_admitted_once_and_a_bad_time_is_reported`,
-  `senders::a_lost_stored_on_either_side_is_put_again_and_applied_once`. Joint: the real Station losing a stored
-  object.
-- **36.** Atem's verifier knows the five actions (the membership vectors). Joint only: Astation's signing gate, and an
-  old verifier stopping in a test account.
+  `senders::a_lost_stored_on_either_side_is_put_again_and_applied_once`. **Open (joint):** the real Station losing a
+  stored object.
+- **36.** Atem's verifier knows the five actions (the membership vectors). **Open (joint only):** Astation's signing
+  gate, and an old verifier stopping in a test account.
 - **37.** `mail::per_workflow_bounds_a_host_senders_messages`, `senders::per_workflow_bounds_a_chain_across_hosts`;
   the mailbox quotas only on the fake Station (`mail::the_fake_mailbox_follows_the_put_rules`,
-  `mail::the_fake_mailbox_charges_the_wire_bytes_and_limits_the_account`). Joint: the real Station's quotas.
-- **37a to 37l.** 37a and 37b, the host's side: `tests/astation_op_binary.rs`'s
-  `pair_verify_keeps_the_encryption_key_it_revealed` (entries ending at the key entry and at the `add_host`, the key
-  kept either way), runtime/ops_tests.rs and membership/pairing_tests.rs (anything else after the `add_host` refused);
-  joint: Astation's ceremony, its append and the signing gate. 37c:
-  `senders::a_launch_on_message_starts_an_agent_on_the_other_host` and host_launch_tests.rs (no launch without every
-  condition). 37d: send_plan_tests.rs and admit_tests.rs (no binary sends a `project:` fan-out). 37e, 37i to 37k: the
-  shared core's vectors and the reference mailbox's scenarios. 37f:
-  `mail::an_object_over_the_pending_limits_is_marked_done`. 37g: `mail::`'s reset, lost-done and late-page tests. 37h:
-  `mail::without_host_senders_heads_mailbox_is_refused_and_no_mailbox_table_is_made`. 37l: send_plan_tests.rs and the
-  shared core. Joint for each: the real Station and Astation's app.
+  `mail::the_fake_mailbox_charges_the_wire_bytes_and_limits_the_account`). **Open (joint):** the real Station's quotas.
+- **37a, 37b.** The host's side (#176): `astation_op::pair_verify_keeps_the_encryption_key_it_revealed` (a full
+  `atem pair verify`, entries ending at the key entry and at the `add_host`, the key kept either way),
+  `astation_op::a_key_whose_id_cant_be_recorded_is_never_revealed` and
+  `astation_op::a_certificate_for_another_account_than_verify_keys_named_is_refused` (`tests/astation_op_binary.rs`,
+  named `astation_op::`); runtime/ops_tests.rs (`the_reveal_carries_a_new_encryption_key_recorded_before_it`,
+  `a_verified_host_keeps_the_key_it_revealed_with_or_without_its_entry`,
+  `a_key_entry_for_another_key_fails_the_verification`), membership/pairing_tests.rs
+  (`the_list_may_end_at_the_ceremonys_own_host_enc_key`, `a_list_ending_anywhere_else_is_refused`: anything else
+  after the `add_host` fails the verification), host_enc_tests.rs (`the_kept_key_is_the_one_handed_out_later`:
+  `host_enc_key_get` hands out the ceremony's key with the reveal's `enc_sig`) and host_enc_rotation_tests.rs
+  (`the_ceremonys_key_is_handed_out_unset_and_accepted_once_an_entry_sets_it`: a fresh `host_enc_key_new` gets that
+  same key, no second pending key, accepted only once an entry sets it). Live, by the physical run above: the ceremony
+  on macOS arm64 and Linux x86_64 with native Astation #310. As Astation reported it (#120 7429256372, 7433877486), each
+  host's list ended at its `add_host` and its key entry was then signed from `host_enc_key_get` after the owner's
+  confirmation. Atem saw on Genie one current key (`atem status`'s `Host key:`) and the request opened and run.
+  **Open (joint):** 37a with the signing gate open (the ceremony appending the key entry at the next `seq`, an envelope
+  sealed to it with no second confirmation) after `atem unpair`, then `atem pair`; 37b's failed append, retried or
+  taken by another entry.
+- **37c.** `senders::a_message_to_another_host_runs_there_and_its_reply_comes_back` (an `atem:<B>` selector from A
+  reaches B's agent, no directory), `senders::a_launch_on_message_starts_an_agent_on_the_other_host` and
+  host_launch_tests.rs (no launch without every condition); the selector matched against the host's own `host_id` in
+  `mail::a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back`. **Open (joint):** the real Station and
+  Astation's app.
+- **37d.** send_plan_tests.rs and admit_tests.rs (no binary sends a `project:` fan-out). **Open (joint):** the real
+  Station and Astation's app.
+- **37e, 37i to 37k.** The shared core's vectors and the reference mailbox's scenarios. **Open (joint):** the real
+  Station and Astation's app.
+- **37f.** `mail::an_object_over_the_pending_limits_is_marked_done`. **Open (joint):** the real Station and Astation's
+  app.
+- **37g.** `mail::a_reset_with_a_new_mailbox_id_rereads_from_0_and_marks_done_only_what_it_reads`,
+  `mail::a_reset_under_the_same_mailbox_id_rereads_from_0_and_marks_done_only_what_it_reads` and
+  `mail::lost_done_results_send_the_done_again_and_a_late_page_is_drained`; another link's calls in the reference
+  mailbox's vectors. **Open (joint):** the real Station and Astation's app.
+- **37h.** The announcement after a verified proof, on each link:
+  `features::on_the_relay_the_host_announces_host_senders_after_its_verified_proof`,
+  `features::on_a_routed_relay_link_the_host_announces_host_senders_after_its_verified_proof` and
+  `features::through_astations_local_proxy_the_host_announces_host_senders_after_its_verified_proof`; retired, and no
+  mailbox in `heads`, by a fresh proof, a refusal or a suspension:
+  `features::a_fresh_proof_on_the_same_connection_retires_the_announcement_until_announced_again`,
+  `features::a_refused_proof_gets_no_announcement_and_no_mailbox_head`,
+  `features::a_suspended_proof_gets_no_announcement_until_a_fresh_proof_verifies` and
+  `suspended::on_the_local_link_a_suspension_keeps_the_link` (no `mailbox_sync` while suspended); the fake Station's
+  own rule in `features::the_fake_station_takes_host_features_only_after_a_verified_proof`; a host without
+  `host.senders` (a step-4 debug host, and every release build):
+  `mail::without_host_senders_heads_mailbox_is_refused_and_no_mailbox_table_is_made`,
+  `mail::with_the_hook_off_the_host_reads_no_mailbox` and
+  `features::with_the_hook_off_the_host_never_announces_host_senders`. The first half with a real Station, by the
+  physical run above: Genie read its mailbox from station-dev's `heads` (Atem's check, [#120 comment
+  7433976977](https://github.com/Agora-Build/Atem/issues/120#issuecomment-7433976977)). **Open (joint):** the real
+  Station leaving the mailbox out toward a connection that didn't announce it.
+- **37l.** send_plan_tests.rs and the shared core. **Open (joint):** the real Station and Astation's app.
 - **37m, 37n.** The host's side only: mailbox_tests.rs's `a_page_beyond_the_announced_head_is_no_reset`, and
-  `mail::`'s reset tests (a new `mailbox_id`, the same one gone back). Joint only: the Station's replicas.
+  `mail::a_reset_with_a_new_mailbox_id_rereads_from_0_and_marks_done_only_what_it_reads` and
+  `mail::a_reset_under_the_same_mailbox_id_rereads_from_0_and_marks_done_only_what_it_reads`. **Open (joint only):**
+  the Station's replicas.
 
 ### VII.C Framing and vectors
 

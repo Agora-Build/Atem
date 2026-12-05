@@ -746,7 +746,8 @@ impl Heads {
     }
 
     /// Reads received bytes, strictly, with the fields `accept` turns on: a
-    /// host that lists `host.senders` reads the optional `mailbox` with
+    /// host that announced `host.senders` on the connection
+    /// (`host_features`) reads the optional `mailbox` with
     /// `Accept { mailbox: true }`; with `Accept::default()` this is
     /// [`Heads::decode`].
     pub fn decode_with(bytes: &[u8], accept: Accept) -> Result<HeadsWithMailbox> {
@@ -782,9 +783,10 @@ impl Heads {
 /// none: every reader is strict unless its host turned a field on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Accept {
-    /// `heads.mailbox` (host-work-v1 §11.5 rule 6): only a host whose
-    /// `welcome` lists `host.senders` reads it; the Station sends it to no
-    /// other host, and any other host refuses it.
+    /// `heads.mailbox` (host-work-v1 §11.5 rule 6): only a connection
+    /// whose host announced `host.senders` (`host_features`) reads it; the
+    /// Station sends it on no other connection, and any other reader
+    /// refuses it.
     pub mailbox: bool,
 }
 
@@ -833,7 +835,8 @@ pub struct HeadsWithMailbox {
 
 impl HeadsWithMailbox {
     /// The wire message: [`Heads::to_json`]'s, with `mailbox` when there is
-    /// one (a Station writes it only for a host that lists `host.senders`).
+    /// one (a Station writes it only on a connection whose host announced
+    /// `host.senders`).
     /// Checked as the reader checks it, within the 256 KiB bound every relay
     /// message but the mailbox calls keeps.
     pub fn to_json(&self) -> Result<Value> {
@@ -2608,8 +2611,9 @@ mod tests {
     #[test]
     fn heads_carry_the_mailbox_head_only_to_a_reader_that_accepts_it() {
         // host-work-v1 §11.5 rule 6: the Station adds `mailbox:{mailbox_id,
-        // head}` only for a host that lists `host.senders`, and only a reader
-        // asked to accept it reads it; it is optional there.
+        // head}` only on a connection whose host announced `host.senders`,
+        // and only a reader asked to accept it reads it; it is optional
+        // there.
         let accept = Accept { mailbox: true };
         let mailbox = MailboxHead {
             mailbox_id: FEED_2.into(),

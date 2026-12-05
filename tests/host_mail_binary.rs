@@ -7,7 +7,11 @@
 //! agent hosting on (the host-work store, where the mailbox commits, opens
 //! only then); the fake Astation as the relay with Astation in the room,
 //! as Astation's local link, or as the relay routing the link on its host
-//! route proof (§R9.7b). The sending host is the test's
+//! route proof (§R9.7b); the fake Station requires the host's route proof
+//! on each link (the relay's at connect, its verdict the Station's, or the
+//! Station's own through Astation's local proxy) and serves the host's
+//! mailbox only on a link that announced `host.senders` after it
+//! (`host_features`, #120 7428460136). The sending host is the test's
 //! (tests/support/sender.rs): it seals with the shared core and puts
 //! through the fake Station. The host's state is read from the debug state
 //! dump, its store (`runtime/host-work.sqlite`) and `atem status`; its
@@ -126,11 +130,12 @@ struct Rig {
 impl Rig {
     /// A verified host whose pinned list is the Mac, this host, the sending
     /// host and another host, agent hosting on, the runtime running `hook`.
-    /// The fake Station holds the same list and reads the host as one whose
-    /// welcome lists `host.senders` when the hook turns it on. Admission
-    /// waits (`<pty faults>/hold_admission`), and so does the judging of
-    /// kept results (`hold_results`): these tests see the mailbox's own
-    /// rows, and admit by hand ([`Rig::admit_all`]).
+    /// The fake Station holds the same list and requires the host's route
+    /// proof on each link ([`Rig::prove`]): with `host.senders` the host
+    /// announces it after its proof, and the Station's `heads` carry its
+    /// mailbox. Admission waits (`<pty faults>/hold_admission`), and so
+    /// does the judging of kept results (`hold_results`): these tests see
+    /// the mailbox's own rows, and admit by hand ([`Rig::admit_all`]).
     fn start(via: Via, hook: Hook) -> Rig {
         Rig::build(via, hook, None)
     }
@@ -257,22 +262,18 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
             private(&faults.join("hold_admission"), "");
             private(&faults.join("hold_results"), "");
         }
-        let head = log.log.head();
-        let head = json!({"seq": head.seq, "hash": head.hash.to_hex()});
+        // On the relay its challenge at connect is the Station's: the fake
+        // Station verifies the proof and answers the verdict.
         let (astation, relay_events) = match via {
             Via::Local => (FakeAstation::start(), None),
             Via::Relay => {
-                let (relay, events) = FakeAstation::start_relay(|_| Reply::AstationFirst {
-                    ok: None,
-                    reply_first: false,
-                });
+                let (relay, events) =
+                    FakeAstation::start_relay(|_| Reply::Station { astation: true });
                 (relay, Some(events))
             }
             Via::Routed => {
-                let (relay, events) = FakeAstation::start_relay(move |_| Reply::Ok {
-                    host_id: HOST.into(),
-                    head: head.clone(),
-                });
+                let (relay, events) =
+                    FakeAstation::start_relay(|_| Reply::Station { astation: false });
                 (relay, Some(events))
             }
         };
@@ -284,7 +285,6 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
         // Its heads only when a test says.
         let mut station = FakeStation::new(&astation, &relay_url, &log, HOST, 1);
         station.silence_heads(true);
-        station.host_lists_senders(hook == Hook::Senders);
         let clock = HostClock::start(sandbox.dir.path(), "host-clock");
         let mut rig = Rig {
             sandbox,
@@ -303,7 +303,30 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
         };
         rig.runtime = Some(rig.spawn());
         rig.link.set(rig.next_link(0));
+        // The proof the Station requires on each link, of the link's kind:
+        // the relay's room is the paired Astation's id.
+        let atem_id = support::station::atem_id(&rig.sandbox.config());
+        match via {
+            Via::Local => rig.station().require_proof(ASTATION, &atem_id),
+            Via::Relay | Via::Routed => rig.station().require_relay_proof(ASTATION, &atem_id),
+        }
+        rig.prove();
         rig
+    }
+
+    /// The Station serves the host's link until the host proved itself
+    /// there and, with `host.senders`, announced it (`host_features`, #120
+    /// 7428460136). With the hook off a local link answers no challenge
+    /// (its Station calls need the hook): nothing to wait for.
+    fn prove(&self) {
+        if self.via == Via::Local && self.hook == Hook::Off {
+            return;
+        }
+        support::station::serve_until_verified(
+            &self.station,
+            self.link(),
+            self.hook == Hook::Senders,
+        );
     }
 
     /// `atem runtime` with the rig's hooks, its output appended to
@@ -404,11 +427,12 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
         private(&self.faults().join(name), "");
     }
 
-    /// A runtime again (after it died), on a new link.
+    /// A runtime again (after it died), on a new link, proved there.
     fn start_again(&mut self) {
         self.runtime = Some(self.spawn());
         let link = self.next_link(self.link.get());
         self.link.set(link);
+        self.prove();
     }
 
     fn link(&self) -> u64 {
@@ -1964,6 +1988,7 @@ fn an_identity_change_on_the_live_link_sends_no_done_under_the_new_identity() {
     let new_link = rig.next_link(old_link);
     rig.link.set(new_link);
     rig.station().reassociate(2, new_link);
+    rig.prove();
     let new = rig.station().mailbox_id();
     assert_ne!(new, old, "the new trust generation's mailbox");
     let to = rig.receiver(2);
@@ -1993,11 +2018,12 @@ fn an_identity_change_on_the_live_link_sends_no_done_under_the_new_identity() {
 
 // ── The hook off ──
 
-/// Hook off = main: with `host.delegated` alone (no `host.senders`), a
-/// `heads` naming a mailbox (a Station that sends it to every host) is one
-/// the link's reader refuses, unread; no mailbox is synced or marked done,
-/// no mailbox state is kept, and the store gets no mailbox table and the
-/// pairing no host encryption key.
+/// Hook off = main: with `host.delegated` alone (no `host.senders`), the
+/// host announces nothing after its proof, and a `heads` naming a mailbox
+/// anyway (a Station that sends it to every host) is one the link's reader
+/// refuses, unread; no mailbox is synced or marked done, no mailbox state
+/// is kept, and the store gets no mailbox table and the pairing no host
+/// encryption key.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2007,8 +2033,13 @@ fn without_host_senders_heads_mailbox_is_refused_and_no_mailbox_table_is_made() 
     let rig = Rig::start(Via::Relay, Hook::Delegated);
     let to = Receiver::other(HOST, 1, "the host's key, never made");
     rig.put(&rig.sender.request(&to, rig.log.log.head(), "A"));
-    rig.station().host_lists_senders(true);
-    rig.announce();
+    assert!(rig.station().host_features().is_empty(), "no announcement");
+    assert!(!rig.station().announced(rig.link()));
+    {
+        let mut station = rig.station();
+        station.serve(rig.link());
+        station.heads_naming_the_mailbox();
+    }
     rig.within("the heads refused", || {
         rig.dump()["station"]["unread"].as_u64() >= Some(1)
     });
@@ -2039,19 +2070,23 @@ fn mailbox_tables(rig: &Rig) -> i64 {
 }
 
 /// Hook off = main (and every release build, which runs this with the
-/// hook's variable set: compiled out): a `heads` naming the host's mailbox
-/// is read and dropped as main drops it, and nothing of the mailbox
-/// happens: no Station call, no mailbox table in the host-work store, no
-/// host encryption key. Observed through the transport and the files only
-/// (no debug state dump): a `push_ack` sent after the `heads` was read
-/// (its runtime.log line), so they were too.
+/// hook's variable set: compiled out): the host announces nothing after its
+/// proof, a `heads` naming its mailbox anyway (a Station that sends it to
+/// every host) is read and dropped as main drops it, and nothing of the
+/// mailbox happens: no Station call, no mailbox table in the host-work
+/// store, no host encryption key. Observed through the transport and the
+/// files only (no debug state dump): a `push_ack` sent after the `heads`
+/// was read (its runtime.log line), so they were too.
 #[test]
 fn with_the_hook_off_the_host_reads_no_mailbox() {
     let rig = Rig::start(Via::Relay, Hook::Off);
     let to = Receiver::other(HOST, 1, "the host's key, never made");
     rig.put(&rig.sender.request(&to, rig.log.log.head(), "A"));
-    rig.station().host_lists_senders(true);
-    rig.announce();
+    {
+        let mut station = rig.station();
+        station.serve(rig.link());
+        station.heads_naming_the_mailbox();
+    }
     rig.astation.send(
         rig.link(),
         json!({"type": "relay", "op": "push_ack", "acks": []}).to_string(),
@@ -2073,6 +2108,7 @@ fn with_the_hook_off_the_host_reads_no_mailbox() {
     });
     assert!(rig.station().serve(rig.link()).is_empty());
     assert!(rig.station().sent().is_empty(), "no Station call");
+    assert!(rig.station().host_features().is_empty(), "no announcement");
     assert_eq!(mailbox_tables(&rig), 0);
     assert!(!rig.sandbox.config().join("pairing/host_enc_key").exists());
     assert_eq!(rig.station().mailbox_positions(), [1], "nothing done");

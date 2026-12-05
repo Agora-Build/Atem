@@ -6,7 +6,10 @@
 //! agent on its route and Astation's local link to a fake Station of its
 //! own; the two fake Stations are one Station (the same origin and
 //! account), what one host puts for the other moved between them
-//! ([`Courier`]). Both Stations are online ([`Pump`]). The hosts' clocks
+//! ([`Courier`]). Both Stations are online ([`Pump`]) and require each
+//! host's route proof through Astation's local proxy: a host announces
+//! `host.senders` after it (`host_features`, #120 7428460136), and only
+//! then do its Station's `heads` carry its mailbox. The hosts' clocks
 //! are the real ones, moved only where a test says (its 35 s retries).
 #![cfg(target_os = "linux")]
 mod support;
@@ -17,7 +20,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use support::astation::{Event, FakeAstation, write_verified_pairing};
+use support::astation::{ASTATION, Event, FakeAstation, write_verified_pairing};
 use support::delegated::{HostRig, WAIT, private};
 use support::host_clock::HostClock;
 use support::r9::write_pin;
@@ -183,8 +186,7 @@ results = true
         private(&config.join("runtime.toml"), &toml);
         std::fs::create_dir_all(sandbox.dir.path().join("faults")).unwrap();
         let astation = FakeAstation::start();
-        let mut station = FakeStation::new(&astation, NO_RELAY, log, id, 1);
-        station.host_lists_senders(hook == Hook::On);
+        let station = FakeStation::new(&astation, NO_RELAY, log, id, 1);
         let clock = HostClock::start(sandbox.dir.path(), "host-clock");
         let mut host = Host {
             id,
@@ -199,8 +201,22 @@ results = true
         };
         host.runtime = Some(host.spawn());
         host.link = host.next_link(0);
+        // The Station's challenge through Astation's local proxy on each
+        // link, for this host's relay room and `atem_id`.
+        let atem_id = support::station::atem_id(&host.sandbox.config());
+        host.station().require_proof(ASTATION, &atem_id);
         host.pump = Some(Pump::every(host.station.clone(), Duration::from_millis(10)));
+        host.prove();
         host
+    }
+
+    /// With the hook on: the host proved itself on its link and announced
+    /// `host.senders` there (its Station serves it, [`Pump`]). With it off
+    /// the host answers no local challenge (nothing to wait for).
+    fn prove(&self) {
+        if self.hook == Hook::On {
+            support::station::serve_until_verified(&self.station, self.link, true);
+        }
     }
 
     /// `atem runtime` with the hook as the host has it, its output in
@@ -456,10 +472,11 @@ results = true
         self.sandbox.track();
     }
 
-    /// A runtime again, on a new link.
+    /// A runtime again, on a new link, proved there.
     fn start_again(&mut self) {
         self.runtime = Some(self.spawn());
         self.link = self.next_link(self.link);
+        self.prove();
     }
 }
 

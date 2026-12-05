@@ -10,8 +10,11 @@ that no release build turns on: planning from the device list, sealing and
 the puts (section 7), admission and launch on message on the receiving host
 (section 5), the results back and `message status`, `cancel` and `complete`
 across hosts (section 10), run end to end by two real hosts in the tests.
-**Not implemented:** a Station's side of the mailbox (Astation's), the
-directory in the vault, and anything of it in a release build.
+A Station's side of the mailbox is Astation's, running on station-dev
+(Astation #309, #311, #312), where two physical hosts ran a request and its
+reply (#120 comment 7433924199); its production activation is pending.
+**Not implemented:** the directory in the vault, and anything of it in a
+release build.
 Security is at user authentication and authorization (section 6): a principal
 allowed to reach an agent acts through it with the local user's permissions,
 `atem message send` included, so a route that lists `local` takes work from

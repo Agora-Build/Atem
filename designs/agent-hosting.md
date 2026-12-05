@@ -856,14 +856,22 @@ VII.B, after VII.A): agents on two dev hosts of the same account sending
 each other work through the Station mailbox (the design's Part II;
 host-work-v1 §11.5). Each host is set up as above, plus:
 
+(CI builds ready-made, NON-PRODUCTION debug artifacts for Genie and Truck
+from one commit: `scripts/dev-host/README.md`, `scripts/package-dev-host.sh`,
+`.github/workflows/dev-host.yml`.)
+
 1. **The hook** in each host's `env.sh`:
    `ATEM_TEST_HOST_FEATURES=host.delegated,host.senders` (add `host.alerts`
    for the alerts' checks; `host.senders` without `host.delegated` is
    ignored). The runtime's start line then ends `host.senders on`, and its
-   `welcome` lists `host.senders` while hosting is on. At its start a
-   pinned host that holds no host encryption key for its trust generation
-   makes one (`pairing/host_enc_key`, its id recorded in
-   `pairing/host_enc_generated`). Run `atem runtime check` with the same
+   `welcome` lists `host.senders` while hosting is on; after each verified
+   route proof the host also announces it to the Station on that connection
+   (`host_features`, host-work-v1 §11.5 rule 6). Its host encryption key
+   (`pairing/host_enc_key`, its id recorded in
+   `pairing/host_enc_generated`) is the one it revealed in the
+   verification ceremony and kept with the pin, in every build; at its
+   start a pinned host that holds none for its trust generation makes
+   one. Run `atem runtime check` with the same
    variable in its environment (source `env.sh` first): without it a debug
    build reads `runtime.toml` as a release build does, and a route that
    names a host-sender principal doesn't load.
@@ -899,10 +907,11 @@ host-work-v1 §11.5). Each host is set up as above, plus:
 3. **The device list** (Astation signs these, behind its signing gate for
    an enumerated test account; Atem signs none):
    - each host's `host_enc_key` entry: signed in the verification ceremony
-     right after its `add_host` (host-work-v1 §11.5) once Astation's
-     ceremony does, or a native manager reads the key with
-     `host_enc_key_get` over its channel and signs the entry with a fresh
-     confirmation;
+     right after its `add_host` (host-work-v1 §11.5; Astation #310) while
+     the signing gate is open, or a native manager reads the key with
+     `host_enc_key_get` over its channel (the ceremony's key, with the same
+     `enc_sig`) and signs the entry with a fresh confirmation, as on the
+     physical Truck → Genie → Truck run (#120 comment 7433924199);
    - a `project_set` listing both hosts with `message`, `notify` and
      `prompt`, and `launch` for launch on message.
 
@@ -911,7 +920,9 @@ host-work-v1 §11.5). Each host is set up as above, plus:
    a `project:` fan-out skipped, and why), and sends only while its list
    shows it a current host at its trust generation, not revoked.
 4. **The Station.** Both hosts use the same one. It adds `mailbox` to the
-   `heads` of a host whose `welcome` lists `host.senders`, stores what one
+   `heads` of a connection whose host announced `host.senders`
+   (`host_features`, after a verified route proof on that socket; retired
+   by a new proof, a refusal, a suspension or a disconnect), stores what one
    host puts for another, and serves each host its own mailbox
    (host-work-v1 §11.5, "The mailbox calls"). Until it announces a host's
    mailbox, that host puts nothing and reads nothing, and host senders'
