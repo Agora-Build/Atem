@@ -199,6 +199,10 @@ fn event_info(event: Event) -> ClientEvent {
             observed: snake(&format!("{observed:?}")),
             json: canonical_lossy(&change.to_json()),
         },
+        Event::HostSendersStatus(status) => ClientEvent::HostSendersStatus {
+            re: status.re,
+            state: status.state.as_str().into(),
+        },
         Event::Error(e) => error_event(&e, false),
         Event::Fenced(e) => error_event(&e, true),
     }
@@ -849,6 +853,11 @@ impl ClientConnection {
     /// this attachment wants confirmed.
     pub fn host_policy_get(&self, desired: bool, now_ms: u64) -> Result<Outgoing> {
         self.request(|a| a.host_policy_get(desired, now_ms))
+    }
+
+    /// Query after an authenticated welcome advertises `host.senders.status`.
+    pub fn host_senders_status(&self, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.host_senders_status(now_ms))
     }
 
     /// Whether relay only (the wanted value) is confirmed on this

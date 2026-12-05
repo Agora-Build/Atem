@@ -436,6 +436,7 @@ impl AwaitWelcome {
             control_records: HashMap::new(),
             host_enc_key: HashSet::new(),
             host_enc_key_new: HashMap::new(),
+            host_senders_status: None,
             host_policy: HostPolicyTracker::new(&welcome, false),
             channel: self.channel,
             authorization_deadline: now_ms + lifetime,
@@ -547,6 +548,7 @@ pub enum Event {
         change: Box<HostPolicyChanged>,
         observed: Observed,
     },
+    HostSendersStatus(crate::session::host_senders_status::Status),
     /// A session `error` (r9 fields included). With no `re` and code
     /// `unauthorized` or `account_frozen` it is a fence: the attachment is
     /// over and the channel closed (reconnect to learn more).
@@ -570,6 +572,7 @@ pub struct Attached {
     /// `host_enc_key_new` requests awaiting their answers: the request's
     /// `id` and its `request_id`.
     host_enc_key_new: HashMap<String, String>,
+    host_senders_status: Option<String>,
     channel: Channel,
     welcome: Welcome,
     host_head: HostHead,
@@ -715,6 +718,9 @@ impl Attached {
         }
         if message["type"] == "session" && data["op"] == "host_enc_key_new" {
             return self.send_host_enc_key_new_message(message, now_ms);
+        }
+        if message["type"] == "session" && data["op"] == crate::session::host_senders_status::REQUEST {
+            return self.send_host_senders_status_message(message, now_ms);
         }
         if message["type"] == "session"
             && matches!(
@@ -959,6 +965,37 @@ impl Attached {
     /// after a durable result of this channel confirmed the wanted value.
     pub fn host_policy(&self) -> &HostPolicyTracker {
         &self.host_policy
+    }
+
+    /// Ask the current host for its effective host-sender state. Repeating
+    /// a lost query replaces the outstanding ID on this attachment.
+    pub fn host_senders_status(
+        &mut self,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let id = new_id();
+        let frame = self.send_host_senders_status_message(
+            &crate::session::host_senders_status::request(&id),
+            now_ms,
+        )?;
+        Ok((id, frame))
+    }
+
+    fn send_host_senders_status_message(
+        &mut self,
+        message: &Value,
+        now_ms: u64,
+    ) -> Result<Vec<u8>, ConnectError> {
+        use crate::session::host_senders_status::{FEATURE, request_id};
+        if self.welcome.client_kind != ClientKind::Native
+            || !self.welcome.features.iter().any(|f| f == FEATURE)
+        {
+            return Err(ConnectError::Request("host senders status unavailable"));
+        }
+        let id = request_id(message).map_err(ConnectError::Request)?;
+        let frame = self.seal(message, now_ms)?;
+        self.host_senders_status = Some(id.to_owned());
+        Ok(frame)
     }
 
     /// `host_policy_set` (a native member with `manage`): `request_id` is
@@ -1216,6 +1253,14 @@ impl Attached {
                 let observed = self.host_policy.observe_change(&change);
                 return Ok(vec![Event::HostPolicyChanged { change, observed }]);
             }
+            Incoming::HostSendersStatus(result) => {
+                // An answer to a superseded query is possible on an open link.
+                if self.host_senders_status.as_deref() != Some(result.re.as_str()) {
+                    return Ok(Vec::new());
+                }
+                self.host_senders_status = None;
+                return Ok(vec![Event::HostSendersStatus(result)]);
+            }
             Incoming::HostWorkResult(response) => {
                 let bound = response.attachment_gen == self.welcome.attachment_gen
                     && response.channel_id == self.channel_id()
@@ -1283,6 +1328,9 @@ impl Attached {
                     self.control_records.remove(re);
                     self.host_enc_key.remove(re);
                     self.host_enc_key_new.remove(re);
+                    if self.host_senders_status.as_ref() == Some(re) {
+                        self.host_senders_status = None;
+                    }
                 }
                 // r8's machines see r8's errors (a lease request's refusal).
                 if let Ok(Envelope::Session(msg)) = wire::decode(&plain) {

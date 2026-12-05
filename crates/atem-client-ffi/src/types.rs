@@ -1264,6 +1264,8 @@ data_enum! {
             observed: String,
             json: String,
         },
+        /// The effective host-sender state: disabled, paused, or enabled.
+        HostSendersStatus { re: String, state: String },
         /// A session error.
         Error { code: String, re: Option<String>, detail: Option<String>, json: String },
         /// The attachment is over (`unauthorized`/`account_frozen` without

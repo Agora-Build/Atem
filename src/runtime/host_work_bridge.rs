@@ -599,9 +599,7 @@ impl HostBridge {
         // An invalid file turns hosting off only while it lasts: launches
         // not started wait, requests are `busy` and queued local tasks wait
         // as `paused` (`work_pass`); nothing is fenced.
-        // Checked with the runtime's own host features (a route's
-        // host-sender principals load only with `host.senders`).
-        let config = match Config::load_for(&self.work.dir, self.features) {
+        let config = match Config::load(&self.work.dir) {
             Ok(config) => {
                 if self.work.config_problem.take().is_some() {
                     eprintln!(
@@ -656,8 +654,7 @@ impl HostBridge {
                     // numbers; review N2).
                     self.work.admit_failures.clear();
                     self.work.result_failures.clear();
-                    // Read once it opened (with the hook only: off, nothing
-                    // reads it, as on main).
+                    // Load retained control state before admitting services.
                     self.work.kept = (!prepared).then_some(KeptControls::Unreadable);
                     if self.features.delegated {
                         self.read_kept();
@@ -677,10 +674,6 @@ impl HostBridge {
             self.projects
                 .session(&p.scope_key(), Some(p.project.clone()));
         }
-        // `host.delegated`, `host.alerts` and `host.senders` as the
-        // debug-only hook turned them on when the runtime started (step 4,
-        // Decision 10): listed with the other host-work features, so only
-        // with hosting on.
         self.r9
             .set_delegated_features(self.features.delegated, self.features.alerts);
         self.r9.set_senders_feature(self.features.senders);
@@ -1768,17 +1761,16 @@ impl HostBridge {
                 let (guard, check, delegated) = match delegated {
                     Some((launch, guard, check)) => (guard, Some(check), Some(launch)),
                     None => {
-                        let (flag, approved, dir, deadline, features) = (
+                        let (flag, approved, dir, deadline) = (
                             permit.clone(),
                             p.clone(),
                             self.work.dir.clone(),
                             *expires_at,
-                            self.features,
                         );
                         let guard: super::super::adopt::SpawnGuard = Arc::new(move || {
                             flag.load(Ordering::SeqCst)
                                 && host_now().wall_ms < deadline
-                                && Config::load_for(&dir, features).is_ok_and(|c| {
+                                && Config::load(&dir).is_ok_and(|c| {
                                     c.enabled && c.profile(&approved.id) == Some(&approved)
                                 })
                                 && crate::memory::project::project_key_for(&approved.cwd)

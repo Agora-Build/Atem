@@ -23,11 +23,6 @@ pub const RELAY_MESSAGE_BYTES: usize = 256 * 1024;
 /// or, with the debug hook's `host.senders` on, 512 KiB for a mailbox
 /// message (host-work-v1 §11.5 rule 9), told by its top-level `type` and
 /// `op` (a scan that builds no tree). With the hook off, as on main.
-pub fn relay_bound(text: &str) -> usize {
-    relay_bound_with(text, crate::runtime::test_hooks::host_features().senders)
-}
-
-/// [`relay_bound`] with `host.senders` on or off.
 pub fn relay_bound_with(text: &str, senders: bool) -> usize {
     use atem_client::host_mail::mailbox::{MAX_MAILBOX_MESSAGE_BYTES, is_mailbox_op};
     if senders && crate::session_protocol::r9::peek::relay_op(text, is_mailbox_op) {
@@ -152,7 +147,8 @@ impl App {
             return;
         };
         if hosted.relay.len() < RELAY_LIMIT
-            && (text.len() <= RELAY_MESSAGE_BYTES || text.len() <= relay_bound(&text))
+            && (text.len() <= RELAY_MESSAGE_BYTES
+                || text.len() <= relay_bound_with(&text, self.host_features.senders))
         {
             hosted.relay.push_back((link, text));
             return;
@@ -467,7 +463,6 @@ mod tests {
         let not_relay = big.replacen(r#""relay""#, r#""other""#, 1);
         assert_eq!(relay_bound_with(&not_relay, true), RELAY_MESSAGE_BYTES);
         // In tests the hook is off: main's bound.
-        assert_eq!(relay_bound(&big), RELAY_MESSAGE_BYTES);
     }
 
     /// §R9.7b: the reconnect after a pin waits for a running operation (or
