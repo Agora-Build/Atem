@@ -166,11 +166,19 @@ fn the_ceremonys_list_is_verified_then_pinned_with_its_host_key() {
     drop(case.dir);
 }
 
-/// `pairing/host_enc_key`'s generation and public half, if any.
+/// `pairing/host_enc_key`'s generation and current key's public half, if
+/// any: the v2 key file a pin writes holds its current key only.
 fn kept_key(pairing: &PairingPaths) -> Option<(u64, [u8; 32])> {
     let bytes = std::fs::read(&pairing.host_enc_key).ok()?;
     let file: Value = serde_json::from_slice(&bytes).unwrap();
-    let public = atem_client::encoding::b64u_decode(file["pub"].as_str().unwrap()).unwrap();
+    assert_eq!(file["v"], 2, "{file}");
+    assert_eq!(
+        file.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["current", "host_trust_gen", "v"],
+        "{file}"
+    );
+    let public =
+        atem_client::encoding::b64u_decode(file["current"]["pub"].as_str().unwrap()).unwrap();
     Some((
         file["host_trust_gen"].as_u64().unwrap(),
         public.try_into().unwrap(),

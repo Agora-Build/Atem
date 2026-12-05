@@ -311,7 +311,7 @@ fn pair_verify_keeps_the_encryption_key_it_revealed() {
         };
         assert_eq!(
             recorded,
-            json!({"v": 1, "host_trust_gen": 2, "kids": [kid]}),
+            json!({"v": 2, "host_trust_gen": 2, "kids": [kid], "retired": [], "requests": []}),
             "{key_entry}"
         );
         cli.shows("Does the code on your Mac match? Type y or n:");
@@ -343,8 +343,14 @@ fn pair_verify_keeps_the_encryption_key_it_revealed() {
             assert_eq!(last["action"], "add_host", "{list}");
         }
         let key = read(&pairing.host_enc_key).expect("the key is kept");
+        assert_eq!(key["v"], 2);
         assert_eq!(key["host_trust_gen"], 2);
-        assert_eq!(key["pub"], atem_client::encoding::b64u(&enc_pub));
+        // The revealed key is the v2 file's current key, alone.
+        assert!(
+            key.get("pending").is_none() && key.get("previous").is_none(),
+            "{key}"
+        );
+        assert_eq!(key["current"]["pub"], atem_client::encoding::b64u(&enc_pub));
         assert_eq!(read(&pairing.host_enc_generated), Some(recorded));
         // The cred agent the escrow started stops (it holds this sandbox's
         // keys).

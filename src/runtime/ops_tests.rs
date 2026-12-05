@@ -3057,8 +3057,8 @@ fn the_reveal_carries_a_new_encryption_key_recorded_before_it() {
             let (enc_pub, _) = verifier.revealed_key(&reveal);
             // On disk as the reveal arrives (the order itself:
             // `the_reveal_waits_for_the_record`).
-            let recorded = json!({"v": 1, "host_trust_gen": verifier.advertised,
-                "kids": [kid_of(&enc_pub)]});
+            let recorded = json!({"v": 2, "host_trust_gen": verifier.advertised,
+                "kids": [kid_of(&enc_pub)], "retired": [], "requests": []});
             assert_eq!(enc_record(&rt.profile), Some(recorded.clone()), "{attempt}");
             assert!(
                 !pairing.host_enc_key.exists(),
@@ -3124,15 +3124,22 @@ fn a_verified_host_keeps_the_key_it_revealed_with_or_without_its_entry() {
             let file: Value =
                 serde_json::from_slice(&std::fs::read(&pairing.host_enc_key).unwrap()).unwrap();
             assert_eq!(file["host_trust_gen"], verifier.advertised, "{key_entry}");
+            // The v2 key file with the revealed key as its current key
+            // only (no pending or previous key, no stamp).
             assert_eq!(
-                file["pub"],
+                file.as_object().unwrap().keys().collect::<Vec<_>>(),
+                ["current", "host_trust_gen", "v"],
+                "{key_entry}: {file}"
+            );
+            assert_eq!(
+                file["current"]["pub"],
                 atem_client::encoding::b64u(&enc_pub),
                 "{key_entry}: the revealed key, kept"
             );
             assert_eq!(
                 enc_record(&rt.profile),
-                Some(json!({"v": 1, "host_trust_gen": verifier.advertised,
-                    "kids": [kid_of(&enc_pub)]})),
+                Some(json!({"v": 2, "host_trust_gen": verifier.advertised,
+                    "kids": [kid_of(&enc_pub)], "retired": [], "requests": []})),
                 "{key_entry}"
             );
             let pinned = crate::session_protocol::membership::peek_pin(&pairing).unwrap();
@@ -3284,8 +3291,8 @@ fn the_reveal_waits_for_the_record() {
         let (enc_pub, _) = verifier.revealed_key(&reveal);
         assert_eq!(
             enc_record(&rt.profile),
-            Some(json!({"v": 1, "host_trust_gen": verifier.advertised,
-                "kids": [kid_of(&enc_pub)]}))
+            Some(json!({"v": 2, "host_trust_gen": verifier.advertised,
+                "kids": [kid_of(&enc_pub)], "retired": [], "requests": []}))
         );
         let (question, _, _) = op.ask().await;
         op.answer(question, AnswerValue::No).await;
