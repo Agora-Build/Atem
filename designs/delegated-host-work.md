@@ -3589,8 +3589,9 @@ Nothing is merged or deployed before step 1.
      cursor) reads the mailbox from 0, with nothing applied twice; a late page of a retired call is drained; another
      link's `mailbox_sync` or `mailbox_done` is refused `forbidden`; a `quota` refusal never counts as stored.
 
-37h. **`heads.mailbox` only toward `host.senders` hosts.** The Station adds `mailbox` to the `heads` of a host whose
-     `welcome` lists `host.senders`, and never to a host without it, such as a step-4 debug host of the Part I joint
+37h. **`heads.mailbox` only toward `host.senders` hosts.** The Station adds `mailbox` to the `heads` of a connection whose host announced
+     `host.senders` with `host_features` after its verified proof (agreed 2026-12-05, #120 7428460136; host-work-v1 §11.5 rule 6),
+     and never to one without it, such as a step-4 debug host of the Part I joint
      check (VII.A), whose gate keeps opening as before.
 
 37i. **Canonical identity and the re-charge.** The same object put again serialized differently (other key order or

@@ -2878,7 +2878,7 @@ Each is `{"type":"relay","op":…}` on Atem's one link, like `push_hint`
 |---|---|---|
 | `control_sync` | host → Station | `request_id` (this call's id: a lowercase UUID v4, fresh for every call; wire rule 11), `origin`, `feed_id?`, `after`: read the feed `(origin, feed_id)` after position `after`, the last position the host read (0: none) |
 | `control_sync_result` | Station → host | `request_id` and `after` (the call's, echoed; wire rule 11), `origin`, `feed_id`, `head` (the feed's last position, 0 for an empty feed), `station_time` (ms, I.6.5), `records: [{feed_seq, record}]` (the records strictly after `after`, ascending) |
-| `heads` | Station → host | `feeds: [{origin, feed_id, head, station_time}]` (each feed covering a principal with work on this host) and `membership: {seq, hash}` (the device list's head); for a host whose `welcome` lists `host.senders` only, also the host's mailbox head `mailbox: {mailbox_id, head}` (II.5; agreed with Astation 2026-11-16, §11.5 "The mailbox calls", rule 6). The shared core reads it only behind `control::Accept { mailbox: true }` (`Heads::decode_with`, `ToHost::decode_with`); the strict reader (`Heads::decode`, `ToHost::decode`), every other host's, refuses it as an unknown field |
+| `heads` | Station → host | `feeds: [{origin, feed_id, head, station_time}]` (each feed covering a principal with work on this host) and `membership: {seq, hash}` (the device list's head); for a connection whose host announced `host.senders` with `host_features` only (§11.5, rule 6), also the host's mailbox head `mailbox: {mailbox_id, head}` (II.5; agreed with Astation 2026-11-16 and, for the connection-bound announcement, 2026-12-05). The shared core reads it only behind `control::Accept { mailbox: true }` (`Heads::decode_with`, `ToHost::decode_with`); the strict reader (`Heads::decode`, `ToHost::decode`), every other host's, refuses it as an unknown field |
 | `control_ack` | host → Station | `account_id`, `genesis_hash`, `host_id`, `host_trust_gen` (the host's claim, below), `origin`, `feed_id`, `cursor` (the host's scan cursor in that feed), `results` |
 | `membership_fetch` | host → Station | `after`: the head `seq` the host holds (design I.5.8, "the host fetches the device list itself"; R9.3 allows it, and it gets no more trust than any carrier) |
 | `membership_fetch_result` | Station → host | `head: {seq, hash}` and `entries`: the signed entries after `after`, an R9.3 carriage |
@@ -4497,9 +4497,10 @@ retry after promotion can still read `pending`; a fresh request can get
 `busy` while a committed key awaits promotion; voiding a generation erases
 its keys; the advisory covers `retire_previous`; and restoring the entire
 pairing directory can restore older state and stamp the window again.
-Still **for Astation's confirmation**: the host's unset current key
-answered to a new request, and the stamp with its window, to which Atem
-added the elapsed ceiling below as its follow-up to that review.
+Astation agreed the other two on 2026-12-05 (#120 comment 7430346822):
+the host's unset current key answered to a new request, and the stamp as
+the evidence for its window (Atem's elapsed ceiling below is the earlier of
+the two ends the agreed text names).
 
 - **The manager's request.** `host_enc_key_new{id, request_id}` (session-v1
   R9.14 item 8), from a native member holding `manage` at the host's head,
@@ -4527,9 +4528,13 @@ added the elapsed ceiling below as its follow-up to that review.
     Astation's "a retry discovers the same durable key", for a host that
     answers many requests, and an evicted id can get a different key).
   - **Otherwise the key no entry has set**, at most one at a time: the host's
-    current key while no entry has set it (**Atem's reading, for Astation's
-    confirmation**: so a stale `host_enc_key_get` answer can only name the
-    key the host will promote, and two managers never draft two keys), else
+    current key while no entry has set it (**agreed with Astation, #120 comment 7430346822, 2026-12-05**:
+    `host_enc_key_get` returns it with the same `enc_sig`, and a fresh
+    authorized `host_enc_key_new` can return that same key with the
+    request's correlation and `state: "pending"`, creating no second
+    pending key; the receiver accepts mail for it only after the signed list
+    entry, so a stale `host_enc_key_get` answer can only name the key the
+    host will promote, and two managers never draft two keys), else
     the pending key, else a fresh key made pending. It is kept with no
     expiry, timer or background minting until an entry sets it or its trust
     generation ends.
@@ -4562,8 +4567,12 @@ added the elapsed ceiling below as its follow-up to that review.
   erases its keys). So a stale manager's entry setting a key
   the host offered earlier makes that key current and the old one the
   previous key for its 24 h, and the host never ends with no key.
-- **The stamp** (**Atem's reading, for Astation's confirmation**, of the
-  agreed "persist the application clock with replayable evidence"). Just
+- **The stamp** (**agreed with Astation, #120 comment 7430346822,
+  2026-12-05**: the pre-commit durable stamp for the exact entry is
+  sufficient window evidence, its first application time kept across
+  restarts; lost or invalid evidence, another boot, a regressing counter or
+  a changed clock mark ends the window; Atem's implementation of the agreed
+  "persist the application clock with replayable evidence"). Just
   before the host writes a device-list commit whose newest `host_enc_key`
   entry for it turns a key the host holds into the list's previous key (not
   retired), it writes the entry's `seq` and hash, `D` (the delegated
@@ -4614,8 +4623,9 @@ added the elapsed ceiling below as its follow-up to that review.
   counted by the mark, so on `D` alone a wall clock running slow behind
   the boot-time counter could keep the key up to 43 s past 24 h of that
   counter (Astation's review, #120 comment 7208696433). **The elapsed
-  ceiling** (Atem's follow-up to that review; **Atem's reading, for
-  Astation's confirmation**, where it goes beyond the agreed text): the
+  ceiling** (Atem's follow-up to that review; **agreed with Astation,
+  #120 comment 7430346822, 2026-12-05**: the earlier of 24 h on the
+  delegated clock and 24 h on the same boot's suspend-aware counter): the
   window also ends once the host's boot-time counter (§11.6's, which
   counts a suspend), on the boot the stamp was taken on, reaches the
   stamp's counter plus 24 h; a check on another boot (a reboot inside the
@@ -5448,7 +5458,8 @@ bound of rule 9.
 | `mailbox_done` | host → Station | `request_id`, `mailbox_id`, `position`: the host is through with the object at that position |
 | `mailbox_done_result` | Station → host | `request_id`, `mailbox_id` and `position` (the call's, echoed) |
 | `mailbox_sync_refused`, `mailbox_done_refused` | Station → host | `code`, exactly `forbidden`, as §11.4's refusals |
-| `heads` (§11.4) | Station → host | gains `mailbox: {mailbox_id, head}`: the calling host's own mailbox (rule 6) |
+| `host_features` | host → Station | `features`: the names this connection supports (rule 6; only `host.senders` is defined), unsigned, on a connection whose latest route proof verified |
+| `heads` (§11.4) | Station → host | gains `mailbox: {mailbox_id, head}`: the calling host's own mailbox, on a connection that announced `host.senders` (rule 6) |
 
 ```json
 {"type":"relay","op":"mailbox_put","request_id":"55aa5bab-e253-4b6c-a83f-c86e6b028aa1",
@@ -5598,18 +5609,45 @@ moves to 11, and position 12 comes with the next call, `after: 11`.
    harmless. The host sends each done it owes again on each new link
    generation until it is answered; a reset drops those owed to the old
    mailbox.
-6. **Heads.** `heads` gains `mailbox: {mailbox_id, head}`, the calling
-   host's own mailbox: on each (re)connection, every 30 seconds, and at once
-   when the Station stores an object in that mailbox. **The Station adds
-   `mailbox` only for a host whose `welcome` lists `host.senders`**; every
-   other host gets `heads` exactly as §11.4 has it. §11.4's strict reader
-   refuses the field, so a host without `host.senders`, such as the step-4
-   debug hosts of the Part I joint check (design VII.A), never sees it; a
-   host that lists the feature reads it with the shared core's reader, which
-   learns it with this wire. It is optional at that reader: a `heads`
+6. **Heads and the announcement.** `heads` gains `mailbox: {mailbox_id,
+   head}`, the calling host's own mailbox: on each (re)connection, every 30
+   seconds, and at once when the Station stores an object in that mailbox.
+   **The Station adds `mailbox` only on a connection whose host announced
+   `host.senders`** (agreed with Astation, #120 comment 7428460136,
+   2026-12-05, on Atem's proposal in comment 7397689262, for the relay, a
+   routed relay link and the native proxy alike; Astation's Station
+   enforces the limits below and accepts future names beside
+   `host.senders`, Astation #312, #120 comment 7430811531); every other
+   connection gets `heads` exactly as §11.4 has it. §11.4's strict reader
+   refuses the field, so a connection without the announcement, such as the
+   step-4 debug hosts of the Part I joint check (design VII.A), never sees
+   it; a host that announces it reads it with the shared core's reader,
+   which learns it with this wire. It is optional at that reader: a `heads`
    without it announces no mailbox, so host senders' gate stays closed
    (design II.5) and the host syncs nothing. A `heads` keeps the 256 KiB
    bound.
+
+   The announcement is `{"type":"relay","op":"host_features","v":1,
+   "features":["host.senders"]}`, host to Station, in the shared core's
+   `host_features.rs`. Strict: exactly the keys `type`, `op`, `v` and
+   `features` (in any order; the shared builder emits them sorted), `v` 1,
+   at most 1,024 bytes as received, `features` at most 8 distinct names,
+   each 1 to 64 bytes of `[a-z0-9._-]`; names the reader doesn't define are
+   ignored (a newer host may list more), and only `host.senders` is defined.
+   It is unsigned and grants nothing: the route proof already authenticated
+   the connection. **A verified proof on the same socket is required**: the
+   host sends it once after each `host_route_ok` its route counts for its
+   latest proof, on that socket (the relay's, a routed relay link's, or the
+   native proxy's verdict on Astation's `:8080`), and never on a socket
+   whose host identity changed; the Station takes it only on a link whose
+   latest proof verified. **A new proof, a refusal (including
+   `service_suspended`), a suspension or a disconnect retires the
+   announcement**; the host announces again after the next verdict that
+   counts. The announcement is not authorization: mailbox calls still need
+   independent authorization against the current route and device list, at
+   every call and at reply delivery. The host sends it only behind the
+   debug-only hook's `host.senders` until activation; with the hook off it
+   sends none (release builds compile it out).
 7. **Resets** (design II.4.3; as §11.4's "Resets"). An announced
    `mailbox_id` other than the one the host read, or a head below the
    host's cursor (in a `heads` or a page), is a reset: the host marks it
@@ -6000,9 +6038,8 @@ Astation requires, so a build without it couldn't pair.
   anything else fails the verification. Ending at the `add_host`,
   `host_enc_key_get` later answers the same key with the same `enc_sig`,
   and so does a manager's `host_enc_key_new` (no entry has set it: the
-  routine rotation's rule for the host's unset current key, which is
-  still for Astation's confirmation, listed in §11.5 under the readings
-  waiting for Astation). Every later
+  routine rotation's rule for the host's unset current key, agreed with
+  Astation, #120 comment 7430346822, 2026-12-05). Every later
   key of the generation comes from the routine rotation, unchanged.
 - **Failures.** An aborted or failed ceremony pins nothing and keeps the
   record (the key's id was handed out); a pin taken back removes the key
@@ -6061,11 +6098,11 @@ erased, no status for old-key mail refused under `retire_previous` (and
 its results back), the advisory on a `retire_previous` rotation, `state:
 "pending"` on a retry after the entry set the key, the 64 requests a retry
 is matched against, and a restore of the whole of `pairing/` left as a
-residual. Still **for Astation's confirmation**, each marked where it is
-stated: the host's unset current key answered to a new request, and the
-stamp as the evidence with its window, to which Atem added the elapsed
-ceiling (24 h of the boot-time counter on the stamp's boot, a reboot
-ending it) as its follow-up to that review.
+residual. The remaining two, the host's unset current key answered to a
+new request and the stamp as the evidence with its window (with the elapsed
+ceiling, 24 h of the boot-time counter on the stamp's boot, a reboot
+ending it), Astation agreed on 2026-12-05 (#120 comment 7430346822), each
+marked agreed where it is stated.
 Earlier: the receiving host's mailbox readings
 ([#120 comment 6938206284][c-6938206284]) and this section's wire ([#120
 comment 6903887341][c-6903887341]). All of it runs only behind the

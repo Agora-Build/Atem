@@ -71,7 +71,8 @@
 //! - **Expiry**: every transition first removes each object whose
 //!   `expires_at` is at or before its `now_ms` (the receiver's `expired`).
 //! - **Heads** (rule 6): `mailbox:{mailbox_id, head}`, the caller's own,
-//!   only for a host whose `welcome` lists `host.senders`. It is the
+//!   only on a connection whose host announced `host.senders`
+//!   (`host_features`). It is the
 //!   Station's announcement on the link, not a call: it checks no current
 //!   host.
 //! - **Resets** (rule 7): [`Reset::NewMailbox`], a Station that can't vouch
@@ -507,7 +508,7 @@ impl ReferenceMailbox {
     }
 
     /// The `heads` the Station sends `caller` at `now_ms`: `heads` with the
-    /// caller's own mailbox head when its `welcome` lists `host.senders`
+    /// caller's own mailbox head when its connection announced `host.senders`
     /// (its mailbox minted then if it had none), else `heads` as §11.4 has
     /// it.
     pub fn heads(
