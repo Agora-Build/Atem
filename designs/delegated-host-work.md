@@ -3744,8 +3744,9 @@ Station and Astation can show ("joint").
   `host_enc_key_get` hands out the ceremony's key with the reveal's `enc_sig`) and host_enc_rotation_tests.rs
   (`the_ceremonys_key_is_handed_out_unset_and_accepted_once_an_entry_sets_it`: a fresh `host_enc_key_new` gets that
   same key, no second pending key, accepted only once an entry sets it). Live, by the physical run above: the ceremony
-  on macOS arm64 and Linux x86_64 with native Astation #310, each list ending at the `add_host`, each key's entry then
-  signed from `host_enc_key_get` with the owner's own confirmation, and mail opened with the key the ceremony made.
+  on macOS arm64 and Linux x86_64 with native Astation #310. As Astation reported it (#120 7429256372, 7433877486), each
+  host's list ended at its `add_host` and its key entry was then signed from `host_enc_key_get` after the owner's
+  confirmation. Atem saw on Genie one current key (`atem status`'s `Host key:`) and the request opened and run.
   **Open (joint):** 37a with the signing gate open (the ceremony appending the key entry at the next `seq`, an envelope
   sealed to it with no second confirmation) after `atem unpair`, then `atem pair`; 37b's failed append, retried or
   taken by another entry.
