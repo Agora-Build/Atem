@@ -86,19 +86,35 @@
 //!   (none reaches the host, and the link isn't served).
 //!   [`FakeStation::require_relay_proof`] is the same on a relay link, for
 //!   a relay proof: the link's first challenge is the relay's own at
-//!   connect (its verdict lost: the Station's admission unavailable), and
-//!   the Station challenges again on the same socket only when the test
-//!   says (session-v1 R9.7b's fresh challenge, Astation PR #268).
+//!   connect, its verdict the relay plan's (none with
+//!   `Reply::AstationFirst { ok: None, .. }`: the Station's admission
+//!   unavailable) or, with `Reply::Station`, the Station's (the relay hands
+//!   it the challenge's nonce and the proof), and the Station challenges
+//!   again on the same socket only when the test says (session-v1 R9.7b's
+//!   fresh challenge, Astation PR #268). On Astation's local link the
+//!   Station's first challenge goes once Astation authenticated the link.
+//! - `host_features` (#120 7428460136, agreed with Astation): the host's
+//!   announcement of what the connection supports, read with the shared
+//!   strict reader (`atem_client::host_features`), taken only on a link
+//!   whose latest proof verified (its `host_route_ok` sent); one before
+//!   any proof, after a refused, suspended or lost one, or one the reader
+//!   refuses is ignored, and kept as ignored
+//!   ([`FakeStation::host_features`]). A new challenge or proof on the
+//!   link, a refusal, a suspension and the link's end retire it. Once a
+//!   suspended account is restored, a link the Station kept (Astation's
+//!   local link) is challenged afresh 30 s after its last verdict (as
+//!   Astation's forwarder does), and again every 5 s until the host
+//!   proves: the host proves again and announces again.
 //!
 //! Host senders' mailboxes (host-work-v1 §11.5, "The mailbox calls"),
 //! read and answered with `atem_client::host_mail::mailbox`'s readers and
 //! builders only:
 //! - One mailbox per receiving host and trust generation (rule 2), its
 //!   `mailbox_id` a UUID v4 minted with it and never reused; `heads` carry
-//!   the calling host's own only when the test says the host's welcome
-//!   lists `host.senders` ([`FakeStation::host_lists_senders`]: the
-//!   welcome is end to end, the fake can't read it), and go at once when an
-//!   object is stored there (unless silenced).
+//!   the calling host's own only on a link whose `host_features` listing
+//!   `host.senders` the Station took after the link's latest proof
+//!   verified ([`FakeStation::announced`]), and go at once when the host
+//!   announces it or an object is stored there (unless silenced).
 //! - Puts ([`FakeStation::put`], from a sending host the test plays, as
 //!   over its own link): rule 1 (the object's sender is the calling host,
 //!   a current host of the account at that generation; its account and
@@ -131,7 +147,9 @@
 //!
 //! What a well-behaved Station never does, for the host's defences:
 //! [`FakeStation::heads_with`] (heads naming any feeds, another origin's
-//! included), [`FakeStation::append_gap`] (positions left out, which §11.4
+//! included), [`FakeStation::heads_naming_the_mailbox`] (the host's mailbox
+//! on a link that didn't announce `host.senders`: a Station that sends it
+//! to every host), [`FakeStation::append_gap`] (positions left out, which §11.4
 //! allows) and [`FakeStation::truncate`] (the feed rolled back under the
 //! same `feed_id`: a head below the host's cursor). Messages outside the
 //! contract (over 256 KiB, not strict JSON, a record the parser refuses)
@@ -139,7 +157,7 @@
 //! ([`FakeAstation::send`]).
 #![allow(dead_code)]
 
-use super::astation::{FakeAstation, LinkSender};
+use super::astation::{FakeAstation, LinkSender, RelayNonces};
 use super::r9log::{TestLog, auth, secret};
 use atem_client::control::relay::{MAX_FEED_RECORDS, MAX_FETCH_ENTRIES};
 use atem_client::control::{
@@ -150,6 +168,7 @@ use atem_client::control::{
 };
 use atem_client::control::{HeadsWithMailbox, MailboxHead};
 use atem_client::encoding::Hash32;
+use atem_client::host_features::{HostFeatures, is_host_features};
 use atem_client::host_mail::MailBody;
 use atem_client::host_mail::mailbox::{
     MailboxCallRefused, MailboxDone, MailboxDoneResult, MailboxEntry, MailboxPut,
@@ -162,7 +181,8 @@ use atem_client::host_route::{
 use atem_client::membership::{Head, Membership};
 use atem_client::{KeyProvider, SignedObject, SoftwareKeys};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -175,6 +195,13 @@ const HEARTBEAT: Duration = Duration::from_secs(30);
 
 /// The longest [`FakeStation::next_call`] waits; it only bounds a failure.
 const WAIT: Duration = Duration::from_secs(60);
+
+/// A fresh challenge on a link the Station kept through a suspension goes
+/// this long after the link's last verdict (Astation's forwarder's 30 s,
+/// #120 7237859171, and a margin), and again this often until the host
+/// proves (one it takes as too early is ignored, never queued).
+const FRESH_CHALLENGE: Duration = Duration::from_secs(31);
+const FRESH_CHALLENGE_AGAIN: Duration = Duration::from_secs(5);
 
 /// What a `control_sync` naming the account's feed from before a reset
 /// gets (the module docs).
@@ -278,6 +305,29 @@ pub struct ProofSeen {
     pub nonce: Option<[u8; 32]>,
     pub message: String,
     pub verdict: Result<HostRoute, HostRouteRefusal>,
+}
+
+/// A `host_features` the host sent ([`FakeStation::host_features`]): its
+/// link, its bytes and what the Station did with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeaturesSeen {
+    pub link: u64,
+    pub message: String,
+    pub taken: FeaturesTaken,
+}
+
+/// What the Station did with a `host_features` (#120 7428460136).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeaturesTaken {
+    /// Taken: the link's latest proof verified. Its `heads` carry the
+    /// host's mailbox while it lists `host.senders`.
+    Recorded,
+    /// Ignored: no verified proof on the link (none yet, its latest one
+    /// refused, suspended or its verdict lost, or retired since by a new
+    /// challenge, a suspension or the link's end).
+    NotProved,
+    /// Ignored: the shared reader refuses it (its error's code).
+    Invalid(&'static str),
 }
 
 /// What a link's proof must name ([`FakeStation::require_proof`]), and
@@ -436,9 +486,27 @@ pub struct FakeStation {
     /// ([`FakeStation::require_proof`]): the challenges open, by link, the
     /// links whose proof verified, and every proof the host sent.
     proof: Option<ProofRule>,
-    challenges: std::collections::HashMap<u64, [u8; 32]>,
-    proved: std::collections::HashSet<u64>,
+    challenges: HashMap<u64, [u8; 32]>,
+    proved: HashSet<u64>,
     proofs: Vec<ProofSeen>,
+    /// The links the Station challenged itself, and the nonces of the
+    /// relay's challenges at connect that are the Station's (a relay fake's
+    /// `Reply::Station`).
+    challenged: HashSet<u64>,
+    relay_nonces: RelayNonces,
+    /// The links whose latest proof verified (its `host_route_ok` sent),
+    /// until a new challenge or proof there, a suspension or the link's
+    /// end; the links among them whose `host_features` listing
+    /// `host.senders` the Station took (their `heads` carry the host's
+    /// mailbox); and every `host_features` the host sent (#120 7428460136).
+    verified: HashSet<u64>,
+    announced: HashSet<u64>,
+    features: Vec<FeaturesSeen>,
+    /// When the last verdict went on each link, and the fresh challenges
+    /// owed on links the Station kept through a suspension, due then (once
+    /// restored).
+    verdict_at: HashMap<u64, Instant>,
+    reprove: HashMap<u64, Instant>,
     /// The host's trust generation its links below `retired_below` are
     /// associated with ([`FakeStation::reassociate`]): their mailbox calls
     /// name that generation's mailbox.
@@ -447,8 +515,6 @@ pub struct FakeStation {
     /// (§11.5 rule 2), and how many were minted (a new `mailbox_id` each).
     mailboxes: BTreeMap<(String, u64), Mailbox>,
     mailboxes_minted: u64,
-    /// The host's welcome lists `host.senders`: `heads` carry its mailbox.
-    senders: bool,
     quota: MailboxQuota,
     refuse_quota: bool,
     /// The mailbox calls refused while on: `mailbox_sync`, `mailbox_done`.
@@ -510,13 +576,19 @@ impl FakeStation {
             retired_below: 0,
             minted: 0,
             proof: None,
-            challenges: Default::default(),
-            proved: Default::default(),
+            challenges: HashMap::new(),
+            proved: HashSet::new(),
             proofs: Vec::new(),
+            challenged: HashSet::new(),
+            relay_nonces: astation.relay_nonces(),
+            verified: HashSet::new(),
+            announced: HashSet::new(),
+            features: Vec::new(),
+            verdict_at: HashMap::new(),
+            reprove: HashMap::new(),
             prior_gen: host_trust_gen,
             mailboxes: BTreeMap::new(),
             mailboxes_minted: 0,
-            senders: false,
             quota: MailboxQuota::default(),
             refuse_quota: false,
             refusing_mailbox: [false; 2],
@@ -551,6 +623,7 @@ impl FakeStation {
         if self.relay {
             *self.relay_suspension.lock().unwrap() = Some(text.to_owned());
         }
+        self.retire_suspended();
         // The link served, else the fake's newest (a host whose Station
         // calls it never served: the hook off).
         let Some(link) = self.link.or_else(|| self.out.latest()) else {
@@ -583,6 +656,7 @@ impl FakeStation {
         if self.relay {
             *self.relay_suspension.lock().unwrap() = Some(text.to_owned());
         }
+        self.retire_suspended();
     }
 
     /// The verdicts on the host's next `n` proofs are lost on their way: the
@@ -595,7 +669,9 @@ impl FakeStation {
 
     /// The account's service again (III.5, "Re-enabling"): new host
     /// connections are routed on their proof again, and the links' calls
-    /// served.
+    /// served. A link the Station kept through the suspension whose proof
+    /// had verified (Astation's local link) is challenged afresh 30 s after
+    /// its last verdict (the module docs), as it is served.
     pub fn restore(&mut self) {
         self.suspended = None;
         *self.relay_suspension.lock().unwrap() = None;
@@ -639,9 +715,7 @@ impl FakeStation {
     /// A fresh `host_challenge` on `link` now, for the room
     /// [`FakeStation::require_proof`] named (the Station asking again).
     pub fn challenge(&mut self, link: u64) {
-        let room = &self.proof.as_ref().expect("require_proof first").room;
-        let challenge = HostChallenge::new(room);
-        self.challenges.insert(link, challenge.nonce);
+        let challenge = self.fresh_challenge(link);
         self.out.send(link, challenge.to_json().to_string());
     }
 
@@ -651,17 +725,52 @@ impl FakeStation {
     /// together, as a challenge Astation's proxy forwards right after
     /// Astation's reply.
     pub fn challenge_behind(&mut self, link: u64, before: String) {
-        let room = &self.proof.as_ref().expect("require_proof first").room;
-        let challenge = HostChallenge::new(room);
-        self.challenges.insert(link, challenge.nonce);
+        let challenge = self.fresh_challenge(link);
         self.out
             .send_all(link, vec![before, challenge.to_json().to_string()]);
+    }
+
+    /// A challenge on `link` for the required room, open from now: the
+    /// link's announcement retired (#120 7428460136), and a relay's
+    /// challenge at connect still open there superseded.
+    fn fresh_challenge(&mut self, link: u64) -> HostChallenge {
+        let room = &self.proof.as_ref().expect("require_proof first").room;
+        let challenge = HostChallenge::new(room);
+        self.retire(link);
+        self.challenged.insert(link);
+        self.relay_nonces.lock().unwrap().remove(&link);
+        self.challenges.insert(link, challenge.nonce);
+        challenge
     }
 
     /// Every `host_route` the host sent so far (read by
     /// [`FakeStation::serve`] and the others as they come), in order.
     pub fn proofs(&self) -> &[ProofSeen] {
         &self.proofs
+    }
+
+    /// Every `host_features` the host sent so far (read by
+    /// [`FakeStation::serve`] and the others as they come), in order, with
+    /// what the Station did with it.
+    pub fn host_features(&self) -> &[FeaturesSeen] {
+        &self.features
+    }
+
+    /// Whether `link`'s latest proof verified (its `host_route_ok` sent)
+    /// and nothing retired it since: a new challenge or proof there, a
+    /// suspension or the link's end.
+    pub fn verified(&mut self, link: u64) -> bool {
+        self.retire_if_ended(link);
+        self.verified.contains(&link)
+    }
+
+    /// Whether `link` announced `host.senders` (#120 7428460136): a
+    /// `host_features` listing it, taken after the link's latest proof
+    /// verified, and nothing retired it since. Its `heads` carry the host's
+    /// mailbox.
+    pub fn announced(&mut self, link: u64) -> bool {
+        self.retire_if_ended(link);
+        self.announced.contains(&link)
     }
 
     pub fn origin(&self) -> &str {
@@ -744,6 +853,10 @@ impl FakeStation {
                 self.on_proof(from, bytes);
                 continue;
             }
+            if is_host_features(&bytes) {
+                self.on_features(from, bytes);
+                continue;
+            }
             served.push(self.answer(from, bytes));
         }
         served
@@ -818,6 +931,10 @@ impl FakeStation {
                 .expect("the host sent no such Station call");
             if is_host_route(&bytes) {
                 self.on_proof(from, bytes);
+                continue;
+            }
+            if is_host_features(&bytes) {
+                self.on_features(from, bytes);
                 continue;
             }
             let take = if mailbox_call(&bytes) {
@@ -969,13 +1086,7 @@ impl FakeStation {
 
     /// `heads` on the served link now (silenced or not).
     pub fn heads_now(&mut self) {
-        let served = self.served();
-        let feed = FeedHead {
-            origin: self.origin.clone(),
-            feed_id: served.feed_id.clone(),
-            head: served.feed_head(),
-            station_time: self.now(),
-        };
+        let feed = self.feed_head_now();
         self.heads_with(vec![feed]);
     }
 
@@ -985,13 +1096,41 @@ impl FakeStation {
     /// once).
     pub fn heads_with(&mut self, feeds: Vec<FeedHead>) {
         let link = self.link.expect("serve the host's link first");
+        // The calling host's own mailbox, only on a link that announced
+        // `host.senders` after its latest proof verified (§11.5 rule 6;
+        // #120 7428460136).
+        let mailbox = self.announced(link);
+        self.heads_on(link, feeds, mailbox);
+    }
+
+    /// [`FakeStation::heads_now`] naming the host's own mailbox whether or
+    /// not the link announced `host.senders`: a Station that sends it to
+    /// every host (never a well-behaved one; for the host's defences).
+    pub fn heads_naming_the_mailbox(&mut self) {
+        let link = self.link.expect("serve the host's link first");
+        let feed = self.feed_head_now();
+        self.heads_on(link, vec![feed], true);
+    }
+
+    /// The served account's feed's head, at the Station's time.
+    fn feed_head_now(&self) -> FeedHead {
+        let served = self.served();
+        FeedHead {
+            origin: self.origin.clone(),
+            feed_id: served.feed_id.clone(),
+            head: served.feed_head(),
+            station_time: self.now(),
+        }
+    }
+
+    /// `heads` naming `feeds` on `link` now, with the host's own mailbox
+    /// when `mailbox`.
+    fn heads_on(&mut self, link: u64, feeds: Vec<FeedHead>, mailbox: bool) {
         let heads = Heads {
             feeds,
             membership: self.served().head,
         };
-        // The calling host's own mailbox, only for a host whose welcome
-        // lists `host.senders` (§11.5 rule 6).
-        let mailbox = self.senders.then(|| {
+        let mailbox = mailbox.then(|| {
             let now = self.now();
             let mailbox = self.own_mailbox(link, now);
             MailboxHead {
@@ -1127,17 +1266,22 @@ impl FakeStation {
         if self.link != Some(link) {
             self.link = Some(link);
             self.last_heads = None;
-            // A relay link's first challenge was the relay's, at connect.
-            if self
-                .proof
-                .as_ref()
-                .is_some_and(|rule| rule.kind == RouteKind::Proxy)
-                && !self.proved.contains(&link)
-                && !self.challenges.contains_key(&link)
-            {
-                self.challenge(link);
-            }
         }
+        // Through Astation's local proxy the Station's first challenge on
+        // a link, once Astation authenticated it (its forwarder's); a relay
+        // link's first challenge was the relay's, at connect.
+        if self
+            .proof
+            .as_ref()
+            .is_some_and(|rule| rule.kind == RouteKind::Proxy)
+            && !self.challenged.contains(&link)
+            && !self.proved.contains(&link)
+            && !self.challenges.contains_key(&link)
+            && self.out.authenticated(link)
+        {
+            self.challenge(link);
+        }
+        self.challenge_kept_links();
         // No `heads` before the link's proof, when one is required (while
         // suspended they go on: a suspended account's link still hears
         // the Station, which refuses its calls).
@@ -1177,7 +1321,13 @@ impl FakeStation {
     /// that verifies lets the link's calls be served, and its `heads` go
     /// at once (unless silenced). A challenge takes one proof.
     fn on_proof(&mut self, link: u64, message: String) {
-        let nonce = self.challenges.remove(&link);
+        // A new proof retires the link's announcement (#120 7428460136).
+        self.retire(link);
+        self.reprove.remove(&link);
+        let nonce = self
+            .challenges
+            .remove(&link)
+            .or_else(|| self.relay_nonces.lock().unwrap().remove(&link));
         let verdict = match (&self.proof, nonce) {
             (Some(rule), Some(nonce)) => verify_host_route_message_as(
                 rule.kind,
@@ -1201,6 +1351,7 @@ impl FakeStation {
             self.lost_verdicts -= 1;
         } else {
             self.out.send(link, reply.to_json().to_string());
+            self.verdict_at.insert(link, Instant::now());
         }
         let verified = verdict.is_ok() && self.suspended.is_none() && !lost;
         self.proofs.push(ProofSeen {
@@ -1211,9 +1362,96 @@ impl FakeStation {
         });
         if verified {
             self.proved.insert(link);
+            self.verified.insert(link);
             if self.link == Some(link) && !self.silent {
                 self.send_heads();
             }
+        }
+    }
+
+    /// The host's `host_features` on `link`, read with the shared strict
+    /// reader (#120 7428460136): taken only when the link's latest proof
+    /// verified, else ignored, and kept either way
+    /// ([`FakeStation::host_features`]). A newly announced `host.senders`
+    /// gets `heads` with the host's mailbox at once on the served link
+    /// (unless silenced).
+    fn on_features(&mut self, link: u64, message: String) {
+        self.retire_if_ended(link);
+        let before = self.announced.contains(&link);
+        let taken = match HostFeatures::parse(message.as_bytes()) {
+            Err(e) => FeaturesTaken::Invalid(e.code()),
+            Ok(_) if !self.verified.contains(&link) => FeaturesTaken::NotProved,
+            Ok(features) => {
+                if features.lists_senders() {
+                    self.announced.insert(link);
+                } else {
+                    self.announced.remove(&link);
+                }
+                FeaturesTaken::Recorded
+            }
+        };
+        self.features.push(FeaturesSeen {
+            link,
+            message,
+            taken,
+        });
+        if !before && self.announced.contains(&link) && self.link == Some(link) {
+            self.mailbox_heads();
+        }
+    }
+
+    /// `link`'s announcement retired: its latest proof no longer counts.
+    fn retire(&mut self, link: u64) {
+        self.verified.remove(&link);
+        self.announced.remove(&link);
+    }
+
+    /// [`FakeStation::retire`] for a link that ended (#120 7428460136: a
+    /// disconnect retires it).
+    fn retire_if_ended(&mut self, link: u64) {
+        if self.out.ended(link) {
+            self.retire(link);
+            self.reprove.remove(&link);
+        }
+    }
+
+    /// A suspension retires every link's announcement (#120 7428460136);
+    /// a link the Station keeps (Astation's local link: a relay fake's are
+    /// closed or dropped) owes a fresh challenge once restored, 30 s after
+    /// its last verdict.
+    fn retire_suspended(&mut self) {
+        for link in std::mem::take(&mut self.verified) {
+            if !self.relay && !self.out.ended(link) {
+                let due = self
+                    .verdict_at
+                    .get(&link)
+                    .map_or_else(Instant::now, |at| *at + FRESH_CHALLENGE);
+                self.reprove.insert(link, due);
+            }
+        }
+        self.announced.clear();
+    }
+
+    /// Once restored, the fresh challenges due on links the Station kept
+    /// through a suspension, each again every 5 s until the host proves.
+    fn challenge_kept_links(&mut self) {
+        if self.suspended.is_some() || self.reprove.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let due: Vec<u64> = self
+            .reprove
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(link, _)| *link)
+            .collect();
+        for link in due {
+            if self.out.ended(link) {
+                self.reprove.remove(&link);
+                continue;
+            }
+            self.challenge(link);
+            self.reprove.insert(link, now + FRESH_CHALLENGE_AGAIN);
         }
     }
 
@@ -1477,14 +1715,6 @@ fn mailbox_id(origin: &str, account_id: &str, n: u64) -> String {
 // ------------------------------------------- host senders' mailboxes (§11.5)
 
 impl FakeStation {
-    /// Whether the host's welcome lists `host.senders` (the test says: the
-    /// welcome is end to end): from now on `heads` carry its own mailbox
-    /// (rule 6), and go at once when an object is stored there (unless
-    /// silenced). Off (the default): `heads` exactly as §11.4 has them.
-    pub fn host_lists_senders(&mut self, on: bool) {
-        self.senders = on;
-    }
-
     /// The Station's limits on mailbox objects from now on.
     pub fn set_mailbox_quota(&mut self, quota: MailboxQuota) {
         self.quota = quota;
@@ -1799,10 +2029,13 @@ impl FakeStation {
         position
     }
 
-    /// `heads` on the served link now, for a host that reads its mailbox
+    /// `heads` on the served link now, when it announced `host.senders`
     /// (unless silenced).
     fn mailbox_heads(&mut self) {
-        if self.senders && !self.silent {
+        if let Some(link) = self.link
+            && !self.silent
+            && self.announced(link)
+        {
             self.send_heads();
         }
     }
@@ -2103,4 +2336,38 @@ impl Drop for Courier {
 fn is_host_route(bytes: &str) -> bool {
     serde_json::from_str::<Value>(bytes)
         .is_ok_and(|value| value["type"] == "relay" && value["op"] == "host_route")
+}
+
+/// The `atem_id` the runtime of the profile in `config` stored (what its
+/// route proofs name), once it connected.
+pub fn atem_id(config: &Path) -> String {
+    let text = std::fs::read_to_string(config.join("config.toml")).unwrap();
+    let value: toml::Value = toml::from_str(&text).unwrap();
+    value["atem_id"].as_str().expect("an atem_id").to_owned()
+}
+
+/// The Station serves `link` (as [`FakeStation::serve`]) until the host
+/// proved itself there (its latest proof verified) and, with `announced`,
+/// announced `host.senders` there, as a real host does after its proof (at
+/// most a minute): a rig's link ready before the test drives it.
+#[track_caller]
+pub fn proved(station: &std::sync::Mutex<FakeStation>, link: u64, announced: bool) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        {
+            let mut station = station.lock().unwrap_or_else(|e| e.into_inner());
+            station.serve(link);
+            if station.verified(link) && (!announced || station.announced(link)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "connection {link} never proved{}: proofs {:?}, host_features {:?}",
+                if announced { " and announced" } else { "" },
+                station.proofs(),
+                station.host_features()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
