@@ -245,7 +245,12 @@ pub async fn serve(
     ));
     let journal = options.launcher.state().join("journal");
     let (bridge, host_error) =
-        match HostBridge::open(&journal, options.profile.as_ref(), options.clock.clone()) {
+        match HostBridge::open_with_features(
+            &journal,
+            options.profile.as_ref(),
+            options.clock.clone(),
+            app.host_features,
+        ) {
             Ok(bridge) => (Some(bridge), None),
             // Stopped while it waited for the journal's lock: nothing was
             // opened, so nothing closes cleanly; the loop ends at once. Any

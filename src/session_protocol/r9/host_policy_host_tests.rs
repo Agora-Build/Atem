@@ -283,6 +283,41 @@ fn only_a_native_manager_may_set_or_read_it() {
     );
 }
 
+#[test]
+fn host_senders_status_is_a_correlated_native_manager_read() {
+    use atem_client::session::host_senders_status::State;
+    let mut rig = rig();
+    let mono = rig.now.host.mono_ms;
+    let (_, superseded) = rig.attached("ch-mac").host_senders_status(mono).unwrap();
+    let (id, current) = rig.attached("ch-mac").host_senders_status(mono).unwrap();
+    rig.send_frame("ch-mac", &superseded);
+    assert!(rig.events("ch-mac").is_empty());
+    rig.send_frame("ch-mac", &current);
+    assert!(matches!(
+        &rig.events("ch-mac")[..],
+        [CEvent::HostSendersStatus(result)] if result.re == id && result.state == State::Disabled
+    ));
+
+    rig.engine.set_delegated_features(true, false);
+    rig.engine.set_senders_feature(true);
+    for (hosting, expected) in [(false, State::Paused), (true, State::Enabled)] {
+        rig.engine.enable_host_work(hosting);
+        let (id, request) = rig.attached("ch-mac").host_senders_status(mono).unwrap();
+        rig.send_frame("ch-mac", &request);
+        assert!(matches!(
+            &rig.events("ch-mac")[..],
+            [CEvent::HostSendersStatus(result)] if result.re == id && result.state == expected
+        ));
+    }
+
+    let (_, request) = rig.attached("ch-phone").host_senders_status(mono).unwrap();
+    rig.send_frame("ch-phone", &request);
+    assert_eq!(errors(&mut rig, "ch-phone"), [("forbidden".into(), None)]);
+    rig.advance(1000);
+    rig.connect("ch-bot", bot());
+    assert!(rig.attached("ch-bot").host_senders_status(mono + 1000).is_err());
+}
+
 /// `manage` is checked at handling time, on retries too: a member demoted
 /// by a carried `set_roles` can't replay its earlier request.
 #[test]

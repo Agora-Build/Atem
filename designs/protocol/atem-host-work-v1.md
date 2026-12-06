@@ -1,13 +1,8 @@
 # Host work v1: launch, directed work, messages and attachments
 
-Status: implemented and released (Atem v0.8.2). §11 (delegated work):
-`host.delegated` and `host.alerts` are built (step 4, 2026-11-14) behind a
-debug-only hook and advertised by no release build, and so is Atem's side of
-`host.senders` (2026-11-17): behind the same hook a debug build lists it
-with hosting on, answers `host_enc_key_get`, `host_enc_key_new` (the routine
-rotation of its key, §11.5) and `control_records`, judges
-what a host sender may do on the receiving host (§11.6 "Host senders on the
-receiving host"), and runs both hosts' sides of host senders' mail (§11.5).
+The base host-work protocol was released in Atem v0.8.2. The ordinary-host
+opt-in enables `host.senders` and its delegated lifecycle (§11) in release
+builds. It defaults to off. `host.alerts` remains a debug-only feature.
 The host's side of the host encryption key in the verification ceremony is
 built in every build, since the reveal requires it (§11.5). A Station's side
 of the mailbox is Astation's, running on station-dev (Astation #309, #311
@@ -37,8 +32,8 @@ local UUIDv5 task references and `result` context snapshots. Remote admission
 still requires the contract below. Cross-instance selector/result support waits for
 the stage-2 agreement ([../delegated-host-work.md](../delegated-host-work.md), II.1).
 **Amended by owner decision, 2026-11-15:** stage 2 isn't used between Atem
-hosts, so it comes with host senders instead (§11.5, agreed with Astation
-2026-11-16; design II.6), built behind the debug-only hook of §11.
+hosts, so it comes with host senders (§11.5, agreed with Astation
+2026-11-16; design II.6).
 
 ## 1. Features and transport
 
@@ -52,8 +47,9 @@ hosts, so it comes with host senders instead (§11.5, agreed with Astation
 
 A host lists all five in r9 `welcome.features` when hosting is enabled and
 healthy and its work database is open, else none; a host without a pinned list serves no remote client at all.
-Three more, `host.delegated`, `host.alerts` and `host.senders`, belong to
-delegated work (§11, planned): no host lists them in this version.
+`host.delegated`, `host.alerts` and `host.senders` belong to delegated work
+(§11). The host also lists the native manager read `host.senders.status`
+independently of hosting (§11.5).
 Clients check the feature before sending. When hosting turns off under an open
 channel, or 64 host-work requests already wait for the host's next pass, a
 request is `busy` ("agent hosting is disabled or busy").
@@ -855,7 +851,7 @@ dropped.
   resolved by hand behind the debug-only hook of §11 (`work_resolve`, §11.2;
   the owner's `atem task resolve`, §11.6 "On the host").
 
-## 11. Delegated work (`host.delegated`, `host.alerts` and Atem's side of `host.senders` built behind a debug-only hook; not advertised)
+## 11. Delegated work
 
 The delegated host-work design ([../delegated-host-work.md](../delegated-host-work.md),
 agreed revision 6b) gives tasks a lifecycle Atem owns, stops that reach
@@ -869,14 +865,15 @@ three features, defined in `atem_client::session::host_work`
 | `host.alerts` | `alert_list` (§11.3), and the push hint of kind `outcome_unknown` (session-v1 R9.9) |
 | `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` and `host_enc_key_new` (session-v1 R9.8, R9.14; §11.5, "The routine rotation of a host's key"); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (agreed with Astation 2026-11-16) |
 
-**No release build advertises them in this version.** `host.delegated` and
-`host.alerts` are built (step 4 of the design's order of work, 2026-11-14)
-behind a debug-only hook: a debug build's `atem runtime` started with
+In an ordinary build, `[host_senders].enabled = true` activates
+`host.senders` and `host.delegated` at startup. An opted-out runtime keeps
+enforcing previously persisted service control feeds. In debug builds the
+test hook can also enable delegated features: an `atem runtime` started with
 `ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]` in its own
 environment (no client passes `ATEM_TEST_*` to a runtime it starts) lists
-them in its `welcome` and serves their ops. Release builds compile the hook
-out. The same hook takes `host.senders` (only with `host.delegated`): a
-debug build then lists it with hosting on, holds its host encryption key
+them in its `welcome` and serves their ops. The hook also accepts
+`host.senders` with `host.delegated`. With host senders enabled, the host
+lists it with hosting on, holds its host encryption key
 (design II.4.1) and answers `host_enc_key_get` and `host_enc_key_new`
 (session-v1 R9.14 item 8; the routine rotation, §11.5) and
 `control_records` (§11.1 "Carriage", as built). A host refuses
@@ -888,8 +885,7 @@ comment 6810116314)**), and a host-work request (`work_interrupt`, `work_resolve
 `welcome.features` first; the client core
 refuses to send `control_records`, `host_enc_key_get` or `host_enc_key_new`
 to a host that doesn't list `host.senders` (`host feature not available`). The lifecycle
-these ops serve (§11.6) and session-v1's side of it (R9.14) are built with
-them, behind the same hook, and so is Atem's side of host senders: the
+these ops serve (§11.6) and session-v1's side of it (R9.14) also govern the
 receiving host's authority and the device list's effects on their tasks
 (§11.6 "Host senders on the receiving host"), and the envelopes, the
 mailbox and both hosts' sides of it (§11.5). A Station's side of the
@@ -1086,8 +1082,7 @@ frozen (R9.4) or the host is held after a write fault (R9.3).
   6810116314)**; in a feed, by contrast, a
   record that doesn't parse is refused on its own and kept as evidence). A
   carrier gets no authority from carrying.
-- **Channels, as built behind the debug-only hook** (`host.senders`, a
-  debug build only). The r9 engine reads the message strictly with the
+- **Channels** (`host.senders`). The r9 engine reads the message strictly with the
   shared core and hands it to the runtime, which holds the control state
   (at most 16 calls waiting; one more is `busy`). The runtime applies its
   records in one `host-work.sqlite` transaction with their effects, as a
@@ -4101,23 +4096,55 @@ control vectors, device-list entries and heads of log L, the effects each
 record's action carries, wire rule 3), and every invalid text's code. Every
 SDK package's checksum manifest lists the file.
 
-### 11.5 Envelopes and results (Atem's side built behind a debug-only hook; not advertised)
+### 11.5 Envelopes and results
 
 A **host sender** (`host:<host_id>`, delegated host-work design II.2.1)
 sends work to another host of the account as signed, sealed objects
 through the receiving host's mailbox on the Station (design II.4.2 to
 II.4.4, III.1): an **`atem-envelope`** from the sending host (a request, a
 cancel or a complete) and an **`atem-result`** back from the host that ran
-the work (a status, a refusal or a result). They belong to `host.senders`,
-which no release build advertises (a debug build lists it only behind the
-debug-only hook): a host sends, fetches, judges and admits them only
-behind that hook ("The mailbox calls", "On the receiving host", "On the
-sending host").
+the work (a status, a refusal or a result). The ordinary host opts in with
+`[host_senders].enabled = true` at runtime startup. The host advertises
+`host.senders` in its welcome while hosting is available, and announces it
+on the Station link after a verified route proof. See the
+[operator configuration](../agent-hosting.md#2-configuration-runtimetoml).
+
+#### Host sender status
+
+An encrypted r9 welcome advertises `host.senders.status` independently of
+`host.senders`. On that attachment a native member holding `manage` at
+the host's current device-list head can send this read:
+
+```json
+{"type":"session","data":{"v":1,"op":"host_senders_status","id":"aaaaaaaa-0000-4000-8000-000000000001"}}
+```
+
+The host replies on the same channel:
+
+```json
+{"type":"session","data":{"v":1,"op":"host_senders_status_result","id":"aaaaaaaa-0000-4000-8000-000000000002","re":"aaaaaaaa-0000-4000-8000-000000000001","state":"disabled"}}
+```
+
+Both shapes are strict. IDs are lowercase UUID v4. The result's `re`
+names the query. The client delivers only the latest outstanding query's
+result on its authenticated attachment. A read gives no control or grant.
+An unauthorized caller gets `forbidden`. A held device list returns
+`busy`.
+
+| State | Meaning |
+|---|---|
+| `disabled` | The running host has opted out. |
+| `paused` | The running host has opted in, but cannot currently offer host work. |
+| `enabled` | The running host offers host senders. Delivery depends on current authorization, sync and route checks. |
+
+A live welcome without `host.senders.status` comes from an older host.
+If the host is offline, the client can show saved enrollment and a dated
+last observation. Cached status is for display.
 
 **What is built** (each subsection below says what of it): the objects,
 their checks, the mailbox wire and a reference mailbox in the shared core,
-with shared vectors; and, behind the debug-only hook, both hosts' sides,
-run end to end by two real hosts against a fake Station
+with shared vectors, and both hosts' sides, run end to end in debug and
+release builds by two real hosts against a fake Station
 (`tests/host_senders_binary.rs`); in every build, the host's side of the
 host encryption key in the verification ceremony ("The host encryption key
 in the ceremony"). Astation's side is built: a Station's side of the
@@ -4713,8 +4740,8 @@ the two ends the agreed text names).
   of its end on the delegated clock and its elapsed ceiling, placed on the
   wall clock of the status's own reading of the counter, and that a reboot
   ends it; after one, that it goes at the next check), from the key file,
-  only while the debug hook's `host.senders` is on (a release build never
-  reconciles the file with the list, so it prints no such line).
+  while the debug hook's `host.senders` is on. Ordinary-host opt-in status
+  is available through the authenticated native read above.
 - **What a rotation can't do**: static-key HPKE gives no forward secrecy
   across a key compromise (design VI); `retire_previous` stops new exposure
   only.
@@ -5653,9 +5680,8 @@ moves to 11, and position 12 comes with the next call, `after: 11`.
    announcement**; the host announces again after the next verdict that
    counts. The announcement is not authorization: mailbox calls still need
    independent authorization against the current route and device list, at
-   every call and at reply delivery. The host sends it only behind the
-   debug-only hook's `host.senders` until activation; with the hook off it
-   sends none (release builds compile it out).
+   every call and at reply delivery. The host sends the announcement when
+   `host.senders` is enabled in the runtime's startup settings.
 7. **Resets** (design II.4.3; as §11.4's "Resets"). An announced
    `mailbox_id` other than the one the host read, or a head below the
    host's cursor (in a `heads` or a page), is a reset: the host marks it
@@ -6232,8 +6258,6 @@ The sender's channel and online status are not conditions.
 
 #### Host senders on the receiving host
 
-As built behind the debug-only hook's `host.senders` (with
-`host.delegated`; a debug build only, advertised by no release build).
 The mailbox's admission (§11.5, "On the receiving host") records these
 rules into each host sender's task, and the start check asks them again.
 
@@ -6246,9 +6270,8 @@ rules into each host sender's task, and the start check asks them again.
   host sender has no v1 path.
 - **Both locks** (design II.2.3). The route consents: its `principals`
   name `host:<sender>`, or `project:<name>` of a project in effect listing
-  both hosts (`runtime.toml` takes those forms only with `host.senders`:
-  with it off, and in every release build, the file doesn't load, with
-  the message any principal it doesn't know gets). The grant covers the
+  both hosts. `runtime.toml` keeps those route approvals while host senders
+  are disabled. The grant covers the
   op: `host:<sender>` gives the ops of every project in effect listing
   both hosts, `project:<name>` that project's ops; each entry on its own
   (`host:` first, then the route's `project:` entries in order), the

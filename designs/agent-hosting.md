@@ -2,9 +2,9 @@
 
 Status: implemented and released (Atem v0.8.2; principals default to the paired Astation since v0.8.3).
 **Delegated work** (step 4 of [delegated-host-work.md](delegated-host-work.md), Part I: the host runs a
-native member's or a covered service's task while its sender is offline) is built behind a debug-only hook
-and advertised by no release build; sections 4, 7, 9 and 10 say where it differs, and section 14 how a
-debug dev host turns it on for the joint check.
+native member's or a covered service's task while its sender is offline) is also used by the
+ordinary host-sender opt-in described in section 2. The debug hook in section 14 remains available
+for isolated development.
 **Not implemented:** OS service installation and boot startup, automatic
 remote launch when work arrives, and durable delivery through the Station (outbox,
 replay, offline senders); section 12 lists the rest.
@@ -105,11 +105,9 @@ of its own replaces that default. Without a pairing and without a list, the
 file is invalid. The local list adds consent; it never widens the caller's
 account permissions (section 4).
 
-**Host senders (behind the debug-only hook; no release build takes them).**
+**Host senders (off by default).**
 A route's `principals` also take two forms for host senders, other Atem hosts
-of the account ([delegated host work](delegated-host-work.md) II.2.3), only
-on a debug build's runtime started with `host.senders` in its
-`ATEM_TEST_HOST_FEATURES` (section 14; it needs `host.delegated`):
+of the account ([delegated host work](delegated-host-work.md) II.2.3):
 
 | Entry | Accepts | Account permission |
 |---|---|---|
@@ -117,16 +115,31 @@ on a debug build's runtime started with `host.senders` in its
 | `host:<host_id>` | That host only | The ops of every project in effect that lists both hosts |
 
 `<name>` is 1 to 32 of `a-z`, `0-9` and `-`; `<host_id>` is the host's id in
-the device list. A profile never takes either. Without the hook, and in every release build, a
-file that names one doesn't load, with the message any principal the file
-doesn't know gets (`… is not a principal: use …`), exactly as before the
-forms existed. Labels never authorize:
+the device list. These forms belong to routes and remain valid while host senders are disabled.
+Labels never authorize:
 `labels = ["project:astation"]` addresses agents, `principals =
 ["project:astation"]` consents to the signed project's hosts; `atem runtime
 check` prints them on separate lines and says so for a route that names one.
-Behind the same hook, host senders' work travels through each receiving
-host's mailbox on the Station, sealed end to end (host-work-v1 §11.5; a dev
-host sets it up as section 14 says, "Host senders on a dev host").
+Host senders' work travels through each receiving host's mailbox on the Station, sealed end to end.
+In the private `runtime.toml`, opt in on both hosts:
+
+```toml
+[host_senders]
+enabled = true
+```
+
+Set the top-level `enabled = true` for agent hosting and configure the receiving route and
+signed project grants. Sending from an agent also needs `[collab].send = true`.
+Run `atem runtime check` and `atem runtime restart` to apply the host-sender setting.
+The restart preserves running workers and reconnects the native and Station links.
+
+To opt out, set `[host_senders].enabled = false` and restart. The host stops
+sending, syncing and admitting mailbox work. Retained tasks and replies follow the existing
+deadlines, retention and receipt recovery rules. Pending work cannot start while disabled.
+Re-enabling goes through the existing authority and freshness checks before anything resumes.
+Previously enabled service control-feed enforcement continues, including service holds and revocations.
+An authenticated native manager can read the running host's state even while disabled
+([status wire contract](protocol/atem-host-work-v1.md#host-sender-status)).
 
 **Environment.** A remote request never carries paths, commands, arguments or
 environment values. The agent gets `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL`,

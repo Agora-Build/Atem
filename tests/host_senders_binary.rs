@@ -40,12 +40,12 @@ const NO_RELAY: &str = "http://127.0.0.1:1";
 /// little more.
 const RETRY_MS: u64 = 36_000;
 
-/// The debug-only hook on (`host.delegated,host.senders`), or off (as every
-/// release build).
+/// How the test enables host messaging.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hook {
     On,
     Off,
+    Config,
 }
 
 /// One of the two hosts: its profile, its runtime, its fake Astation and
@@ -125,11 +125,8 @@ impl Host {
             &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": launched_fake}).to_string(),
         );
         let mac = format!("member:{MAC}");
-        // A host sender's principals load only with the hook (without it the
-        // file doesn't load): with it off, the route is the owner's and
-        // `local`'s, and no route launches for a project.
         let (pair, launcher) = match hook {
-            Hook::On => (
+            Hook::On | Hook::Config => (
                 format!(r#", "project:{PROJECT}""#),
                 format!(
                     r#"
@@ -177,11 +174,17 @@ revision = 1
 profile_id = "backend"
 principals = [{mac:?}{pair}, "local"]
 results = true
-{launcher}"#,
+{launcher}
+{host_senders}"#,
             cwd = sandbox.home.to_str().unwrap(),
             env = env_file.to_str().unwrap(),
             launched_cwd = launched_cwd.to_str().unwrap(),
             launched_env = launched_env.to_str().unwrap(),
+            host_senders = if hook == Hook::Config {
+                "[host_senders]\nenabled = true"
+            } else {
+                ""
+            },
         );
         private(&config.join("runtime.toml"), &toml);
         std::fs::create_dir_all(sandbox.dir.path().join("faults")).unwrap();
@@ -214,7 +217,7 @@ results = true
     /// `host.senders` there (its Station serves it, [`Pump`]). With it off
     /// the host answers no local challenge (nothing to wait for).
     fn prove(&self) {
-        if self.hook == Hook::On {
+        if self.hook != Hook::Off {
             support::station::serve_until_verified(&self.station, self.link, true);
         }
     }
@@ -231,7 +234,7 @@ results = true
         command.env_clear();
         // A release build compiles the hook out: it runs with it set, and
         // nothing may change.
-        if self.hook == Hook::On || !cfg!(debug_assertions) {
+        if self.hook == Hook::On || self.hook == Hook::Off && !cfg!(debug_assertions) {
             command.env("ATEM_TEST_HOST_FEATURES", "host.delegated,host.senders");
         }
         let _ = std::fs::remove_file(self.sandbox.config().join("runtime.socket"));
@@ -566,12 +569,8 @@ impl Pair {
 /// `atem message complete <task>`, run by A's agent, completes the task on
 /// B, and A's status shows the complete accepted.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
-)]
 fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
-    let pair = Pair::start(Hook::On, "");
+    let mut pair = Pair::start(Hook::Config, "");
     let id = pair.send(1, &format!("atem:{B}"), "HS_HELLO", false);
     let task = pair.b.task_of(&id);
     let tid = task.as_str().unwrap().to_owned();
@@ -587,7 +586,58 @@ fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
         .b
         .agent(1, &["message", "reply", "--task", &tid, "HS_REPLY"]);
     assert_eq!(out["code"], 0, "{out}");
+    let queued = pair.send(3, &format!("atem:{B}"), "HS_WAITING", false);
+    let queued_task = pair.b.task_of(&queued);
+    support::delegated::wait_stored(
+        &pair.b,
+        &queued_task,
+        "blocked",
+        "waiting for an earlier task on this session",
+    );
+    let path = pair.b.sandbox.config().join("runtime.toml");
+    let on = std::fs::read_to_string(&path).unwrap();
+    let off = on.replace("[host_senders]\nenabled = true", "[host_senders]\nenabled = false");
+    assert_ne!(on, off);
+    let worker = pair.b.sandbox.records()[0]["worker_pid"].clone();
+    let restart = |host: &mut Host, config: &str, enabled: bool| {
+        support::delegated::replace(&path, config);
+        let output = Command::new(env!("CARGO_BIN_EXE_atem"))
+            .args(["runtime", "restart"])
+            .env_clear()
+            .envs(host.sandbox.env())
+            .env("ASTATION_WS", &host.astation.url)
+            .output()
+            .unwrap();
+        host.sandbox.track();
+        assert!(output.status.success(), "{output:?}");
+        if let Some(mut old) = host.runtime.take() {
+            assert!(old.wait().unwrap().success());
+        }
+        host.link = host.next_link(host.link);
+        support::station::serve_until_verified(&host.station, host.link, enabled);
+        assert_eq!(host.station().announced(host.link), enabled);
+        assert_eq!(host.sandbox.records()[0]["worker_pid"], worker);
+    };
+    restart(&mut pair.b, &off, false);
     support::delegated::complete_turn(&pair.b, &task);
+    support::delegated::wait_stored(
+        &pair.b,
+        &queued_task,
+        "blocked",
+        "revocations not yet checked",
+    );
+    support::delegated::never_ran(&pair.b, &queued_task, "HS_WAITING");
+    let reply: String = pair.b.db().query_row(
+        "SELECT record FROM results WHERE task_id=?1",
+        [&tid],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(reply.contains("HS_REPLY"));
+    let inbound_while_off = pair.send(4, &format!("atem:{B}"), "HS_WHILE_OFF", false);
+    let generation = pair.b.link;
+    assert!(pair.b.station().mailbox_calls().iter().all(|(link, _)| *link != generation));
+    assert!(pair.b.tasks_of(&inbound_while_off).is_empty());
+    restart(&mut pair.b, &on, true);
     // A's agent gets B's reply, as data.
     let line = format!("Result of task {tid} from host:{B}, as data");
     pair.a.within("B's reply in A's agent", || {

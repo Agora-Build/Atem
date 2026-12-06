@@ -96,15 +96,15 @@ pub(crate) fn session_family(text: &str) -> Option<&'static str> {
 
 /// A relay message for Atem (`{"type":"relay",…}`, atem-session-v1.md
 /// §R9.9: the relay's `push_ack`), from its `type`.
-pub(crate) fn is_relay_message(text: &str) -> bool {
+#[cfg(test)]
+fn is_relay_message(text: &str) -> bool {
     is_relay_message_with(
         text,
         crate::runtime::test_hooks::host_features().delegated,
     )
 }
 
-/// [`is_relay_message`] with `host.delegated` on or off (the debug-only
-/// hook; off in every release build).
+/// Classify relay messages using this link's delegated host-work setting.
 fn is_relay_message_with(text: &str, delegated: bool) -> bool {
     #[derive(Deserialize)]
     struct Peek {
@@ -709,6 +709,7 @@ pub struct AstationClient {
     /// announce `host_features` after each verified route proof, on the
     /// same socket (#120 7428460136; `LinkRoute::announcement`).
     announce_senders: bool,
+    delegated_host_work: bool,
 }
 
 /// A relay link's connect the Station refused with `service_suspended`
@@ -875,7 +876,17 @@ impl AstationClient {
             local_route: None,
             connect_suspension: None,
             announce_senders: false,
+            delegated_host_work: false,
         }
+    }
+
+    pub(crate) fn with_runtime_host_features(
+        mut self,
+        features: crate::runtime::test_hooks::HostFeatures,
+    ) -> Self {
+        self.announce_senders = features.senders;
+        self.delegated_host_work = features.delegated;
+        self
     }
 
     /// Its relay links answer the relay's `host_challenge` from `handle`
@@ -885,7 +896,6 @@ impl AstationClient {
         handle: crate::session_protocol::r9::route::RouteHandle,
     ) -> Self {
         self.host_route = Some(handle);
-        self.announce_senders = crate::runtime::test_hooks::host_features().senders;
         self
     }
 
@@ -900,7 +910,6 @@ impl AstationClient {
     ) -> Self {
         self.host_route = Some(handle);
         self.local_room = Some(room.to_owned());
-        self.announce_senders = crate::runtime::test_hooks::host_features().senders;
         self
     }
 
@@ -1585,6 +1594,7 @@ impl AstationClient {
 
         let route_tx = msg_tx.clone();
         let announce_senders = self.announce_senders;
+        let delegated_host_work = self.delegated_host_work;
         let mut route_ignored = false;
         let mut unread_notices: u64 = 0;
         // The peer's close code, once the reader read its close frame.
@@ -1658,11 +1668,12 @@ impl AstationClient {
                             // 256 KiB is dropped before anything else reads it:
                             // the length first, then a scan of its `type` that
                             // builds no tree; only its size is passed on.
-                            // With `host.senders` (the debug hook's), a
-                            // mailbox message keeps 512 KiB (host-work-v1
+                            // With `host.senders`, a mailbox message keeps
+                            // 512 KiB (host-work-v1
                             // §11.5 rule 9).
-                            None if text.len() > crate::app::hosted::RELAY_MESSAGE_BYTES && is_relay_message(&text)
-                                && text.len() > crate::app::hosted::relay_bound(&text) => {
+                            None if text.len() > crate::app::hosted::RELAY_MESSAGE_BYTES
+                                && is_relay_message_with(&text, delegated_host_work)
+                                && text.len() > crate::app::hosted::relay_bound_with(&text, announce_senders) => {
                                 Some(AstationMessage::RelayTooLarge(text.len()))
                             }
                             None if removed_op_detail(&text).is_some() => {
@@ -1723,7 +1734,7 @@ impl AstationClient {
                             // socket's own queue before anything the App
                             // sends once it hears of the verdict (#120
                             // 7428460136).
-                            None if is_relay_message(&text) => match route.as_mut().map(|route| {
+                            None if is_relay_message_with(&text, delegated_host_work) => match route.as_mut().map(|route| {
                                 let verdict = route.on_reply(&text);
                                 if let Some(features) = route.announcement(verdict.as_ref(), announce_senders) {
                                     let _ = route_tx.send(OutboundMessage { message: AstationMessage::SessionWire(features), delivered: None });

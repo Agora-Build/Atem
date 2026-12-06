@@ -62,8 +62,7 @@ pub enum MenuAction {
 
 /// Whether the runtime's local link answers the Station's challenge that
 /// Astation's proxy forwards ([`App::local_route_proof`], design I.5.8):
-/// only with `host.delegated` on, the debug-only hook, which no release
-/// build turns on.
+/// only when this runtime uses delegated host work.
 pub fn local_route_proof_for(features: crate::runtime::test_hooks::HostFeatures) -> bool {
     features.delegated
 }
@@ -104,7 +103,9 @@ pub struct App {
     /// The host route state the broker keeps current (§R9.7b): the relay
     /// link answers the relay's `host_challenge` from it.
     pub host_route: crate::session_protocol::r9::route::RouteHandle,
-    /// Inside `atem runtime` with `host.delegated` on (the debug-only hook,
+    /// Host-work feature settings from runtime startup, shared with the broker.
+    pub host_features: crate::runtime::test_hooks::HostFeatures,
+    /// Inside `atem runtime` with `host.delegated` on (see
     /// [`local_route_proof_for`]): the local link (Astation's `:8080`) answers
     /// the Station's `host_challenge` that Astation's proxy forwards, from
     /// `host_route` (§R9.7b; the delegated host-work design I.5.8, "Which
@@ -210,6 +211,7 @@ impl App {
             astation_reconnect: true,
             hosted: None,
             host_route: crate::session_protocol::r9::route::new_handle(),
+            host_features: Default::default(),
             local_route_proof: false,
             route_reconnect: None,
             identity_reconnect: None,
@@ -486,6 +488,7 @@ impl App {
         self.astation_connect_rx = Some(rx);
         let host_route = self.host_route.clone();
         let local_route_proof = self.local_route_proof;
+        let host_features = self.host_features;
         let src = crate::profile::Sources {
             config: config.clone(),
             paths: crate::paths::ProfilePaths::default_paths(),
@@ -500,7 +503,9 @@ impl App {
             // 2. Relay (wss://station.agora.build) - remote connection
 
             let local_url = config.astation_ws();
-            let mut client = crate::websocket_client::AstationClient::new().with_profile(src.clone());
+            let mut client = crate::websocket_client::AstationClient::new()
+                .with_profile(src.clone())
+                .with_runtime_host_features(host_features);
 
             // A refused or missing saved session is worth telling a
             // pairing or unlock that waits for this link.
@@ -565,6 +570,7 @@ impl App {
             if let Some(relay_code) = room {
                 let mut relay_client = crate::websocket_client::AstationClient::new()
                     .with_profile(src)
+                    .with_runtime_host_features(host_features)
                     .with_host_route(host_route);
                 match relay_client
                     .connect_relay_identity_without_pairing(&relay_url, &relay_code)

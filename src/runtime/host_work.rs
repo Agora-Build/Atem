@@ -6,7 +6,7 @@ use atem_client::session::host_work::{
     WorkStatus, WorkTask,
 };
 use atem_client::session::messages::{Delivery, Message, MessageReceipt, RecipientReceipt};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::OpenOptions;
@@ -50,6 +50,8 @@ pub struct Config {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
+    pub host_senders: HostSenders,
+    #[serde(default)]
     pub instance: Instance,
     #[serde(default)]
     pub collab: Collab,
@@ -57,6 +59,12 @@ pub struct Config {
     pub profiles: Vec<Profile>,
     #[serde(default)]
     pub routes: Vec<Route>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HostSenders {
+    pub enabled: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
@@ -217,12 +225,9 @@ fn principal_ok(principal: &str) -> bool {
 }
 
 /// What is wrong with a profile's or route's principals (after the paired
-/// Astation filled an empty list), if anything. With `senders`
-/// (`host.senders` on), a route also takes the host-sender consents
-/// `project:<name>` and `host:<host_id>` (design II.2.3); with it off (and
-/// in every release build) they are principals it doesn't know, refused
-/// with main's message: hook off is main.
-fn principals_problem(principals: &[String], route: bool, senders: bool) -> Option<String> {
+/// Astation filled an empty list), if anything. Route consent is retained
+/// while host senders are disabled. Profiles only take member principals.
+fn principals_problem(principals: &[String], route: bool) -> Option<String> {
     use super::delegated::host_senders::Consent;
     if principals.is_empty() {
         return Some(
@@ -238,20 +243,17 @@ fn principals_problem(principals: &[String], route: bool, senders: bool) -> Opti
         if principal_ok(p) || route && p.as_str() == "local" {
             return None;
         }
-        if route && senders && let Some(consent) = Consent::parse(p) {
+        if route && let Some(consent) = Consent::parse(p) {
             return consent.err().map(|why| format!("`{p}`: {why}"));
         }
         Some(format!(
             "`{p}` is not a principal: use {} (`atem runtime check` lists them)",
-            match (route, senders) {
-                (true, false) => {
-                    "`member:<id>`, `service:<id>`, `browser:<id>` or `local` (this runtime's own agents)"
-                }
-                (true, true) => {
+            match route {
+                true => {
                     "`member:<id>`, `service:<id>`, `browser:<id>`, `local` (this runtime's own \
                      agents), `project:<name>` or `host:<host_id>` (host senders)"
                 }
-                (false, _) => "`member:<id>`, `service:<id>` or `browser:<id>`",
+                false => "`member:<id>`, `service:<id>` or `browser:<id>`",
             }
         ))
     })
@@ -305,16 +307,8 @@ fn private_read(path: &Path, limit: u64) -> Result<Vec<u8>> {
 }
 
 impl Config {
-    /// The file at `dir`, as this process's hook reads it
-    /// ([`Config::load_for`] with `test_hooks::host_features`).
+    /// The private configuration at `dir`.
     pub fn load(dir: &Path) -> Result<Self> {
-        Self::load_for(dir, crate::runtime::test_hooks::host_features())
-    }
-
-    /// The file at `dir`, checked with the host features `features` (the
-    /// runtime's own, so a route's host-sender principals load only where
-    /// `host.senders` runs: [`Config::validate_for`]).
-    pub fn load_for(dir: &Path, features: HostFeatures) -> Result<Self> {
         let path = dir.join(CONFIG_FILE);
         let bytes = match private_read(&path, 256 * 1024) {
             Ok(bytes) => bytes,
@@ -329,7 +323,7 @@ impl Config {
         let text = std::str::from_utf8(&bytes).context("runtime.toml is not UTF-8")?;
         let mut config: Self = toml::from_str(text).map_err(|e| schema_error(text, &e))?;
         config.inherit(paired_member(dir));
-        config.validate_for(features)?;
+        config.validate()?;
         Ok(config)
     }
 
@@ -345,20 +339,9 @@ impl Config {
         }
     }
 
-    /// [`Config::validate_for`] with this process's hook.
-    #[cfg(test)]
+    /// Check the file's syntax and approvals independently of runtime features.
     pub fn validate(&self) -> Result<()> {
-        self.validate_for(crate::runtime::test_hooks::host_features())
-    }
-
-    /// The file's rules, with the host features `features`.
-    /// A route's host-sender principals (`project:<name>`, `host:<host_id>`,
-    /// design II.2.3) need `host.senders` in `features` (only the debug-only
-    /// hook turns it on): with it off, a file naming one doesn't load, as on
-    /// main, where they aren't principals at all.
-    pub fn validate_for(&self, features: HostFeatures) -> Result<()> {
         use atem_client::session::wire::is_opaque_id;
-        let senders = features.delegated && features.senders;
         if self.version != 1 || self.profiles.len() > 64 || self.routes.len() > 64 {
             bail!("host config needs version = 1 and at most 64 profiles/routes");
         }
@@ -393,7 +376,7 @@ impl Config {
                     "project must name the cwd's project (its Git remote, else `local:<folder>`)"
                         .into(),
                 )
-            } else if let Some(problem) = principals_problem(&p.principals, false, senders) {
+            } else if let Some(problem) = principals_problem(&p.principals, false) {
                 Some(problem)
             } else if p.args.len() > super::protocol::MAX_ARGS
                 || p.args.iter().map(String::len).sum::<usize>() > super::protocol::MAX_ARGS_BYTES
@@ -436,7 +419,7 @@ impl Config {
             } else if let Some(problem) = labels_problem(&r.labels) {
                 Some(problem)
             } else {
-                principals_problem(&r.principals, true, senders)
+                principals_problem(&r.principals, true)
             };
             if let Some(problem) = problem {
                 bail!("route `{}`: {problem}", r.id);
@@ -1306,6 +1289,32 @@ const STORE_FILE: &str = "host-work.sqlite";
 const NEXT_STORE_FILE: &str = "host-work.sqlite.next";
 
 impl Store {
+    /// Keep enforcing previously loaded control feeds after opting out of
+    /// host messaging. An unreadable store is handled fail-closed at startup.
+    pub(super) fn keeps_control_state(state: &Path) -> Result<bool> {
+        // Paths on macOS can traverse the system's `/var` alias. Resolve
+        // the directory before checking the database file for symlinks.
+        let state = match state.canonicalize() {
+            Ok(state) => state,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let path = state.join(STORE_FILE);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
+            bail!("host work database is not private");
+        }
+        let db = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        super::delegated::feeds::FeedStore::kept_in_db(&db)
+    }
+
     pub fn open(state: &Path) -> Result<Self> {
         Self::open_file(state, STORE_FILE)
     }
@@ -2493,6 +2502,18 @@ impl Store {
 
 pub const EXAMPLE: &str = include_str!("../../configs/runtime.example.toml");
 
+/// Read once at runtime startup, for both the broker and its links.
+pub(super) fn startup_features(dir: &Path) -> HostFeatures {
+    let configured = Config::load(dir).is_ok_and(|config| config.host_senders.enabled);
+    let mut features = super::test_hooks::host_features();
+    features.senders |= configured;
+    // A previous run may have enforced service holds or revocations from
+    // the Station feed. Keep that enforcement when disabling the mailbox.
+    features.delegated |= features.senders
+        || Store::keeps_control_state(&super::state_dir(dir)).unwrap_or(true);
+    features
+}
+
 /// Create the disabled configuration once, without replacing existing approvals.
 pub fn ensure_config(dir: &Path) -> Result<bool> {
     use std::io::Write;
@@ -2595,6 +2616,14 @@ fn route_lines(route: &Route, named: &dyn Fn(&[String]) -> String) -> Vec<String
 pub fn check(dir: &Path) -> Result<()> {
     let paired = paired_member(dir);
     let config = validate(dir)?;
+    println!(
+        "Host senders after runtime restart: {}",
+        if config.host_senders.enabled || super::test_hooks::host_features().senders {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
     println!("Instance labels: {}", config.instance.labels.join(", "));
     println!(
         "Collaboration: {}; per_hour = {}; per_workflow = {}; result_timeout = {}",
@@ -5462,26 +5491,22 @@ profile_id = "backend-codex"
     /// A route's principal error names `local` among the valid ones; a
     /// profile's (which never takes `local`) does not.
     #[test]
-    fn the_route_principal_error_lists_local() {
+    fn the_route_principal_error_lists_route_only_principals() {
         let error = collaboration_error("principals = [\"anyone\"]");
         assert!(
             error.starts_with("route `backend`: `anyone` is not a principal"),
             "{error}"
         );
-        assert!(
-            error.contains("`member:<id>`, `service:<id>`, `browser:<id>` or `local`"),
-            "{error}"
-        );
+        for principal in ["`local`", "`project:<name>`", "`host:<host_id>`"] {
+            assert!(error.contains(principal), "{error}");
+        }
         let mut config: Config = toml::from_str(PROFILE).unwrap();
         config.inherit(Some("member:owner".into()));
         config.profiles[0].principals = vec!["anyone".into()];
         let error = config.validate().err().unwrap().to_string();
-        assert!(!error.contains("`local`"), "{error}");
-    }
-
-    /// The hook's value with host senders on.
-    fn senders_on() -> HostFeatures {
-        HostFeatures::parse("host.delegated,host.senders").unwrap()
+        for principal in ["`local`", "`project:<name>`", "`host:<host_id>`"] {
+            assert!(!error.contains(principal), "{error}");
+        }
     }
 
     /// [`PROFILE`] whose route names `principals` (a TOML array).
@@ -5492,41 +5517,12 @@ profile_id = "backend-codex"
         config
     }
 
-    /// Design II.2.3: a route's `principals` take `project:<name>` (the
-    /// hosts a signed project lists, when this host is in it too) and
-    /// `host:<host_id>` (that host) only with `host.senders` on (the
-    /// debug-only hook's, which needs `host.delegated`). With it off (and in
-    /// every release build) both are refused when the file loads with
-    /// exactly main's message for a principal it doesn't know: hook off is
-    /// main. Names follow the shared core's project grammar, ids the device
-    /// list's; a profile never takes either.
+    /// Valid route consents remain loadable with the opt-in off.
     #[test]
-    fn host_sender_route_principals_need_the_hook() {
+    fn host_sender_route_principals_are_valid_when_disabled() {
         let ok = route_principals(r#"["local", "project:astation", "host:Host_B.1-b:2"]"#);
-        ok.validate_for(senders_on()).unwrap();
-        for features in [
-            HostFeatures::default(),
-            HostFeatures::parse("host.delegated").unwrap(),
-        ] {
-            for (principals, refused) in [
-                (r#"["project:astation"]"#, "project:astation"),
-                (r#"["host:host-b"]"#, "host:host-b"),
-                (r#"["local", "project:A b"]"#, "project:A b"),
-            ] {
-                assert_eq!(
-                    route_principals(principals)
-                        .validate_for(features)
-                        .unwrap_err()
-                        .to_string(),
-                    format!(
-                        "route `backend`: `{refused}` is not a principal: use `member:<id>`, \
-                         `service:<id>`, `browser:<id>` or `local` (this runtime's own agents) \
-                         (`atem runtime check` lists them)"
-                    ),
-                    "{features:?}"
-                );
-            }
-        }
+        assert!(!ok.host_senders.enabled);
+        ok.validate().unwrap();
         let too_long = format!("[\"project:{}\"]", "a".repeat(33));
         for (principals, problem) in [
             (
@@ -5559,7 +5555,7 @@ profile_id = "backend-codex"
             ),
         ] {
             let error = route_principals(principals)
-                .validate_for(senders_on())
+                .validate()
                 .unwrap_err()
                 .to_string();
             assert!(error.starts_with("route `backend`: "), "{error}");
@@ -5568,7 +5564,7 @@ profile_id = "backend-codex"
         // Not the forms at all: as on main, and the list names the new ones.
         for other in [r#"["Project:a"]"#, r#"["hosts:a"]"#, r#"["project"]"#] {
             let error = route_principals(other)
-                .validate_for(senders_on())
+                .validate()
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("is not a principal"), "{error}");
@@ -5577,17 +5573,11 @@ profile_id = "backend-codex"
                 "{error}"
             );
         }
-        // With the hook off the list of principals is main's.
-        let error = route_principals(r#"["hosts:a"]"#)
-            .validate_for(HostFeatures::default())
-            .unwrap_err()
-            .to_string();
-        assert!(!error.contains("host senders"), "{error}");
         // A profile never takes them.
         let mut profile = route_principals(r#"["local"]"#);
         for principal in ["project:astation", "host:host-b"] {
             profile.profiles[0].principals = vec![principal.into()];
-            let error = profile.validate_for(senders_on()).unwrap_err().to_string();
+            let error = profile.validate().unwrap_err().to_string();
             assert!(
                 error.starts_with(&format!(
                     "profile `backend-codex`: `{principal}` is not a principal"
@@ -5597,34 +5587,51 @@ profile_id = "backend-codex"
         }
     }
 
-    /// `Config::load_for` checks the file with the features it is given
-    /// (the runtime's own), `Config::load` with this process's hook (off in
-    /// the tests).
     #[test]
-    fn a_file_with_host_sender_principals_loads_only_with_the_hook() {
+    fn a_file_with_host_sender_routes_loads_after_opt_out() {
         let dir = tempfile::tempdir().unwrap();
         let text = PROFILE.replace(
             "project = \"local:backend\"\n",
             "project = \"local:backend\"\nprincipals = [\"member:owner\"]\n",
         );
-        write_config(
-            dir.path(),
-            &format!("{text}principals = [\"project:astation\"]\n"),
-        );
-        let error = load_error(dir.path());
-        assert!(
-            error.starts_with("route `backend`: `project:astation` is not a principal: use"),
-            "{error}"
-        );
-        let config = Config::load_for(dir.path(), senders_on()).unwrap();
-        assert_eq!(config.routes[0].principals, ["project:astation"]);
+        let text = format!(r#"{text}principals = ["project:astation", "host:host-b"]
+
+[host_senders]
+enabled = true
+"#);
+        write_config(dir.path(), &text);
+        let on = startup_features(dir.path());
+        assert!(on.senders && on.delegated);
+        write_config(dir.path(), &text.replace("[host_senders]\nenabled = true", "[host_senders]\nenabled = false"));
+        assert!(!startup_features(dir.path()).senders);
+        let config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.routes[0].principals, ["project:astation", "host:host-b"]);
+        assert!(config.enabled);
+    }
+
+    #[test]
+    fn host_senders_status_opt_out_retains_service_control_enforcement() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&profile, &alias).unwrap();
+        let state = crate::runtime::state_dir(&alias);
+        assert_eq!(startup_features(&alias), HostFeatures::default());
+        let store = Store::open(&state).unwrap();
+        assert!(!Store::keeps_control_state(&state).unwrap());
+        assert!(!startup_features(&alias).delegated);
+        super::super::delegated::feeds::FeedStore::prepare(&store).unwrap();
+        drop(store);
+        let features = startup_features(&alias);
+        assert!(features.delegated);
+        assert!(!features.senders);
     }
 
     /// The dev-host artifact's two profiles (`scripts/dev-host/profiles`,
     /// packaged by `scripts/package-dev-host.sh`), installed under a ROOT as
-    /// `env.sh setup` installs them: on a paired host they load with the
-    /// hook's `host.senders` and only with it (their routes consent to the
-    /// signed project), and each profile passes the launch check `atem
+    /// `env.sh setup` installs them: their routes consent to the signed
+    /// project, and each profile passes the launch check `atem
     /// runtime check` runs (its directory, project and env file).
     #[test]
     fn dev_host_profiles_load_with_host_senders() {
@@ -5650,17 +5657,7 @@ profile_id = "backend-codex"
             std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
             let mut config: Config = toml::from_str(&installed(runtime_toml)).unwrap();
             config.inherit(Some("member:owner".into()));
-            config.validate_for(senders_on()).unwrap();
-            let error = config
-                .validate_for(HostFeatures::default())
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.starts_with(&format!(
-                    "route `{name}`: `project:atem-p2-dev` is not a principal"
-                )),
-                "{error}"
-            );
+            config.validate().unwrap();
             assert!(config.enabled);
             let profile = config.profile(name).unwrap();
             assert_eq!(profile.provider, "claude");

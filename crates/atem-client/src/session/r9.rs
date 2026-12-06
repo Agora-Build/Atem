@@ -1199,6 +1199,7 @@ pub enum Incoming {
     HostPolicyResult(Box<crate::session::host_policy::HostPolicyResult>),
     HostWorkResult(Box<crate::session::host_work::Response>),
     HostPolicyChanged(Box<crate::session::host_policy::HostPolicyChanged>),
+    HostSendersStatus(crate::session::host_senders_status::Status),
     /// A `control_records_result` (H→C).
     ControlRecordsResult(ControlRecordsResult),
     /// A `host_enc_key` (H→C), the answer to `host_enc_key_get` or
@@ -1249,6 +1250,9 @@ impl Incoming {
             "host_policy_changed" => Incoming::HostPolicyChanged(Box::new(
                 crate::session::host_policy::HostPolicyChanged::from_data(data)?,
             )),
+            crate::session::host_senders_status::RESULT => Incoming::HostSendersStatus(
+                crate::session::host_senders_status::Status::from_message(&root)?,
+            ),
             "control_records_result" => {
                 Incoming::ControlRecordsResult(ControlRecordsResult::from_data(data)?)
             }

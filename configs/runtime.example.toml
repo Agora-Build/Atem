@@ -11,6 +11,11 @@
 version = 1
 enabled = false
 
+# Opt in to cross-machine host messaging. Apply with `atem runtime restart`.
+# Receiving work also requires enabled = true above and an approved route.
+[host_senders]
+enabled = false
+
 # -- Local agent collaboration (optional, off by default) ----------------------
 # Owner labels address agents, never authorize work. Names use 1-32 lowercase
 # ASCII letters, digits or hyphens. At most 64 labels per instance or route.

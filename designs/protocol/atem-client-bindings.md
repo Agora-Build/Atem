@@ -403,6 +403,7 @@ list / acquire / renew / release / submit_prompt / submit_interrupt /
 submit_stop / submit_approval / submit_rule_revoke / receipt_query /
 approval_seen / revoke_grant / send_membership / terminal_subscribe /
 chat_open / send_host_enc_key_new       → Outgoing{id, frame}   send; replies carry re = id
+host_senders_status(now)                → Outgoing{id, frame}   on a native attachment with host.senders.status
 send_json(message_json, now)            → frame                 send (other terminal-v1/chat-v1 messages)
 on_frame(frame, now)                    → [ClientEvent]
 ```
@@ -428,6 +429,13 @@ Effects and timers:
   inventory" below).
 - **`ClientEvent::Outgoing{frame}`**: send it now (a chat resync `open`).
 - **`ClientEvent::MembershipHead{head, pending_recovery}`**: as `fetch_to`.
+- **`ClientEvent::HostSendersStatus{re, state}`**: the correlated result of
+  `host_senders_status` on this attachment. Swift calls
+  `hostSendersStatus(nowMs: UInt64) throws -> Outgoing` and receives
+  `.hostSendersStatus(re: String, state: String)` through `onFrame`.
+  The host checks the caller's current native `manage` role. State is
+  `disabled`, `paused` or `enabled`. See the
+  [status wire contract](atem-host-work-v1.md#host-sender-status).
 - **`ClientEvent::Fenced{code, detail}`**: the attachment is over
   (`unauthorized` with `removed`, `expired`, `grant revoked`, …, or
   `account_frozen`); the channel is closed. Reconnect to learn more.
@@ -1962,8 +1970,7 @@ an object with a key outside these is refused (`malformed`).
 
 ### Mailbox calls
 
-A host sender's mailbox calls (host-work-v1 §11.5, "The mailbox calls";
-**planned**: no release build advertises `host.senders`) go over the same
+A host sender's mailbox calls (host-work-v1 §11.5, "The mailbox calls") go over the same
 link: a host puts a sealed object into another host's mailbox
 (`mailbox_put`), reads its own (`mailbox_sync`) and marks each object done
 (`mailbox_done`); the Station answers each, echoing its `request_id`. The

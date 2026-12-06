@@ -27,6 +27,7 @@ pub mod chat;
 pub mod client;
 pub mod framing;
 pub mod host_policy;
+pub mod host_senders_status;
 pub mod host_work;
 pub mod messages;
 pub mod select;

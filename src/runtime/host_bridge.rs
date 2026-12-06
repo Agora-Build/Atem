@@ -711,6 +711,7 @@ impl HostBridge {
     /// Opens the journal in `dir` (one broker per config dir: another
     /// process holding it is an error), takes the next runtime epoch and
     /// builds the host under `profile`'s current identity.
+    #[cfg(test)]
     pub fn open(
         dir: &Path,
         profile: Option<&crate::profile::Sources>,
@@ -719,9 +720,7 @@ impl HostBridge {
         Self::open_with_features(dir, profile, clock, super::test_hooks::host_features())
     }
 
-    /// [`HostBridge::open`] with the delegated host-work features `features`
-    /// (the debug-only hook's, read once when the runtime starts; tests give
-    /// their own).
+    /// Open the journal using the runtime's startup feature settings.
     pub(super) fn open_with_features(
         dir: &Path,
         profile: Option<&crate::profile::Sources>,
@@ -926,6 +925,8 @@ impl HostBridge {
             project_unread: HashMap::new(),
             r9: {
                 let mut r9 = R9Host::with_pairing(r9host::Limits::default(), Some(dir), vouch);
+                r9.set_delegated_features(features.delegated, features.alerts);
+                r9.set_senders_feature(features.senders);
                 // With `host.delegated` on, no service holds session-v1 until
                 // the control state is loaded and read (ruling T35c).
                 r9.start_services_unchecked(features.delegated);

@@ -123,18 +123,17 @@ impl HostBridge {
         permit: &Arc<AtomicBool>,
     ) -> (SpawnGuard, PreSpawnCheck) {
         let (profile, expires_at) = (&launch.profile, launch.expires_at);
-        let (flag, dir, view, approved, features) = (
+        let (flag, dir, view, approved) = (
             permit.clone(),
             self.work.dir.clone(),
             self.start_view.clone(),
             profile.clone(),
-            self.features,
         );
         // After the spawn, up to `start`: the fences, as a v1 launch's
         // guard, its expiry on the delegated clock.
         let guard: SpawnGuard = Arc::new(move || {
             flag.load(Ordering::SeqCst)
-                && Config::load_for(&dir, features)
+                && Config::load(&dir)
                     .is_ok_and(|c| c.enabled && c.profile(&approved.id) == Some(&approved))
                 && view
                     .lock()
@@ -143,12 +142,11 @@ impl HostBridge {
                     .is_some_and(|d| d < expires_at)
                 && crate::memory::project::project_key_for(&approved.cwd) == approved.project
         });
-        let (flag, dir, view, start, features) = (
+        let (flag, dir, view, start) = (
             permit.clone(),
             self.work.dir.clone(),
             self.start_view.clone(),
             launch.clone(),
-            self.features,
         );
         let host_launch = host_launch.map(str::to_owned);
         let check: PreSpawnCheck = Arc::new(move || {
@@ -160,7 +158,7 @@ impl HostBridge {
             if !flag.load(Ordering::SeqCst) {
                 return PreSpawn::Fence;
             }
-            let Ok(config) = Config::load_for(&dir, features) else {
+            let Ok(config) = Config::load(&dir) else {
                 return PreSpawn::Wait;
             };
             if !config.enabled {
