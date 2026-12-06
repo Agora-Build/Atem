@@ -7,7 +7,9 @@
 //! recipient included: no channel admits one, host-work-v1 §11.5), and a
 //! `host_work_result` it reads is taken only when it answers its request (a
 //! `reply_query`'s non-null reply only with the asked task's `result_id`;
-//! a `work` status only of the task the request named). One that answers
+//! a `work` status only of the task the request named; a `routes` result
+//! to a `host_routes` naming one session only when every route lists that
+//! session at the process generation asked). One that answers
 //! nothing fails `on_frame` with `malformed` and the connection closes the
 //! channel, like any unbound result: the app reconnects and asks again with
 //! a new id. (The Rust core's `Attached` returns the error and leaves the

@@ -643,9 +643,14 @@ pub struct RouteSession {
 
 /// One route of a `routes` result (`host_routes`): its id and current
 /// revision (what `work_enqueue` names), its profile, the profile's label
-/// (a route has none of its own), and the live sessions it matches in the
-/// caller's scope, sorted by `session_id`, each once. Never its
-/// `principals`.
+/// (a route has no display label of its own; its `labels` in
+/// `runtime.toml` are selectors for agents and are never sent), and the
+/// live sessions it matches in the caller's scope. Never its `principals`.
+/// **Atem's reading, for Astation's confirmation:** the sessions are
+/// sorted by `session_id`, each once (one process generation), at most
+/// [`MAX_ROUTE_SESSIONS`]; and a result for a `host_routes` naming a
+/// session answers it only when every route lists that session at the
+/// process generation asked ([`Response::answers`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteInfo {

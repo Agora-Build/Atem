@@ -97,8 +97,8 @@ profile_id = "backend-codex"
 A route (`id`, `revision`, `profile_id`, `principals`) names a profile and who
 may send work to sessions that match it; its `revision` follows the profile's
 rule. At most 64 profiles and 64 routes. A route has no display label of its
-own (its `labels` address agents, section 2's collaboration): clients show
-its profile's `label`.
+own (its `labels` are selectors that address agents in local collaboration,
+never sent to clients): clients show its profile's `label`.
 
 **Principals.** Entries are `member:<device_id>`, `service:<device_id>` or
 `browser:<grant_id>`: enrolled identities, not hostnames or logins. A profile
