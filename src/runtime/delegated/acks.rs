@@ -69,13 +69,23 @@
 //!   association or it isn't, so the next one there would be refused too,
 //!   and closing the gates again with each); the book goes on at the next
 //!   connection, where everything sent on the refused one goes again: its
-//!   results read as never sent (ruling T36b, N4), so a second refused
-//!   connection in a row that never took one loses none. The feed store
-//!   marks them unsent in the table too ([`AckBook::unsent`]), so a later
-//!   start reads them as not delivered ([`AckBook::owed`]: a result kept
-//!   only to go once per connection is delivered once sent and not refused
-//!   since; the coordinator's ruling on brief C, #120 7450924202); what
-//!   the book sends is the same either way.
+//!   results read as never sent (in memory; ruling T36b, N4), so a second
+//!   refused connection in a row that never took one loses none.
+//! - **Delivered** (for an opted-out host's start, `host_work::Kept`: a
+//!   removed service's revoke stops keeping the control feeds only once
+//!   nothing is owed for its records; the removal: agreed with Astation,
+//!   #120 7450924202; the acknowledgments: Atem's own condition, stricter
+//!   than that answer). A
+//!   result kept only to go again once per connection is delivered once a
+//!   connection it went on ended with no refusal (a suspension's counts
+//!   for every connection on its socket), or lasted [`ONCE_KEPT_MS`] with
+//!   none: the rule that spends a result that goes once. The book records it in the row (`delivered_gen`, written where
+//!   it would spend a result that goes once; kept when the result goes
+//!   again; cleared when a new result replaces it). Nothing it sends
+//!   depends on it. A mark whose write fails leaves the row owed.
+//!   [`AckBook::owed`] reads it, read only: a row with no mark, one that
+//!   goes once (until spent), a service's own revoke (until the book drops
+//!   it, its window over), and a row that doesn't read are owed.
 //! - **The cursor** ("the ack of the cursor itself goes on"). An ack also
 //!   goes when the committed cursor moved since the last ack of this run,
 //!   with whatever results are due (none, for a page with no record).
@@ -152,10 +162,10 @@ const TABLE: &str = "CREATE TABLE IF NOT EXISTS control_acks (
     origin TEXT NOT NULL, feed_id TEXT NOT NULL, key TEXT NOT NULL, principal TEXT NOT NULL,
     digest TEXT NOT NULL, effects TEXT NOT NULL, resend_until_ms INTEGER, sent_gen INTEGER,
     sent_ms INTEGER, alone INTEGER NOT NULL DEFAULT 0, applied_seq INTEGER,
-    superseded_by INTEGER, PRIMARY KEY(principal, key))";
+    superseded_by INTEGER, delivered_gen INTEGER, PRIMARY KEY(principal, key))";
 
 /// The columns a table of an earlier build lacks, in the order they came.
-const NEW_COLUMNS: [&str; 2] = ["applied_seq", "superseded_by"];
+const NEW_COLUMNS: [&str; 3] = ["applied_seq", "superseded_by", "delivered_gen"];
 
 /// The table, made if missing; one of an earlier build gets its new
 /// columns first.
@@ -441,6 +451,18 @@ enum Sent {
     },
 }
 
+/// Whether a result sent on connection `l` at `D` = `at_ms` was taken
+/// there, judged on `link` at `now_d` (`held`: the connection a refusal
+/// came on): no refusal came on `l`, and `l` ended (another connection
+/// now) or lasted [`ONCE_KEPT_MS`] (review m1).
+fn taken(l: Link, at_ms: Option<u64>, link: Link, held: Option<Link>, now_d: Option<u64>) -> bool {
+    Some(l) != held
+        && (l != link
+            || at_ms
+                .zip(now_d)
+                .is_some_and(|(at, d)| d >= at.saturating_add(ONCE_KEPT_MS)))
+}
+
 /// One result the book holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
@@ -456,6 +478,10 @@ struct Row {
     alone: bool,
     /// An entry's lifted by a later readmit (its `seq`): kept, never due.
     superseded: Option<u64>,
+    /// Delivered (the module docs): a result kept only to go once per
+    /// connection, sent on a connection that ended with no refusal (or
+    /// lasted [`ONCE_KEPT_MS`] with none). Nothing it sends depends on it.
+    delivered: bool,
 }
 
 impl Row {
@@ -506,15 +532,25 @@ impl Row {
     fn spent(&self, link: Link, held: Option<Link>, now_d: Option<u64>) -> bool {
         match (self.resend, self.sent) {
             (_, Sent::Never) | (Resend::Once, Sent::Earlier) => false,
-            (Resend::Once, Sent::On { link: l, at_ms }) => {
-                Some(l) != held
-                    && (l != link
-                        || at_ms
-                            .zip(now_d)
-                            .is_some_and(|(at, d)| d >= at.saturating_add(ONCE_KEPT_MS)))
-            }
+            (Resend::Once, Sent::On { link: l, at_ms }) => taken(l, at_ms, link, held, now_d),
             (Resend::Until(until), _) => now_d.is_some_and(|d| d >= until),
             (Resend::PerConnection, _) => false,
+        }
+    }
+
+    /// Delivered now, on `link` at `now_d` (`held`: the connection a
+    /// refusal came on), and not marked yet: one kept only to go once per
+    /// connection, sent on this run on a connection that ended with no
+    /// refusal, or that lasted [`ONCE_KEPT_MS`] with none ([`taken`], the
+    /// rule that spends one that goes once). The connection's generation.
+    fn delivered_on(&self, link: Link, held: Option<Link>, now_d: Option<u64>) -> Option<u64> {
+        match (self.resend, self.sent, self.delivered) {
+            (Resend::PerConnection, Sent::On { link: l, at_ms }, false)
+                if taken(l, at_ms, link, held, now_d) =>
+            {
+                Some(l.0)
+            }
+            _ => None,
         }
     }
 
@@ -543,16 +579,17 @@ impl Row {
         (self.principal.clone(), self.subject.key())
     }
 
-    /// The row in `tx`, its sent marks cleared (an upsert by its key).
+    /// The row in `tx`, its sent and delivered marks cleared (an upsert by
+    /// its key: a new result, not delivered yet).
     fn write(&self, tx: &Connection) -> Result<()> {
         tx.execute(
-            "INSERT INTO control_acks(origin,feed_id,key,principal,digest,effects,resend_until_ms,sent_gen,sent_ms,alone,applied_seq,superseded_by)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,NULL,NULL,?8,?9,?10)
+            "INSERT INTO control_acks(origin,feed_id,key,principal,digest,effects,resend_until_ms,sent_gen,sent_ms,alone,applied_seq,superseded_by,delivered_gen)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,NULL,NULL,?8,?9,?10,NULL)
             ON CONFLICT(principal,key) DO UPDATE SET origin=excluded.origin,
                 feed_id=excluded.feed_id, digest=excluded.digest, effects=excluded.effects,
                 resend_until_ms=excluded.resend_until_ms, sent_gen=NULL, sent_ms=NULL,
                 alone=excluded.alone, applied_seq=excluded.applied_seq,
-                superseded_by=excluded.superseded_by",
+                superseded_by=excluded.superseded_by, delivered_gen=NULL",
             params![
                 self.origin,
                 self.feed_id,
@@ -572,7 +609,7 @@ impl Row {
 
 /// The columns [`read_rows`] reads, in its order.
 const COLUMNS: &str = "origin, feed_id, key, principal, digest, effects, resend_until_ms, sent_gen,
-    alone, applied_seq, superseded_by";
+    alone, applied_seq, superseded_by, delivered_gen";
 
 /// The rows `sql` (selecting [`COLUMNS`]) gives with `params`, each as the
 /// book reads it: `None` for one that doesn't read, or that the shared
@@ -593,44 +630,45 @@ fn read_rows(
             r.get::<_, i64>(8).ok(),
             r.get::<_, Option<i64>>(9).ok(),
             r.get::<_, Option<i64>>(10).ok(),
+            r.get::<_, Option<i64>>(11).ok(),
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(
-            row.ok()
-                .and_then(|(texts, resend, sent, alone, applied_seq, superseded)| {
-                    let (Some(origin), Some(feed_id), Some(key), Some(principal)) =
-                        (texts.0, texts.1, texts.2, texts.3)
-                    else {
-                        return None;
-                    };
-                    let digest = Hash32::from_hex(&texts.4?).ok()?;
-                    let subject = Subject::read(key, digest, applied_seq?)?;
-                    // Only an entry is lifted by a readmit.
-                    let superseded = match (superseded?, &subject) {
-                        (None, _) => None,
-                        (Some(seq), Subject::Entry { .. }) => Some(u64::try_from(seq).ok()?),
-                        (Some(_), Subject::Record { .. }) => return None,
-                    };
-                    let row = Row {
-                        origin,
-                        feed_id,
-                        principal,
-                        subject,
-                        effects: read_effects(&texts.5?).ok()?,
-                        resend: Resend::read(resend?)?,
-                        sent: if sent?.is_some() {
-                            Sent::Earlier
-                        } else {
-                            Sent::Never
-                        },
-                        alone: alone? != 0,
-                        superseded,
-                    };
-                    writable(&row.result()).then_some(row)
-                }),
-        );
+        out.push(row.ok().and_then(
+            |(texts, resend, sent, alone, applied_seq, superseded, delivered)| {
+                let (Some(origin), Some(feed_id), Some(key), Some(principal)) =
+                    (texts.0, texts.1, texts.2, texts.3)
+                else {
+                    return None;
+                };
+                let digest = Hash32::from_hex(&texts.4?).ok()?;
+                let subject = Subject::read(key, digest, applied_seq?)?;
+                // Only an entry is lifted by a readmit.
+                let superseded = match (superseded?, &subject) {
+                    (None, _) => None,
+                    (Some(seq), Subject::Entry { .. }) => Some(u64::try_from(seq).ok()?),
+                    (Some(_), Subject::Record { .. }) => return None,
+                };
+                let row = Row {
+                    origin,
+                    feed_id,
+                    principal,
+                    subject,
+                    effects: read_effects(&texts.5?).ok()?,
+                    resend: Resend::read(resend?)?,
+                    sent: if sent?.is_some() {
+                        Sent::Earlier
+                    } else {
+                        Sent::Never
+                    },
+                    alone: alone? != 0,
+                    superseded,
+                    delivered: delivered?.is_some(),
+                };
+                writable(&row.result()).then_some(row)
+            },
+        ));
     }
     Ok(out)
 }
@@ -690,16 +728,12 @@ impl AckBook {
 
     /// Whether the book in `db` still owes `principal`'s Station a result,
     /// read only (no table made, nothing written; a start's mode decision,
-    /// `host_work::Store::kept_at_start`): a row for it that the book would
-    /// still send, or one that doesn't read. A row kept only to be sent
-    /// again once per connection (a revoke not signed by the service
-    /// itself, an `interrupt_running` result, a kept duplicate) is
-    /// delivered once it was sent and not refused since: a refusal or a
-    /// suspension marks what went on its connection unsent, on disk too
-    /// ([`AckBook::unsent`]). One that goes once, and a service's own
-    /// revoke inside its resend window, are owed while the book holds
-    /// them (it drops them once spent). No book, nothing owed; a table
-    /// that can't be read owes (fail safe).
+    /// `host_work::Store::kept_at_start`; the module docs, "Delivered"): a
+    /// row kept only to go once per connection with no delivered mark, one
+    /// that goes once (until spent), a service's own revoke (until the book
+    /// drops it, its window over), or a row that doesn't read. No book,
+    /// nothing owed; a table that can't be read (one of an earlier build
+    /// with no `delivered_gen` included) owes (fail safe).
     pub fn owed(db: &Connection, principal: &str) -> Result<bool> {
         let made: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_acks')",
@@ -714,25 +748,9 @@ impl AckBook {
             return Ok(true);
         };
         Ok(rows.iter().any(|row| match row {
-            Some(row) => !(row.resend == Resend::PerConnection && row.sent != Sent::Never),
+            Some(row) => !(row.resend == Resend::PerConnection && row.delivered),
             None => true,
         }))
-    }
-
-    /// What a refusal or a suspension marked unsent in memory
-    /// ([`AckBook::on_refused`], [`AckBook::on_suspended`],
-    /// [`AckBook::on_socket_suspended`]: `rows`), marked so in `db` too, so
-    /// that a later start reads them as not delivered ([`AckBook::owed`]).
-    /// Their sending is as before: a row sent on an earlier run goes again
-    /// on any connection, as one never sent does.
-    pub fn unsent(db: &Connection, rows: &[(String, String)]) -> Result<()> {
-        for (principal, key) in rows {
-            db.execute(
-                "UPDATE control_acks SET sent_gen=NULL, sent_ms=NULL WHERE principal=?1 AND key=?2",
-                params![principal, key],
-            )?;
-        }
-        Ok(())
     }
 
     /// The results of records applied in `tx`, the records' own transaction
@@ -814,6 +832,7 @@ impl AckBook {
                 sent: Sent::Never,
                 alone,
                 superseded: acked.superseded,
+                delivered: false,
             };
             row.write(tx)?;
             match held {
@@ -900,6 +919,7 @@ impl AckBook {
                 sent: Sent::Never,
                 alone: false,
                 superseded: acked.superseded,
+                delivered: false,
             }
             .write(tx)?;
         }
@@ -989,8 +1009,9 @@ impl AckBook {
     /// acknowledged, and what is spent (one sent once, on a connection that
     /// ended or lasted [`ONCE_KEPT_MS`] with no refusal; a result past its
     /// resends; one read from another Station's feed than `link`'s) leaves
-    /// the book, in `tx`. Whether anything changed (else nothing was
-    /// written).
+    /// the book, in `tx`; one kept only to go once per connection, taken so
+    /// where it went last, is marked delivered first (the module docs).
+    /// Whether anything changed (else nothing was written).
     pub fn sent(
         &mut self,
         tx: &Connection,
@@ -999,6 +1020,23 @@ impl AckBook {
         sent: &[DueAck],
     ) -> Result<bool> {
         let mut changed = false;
+        // Delivered first, from where each went last (a new send would
+        // replace it): what spends one that goes once.
+        let id = (link.link_gen, link.socket);
+        for row in &mut self.rows {
+            if let Some(generation) = row.delivered_on(id, self.held, now_d) {
+                tx.execute(
+                    "UPDATE control_acks SET delivered_gen=?3 WHERE principal=?1 AND key=?2",
+                    params![
+                        row.principal,
+                        row.subject.key(),
+                        i64::try_from(generation).unwrap_or(i64::MAX),
+                    ],
+                )?;
+                row.delivered = true;
+                changed = true;
+            }
+        }
         for (principal, key) in self.mark_sent(link, now_d, sent) {
             tx.execute(
                 "UPDATE control_acks SET sent_gen=?3, sent_ms=?4 WHERE principal=?1 AND key=?2",
@@ -1063,20 +1101,22 @@ impl AckBook {
         marked
     }
 
-    /// Whether [`AckBook::sent`] with nothing sent would remove something:
-    /// a result past its resends, or one read from another Station's feed
-    /// than `link`'s.
+    /// Whether [`AckBook::sent`] with nothing sent would change something:
+    /// remove a result past its resends, or one read from another
+    /// Station's feed than `link`'s, or mark one delivered.
     pub fn tidy_due(&self, link: &StationLink, now_d: Option<u64>) -> bool {
-        self.rows.iter().any(|r| r.gone(link, self.held, now_d))
+        let id = (link.link_gen, link.socket);
+        self.rows.iter().any(|r| {
+            r.gone(link, self.held, now_d) || r.delivered_on(id, self.held, now_d).is_some()
+        })
     }
 
     /// `control_ack_refused` (Decision 20): nothing advances (the module
     /// docs); nothing more goes on the connection the last ack went on, and
-    /// what went on it reads as never sent, so it goes on the
+    /// what went on it reads as never sent (in memory), so it goes on the
     /// next connection that takes it, however many refused connections
-    /// come first (ruling T36b, N4). The rows marked unsent, for
-    /// [`AckBook::unsent`].
-    pub fn on_refused(&mut self) -> Vec<(String, String)> {
+    /// come first (ruling T36b, N4).
+    pub fn on_refused(&mut self) {
         self.refusals += 1;
         // While a suspension holds a connection, a refusal is the
         // suspension's (the suspended Station refuses the link's calls):
@@ -1085,16 +1125,13 @@ impl AckBook {
         if !self.held_by_suspension {
             self.held = self.link;
         }
-        let mut unsent = Vec::new();
         if let Some(refused) = self.link {
             for row in &mut self.rows {
                 if matches!(row.sent, Sent::On { link, .. } if link == refused) {
                     row.sent = Sent::Never;
-                    unsent.push(row.id());
                 }
             }
         }
-        unsent
     }
 
     /// The Station suspended this host's service on `link`'s socket (the
@@ -1102,41 +1139,33 @@ impl AckBook {
     /// a refusal, but for every connection on that socket (a
     /// re-authentication's generations too), whatever the last ack's was:
     /// nothing more goes on `link`, and what went on that socket reads as
-    /// never sent, so it goes on the next connection that takes
+    /// never sent (in memory), so it goes on the next connection that takes
     /// it. Nothing is taken as delivered. On Astation's local link the hold
     /// ends when the Station serves the link again
-    /// ([`AckBook::on_resumed`]). The rows marked unsent, for
-    /// [`AckBook::unsent`].
-    pub fn on_suspended(&mut self, link: &StationLink) -> Vec<(String, String)> {
+    /// ([`AckBook::on_resumed`]).
+    pub fn on_suspended(&mut self, link: &StationLink) {
         let held = (link.link_gen, link.socket);
         self.suspensions += 1;
         self.held = Some(held);
         self.held_by_suspension = true;
-        let mut unsent = Vec::new();
         for row in &mut self.rows {
             if matches!(row.sent, Sent::On { link: (_, socket), .. } if socket == held.1) {
                 row.sent = Sent::Never;
-                unsent.push(row.id());
             }
         }
-        unsent
     }
 
     /// A suspension's notice for `socket` that no Station link took (its
     /// socket gone first: review N2): what went on that socket reads as
-    /// never sent, so it goes on the next connection. Nothing
-    /// is held: nothing more can go on a gone socket. The rows marked
-    /// unsent, for [`AckBook::unsent`].
-    pub fn on_socket_suspended(&mut self, socket: u64) -> Vec<(String, String)> {
+    /// never sent (in memory), so it goes on the next connection. Nothing
+    /// is held: nothing more can go on a gone socket.
+    pub fn on_socket_suspended(&mut self, socket: u64) {
         self.suspensions += 1;
-        let mut unsent = Vec::new();
         for row in &mut self.rows {
             if matches!(row.sent, Sent::On { link: (_, s), .. } if s == socket) {
                 row.sent = Sent::Never;
-                unsent.push(row.id());
             }
         }
-        unsent
     }
 
     /// A suspension on Astation's local link ended: the Station serves the

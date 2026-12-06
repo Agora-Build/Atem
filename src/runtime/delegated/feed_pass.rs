@@ -620,13 +620,8 @@ impl HostBridge {
     /// sync closed the gates already; the book takes nothing as delivered
     /// and sends nothing more on that connection ([`super::acks`]).
     pub(crate) fn ack_refused(&mut self) {
-        if let State {
-            feeds: Feeds::Loaded(feeds),
-            store: Some(store),
-            ..
-        } = &mut self.work
-        {
-            feeds.acks_refused(store);
+        if let Feeds::Loaded(feeds) = &mut self.work.feeds {
+            feeds.acks_refused();
         }
     }
 
@@ -668,13 +663,8 @@ impl HostBridge {
                 // (review N2): what was acknowledged on it goes again on the
                 // next link.
                 self.suspension_pending = None;
-                if let State {
-                    feeds: Feeds::Loaded(feeds),
-                    store: Some(store),
-                    ..
-                } = &mut self.work
-                {
-                    feeds.acks_socket_suspended(store, socket);
+                if let Feeds::Loaded(feeds) = &mut self.work.feeds {
+                    feeds.acks_socket_suspended(socket);
                 }
             }
             return;
@@ -734,13 +724,8 @@ impl HostBridge {
         let Some(link) = self.station.as_ref().and_then(|s| s.link()).cloned() else {
             return;
         };
-        if let State {
-            feeds: Feeds::Loaded(feeds),
-            store: Some(store),
-            ..
-        } = &mut self.work
-        {
-            feeds.acks_suspended(store, &link);
+        if let Feeds::Loaded(feeds) = &mut self.work.feeds {
+            feeds.acks_suspended(&link);
         }
     }
 

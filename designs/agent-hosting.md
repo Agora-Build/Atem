@@ -153,12 +153,18 @@ already accepted finish or expire: unstarted ones wait `blocked`
 (`host.delegated is off`) until their deadlines, started ones follow their
 receipts, and an unknown outcome waits for `atem task resolve`. A revoked
 service keeps the host reading its feed until a manager removes that service
-from the device list and its acknowledgments are sent at least once and not
-refused since (one still owed for a service's own revoke inside its resend
-window counts; agreed with Astation, #120 7450924202; the revoke itself, its
-results and receipts stay in the store); a hold until it is released. Once nothing is kept, the next
-start runs host work v1 with no Station control call (results it still owed
-the Station for records that left nothing in force are then never sent).
+from the device list (the removal: agreed with Astation, #120 7450924202) and
+the acknowledgments for its records are delivered (the acknowledgments:
+Atem's own condition, stricter than that answer): a result that goes once per
+connection is delivered once a connection it went on ended with no
+`control_ack_refused`, or lasted 10 minutes with none; one that goes once is
+owed until spent, and a service's own revoke until the store's book drops it,
+its window over (host-work-v1 §11). The revoke itself, its results and
+receipts stay in the store; a service held, then revoked, counts as revoked,
+so the removal ends its hold too. Any other hold lasts until it is released.
+Once nothing is kept, the next start runs host work v1 with no Station
+control call (results it still owed the Station for records that left
+nothing in force are then never sent).
 `atem status` (`Host senders:`) and `atem runtime check` say what is kept and
 what ends it. Moving `runtime/host-work.sqlite` aside is no way to opt out:
 it discards the evidence the store holds. Re-enabling goes through the

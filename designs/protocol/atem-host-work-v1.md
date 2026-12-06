@@ -898,27 +898,38 @@ start which of three modes it runs, and `runtime.log` names it and why
   started one follows its receipt, its turn interrupted at its deadline);
   the owner resolves one of unknown outcome with `atem task resolve`. A
   revoked service keeps the host reading its feed until a manager removes
-  that service from the device list and its acknowledgments are sent at
-  least once and not refused since (one still owed for a service's own
-  revoke inside its resend window counts; **agreed with Astation, #120
-  7450924202**): the revoke stops counting only once the pinned device
-  list, as this host committed and durably applied it (the same account
-  and genesis as the revoke's part, its fences durable, no freeze, fault,
+  that service from the device list (**the removal: agreed with Astation,
+  #120 7450924202**) and the acknowledgments for its records are delivered
+  (**the acknowledgments: Atem's own condition, stricter than that
+  answer**): the revoke stops counting only once the pinned device list,
+  as this host committed and durably applied it (the same account and
+  genesis as the revoke's part, its fences durable, no freeze, fault,
   intent or carriage record pending), holds a signed, effective removal of
   that exact service (the shared verifier keeps the removed member and
   refuses its id again; an expired grant, a Portal status or absence from
   the members in effect is no removal), and the acknowledgments' book owes
   nothing for that service's records. A result kept only to go again once
   per connection (a revoke not signed by the service itself, an
-  `interrupt_running` result, a kept duplicate) counts as delivered once it
-  was sent and not refused since (a refusal or a suspension marks what went
-  on its connection unsent, in the table too); one never sent, one refused
-  since, one that goes once and isn't spent yet, a service's own revoke
-  inside its resend window (§11.4: 25 hours after its `issued_at`), and a
-  row that doesn't read are owed. This changes the start's mode only: the
-  revoke's part, its standing, the receipts and every result owed are kept
-  as they are, and any run that reads them (opted in, or controls only for
-  another reason) enforces the revoke as before. A hold ends with its release, a
+  `interrupt_running` result, a kept duplicate) is delivered once a
+  connection it went on ended with no `control_ack_refused`, or lasted 10
+  minutes on `D` with none: the rule that spends a result that goes once
+  (§11.4). A refusal, and a suspension (which counts for every connection
+  on its socket), make what went there go again on the next connection,
+  judged afresh. The book marks the row delivered as it would spend a
+  result that goes once, and keeps the mark when the result goes again;
+  what it sends doesn't depend on the mark, and a mark it couldn't write
+  leaves the row owed. A row with no delivered mark (never sent, sent on a
+  connection a refusal or a suspension came on, or sent when the run
+  stopped before its connection ended), one that goes once until the book
+  spends it, a service's own revoke until the book drops it, its window
+  over (§11.4: resent until 25 hours after its `issued_at`), a row that
+  doesn't read and a table that can't be read are owed. A service held,
+  then revoked, counts as revoked: the removal ends its hold too (nothing
+  releases a hold after a revoke; the state keeps it held). This changes
+  the start's mode only: the revoke's part, its standing, the receipts and
+  every result owed are kept as they are, and any run that reads them
+  (opted in, or controls only for another reason) enforces the revoke as
+  before. A hold ends with its release, a
   state not settled once read in full and its records applied, a
   delegated task once finished, expired or resolved. `atem status` (`Host
   senders:`) and `atem runtime check` say what is kept and what ends it.
@@ -1492,9 +1503,10 @@ applies again; what needs the session host comes after that commit.
   store keeps no service revoked or held, no control state still to
   settle and no delegated task open runs v1 and refuses no service (Atem's
   reading of the owner's decision of 2026-12-06, for Astation's agreement;
-  a revoked service the device list removed, its acknowledgments sent at
-  least once and not refused since, no longer counts: agreed with
-  Astation, #120 7450924202).
+  a revoked service the device list removed, the acknowledgments for its
+  records delivered, no longer counts: the removal agreed with Astation,
+  #120 7450924202; the acknowledgments Atem's own condition, stricter
+  than that answer).
   On such a host the
   state is unchecked while it:
   - is damaged (a control part that doesn't read);

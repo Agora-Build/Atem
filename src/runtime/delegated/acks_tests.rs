@@ -483,52 +483,137 @@ fn other_in_force_results_once_per_connection() {
     assert_eq!(ids(&send(&db, &mut book, &link(2), 5, ISSUED)), first);
 }
 
-/// The coordinator's ruling on brief C (#120 7450924202): a start reads
-/// from the table what is still owed a principal's Station
+/// Brief C (the removal: agreed with Astation, #120 7450924202; the
+/// acknowledgments: Atem's own condition, stricter than that answer): a start
+/// reads from the table what is still owed a principal's Station
 /// ([`AckBook::owed`]). A result kept only to go once per connection (a
-/// native's revoke) is delivered once sent and not refused since; a
-/// refusal's reset, which the feed store writes with [`AckBook::unsent`],
-/// makes it owed again until a later connection takes it. A service's own
-/// revoke inside its resend window is owed while the book holds it. A row
-/// that doesn't read is owed; a principal with no row owes nothing.
+/// native's revoke) is delivered once a connection it went on ended with no
+/// refusal, or lasted [`ONCE_KEPT_MS`] with none (the rule that spends one that
+/// goes once); the book marks it, and keeps the mark when it goes again. Sent
+/// on a connection a refusal came on, or sent when the run stopped before its
+/// connection ended: owed. One that goes once is owed until spent; a service's
+/// own revoke until the book drops it, its window over. A row that doesn't read
+/// is owed. What the book sends doesn't depend on the mark.
 #[test]
-fn a_start_reads_what_is_owed_from_the_table() {
+fn a_start_reads_what_is_delivered_from_the_table() {
     let (db, mut book) = fresh();
+    let native = |service: &str| {
+        record(
+            service,
+            ControlSigner::Member("dev-mac".into()),
+            ControlAction::Revoke {
+                interrupt_running: false,
+            },
+            ISSUED,
+        )
+    };
     let revoke = own_revoke(false, ISSUED);
-    let native = record(
-        "svc-two",
-        ControlSigner::Member("dev-mac".into()),
-        ControlAction::Revoke {
-            interrupt_running: false,
-        },
+    let cover = record(
+        "svc-cover",
+        ControlSigner::Principal,
+        ControlAction::Cover,
         ISSUED,
     );
+    let two = native("svc-two");
     commit(
         &db,
         &mut book,
         &[
             Acked::of(&revoke, &in_force(EffectKind::Revocation), Some(&at(1))),
-            Acked::of(&native, &in_force(EffectKind::Revocation), Some(&at(2))),
+            Acked::of(&two, &in_force(EffectKind::Revocation), Some(&at(2))),
+            Acked::of(&cover, &in_force(EffectKind::Cover), Some(&at(3))),
         ],
     );
     let owed = |principal: &str| AckBook::owed(&db, principal).unwrap();
+    let delivered = |db: &Connection, principal: &str| -> Option<i64> {
+        db.query_row(
+            "SELECT delivered_gen FROM control_acks WHERE principal=?1",
+            [principal],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
     assert!(owed("service:svc-two"), "never sent");
-    assert!(owed(&format!("service:{BOT}")));
+    assert!(owed("service:svc-cover"), "goes once, not sent");
     assert!(!owed("service:nobody"));
-    assert_eq!(ids(&send(&db, &mut book, &link(1), 2, ISSUED)).len(), 2);
-    assert!(!owed("service:svc-two"), "sent, not refused since");
+    assert_eq!(ids(&send(&db, &mut book, &link(1), 3, ISSUED)).len(), 3);
+    // Its connection not ended: owed. A run that stopped now leaves it so
+    // (a start reads it sent on an earlier run, never marked).
+    assert!(owed("service:svc-two"), "its connection still up");
+    assert!(owed("service:svc-cover"), "not spent");
+    assert_eq!(delivered(&db, "service:svc-two"), None);
+    let earlier = AckBook::load(&db).unwrap();
+    assert!(earlier.rows.iter().all(|r| !r.delivered));
+    // Connection 1 ended with no refusal: on connection 2 the native's
+    // result is marked delivered (and sent again there), the cover spent.
+    assert_eq!(ids(&send(&db, &mut book, &link(2), 3, ISSUED)).len(), 2);
+    assert_eq!(delivered(&db, "service:svc-two"), Some(1));
+    assert!(!owed("service:svc-two"), "delivered");
+    assert!(!owed("service:svc-cover"), "spent, gone");
     assert!(
         owed(&format!("service:{BOT}")),
-        "an own revoke inside its resend window"
+        "an own revoke until the book drops it"
     );
-    let unsent = book.on_refused();
-    assert_eq!(unsent.len(), 2, "both went on the refused connection");
-    AckBook::unsent(&db, &unsent).unwrap();
-    assert!(owed("service:svc-two"), "refused since");
-    // Its sending is as before: it goes on the next connection.
-    assert_eq!(ids(&send(&db, &mut book, &link(2), 2, ISSUED)).len(), 2);
-    assert!(!owed("service:svc-two"));
-    assert_eq!(AckBook::load(&db).unwrap().rows.len(), 2, "nothing deleted");
+    // Sent again and refused there: the mark stays (delivered once).
+    book.on_refused();
+    send(&db, &mut book, &link(3), 3, ISSUED);
+    assert!(!owed("service:svc-two"), "delivered once");
+    // A result sent on a connection a refusal came on: owed, then delivered
+    // once a later connection it went on ends with no refusal.
+    let four = native("svc-four");
+    commit(
+        &db,
+        &mut book,
+        &[Acked::of(
+            &four,
+            &in_force(EffectKind::Revocation),
+            Some(&at(4)),
+        )],
+    );
+    send(&db, &mut book, &link(4), 4, ISSUED);
+    book.on_refused();
+    send(&db, &mut book, &link(5), 4, ISSUED);
+    assert!(owed("service:svc-four"), "refused on 4, 5 still up");
+    send(&db, &mut book, &link(6), 4, ISSUED);
+    assert!(!owed("service:svc-four"), "5 ended with no refusal");
+    // Ten minutes on its connection with no refusal deliver it too.
+    let five = native("svc-five");
+    commit(
+        &db,
+        &mut book,
+        &[Acked::of(
+            &five,
+            &in_force(EffectKind::Revocation),
+            Some(&at(5)),
+        )],
+    );
+    send(&db, &mut book, &link(7), 5, ISSUED);
+    assert!(owed("service:svc-five"));
+    assert!(book.tidy_due(&link(7), Some(ISSUED + ONCE_KEPT_MS)));
+    send(&db, &mut book, &link(7), 5, ISSUED + ONCE_KEPT_MS);
+    assert!(!owed("service:svc-five"), "ten minutes with no refusal");
+    // The own revoke's window over: the book drops it, nothing owed.
+    send(&db, &mut book, &link(8), 5, ISSUED + RESEND_FOR_MS);
+    assert!(!owed(&format!("service:{BOT}")), "dropped, its window over");
+    // What goes doesn't depend on the marks.
+    let unmarked = AckBook {
+        rows: book
+            .rows
+            .iter()
+            .map(|r| Row {
+                delivered: false,
+                ..r.clone()
+            })
+            .collect(),
+        ..book.clone()
+    };
+    let due = |b: &AckBook| {
+        b.due(&link(9), Some((FEED, 5)), &claim(), Some(ISSUED), true)
+            .into_iter()
+            .map(|d| d.ack.results)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(due(&book), due(&unmarked));
     db.execute(
         "UPDATE control_acks SET digest='not hex' WHERE principal='service:svc-two'",
         [],
@@ -537,11 +622,29 @@ fn a_start_reads_what_is_owed_from_the_table() {
     assert!(owed("service:svc-two"), "a row that doesn't read");
 }
 
+/// The delivered mark is a column a table of an earlier build lacks: the
+/// book's load adds it, and a start's read-only reader takes that table as
+/// owing (fail safe).
+#[test]
+fn a_table_without_the_delivered_mark_owes_until_the_book_loads() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE control_acks (
+            origin TEXT NOT NULL, feed_id TEXT NOT NULL, key TEXT NOT NULL, principal TEXT NOT NULL,
+            digest TEXT NOT NULL, effects TEXT NOT NULL, resend_until_ms INTEGER, sent_gen INTEGER,
+            sent_ms INTEGER, alone INTEGER NOT NULL DEFAULT 0, applied_seq INTEGER,
+            superseded_by INTEGER, PRIMARY KEY(principal, key))",
+    )
+    .unwrap();
+    assert!(AckBook::owed(&db, "service:x").unwrap());
+    AckBook::load(&db).unwrap();
+    assert!(!AckBook::owed(&db, "service:x").unwrap());
+}
+
 /// Decision 20, §11.4 "Refusals": `control_ack_refused` advances nothing in
 /// the book: no result is taken as delivered or dropped, and its table is
-/// unchanged by it; what went on the refused connection reads as never
-/// sent there (ruling T36b, N4), the rows it names returned for the feed
-/// store to mark unsent in the table too. Nothing more goes on the
+/// unchanged; what went on the refused connection reads as never sent
+/// there (ruling T36b, N4: in memory only). Nothing more goes on the
 /// connection it came on (the next ack there would be refused too), not
 /// even a new commit's result or an own revoke's 10 minutes; at the next
 /// connection everything owed goes, as without the refusal.
@@ -1680,7 +1783,11 @@ fn an_older_table_gets_the_entry_column() {
         .map(Result::unwrap)
         .collect();
     assert!(
-        columns.ends_with(&["applied_seq".to_owned(), "superseded_by".to_owned()]),
+        columns.ends_with(&[
+            "applied_seq".to_owned(),
+            "superseded_by".to_owned(),
+            "delivered_gen".to_owned()
+        ]),
         "{columns:?}"
     );
     commit(

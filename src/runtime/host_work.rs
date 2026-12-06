@@ -1283,38 +1283,68 @@ pub(crate) fn replace_step(step: &'static str) -> Result<()> {
 
 /// Whether an acknowledgment is still owed `principal`'s Station for its
 /// records in `db`, as the acknowledgments' book reads its rows
-/// ([`super::delegated::acks::AckBook::owed`], read only): a row it would
-/// still send, or one that doesn't read. A result kept only to go once per
-/// connection is delivered once sent and not refused since (the
-/// coordinator's ruling on brief C); one that goes once, and a service's
-/// own revoke inside its resend window, are owed while the book holds them.
+/// ([`super::delegated::acks::AckBook::owed`], read only): a result kept
+/// only to go once per connection with no delivered mark (one is marked
+/// once a connection it went on ended with no refusal, or lasted ten
+/// minutes with none), one that goes once (until spent), a service's own
+/// revoke (until the book drops it, its window over), or a row that
+/// doesn't read (the removal: agreed with Astation, #120 7450924202; the
+/// acknowledgments: Atem's own condition, stricter than that answer).
 fn acks_owed(db: &Connection, principal: &str) -> Result<bool> {
     super::delegated::acks::AckBook::owed(db, principal)
 }
 
 /// The pinned device list a start reads the stored control state against
 /// ([`Store::kept_at_start`]): its account and hex genesis hash, and the
-/// list as this host committed and durably applied it, when it reads so
-/// (`membership::passive_applied_list`).
+/// list as this host committed and durably applied it
+/// (`membership::passive_applied_list`), read only at the first revoked
+/// part that asks (review M9: a start with none verifies no list again).
 pub(super) struct Pinned {
     pub account: String,
     pub genesis: String,
-    pub applied: Option<atem_client::membership::Membership>,
+    /// Where the applied list is read from (`pairing`, the session
+    /// journal's directory); none: no list (tests).
+    source: Option<(crate::paths::PairingPaths, PathBuf)>,
+    applied: std::cell::OnceCell<Option<atem_client::membership::Membership>>,
 }
 
 impl Pinned {
     /// The pinned list of `pairing` (`journal_dir`: the session journal's,
-    /// where `membership_applied` is); `None` when it doesn't read.
+    /// where `membership_applied` is); `None` when its pin doesn't read.
     pub fn read(pairing: &crate::paths::PairingPaths, journal_dir: &Path) -> Option<Pinned> {
         let (account, _, genesis) = crate::session_protocol::membership::peek_pin_genesis(pairing)?;
-        let applied =
-            crate::session_protocol::membership::passive_applied_list(pairing, journal_dir)
-                .filter(|m| m.account_id() == account && m.genesis_hash().to_hex() == genesis);
         Some(Pinned {
             account,
             genesis,
-            applied,
+            source: Some((pairing.clone(), journal_dir.to_path_buf())),
+            applied: std::cell::OnceCell::new(),
         })
+    }
+
+    /// Tests: the pin `account`/`genesis` with no applied list (nothing
+    /// removed).
+    #[cfg(test)]
+    pub fn without_list(account: &str, genesis: &str) -> Pinned {
+        Pinned {
+            account: account.into(),
+            genesis: genesis.into(),
+            source: None,
+            applied: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The applied list, read once: only when it is the pin's own account
+    /// and genesis.
+    fn applied(&self) -> Option<&atem_client::membership::Membership> {
+        self.applied
+            .get_or_init(|| {
+                let (pairing, journal_dir) = self.source.as_ref()?;
+                crate::session_protocol::membership::passive_applied_list(pairing, journal_dir)
+                    .filter(|m| {
+                        m.account_id() == self.account && m.genesis_hash().to_hex() == self.genesis
+                    })
+            })
+            .as_ref()
     }
 
     /// Whether `principal` (`service:<id>`) is a service the list removed:
@@ -1323,16 +1353,15 @@ impl Pinned {
     /// missing from the members in effect, is no removal.
     pub fn removed(&self, principal: &str) -> bool {
         use atem_client::membership::{MemberKind, MemberStatus};
-        let Some((list, device_id)) = self
-            .applied
-            .as_ref()
-            .zip(principal.strip_prefix("service:"))
-        else {
+        let Some(device_id) = principal.strip_prefix("service:") else {
             return false;
         };
-        list.member(device_id).is_some_and(|m| {
-            m.status == MemberStatus::Removed && matches!(m.member.kind, MemberKind::Service { .. })
-        })
+        self.applied()
+            .and_then(|list| list.member(device_id))
+            .is_some_and(|m| {
+                m.status == MemberStatus::Removed
+                    && matches!(m.member.kind, MemberKind::Service { .. })
+            })
     }
 }
 
@@ -1448,14 +1477,17 @@ impl Store {
                 match super::delegated::feeds::stored_standing(&principal, &part, list) {
                     Some(standing) if standing.revoked.is_some() => {
                         // A revoke keeps the mode until the list removed the
-                        // service and nothing is owed for its records
-                        // (agreed with Astation, #120 7450924202); its part,
-                        // results and receipts are kept as they are.
+                        // service and nothing is owed for its records (the
+                        // removal: agreed with Astation, #120 7450924202; the
+                        // acknowledgments: Atem's own condition, stricter
+                        // than that answer); its part, results and receipts
+                        // are kept as they are. One held, then revoked,
+                        // counts here: the removal ends its hold too.
                         let removed = pin.is_some_and(|p| p.removed(&principal));
-                        if removed && !acks_owed(&db, &principal)? {
-                            kept.removed += 1;
-                        } else {
-                            kept.revoked += 1;
+                        match (removed, removed && acks_owed(&db, &principal)?) {
+                            (true, false) => kept.removed += 1,
+                            (true, true) => kept.owing += 1,
+                            (false, _) => kept.revoked += 1,
                         }
                     }
                     Some(standing) if standing.held => kept.held += 1,
@@ -2732,14 +2764,19 @@ fn startup_line(mode: &HostMode, unloaded: Option<&str>) -> String {
 pub struct Kept {
     /// The store has control tables (a control state).
     pub controls: bool,
-    /// Services its committed standings show revoked that still keep the
-    /// mode: not removed from the pinned device list, or with an
-    /// acknowledgment still owed for their records.
+    /// Services its committed standings show revoked and the pinned device
+    /// list, as this host durably applied it, hasn't removed: they keep
+    /// the mode.
     pub revoked: usize,
+    /// Services revoked and removed, an acknowledgment still owed for their
+    /// records: they keep the mode until it is delivered.
+    pub owing: usize,
     /// Services revoked and since removed from the pinned device list as
     /// this host durably applied it, nothing owed for their records: they
-    /// no longer keep the mode (agreed with Astation, #120 7450924202).
-    /// Their revoke stays as it is, enforced by any run that reads it.
+    /// no longer keep the mode (the removal: agreed with Astation, #120
+    /// 7450924202; the acknowledgments: Atem's own condition, stricter
+    /// than that answer). Their revoke stays as it is, enforced by any run
+    /// that reads it.
     pub removed: usize,
     /// Services held and not revoked.
     pub held: usize,
@@ -2761,6 +2798,7 @@ impl Kept {
     /// record pending, a part that doesn't read), a delegated task open.
     pub fn any(&self) -> bool {
         self.revoked > 0
+            || self.owing > 0
             || self.held > 0
             || self.unread
             || self.pending
@@ -2816,7 +2854,8 @@ impl HostMode {
     /// services removed from the device list that no longer count.
     fn kept(kept: &Kept) -> String {
         let plural = |n: usize| if n == 1 { "" } else { "s" };
-        let services = kept.revoked + kept.held;
+        let services = kept.revoked + kept.owing + kept.held;
+        let owing = format!("{} removed, acknowledgments still owed", kept.owing);
         let removed = format!(
             "{} more revoked, removed from the device list, no longer keep{} it",
             kept.removed,
@@ -2829,6 +2868,7 @@ impl HostMode {
             ),
             (kept.pending, "records waiting to apply"),
             (kept.damaged, "a stored part that doesn't read"),
+            (kept.owing > 0, owing.as_str()),
             (kept.removed > 0, removed.as_str()),
         ]
         .into_iter()
@@ -2852,7 +2892,11 @@ impl HostMode {
         [
             (
                 kept.revoked > 0,
-                "each revoked service removed from the device list by a manager and its acknowledgments sent at least once and not refused since (one still owed for a service's own revoke inside its resend window counts; agreed with Astation, #120 7450924202)",
+                "each revoked service removed from the device list by a manager (the removal: agreed with Astation, #120 7450924202)",
+            ),
+            (
+                kept.revoked + kept.owing > 0,
+                "the acknowledgments for its records delivered: each result kept to go once per connection sent on a connection that ended, or lasted 10 minutes, with no refusal, every other result dropped by the book (a result that goes once, when spent, and a service's own revoke, when its window is over) (the acknowledgments: Atem's own condition, stricter than that answer)",
             ),
             (kept.held > 0, "each hold released"),
             (
@@ -6279,15 +6323,11 @@ enabled = true
         // store aside.
         assert_eq!(
             mode.senders_line(false, &path),
-            "disabled; kept: control-feed enforcement for 2 revoked/held services, 0 delegated tasks finishing, until each revoked service removed from the device list by a manager and its acknowledgments sent at least once and not refused since (one still owed for a service's own revoke inside its resend window counts; agreed with Astation, #120 7450924202); each hold released; host work v1 from the first start that keeps nothing"
+            "disabled; kept: control-feed enforcement for 2 revoked/held services, 0 delegated tasks finishing, until each revoked service removed from the device list by a manager (the removal: agreed with Astation, #120 7450924202); the acknowledgments for its records delivered: each result kept to go once per connection sent on a connection that ended, or lasted 10 minutes, with no refusal, every other result dropped by the book (a result that goes once, when spent, and a service's own revoke, when its window is over) (the acknowledgments: Atem's own condition, stricter than that answer); each hold released; host work v1 from the first start that keeps nothing"
         );
         // Against the pinned list: a part of another list is damage, as a
         // load reads it.
-        let pinned = |account: &str| Pinned {
-            account: account.into(),
-            genesis: "11".repeat(32),
-            applied: None,
-        };
+        let pinned = |account: &str| Pinned::without_list(account, &"11".repeat(32));
         assert_eq!(
             Store::kept_at_start(&state, Some(&pinned("acct"))).unwrap(),
             Some(two.clone())
@@ -6357,11 +6397,12 @@ enabled = true
         assert_eq!(startup(&alias), only(tasks));
     }
 
-    /// Brief C (agreed with Astation, #120 7450924202): a service revoke
-    /// stops keeping the mode only once the pinned device list, as this host
-    /// committed and durably applied it (the same account and genesis), has
-    /// removed that exact service and no acknowledgment is still owed for
-    /// its records. Nothing is deleted: the part and the results stay as
+    /// Brief C: a service revoke stops keeping the mode only once the pinned
+    /// device list, as this host committed and durably applied it (the same
+    /// account and genesis), has removed that exact service (the removal:
+    /// agreed with Astation, #120 7450924202) and no acknowledgment is still
+    /// owed for its records (the acknowledgments: Atem's own condition,
+    /// stricter than that answer). Nothing is deleted: the part and the results stay as
     /// they are. A removal with a result still owed, a service whose grant
     /// expired but that was never removed, a part of another genesis, a pin
     /// that doesn't read, a list whose fences aren't durable: the revoke
@@ -6444,68 +6485,157 @@ enabled = true
             Store::kept_at_start(&state, Some(&pinned)).unwrap(),
             Some(kept(|k| k.removed = 1))
         );
-        // A result still owed for its records: it keeps the mode.
+        // An acknowledgment still owed for its records keeps the mode,
+        // counted apart (review M7). A row that doesn't read is owed.
+        let owing = kept(|k| k.owing = 1);
         exec(
             "INSERT INTO control_acks(origin, feed_id, key, principal, digest, effects, resend_until_ms)
             VALUES('https://s', 'f', 'k', 'service:svc-removed', 'd', '[]', 0)",
         );
-        assert_eq!(startup(profile), controls_only(revoked.clone()));
+        let (_, mode) = startup(profile);
+        assert_eq!(mode, controls_only(owing.clone()).1);
+        assert_eq!(
+            mode.log_line(),
+            "delegated host work: controls only (not opted in; kept from an earlier opt-in: control-feed enforcement for 1 revoked/held service (1 removed, acknowledgments still owed), 0 delegated tasks finishing)"
+        );
         exec("DELETE FROM control_acks");
         assert_eq!(startup(profile), off);
-        // The coordinator's ruling: a result kept only to go once per
-        // connection (a native's revoke) is delivered once sent and not
-        // refused since.
+        // Through the book (the coordinator's ruling on brief C; Atem's own
+        // condition): a result that goes once is owed until spent; one kept
+        // only to go once per connection (a native's revoke) is delivered
+        // once a connection it went on ended with no refusal; sent on a
+        // refused connection, or when the run stopped before its connection
+        // ended, it is owed. The rows stay.
         {
-            use super::super::delegated::acks::{AckBook, Acked, Resend, Subject};
+            use super::super::delegated::acks::{AckBook, Acked, Claim, Resend, Subject};
+            use super::super::delegated::station::{LinkKind, StationLink};
             use atem_client::control::{ApplicationResult, EffectKind, EffectResult};
-            let record_id = "0b9a8c7d-6e5f-4a3b-9c2d-000000000009".to_string();
-            let tx = store.db.unchecked_transaction().unwrap();
-            let mut book = AckBook::load(&tx).unwrap();
-            book.on_committed(
-                &tx,
-                &[Acked {
-                    origin: "https://s".into(),
-                    feed_id: "f".into(),
-                    principal: "service:svc-removed".into(),
-                    subject: Subject::Record {
-                        record_id: record_id.clone(),
-                        digest: atem_client::encoding::Hash32([7; 32]),
-                    },
-                    effects: vec![EffectResult {
-                        effect: EffectKind::Revocation,
-                        result: ApplicationResult::Applied,
-                        why: None,
+            let link = |n: u64| StationLink {
+                link_gen: n,
+                socket: n,
+                kind: LinkKind::Relay,
+                origin: Some("https://s".into()),
+            };
+            let claim = Claim {
+                account_id: "acct-c".into(),
+                genesis_hash: log.genesis_hash(),
+                host_id: "host-c".into(),
+                host_trust_gen: 1,
+            };
+            let mut book = AckBook::load(&store.db).unwrap();
+            let commit = |book: &mut AckBook, n: u8, resend: Resend| {
+                let tx = store.db.unchecked_transaction().unwrap();
+                book.on_committed(
+                    &tx,
+                    &[Acked {
+                        origin: "https://s".into(),
+                        feed_id: "f".into(),
+                        principal: "service:svc-removed".into(),
+                        subject: Subject::Record {
+                            record_id: format!("0b9a8c7d-6e5f-4a3b-9c2d-{n:012x}"),
+                            digest: atem_client::encoding::Hash32([n; 32]),
+                        },
+                        effects: vec![EffectResult {
+                            effect: EffectKind::Revocation,
+                            result: ApplicationResult::Applied,
+                            why: None,
+                        }],
+                        resend,
+                        collision: false,
+                        superseded: None,
                     }],
-                    resend: Resend::PerConnection,
-                    collision: false,
-                    superseded: None,
-                }],
-            )
-            .unwrap();
-            tx.commit().unwrap();
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            };
+            let send = |book: &mut AckBook, n: u64| {
+                let due = book.due(&link(n), Some(("f", 1)), &claim, Some(1_000), true);
+                let tx = store.db.unchecked_transaction().unwrap();
+                book.sent(&tx, &link(n), Some(1_000), &due).unwrap();
+                tx.commit().unwrap();
+            };
+            let rows = || -> i64 {
+                store
+                    .db
+                    .query_row("SELECT count(*) FROM control_acks", [], |r| r.get(0))
+                    .unwrap()
+            };
+            // One that goes once: owed while the book holds it.
+            commit(&mut book, 9, Resend::Once);
             assert_eq!(
-                startup(profile),
-                controls_only(revoked.clone()),
+                startup(profile).1,
+                controls_only(owing.clone()).1,
+                "not sent"
+            );
+            send(&mut book, 1);
+            assert_eq!(
+                startup(profile).1,
+                controls_only(owing.clone()).1,
+                "not spent"
+            );
+            send(&mut book, 2);
+            assert_eq!(rows(), 0, "spent: the book dropped it");
+            assert_eq!(startup(profile), off);
+            // One kept only to go once per connection.
+            commit(&mut book, 10, Resend::PerConnection);
+            assert_eq!(
+                startup(profile).1,
+                controls_only(owing.clone()).1,
                 "never sent"
             );
-            exec("UPDATE control_acks SET sent_gen = 3, sent_ms = 1000");
-            assert_eq!(startup(profile), off, "sent, not refused since");
-            AckBook::unsent(
-                &store.db,
-                &[("service:svc-removed".to_string(), record_id.clone())],
-            )
-            .unwrap();
+            send(&mut book, 3);
+            assert_eq!(
+                startup(profile).1,
+                controls_only(owing.clone()).1,
+                "its connection still up: a run that stops now leaves it owed"
+            );
+            send(&mut book, 4);
+            assert_eq!(startup(profile), off, "connection 3 ended with no refusal");
+            // Another, its connection refused.
+            commit(&mut book, 11, Resend::PerConnection);
+            send(&mut book, 5);
+            book.on_refused();
+            send(&mut book, 6);
+            assert_eq!(
+                startup(profile).1,
+                controls_only(owing.clone()).1,
+                "refused on 5, 6 still up"
+            );
+            send(&mut book, 7);
+            assert_eq!(startup(profile), off, "6 ended with no refusal");
+            assert_eq!(rows(), 2, "the rows stay");
+            exec("DELETE FROM control_acks");
+        }
+        // Held, then revoked, then removed (review M6): the revoke's removal
+        // ends its hold too (nothing lifts a hold after a revoke).
+        insert(
+            "service:svc-removed",
+            &service_part_of("acct-c", &genesis, 1, true, true),
+        );
+        assert_eq!(
+            Store::kept_at_start(&state, Pinned::read(&pairing, &journal).as_ref()).unwrap(),
+            Some(kept(|k| k.removed = 1))
+        );
+        assert_eq!(startup(profile), off);
+        insert("service:svc-removed", &part);
+        // A freeze, a fault (or its mirror), an intent or a carriage record
+        // beside the list: no removal is taken (review M8 b).
+        for path in [
+            pairing.freeze.clone(),
+            pairing.fault.clone(),
+            pairing.intent.clone(),
+            pairing.carriage.clone(),
+            journal.join("membership_fault"),
+        ] {
+            crate::paths::write_test_file(&path, b"{}");
             assert_eq!(
                 startup(profile),
                 controls_only(revoked.clone()),
-                "sent, then refused"
+                "{}",
+                path.display()
             );
-            let rows: i64 = store
-                .db
-                .query_row("SELECT count(*) FROM control_acks", [], |r| r.get(0))
-                .unwrap();
-            assert_eq!(rows, 1, "the row stays");
-            exec("DELETE FROM control_acks");
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(startup(profile), off, "{}", path.display());
         }
         // Fences not durable (the applied head gone), or a pin that doesn't
         // read: no removal is taken.

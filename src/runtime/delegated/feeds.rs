@@ -749,48 +749,26 @@ impl FeedStore {
             .unwrap_or_default()
     }
 
-    /// `control_ack_refused` came (Decision 20, [`AckBook::on_refused`]):
-    /// what went on its connection is marked unsent in `store` too
-    /// ([`FeedStore::mark_unsent`]).
-    pub fn acks_refused(&mut self, store: &Store) {
+    /// `control_ack_refused` came (Decision 20, [`AckBook::on_refused`]).
+    pub fn acks_refused(&mut self) {
         if let Some(book) = self.mem.acks.as_mut() {
-            let unsent = book.on_refused();
-            self.mark_unsent(store, &unsent);
+            book.on_refused();
         }
     }
 
     /// The Station suspended this host's service on `link` (III.5,
-    /// [`AckBook::on_suspended`]), marked in `store` too.
-    pub fn acks_suspended(&mut self, store: &Store, link: &super::station::StationLink) {
+    /// [`AckBook::on_suspended`]).
+    pub fn acks_suspended(&mut self, link: &super::station::StationLink) {
         if let Some(book) = self.mem.acks.as_mut() {
-            let unsent = book.on_suspended(link);
-            self.mark_unsent(store, &unsent);
+            book.on_suspended(link);
         }
     }
 
     /// A suspension's notice for `socket`, gone before a Station link took
-    /// it (III.5, [`AckBook::on_socket_suspended`]), marked in `store` too.
-    pub fn acks_socket_suspended(&mut self, store: &Store, socket: u64) {
+    /// it (III.5, [`AckBook::on_socket_suspended`]).
+    pub fn acks_socket_suspended(&mut self, socket: u64) {
         if let Some(book) = self.mem.acks.as_mut() {
-            let unsent = book.on_socket_suspended(socket);
-            self.mark_unsent(store, &unsent);
-        }
-    }
-
-    /// `rows` the book marked unsent in memory, marked so in `store`
-    /// ([`AckBook::unsent`]): a later start reads them as not delivered
-    /// (brief C's ruling: a result kept only to go once per connection is
-    /// delivered once sent and not refused since). A write that fails
-    /// leaves the memory as it is (what goes is unchanged) and is logged.
-    fn mark_unsent(&mut self, store: &Store, rows: &[(String, String)]) {
-        if rows.is_empty() {
-            return;
-        }
-        if let Err(error) = AckBook::unsent(&store.db, rows) {
-            self.lines.push(format!(
-                "atem runtime: {} control acknowledgment(s) refused couldn't be marked unsent ({error:#}); a later start may read them as delivered",
-                rows.len()
-            ));
+            book.on_socket_suspended(socket);
         }
     }
 

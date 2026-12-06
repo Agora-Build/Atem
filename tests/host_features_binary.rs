@@ -979,13 +979,14 @@ fn an_opted_out_host_keeps_a_revoke_and_its_feed_and_admits_new_tasks_v1() {
     });
 }
 
-/// Brief C (agreed with Astation, #120 7450924202), every build: a revoked
-/// service keeps an opted-out host reading its Station's feed only until a
-/// manager removes that service from the device list and the revoke's
-/// results are delivered. Opted in, the host reads the Station's revoke (a
-/// service's own, issued 26 hours ago: its resends end at once, §11.4) and
-/// its book holds nothing more for it; the list then removes the service
-/// (the host's own fetch, committed). Started again opted out, the host
+/// Brief C (the removal: agreed with Astation, #120 7450924202; the
+/// acknowledgments: Atem's own condition, stricter than that answer), every
+/// build: a revoked service keeps an opted-out host reading its Station's feed
+/// only until a manager removes that service from the device list and the
+/// revoke's results are delivered. Opted in, the host reads the Station's
+/// revoke (a service's own, issued 26 hours ago: its resends end at once,
+/// §11.4) and its book holds nothing more for it; the list then removes the
+/// service (the host's own fetch, committed). Started again opted out, the host
 /// runs host work v1 (`off`), makes no Station control call, and keeps the
 /// revoke's part as it was.
 #[test]

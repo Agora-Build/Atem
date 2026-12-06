@@ -2595,9 +2595,13 @@ pub fn passive_applied_list(pairing: &PairingPaths, journal_dir: &Path) -> Optio
         &pairing.carriage,
         &journal_dir.join("membership_fault"),
     ];
+    // Present, or not known to be absent (review M5: fail closed).
     if unsettled
         .iter()
-        .any(|path| std::fs::symlink_metadata(path).is_ok())
+        .any(|path| match std::fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        })
     {
         return None;
     }

@@ -1555,9 +1555,8 @@ fn another_accounts_records_apply_nothing() {
 /// `control_ack_refused` each close the host's own Station's gate and
 /// advance nothing: no feed cursor, no device-list head, no clock floor, no
 /// control state, evidence or reset mark, and neither the host's
-/// acknowledgments' book (what went on the refused connection only reads
-/// unsent again, in the table too) nor the Station's ledger (Task 36: the
-/// refused ack counted nothing). The next `heads` within the
+/// acknowledgments' book nor the Station's ledger (Task 36: the refused ack
+/// counted nothing). The next `heads` within the
 /// 30-second backoff asks nothing and opens nothing; the gate stays closed,
 /// and `atem status` says the Station refused. Past the backoff the next
 /// `heads` asks again, and the gate opens only with a page asked then
@@ -1625,16 +1624,6 @@ fn each_refusal_keeps_the_gate_closed_and_advances_nothing() {
         let station = rig.until_station("the refusal", |s| s["refusals"][name] == 1);
         assert_eq!(station["feed"]["closed"], REFUSED, "{name}: {station}");
         assert!(!rig.gate_open(), "{name}");
-        let mut before = before;
-        if call == RefusedCall::ControlAck {
-            // What went on the refused connection reads unsent in the table
-            // too, never taken as delivered (the coordinator's ruling on
-            // brief C, #120 7450924202: a later start reads it as owed); it
-            // goes on the next connection as before.
-            for row in &mut before.acks {
-                (row.2, row.3) = (None, None);
-            }
-        }
         assert_eq!(rig.unmoved(), before, "{name}");
         assert!(rig.floor_offset() <= floor, "{name}: the floor advanced");
         rig.status_feeds(&format!("{GATE_CLOSED} ({REFUSED})"));

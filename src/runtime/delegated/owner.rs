@@ -141,9 +141,11 @@ impl HostBridge {
             Feeds::Loaded(feeds) => {
                 kept.unread = feeds.never_read();
                 kept.pending = feeds.services_pending();
-                // A revoked service the open device list removed, nothing
-                // owed for its records, no longer keeps the mode (agreed
-                // with Astation, #120 7450924202): counted apart.
+                // A revoked service the open device list removed (the
+                // removal: agreed with Astation, #120 7450924202) keeps the
+                // mode while an acknowledgment is owed for its records
+                // (Atem's own condition, stricter than that answer), and
+                // no longer once nothing is: each counted apart.
                 let removed = |principal: &str| {
                     use atem_client::membership::{MemberKind, MemberStatus};
                     let (Some(list), Some(id)) =
@@ -154,17 +156,19 @@ impl HostBridge {
                     list.member(id).is_some_and(|m| {
                         m.status == MemberStatus::Removed
                             && matches!(m.member.kind, MemberKind::Service { .. })
-                    }) && !store.acks_owed(principal).unwrap_or(true)
+                    })
                 };
                 for (principal, standing) in self.start_view().standings.iter() {
                     if !principal.starts_with("service:") {
                         continue;
                     }
                     if standing.revoked.is_some() {
-                        if removed(principal) {
-                            kept.removed += 1;
-                        } else {
+                        if !removed(principal) {
                             kept.revoked += 1;
+                        } else if store.acks_owed(principal).unwrap_or(true) {
+                            kept.owing += 1;
+                        } else {
+                            kept.removed += 1;
                         }
                     } else if standing.held {
                         kept.held += 1;
