@@ -350,7 +350,7 @@
         }
       },
       "name": "heads_with_its_mailbox",
-      "note": "a host whose welcome lists host.senders reads its own mailbox's id and head",
+      "note": "a host that announced host.senders on this connection, after a verified route proof, reads its own mailbox's id and head",
       "reader": "mailbox",
       "wire": "{\"feeds\":[],\"mailbox\":{\"head\":12,\"mailbox_id\":\"9d2f6c1e-3b4a-4c5d-8e6f-7a8b9c0d1e2f\"},\"membership\":{\"hash\":\"a8ce1c9e71ac77fbcbfdec5feace4b487efe2357255ba895694819a72a7645f5\",\"seq\":10},\"op\":\"heads\",\"type\":\"relay\"}"
     },
@@ -6903,7 +6903,7 @@
         }
       ],
       "name": "heads_with_and_without_host_senders",
-      "note": "heads carries the caller's own mailbox only for a host whose welcome lists host.senders",
+      "note": "heads carries the caller's own mailbox only toward a connection that announced host.senders after a verified route proof (host-work-v1 §11.5 rule 6)",
       "quotas": {
         "account": {
           "bytes": 268435456,

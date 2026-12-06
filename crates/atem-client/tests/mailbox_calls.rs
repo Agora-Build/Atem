@@ -1370,7 +1370,7 @@ fn heads_cases() -> Vec<Value> {
         accepted(
             "heads_with_its_mailbox",
             "mailbox",
-            "a host whose welcome lists host.senders reads its own mailbox's id and head",
+            "a host that announced host.senders on this connection, after a verified route proof, reads its own mailbox's id and head",
             text(&announced),
             Some(json!({"mailbox_id": MAILBOX, "head": 12})),
         ),
@@ -2457,7 +2457,7 @@ fn scenarios(objects: &Objects) -> Vec<Value> {
         objects,
         14,
         "heads_with_and_without_host_senders",
-        "heads carries the caller's own mailbox only for a host whose welcome lists host.senders",
+        "heads carries the caller's own mailbox only toward a connection that announced host.senders after a verified route proof (host-work-v1 §11.5 rule 6)",
         Quotas::default(),
     );
     sc.heads(
