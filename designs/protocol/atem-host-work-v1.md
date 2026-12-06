@@ -898,20 +898,27 @@ start which of three modes it runs, and `runtime.log` names it and why
   started one follows its receipt, its turn interrupted at its deadline);
   the owner resolves one of unknown outcome with `atem task resolve`. A
   revoked service keeps the host reading its feed until a manager removes
-  that service from the device list and its acknowledgments are delivered
-  (**agreed with Astation, #120 7450924202**): the revoke stops counting
-  only once the pinned device list, as this host committed and durably
-  applied it (the same account and genesis as the revoke's part, its
-  fences durable, no freeze, fault, intent or carriage record pending),
-  holds a signed, effective removal of that exact service (the shared
-  verifier keeps the removed member and refuses its id again; an expired
-  grant, a Portal status or absence from the members in effect is no
-  removal), and the acknowledgments' book holds no result for that
-  service's records (one it would still send or resend, or one whose row
-  doesn't read, is owed). This changes the start's mode only: the revoke's
-  part, its standing, the receipts and every result owed are kept as they
-  are, and any run that reads them (opted in, or controls only for another
-  reason) enforces the revoke as before. A hold ends with its release, a
+  that service from the device list and its acknowledgments are sent at
+  least once and not refused since (one still owed for a service's own
+  revoke inside its resend window counts; **agreed with Astation, #120
+  7450924202**): the revoke stops counting only once the pinned device
+  list, as this host committed and durably applied it (the same account
+  and genesis as the revoke's part, its fences durable, no freeze, fault,
+  intent or carriage record pending), holds a signed, effective removal of
+  that exact service (the shared verifier keeps the removed member and
+  refuses its id again; an expired grant, a Portal status or absence from
+  the members in effect is no removal), and the acknowledgments' book owes
+  nothing for that service's records. A result kept only to go again once
+  per connection (a revoke not signed by the service itself, an
+  `interrupt_running` result, a kept duplicate) counts as delivered once it
+  was sent and not refused since (a refusal or a suspension marks what went
+  on its connection unsent, in the table too); one never sent, one refused
+  since, one that goes once and isn't spent yet, a service's own revoke
+  inside its resend window (§11.4: 25 hours after its `issued_at`), and a
+  row that doesn't read are owed. This changes the start's mode only: the
+  revoke's part, its standing, the receipts and every result owed are kept
+  as they are, and any run that reads them (opted in, or controls only for
+  another reason) enforces the revoke as before. A hold ends with its release, a
   state not settled once read in full and its records applied, a
   delegated task once finished, expired or resolved. `atem status` (`Host
   senders:`) and `atem runtime check` say what is kept and what ends it.
@@ -1485,8 +1492,9 @@ applies again; what needs the session host comes after that commit.
   store keeps no service revoked or held, no control state still to
   settle and no delegated task open runs v1 and refuses no service (Atem's
   reading of the owner's decision of 2026-12-06, for Astation's agreement;
-  a revoked service the device list removed, its acknowledgments
-  delivered, no longer counts: agreed with Astation, #120 7450924202).
+  a revoked service the device list removed, its acknowledgments sent at
+  least once and not refused since, no longer counts: agreed with
+  Astation, #120 7450924202).
   On such a host the
   state is unchecked while it:
   - is damaged (a control part that doesn't read);

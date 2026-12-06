@@ -69,8 +69,13 @@
 //!   association or it isn't, so the next one there would be refused too,
 //!   and closing the gates again with each); the book goes on at the next
 //!   connection, where everything sent on the refused one goes again: its
-//!   results read as never sent (in memory; ruling T36b, N4), so a second
-//!   refused connection in a row that never took one loses none.
+//!   results read as never sent (ruling T36b, N4), so a second refused
+//!   connection in a row that never took one loses none. The feed store
+//!   marks them unsent in the table too ([`AckBook::unsent`]), so a later
+//!   start reads them as not delivered ([`AckBook::owed`]: a result kept
+//!   only to go once per connection is delivered once sent and not refused
+//!   since; the coordinator's ruling on brief C, #120 7450924202); what
+//!   the book sends is the same either way.
 //! - **The cursor** ("the ack of the cursor itself goes on"). An ack also
 //!   goes when the committed cursor moved since the last ack of this run,
 //!   with whatever results are due (none, for a page with no record).
@@ -565,6 +570,71 @@ impl Row {
     }
 }
 
+/// The columns [`read_rows`] reads, in its order.
+const COLUMNS: &str = "origin, feed_id, key, principal, digest, effects, resend_until_ms, sent_gen,
+    alone, applied_seq, superseded_by";
+
+/// The rows `sql` (selecting [`COLUMNS`]) gives with `params`, each as the
+/// book reads it: `None` for one that doesn't read, or that the shared
+/// writer wouldn't take. Each column is read as whatever it holds: a row
+/// that doesn't read is skipped, never the whole book.
+fn read_rows(
+    db: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Option<Row>>> {
+    let mut q = db.prepare(sql)?;
+    let rows = q.query_map(params, |r| {
+        let text = |i| r.get::<_, String>(i).ok();
+        Ok((
+            (text(0), text(1), text(2), text(3), text(4), text(5)),
+            r.get::<_, Option<i64>>(6).ok(),
+            r.get::<_, Option<i64>>(7).ok(),
+            r.get::<_, i64>(8).ok(),
+            r.get::<_, Option<i64>>(9).ok(),
+            r.get::<_, Option<i64>>(10).ok(),
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(
+            row.ok()
+                .and_then(|(texts, resend, sent, alone, applied_seq, superseded)| {
+                    let (Some(origin), Some(feed_id), Some(key), Some(principal)) =
+                        (texts.0, texts.1, texts.2, texts.3)
+                    else {
+                        return None;
+                    };
+                    let digest = Hash32::from_hex(&texts.4?).ok()?;
+                    let subject = Subject::read(key, digest, applied_seq?)?;
+                    // Only an entry is lifted by a readmit.
+                    let superseded = match (superseded?, &subject) {
+                        (None, _) => None,
+                        (Some(seq), Subject::Entry { .. }) => Some(u64::try_from(seq).ok()?),
+                        (Some(_), Subject::Record { .. }) => return None,
+                    };
+                    let row = Row {
+                        origin,
+                        feed_id,
+                        principal,
+                        subject,
+                        effects: read_effects(&texts.5?).ok()?,
+                        resend: Resend::read(resend?)?,
+                        sent: if sent?.is_some() {
+                            Sent::Earlier
+                        } else {
+                            Sent::Never
+                        },
+                        alone: alone? != 0,
+                        superseded,
+                    };
+                    writable(&row.result()).then_some(row)
+                }),
+        );
+    }
+    Ok(out)
+}
+
 /// The results the host owes its own Station (the module docs).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AckBook {
@@ -601,58 +671,8 @@ impl AckBook {
     pub fn load(db: &Connection) -> Result<AckBook> {
         prepare(db)?;
         let mut book = AckBook::default();
-        let mut q = db.prepare(
-            "SELECT origin, feed_id, key, principal, digest, effects, resend_until_ms, sent_gen,
-                alone, applied_seq, superseded_by
-            FROM control_acks ORDER BY rowid",
-        )?;
-        // Each column read as whatever it holds: a row that doesn't read is
-        // skipped, never the whole book.
-        let rows = q.query_map([], |r| {
-            let text = |i| r.get::<_, String>(i).ok();
-            Ok((
-                (text(0), text(1), text(2), text(3), text(4), text(5)),
-                r.get::<_, Option<i64>>(6).ok(),
-                r.get::<_, Option<i64>>(7).ok(),
-                r.get::<_, i64>(8).ok(),
-                r.get::<_, Option<i64>>(9).ok(),
-                r.get::<_, Option<i64>>(10).ok(),
-            ))
-        })?;
-        for row in rows {
-            let read =
-                row.ok()
-                    .and_then(|(texts, resend, sent, alone, applied_seq, superseded)| {
-                        let (Some(origin), Some(feed_id), Some(key), Some(principal)) =
-                            (texts.0, texts.1, texts.2, texts.3)
-                        else {
-                            return None;
-                        };
-                        let digest = Hash32::from_hex(&texts.4?).ok()?;
-                        let subject = Subject::read(key, digest, applied_seq?)?;
-                        // Only an entry is lifted by a readmit.
-                        let superseded = match (superseded?, &subject) {
-                            (None, _) => None,
-                            (Some(seq), Subject::Entry { .. }) => Some(u64::try_from(seq).ok()?),
-                            (Some(_), Subject::Record { .. }) => return None,
-                        };
-                        let row = Row {
-                            origin,
-                            feed_id,
-                            principal,
-                            subject,
-                            effects: read_effects(&texts.5?).ok()?,
-                            resend: Resend::read(resend?)?,
-                            sent: if sent?.is_some() {
-                                Sent::Earlier
-                            } else {
-                                Sent::Never
-                            },
-                            alone: alone? != 0,
-                            superseded,
-                        };
-                        writable(&row.result()).then_some(row)
-                    });
+        let sql = format!("SELECT {COLUMNS} FROM control_acks ORDER BY rowid");
+        for read in read_rows(db, &sql, [])? {
             match read {
                 Some(row) => book.rows.push(row),
                 None => book.unreadable += 1,
@@ -666,6 +686,53 @@ impl AckBook {
             ));
         }
         Ok(book)
+    }
+
+    /// Whether the book in `db` still owes `principal`'s Station a result,
+    /// read only (no table made, nothing written; a start's mode decision,
+    /// `host_work::Store::kept_at_start`): a row for it that the book would
+    /// still send, or one that doesn't read. A row kept only to be sent
+    /// again once per connection (a revoke not signed by the service
+    /// itself, an `interrupt_running` result, a kept duplicate) is
+    /// delivered once it was sent and not refused since: a refusal or a
+    /// suspension marks what went on its connection unsent, on disk too
+    /// ([`AckBook::unsent`]). One that goes once, and a service's own
+    /// revoke inside its resend window, are owed while the book holds
+    /// them (it drops them once spent). No book, nothing owed; a table
+    /// that can't be read owes (fail safe).
+    pub fn owed(db: &Connection, principal: &str) -> Result<bool> {
+        let made: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_acks')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !made {
+            return Ok(false);
+        }
+        let sql = format!("SELECT {COLUMNS} FROM control_acks WHERE principal=?1");
+        let Ok(rows) = read_rows(db, &sql, [principal]) else {
+            return Ok(true);
+        };
+        Ok(rows.iter().any(|row| match row {
+            Some(row) => !(row.resend == Resend::PerConnection && row.sent != Sent::Never),
+            None => true,
+        }))
+    }
+
+    /// What a refusal or a suspension marked unsent in memory
+    /// ([`AckBook::on_refused`], [`AckBook::on_suspended`],
+    /// [`AckBook::on_socket_suspended`]: `rows`), marked so in `db` too, so
+    /// that a later start reads them as not delivered ([`AckBook::owed`]).
+    /// Their sending is as before: a row sent on an earlier run goes again
+    /// on any connection, as one never sent does.
+    pub fn unsent(db: &Connection, rows: &[(String, String)]) -> Result<()> {
+        for (principal, key) in rows {
+            db.execute(
+                "UPDATE control_acks SET sent_gen=NULL, sent_ms=NULL WHERE principal=?1 AND key=?2",
+                params![principal, key],
+            )?;
+        }
+        Ok(())
     }
 
     /// The results of records applied in `tx`, the records' own transaction
@@ -1005,10 +1072,11 @@ impl AckBook {
 
     /// `control_ack_refused` (Decision 20): nothing advances (the module
     /// docs); nothing more goes on the connection the last ack went on, and
-    /// what went on it reads as never sent (in memory), so it goes on the
+    /// what went on it reads as never sent, so it goes on the
     /// next connection that takes it, however many refused connections
-    /// come first (ruling T36b, N4).
-    pub fn on_refused(&mut self) {
+    /// come first (ruling T36b, N4). The rows marked unsent, for
+    /// [`AckBook::unsent`].
+    pub fn on_refused(&mut self) -> Vec<(String, String)> {
         self.refusals += 1;
         // While a suspension holds a connection, a refusal is the
         // suspension's (the suspended Station refuses the link's calls):
@@ -1017,13 +1085,16 @@ impl AckBook {
         if !self.held_by_suspension {
             self.held = self.link;
         }
+        let mut unsent = Vec::new();
         if let Some(refused) = self.link {
             for row in &mut self.rows {
                 if matches!(row.sent, Sent::On { link, .. } if link == refused) {
                     row.sent = Sent::Never;
+                    unsent.push(row.id());
                 }
             }
         }
+        unsent
     }
 
     /// The Station suspended this host's service on `link`'s socket (the
@@ -1031,33 +1102,41 @@ impl AckBook {
     /// a refusal, but for every connection on that socket (a
     /// re-authentication's generations too), whatever the last ack's was:
     /// nothing more goes on `link`, and what went on that socket reads as
-    /// never sent (in memory), so it goes on the next connection that takes
+    /// never sent, so it goes on the next connection that takes
     /// it. Nothing is taken as delivered. On Astation's local link the hold
     /// ends when the Station serves the link again
-    /// ([`AckBook::on_resumed`]).
-    pub fn on_suspended(&mut self, link: &StationLink) {
+    /// ([`AckBook::on_resumed`]). The rows marked unsent, for
+    /// [`AckBook::unsent`].
+    pub fn on_suspended(&mut self, link: &StationLink) -> Vec<(String, String)> {
         let held = (link.link_gen, link.socket);
         self.suspensions += 1;
         self.held = Some(held);
         self.held_by_suspension = true;
+        let mut unsent = Vec::new();
         for row in &mut self.rows {
             if matches!(row.sent, Sent::On { link: (_, socket), .. } if socket == held.1) {
                 row.sent = Sent::Never;
+                unsent.push(row.id());
             }
         }
+        unsent
     }
 
     /// A suspension's notice for `socket` that no Station link took (its
     /// socket gone first: review N2): what went on that socket reads as
-    /// never sent (in memory), so it goes on the next connection. Nothing
-    /// is held: nothing more can go on a gone socket.
-    pub fn on_socket_suspended(&mut self, socket: u64) {
+    /// never sent, so it goes on the next connection. Nothing
+    /// is held: nothing more can go on a gone socket. The rows marked
+    /// unsent, for [`AckBook::unsent`].
+    pub fn on_socket_suspended(&mut self, socket: u64) -> Vec<(String, String)> {
         self.suspensions += 1;
+        let mut unsent = Vec::new();
         for row in &mut self.rows {
             if matches!(row.sent, Sent::On { link: (_, s), .. } if s == socket) {
                 row.sent = Sent::Never;
+                unsent.push(row.id());
             }
         }
+        unsent
     }
 
     /// A suspension on Astation's local link ended: the Station serves the

@@ -153,9 +153,10 @@ already accepted finish or expire: unstarted ones wait `blocked`
 (`host.delegated is off`) until their deadlines, started ones follow their
 receipts, and an unknown outcome waits for `atem task resolve`. A revoked
 service keeps the host reading its feed until a manager removes that service
-from the device list and its acknowledgments are delivered (agreed with
-Astation, #120 7450924202; the revoke itself, its results and receipts stay
-in the store); a hold until it is released. Once nothing is kept, the next
+from the device list and its acknowledgments are sent at least once and not
+refused since (one still owed for a service's own revoke inside its resend
+window counts; agreed with Astation, #120 7450924202; the revoke itself, its
+results and receipts stay in the store); a hold until it is released. Once nothing is kept, the next
 start runs host work v1 with no Station control call (results it still owed
 the Station for records that left nothing in force are then never sent).
 `atem status` (`Host senders:`) and `atem runtime check` say what is kept and

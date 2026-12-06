@@ -1282,26 +1282,14 @@ pub(crate) fn replace_step(step: &'static str) -> Result<()> {
 }
 
 /// Whether an acknowledgment is still owed `principal`'s Station for its
-/// records in `db`: a row of the acknowledgments' book (`control_acks`) for
-/// it. The book deletes a result once it is spent (sent once on a
-/// connection no refusal came on, or past its resends); every row it keeps
-/// is one it would still send or resend (a result once per connection for
-/// good), or one whose row doesn't read: owed either way. No book, nothing
-/// owed.
+/// records in `db`, as the acknowledgments' book reads its rows
+/// ([`super::delegated::acks::AckBook::owed`], read only): a row it would
+/// still send, or one that doesn't read. A result kept only to go once per
+/// connection is delivered once sent and not refused since (the
+/// coordinator's ruling on brief C); one that goes once, and a service's
+/// own revoke inside its resend window, are owed while the book holds them.
 fn acks_owed(db: &Connection, principal: &str) -> Result<bool> {
-    let made: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_acks')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !made {
-        return Ok(false);
-    }
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM control_acks WHERE principal=?1)",
-        [principal],
-        |r| r.get(0),
-    )?)
+    super::delegated::acks::AckBook::owed(db, principal)
 }
 
 /// The pinned device list a start reads the stored control state against
@@ -2864,7 +2852,7 @@ impl HostMode {
         [
             (
                 kept.revoked > 0,
-                "each revoked service removed from the device list by a manager and its acknowledgments delivered (agreed with Astation, #120 7450924202)",
+                "each revoked service removed from the device list by a manager and its acknowledgments sent at least once and not refused since (one still owed for a service's own revoke inside its resend window counts; agreed with Astation, #120 7450924202)",
             ),
             (kept.held > 0, "each hold released"),
             (
@@ -6291,7 +6279,7 @@ enabled = true
         // store aside.
         assert_eq!(
             mode.senders_line(false, &path),
-            "disabled; kept: control-feed enforcement for 2 revoked/held services, 0 delegated tasks finishing, until each revoked service removed from the device list by a manager and its acknowledgments delivered (agreed with Astation, #120 7450924202); each hold released; host work v1 from the first start that keeps nothing"
+            "disabled; kept: control-feed enforcement for 2 revoked/held services, 0 delegated tasks finishing, until each revoked service removed from the device list by a manager and its acknowledgments sent at least once and not refused since (one still owed for a service's own revoke inside its resend window counts; agreed with Astation, #120 7450924202); each hold released; host work v1 from the first start that keeps nothing"
         );
         // Against the pinned list: a part of another list is damage, as a
         // load reads it.
@@ -6464,6 +6452,61 @@ enabled = true
         assert_eq!(startup(profile), controls_only(revoked.clone()));
         exec("DELETE FROM control_acks");
         assert_eq!(startup(profile), off);
+        // The coordinator's ruling: a result kept only to go once per
+        // connection (a native's revoke) is delivered once sent and not
+        // refused since.
+        {
+            use super::super::delegated::acks::{AckBook, Acked, Resend, Subject};
+            use atem_client::control::{ApplicationResult, EffectKind, EffectResult};
+            let record_id = "0b9a8c7d-6e5f-4a3b-9c2d-000000000009".to_string();
+            let tx = store.db.unchecked_transaction().unwrap();
+            let mut book = AckBook::load(&tx).unwrap();
+            book.on_committed(
+                &tx,
+                &[Acked {
+                    origin: "https://s".into(),
+                    feed_id: "f".into(),
+                    principal: "service:svc-removed".into(),
+                    subject: Subject::Record {
+                        record_id: record_id.clone(),
+                        digest: atem_client::encoding::Hash32([7; 32]),
+                    },
+                    effects: vec![EffectResult {
+                        effect: EffectKind::Revocation,
+                        result: ApplicationResult::Applied,
+                        why: None,
+                    }],
+                    resend: Resend::PerConnection,
+                    collision: false,
+                    superseded: None,
+                }],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            assert_eq!(
+                startup(profile),
+                controls_only(revoked.clone()),
+                "never sent"
+            );
+            exec("UPDATE control_acks SET sent_gen = 3, sent_ms = 1000");
+            assert_eq!(startup(profile), off, "sent, not refused since");
+            AckBook::unsent(
+                &store.db,
+                &[("service:svc-removed".to_string(), record_id.clone())],
+            )
+            .unwrap();
+            assert_eq!(
+                startup(profile),
+                controls_only(revoked.clone()),
+                "sent, then refused"
+            );
+            let rows: i64 = store
+                .db
+                .query_row("SELECT count(*) FROM control_acks", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 1, "the row stays");
+            exec("DELETE FROM control_acks");
+        }
         // Fences not durable (the applied head gone), or a pin that doesn't
         // read: no removal is taken.
         let applied = journal.join("membership_applied");

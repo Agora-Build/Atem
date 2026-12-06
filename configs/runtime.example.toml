@@ -16,9 +16,9 @@ enabled = false
 # Opting out again keeps only what security needs while the host-work store
 # holds it: revoked or held services stay refused and the Station's control
 # feed is read for them (a revoked one until a manager removes it from the
-# device list and its acknowledgments are delivered), and delegated tasks
-# already accepted finish or expire. `atem status` and `atem runtime check`
-# say what is kept and what ends it.
+# device list and its acknowledgments are sent and not refused since), and
+# delegated tasks already accepted finish or expire. `atem status` and
+# `atem runtime check` say what is kept and what ends it.
 [host_senders]
 enabled = false
 

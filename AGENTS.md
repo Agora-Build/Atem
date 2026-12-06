@@ -384,8 +384,11 @@ refused), delegated tasks already admitted finishing or expiring under
 §11.6's rule for `host.delegated` turned off, no `host.delegated` in the
 welcome and new tasks v1; a revoked service keeps it there until a manager
 removes that service from the device list (as the host committed and durably
-applied it, `Pinned`) and its acknowledgments are delivered (agreed with
-Astation, #120 7450924202; nothing is deleted); **off** (not opted in,
+applied it, `Pinned`) and its acknowledgments are sent at least once and not
+refused since (one still owed for a service's own revoke inside its resend
+window counts; `AckBook::owed`, a refusal's reset written to the table by
+`AckBook::unsent`; agreed with Astation, #120 7450924202; nothing is
+deleted); **off** (not opted in,
 nothing kept): no welcome lists `host.delegated`, `host.alerts` or
 `host.senders`, no Station control call goes and hosting is as above. The
 mode is decided at the start only. Opted in, with hosting enabled and a
