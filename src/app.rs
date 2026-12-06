@@ -62,9 +62,11 @@ pub enum MenuAction {
 
 /// Whether the runtime's local link answers the Station's challenge that
 /// Astation's proxy forwards ([`App::local_route_proof`], design I.5.8):
-/// only when this runtime uses delegated host work.
+/// only when this runtime reads its Station's control feed
+/// (`HostFeatures::controls`: opted in, or opted out with a control state
+/// kept), so the Station associates the link's calls.
 pub fn local_route_proof_for(features: crate::runtime::test_hooks::HostFeatures) -> bool {
-    features.delegated
+    features.controls
 }
 
 pub struct App {

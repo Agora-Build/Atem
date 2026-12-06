@@ -861,6 +861,7 @@ mod tests {
             delegated: false,
             alerts: true,
             senders: true,
+            controls: true,
         };
         for req in &ops() {
             assert_eq!(request(HostFeatures::default(), req), busy(), "{req:?}");

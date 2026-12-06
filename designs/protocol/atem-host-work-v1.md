@@ -867,7 +867,16 @@ three features, defined in `atem_client::session::host_work`
 
 In an ordinary build, `[host_senders].enabled = true` activates
 `host.senders` and `host.delegated` at startup. An opted-out runtime keeps
-enforcing previously persisted service control feeds. In debug builds the
+enforcing previously persisted service control feeds. The start reads the
+host-work store as the runtime's own open does (read-write, never made,
+never through a symlink), so a hot rollback journal left by a run killed
+mid-write is rolled back before anything is read. A store that exists and
+can't be read (damaged, not private) turns on only the control feeds'
+enforcement for services: every service is `busy`, `revocations not yet
+checked`, until a start reads the store (a revoked service is never
+revived by damage), and nothing else: no `host.delegated`, no delegated
+task, no control table made. Only an opted-in host makes control tables.
+`runtime.log` names at each start what runs and why. In debug builds the
 test hook can also enable delegated features: an `atem runtime` started with
 `ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]` in its own
 environment (no client passes `ATEM_TEST_*` to a runtime it starts) lists

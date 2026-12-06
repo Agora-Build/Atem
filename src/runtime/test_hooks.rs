@@ -165,17 +165,30 @@
 //! bin's tests without them (PR 5 review M11).
 
 /// The delegated features this runtime runs (session-v1 R9.14,
-/// host-work-v1 §11.6). Startup combines private config, retained control
-/// state and the debug hook. `alerts` and `senders` require `delegated`.
+/// host-work-v1 §11.6), decided once at its start
+/// (`host_work::startup_features`): the private config's opt-in, the debug
+/// hook, and what the host-work store keeps. `alerts` and `senders`
+/// require `delegated`, and `delegated` requires `controls`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HostFeatures {
-    /// `host.delegated`: the host-work principal, delegated tasks.
+    /// `host.delegated`, only on a host that opted in (`[host_senders]` or
+    /// the debug hook): the feature in the welcome and its ops, new tasks
+    /// of native members and covered services delegated, the host-work
+    /// principal's attempts, and the control tables made.
     pub delegated: bool,
     /// `host.alerts`: owner alerts (`alert_list`).
     pub alerts: bool,
     /// `host.senders`: host senders (delegated host-work design Part II):
     /// the host encryption key and `host_enc_key_get`.
     pub senders: bool,
+    /// The control feeds' enforcement for services (host-work-v1 §11.1,
+    /// §11.4): the host's Station link (its `heads`, `control_sync`,
+    /// `control_ack`, `membership_fetch`, the local link's proxied route
+    /// proof), the stored control state loaded, and services refused
+    /// while it is unchecked or once revoked or held. With `delegated`,
+    /// and without it on a host that keeps a control state it can't drop
+    /// (opted out since, or a store that can't be read).
+    pub controls: bool,
 }
 
 impl HostFeatures {
@@ -215,6 +228,7 @@ impl HostFeatures {
                 delegated,
                 alerts: alerts && delegated,
                 senders: senders && delegated,
+                controls: delegated,
             },
             ignored,
         ))
@@ -982,6 +996,7 @@ mod tests {
             delegated,
             alerts,
             senders,
+            controls: delegated,
         }
     }
 

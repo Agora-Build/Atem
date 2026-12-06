@@ -80,25 +80,27 @@ impl HostBridge {
         }
     }
 
-    /// The store may hold a delegated task: `host.delegated` is on, or the
-    /// store held one when it opened (the delegated clock is built for it
-    /// then, `ensure_clock`; with the hook off no new one is admitted).
-    /// Otherwise nothing looks for one, as on main.
+    /// The store may hold a delegated task: the control feeds are on
+    /// (`host.delegated`, or an opted-out host that keeps a control state),
+    /// or the store held one when it opened (the delegated clock is built
+    /// for it then, `ensure_clock`; without `host.delegated` no new one is
+    /// admitted). Otherwise nothing looks for one, as on main.
     pub(super) fn may_hold_delegated(&self) -> bool {
-        self.features.delegated || self.work.clock.is_some()
+        self.features.controls || self.work.clock.is_some()
     }
 
     /// A service sender's requests while its control standing decides
-    /// them (design I.5.5 step 2, ruling T32b; only with `host.delegated`
-    /// on): `busy` while the control state can't be read (its revocation
-    /// and hold are unknown: I1's answer, before any other refusal), and
+    /// them (design I.5.5 step 2, ruling T32b; only with the control feeds
+    /// on, `HostFeatures::controls`): `busy` while the control state can't
+    /// be read (its revocation and hold are unknown: I1's answer, before
+    /// any other refusal), and
     /// `forbidden` once a control record revoked it: the host refuses all
     /// its future requests, whatever they ask (a new task or a notice, an
     /// attachment, a launch or its query, the profiles, its own tasks),
     /// from the standings committed (Decision 16). Natives, browser grants
     /// and `local` don't depend on control records: nothing.
     pub(super) fn service_refused(&self, a: &Sender) -> Result<(), HostWorkError> {
-        if !self.features.delegated {
+        if !self.features.controls {
             return Ok(());
         }
         let Some(authority) = a.remote() else {

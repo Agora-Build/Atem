@@ -617,7 +617,7 @@ impl HostBridge {
                 }
                 self.work.scoped = retained;
                 // What the start check reads, as it loaded (Decision 16).
-                if self.features.delegated {
+                if self.features.controls {
                     self.start_view().config = config.clone();
                 }
                 config
@@ -634,19 +634,21 @@ impl HostBridge {
             }
         };
         self.work.config = config;
-        // With `host.delegated` on, a store that exists opens whatever
+        // With the control feeds on, a store that exists opens whatever
         // hosting's state, so a control state it keeps loads with hosting
         // off too (ruling T35d, A); otherwise only with hosting on, as on
         // main.
         let state = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
         let exists = state.join("host-work.sqlite").exists();
-        let wanted = self.work.config.enabled || (self.features.delegated && exists);
+        let wanted = self.work.config.enabled || (self.features.controls && exists);
         if wanted && self.work.store.is_none() && !self.work.error {
             match Store::open(&state) {
                 Ok(store) => {
-                    // Hosting's store keeps a control state from its open,
-                    // never read if fresh (ruling T35d, B): this pass's
-                    // `hello`s come before its first load.
+                    // An opted-in host's store keeps a control state from
+                    // its open, never read if fresh (ruling T35d, B): this
+                    // pass's `hello`s come before its first load. Only an
+                    // opted-in host (`host.delegated`) makes the control
+                    // tables: without it a store keeps only what it has.
                     let prepared = !(self.features.delegated && self.work.config.enabled)
                         || FeedStore::prepare(&store).is_ok();
                     self.work.store = Some(store);
@@ -656,12 +658,12 @@ impl HostBridge {
                     self.work.result_failures.clear();
                     // Load retained control state before admitting services.
                     self.work.kept = (!prepared).then_some(KeptControls::Unreadable);
-                    if self.features.delegated {
+                    if self.features.controls {
                         self.read_kept();
                     }
                 }
                 Err(_) => {
-                    if self.features.delegated && exists {
+                    if self.features.controls && exists {
                         self.work.kept = Some(KeptControls::Unreadable);
                     }
                     if self.work.config.enabled {
@@ -677,6 +679,7 @@ impl HostBridge {
         self.r9
             .set_delegated_features(self.features.delegated, self.features.alerts);
         self.r9.set_senders_feature(self.features.senders);
+        self.r9.set_station_feature(self.features.controls);
         self.r9
             .enable_host_work(self.hosting_enabled() && self.work.store.is_some());
     }
@@ -719,7 +722,7 @@ impl HostBridge {
         if let Some(controls) = &self.work.controls {
             return classify(principal, list, controls.as_ref(), self.features);
         }
-        if self.features.delegated
+        if self.features.controls
             && self.controls_unchecked()
             && crate::runtime::delegated::active_service(principal, list).is_some()
         {
@@ -840,12 +843,21 @@ impl HostBridge {
             Feeds::Damaged => return,
             Feeds::Unloaded => {}
         }
+        // Only an opted-in host (`host.delegated`) makes the control tables
+        // (a load makes them if missing): without it a store loads only the
+        // control state it keeps.
+        if !self.features.delegated {
+            self.read_kept();
+            if !matches!(self.work.kept, Some(KeptControls::Of(_))) {
+                return;
+            }
+        }
         let (Some(store), Some(m)) = (self.work.store.as_ref(), self.membership.as_ref()) else {
             return;
         };
-        // With `host.delegated` on, the results owed the Station too (Task
-        // 36): its table only then (hook off = main).
-        let acks = self.features.delegated;
+        // With the control feeds on, the results owed the Station too (Task
+        // 36): its table only then (off = main).
+        let acks = self.features.controls;
         let loaded = FeedStore::load(store, m.membership()).and_then(|feeds| {
             if acks {
                 feeds.with_acks(store)
@@ -1105,7 +1117,7 @@ impl HostBridge {
         let Some(store) = self.work.store.as_ref() else {
             return;
         };
-        let wanted = if self.features.delegated {
+        let wanted = if self.features.controls {
             true
         } else if self.work.clock_checked {
             false
@@ -1133,7 +1145,7 @@ impl HostBridge {
             .filter(|c| !c.damaged())
             .and_then(|c| c.reading_with_boot());
         let now_d = reading.map(|(n, _)| n.d_ms);
-        if self.features.delegated {
+        if self.features.controls {
             let halted = self.host.journal_halted();
             let clock = self.work.clock.as_ref().and_then(HostClock::snapshot);
             let mut view = self.start_view();
@@ -1151,7 +1163,7 @@ impl HostBridge {
     /// `runtime.toml` (which also tell it at commit), the host's id and the
     /// project-scope hashes.
     fn refresh_start_view(&mut self) {
-        if !self.features.delegated {
+        if !self.features.controls {
             return;
         }
         self.sync_list_view();
@@ -1234,7 +1246,7 @@ impl HostBridge {
             // by this pass: another identity's store is replaced by hosting,
             // or by an owner's command that opens the store (ruling T35f,
             // m4), after which this identity's own loads here.
-            if self.features.delegated {
+            if self.features.controls {
                 self.read_kept();
                 if self.kept_here() {
                     self.ensure_feeds();
@@ -1487,9 +1499,14 @@ impl HostBridge {
             self.start_view().standings.clear();
         }
         let state = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
+        // An opted-in host's new store keeps a control state; so does an
+        // opted-out one's whose old store kept one (revoke is final, ruling
+        // T35e: the old identity's revokes are read again from its
+        // Station's feed). A host that kept none makes none.
+        let keeps = self.features.delegated
+            || (self.features.controls && matches!(self.work.kept, Some(KeptControls::Of(_))));
         let store = self.work.store.take().expect("checked above");
-        let delegated = self.features.delegated;
-        let next = if delegated {
+        let next = if keeps {
             // A new identity's store keeps a control state from its start,
             // unread until its first complete read (ruling T35d, B), and
             // replaces the old one in one step (ruling T35f, m1): a failure
@@ -1502,14 +1519,14 @@ impl HostBridge {
                 FeedStore::prepare(next)
             })
         } else {
-            // With the hook off, as main.
+            // No control state to keep: as main.
             store.retire(host_now().wall_ms).and_then(|aside| {
                 let store = Store::open(&state)?;
                 store.bind(identity)?;
                 Ok((store, aside))
             })
         };
-        self.work.kept = Some(if delegated {
+        self.work.kept = Some(if keeps {
             KeptControls::Of(identity.clone())
         } else {
             KeptControls::None

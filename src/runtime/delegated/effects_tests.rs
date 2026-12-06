@@ -2270,6 +2270,94 @@ fn a_bridge_opened_with_the_hook_starts_refusing_services() {
     });
 }
 
+/// #227 review I1, in the bridge: a profile that never opted in, agent
+/// hosting on, whose store can't be read at the start: every service's
+/// `hello` is refused from the start (fail closed: the store may keep a
+/// revocation) and stays so while the store doesn't open, the store left as
+/// it was; nothing else of delegated work runs (no `host.delegated`). The
+/// same profile with a hot journal in its store instead: rolled back at the
+/// start, nothing turned on, the store opened for hosting with no control
+/// table and no service refused.
+#[test]
+fn a_never_opted_in_profile_refuses_services_only_for_a_store_it_cant_read() {
+    use std::os::unix::fs::PermissionsExt;
+    local_test(async |root| {
+        let toml = root.join("runtime.toml");
+        std::fs::write(&toml, "version = 1\nenabled = true\n").unwrap();
+        std::fs::set_permissions(&toml, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let state = root.join("runtime");
+        crate::runtime::worker::private_dir(&state).unwrap();
+        let store = state.join("host-work.sqlite");
+        let garbage = vec![0xA5u8; 8192];
+        std::fs::write(&store, &garbage).unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let open = |features| {
+            let mut bridge = HostBridge::open_with_features(
+                &state.join("journal"),
+                None,
+                Clock::default(),
+                features,
+            )
+            .unwrap();
+            bridge.work.available = true;
+            bridge.work.refresh = Instant::now();
+            bridge
+        };
+        let delegated = |bridge: &HostBridge| {
+            bridge
+                .r9
+                .advertised_features()
+                .iter()
+                .any(|f| f == hw::DELEGATED_FEATURE)
+        };
+        let (features, _) = crate::runtime::host_work::startup(root);
+        assert!(features.controls && !features.delegated);
+        let mut bridge = open(features);
+        assert!(bridge.r9.services_unchecked(), "refused from the start");
+        bridge.work_config();
+        assert!(matches!(
+            bridge.work.kept,
+            Some(super::KeptControls::Unreadable)
+        ));
+        assert!(bridge.controls_unchecked());
+        assert!(!delegated(&bridge));
+        assert_eq!(std::fs::read(&store).unwrap(), garbage, "left as it was");
+        drop(bridge);
+
+        std::fs::remove_file(&store).unwrap();
+        crate::runtime::host_work::hot_journal_store(&state);
+        let (features, _) = crate::runtime::host_work::startup(root);
+        assert_eq!(features, HostFeatures::default());
+        let mut bridge = open(features);
+        assert!(!bridge.r9.services_unchecked());
+        bridge.work_config();
+        assert!(bridge.hosting_enabled());
+        assert!(
+            bridge
+                .r9
+                .advertised_features()
+                .iter()
+                .any(|f| f == hw::WORK_FEATURE),
+            "hosting runs"
+        );
+        assert!(!delegated(&bridge));
+        assert!(!bridge.controls_unchecked());
+        let tables: i64 = bridge
+            .work
+            .store
+            .as_ref()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name LIKE 'control%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0, "no control table");
+    });
+}
+
 /// The bot enqueues `prompt` through route `rs` while no feed covers it:
 /// a v1 task (no admission record), its deadline `expires_at`.
 fn bot_v1_task(rig: &mut LocalRig, s: &Senders, prompt: &str, expires_at: u64) -> String {

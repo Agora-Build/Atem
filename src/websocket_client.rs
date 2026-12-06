@@ -709,6 +709,9 @@ pub struct AstationClient {
     /// announce `host_features` after each verified route proof, on the
     /// same socket (#120 7428460136; `LinkRoute::announcement`).
     announce_senders: bool,
+    /// The runtime's control feeds (`HostFeatures::controls`): a Station's
+    /// message to this host that the peek can't read still reaches the
+    /// Station link (`is_relay_message_with`).
     delegated_host_work: bool,
 }
 
@@ -885,7 +888,7 @@ impl AstationClient {
         features: crate::runtime::test_hooks::HostFeatures,
     ) -> Self {
         self.announce_senders = features.senders;
-        self.delegated_host_work = features.delegated;
+        self.delegated_host_work = features.controls;
         self
     }
 

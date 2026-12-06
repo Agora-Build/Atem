@@ -1289,30 +1289,58 @@ const STORE_FILE: &str = "host-work.sqlite";
 const NEXT_STORE_FILE: &str = "host-work.sqlite.next";
 
 impl Store {
-    /// Keep enforcing previously loaded control feeds after opting out of
-    /// host messaging. An unreadable store is handled fail-closed at startup.
-    pub(super) fn keeps_control_state(state: &Path) -> Result<bool> {
-        // Paths on macOS can traverse the system's `/var` alias. Resolve
-        // the directory before checking the database file for symlinks.
-        let state = match state.canonicalize() {
-            Ok(state) => state,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+    /// The store in `state` as it is, for the read at a runtime's start
+    /// (`startup_features`): `None` without one (no directory or file;
+    /// nothing is made). Never through a symlink (the directory's own name,
+    /// as `worker::private_dir` checks it, and the file's), a private file
+    /// of this user only, and opened read-write without `CREATE`, so that a
+    /// hot rollback journal (a run killed mid-write) is rolled back as the
+    /// runtime's own open would, before anything is read: never read as a
+    /// store that can't be read.
+    fn open_existing(state: &Path) -> Result<Option<Connection>> {
+        let uid = unsafe { libc::getuid() };
+        let meta = match std::fs::symlink_metadata(state) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let path = state.join(STORE_FILE);
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+            bail!(
+                "{} is not this user's directory (a symlink is refused)",
+                state.display()
+            );
+        }
+        // Paths on macOS can traverse the system's `/var` alias: the
+        // directory is resolved before the file's own symlink check.
+        let path = state.canonicalize()?.join(STORE_FILE);
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
+        if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
             bail!("host work database is not private");
         }
         let db = Connection::open_with_flags(
             &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        super::delegated::feeds::FeedStore::kept_in_db(&db)
+        // A runtime check while the runtime writes waits for it.
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
+        Ok(Some(db))
+    }
+
+    /// Whether the store in `state` keeps a control state (its control
+    /// tables exist, ruling T35d, A), read at a runtime's start: `false`
+    /// without a store. An error is a store that exists and can't be read
+    /// (the caller fails closed for services only).
+    pub(super) fn keeps_control_state(state: &Path) -> Result<bool> {
+        match Self::open_existing(state)? {
+            Some(db) => super::delegated::feeds::FeedStore::kept_in_db(&db),
+            None => Ok(false),
+        }
     }
 
     pub fn open(state: &Path) -> Result<Self> {
@@ -2500,18 +2528,99 @@ impl Store {
     }
 }
 
+/// A crash image of a store in `state` (a run killed mid-write): its
+/// database and hot rollback journal as they were inside a write
+/// transaction that spilled to the database file, copied while the
+/// transaction is open. Its tables are a fresh store's, `filler` too.
+#[cfg(test)]
+pub(in crate::runtime) fn hot_journal_store(state: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let live = tempfile::tempdir().unwrap();
+    drop(Store::open(live.path()).unwrap());
+    let file = live.path().join(STORE_FILE);
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch("CREATE TABLE filler (x BLOB); PRAGMA cache_size = 2;")
+        .unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for _ in 0..64 {
+        db.execute("INSERT INTO filler(x) VALUES(zeroblob(4096))", [])
+            .unwrap();
+    }
+    super::worker::private_dir(state).unwrap();
+    for name in [STORE_FILE, "host-work.sqlite-journal"] {
+        std::fs::copy(live.path().join(name), state.join(name)).unwrap();
+        std::fs::set_permissions(state.join(name), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    db.execute_batch("ROLLBACK").unwrap();
+}
+
 pub const EXAMPLE: &str = include_str!("../../configs/runtime.example.toml");
 
-/// Read once at runtime startup, for both the broker and its links.
+/// Read once at runtime startup, for both the broker and its links; its
+/// `runtime.log` line names the result and why.
 pub(super) fn startup_features(dir: &Path) -> HostFeatures {
-    let configured = Config::load(dir).is_ok_and(|config| config.host_senders.enabled);
-    let mut features = super::test_hooks::host_features();
-    features.senders |= configured;
-    // A previous run may have enforced service holds or revocations from
-    // the Station feed. Keep that enforcement when disabling the mailbox.
-    features.delegated |= features.senders
-        || Store::keeps_control_state(&super::state_dir(dir)).unwrap_or(true);
+    let (features, why) = startup(dir);
+    eprintln!("atem runtime: {why}");
     features
+}
+
+/// What this runtime runs of delegated host work (`startup_features`), and
+/// why, from `runtime.toml`'s opt-in, the debug hook and the host-work
+/// store in `<dir>/runtime`:
+///
+/// - opted in (`[host_senders] enabled = true`, or the debug hook's
+///   `host.delegated`): everything the opt-in turns on;
+/// - a store that keeps a control state (an earlier opt-in): its
+///   enforcement goes on;
+/// - a store that exists and can't be read: only the control feeds, so
+///   services stay refused (`busy`) until a start reads it (a revoked
+///   service is never revived by damage), and nothing else: no
+///   `host.delegated`, no delegated task admitted, no control table made;
+/// - otherwise nothing (as without delegated host work).
+pub(in crate::runtime) fn startup(dir: &Path) -> (HostFeatures, String) {
+    let configured = Config::load(dir).is_ok_and(|config| config.host_senders.enabled);
+    let hook = super::test_hooks::host_features();
+    let mut features = hook;
+    features.senders |= configured;
+    if features.senders || features.delegated {
+        features.delegated = true;
+        features.controls = true;
+        let by = if configured {
+            "runtime.toml [host_senders] enabled = true"
+        } else {
+            "the debug hook ATEM_TEST_HOST_FEATURES"
+        };
+        return (
+            features,
+            format!("delegated host work: on (opted in: {by})"),
+        );
+    }
+    match Store::keeps_control_state(&super::state_dir(dir)) {
+        Ok(false) => (
+            features,
+            "delegated host work: off (not opted in; the host-work store keeps no control state)"
+                .into(),
+        ),
+        // A previous run may have enforced service holds or revocations
+        // from the Station feed: that enforcement goes on.
+        Ok(true) => {
+            features.delegated = true;
+            features.controls = true;
+            (
+                features,
+                "delegated host work: on (not opted in; the host-work store keeps a control state from an earlier opt-in)".into(),
+            )
+        }
+        Err(error) => {
+            features.controls = true;
+            (
+                features,
+                format!(
+                    "delegated host work: controls only (not opted in; the host-work store can't be read ({error:#}): services are refused (busy) until a start reads it; nothing else of delegated work runs)"
+                ),
+            )
+        }
+    }
 }
 
 /// Create the disabled configuration once, without replacing existing approvals.
@@ -5563,10 +5672,7 @@ profile_id = "backend-codex"
         }
         // Not the forms at all: as on main, and the list names the new ones.
         for other in [r#"["Project:a"]"#, r#"["hosts:a"]"#, r#"["project"]"#] {
-            let error = route_principals(other)
-                .validate()
-                .unwrap_err()
-                .to_string();
+            let error = route_principals(other).validate().unwrap_err().to_string();
             assert!(error.contains("is not a principal"), "{error}");
             assert!(
                 error.contains("`project:<name>` or `host:<host_id>` (host senders)"),
@@ -5594,18 +5700,29 @@ profile_id = "backend-codex"
             "project = \"local:backend\"\n",
             "project = \"local:backend\"\nprincipals = [\"member:owner\"]\n",
         );
-        let text = format!(r#"{text}principals = ["project:astation", "host:host-b"]
+        let text = format!(
+            r#"{text}principals = ["project:astation", "host:host-b"]
 
 [host_senders]
 enabled = true
-"#);
+"#
+        );
         write_config(dir.path(), &text);
         let on = startup_features(dir.path());
         assert!(on.senders && on.delegated);
-        write_config(dir.path(), &text.replace("[host_senders]\nenabled = true", "[host_senders]\nenabled = false"));
+        write_config(
+            dir.path(),
+            &text.replace(
+                "[host_senders]\nenabled = true",
+                "[host_senders]\nenabled = false",
+            ),
+        );
         assert!(!startup_features(dir.path()).senders);
         let config = Config::load(dir.path()).unwrap();
-        assert_eq!(config.routes[0].principals, ["project:astation", "host:host-b"]);
+        assert_eq!(
+            config.routes[0].principals,
+            ["project:astation", "host:host-b"]
+        );
         assert!(config.enabled);
     }
 
@@ -5626,6 +5743,119 @@ enabled = true
         let features = startup_features(&alias);
         assert!(features.delegated);
         assert!(!features.senders);
+    }
+
+    /// #227 review I1: at a start, a store with a hot rollback journal (a
+    /// run killed mid-write) is rolled back and read, never taken as a
+    /// store that can't be read: a profile that never opted in and keeps no
+    /// control state turns nothing of delegated work on, and gets no
+    /// control table. (A read-only open, as before, couldn't read it.)
+    #[test]
+    fn a_hot_journal_at_the_start_is_rolled_back_and_turns_nothing_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::runtime::state_dir(dir.path());
+        hot_journal_store(&state);
+        let journal = state.join("host-work.sqlite-journal");
+        assert!(journal.exists());
+        let read_only = Connection::open_with_flags(
+            state.join(STORE_FILE),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        assert!(
+            super::super::delegated::feeds::FeedStore::kept_in_db(&read_only).is_err(),
+            "a read-only open can't read a store with a hot journal"
+        );
+        drop(read_only);
+        let (features, why) = startup(dir.path());
+        assert_eq!(features, HostFeatures::default());
+        assert_eq!(
+            why,
+            "delegated host work: off (not opted in; the host-work store keeps no control state)"
+        );
+        assert!(!journal.exists(), "rolled back");
+        let db = Connection::open(state.join(STORE_FILE)).unwrap();
+        let (filler, control): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM filler),
+                    (SELECT count(*) FROM sqlite_master WHERE name LIKE 'control%')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((filler, control), (0, 0));
+    }
+
+    /// #227 review I1: a store that exists and can't be read at the start
+    /// (not a database, or not private) turns on only the control feeds'
+    /// enforcement for services (fail closed: a revoked service is never
+    /// revived by damage), never `host.delegated`, and the store is left as
+    /// it was. No store, or a store with no control state, turns nothing
+    /// on. An opt-in turns everything on whatever the store.
+    #[test]
+    fn a_store_that_cant_be_read_at_the_start_refuses_services_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::runtime::state_dir(dir.path());
+        assert_eq!(startup(dir.path()).0, HostFeatures::default());
+        super::super::worker::private_dir(&state).unwrap();
+        assert_eq!(startup(dir.path()).0, HostFeatures::default());
+        let file = state.join(STORE_FILE);
+        let garbage = vec![0xA5u8; 8192];
+        std::fs::write(&file, &garbage).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let controls = HostFeatures {
+            controls: true,
+            ..HostFeatures::default()
+        };
+        let (features, why) = startup(dir.path());
+        assert_eq!(features, controls);
+        assert!(
+            why.starts_with(
+                "delegated host work: controls only (not opted in; the host-work store can't be read ("
+            ),
+            "{why}"
+        );
+        assert!(
+            why.ends_with("nothing else of delegated work runs)"),
+            "{why}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), garbage, "left as it was");
+        // A store that isn't private can't be read either.
+        std::fs::remove_file(&file).unwrap();
+        drop(Store::open(&state).unwrap());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(startup(dir.path()).0, controls);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(startup(dir.path()).0, HostFeatures::default());
+        // An opt-in, whatever the store.
+        write_config(dir.path(), "version = 1\n[host_senders]\nenabled = true\n");
+        let (features, why) = startup(dir.path());
+        assert!(features.delegated && features.senders && features.controls);
+        assert_eq!(
+            why,
+            "delegated host work: on (opted in: runtime.toml [host_senders] enabled = true)"
+        );
+    }
+
+    /// A symlink in place of `<config>/runtime` is refused, as
+    /// `worker::private_dir` refuses it (the runtime's own open fails
+    /// there): a store that can't be read. One through a symlinked profile
+    /// directory above it is read.
+    #[test]
+    fn the_start_read_refuses_a_symlinked_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        drop(Store::open(&elsewhere).unwrap());
+        let profile = dir.path().join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, crate::runtime::state_dir(&profile)).unwrap();
+        assert!(Store::keeps_control_state(&crate::runtime::state_dir(&profile)).is_err());
+        let real = dir.path().join("real");
+        drop(Store::open(&crate::runtime::state_dir(&real)).unwrap());
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert!(!Store::keeps_control_state(&crate::runtime::state_dir(&alias)).unwrap());
     }
 
     /// The dev-host artifact's two profiles (`scripts/dev-host/profiles`,

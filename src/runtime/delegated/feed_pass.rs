@@ -775,13 +775,13 @@ impl HostBridge {
         for followup in followups {
             match followup {
                 Followup::Fence { principal } => {
-                    if self.features.delegated {
+                    if self.features.controls {
                         let effects = self.r9_call(|r9, parts| r9.fence_revoked(&principal, parts));
                         self.r9_exec(effects, cx);
                     }
                 }
                 Followup::HoldFence { principal } => {
-                    if self.features.delegated && !revoked.contains(&principal) {
+                    if self.features.controls && !revoked.contains(&principal) {
                         let effects = self.r9_call(|r9, parts| r9.fence_held(&principal, parts));
                         self.r9_exec(effects, cx);
                     }
@@ -843,15 +843,15 @@ impl HostBridge {
     /// `revoked`, then `busy`, `revocations not yet checked`, then `busy`,
     /// `paused`.
     pub(in crate::runtime::host_bridge) fn sync_services(&mut self, cx: &mut Cx) {
-        if self.features.delegated {
+        if self.features.controls {
             self.read_kept();
         }
-        let unchecked = self.features.delegated && self.controls_unchecked();
+        let unchecked = self.features.controls && self.controls_unchecked();
         if unchecked != self.r9.services_unchecked() {
             let effects = self.r9_call(|r9, parts| r9.set_services_unchecked(unchecked, parts));
             self.r9_exec(effects, cx);
         }
-        if !self.features.delegated {
+        if !self.features.controls {
             if !self.r9.revoked_services().is_empty() {
                 self.r9.set_revoked_services(HashSet::new());
             }
@@ -1092,9 +1092,9 @@ impl HostBridge {
             .unwrap_or(&self.dir)
             .join("host-work.sqlite");
         if matches!(self.work.feeds, Feeds::Damaged) {
-            // Services are refused for it only with the hook on (ruling
-            // T35f, m2: with it off nothing is, as on main).
-            let services = if self.features.delegated {
+            // Services are refused for it only with the control feeds on
+            // (ruling T35f, m2: with them off nothing is, as on main).
+            let services = if self.features.controls {
                 "; services are refused (busy) until it reads"
             } else {
                 ""
@@ -1173,7 +1173,7 @@ impl HostBridge {
         };
         // Why services are refused, if they are (ruling T35d), with the way
         // out.
-        let services = if !(self.features.delegated && self.controls_unchecked()) {
+        let services = if !(self.features.controls && self.controls_unchecked()) {
             String::new()
         } else if matches!(self.work.kept, Some(super::KeptControls::Unreadable)) {
             // First: a store that can't be opened faults the receipt

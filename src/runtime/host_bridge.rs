@@ -553,9 +553,9 @@ struct OpenApproval {
 
 pub struct HostBridge {
     local: Option<(String, Identity)>,
-    /// The delegated host-work features this runtime runs, read once at its
-    /// start (`test_hooks::host_features`: off unless the debug-only hook
-    /// turns them on).
+    /// The delegated host-work features this runtime runs, decided once at
+    /// its start (`host_work::startup_features`: the opt-in, the debug-only
+    /// hook, and the control state the store keeps).
     features: super::test_hooks::HostFeatures,
     /// The `host-work` principal's internal attachment (session-v1 R9.14
     /// item 1), only with `host.delegated`: new at every start.
@@ -867,11 +867,13 @@ impl HostBridge {
                 host.context().host_trust_gen,
             ));
         }
-        // With `host.delegated` on, the start view is told the list's state
-        // at every change (Decision 16) and its deferral is kept on disk.
+        // With the control feeds on (`host.delegated`, or an opted-out host
+        // that keeps a control state), the start view is told the list's
+        // state at every change (Decision 16) and its deferral is kept on
+        // disk.
         let mut membership = membership;
         if let Some(m) = membership.as_mut()
-            && features.delegated
+            && features.controls
         {
             m.set_persist_deferred(true);
             m.set_publisher(list_publisher(&start_view));
@@ -927,9 +929,12 @@ impl HostBridge {
                 let mut r9 = R9Host::with_pairing(r9host::Limits::default(), Some(dir), vouch);
                 r9.set_delegated_features(features.delegated, features.alerts);
                 r9.set_senders_feature(features.senders);
-                // With `host.delegated` on, no service holds session-v1 until
-                // the control state is loaded and read (ruling T35c).
-                r9.start_services_unchecked(features.delegated);
+                r9.set_station_feature(features.controls);
+                // With the control feeds on (`host.delegated`, or an
+                // opted-out host that keeps a control state), no service
+                // holds session-v1 until the control state is loaded and
+                // read (ruling T35c).
+                r9.start_services_unchecked(features.controls);
                 if let Some(pairing) = &pairing {
                     // §R9.8a: a pending policy write is rolled forward first.
                     r9.set_policy_paths(pairing.clone(), dir.to_path_buf());
@@ -1294,7 +1299,7 @@ impl HostBridge {
     /// senders"): those holding an open channel whose `hello` carriage
     /// brought the host up to their own head (`R9Host::native_caught_up`).
     fn refresh_gates(&mut self) {
-        if !self.features.delegated {
+        if !self.features.controls {
             return;
         }
         let natives = self
@@ -1318,10 +1323,10 @@ impl HostBridge {
     /// opened tells it its state at every change (a new one is given the
     /// publisher here), and none (unpaired, failed, being reopened) leaves
     /// it without one, so no delegated task starts.
-    /// Only while `host.delegated` is on: with it off nothing reads the view
-    /// (Task 19 review M1).
+    /// Only with the control feeds on (`HostFeatures::controls`): with them
+    /// off nothing reads the view (Task 19 review M1).
     fn sync_list_view(&mut self) {
-        if !self.features.delegated {
+        if !self.features.controls {
             return;
         }
         let senders = self.features.senders;
@@ -1475,11 +1480,13 @@ impl HostBridge {
     }
 
     /// The host's Station link follows the r9 link (host-work-v1 §11.4):
-    /// only with `host.delegated` (Decision 11; off, the bridge has none and
-    /// the Station's messages are dropped, as before); a new generation
-    /// starts afresh, its kind and the selected Station's origin taken then.
+    /// only with the control feeds on (`HostFeatures::controls`:
+    /// `host.delegated`, or an opted-out host that keeps a control state;
+    /// Decision 11; off, the bridge has none and the Station's messages are
+    /// dropped, as before); a new generation starts afresh, its kind and the
+    /// selected Station's origin taken then.
     fn sync_station_link(&mut self, app: &App) {
-        if !self.features.delegated {
+        if !self.features.controls {
             self.station = None;
             self.suspension = None;
             return;
@@ -1518,7 +1525,7 @@ impl HostBridge {
     /// fetch changed. The list it is judged against is the view's own, as
     /// it commits.
     fn refresh_fetch_view(&self) {
-        if !self.features.delegated {
+        if !self.features.controls {
             return;
         }
         let fetch = self.station.as_ref().and_then(Station::list_fetch);

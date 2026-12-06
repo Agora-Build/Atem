@@ -138,6 +138,12 @@ sending, syncing and admitting mailbox work. Retained tasks and replies follow t
 deadlines, retention and receipt recovery rules. Pending work cannot start while disabled.
 Re-enabling goes through the existing authority and freshness checks before anything resumes.
 Previously enabled service control-feed enforcement continues, including service holds and revocations.
+At each start `runtime.log` names what runs and why (`delegated host work: on`, `controls only` or `off`, with the reason). A
+`runtime/host-work.sqlite` that exists and can't be read at the start
+(damaged or not private) keeps every service refused (`busy`, `revocations
+not yet checked`) without turning anything else on, whether or not the host
+ever opted in: move it aside or restore it, then `atem runtime restart`. A
+store a crash left mid-write is rolled back and read as usual.
 An authenticated native manager can read the running host's state even while disabled
 ([status wire contract](protocol/atem-host-work-v1.md#host-sender-status)).
 
