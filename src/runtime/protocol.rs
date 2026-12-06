@@ -486,6 +486,12 @@ pub struct RuntimeStatus {
     /// and the way to a clean slate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_senders: Option<String>,
+    /// The runtime runs host senders (`host.senders`, decided at its start:
+    /// the `[host_senders] enabled = true` opt-in, or the debug hook), so it
+    /// keeps the host encryption key file reconciled with its device list:
+    /// `atem status` shows `Host key:` from that file only then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub senders: bool,
 }
 
 /// What `atem status`'s `Delegated:` line shows.
