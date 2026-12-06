@@ -104,11 +104,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/kotlin-dl" "$RUNNER_TEMP/kotlin" "$RUNNER_TEMP/jna"
-          curl -fsSL -o "$RUNNER_TEMP/kotlin-dl/kotlin.zip" \
+          curl -fsSL --retry 5 --retry-delay 15 --retry-connrefused -o "$RUNNER_TEMP/kotlin-dl/kotlin.zip" \
             "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip"
           echo "${KOTLIN_SHA256}  $RUNNER_TEMP/kotlin-dl/kotlin.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/kotlin-dl/kotlin.zip" -d "$RUNNER_TEMP/kotlin"
-          curl -fsSL -o "$RUNNER_TEMP/jna/jna.jar" \
+          curl -fsSL --retry 5 --retry-delay 15 --retry-connrefused -o "$RUNNER_TEMP/jna/jna.jar" \
             "https://repo1.maven.org/maven2/net/java/dev/jna/jna/${JNA_VERSION}/jna-${JNA_VERSION}.jar"
           echo "${JNA_SHA256}  $RUNNER_TEMP/jna/jna.jar" | sha256sum -c -
 
