@@ -60,6 +60,8 @@ principals; profile principals continue to control remote launch.
 `--memory ID` and `--vault ID[:ENTRY]@VERSION` publish or verify the exact
 context before delivery. A bare vault ID/version is accepted only when it
 identifies one entry; include `:ENTRY` when ambiguous (`atem message reply`
-always needs it). These commands currently
-reach agents in the same runtime. Cross-instance delivery is planned in the
-[delegated host-work design](../designs/delegated-host-work.md).
+always needs it). These commands reach agents in the same runtime, and agents
+on other Atem hosts of the account only as host senders: a release opt-in,
+default off, `[host_senders] enabled = true` in `runtime.toml` on both hosts
+([agent hosting](../designs/agent-hosting.md) section 2; the
+[delegated host-work design](../designs/delegated-host-work.md), Part II).

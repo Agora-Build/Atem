@@ -96,7 +96,8 @@ jobs:
 
       # The atem binary's release-only unit tests (`#[cfg(not(debug_assertions))]`:
       # they prove the debug-only hooks are compiled out, e.g. that a release
-      # build can't turn on `host.delegated`), each by its exact name, in the
+      # build can't turn on `host.delegated` through the hook; its
+      # `[host_senders]` opt-in can), each by its exact name, in the
       # release build the step above made (nothing is rebuilt): the step
       # fails unless every one of them ran and passed, on every target.
       - name: Run the release-only unit tests (release build)

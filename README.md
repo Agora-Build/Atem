@@ -441,7 +441,10 @@ agent runs. Sending, result prompts and automatic launch are off by default.
 
 See the [collaboration design](designs/agent-collaboration.md) and
 [runtime sample](configs/runtime.example.toml). This stage is local and
-released in v0.8.5; cross-instance delivery is planned separately.
+released in v0.8.5. Cross-instance delivery (agents on two Atem hosts of one
+account, as host senders) is a release opt-in, default off: `[host_senders]
+enabled = true` in `runtime.toml` on both hosts
+([agent hosting](designs/agent-hosting.md) section 2).
 
 ### Vault (shared cross-agent context)
 

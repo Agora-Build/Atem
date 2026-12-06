@@ -109,12 +109,13 @@ Until #227 only a debug build's `atem runtime` started with `ATEM_TEST_HOST_FEAT
 in its own environment ran any of it. Since #227 a runtime whose `runtime.toml` says `[host_senders] enabled = true`
 runs it in every build and lists `host.delegated` (with `host.senders`, Part II) in its `welcome`; the hook, which
 release builds compile out, still turns it on in a debug build and alone adds `host.alerts`. A host that isn't opted
-in runs host-work-v1 §11's controls-only mode while its store keeps something of an earlier opt-in (only the control
-feeds' enforcement for services, delegated tasks finishing or expiring; **Atem's reading of the owner's decision of
-2026-12-06, for Astation's agreement on #120**), else none of it: no feature, no Station call, hosting as before. The
+in runs host-work-v1 §11's controls-only mode while its store keeps something of an earlier opt-in or can't be read
+at the start (only the control feeds' enforcement for services, delegated tasks finishing or expiring; **Atem's
+reading of the owner's decision of 2026-12-06, for Astation's agreement on #120**), else none of it: no delegated
+feature (only `host.senders.status`, which every r9 welcome lists), no Station call, hosting as before. The
 same hook takes `host.senders` (only with `host.delegated`) for Atem's side of Part II ("Part II built on Atem's side"
 below). The signing gate stays
-closed. Activation is a later owner decision, after the joint check (V.2 step 7,
+closed. Activation beyond the opt-in is a later owner decision, after the joint check (V.2 step 7,
 VII.A); a dev host turns the features on as [agent-hosting.md](agent-hosting.md) section 14 says ("Delegated work
 on a dev host"). The contracts say what is built: host-work-v1 §11 (its "as built in step 4" passages) and session-v1
 R9.14. Astation answered step 4's contract questions on 2026-11-13 (#120 comments 6848326392 and 6848463998, #164

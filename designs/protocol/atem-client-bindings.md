@@ -1037,7 +1037,7 @@ the FFI's `tests/station_binding.rs`, all three suites and
 `scripts/check-r9-vectors.py`; the FFI's `no_lock_during_signing.rs`
 checks the synchronous signer.
 
-### Control records (delegated host work; planned)
+### Control records (delegated host work)
 
 `build_control_record`, `control_record_signing_input`,
 `control_record_with_signature`, `parse_control_record`,
@@ -1049,7 +1049,7 @@ for a service or a host sender. Production exports for Station builders:
 `interrupt_running` with `build_control_record` under purpose
 `ControlRecord` (§3).
 
-### Station calls and the acknowledgment ledger (delegated host work; planned)
+### Station calls and the acknowledgment ledger (delegated host work)
 
 `relay_decode_to_station`, `relay_decode_to_host`, the relay builders
 (`relay_control_sync`, `relay_control_sync_result`, `relay_heads`,
@@ -1066,7 +1066,7 @@ them, but for its `:8080` proxy, which matches a feed result to the call it
 forwarded with `relay_control_sync_answers` (correlation, §9 "Station
 calls").
 
-### Host senders' mailbox calls (delegated host work; planned)
+### Host senders' mailbox calls (delegated host work)
 
 `relay_mailbox_decode_to_station` and `relay_mailbox_decode_to_host` (the
 strict readers of a host's `mailbox_put`, `mailbox_sync`, `mailbox_done`

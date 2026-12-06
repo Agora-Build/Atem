@@ -2951,9 +2951,10 @@ fetch is R9.3's, run at its Station's `heads` (every (re)connection, every
 30 s, and at once when it stores a control record; host-work-v1 §11.4) in
 place of this schedule, and at once, with no `heads`, when a deferral it
 stopped at ends on this host (one that ends during a refusal's backoff:
-when the backoff ends); until `host.delegated` is activated a host doesn't
-fetch, and pending entries and their decisions reach it with carriers only
-(a debug build's runtime started with the hook fetches: R9.14).
+when the backoff ends); a host fetches only with its control feeds on (an
+opted-in host, `[host_senders] enabled = true`, or one in host-work-v1 §11's
+controls-only mode; in a debug build also with the hook, R9.14); otherwise
+pending entries and their decisions reach it with carriers only.
 
 **During the wait the subject has no access** (not even `view`): a
 `hello` by it, or by a device added only by an entry deferred behind it,
@@ -4809,10 +4810,10 @@ the crate's own dependencies and cross-checked independently):
 `r9-vectors-browser-grant`, `r9-vectors-push-hint`, `r9-vectors-pairing`,
 `r9-vectors-host-route` (with the Station's `service_suspended`: its
 route refusal among `relay_replies`, and the open link's notice,
-`service_suspended`; R9.7b), `r9-vectors-delegated-wire` (planned: R9.14's
+`service_suspended`; R9.7b), `r9-vectors-delegated-wire` (R9.14's
 shapes, `host_enc_key_get`, `host_enc_key`, receipts with and without
-provenance; and, not planned, the r9 welcome's `verifier`, R9.2 and R9.8,
-with this release's own inventory), `r9-vectors-host-work-control`
+provenance, `host_senders_status` and its result; and the r9 welcome's
+`verifier`, R9.2 and R9.8, with this release's own inventory), `r9-vectors-host-work-control`
 (control records, host-work-v1 §11.1: service records for each action,
 native managers' and a host principal's records, a record signed by a
 manager removed before the host received it, every verification reason
@@ -5108,7 +5109,7 @@ sender's task itself, under a host-local principal, while the sender is
 offline. Host-work's side (the task lifecycle, its states and details, the
 clocks) is [atem-host-work-v1.md](atem-host-work-v1.md) §11.6. **In this
 version it is a release opt-in, default off:** a host lists
-`host.delegated` and `host.senders` only when its private `runtime.toml`
+`host.delegated` and `host.senders` when its private `runtime.toml`
 says `[host_senders] enabled = true` (read at the runtime's start;
 host-work-v1 §11 names the three modes a start decides), and `host.alerts`
 only in a debug build with the hook below. Items 1 to 7 are built (step 4
