@@ -3622,25 +3622,67 @@ mod tests {
         (format!("http://{address}"), server)
     }
 
-    /// The announcement follows the debug hook alone: the runtime's links
-    /// (`with_host_route`, `with_local_host_route`) take its `host.senders`,
-    /// which release builds compile out, so their links never announce;
-    /// any other client never does.
+    /// The announcement follows the runtime's own host features
+    /// (`with_runtime_host_features`, as `host_work::startup_features`
+    /// decided them: the `[host_senders] enabled = true` opt-in, or the
+    /// debug hook): after a verified proof, a link of a runtime that runs
+    /// `host.senders` announces it; one that runs only the control feeds,
+    /// or nothing, never does, and neither does any other client. Driven
+    /// through the local route, so it fails if announcing ignores them.
     #[test]
-    fn links_announce_only_with_the_hooks_host_senders() {
-        use crate::session_protocol::r9::route;
-        let hook = crate::runtime::test_hooks::host_features().senders;
-        #[cfg(not(debug_assertions))]
-        assert!(!hook, "release builds: never");
-        let (_state, client) = isolated_client("hosta-0000000-1a2b3c4d");
-        assert!(!client.announce_senders);
-        assert_eq!(
-            client.with_host_route(route::new_handle()).announce_senders,
-            hook
-        );
-        let (_state, client) = isolated_client("hosta-0000000-1a2b3c4d");
-        let local = client.with_local_host_route(route::new_handle(), "mac-local");
-        assert_eq!(local.announce_senders, hook);
+    fn links_announce_only_with_the_runtimes_host_senders() {
+        use crate::runtime::test_hooks::HostFeatures;
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::r9::route::{self, RouteResult};
+        use atem_client::host_route::{HostChallenge, RelayReply};
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        let challenge = HostChallenge::new("mac-local").to_json().to_string();
+        let ok = RelayReply::Ok {
+            host_id: "host-1".into(),
+            head: log.log.head(),
+        }
+        .to_json()
+        .to_string();
+        let opted_in = HostFeatures {
+            delegated: true,
+            senders: true,
+            controls: true,
+            ..HostFeatures::default()
+        };
+        let controls_only = HostFeatures {
+            controls: true,
+            ..HostFeatures::default()
+        };
+        for (features, announces) in [
+            (Some(opted_in), true),
+            (Some(controls_only), false),
+            (Some(HostFeatures::default()), false),
+            (None, false),
+        ] {
+            let handle = route::new_handle();
+            route::set(&handle, route_ready(&log, "ws host"));
+            let state = tempfile::tempdir().unwrap();
+            let _profile = crate::test_profile::use_dir(state.path());
+            let mut client = local_client(state.path());
+            if let Some(features) = features {
+                client = client.with_runtime_host_features(features);
+            }
+            client.local_route_for_test(handle, "mac-local");
+            let mut sent = client.capture_sent_for_test();
+            let t0 = std::time::Instant::now();
+            assert_eq!(client.local_route_message(&challenge, t0), None);
+            assert_eq!(sent.texts().len(), 1, "the proof: {features:?}");
+            assert!(matches!(
+                client.local_route_message(&ok, t0 + Duration::from_secs(1)),
+                Some(RouteResult::Routed { .. })
+            ));
+            let announced = match announces {
+                true => vec![atem_client::host_features::HostFeatures::senders().to_json()],
+                false => Vec::new(),
+            };
+            assert_eq!(sent.texts(), announced, "{features:?}");
+        }
     }
 
     /// #120 7428460136 on the relay: with the debug hook's `host.senders`, a
