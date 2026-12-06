@@ -227,7 +227,8 @@ pub(super) struct State {
     /// The delegated clock (host-work-v1 §11.6), beside the store whose
     /// `clock` table holds its record: built with the control feeds on
     /// (`HostFeatures::controls`: opted in, or controls only), or while the
-    /// store holds a delegated task (step 4's Decision 10, ruling T18a). `None` otherwise, as on main; then, as with a damaged record,
+    /// store holds a delegated task (step 4's Decision 10, ruling T18a).
+    /// `None` otherwise, as on main; then, as with a damaged record,
     /// delegated work waits.
     clock: Option<HostClock>,
     /// When the clock next takes a reading (`clock_pass`).

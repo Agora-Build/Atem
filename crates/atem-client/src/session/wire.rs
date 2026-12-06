@@ -331,7 +331,7 @@ pub struct Receipt {
         skip_serializing_if = "Option::is_none"
     )]
     pub result: Option<ReceiptResult>,
-    /// Provenance (session-v1 R9.14, planned): on a receipt of the
+    /// Provenance (session-v1 R9.14): on a receipt of the
     /// [`HOST_WORK_PRINCIPAL`]'s request only, the delegated task it
     /// attempts (a UUID v4)…
     #[serde(

@@ -1,8 +1,8 @@
-//! The receiving host's mailbox in its host-work store (host-work-v1
-//! §11.5, "The mailbox calls", rules 4, 5 and 7, and the receiver's
-//! verdicts; the delegated host-work design II.4.2, II.4.3), behind
-//! `host.senders` (the `[host_senders]` opt-in, or the debug-only hook): its tables are made only then
-//! ([`prepare`]), so a store of a host without it is main's.
+//! The receiving host's mailbox in its host-work store (host-work-v1 §11.5,
+//! "The mailbox calls", rules 4, 5 and 7, and the receiver's verdicts; the
+//! delegated host-work design II.4.2, II.4.3), behind `host.senders` (the
+//! `[host_senders]` opt-in, or the debug-only hook): its tables are made
+//! only then ([`prepare`]), so a store of a host without it is main's.
 //!
 //! - **The cursor** (`mailbox_cursor`, one row): the mailbox read, its
 //!   last position processed and the furthest one ever read in it

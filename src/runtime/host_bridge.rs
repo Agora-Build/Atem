@@ -855,11 +855,11 @@ impl HostBridge {
             }
             _ => (None, None),
         };
-        // Host senders (the hook's `host.senders`): every pin keeps its
-        // ceremony's encryption key (host-work-v1 §11.5), so a pinned host
-        // holds none for its generation only when it was pinned before that
-        // change, or its key file was lost or moved aside since: it makes
-        // one now.
+        // Host senders (`host.senders` on: the opt-in, or the debug hook):
+        // every pin keeps its ceremony's encryption key (host-work-v1 §11.5),
+        // so a pinned host holds none for its generation only when it was
+        // pinned before that change, or its key file was lost or moved aside
+        // since: it makes one now.
         if features.senders
             && membership.is_some()
             && let Some(pairing) = &pairing
@@ -870,10 +870,10 @@ impl HostBridge {
                 host.context().host_trust_gen,
             ));
         }
-        // With the control feeds on (`host.delegated`, or an opted-out host
-        // that keeps a control state), the start view is told the list's
-        // state at every change (Decision 16) and its deferral is kept on
-        // disk.
+        // With the control feeds on (opted in, or controls only: an opted-out
+        // host that keeps something of an earlier opt-in, or a store that
+        // can't be read at the start), the start view is told the list's state
+        // at every change (Decision 16) and its deferral is kept on disk.
         let mut membership = membership;
         if let Some(m) = membership.as_mut()
             && features.controls

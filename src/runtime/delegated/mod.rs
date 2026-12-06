@@ -222,8 +222,8 @@ impl Admission {
     /// `add_host` key, kept for audit: authorization follows the `host_id`),
     /// its generation and epoch, the consent and projects, their ops, no
     /// feed and no expiry. None when `host_id` isn't a current host of
-    /// `list`. Mailbox admission (planned) is its caller; tests make host
-    /// senders' tasks with it meanwhile.
+    /// `list`. Mailbox admission (`admit_pass.rs`) is its caller; tests make
+    /// host senders' tasks with it too.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn for_host(
         list: &Membership,
@@ -906,10 +906,11 @@ mod tests {
     }
 
     /// Release builds compile the hook out (step 4, Decision 10): with the
-    /// variable set (every feature named), the runtime reads no features,
-    /// the engine lists none of `host.delegated`, `host.alerts` and
-    /// `host.senders` with hosting on, nobody is delegated and the ops are
-    /// answered as before. Run by every release test job
+    /// variable set (every feature named), the hook reads no features, and
+    /// with them the engine lists none of `host.delegated`, `host.alerts`
+    /// and `host.senders` with hosting on, nobody is delegated and the ops
+    /// are answered as before (only the `[host_senders]` opt-in turns the
+    /// first and last on in a release build). Run by every release test job
     /// (`.github/workflows/test.yml`).
     #[cfg(not(debug_assertions))]
     #[test]

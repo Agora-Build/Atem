@@ -2,9 +2,8 @@
 //! delegated host-work design II.4.2 step 7, II.4.4, II.7; host-work-v1
 //! §11.5, "On the receiving host"), behind `host.senders` (the
 //! `[host_senders]` opt-in, or the debug-only hook): its tables are made
-//! only then ([`prepare`]), with the
-//! mailbox's. The decisions themselves are the bridge's (`admit_pass.rs`);
-//! here is what they keep.
+//! only then ([`prepare`]), with the mailbox's. The decisions themselves are
+//! the bridge's (`admit_pass.rs`); here is what they keep.
 //!
 //! - **Early stops** (`mail_stops`, ruling R38): a `cancel` or `complete`
 //!   opened before its request (a free between two pages can open a later

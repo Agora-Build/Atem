@@ -1,7 +1,8 @@
 //! The sending host's plan of a message to other hosts (the delegated
 //! host-work design II.6, as amended 2026-11-15; host-work-v1 §11.5,
-//! "`select` from host senders"), behind `host.senders` (the `[host_senders]` opt-in, or the debug-only hook).
-//! Pure: it reads only this host's committed device list.
+//! "`select` from host senders"), behind `host.senders` (the
+//! `[host_senders]` opt-in, or the debug-only hook). Pure: it reads only
+//! this host's committed device list.
 //!
 //! - **`atem:<atem_id>[/<route_id>]`** names one host: this host when the
 //!   id is its own (stage 1's local match), else the current host of the

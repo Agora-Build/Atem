@@ -51,7 +51,8 @@
 //!     the ceremony's new `host_channel_key` (`enc_sig`), its id recorded
 //!     before the reveal carries it, and kept with the device list's pin as
 //!     the `current` key (in every build);
-//!   - with the hook, made at a runtime start (or a reopen of the list) on
+//!   - with `host.senders` on (the opt-in, or the debug hook), made at a
+//!     runtime start (or a reopen of the list) on
 //!     a pinned host that holds none for its generation (pinned before the
 //!     ceremony carried a key, or its key file lost or moved aside since).
 //!     One of an earlier generation is replaced then; one that can't be
@@ -59,7 +60,8 @@
 //!     why).
 //!
 //!   Later keys of the generation come from `host_enc_key_new` (the
-//!   routine rotation, below), and with the hook from `ensure` too, after a
+//!   routine rotation, below), and with `host.senders` on from `ensure`
+//!   too, after a
 //!   lost key file. A pin replaces both files with its
 //!   ceremony's; a pin taken back removes the key and keeps the record (the
 //!   reveal handed the key's id out); `atem unpair` deletes both. One left

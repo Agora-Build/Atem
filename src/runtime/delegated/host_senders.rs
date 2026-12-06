@@ -116,7 +116,7 @@ pub fn classify_host(principal: &str, list: &Membership, features: HostFeatures)
 
 /// What a host sender asks of this host, by the ops it needs of a project
 /// (design II.2.3; collaboration §5). The start check asks `Task`; a
-/// launch on message and a notice come with mailbox admission (planned).
+/// launch on message and a notice come with mailbox admission (`admit_pass.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub enum HostOp {
