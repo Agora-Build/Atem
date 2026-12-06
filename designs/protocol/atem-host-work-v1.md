@@ -897,13 +897,26 @@ start which of three modes it runs, and `runtime.log` names it and why
   stays `blocked`, `host.delegated is off`, and expires at its deadline; a
   started one follows its receipt, its turn interrupted at its deadline);
   the owner resolves one of unknown outcome with `atem task resolve`. A
-  service revoke is final (its part is never dropped), so a host that ever
-  applied one stays in this mode until its store is moved aside, which
-  drops that enforcement with the records; a hold, a record waiting to
-  apply or a delegated task ends with its release, its application or its
-  settling. `atem status` (`Host senders:`) and `atem runtime check` say
-  what is kept, and the way to a clean slate: stop the runtime and move
-  `runtime/host-work.sqlite` aside (its records are lost).
+  revoked service keeps the host reading its feed until a manager removes
+  that service from the device list and its acknowledgments are delivered
+  (**agreed with Astation, #120 7450924202**): the revoke stops counting
+  only once the pinned device list, as this host committed and durably
+  applied it (the same account and genesis as the revoke's part, its
+  fences durable, no freeze, fault, intent or carriage record pending),
+  holds a signed, effective removal of that exact service (the shared
+  verifier keeps the removed member and refuses its id again; an expired
+  grant, a Portal status or absence from the members in effect is no
+  removal), and the acknowledgments' book holds no result for that
+  service's records (one it would still send or resend, or one whose row
+  doesn't read, is owed). This changes the start's mode only: the revoke's
+  part, its standing, the receipts and every result owed are kept as they
+  are, and any run that reads them (opted in, or controls only for another
+  reason) enforces the revoke as before. A hold ends with its release, a
+  state not settled once read in full and its records applied, a
+  delegated task once finished, expired or resolved. `atem status` (`Host
+  senders:`) and `atem runtime check` say what is kept and what ends it.
+  Moving `runtime/host-work.sqlite` aside is no opt-out: it discards the
+  evidence the store holds (Astation, #120 7450924202).
 - **Off**: not opted in and nothing kept: host work v1, no Station control
   call, as without delegated host work. Results still owed the Station for
   records that left nothing in force (a `cover`, a `release`), unsent when
@@ -922,7 +935,9 @@ the delegated clock. Services are `busy`, `revocations not yet checked`,
 while the runtime's own open can't read the store (a revoked service is
 never revived by damage), and follow what that open finds once it can;
 nothing delegated is admitted or advertised (no `host.delegated`), and no
-control table is made. Control tables are made only by an opted-in host,
+control table is made (confirmed by Astation, #120 7450924202). To
+recover it, restore it from a backup and restart; moving it aside loses
+its records and the evidence they hold. Control tables are made only by an opted-in host,
 or by a new identity's store replacing one that kept a control state: a
 store without one never gets them otherwise.
 `runtime.log` names at each start what runs and why. What this section
@@ -1469,7 +1484,9 @@ applies again; what needs the session host comes after that commit.
   opted in keeps one only in the "controls only" mode (§11): one whose
   store keeps no service revoked or held, no control state still to
   settle and no delegated task open runs v1 and refuses no service (Atem's
-  reading of the owner's decision of 2026-12-06, for Astation's agreement).
+  reading of the owner's decision of 2026-12-06, for Astation's agreement;
+  a revoked service the device list removed, its acknowledgments
+  delivered, no longer counts: agreed with Astation, #120 7450924202).
   On such a host the
   state is unchecked while it:
   - is damaged (a control part that doesn't read);

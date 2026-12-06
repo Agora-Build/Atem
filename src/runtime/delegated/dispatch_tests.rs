@@ -644,12 +644,15 @@ fn opted_out_with_a_control_state_kept_old_tasks_expire_and_new_ones_are_v1() {
         };
         let kept = |rig: &LocalRig, tasks: &str| {
             let line = rig.bridge.host_senders_status().unwrap();
-            let store = root.join("runtime/host-work.sqlite");
+            let ends = if tasks.starts_with("0 ") {
+                ""
+            } else {
+                "; the delegated tasks finished, expired or resolved (`atem task list --unknown`, `atem task resolve`)"
+            };
             assert_eq!(
                 line,
                 format!(
-                    "disabled; kept: control-feed enforcement for 0 revoked/held services (its stored control state still to be read in full), {tasks} finishing (host work v1 from the first start that keeps nothing); for a clean slate, stop the runtime and move {} aside (its records are lost)",
-                    store.display()
+                    "disabled; kept: control-feed enforcement for 0 revoked/held services (its stored control state still to be read in full), {tasks} finishing, until the stored control state read in full and its records applied{ends}; host work v1 from the first start that keeps nothing"
                 )
             );
         };

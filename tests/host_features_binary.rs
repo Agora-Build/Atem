@@ -979,6 +979,105 @@ fn an_opted_out_host_keeps_a_revoke_and_its_feed_and_admits_new_tasks_v1() {
     });
 }
 
+/// Brief C (agreed with Astation, #120 7450924202), every build: a revoked
+/// service keeps an opted-out host reading its Station's feed only until a
+/// manager removes that service from the device list and the revoke's
+/// results are delivered. Opted in, the host reads the Station's revoke (a
+/// service's own, issued 26 hours ago: its resends end at once, §11.4) and
+/// its book holds nothing more for it; the list then removes the service
+/// (the host's own fetch, committed). Started again opted out, the host
+/// runs host work v1 (`off`), makes no Station control call, and keeps the
+/// revoke's part as it was.
+#[test]
+fn a_revoked_service_removed_from_the_device_list_lets_an_opted_out_host_run_v1() {
+    use atem_client::control::ControlAction;
+    let mut rig = Rig::with(Via::Relay, Hook::Off, true, Some(true));
+    rig.require();
+    serve_until_verified(&rig.station, rig.link, true);
+    let principal = format!("service:{SVC}");
+    let part = |rig: &Rig| -> Option<String> {
+        rig.db()
+            .query_row(
+                "SELECT part FROM control_principals WHERE principal=?1",
+                [&principal],
+                |r| r.get(0),
+            )
+            .ok()
+    };
+    let owed = |rig: &Rig| -> i64 {
+        rig.db()
+            .query_row(
+                "SELECT count(*) FROM control_acks WHERE principal=?1",
+                [&principal],
+                |r| r.get(0),
+            )
+            .unwrap_or(-1)
+    };
+    {
+        let mut station = rig.station();
+        let now = support::r9log::host_now().wall_ms;
+        station.station_time(now - 26 * 3_600_000);
+        let record = station.record_for(
+            SVC,
+            ControlAction::Revoke {
+                interrupt_running: false,
+            },
+        );
+        station.station_time(now);
+        station.append(record);
+    }
+    rig.within("the revoke read and its results delivered", || {
+        {
+            let mut station = rig.station();
+            station.serve(rig.link);
+            station.heads_now();
+        }
+        part(&rig).is_some_and(|p| p.contains("\"revoked_by\"")) && owed(&rig) == 0
+    });
+    let revoked = part(&rig).unwrap();
+    // A manager removes the service; the host fetches and commits it.
+    rig.log.remove(SVC);
+    rig.station().set_log(&rig.log);
+    let head = rig.log.log.head().seq;
+    let committed = |rig: &Rig| {
+        let path = rig.sandbox.config().join("pairing/membership.json");
+        std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["head"]["seq"].as_u64())
+            == Some(head)
+    };
+    rig.within("the removal committed", || {
+        {
+            let mut station = rig.station();
+            station.serve(rig.link);
+            station.heads_now();
+        }
+        committed(&rig)
+    });
+
+    rig.restart(false);
+    within("the start's line", || {
+        rig.runtime_log()
+            .lines()
+            .rfind(|l| l.contains("atem runtime: delegated host work: "))
+            == Some(
+                "atem runtime: delegated host work: off (not opted in; nothing kept from an earlier opt-in)",
+            )
+    });
+    rig.station().heads_now();
+    rig.round_trip();
+    std::thread::sleep(Duration::from_secs(1));
+    rig.station().heads_now();
+    rig.round_trip();
+    assert!(rig.calls().is_empty(), "{:?}", rig.calls());
+    assert_eq!(
+        part(&rig).as_deref(),
+        Some(revoked.as_str()),
+        "kept as it was"
+    );
+}
+
 impl Drop for Rig {
     fn drop(&mut self) {
         self.sandbox.track();

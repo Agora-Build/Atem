@@ -1181,7 +1181,7 @@ impl HostBridge {
             // First: a store that can't be opened faults the receipt
             // database too, and a restart alone fails the same way.
             format!(
-                "; services are refused (busy) until the control state loads: {} can't be opened (move it aside or restore it, then run `atem runtime restart`)",
+                "; services are refused (busy) until the control state loads: {} can't be opened (restore it from a backup, then run `atem runtime restart`; moving it aside loses its records and the evidence they hold)",
                 store.display()
             )
         } else if self.work.error {

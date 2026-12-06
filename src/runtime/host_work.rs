@@ -1281,6 +1281,73 @@ pub(crate) fn replace_step(step: &'static str) -> Result<()> {
     Ok(())
 }
 
+/// Whether an acknowledgment is still owed `principal`'s Station for its
+/// records in `db`: a row of the acknowledgments' book (`control_acks`) for
+/// it. The book deletes a result once it is spent (sent once on a
+/// connection no refusal came on, or past its resends); every row it keeps
+/// is one it would still send or resend (a result once per connection for
+/// good), or one whose row doesn't read: owed either way. No book, nothing
+/// owed.
+fn acks_owed(db: &Connection, principal: &str) -> Result<bool> {
+    let made: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_acks')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !made {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM control_acks WHERE principal=?1)",
+        [principal],
+        |r| r.get(0),
+    )?)
+}
+
+/// The pinned device list a start reads the stored control state against
+/// ([`Store::kept_at_start`]): its account and hex genesis hash, and the
+/// list as this host committed and durably applied it, when it reads so
+/// (`membership::passive_applied_list`).
+pub(super) struct Pinned {
+    pub account: String,
+    pub genesis: String,
+    pub applied: Option<atem_client::membership::Membership>,
+}
+
+impl Pinned {
+    /// The pinned list of `pairing` (`journal_dir`: the session journal's,
+    /// where `membership_applied` is); `None` when it doesn't read.
+    pub fn read(pairing: &crate::paths::PairingPaths, journal_dir: &Path) -> Option<Pinned> {
+        let (account, _, genesis) = crate::session_protocol::membership::peek_pin_genesis(pairing)?;
+        let applied =
+            crate::session_protocol::membership::passive_applied_list(pairing, journal_dir)
+                .filter(|m| m.account_id() == account && m.genesis_hash().to_hex() == genesis);
+        Some(Pinned {
+            account,
+            genesis,
+            applied,
+        })
+    }
+
+    /// Whether `principal` (`service:<id>`) is a service the list removed:
+    /// a signed, effective `remove` the shared verifier keeps as a removed
+    /// member (ids are never reused). An expired grant, or a service
+    /// missing from the members in effect, is no removal.
+    pub fn removed(&self, principal: &str) -> bool {
+        use atem_client::membership::{MemberKind, MemberStatus};
+        let Some((list, device_id)) = self
+            .applied
+            .as_ref()
+            .zip(principal.strip_prefix("service:"))
+        else {
+            return false;
+        };
+        list.member(device_id).is_some_and(|m| {
+            m.status == MemberStatus::Removed && matches!(m.member.kind, MemberKind::Service { .. })
+        })
+    }
+}
+
 /// [`Store::open_delegated`] in `db`: a delegated task (one with an
 /// admission record) in a state that isn't settled; a record that doesn't
 /// read is none (it is settled unread at the first pass).
@@ -1347,12 +1414,13 @@ impl Store {
     }
 
     /// What the store in `state` keeps of an earlier opt-in, read at a
-    /// runtime's start and by `atem runtime check` (`startup`), its service
-    /// parts read as a load reads them against the pinned device list
-    /// `list` (account, hex genesis hash; none pinned: the list each part
-    /// names): `None` without a store. An error is a store that exists and
-    /// can't be read (the caller fails closed for services only).
-    pub(super) fn kept_at_start(state: &Path, list: Option<(&str, &str)>) -> Result<Option<Kept>> {
+    /// runtime's start and by `atem runtime check` (`startup`): `None`
+    /// without a store. Its service parts are read as a load reads them,
+    /// against the pinned device list (`pin`; none pinned or none that
+    /// reads: the list each part names, and no removal taken from it). An
+    /// error is a store that exists and can't be read (the caller fails
+    /// closed for services only).
+    pub(super) fn kept_at_start(state: &Path, pin: Option<&Pinned>) -> Result<Option<Kept>> {
         let Some(db) = Self::open_existing(state)? else {
             return Ok(None);
         };
@@ -1385,11 +1453,23 @@ impl Store {
             )?;
             let parts =
                 st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let list = pin.map(|p| (p.account.as_str(), p.genesis.as_str()));
             for part in parts {
                 let (principal, part) = part?;
                 // A part a load would refuse may hold anything (fail closed).
                 match super::delegated::feeds::stored_standing(&principal, &part, list) {
-                    Some(standing) if standing.revoked.is_some() => kept.revoked += 1,
+                    Some(standing) if standing.revoked.is_some() => {
+                        // A revoke keeps the mode until the list removed the
+                        // service and nothing is owed for its records
+                        // (agreed with Astation, #120 7450924202); its part,
+                        // results and receipts are kept as they are.
+                        let removed = pin.is_some_and(|p| p.removed(&principal));
+                        if removed && !acks_owed(&db, &principal)? {
+                            kept.removed += 1;
+                        } else {
+                            kept.revoked += 1;
+                        }
+                    }
                     Some(standing) if standing.held => kept.held += 1,
                     Some(_) => {}
                     None => kept.damaged = true,
@@ -1400,6 +1480,12 @@ impl Store {
             kept.tasks = open_delegated(&db)?;
         }
         Ok(Some(kept))
+    }
+
+    /// Whether an acknowledgment is still owed for `principal`'s records
+    /// ([`acks_owed`]).
+    pub fn acks_owed(&self, principal: &str) -> Result<bool> {
+        acks_owed(&self.db, principal)
     }
 
     /// The delegated tasks not settled (waiting, running, awaiting their
@@ -2658,9 +2744,15 @@ fn startup_line(mode: &HostMode, unloaded: Option<&str>) -> String {
 pub struct Kept {
     /// The store has control tables (a control state).
     pub controls: bool,
-    /// Services its committed standings show revoked: a revoke is final
-    /// (its part is never dropped), so this is kept for good.
+    /// Services its committed standings show revoked that still keep the
+    /// mode: not removed from the pinned device list, or with an
+    /// acknowledgment still owed for their records.
     pub revoked: usize,
+    /// Services revoked and since removed from the pinned device list as
+    /// this host durably applied it, nothing owed for their records: they
+    /// no longer keep the mode (agreed with Astation, #120 7450924202).
+    /// Their revoke stays as it is, enforced by any run that reads it.
+    pub removed: usize,
     /// Services held and not revoked.
     pub held: usize,
     /// Its control state was never read in full, or a reset's read from 0
@@ -2732,10 +2824,16 @@ impl HostMode {
 
     /// What is kept, for `runtime.log`, `atem status` and `atem runtime
     /// check`: `control-feed enforcement for N revoked/held services, M
-    /// delegated tasks finishing`, with what isn't settled.
+    /// delegated tasks finishing`, with what isn't settled, and the revoked
+    /// services removed from the device list that no longer count.
     fn kept(kept: &Kept) -> String {
         let plural = |n: usize| if n == 1 { "" } else { "s" };
         let services = kept.revoked + kept.held;
+        let removed = format!(
+            "{} more revoked, removed from the device list, no longer keep{} it",
+            kept.removed,
+            if kept.removed == 1 { "s" } else { "" }
+        );
         let notes: Vec<&str> = [
             (
                 kept.unread,
@@ -2743,6 +2841,7 @@ impl HostMode {
             ),
             (kept.pending, "records waiting to apply"),
             (kept.damaged, "a stored part that doesn't read"),
+            (kept.removed > 0, removed.as_str()),
         ]
         .into_iter()
         .filter_map(|(on, note)| on.then_some(note))
@@ -2758,6 +2857,32 @@ impl HostMode {
             kept.tasks,
             plural(kept.tasks)
         )
+    }
+
+    /// What ends what `kept` keeps, each as it applies.
+    fn ends(kept: &Kept) -> Vec<&'static str> {
+        [
+            (
+                kept.revoked > 0,
+                "each revoked service removed from the device list by a manager and its acknowledgments delivered (agreed with Astation, #120 7450924202)",
+            ),
+            (kept.held > 0, "each hold released"),
+            (
+                kept.unread || kept.pending,
+                "the stored control state read in full and its records applied",
+            ),
+            (
+                kept.damaged,
+                "the damaged control state restored from a backup",
+            ),
+            (
+                kept.tasks > 0,
+                "the delegated tasks finished, expired or resolved (`atem task list --unknown`, `atem task resolve`)",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(on, end)| on.then_some(end))
+        .collect()
     }
 
     /// The `runtime.log` line at the start: the mode and why.
@@ -2779,25 +2904,28 @@ impl HostMode {
     }
 
     /// `Host senders:` for `atem status` and `atem runtime check` (with
-    /// `senders`: `host.senders` on), with the way to a clean slate
-    /// (`store`: the host-work store's path). A store that can't be read
-    /// says why when `Err` holds a reason.
+    /// `senders`: `host.senders` on): what is kept and what ends it (moving
+    /// the store aside is no way out: it discards evidence; Astation, #120
+    /// 7450924202). A store that can't be read (`store`: its path) says
+    /// why when `Err` holds a reason, and how to recover it.
     pub fn senders_line(&self, senders: bool, store: &Path) -> String {
         match self {
             HostMode::On { .. } if senders => "enabled".into(),
             HostMode::On { by } => format!("disabled; delegated host work on ({by})"),
-            HostMode::ControlsOnly(Ok(kept)) => format!(
-                "disabled; kept: {} ({}); for a clean slate, stop the runtime and move {} aside (its records are lost)",
-                Self::kept(kept),
-                if kept.revoked > 0 {
-                    "a revoked service is kept for good: only a clean slate ends this mode"
-                } else {
-                    "host work v1 from the first start that keeps nothing"
-                },
-                store.display()
-            ),
+            HostMode::ControlsOnly(Ok(kept)) => {
+                let ends = Self::ends(kept);
+                format!(
+                    "disabled; kept: {}{}; host work v1 from the first start that keeps nothing",
+                    Self::kept(kept),
+                    if ends.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", until {}", ends.join("; "))
+                    }
+                )
+            }
             HostMode::ControlsOnly(Err(error)) => format!(
-                "disabled; kept: control-feed enforcement, services refused (busy) while {} can't be read{}; move it aside or restore it, then run `atem runtime restart`",
+                "disabled; kept: control-feed enforcement, services refused (busy) while {} can't be read{}; restore it from a backup, then run `atem runtime restart` (moving it aside loses its records and the evidence they hold)",
                 store.display(),
                 if error.is_empty() {
                     String::new()
@@ -2852,14 +2980,14 @@ fn startup_read(dir: &Path) -> (HostFeatures, HostMode, Option<String>) {
         }
     } else {
         // Parts are read against the pinned device list, as a load reads
-        // them (one of another list is damage).
-        let pin = crate::session_protocol::membership::peek_pin_genesis(
+        // them (one of another list is damage); a revoke's removal only
+        // from the list as committed and durably applied.
+        let state = super::state_dir(dir);
+        let pin = Pinned::read(
             &crate::paths::ProfilePaths::in_dir(dir).pairing,
+            &state.join("journal"),
         );
-        let list = pin
-            .as_ref()
-            .map(|(account, _, genesis)| (account.as_str(), genesis.as_str()));
-        match Store::kept_at_start(&super::state_dir(dir), list) {
+        match Store::kept_at_start(&state, pin.as_ref()) {
             Ok(Some(kept)) if kept.any() => HostMode::ControlsOnly(Ok(kept)),
             Ok(_) => HostMode::Off,
             Err(error) => HostMode::ControlsOnly(Err(format!("{error:#}"))),
@@ -6042,10 +6170,15 @@ enabled = true
     /// device list `acct`/`11…`: one counted record (`n`), revoked by it,
     /// held, or neither.
     fn service_part(n: u8, revoked: bool, held: bool) -> String {
+        service_part_of("acct", &"11".repeat(32), n, revoked, held)
+    }
+
+    /// [`service_part`] of the device list `account`/`genesis` (hex).
+    fn service_part_of(account: &str, genesis: &str, n: u8, revoked: bool, held: bool) -> String {
         let id = format!("0b9a8c7d-6e5f-4a3b-9c2d-{n:012x}");
         let mut part = serde_json::json!({
-            "account_id": "acct",
-            "genesis_hash": "11".repeat(32),
+            "account_id": account,
+            "genesis_hash": genesis,
             "held": held,
             "interrupted": false,
             "records": [[id, "22".repeat(32), 1000]],
@@ -6068,7 +6201,8 @@ enabled = true
     /// with nothing in force, host principals' parts and pending records,
     /// and settled tasks keep nothing: then it is v1 entirely (`Off`).
     /// Never `host.delegated` without the opt-in. Read through a symlinked
-    /// profile directory too. Review M2, M3, M4: a revoke is kept for good,
+    /// profile directory too. Review M2, M3, M4 (a revoke keeps the mode
+    /// until its service is removed: the next test),
     /// and the status line says so.
     #[test]
     fn opting_out_keeps_the_control_feeds_only_while_the_store_keeps_something() {
@@ -6153,31 +6287,32 @@ enabled = true
             "delegated host work: controls only (not opted in; kept from an earlier opt-in: control-feed enforcement for 2 revoked/held services, 0 delegated tasks finishing)"
         );
         let path = state.join(STORE_FILE);
+        // Brief C (#120 7450924202): what ends each, never moving the
+        // store aside.
         assert_eq!(
             mode.senders_line(false, &path),
-            format!(
-                "disabled; kept: control-feed enforcement for 2 revoked/held services, 0 delegated tasks finishing (a revoked service is kept for good: only a clean slate ends this mode); for a clean slate, stop the runtime and move {} aside (its records are lost)",
-                path.display()
-            )
+            "disabled; kept: control-feed enforcement for 2 revoked/held services, 0 delegated tasks finishing, until each revoked service removed from the device list by a manager and its acknowledgments delivered (agreed with Astation, #120 7450924202); each hold released; host work v1 from the first start that keeps nothing"
         );
         // Against the pinned list: a part of another list is damage, as a
         // load reads it.
-        let pinned = ("acct", "11".repeat(32));
+        let pinned = |account: &str| Pinned {
+            account: account.into(),
+            genesis: "11".repeat(32),
+            applied: None,
+        };
         assert_eq!(
-            Store::kept_at_start(&state, Some((pinned.0, &pinned.1))).unwrap(),
+            Store::kept_at_start(&state, Some(&pinned("acct"))).unwrap(),
             Some(two.clone())
         );
-        let other = Store::kept_at_start(&state, Some(("acct-other", &pinned.1)))
+        let other = Store::kept_at_start(&state, Some(&pinned("acct-other")))
             .unwrap()
             .unwrap();
         assert!(other.damaged && other.revoked == 0, "{other:?}");
         exec("DELETE FROM control_principals WHERE principal = 'service:svc-revoked'");
         let held = kept(|k| k.held = 1);
-        assert!(
-            only(held)
-                .1
-                .senders_line(false, &path)
-                .contains("(host work v1 from the first start that keeps nothing)"),
+        assert_eq!(
+            only(held).1.senders_line(false, &path),
+            "disabled; kept: control-feed enforcement for 1 revoked/held service, 0 delegated tasks finishing, until each hold released; host work v1 from the first start that keeps nothing",
             "a hold can be released"
         );
         exec("DELETE FROM control_principals WHERE principal = 'service:svc-held'");
@@ -6232,6 +6367,165 @@ enabled = true
             ..Kept::default()
         };
         assert_eq!(startup(&alias), only(tasks));
+    }
+
+    /// Brief C (agreed with Astation, #120 7450924202): a service revoke
+    /// stops keeping the mode only once the pinned device list, as this host
+    /// committed and durably applied it (the same account and genesis), has
+    /// removed that exact service and no acknowledgment is still owed for
+    /// its records. Nothing is deleted: the part and the results stay as
+    /// they are. A removal with a result still owed, a service whose grant
+    /// expired but that was never removed, a part of another genesis, a pin
+    /// that doesn't read, a list whose fences aren't durable: the revoke
+    /// keeps counting. A hold keeps counting, removed or not.
+    #[test]
+    fn a_revoke_keeps_the_mode_until_its_service_is_removed_and_its_acks_delivered() {
+        use crate::session_protocol::membership::r9log::{TestLog, host_now, secret};
+        use crate::session_protocol::membership::{HostPin, MembershipHost};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let pairing = crate::paths::ProfilePaths::in_dir(profile).pairing;
+        let state = crate::runtime::state_dir(profile);
+        let journal = state.join("journal");
+        super::super::worker::private_dir(&journal).unwrap();
+        let mut log = TestLog::genesis("acct-c", &secret("brief c astation"));
+        log.add_host("host-c", 1, &secret("brief c host"));
+        let hour = host_now().wall_ms + 3_600_000;
+        for id in ["svc-removed", "svc-held"] {
+            log.add_service(id, &["host-c"], None, &["view"], hour);
+        }
+        // Its grant ends in a moment, and nothing removes it.
+        log.add_service(
+            "svc-expired",
+            &["host-c"],
+            None,
+            &["view"],
+            host_now().wall_ms + 200,
+        );
+        log.remove("svc-removed");
+        log.remove("svc-held");
+        let pin = HostPin {
+            host_id: "host-c".into(),
+            host_trust_gen: 1,
+        };
+        MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("brief c host")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let genesis = log.genesis_hash().to_hex();
+        let store = Store::open(&state).unwrap();
+        super::super::delegated::feeds::FeedStore::prepare(&store).unwrap();
+        super::super::delegated::acks::AckBook::load(&store.db).unwrap();
+        let exec = |sql: &str| store.db.execute_batch(sql).unwrap();
+        exec("DELETE FROM control_unread");
+        let insert = |principal: &str, part: &str| {
+            store
+                .db
+                .execute(
+                    "INSERT OR REPLACE INTO control_principals(principal, part) VALUES(?1, ?2)",
+                    [principal, part],
+                )
+                .unwrap();
+        };
+        let kept = |f: fn(&mut Kept)| {
+            let mut kept = Kept {
+                controls: true,
+                ..Kept::default()
+            };
+            f(&mut kept);
+            kept
+        };
+        let controls_only = |k: Kept| {
+            (
+                HostFeatures {
+                    controls: true,
+                    ..HostFeatures::default()
+                },
+                HostMode::ControlsOnly(Ok(k)),
+            )
+        };
+        let off = (HostFeatures::default(), HostMode::Off);
+        let revoked = kept(|k| k.revoked = 1);
+
+        // Removed, nothing owed: off, the revoke counted apart.
+        let part = service_part_of("acct-c", &genesis, 1, true, false);
+        insert("service:svc-removed", &part);
+        assert_eq!(startup(profile), off);
+        let pinned = Pinned::read(&pairing, &journal).unwrap();
+        assert!(pinned.removed("service:svc-removed"));
+        assert!(!pinned.removed("service:svc-expired"), "an expired grant");
+        assert_eq!(
+            Store::kept_at_start(&state, Some(&pinned)).unwrap(),
+            Some(kept(|k| k.removed = 1))
+        );
+        // A result still owed for its records: it keeps the mode.
+        exec(
+            "INSERT INTO control_acks(origin, feed_id, key, principal, digest, effects, resend_until_ms)
+            VALUES('https://s', 'f', 'k', 'service:svc-removed', 'd', '[]', 0)",
+        );
+        assert_eq!(startup(profile), controls_only(revoked.clone()));
+        exec("DELETE FROM control_acks");
+        assert_eq!(startup(profile), off);
+        // Fences not durable (the applied head gone), or a pin that doesn't
+        // read: no removal is taken.
+        let applied = journal.join("membership_applied");
+        let applied_bytes = std::fs::read(&applied).unwrap();
+        std::fs::remove_file(&applied).unwrap();
+        assert_eq!(startup(profile), controls_only(revoked.clone()));
+        crate::paths::write_test_file(&applied, &applied_bytes);
+        assert_eq!(startup(profile), off);
+        let list_bytes = std::fs::read(&pairing.membership).unwrap();
+        crate::paths::write_test_file(&pairing.membership, b"{damaged");
+        assert_eq!(startup(profile), controls_only(revoked.clone()));
+        crate::paths::write_test_file(&pairing.membership, &list_bytes);
+        assert_eq!(startup(profile), off);
+        // A part of another genesis: damage, never a removal.
+        insert(
+            "service:svc-removed",
+            &service_part_of("acct-c", &"33".repeat(32), 1, true, false),
+        );
+        assert_eq!(startup(profile), controls_only(kept(|k| k.damaged = true)));
+        insert("service:svc-removed", &part);
+        // Revoked, its grant expired, never removed: it counts.
+        insert(
+            "service:svc-expired",
+            &service_part_of("acct-c", &genesis, 2, true, false),
+        );
+        let (_, mode) = startup(profile);
+        assert_eq!(
+            mode,
+            controls_only(kept(|k| {
+                k.revoked = 1;
+                k.removed = 1;
+            }))
+            .1
+        );
+        assert_eq!(
+            mode.log_line(),
+            "delegated host work: controls only (not opted in; kept from an earlier opt-in: control-feed enforcement for 1 revoked/held service (1 more revoked, removed from the device list, no longer keeps it), 0 delegated tasks finishing)"
+        );
+        exec("DELETE FROM control_principals WHERE principal = 'service:svc-expired'");
+        // Held and removed: a hold keeps counting.
+        insert(
+            "service:svc-held",
+            &service_part_of("acct-c", &genesis, 3, false, true),
+        );
+        assert_eq!(
+            startup(profile).1,
+            controls_only(kept(|k| {
+                k.held = 1;
+                k.removed = 1;
+            }))
+            .1
+        );
+        // Nothing was deleted or rewritten.
+        let stored: String = store
+            .db
+            .query_row(
+                "SELECT part FROM control_principals WHERE principal = 'service:svc-removed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, part);
     }
 
     /// #227 review I1: at a start, a store with a hot rollback journal (a

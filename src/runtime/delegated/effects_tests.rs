@@ -1172,7 +1172,7 @@ fn a_receipt_database_fault_leaves_every_service_unchecked() {
 /// Re-review of the M3 fix: with hosting on, a `host-work.sqlite` that can't
 /// be opened marks the control state unreadable and also faults the receipt
 /// database (`Store::open` fails, `work_fail`). `atem status` then names the
-/// store and the way out (move it aside or restore it), not the receipt
+/// store and the way out (restore it from a backup), not the receipt
 /// database's restart alone, which fails the same way.
 #[test]
 fn a_store_that_cant_be_opened_says_so_in_the_status_not_the_receipt_fault() {
@@ -1213,7 +1213,7 @@ fn a_store_that_cant_be_opened_says_so_in_the_status_not_the_receipt_fault() {
         let line = rig.bridge.feeds_status().unwrap_or_default();
         assert!(
             line.ends_with(&format!(
-                "; services are refused (busy) until the control state loads: {} can't be opened (move it aside or restore it, then run `atem runtime restart`)",
+                "; services are refused (busy) until the control state loads: {} can't be opened (restore it from a backup, then run `atem runtime restart`; moving it aside loses its records and the evidence they hold)",
                 store.display()
             )),
             "{line}"
@@ -2336,7 +2336,7 @@ fn a_never_opted_in_profile_refuses_services_only_for_a_store_it_cant_read() {
         assert_eq!(
             bridge.host_senders_status().unwrap(),
             format!(
-                "disabled; kept: control-feed enforcement, services refused (busy) while {} can't be read ({why}); move it aside or restore it, then run `atem runtime restart`",
+                "disabled; kept: control-feed enforcement, services refused (busy) while {} can't be read ({why}); restore it from a backup, then run `atem runtime restart` (moving it aside loses its records and the evidence they hold)",
                 store.display()
             )
         );

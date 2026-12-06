@@ -112,7 +112,7 @@ pub struct StatusReport {
     pub delegated: Option<Line>,
     /// The runtime's host senders (`Host senders:`, host-work-v1 §11): only
     /// on a host that keeps the control feeds without having opted in,
-    /// what it keeps and the way to a clean slate.
+    /// what it keeps and what ends it.
     pub host_senders: Option<Line>,
     /// Host senders' encryption key (`Host key:`, host-work-v1 §11.5): from
     /// the key file, the current key's id, a pending one and the previous

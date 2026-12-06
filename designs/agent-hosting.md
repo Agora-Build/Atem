@@ -151,16 +151,17 @@ security needs: it reads its Station's control feed, services are `busy`
 until it has, and revoked or held services stay refused. Delegated tasks
 already accepted finish or expire: unstarted ones wait `blocked`
 (`host.delegated is off`) until their deadlines, started ones follow their
-receipts, and an unknown outcome waits for `atem task resolve`. A service
-revoke is final, so a host that ever applied one stays in this mode until its
-store is moved aside; otherwise, once nothing is kept, the next start runs
-host work v1 with no Station control call (results it still owed the Station
-for records that left nothing in force are then never sent). `atem status`
-(`Host senders:`) and `atem runtime check` say what is kept. For a clean
-slate, stop the runtime and move `runtime/host-work.sqlite` aside: its
-records, tasks and replies are lost, a revoke's enforcement with them.
-Re-enabling goes through the existing authority and freshness checks before
-anything resumes.
+receipts, and an unknown outcome waits for `atem task resolve`. A revoked
+service keeps the host reading its feed until a manager removes that service
+from the device list and its acknowledgments are delivered (agreed with
+Astation, #120 7450924202; the revoke itself, its results and receipts stay
+in the store); a hold until it is released. Once nothing is kept, the next
+start runs host work v1 with no Station control call (results it still owed
+the Station for records that left nothing in force are then never sent).
+`atem status` (`Host senders:`) and `atem runtime check` say what is kept and
+what ends it. Moving `runtime/host-work.sqlite` aside is no way to opt out:
+it discards the evidence the store holds. Re-enabling goes through the
+existing authority and freshness checks before anything resumes.
 At each start `runtime.log` names what runs and why (`delegated host work:
 on`, `controls only` or `off`, with the reason). A `runtime/host-work.sqlite`
 that exists and can't be read at the start (damaged or not private), whether
@@ -169,8 +170,9 @@ state needs: the Station link with its device-list fetch, the proxied route
 proof on Astation's local link and the delegated clock. Services are refused
 (`busy`, `revocations not yet checked`) while the runtime can't open the store,
 and follow what it finds once it can; nothing delegated is admitted or
-advertised. Move it aside or restore it, then `atem runtime restart`. A
-store a crash left mid-write is rolled back and read as usual.
+advertised. Restore it from a backup, then `atem runtime restart`; moving it
+aside instead loses its records and the evidence they hold. A store a crash
+left mid-write is rolled back and read as usual.
 An authenticated native manager can read the running host's state even while disabled
 ([status wire contract](protocol/atem-host-work-v1.md#host-sender-status)).
 

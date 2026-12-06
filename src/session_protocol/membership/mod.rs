@@ -2580,6 +2580,39 @@ pub fn peek_pin_genesis(pairing: &PairingPaths) -> Option<(String, HostPin, Stri
     ))
 }
 
+/// The pinned device list as this host committed and durably applied it,
+/// read only (a runtime's start and `atem runtime check`:
+/// `host_work::Store::kept_at_start`): `membership.json` verified, the head
+/// `membership_applied` (in `journal_dir`) names its own (every fence of
+/// what it holds durable), with no freeze, fault (or its mirror), intent or
+/// carriage record beside it. `None` otherwise: the caller then takes
+/// nothing from it (fail safe).
+pub fn passive_applied_list(pairing: &PairingPaths, journal_dir: &Path) -> Option<Membership> {
+    let unsettled = [
+        &pairing.freeze,
+        &pairing.fault,
+        &pairing.intent,
+        &pairing.carriage,
+        &journal_dir.join("membership_fault"),
+    ];
+    if unsettled
+        .iter()
+        .any(|path| std::fs::symlink_metadata(path).is_ok())
+    {
+        return None;
+    }
+    let (m, _, _) = store::read_private(&pairing.membership)
+        .ok()
+        .flatten()
+        .and_then(|b| parse_json(&b))
+        .and_then(|v| parse_state(&v))?;
+    let applied = store::read_private(&journal_dir.join("membership_applied"))
+        .ok()
+        .flatten()
+        .and_then(|b| parse_applied(&b))?;
+    (applied.head == m.head() && !applied.frozen && m.frozen().is_none()).then_some(m)
+}
+
 /// The pinned device list's active members as launch principals, read
 /// only (`atem runtime check`): `(principal, what it is, may launch)`.
 /// Natives may launch with `control`; a service with `launch` in its scope,

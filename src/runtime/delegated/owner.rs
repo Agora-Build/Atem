@@ -92,11 +92,12 @@ impl HostBridge {
 
     /// The `Host senders:` line's text (`atem status`; host-work-v1 §11):
     /// only on a host that runs the control feeds without having opted in
-    /// (`HostMode::ControlsOnly`), what it keeps now and the way to a clean
-    /// slate. Read live: the services the committed standings show revoked
-    /// or held (once the control state loaded), what isn't settled (never
-    /// read in full, a service's record waiting to apply, a control state
-    /// that doesn't read) and the delegated tasks still open. A store that
+    /// (`HostMode::ControlsOnly`), what it keeps now and what ends it.
+    /// Read live: the services the committed standings show revoked
+    /// (those the open device list removed, nothing owed for their records,
+    /// apart) or held (once the control state loaded), what isn't settled
+    /// (never read in full, a service's record waiting to apply, a control
+    /// state that doesn't read) and the delegated tasks still open. A store that
     /// can't be opened, or whose control state can't be read, says so with
     /// the start's reason when the start couldn't read it either; one not
     /// open yet says that.
@@ -140,12 +141,31 @@ impl HostBridge {
             Feeds::Loaded(feeds) => {
                 kept.unread = feeds.never_read();
                 kept.pending = feeds.services_pending();
+                // A revoked service the open device list removed, nothing
+                // owed for its records, no longer keeps the mode (agreed
+                // with Astation, #120 7450924202): counted apart.
+                let removed = |principal: &str| {
+                    use atem_client::membership::{MemberKind, MemberStatus};
+                    let (Some(list), Some(id)) =
+                        (self.open_list(), principal.strip_prefix("service:"))
+                    else {
+                        return false;
+                    };
+                    list.member(id).is_some_and(|m| {
+                        m.status == MemberStatus::Removed
+                            && matches!(m.member.kind, MemberKind::Service { .. })
+                    }) && !store.acks_owed(principal).unwrap_or(true)
+                };
                 for (principal, standing) in self.start_view().standings.iter() {
                     if !principal.starts_with("service:") {
                         continue;
                     }
                     if standing.revoked.is_some() {
-                        kept.revoked += 1;
+                        if removed(principal) {
+                            kept.removed += 1;
+                        } else {
+                            kept.revoked += 1;
+                        }
                     } else if standing.held {
                         kept.held += 1;
                     }

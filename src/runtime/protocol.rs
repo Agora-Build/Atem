@@ -483,7 +483,7 @@ pub struct RuntimeStatus {
     /// The host senders' line (host-work-v1 §11, `HostBridge::
     /// host_senders_status`): only on a host that runs the control feeds
     /// without having opted in (`HostMode::ControlsOnly`), what it keeps
-    /// and the way to a clean slate.
+    /// and what ends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_senders: Option<String>,
     /// The runtime runs host senders (`host.senders`, decided at its start:
