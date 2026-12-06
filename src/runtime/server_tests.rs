@@ -532,11 +532,23 @@ fn input_is_never_dropped_while_the_pty_queue_is_full() {
             }
             client
         };
-        let mut client = tokio::time::timeout(WAIT, writer)
+        let client = tokio::time::timeout(WAIT, writer)
             .await
             .expect("the runtime kept reading");
         // Until the agent has read as much as was sent (bounded), the
-        // client keeps reading: no input may be refused on the way.
+        // client keeps reading: no input may be refused on the way. `recv`
+        // isn't cancel-safe, so a task owns the reading half and hands
+        // over whole messages; the loop times out on the channel instead.
+        let (reader, _writer) = client.split();
+        let (messages, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        tokio::task::spawn_local(async move {
+            let mut reader = reader;
+            while let Ok(Some(message)) = reader.recv().await {
+                if messages.send(message).is_err() {
+                    break;
+                }
+            }
+        });
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let read = std::fs::read(&got).unwrap_or_default();
@@ -550,10 +562,9 @@ fn input_is_never_dropped_while_the_pty_queue_is_full() {
                 read.len(),
                 sent.len()
             );
-            if let Ok(message) =
-                tokio::time::timeout(Duration::from_millis(50), client.recv()).await
+            if let Ok(message) = tokio::time::timeout(Duration::from_millis(50), inbox.recv()).await
             {
-                let message = message.unwrap().expect("closed");
+                let message = message.expect("closed or unreadable");
                 if let RuntimeMsg::Error { text, .. } = &message {
                     panic!("input refused: {text}");
                 }
