@@ -67,14 +67,17 @@ fn hooks_under(dir: &Path) -> Vec<(i32, String)> {
 }
 
 /// Regression check (dropped last): no approval hook started under this
-/// thread's sandboxes outlives its test. Hooks still there after 5 s are
-/// killed (only those) and the test fails, unless it already failed.
+/// thread's sandboxes outlives its test. A hung-up agent's process group is
+/// killed at the PTY's stop grace (`pty_session::STOP_GRACE`), so the sweep
+/// waits past it: hooks still there 3 s after it are killed (only those) and
+/// the test fails, unless it already failed. A 5 s wait, inside the grace,
+/// failed a test on a loaded macOS runner.
 struct HookSweep;
 
 impl Drop for HookSweep {
     fn drop(&mut self) {
         let dirs = SANDBOXES.with(|s| std::mem::take(&mut *s.borrow_mut()));
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + crate::pty_session::STOP_GRACE + Duration::from_secs(3);
         let mut left = Vec::new();
         for dir in &dirs {
             let mut hooks = hooks_under(dir);
