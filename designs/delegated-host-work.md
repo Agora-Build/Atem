@@ -3688,8 +3688,17 @@ Station and Astation can show ("joint").
 - **22.** `mail::a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts`,
   `mail::a_senders_undecided_cancel_holds_only_its_own_tasks_across_a_restart` (another sender's task runs meanwhile)
   and `senders::a_kill_of_the_receiving_host_after_admission_applies_once`: the receiving host down while its mail
-  waits. **Open:** the sending host offline while its task runs (both hosts stay up in every test); joint: the real
-  Station keeping mail for a host away up to 24 h, and a result reaching a sending host that comes back.
+  waits. **Shown physically (2026-12-05, [#120 comment
+  7435480846](https://github.com/Agora-Build/Atem/issues/120#issuecomment-7435480846)),** Truck (macOS arm64) → Genie
+  (Linux x86_64), packaged dev hosts on station-dev: Truck sent once while Genie's runtime was stopped (Truck's receipt:
+  the Station stored the request, host status pending; Genie read nothing meanwhile); Genie reconnected, admitted the
+  original message and dispatched it once, then Truck's runtime was stopped; Genie's agent replied while Truck was
+  offline (one outbound put) and Truck's original session got one reply after reconnecting, in the same process
+  generation; Truck completed the task, the durable rows on both saying `completed`, Truck's result `delivered` and
+  its completion `accepted` (message `d035df21-0741-4d0a-a590-bd88810666fd`, task
+  `fba34eaf-78d8-56b6-8726-5b1d1759595d`, result `65b311be-9384-519e-85ba-71e5f10fb673`). That shows the sending host
+  offline while its task runs and a result reaching a sending host that comes back. **Open (joint):** the real Station
+  keeping mail for a host away up to 24 h.
 - **23.** `mail::reads_its_mailbox_to_the_head_on_relay_local_and_routed_links` (a forged copy refused, one sealed to
   another host's key refused); a re-signed, a redirected and an older-generation copy in the host-envelope vectors;
   `mail::a_waiting_object_is_kept_not_done_and_decided_once_the_device_list_advances` (a newer generation waits, then
@@ -3799,8 +3808,14 @@ Station and Astation can show ("joint").
 - **37l.** send_plan_tests.rs and the shared core. **Open (joint):** the real Station and Astation's app.
 - **37m, 37n.** The host's side only: mailbox_tests.rs's `a_page_beyond_the_announced_head_is_no_reset`, and
   `mail::a_reset_with_a_new_mailbox_id_rereads_from_0_and_marks_done_only_what_it_reads` and
-  `mail::a_reset_under_the_same_mailbox_id_rereads_from_0_and_marks_done_only_what_it_reads`. **Open (joint only):**
-  the Station's replicas.
+  `mail::a_reset_under_the_same_mailbox_id_rereads_from_0_and_marks_done_only_what_it_reads`. **Astation's side
+  ([#120 comment 7437422598](https://github.com/Agora-Build/Atem/issues/120#issuecomment-7437422598), Astation #316
+  and #317 merged, both dev replicas on `c69a5c4`):** for 37m, the Station regression exercises a real WebSocket
+  reading an older queued head after a newer page, and the fixed writer sends the committed head; for 37n, an isolated
+  Redis/PostgreSQL test moved the proved receiver to a second Station replica, recovered the same envelope and
+  returned a sealed reply, the reset checks cover the Station-side suppression of replaced or rewound heads in
+  PostgreSQL, and a live Truck-to-Genie message survived a rolling Station replacement (task run once, one correlated
+  reply, explicit completion). **Open (joint only):** the full host-and-Station history-reset exercise.
 
 ### VII.C Framing and vectors
 
