@@ -1,11 +1,12 @@
 //! The receiving host's mailbox client in the bridge (host-work-v1 §11.5,
 //! "The mailbox calls"; the delegated host-work design II.4.2, II.4.3,
-//! II.5), with the debug-only hook's `host.senders` on: the Station link's
-//! mailbox messages handed to the client ([`MailboxClient`]) with the store
-//! as committed, each page committed in one transaction before anything of
-//! it is visible ([`mailbox_store::commit_page`]), a reset marked durably
-//! before it is read, the client's calls handed to the link at the end of
-//! the Station step, and the gate's mailbox part copied into the start view.
+//! II.5), with `host.senders` on (the `[host_senders]` opt-in, or the
+//! debug-only hook): the Station link's mailbox messages handed to the
+//! client ([`MailboxClient`]) with the store as committed, each page
+//! committed in one transaction before anything of it is visible
+//! ([`mailbox_store::commit_page`]), a reset marked durably before it is
+//! read, the client's calls handed to the link at the end of the Station
+//! step, and the gate's mailbox part copied into the start view.
 //!
 //! The mailbox reads and writes only while the store is this identity's
 //! (the control feeds loaded for the committed device list and the host's
@@ -62,7 +63,8 @@ impl HostBridge {
     }
 
     /// The store the mailbox reads and writes, and the identity it binds
-    /// (the module docs): none with the hook's `host.senders` off.
+    /// (the module docs): none with `host.senders` off (the opt-in, or the
+    /// debug hook, turns it on).
     pub(crate) fn mail_store(&self) -> Option<(&Store, HostIdentity)> {
         if !(self.features.delegated && self.features.senders) {
             return None;

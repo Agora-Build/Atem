@@ -38,7 +38,7 @@
 //! Astation's local link (`:8080`) carries the same challenge from the
 //! selected Station, forwarded unchanged by Astation's proxy, so the
 //! Station can tell which host calls it (the delegated host-work design
-//! I.5.8, "Which host is calling"; `host.delegated` only,
+//! I.5.8, "Which host is calling"; the control feeds on only,
 //! [`Carrier::Local`]). It is answered through the same code, for the same
 //! room and `atem_id` as the relay link, with a proof of the proxy kind
 //! (`atem-host-route-proxy`, [`RouteKind::Proxy`]; agreed with Astation
@@ -69,7 +69,8 @@
 //! a late one still counts).
 //!
 //! On either carrier, each `ok` that counts for the link's latest proof is
-//! followed on the same socket, with the debug hook's `host.senders`, by
+//! followed on the same socket, with `host.senders` on (the opt-in, or the
+//! debug hook), by
 //! `host_features` listing `host.senders` ([`LinkRoute::announcement`];
 //! agreed with Astation, #120 7428460136): the Station takes it only on a
 //! connection whose latest proof verified, and a new proof, a refusal, a
@@ -202,7 +203,7 @@ pub enum Carrier {
     /// never once the link is routed.
     Relay,
     /// Astation's local link (`:8080`), which forwards the Station's
-    /// challenge and its verdict unchanged (`host.delegated` only): its
+    /// challenge and its verdict unchanged (the control feeds on only): its
     /// proof is the proxy kind.
     Local,
 }
@@ -966,15 +967,16 @@ impl LinkRoute {
 
     /// What the host sends on this link's socket right after `verdict`, its
     /// latest proof's as [`LinkRoute::on_reply_at`] counted it (agreed with
-    /// Astation, #120 7428460136): with `senders` on (the debug hook's
-    /// `host.senders`), after a verified proof's `ok` ([`RouteResult::Routed`],
-    /// counted once per proof, so a fresh proof's `ok` on the same socket
-    /// sends it again), `host_features` listing `host.senders`, which the
-    /// Station takes only on a connection whose latest proof verified.
-    /// Nothing after a refusal, a suspension or a reply the route didn't
-    /// count (a duplicate, an earlier proof's), nothing on a socket where
-    /// this host's identity changed ([`LinkRoute::retired`]), and nothing
-    /// with `senders` off (every release build).
+    /// Astation, #120 7428460136): with `senders` on (the runtime's
+    /// `host.senders`: the opt-in, or the debug hook), after a verified
+    /// proof's `ok` ([`RouteResult::Routed`], counted once per proof, so a
+    /// fresh proof's `ok` on the same socket sends it again),
+    /// `host_features` listing `host.senders`, which the Station takes only
+    /// on a connection whose latest proof verified. Nothing after a
+    /// refusal, a suspension or a reply the route didn't count (a
+    /// duplicate, an earlier proof's), nothing on a socket where this
+    /// host's identity changed ([`LinkRoute::retired`]), and nothing with
+    /// `senders` off (a host that isn't opted in).
     pub fn announcement(&self, verdict: Option<&RouteResult>, senders: bool) -> Option<String> {
         (senders && !self.retired() && matches!(verdict, Some(RouteResult::Routed { .. })))
             .then(|| atem_client::host_features::HostFeatures::senders().to_json())
@@ -1262,7 +1264,7 @@ mod tests {
     }
 
     /// Through Astation's `:8080` proxy (design I.5.8; Atem's reading of
-    /// R9.7b for a local link, `host.delegated` only): the Station's
+    /// R9.7b for a local link, the control feeds on only): the Station's
     /// challenge is answered only while Astation has authenticated the
     /// link, only for the link's room (the relay room, as on the relay),
     /// at once in each authenticated generation, with a proof of the proxy

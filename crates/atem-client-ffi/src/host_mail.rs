@@ -2,8 +2,9 @@
 //! `designs/protocol/atem-host-work-v1.md` §11.5): the `atem-envelope` a host
 //! sender seals to the receiving host (a request, a cancel or a complete) and
 //! the `atem-result` the host that ran the work sends back (a status, a
-//! refusal or a result). **Planned:** no release build announces
-//! `host.senders` yet (debug hook only), and no release build sends these.
+//! refusal or a result). A host announces `host.senders` and sends these
+//! only when opted in (`[host_senders] enabled = true`, a release opt-in,
+//! default off; or a debug build's hook).
 //!
 //! Host role only (feature `host`, never in an app build, like `sign_seen`):
 //! sealing signs with a host's `host_key`, opening uses its host encryption

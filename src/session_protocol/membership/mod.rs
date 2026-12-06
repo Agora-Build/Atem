@@ -469,7 +469,7 @@ pub struct MembershipHost {
     /// [`DeferredStop`]).
     deferred: Option<DeferredStop>,
     /// The deferral is kept in `membership_deferred`, and its changes
-    /// logged (only with `host.delegated` on:
+    /// logged (only with the runtime's control feeds on:
     /// [`MembershipHost::set_persist_deferred`]).
     persist_deferred: bool,
     /// `membership_deferred` couldn't be read at the start (why): logged
@@ -1133,8 +1133,8 @@ impl MembershipHost {
     /// Where the deferral stands now. Only a change of where it stopped
     /// (`seq`, `on`) counts: the estimated end moves with every carriage's
     /// clocks (each read to the millisecond on its own) and is kept as first
-    /// estimated. A change is logged and kept on disk only with
-    /// `host.delegated` on (`persist_deferred`): without it the host logs
+    /// estimated. A change is logged and kept on disk only with the
+    /// runtime's control feeds on (`persist_deferred`): without them the host logs
     /// and writes nothing main doesn't (Task 19 review I1).
     fn set_deferred(&mut self, next: Option<DeferredStop>) {
         let at = |d: &Option<DeferredStop>| d.map(|d| (d.seq, d.on));
@@ -2578,6 +2578,43 @@ pub fn peek_pin_genesis(pairing: &PairingPaths) -> Option<(String, HostPin, Stri
         },
         pin.genesis_hash,
     ))
+}
+
+/// The pinned device list as this host committed and durably applied it,
+/// read only (a runtime's start and `atem runtime check`:
+/// `host_work::Store::kept_at_start`): `membership.json` verified, the head
+/// `membership_applied` (in `journal_dir`) names its own (every fence of
+/// what it holds durable), with no freeze, fault (or its mirror), intent or
+/// carriage record beside it. `None` otherwise: the caller then takes
+/// nothing from it (fail safe).
+pub fn passive_applied_list(pairing: &PairingPaths, journal_dir: &Path) -> Option<Membership> {
+    let unsettled = [
+        &pairing.freeze,
+        &pairing.fault,
+        &pairing.intent,
+        &pairing.carriage,
+        &journal_dir.join("membership_fault"),
+    ];
+    // Present, or not known to be absent (review M5: fail closed).
+    if unsettled
+        .iter()
+        .any(|path| match std::fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        })
+    {
+        return None;
+    }
+    let (m, _, _) = store::read_private(&pairing.membership)
+        .ok()
+        .flatten()
+        .and_then(|b| parse_json(&b))
+        .and_then(|v| parse_state(&v))?;
+    let applied = store::read_private(&journal_dir.join("membership_applied"))
+        .ok()
+        .flatten()
+        .and_then(|b| parse_applied(&b))?;
+    (applied.head == m.head() && !applied.frozen && m.frozen().is_none()).then_some(m)
 }
 
 /// The pinned device list's active members as launch principals, read

@@ -50,17 +50,17 @@ Apps still inspect errors and each result state.
 | `host.reply` | `reply_query` (the owner's also names a host sender's selector task, its UUID v5, as below) | [Host work](atem-host-work-v1.md#reply) |
 | `host.messages` | `message_publish`, `message_query` | [Host work](atem-host-work-v1.md#5-messages) |
 | `host.attachments` | `attachment_put` | [Host work](atem-host-work-v1.md#6-attachments-and-mark) |
-| `host.delegated` (not advertised: only a debug build's runtime started with its debug-only hook lists it, step 4) | `work_interrupt`, `work_resolve` (the owner's ops also name a host sender's selector task, its UUID v5: `work_query` under `host.work`, `reply_query` under `host.reply`, these two here; such tasks exist only behind the hook) | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve) |
-| `host.alerts` (not advertised: as `host.delegated`) | `alert_list` | [Host work §11.3](atem-host-work-v1.md#113-alert_list-hostalerts) |
+| `host.delegated` (listed by a host that opted in, `[host_senders] enabled = true`, or a debug build's runtime started with its debug-only hook; step 4) | `work_interrupt`, `work_resolve` (the owner's ops also name a host sender's selector task, its UUID v5: `work_query` under `host.work`, `reply_query` under `host.reply`, these two here; such tasks exist only on a host running host senders) | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve) |
+| `host.alerts` (advertised by no release build: only a debug build's runtime started with its debug-only hook lists it) | `alert_list` | [Host work §11.3](atem-host-work-v1.md#113-alert_list-hostalerts) |
 
-The two unadvertised features' results are host-work results too:
+These two features' results are host-work results too:
 - `alert_list` answers with an `alerts` result kind, and `work_resolve` with
   a `work` result that carries `resolved`.
 - Released readers reject both, so Atem and Astation enable these features
   together (host-work-v1 §11.2, "Compatibility").
 
-Planned, advertised by no release build (a debug host lists the feature only
-behind its debug-only hook): `host.senders`'s two session ops,
+Listed by a host that opted in (`[host_senders] enabled = true`; or a debug
+host with its debug-only hook): `host.senders`'s two session ops,
 `control_records` and `host_enc_key_get`, go through `send_json` the same way
 (session-v1 R9.8, R9.14). The core refuses them without the feature, reads them
 as the host does and tracks each request, and their answers arrive as
@@ -1037,7 +1037,7 @@ the FFI's `tests/station_binding.rs`, all three suites and
 `scripts/check-r9-vectors.py`; the FFI's `no_lock_during_signing.rs`
 checks the synchronous signer.
 
-### Control records (delegated host work; planned)
+### Control records (delegated host work)
 
 `build_control_record`, `control_record_signing_input`,
 `control_record_with_signature`, `parse_control_record`,
@@ -1049,7 +1049,7 @@ for a service or a host sender. Production exports for Station builders:
 `interrupt_running` with `build_control_record` under purpose
 `ControlRecord` (§3).
 
-### Station calls and the acknowledgment ledger (delegated host work; planned)
+### Station calls and the acknowledgment ledger (delegated host work)
 
 `relay_decode_to_station`, `relay_decode_to_host`, the relay builders
 (`relay_control_sync`, `relay_control_sync_result`, `relay_heads`,
@@ -1066,7 +1066,7 @@ them, but for its `:8080` proxy, which matches a feed result to the call it
 forwarded with `relay_control_sync_answers` (correlation, §9 "Station
 calls").
 
-### Host senders' mailbox calls (delegated host work; planned)
+### Host senders' mailbox calls (delegated host work)
 
 `relay_mailbox_decode_to_station` and `relay_mailbox_decode_to_host` (the
 strict readers of a host's `mailbox_put`, `mailbox_sync`, `mailbox_done`
@@ -1083,15 +1083,16 @@ original bytes and matches each answer to the call it forwarded; a
 Station builder too (§9 "Mailbox calls"). Production exports, in the
 default UniFFI build and in the `wasm`-only package.
 
-### Mail between hosts (delegated host work; host role, used only behind the debug-only hook)
+### Mail between hosts (delegated host work; host role, used only by a host running host senders)
 
 The `atem-envelope` a host sender seals to another host of the account (a
 request, a cancel or a complete) and the `atem-result` the host that ran the
 work sends back (a status, a refusal or a result): host-work-v1 §11.5, the
 objects, seals, plaintexts, the receiver's checks and their verdicts. **Host
 role only** (feature `host`, never in an app build, like `sign_seen`):
-only an Atem host sends them, behind its debug-only hook (through the Rust
-core, not the bindings), and an app never holds a host's keys.
+only an Atem host sends them, with host senders on (its opt-in, or its
+debug-only hook; through the Rust core, not the bindings), and an app never
+holds a host's keys.
 The bindings carry them so the Swift, Kotlin and WASM suites run
 `r9-vectors-host-envelope` through the host's own code.
 
@@ -1629,8 +1630,9 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 A Station that hosts integrations signs control records with their service
 keys, serves them in its control feed and accounts for the hosts'
 acknowledgments (delegated host-work design I.5; `atem-host-work-v1.md`
-§11; **planned**: no release build advertises `host.senders`; a debug
-host serves `control_records` behind its debug-only hook). The built-in
+§11; a host lists `host.senders` and serves `control_records` only when
+opted in, `[host_senders] enabled = true`, or, in a debug build, with its
+debug-only hook). The built-in
 Station uses the `atem-client` crate directly (`atem_client::control`); a
 Station written in another language uses these exports, which are the
 same code and pass the same vectors and fixtures

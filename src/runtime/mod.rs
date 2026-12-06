@@ -10,10 +10,10 @@ pub mod collab;
 pub mod collab_context;
 pub mod commands;
 pub mod delegated;
+mod host_attachments;
 pub mod host_bridge;
 pub mod host_clock;
 pub mod host_work;
-mod host_attachments;
 pub mod op_client;
 pub mod ops;
 pub mod project_scope;
@@ -157,9 +157,13 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
     // starts writing to the profile (`instance_id`, `atem_id`).
     let profile = crate::profile::Sources::current().ok();
     let mut app = crate::app::App::new();
-    app.host_features = host_work::startup_features(&config_dir);
-    // With `host.delegated` on, its local link answers the Station's
-    // challenge that Astation's proxy forwards (design I.5.8).
+    let (features, mode) = host_work::startup_features(&config_dir);
+    app.host_features = features;
+    app.host_mode = Some(mode);
+    // With the control feeds on (opted in; or not, with something kept
+    // from an earlier opt-in or a store that can't be read), its local link
+    // answers the Station's challenge that Astation's proxy forwards
+    // (design I.5.8).
     app.local_route_proof = crate::app::local_route_proof_for(app.host_features);
     app.spawn_astation_connect();
     let options = server::Options {

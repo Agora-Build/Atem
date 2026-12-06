@@ -596,7 +596,10 @@ fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
     );
     let path = pair.b.sandbox.config().join("runtime.toml");
     let on = std::fs::read_to_string(&path).unwrap();
-    let off = on.replace("[host_senders]\nenabled = true", "[host_senders]\nenabled = false");
+    let off = on.replace(
+        "[host_senders]\nenabled = true",
+        "[host_senders]\nenabled = false",
+    );
     assert_ne!(on, off);
     let worker = pair.b.sandbox.records()[0]["worker_pid"].clone();
     let restart = |host: &mut Host, config: &str, enabled: bool| {
@@ -620,22 +623,30 @@ fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
     };
     restart(&mut pair.b, &off, false);
     support::delegated::complete_turn(&pair.b, &task);
-    support::delegated::wait_stored(
-        &pair.b,
-        &queued_task,
-        "blocked",
-        "revocations not yet checked",
-    );
+    // Opted out, a delegated task not started waits as with
+    // `host.delegated` turned off (host-work-v1 §11.6 "Details"; #227
+    // review I2): never dispatched, expired at its deadline.
+    support::delegated::wait_stored(&pair.b, &queued_task, "blocked", "host.delegated is off");
     support::delegated::never_ran(&pair.b, &queued_task, "HS_WAITING");
-    let reply: String = pair.b.db().query_row(
-        "SELECT record FROM results WHERE task_id=?1",
-        [&tid],
-        |row| row.get(0),
-    ).unwrap();
+    let reply: String = pair
+        .b
+        .db()
+        .query_row(
+            "SELECT record FROM results WHERE task_id=?1",
+            [&tid],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert!(reply.contains("HS_REPLY"));
     let inbound_while_off = pair.send(4, &format!("atem:{B}"), "HS_WHILE_OFF", false);
     let generation = pair.b.link;
-    assert!(pair.b.station().mailbox_calls().iter().all(|(link, _)| *link != generation));
+    assert!(
+        pair.b
+            .station()
+            .mailbox_calls()
+            .iter()
+            .all(|(link, _)| *link != generation)
+    );
     assert!(pair.b.tasks_of(&inbound_while_off).is_empty());
     restart(&mut pair.b, &on, true);
     // A's agent gets B's reply, as data.

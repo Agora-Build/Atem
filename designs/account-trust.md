@@ -87,11 +87,12 @@ Atem keeps its head durably, so it never goes back to an older list. There are
 no revocation acknowledgements.
 **Updated in step 4 (2026-11-13; delegated host-work IX.1 Q7):** Atem also
 fetches the log from its Station itself, over its one link (§R9.3, delegated
-host-work I.5.8), behind `host.delegated` until that is activated; until
-then a release build gets entries only from devices that connect. A debug
-build fetches when its runtime was started with the debug-only hook that
-turns `host.delegated` on (`ATEM_TEST_HOST_FEATURES`), and debug builds
-also have a carriage test hook.
+host-work I.5.8), with the control feeds on: a host that opted in
+(`[host_senders] enabled = true`, since #227), or one in host-work-v1 §11's
+controls-only mode; a host that is off gets entries only from devices that
+connect. A debug build also fetches when its runtime was started with the
+debug-only hook that turns `host.delegated` on (`ATEM_TEST_HOST_FEATURES`),
+and debug builds also have a carriage test hook.
 
 ### 3.5 Freshness and forks (user decision, 2026-10-19)
 

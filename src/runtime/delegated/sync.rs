@@ -1,7 +1,7 @@
 //! The host's sync of its own Station's control feed and the feed part of
 //! the revocation gate (the delegated host-work design I.5.2, I.5.8, I.6.5;
 //! host-work-v1 §11.4 "Heads, resets and the gate"; step 4's Decisions 12,
-//! 14, 16 and 20). Only with `host.delegated` on (Decision 11), on the
+//! 14, 16 and 20). Only with the control feeds on (Decision 11), on the
 //! host's Station link ([`super::station`]); records apply through the feed
 //! store ([`FeedStore`], I.5.5).
 //!

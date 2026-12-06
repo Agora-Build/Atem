@@ -2691,10 +2691,11 @@ deferred entry (R9.5) asks nothing more while the host still defers that
 entry and the Station announces the same head, and it counts as fetched up
 to that entry for the revocation gate (delegated host-work I.4.3, I.5.8).
 
-**Control records on an open channel** (feature `host.senders`, which no
-release build advertises: built behind the debug-only hook, a debug build
-serving it with the feature listed, host-work-v1 §11.1 "Carriage", as
-built; the records are host-work-v1 §11.1). A native
+**Control records on an open channel** (feature `host.senders`, listed by
+a host that opted in, `[host_senders] enabled = true`, or a debug build
+with the hook's `host.senders`, either serving it with the feature listed,
+host-work-v1 §11.1 "Carriage", as built; the records are host-work-v1
+§11.1). A native
 member sends `control_records{id, records}` beside `membership{id,
 entries}`: one to 64 signed control records, at most 256 KiB in all,
 strict like `membership` (exactly `v`, `op`, `id` (a UUID v4), `records`).
@@ -2950,9 +2951,10 @@ fetch is R9.3's, run at its Station's `heads` (every (re)connection, every
 30 s, and at once when it stores a control record; host-work-v1 §11.4) in
 place of this schedule, and at once, with no `heads`, when a deferral it
 stopped at ends on this host (one that ends during a refusal's backoff:
-when the backoff ends); until `host.delegated` is activated a host doesn't
-fetch, and pending entries and their decisions reach it with carriers only
-(a debug build's runtime started with the hook fetches: R9.14).
+when the backoff ends); a host fetches only with its control feeds on (an
+opted-in host, `[host_senders] enabled = true`, or one in host-work-v1 §11's
+controls-only mode; in a debug build also with the hook, R9.14); otherwise
+pending entries and their decisions reach it with carriers only.
 
 **During the wait the subject has no access** (not even `view`): a
 `hello` by it, or by a device added only by an entry deferred behind it,
@@ -3220,14 +3222,14 @@ substitute chain `SUB1`–`SUB3`) and the kits in `r9-vectors-keys`
 
 | kind | proof | principal | permissions |
 |---|---|---|---|
-| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the host policy, R9.8a, and `host_enc_key_get`, R9.14, built behind the debug-only hook's `host.senders` and advertised by no release build) |
+| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the host policy, R9.8a, the `host_senders_status` read, host-work-v1 §11.5, and `host_enc_key_get`, R9.14, served only by a host that lists `host.senders`: the release opt-in `[host_senders] enabled = true`, or the debug hook) |
 | `service` | member of kind `service`, not expired, host in `scope.hosts`; `sig_c` by its `auth_key` | `service:<device_id>` | `view`; `control` if `scope.ops` has any of `prompt`, `interrupt`, `stop`, `terminal`, `approval`, `rule_revoke`; each op checked separately |
 | `browser` | grant (below) whose issuer is a native member with `control` at Atem's head; `sig_c` by the grant's `browser_key` | `browser:<grant_id>` (issuer recorded) | `view`; `control` if the grant's `ops` have a control op; never more than the issuer |
-| `host` | newest `add_host` of `host_id`; `sig_h` | — (never a client). Delegated host work (step 3's shared core; a host uses it only behind the debug-only hook's `host.senders`, nothing advertised): `host:<host_id>`, a sender in envelopes and route principals only | — |
+| `host` | newest `add_host` of `host_id`; `sig_h` | — (never a client). Delegated host work (step 3's shared core; a host uses it only with `host.senders`, the release opt-in or the debug hook): `host:<host_id>`, a sender in envelopes and route principals only | — |
 
 **The `host:<host_id>` principal** (delegated host work II.2.1; defined in
-the shared core, used by a host only behind the debug-only hook's
-`host.senders`, nothing advertised). It names a host as the signer of an envelope and in
+the shared core, used by a host only with `host.senders`, the release
+opt-in or the debug hook). It names a host as the signer of an envelope and in
 a route's principals, never as a client: it isn't an `atem-ch1` principal
 kind and no admission reads it. `host_id` is the `atem_device_id` of the
 host's `add_host`, with the device list's id grammar (1–128 bytes of
@@ -3586,8 +3588,9 @@ fence), `unknown_channel`, `busy`, `too_large`, `malformed`,
 `expired` (the channel's lifetime ended, R9.7 "Limits"). A service's or
 browser grant's expiry (which also fences the principal) and the records
 and bytes limits are lifetime ends: `expired`; a removal, a demotion, a
-revoked grant, a frozen list and a failed record are `closed`. Behind the
-unadvertised `host.delegated`, so are a service a control record revoked
+revoked grant, a frozen list and a failed record are `closed`. With
+the control feeds on (an opted-in host, or host-work-v1 §11's controls-only
+mode), so are a service a control record revoked
 (after `unauthorized`, `revoked`), a service a control record holds (after
 `busy`, `paused`; reversible: its `hello` is admitted again after a
 `release`; **Atem's reading that implements Astation's item 7, #120,
@@ -3763,8 +3766,9 @@ host announces again after the next verdict that counts; it never sends
 one on a socket whose host identity changed. The Station's `mailbox` in
 `heads` follows the announcement, not the `welcome`; mailbox calls are
 still authorized against the current route and device list on their own
-claim, including at reply delivery. Debug hook only (`host.senders`)
-until activation: release builds send none.
+claim, including at reply delivery. Only with `host.senders` on (the
+release opt-in `[host_senders] enabled = true`, or the debug hook): a host
+that isn't opted in sends none.
 
 **The held link.** The verdict sustains the r9 carrier only. On
 `host_route_ok` (strictly parsed; its `host_id` this host's and its `head`
@@ -3778,7 +3782,8 @@ R9.9), nothing else: r8 session-family messages are dropped unanswered, no Astat
 operation (pair, pair verify, cred unlock/projects, the token refresh)
 runs on it, no `credentialSync` or encryption message is applied, no mark
 task is taken or reported. **Delegated host work, built on the host
-behind the debug-only hook (changed for host senders; the Station calls
+with the control feeds on (an opted-in host, or one in host-work-v1 §11's
+controls-only mode; changed for host senders; the Station calls
 agreed with Astation (2026-11-11, #120 comment 6810116314), the mailbox
 calls (2026-11-16, #120 comment 6903887341)):** a routed link also carries the
 Station calls of host-work-v1 §11.4 (`control_sync`,
@@ -3886,7 +3891,7 @@ What the host does:
 |---|---|
 | B-1 on a relay link (its own proof's verdict, once, as above) | the connect fails: no route, no Astation authentication on that socket (an authentication waiting for Astation's reply ends there); the text recorded; the next attempt 30 s after it, the normal connect loop's pace after a suspension, never at once; one runtime.log line per text an hour (`relay: service suspended: <text>; retrying`), at most 4 such lines an hour in all |
 | B-1 through Astation's `:8080` proxy (`host.delegated`) | as every refusal there: the link stays, the Station refuses its calls, its gate stays closed; the text recorded. It recovers on the same local authentication generation (**agreed with Astation, #120 7237859171**, on Atem's proposal in 7234876630, Astation's question 7213935951): once the Station serves the account again, Astation's forwarder asks a fresh challenge 30 s after the verdict, the host answers it, the proof verifies, and the host's next paced page reads and opens the gate; no reconnect, no host timer that touches the link, no channel closed. Astation holds the refused forwarding association until a fresh proof on this generation verifies with service restored, or until the next local authentication generation |
-| B-2 on a relay or routed link | the text recorded with its socket; with `host.delegated`, every live Station call on that socket retired (the control sync, the device-list fetch, the mailbox's syncs and dones, the puts; the acknowledgments sent on any connection of that socket go again on the next link), the origin's gate closed at once, nothing more asked on that socket and nothing read on it reopening the gate; if the Station hasn't closed the socket within 10 s the host drops it; the next attempt 30 s later, the normal connect loop's pace after a suspension (even when the link had been up for more than 10 s), never at once |
+| B-2 on a relay or routed link | the text recorded with its socket; with the control feeds on, every live Station call on that socket retired (the control sync, the device-list fetch, the mailbox's syncs and dones, the puts; the acknowledgments sent on any connection of that socket go again on the next link), the origin's gate closed at once, nothing more asked on that socket and nothing read on it reopening the gate; if the Station hasn't closed the socket within 10 s the host drops it; the next attempt 30 s later, the normal connect loop's pace after a suspension (even when the link had been up for more than 10 s), never at once |
 | B-2 on Astation's local link | as a Station refusal of every call kind (`host.delegated`: retired, the gate closed, the 30 s backoff, acknowledgments held on that connection and mailbox dones held); the text recorded; the link (Astation's) stays; the suspended Station keeps announcing its `heads` and refuses each call, and those refusals are the suspension's (the holds stay the suspension's, and its text the gate's reason); once the Station serves the link again (the first page asked after the latest refusal's backoff that reads) or the link generation ends, the holds end, and what they held goes, once |
 | B-3 | as any router close: only that channel's attachment fenced, a runtime.log line naming the reason |
 
@@ -3901,7 +3906,7 @@ its `disconnected_at` in the pairing record, as any link loss does:
 session bookkeeping, not trust.) Delegated tasks: queued ones wait
 (`revocations not yet checked`), running turns go on, deadlines run.
 
-**The hand-over** (with `host.delegated`). The notice is handed to the
+**The hand-over** (with the control feeds on). The notice is handed to the
 host's Station link by its socket, whatever the link's generation (a
 suspension is the socket's): one read in the same tick as the link is
 installed or Astation authenticates it again still applies before
@@ -3920,7 +3925,7 @@ backoff).
 parentheses. The text is shown as sent when it begins `service
 suspended:` (III.5's texts do), otherwise with `service suspended: `
 before it (**Atem's reading, #120 7207832274, agreed with Astation, #120
-7212501350 and 7213560895**). With `host.delegated` on it also shows `Control feeds:
+7212501350 and 7213560895**). With the control feeds on it also shows `Control feeds:
 revocations not yet checked (<origin>: service suspended: <text>;
 retrying)`, as the gate's reason only while no Station link is up or for
 the link the suspension came on (never a relay's as the local link's
@@ -3928,10 +3933,11 @@ reason). `Authorization` keeps its rules. The text clears:
 - at the next `host_route_ok` or Astation authentication on a relay link;
 - one read on the local link, also at the next local connect or when its
   proof is accepted;
-- with `host.delegated`, any (the relay's too) once the Station serves the
+- with the control feeds on (an opted-in host, or host-work-v1 §11's
+  controls-only mode), any (the relay's too) once the Station serves the
   host again: its feed gate open, on whatever link.
 
-With the hook off, a relay's text while Astation's local link is up is
+With them off, a relay's text while Astation's local link is up is
 shown as history, `Relay: connected locally (the relay last answered:
 service suspended: <text>)`: a local link says nothing of the relay's
 service.
@@ -4017,7 +4023,7 @@ relay that sends no challenge changes nothing.
   connection proves its route under the new identity. A relay link's route
   takes no trust generation of its own (a proof names none, and its reader
   holds no capture): a trust generation moving alone with the same key is
-  caught only through the bridge's rules, with `host.delegated` on. A held
+  caught only through the bridge's rules, with the control feeds on. A held
   or unpinned host answers nothing, as before. The lines stay within the
   link's bounds (8 per proof, its first and each fresh one, and 32 per
   socket); a fresh proof's answer and outcome lines that repeat the
@@ -4028,14 +4034,16 @@ relay that sends no challenge changes nothing.
   can't serve, spend no lines.
 
 A local (loopback/LAN) link never answers the relay's challenge (it gets
-none); with `host.delegated` on it answers a Station's that Astation's
-proxy forwards, below.
+none); with the control feeds on (an opted-in host, or host-work-v1 §11's
+controls-only mode) it answers a Station's that Astation's proxy forwards,
+below.
 
 **Through Astation's `:8080` proxy** (**Atem's reading** of the delegated
 host-work design I.5.8, "Which host is calling": where a call through
 `:8080` can't be tied to its host, the Station requires a fresh host-key
-challenge proof, which the host answers through the proxy; built behind
-the debug-only hook `host.delegated`, which no release build turns on).
+challenge proof, which the host answers through the proxy; built with
+the control feeds on: an opted-in host, or one in host-work-v1 §11's
+controls-only mode).
 On Astation's local link, Astation's proxy forwards the selected
 Station's `host_challenge{nonce, room}`, the host's `host_route{proof}`
 and the Station's verdict unchanged; a native login or session proof is
@@ -4166,7 +4174,8 @@ never promoted into host authority.
   it. Either way the host reconnects that link as §11.4 says, and the new
   socket answers under the new identity.
 
-With the hook off a local link ignores the challenge, as before (one
+With the control feeds off (a host that isn't opted in and keeps
+nothing, host-work-v1 §11) a local link ignores the challenge, as before (one
 runtime.log line per link): it gives no proof, so no fresh challenge is
 answered either.
 
@@ -4233,10 +4242,12 @@ and key). The relay replies and the notices are checked by
 | `host_policy_get` | C→H | → `host_policy_result{re}` (R9.8a; native `manage`) |
 | `host_policy_result` | H→C | `re`, `request_id?`, `outcome`, `policy{relay_only, revision, state}`, `account_id`, `atem_device_id`, `host_trust_gen`, `head`, `channel_id`, `attachment_gen` (R9.8a) |
 | `host_policy_changed` | H→C | event: `policy`, `account_id`, `atem_device_id`, `host_trust_gen`, `head`, `channel_id`, `attachment_gen` (R9.8a; other manager attachments, after a commit) |
-| `control_records` | C→H | `id`, `records` (one to 64 signed control records of host principals, ≤ 256 KiB; a service's record refuses the whole message `invalid_request`) → `control_records_result{re}` (feature `host.senders`: built behind the debug-only hook, listed only with hosting on, by no release build; native members only; R9.3) |
+| `control_records` | C→H | `id`, `records` (one to 64 signed control records of host principals, ≤ 256 KiB; a service's record refuses the whole message `invalid_request`) → `control_records_result{re}` (feature `host.senders`: the release opt-in `[host_senders] enabled = true`, or the debug hook, listed only with hosting on; native members only; R9.3) |
 | `control_records_result` | H→C | `re`, `results`: one `{record_id, result, effects}` per record in the order sent, `result` and each effect's `result` `applied`, `duplicate`, `pending` or `refused`, `effects` `[{effect, result}]` with `effect` `revocation`, `interrupt`, `hold`, `release` or `cover` (host-work-v1 §11.1) |
-| `host_enc_key_get` | C→H | `id` → `host_enc_key{re}` (feature `host.senders`: built behind the debug-only hook, listed only with hosting on, by no release build; native members holding `manage`, checked by the host as in R9.8a; R9.14) |
+| `host_enc_key_get` | C→H | `id` → `host_enc_key{re}` (feature `host.senders`: the release opt-in, or the debug hook, listed only with hosting on; native members holding `manage`, checked by the host as in R9.8a; R9.14) |
 | `host_enc_key` | H→C | `re`, `host_id`, `host_trust_gen`, `enc_key{alg:"x25519",pub}`, `enc_sig`: the host's encryption key and its binding, what a manager drafts the `host_enc_key` entry from (R9.14) |
+| `host_senders_status` | C→H | `id` → `host_senders_status_result{re}` (feature `host.senders.status`, listed in every r9 welcome, hosting on or off; strict JSON of at most 512 bytes; native members holding `manage` at the head, checked by the host as in R9.8a, any other caller `forbidden`; a held list `busy`; host-work-v1 §11.5 "Host sender status") |
+| `host_senders_status_result` | H→C | `re`, `state`: `disabled` (not opted in), `paused` (opted in, but the host can't offer host work now: hosting off) or `enabled` (host-work-v1 §11.5) |
 
 - A `hello` without `revision: 9` gets `error{code:"unsupported_version",
   revision: 9}` and nothing else (as §A). Any session message outside a
@@ -4248,14 +4259,16 @@ and key). The relay replies and the notices are checked by
   isn't r9's.
 - `features`: the nine r8 features plus `membership.carry`,
   `push.sealed`, `approval.seen`, `grant.revoke`, `recovery.wait`,
-  `host.policy`.
+  `host.policy`, and `host.senders.status` (every r9 welcome, hosting on
+  or off; host-work-v1 §11.5 "Host sender status").
 - An r9 session op of a feature the host doesn't advertise is refused
   `unsupported_version` with no effect (as §A refuses an op of a feature
   it doesn't list; **Atem's choice of code, agreed with Astation (2026-11-11,
   #120 comment 6810116314)**):
   `control_records` and `host_enc_key_get` on a host that doesn't list
-  `host.senders` (no release build does; a debug build lists it only with
-  the hook's `host.senders` and hosting on, and serves both there)
+  `host.senders` (a host lists it only when opted in, `[host_senders]
+  enabled = true`, or with the debug hook's `host.senders`, and with
+  hosting on, and serves both there)
   (detail `host.senders is not advertised`). The host-work ops of a feature it doesn't list are
   host-work-v1's (`busy`, detail naming the feature, host-work-v1 §11.2
   and §11.3; `busy` also while hosting is off, §1).
@@ -4614,7 +4627,7 @@ and the relay splits its acknowledgments over several `push_ack`
 messages (about 340 bytes an identity). Atem drops a larger relay
 message unread (counted in its log); what it would have acknowledged is
 resent and acknowledged again. **Delegated host work, stage 3, built on
-the host only behind the debug-only hook's `host.senders` (owner choice
+the host behind `host.senders`, the release opt-in or the debug hook (owner choice
 13; changed agreed meaning, agreed with Astation (2026-11-16, #120 comment
 6903887341) with the mailbox calls' rule 9):**
 mailbox calls (design II.4.3: put, stored, sync, done) carry one object
@@ -4759,18 +4772,18 @@ key, head and fences don't depend on the Mac or the cred agent. Fixtures:
 | `recovery_pending` | session | the principal is the subject of a `recovery_add` pending on this host, or is added only behind one; carries `entry_hash`, `effective_at` (R9.5) |
 | `membership_invalid` | session | a carried entry failed (R9.3); carries `head` (after the valid prefix), `index`, `detail` (e.g. `signer_not_manager`, `recovery_key_retired`, `kit_sig_missing`, `self_approval`, `not_a_recovery_entry`, `blob_version_not_increasing`, `array_not_canonical`; planned actions: the details of R9.2 "Host senders and projects"), and `need_before` when the window starts after a divergence |
 | `membership_incomplete` | session | `more` and the principal isn't in the chain yet; carries `head`; reconnect with the next window |
-| `unauthorized` | session | not a current member, removed, expired, grant revoked or issuer fenced (detail says which; the principal is authenticated); with the unadvertised `host.delegated` on, a service a control record revoked on this host (`revoked`: its attachments when it is fenced, and its later `hello`s; host-work-v1 §11.1, **Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**) |
+| `unauthorized` | session | not a current member, removed, expired, grant revoked or issuer fenced (detail says which; the principal is authenticated); with the control feeds on (an opted-in host, or host-work-v1 §11's controls-only mode), a service a control record revoked on this host (`revoked`: its attachments when it is fenced, and its later `hello`s; host-work-v1 §11.1, **Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**) |
 | `forbidden` | session | also: an op outside a service's or grant's `ops` |
 | `unknown_session` | all | also: a session outside a service's or grant's scope |
-| `busy` | channel/session | also: `init` rate; a device list that exists but can't be opened (clear, at `init`); a failed device-list write ("device list not recorded"), then the journal halt; a held host (a recorded device-list fault, or a carriage record the start can't reconcile): every `hello` but a manager's reconciliation ("device list not reconciled", R9.3); with the unadvertised `host.delegated` on, on a host that keeps a control state (a host-work store with the control tables, whichever identity it is bound to and whatever hosting's state; a host that never had one, hosting never enabled included, refuses no service), every service's `hello` the device list would admit while that state is damaged, doesn't load, was never read (a new store's, a first pairing's or a re-verify's, until its first complete read of the host's own Station's feed), is another identity's (hosting paused across a re-verify or a re-pair: until hosting makes this identity's store and it reads in full; a service revoked under the old identity included), or can't be checked because the host's receipt database faulted (until `atem runtime restart`), and its attachments when that state begins ("revocations not yet checked"; it comes after the device-list decision, so a removed or expired service gets its final `unauthorized`; host-work-v1 §11.1, **Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**); with it on, a service a control record holds on this host (a `hold` not released since), its `hello`s and its attachments when the hold is applied, and any request of such an attachment that reaches the host before its close ("paused"; reversible: a `release` admits its next `hello`; host-work-v1 §11.1, **Atem's reading that implements Astation's item 7, #120, 2026-11-14; agreed with Astation (2026-11-15, #120 comment 6889906767)**) |
+| `busy` | channel/session | also: `init` rate; a device list that exists but can't be opened (clear, at `init`); a failed device-list write ("device list not recorded"), then the journal halt; a held host (a recorded device-list fault, or a carriage record the start can't reconcile): every `hello` but a manager's reconciliation ("device list not reconciled", R9.3); with the control feeds on (an opted-in host, or host-work-v1 §11's controls-only mode), on a host that keeps a control state (a host-work store with the control tables, whichever identity it is bound to and whatever hosting's state; a host that never had one, hosting never enabled included, refuses no service), every service's `hello` the device list would admit while that state is damaged, doesn't load, was never read (a new store's, a first pairing's or a re-verify's, until its first complete read of the host's own Station's feed), is another identity's (hosting paused across a re-verify or a re-pair: until hosting makes this identity's store and it reads in full; a service revoked under the old identity included), or can't be checked because the host's receipt database faulted (until `atem runtime restart`), and its attachments when that state begins ("revocations not yet checked"; it comes after the device-list decision, so a removed or expired service gets its final `unauthorized`; host-work-v1 §11.1, **Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**); with it on, a service a control record holds on this host (a `hold` not released since), its `hello`s and its attachments when the hold is applied, and any request of such an attachment that reaches the host before its close ("paused"; reversible: a `release` admits its next `hello`; host-work-v1 §11.1, **Atem's reading that implements Astation's item 7, #120, 2026-11-14; agreed with Astation (2026-11-15, #120 comment 6889906767)**) |
 | `unsupported_version` | session | also: `hello` without `revision: 9`; the removed outer `transportPolicy`/`transportPolicyAck` (R9.8a) |
-| `request_id_reused` | session | also: a `host_policy_set` reusing a `request_id` with another body (R9.8a); a `request_id` recorded under another submitter when either is the `host-work` principal (R9.14 item 7; built, behind the unadvertised `host.delegated`) |
+| `request_id_reused` | session | also: a `host_policy_set` reusing a `request_id` with another body (R9.8a); a `request_id` recorded under another submitter when either is the `host-work` principal (R9.14 item 7; built, with `host.delegated` on: the `[host_senders]` opt-in, or the debug hook) |
 | relay `push_hint` refusals | relay | `skew`, `invalid_times`, `duplicate`, `bad_signature`, `stale` |
 | relay `host_route` refusals | relay | `malformed`, `frozen`, `wrong_account`, `unknown_host`, `bad_signature`, `stale_log`, `fork`, `nonce_mismatch`, `room_mismatch`, `atem_id_mismatch` (R9.7b; the verifier's codes, sent to the host in `host_route_refused` with no `text`); and the Station's own `service_suspended` with its required `text`, only for a proof that verified (R9.7b "Service suspended"; **Atem's proposal, #120 7207832274, agreed with Astation, #120 7212501350 and 7213560895**) |
 | relay `service_suspended` | relay | the Station's notice on an open host link, `{"type":"relay","op":"service_suspended","v":1,"text"}` (R9.7b "Service suspended"); channels routed to the host close with the router's reason `service_suspended` (R9.7a) |
 
-**The order of a service's `hello` refusals** (with the unadvertised
-`host.delegated` on; **Atem's reading that implements Astation's item 7,
+**The order of a service's `hello` refusals** (with the control feeds on:
+an opted-in host, or host-work-v1 §11's controls-only mode; **Atem's reading that implements Astation's item 7,
 #120, 2026-11-14; agreed with Astation (2026-11-15, #120 comment 6889906767)**): the device list's own first (a removed, expired or
 out-of-scope service gets its final `unauthorized`), then a control
 record's revoke (`unauthorized`, `revoked`: final, it wins over a hold),
@@ -4797,10 +4810,10 @@ the crate's own dependencies and cross-checked independently):
 `r9-vectors-browser-grant`, `r9-vectors-push-hint`, `r9-vectors-pairing`,
 `r9-vectors-host-route` (with the Station's `service_suspended`: its
 route refusal among `relay_replies`, and the open link's notice,
-`service_suspended`; R9.7b), `r9-vectors-delegated-wire` (planned: R9.14's
+`service_suspended`; R9.7b), `r9-vectors-delegated-wire` (R9.14's
 shapes, `host_enc_key_get`, `host_enc_key`, receipts with and without
-provenance; and, not planned, the r9 welcome's `verifier`, R9.2 and R9.8,
-with this release's own inventory), `r9-vectors-host-work-control`
+provenance, `host_senders_status` and its result; and the r9 welcome's
+`verifier`, R9.2 and R9.8, with this release's own inventory), `r9-vectors-host-work-control`
 (control records, host-work-v1 §11.1: service records for each action,
 native managers' and a host principal's records, a record signed by a
 manager removed before the host received it, every verification reason
@@ -5084,28 +5097,36 @@ sets versus sequences (R9.2). Still open:
    Asked for on 2026-11-20 (#120 comment 7028723996), proposed on
    2026-11-22 (#120 comment 7086542274: a separate op, `host_enc_key_new`)
    and agreed with Astation on 2026-11-23 (#120 comment 7089435308):
-   **built behind the debug-only hook** (R9.14 item 8; host-work-v1 §11.5,
-   "The routine rotation of a host's key").
+   **built; served by a host that lists `host.senders`, the release
+   opt-in** (R9.14 item 8; host-work-v1 §11.5, "The routine rotation of a
+   host's key").
 
-### R9.14 Delegated host work (items 1-7 and item 8's `host_enc_key_get` and `host_enc_key_new` built behind a debug-only hook; not advertised by release builds)
+### R9.14 Delegated host work (items 1-7 and item 8's `host_enc_key_get` and `host_enc_key_new`; a release opt-in, default off)
 
 The delegated host-work design ([../delegated-host-work.md](../delegated-host-work.md),
 agreed revision 6b, I.7) revises session-v1 so that Atem runs a delegated
 sender's task itself, under a host-local principal, while the sender is
 offline. Host-work's side (the task lifecycle, its states and details, the
-clocks) is [atem-host-work-v1.md](atem-host-work-v1.md) §11.6. **Nothing
-here is advertised in this version:** no release build lists
-`host.delegated`, `host.alerts` or `host.senders`. Items 1 to 7 are built
-(step 4 of the design's order of work, complete on 2026-11-14 with the
-lifecycle of host-work-v1 §11.6 that uses them) behind a debug-only hook,
+clocks) is [atem-host-work-v1.md](atem-host-work-v1.md) §11.6. **In this
+version it is a release opt-in, default off:** a host lists
+`host.delegated` and `host.senders` when its private `runtime.toml`
+says `[host_senders] enabled = true` (read at the runtime's start;
+host-work-v1 §11 names the three modes a start decides), and `host.alerts`
+only in a debug build with the hook below. Items 1 to 7 are built (step 4
+of the design's order of work, complete on 2026-11-14 with the lifecycle
+of host-work-v1 §11.6 that uses them) and run by an opted-in runtime; in
+debug builds also by one started with the hook
 `ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]`, which a debug
 build's runtime reads once, from its own environment, when it starts (no
-client passes `ATEM_TEST_*` to a runtime it starts); only such a runtime
-lists `host.delegated` (and `host.alerts`) in its `welcome`. Release builds
-compile the hook out, so without it no `host-work` principal exists and no
-receipt carries `task_id` or `sender`. Item 8 is refused by every release
-build (below). The same hook takes `host.senders` (only with
-`host.delegated`): a debug build then lists it with hosting on and answers
+client passes `ATEM_TEST_*` to a runtime it starts). Only such a runtime
+lists `host.delegated` (and, with the hook, `host.alerts`) in its
+`welcome`. Release builds compile the hook out; a runtime that isn't opted
+in has no `host-work` principal and admits nothing delegated (one in
+§11's controls-only mode keeps only the control feeds' enforcement for
+services and lets delegated tasks admitted earlier finish or expire).
+Item 8 is refused by a host that doesn't list `host.senders` (below).
+`host.senders` comes with the opt-in (or the same hook, only with
+`host.delegated`): such a host lists it with hosting on and answers
 `host_enc_key_get` and `control_records` (host-work-v1 §11.1 "Carriage",
 as built). The shared core has the
 wire: the principal's name, the receipt fields and their reader, and the op
@@ -5613,7 +5634,7 @@ reconciled `host-work` prompt (item 6). `request_id_reused` (item 7).
 `busy`, detail `refusal list full`, which only a submitter of an id
 withdrawn while the refusal list was full hears (item 4). `busy`, details `host encryption key unavailable` and `device
 list not reconciled` (item 8). `unsupported_version`, detail `host.senders
-is not advertised` (item 8, while unadvertised).
+is not advertised` (item 8, on a host that doesn't list it).
 
 **Tests and fixtures.**
 - **The shapes:** `fixtures/r9-vectors-delegated-wire.json`, valid and

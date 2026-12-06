@@ -2288,8 +2288,10 @@ def check_delegated_wire(file, data, report, context):
     """Delegated host work's session-v1 shapes (R9.14): host_enc_key_get, its
     host_enc_key answer, host_enc_key_new and its pending answer (the routine
     rotation, agreed with Astation 2026-11-23, #120 comment 7089435308), and
-    receipts with and without provenance; and the r9 welcome's optional
-    verifier (R9.2, R9.8; Atem's proposal). Each case's verdict is recomputed
+    receipts with and without provenance; host_senders_status and its result
+    (host-work-v1 §11.5 "Host sender status", the request's 512-byte bound
+    as received); and the r9 welcome's optional verifier (R9.2, R9.8; Atem's
+    proposal). Each case's verdict is recomputed
     here from the rules as R9.14, R9.8 and R9.2 write them, the valid
     answers' enc_sig is verified with host-a's host_key of log L over the
     enc() input built here, every exchange of host_enc_key_new gets the one
@@ -2383,6 +2385,28 @@ def check_delegated_wire(file, data, report, context):
     def nat(v):
         return isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 2**53
 
+    def one(v):
+        return isinstance(v, int) and not isinstance(v, bool) and v == 1
+
+    def status_request_ok(case):
+        # host-work-v1 §11.5 "Host sender status": strict JSON of at most
+        # 512 bytes as received, exactly v (1), op and a lowercase UUID v4 id.
+        text = case["raw"] if "raw" in case else json.dumps(case["message"], separators=(",", ":"))
+        if len(text.encode()) > 512:
+            return False
+        data_ = session_data(whole(case), ["v", "op", "id"])
+        return data_ is not None and one(data_["v"]) and data_["op"] == "host_senders_status" and uuid4(data_["id"])
+
+    def status_result_ok(case):
+        # Its answer: exactly v (1), op, id and re (lowercase UUID v4s) and
+        # state, one of three words.
+        data_ = session_data(whole(case), ["v", "op", "id", "re", "state"])
+        return (
+            data_ is not None and one(data_["v"]) and data_["op"] == "host_senders_status_result"
+            and uuid4(data_["id"]) and uuid4(data_["re"])
+            and data_["state"] in ("disabled", "paused", "enabled")
+        )
+
     def welcome_ok(case):
         # R9.8's welcome as a client reads it: its fields (unknown ones
         # ignored), and `verifier` either absent or exactly as R9.2 says.
@@ -2431,12 +2455,20 @@ def check_delegated_wire(file, data, report, context):
         ("host_enc_key_pending", pending_ok, "R9.14's"),
         ("receipt", receipt_ok, "R9.14's"),
         ("welcome", welcome_ok, "R9.8's and R9.2's"),
+        ("host_senders_status", status_request_ok, "host-work-v1 §11.5's"),
+        ("host_senders_status_result", status_result_ok, "host-work-v1 §11.5's"),
     ):
         with report.case(file, section) as case:
             cases = data[section]
             case.check(any(c["valid"] for c in cases) and any(not c["valid"] for c in cases), "valid and refused cases")
             for c in cases:
                 case.equal(rule(c), c["valid"], f"{c['name']}: {'valid' if c['valid'] else 'refused'} by {rules} rules")
+
+    with report.case(file, "host_senders_status coverage") as case:
+        bound = sorted(len(c["raw"].encode()) for c in data["host_senders_status"] if c["name"].endswith("_512_bytes"))
+        case.equal(bound, [512, 513], "a request at the bound and one byte over it")
+        states = {c["message"]["data"]["state"] for c in data["host_senders_status_result"] if c["valid"]}
+        case.equal(states, {"disabled", "paused", "enabled"}, "each state read")
 
     keys = context["keys"]
     mlog = context["membership_log"]

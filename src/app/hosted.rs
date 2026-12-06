@@ -20,9 +20,9 @@ pub const INBOX_LIMIT: usize = 1024;
 /// identity).
 pub const RELAY_MESSAGE_BYTES: usize = 256 * 1024;
 /// The bound of the relay message `text` (bytes): [`RELAY_MESSAGE_BYTES`],
-/// or, with the debug hook's `host.senders` on, 512 KiB for a mailbox
-/// message (host-work-v1 §11.5 rule 9), told by its top-level `type` and
-/// `op` (a scan that builds no tree). With the hook off, as on main.
+/// or, with `host.senders` on (the opt-in, or the debug hook), 512 KiB for
+/// a mailbox message (host-work-v1 §11.5 rule 9), told by its top-level
+/// `type` and `op` (a scan that builds no tree). With it off, as on main.
 pub fn relay_bound_with(text: &str, senders: bool) -> usize {
     use atem_client::host_mail::mailbox::{MAX_MAILBOX_MESSAGE_BYTES, is_mailbox_op};
     if senders && crate::session_protocol::r9::peek::relay_op(text, is_mailbox_op) {
@@ -157,7 +157,7 @@ impl App {
     }
 
     /// A `host_challenge` or a verdict the Station sent through Astation's
-    /// local link (`host.delegated` on; design I.5.8, "Which host is
+    /// local link (the control feeds on; design I.5.8, "Which host is
     /// calling"): answered or checked by the link's route, in order with
     /// Astation's messages, only while Astation has authenticated the link
     /// (otherwise ignored, with the route's runtime.log line). A verdict is
@@ -331,7 +331,7 @@ impl App {
     }
 
     /// host-work-v1 §11.4 "An identity change" (Astation's item 15 on
-    /// #120; the broker asks with `host.delegated` on, and in every build
+    /// #120; the broker asks with the control feeds on, and in every build
     /// when a relay link's route found another route identity at a fresh
     /// challenge, §R9.7b: `identity_reconnect`): the host's identity moved
     /// while its link was up, or while Astation authenticated it again (the

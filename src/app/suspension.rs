@@ -13,7 +13,7 @@
 //!   goes after the connect loop's usual 30 s, never at once.
 //! - **On an open relay or routed link** (the notice,
 //!   `AstationMessage::ServiceSuspended`): the text is recorded with the
-//!   link it came on (with `host.delegated`, the broker's Station link
+//!   link it came on (with the control feeds on, the broker's Station link
 //!   takes it at the start of its next pass, before it reads the link
 //!   again, even when the Station closed the socket right after: it
 //!   retires every live call on the socket and closes its gates,
@@ -29,11 +29,11 @@
 //! `atem status` shows the text on its `Relay:` line (`not connected
 //! (service suspended: <text>; retrying)`; the text as sent when it begins
 //! `service suspended:`, else prefixed, [`shown`]), and with
-//! `host.delegated` on its `Control feeds:` line too. The text clears at
+//! the control feeds on its `Control feeds:` line too. The text clears at
 //! the next `host_route_ok` or Astation authentication on a relay link; one
 //! read on the local link also when that link ends or its route proof is
-//! accepted; with `host.delegated`, any once the Station serves the host
-//! again (its feed gate open, on whatever link). With the hook off, a
+//! accepted; with the control feeds on, any once the Station serves the host
+//! again (its feed gate open, on whatever link). With them off, a
 //! relay's text while Astation's local link is up is shown as the relay's
 //! last answer ([`Suspension::status_text`]). runtime.log gets one line per
 //! text an hour, at most four an hour in all.
@@ -251,7 +251,7 @@ impl App {
     }
 
     /// The Station refused the local link's route proof with
-    /// `service_suspended` (`host.delegated` only: the link's route answers
+    /// `service_suspended` (the control feeds on only: the link's route answers
     /// a challenge only then): recorded; the link stays.
     pub(super) fn local_route_suspended(&mut self, text: String) {
         let socket = self.astation_client.socket_id();

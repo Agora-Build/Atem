@@ -62,9 +62,11 @@ pub enum MenuAction {
 
 /// Whether the runtime's local link answers the Station's challenge that
 /// Astation's proxy forwards ([`App::local_route_proof`], design I.5.8):
-/// only when this runtime uses delegated host work.
+/// only when this runtime reads its Station's control feed
+/// (`HostFeatures::controls`: opted in, or opted out with a control state
+/// kept), so the Station associates the link's calls.
 pub fn local_route_proof_for(features: crate::runtime::test_hooks::HostFeatures) -> bool {
-    features.delegated
+    features.controls
 }
 
 pub struct App {
@@ -105,8 +107,12 @@ pub struct App {
     pub host_route: crate::session_protocol::r9::route::RouteHandle,
     /// Host-work feature settings from runtime startup, shared with the broker.
     pub host_features: crate::runtime::test_hooks::HostFeatures,
-    /// Inside `atem runtime` with `host.delegated` on (see
-    /// [`local_route_proof_for`]): the local link (Astation's `:8080`) answers
+    /// The mode runtime startup decided them by, and why (`atem status`'s
+    /// `Host senders:` line keeps the start's reason).
+    pub host_mode: Option<crate::runtime::host_work::HostMode>,
+    /// Inside `atem runtime` with the control feeds on (see
+    /// [`local_route_proof_for`]: opted in, or controls only): the local
+    /// link (Astation's `:8080`) answers
     /// the Station's `host_challenge` that Astation's proxy forwards, from
     /// `host_route` (§R9.7b; the delegated host-work design I.5.8, "Which
     /// host is calling"). Off, a local link ignores it, as before.
@@ -117,11 +123,11 @@ pub struct App {
     /// Astation operation runs (`hosted::App::route_reconnect_due`): when
     /// that happened.
     pub route_reconnect: Option<Instant>,
-    /// With `host.delegated` on, the host's identity changed while its link
-    /// was up (a re-verify on the live link, a new trust generation,
-    /// account or genesis), or, in every build, the relay link's route
-    /// found another route identity at a fresh challenge (§R9.7b): that
-    /// link's socket is reconnected once, so the next one is
+    /// With the control feeds on (opted in, or controls only), the host's
+    /// identity changed while its link was up (a re-verify on the live link,
+    /// a new trust generation, account or genesis), or, in every build, the
+    /// relay link's route found another route identity at a fresh challenge
+    /// (§R9.7b): that link's socket is reconnected once, so the next one is
     /// authenticated, and proves its route, under the new identity
     /// (host-work-v1 §11.4, "An identity change";
     /// `hosted::App::identity_reconnect_due`): when that happened, and the
@@ -212,6 +218,7 @@ impl App {
             hosted: None,
             host_route: crate::session_protocol::r9::route::new_handle(),
             host_features: Default::default(),
+            host_mode: None,
             local_route_proof: false,
             route_reconnect: None,
             identity_reconnect: None,
@@ -548,7 +555,7 @@ impl App {
             let room = record.map(|record| record.astation_id);
 
             // Local first: the pairing's saved session, else the loopback
-            // bootstrap proof (never pairing). With `host.delegated` on it
+            // bootstrap proof (never pairing). With the control feeds on it
             // answers the Station's challenge that Astation's proxy forwards
             // (§R9.7b; design I.5.8), with the relay link's inputs.
             if local_allowed {
@@ -1144,7 +1151,7 @@ mod tests {
         assert_eq!(app.selected_index, 6); // clamped to last valid index
     }
 
-    /// Design I.5.8 (`host.delegated` on: `local_route_proof`): the
+    /// Design I.5.8 (the control feeds on: `local_route_proof`): the
     /// runtime's connect gives its local link (Astation's `:8080`) the
     /// relay link's route inputs, the relay room (the pairing's Astation id)
     /// and this host's `atem_id`, and once Astation authenticated the link

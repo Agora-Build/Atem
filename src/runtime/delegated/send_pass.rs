@@ -1,7 +1,7 @@
 //! The sending host's side of host senders in the bridge (the delegated
-//! host-work design II.4.4, II.6; host-work-v1 §11.5), with the
-//! debug-only hook's `host.senders` on (with it off, `atem message send`
-//! is exactly stage 1's): a send's plan of other hosts
+//! host-work design II.4.4, II.6; host-work-v1 §11.5), with `host.senders`
+//! on (the `[host_senders]` opt-in, or the debug-only hook; with it off,
+//! `atem message send` is exactly stage 1's): a send's plan of other hosts
 //! ([`super::send_plan`]), its delivery rows reserved with a send whose
 //! context publishes, and its envelopes sealed and enqueued in the
 //! transaction that accepts the message ([`super::remote_send`]).
@@ -44,7 +44,8 @@ pub(crate) const OUTBOX_UNAVAILABLE: &str =
 pub(crate) const SENDERS_OFF: &str = "host senders are off on this host";
 
 impl HostBridge {
-    /// The hook's `host.senders` (with `host.delegated`).
+    /// The runtime's `host.senders` (the opt-in, or the hook's with
+    /// `host.delegated`).
     pub(crate) fn senders_on(&self) -> bool {
         self.features.delegated && self.features.senders
     }

@@ -1,7 +1,7 @@
 //! The owner's own commands on the host, in the bridge (host-work-v1 §11.6
 //! "On the host"; design I.4.6; step 4's open question 2): `atem task list
 //! --unknown` and `atem task resolve`, and `atem status`'s `Delegated:`
-//! line.
+//! and `Host senders:` lines.
 //!
 //! - **The unresolved outcomes** are the host's unresolved alerts
 //!   ([`Store::unresolved`]): one per delegated task of unknown outcome
@@ -81,6 +81,104 @@ impl HostBridge {
         let delegated =
             self.features.delegated || unresolved > 0 || store.has_delegated().unwrap_or(false);
         delegated.then_some(DelegatedStatus { unresolved })
+    }
+
+    /// The mode the runtime's start decided its features by
+    /// (`host_work::startup_features`), with its reason: what the
+    /// `Host senders:` line names for a store that can't be read.
+    pub fn set_start_mode(&mut self, mode: Option<crate::runtime::host_work::HostMode>) {
+        self.start_mode = mode;
+    }
+
+    /// The `Host senders:` line's text (`atem status`; host-work-v1 §11):
+    /// only on a host that runs the control feeds without having opted in
+    /// (`HostMode::ControlsOnly`), what it keeps now and what ends it.
+    /// Read live: the services the committed standings show revoked
+    /// (those the open device list removed, nothing owed for their records,
+    /// apart) or held (once the control state loaded), what isn't settled
+    /// (never read in full, a service's record waiting to apply, a control
+    /// state that doesn't read) and the delegated tasks still open. A store that
+    /// can't be opened, or whose control state can't be read, says so with
+    /// the start's reason when the start couldn't read it either; one not
+    /// open yet says that.
+    pub fn host_senders_status(&self) -> Option<String> {
+        use crate::runtime::host_work::{HostMode, Kept};
+        if !self.features.controls || self.features.delegated {
+            return None;
+        }
+        let path = self
+            .dir
+            .parent()
+            .unwrap_or(&self.dir)
+            .join("host-work.sqlite");
+        let start_error = match &self.start_mode {
+            Some(HostMode::ControlsOnly(Err(error))) => Some(error.as_str()),
+            _ => None,
+        };
+        let store = match (&self.work.store, &self.work.kept) {
+            (_, Some(KeptControls::Unreadable)) => {
+                let why = start_error.unwrap_or("the runtime can't open it");
+                let mode = HostMode::ControlsOnly(Err(why.to_owned()));
+                return Some(mode.senders_line(false, &path));
+            }
+            (None, _) => {
+                return Some(format!(
+                    "disabled; kept: control-feed enforcement; {} isn't open yet{}",
+                    path.display(),
+                    start_error
+                        .map(|error| format!(" (it couldn't be read at the start: {error})"))
+                        .unwrap_or_default()
+                ));
+            }
+            (Some(store), _) => store,
+        };
+        let mut kept = Kept {
+            controls: self.keeps_controls(),
+            tasks: store.open_delegated().unwrap_or(0),
+            ..Kept::default()
+        };
+        match &self.work.feeds {
+            Feeds::Loaded(feeds) => {
+                kept.unread = feeds.never_read();
+                kept.pending = feeds.services_pending();
+                // A revoked service the open device list removed (the
+                // removal: agreed with Astation, #120 7450924202) keeps the
+                // mode while an acknowledgment is owed for its records
+                // (Atem's own condition, stricter than that answer), and
+                // no longer once nothing is: each counted apart.
+                let removed = |principal: &str| {
+                    use atem_client::membership::{MemberKind, MemberStatus};
+                    let (Some(list), Some(id)) =
+                        (self.open_list(), principal.strip_prefix("service:"))
+                    else {
+                        return false;
+                    };
+                    list.member(id).is_some_and(|m| {
+                        m.status == MemberStatus::Removed
+                            && matches!(m.member.kind, MemberKind::Service { .. })
+                    })
+                };
+                for (principal, standing) in self.start_view().standings.iter() {
+                    if !principal.starts_with("service:") {
+                        continue;
+                    }
+                    if standing.revoked.is_some() {
+                        if !removed(principal) {
+                            kept.revoked += 1;
+                        } else if store.acks_owed(principal).unwrap_or(true) {
+                            kept.owing += 1;
+                        } else {
+                            kept.removed += 1;
+                        }
+                    } else if standing.held {
+                        kept.held += 1;
+                    }
+                }
+            }
+            Feeds::Damaged => kept.damaged = true,
+            Feeds::Unloaded => kept.unread = kept.controls,
+        }
+        Some(HostMode::ControlsOnly(Ok(kept)).senders_line(false, &path))
     }
 
     /// `atem task list --unknown`: the unresolved outcomes, in the host's

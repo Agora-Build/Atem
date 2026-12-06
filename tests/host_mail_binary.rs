@@ -2069,14 +2069,14 @@ fn mailbox_tables(rig: &Rig) -> i64 {
         .unwrap()
 }
 
-/// Hook off = main (and every release build, which runs this with the
-/// hook's variable set: compiled out): the host announces nothing after its
-/// proof, a `heads` naming its mailbox anyway (a Station that sends it to
-/// every host) is read and dropped as main drops it, and nothing of the
-/// mailbox happens: no Station call, no mailbox table in the host-work
-/// store, no host encryption key. Observed through the transport and the
-/// files only (no debug state dump): a `push_ack` sent after the `heads`
-/// was read (its runtime.log line), so they were too.
+/// Hook off and not opted in = main (every build runs this; nothing sets the
+/// hook's variable): the host announces nothing after its proof, a `heads`
+/// naming its mailbox anyway (a Station that sends it to every host) is read
+/// and dropped as main drops it, and nothing of the mailbox happens: no
+/// Station call, no mailbox table in the host-work store, no host encryption
+/// key. Observed through the transport and the files only (no debug state
+/// dump): a `push_ack` sent after the `heads` was read (its runtime.log
+/// line), so they were too.
 #[test]
 fn with_the_hook_off_the_host_reads_no_mailbox() {
     let rig = Rig::start(Via::Relay, Hook::Off);

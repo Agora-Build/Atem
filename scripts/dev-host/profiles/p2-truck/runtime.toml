@@ -36,9 +36,10 @@ env_file = "@ROOT@/p2-truck.env"
 #
 # Host-sender principals (a route only): `project:<name>` accepts every host the signed
 # project lists, when this host is in it too; `host:<host_id>` accepts that host only (a
-# host's host_id is its atem_id). Both load only on a debug build's runtime started with
-# host.senders in ATEM_TEST_HOST_FEATURES (env.sh sets it, for `runtime check` too): without
-# the hook, and in every release build, a file that names one doesn't load.
+# host's host_id is its atem_id). Both load in every build, opted in or not; the host admits
+# by them only while it runs host.senders (here the hook: env.sh sets host.senders in
+# ATEM_TEST_HOST_FEATURES, for `runtime check` too; on an ordinary host the
+# `[host_senders] enabled = true` opt-in, designs/agent-hosting.md section 2).
 #
 # This file holds the consent only. The ops come from the signed device list: the project
 # "atem-p2-dev" must list both hosts with `message`, `notify` and `prompt` (Astation signs

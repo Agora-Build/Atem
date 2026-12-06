@@ -1,8 +1,8 @@
 //! Host senders on the receiving host (the delegated host-work design
 //! II.2, II.3, II.7, II.8; host-work-v1 §11.5, §11.6): another Atem host of
 //! the account, `host:<host_id>`, sending work through the Station
-//! mailbox. Everything here is behind `host.senders` (the debug-only hook,
-//! only with `host.delegated`).
+//! mailbox. Everything here is behind `host.senders` (the `[host_senders]`
+//! opt-in, or the debug-only hook only with `host.delegated`).
 //!
 //! - **Who it is** ([`classify_host`], design I.1.3, II.2.1): a current host
 //!   of the device list (an `add_host`, no `remove_host` since), authorized
@@ -12,8 +12,9 @@
 //! - **Route consent** ([`Consent`], II.2.3): `runtime.toml`'s route
 //!   `principals` take `project:<name>` (every host the signed project
 //!   lists, when this host is in it too) and `host:<host_id>` (that host),
-//!   only with `host.senders` on (`host_work::Config::validate_for`): with
-//!   it off the file refuses them, as main does any unknown principal.
+//!   in every build, opted in or not (`host_work::Config::validate`: the
+//!   consent is kept while host senders are off; only a host that runs
+//!   `host.senders` admits by it).
 //! - **What it may do** ([`host_sender_permits`], II.2.3, I.4.3 conditions 2
 //!   and 3): both locks, the route's consent and a signed project's grant,
 //!   and its standing in the device list: a current host, authorized, and,
@@ -115,7 +116,7 @@ pub fn classify_host(principal: &str, list: &Membership, features: HostFeatures)
 
 /// What a host sender asks of this host, by the ops it needs of a project
 /// (design II.2.3; collaboration §5). The start check asks `Task`; a
-/// launch on message and a notice come with mailbox admission (planned).
+/// launch on message and a notice come with mailbox admission (`admit_pass.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub enum HostOp {

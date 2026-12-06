@@ -1281,6 +1281,104 @@ pub(crate) fn replace_step(step: &'static str) -> Result<()> {
     Ok(())
 }
 
+/// Whether an acknowledgment is still owed `principal`'s Station for its
+/// records in `db`, as the acknowledgments' book reads its rows
+/// ([`super::delegated::acks::AckBook::owed`], read only): a result kept
+/// only to go once per connection with no delivered mark (one is marked
+/// once a connection it went on ended with no refusal, or lasted ten
+/// minutes with none), one that goes once (until spent), a service's own
+/// revoke (until the book drops it, its window over), or a row that
+/// doesn't read (the removal: agreed with Astation, #120 7450924202; the
+/// acknowledgments: Atem's own condition, stricter than that answer).
+fn acks_owed(db: &Connection, principal: &str) -> Result<bool> {
+    super::delegated::acks::AckBook::owed(db, principal)
+}
+
+/// The pinned device list a start reads the stored control state against
+/// ([`Store::kept_at_start`]): its account and hex genesis hash, and the
+/// list as this host committed and durably applied it
+/// (`membership::passive_applied_list`), read only at the first revoked
+/// part that asks (review M9: a start with none verifies no list again).
+pub(super) struct Pinned {
+    pub account: String,
+    pub genesis: String,
+    /// Where the applied list is read from (`pairing`, the session
+    /// journal's directory); none: no list (tests).
+    source: Option<(crate::paths::PairingPaths, PathBuf)>,
+    applied: std::cell::OnceCell<Option<atem_client::membership::Membership>>,
+}
+
+impl Pinned {
+    /// The pinned list of `pairing` (`journal_dir`: the session journal's,
+    /// where `membership_applied` is); `None` when its pin doesn't read.
+    pub fn read(pairing: &crate::paths::PairingPaths, journal_dir: &Path) -> Option<Pinned> {
+        let (account, _, genesis) = crate::session_protocol::membership::peek_pin_genesis(pairing)?;
+        Some(Pinned {
+            account,
+            genesis,
+            source: Some((pairing.clone(), journal_dir.to_path_buf())),
+            applied: std::cell::OnceCell::new(),
+        })
+    }
+
+    /// Tests: the pin `account`/`genesis` with no applied list (nothing
+    /// removed).
+    #[cfg(test)]
+    pub fn without_list(account: &str, genesis: &str) -> Pinned {
+        Pinned {
+            account: account.into(),
+            genesis: genesis.into(),
+            source: None,
+            applied: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The applied list, read once: only when it is the pin's own account
+    /// and genesis.
+    fn applied(&self) -> Option<&atem_client::membership::Membership> {
+        self.applied
+            .get_or_init(|| {
+                let (pairing, journal_dir) = self.source.as_ref()?;
+                crate::session_protocol::membership::passive_applied_list(pairing, journal_dir)
+                    .filter(|m| {
+                        m.account_id() == self.account && m.genesis_hash().to_hex() == self.genesis
+                    })
+            })
+            .as_ref()
+    }
+
+    /// Whether `principal` (`service:<id>`) is a service the list removed:
+    /// a signed, effective `remove` the shared verifier keeps as a removed
+    /// member (ids are never reused). An expired grant, or a service
+    /// missing from the members in effect, is no removal.
+    pub fn removed(&self, principal: &str) -> bool {
+        use atem_client::membership::{MemberKind, MemberStatus};
+        let Some(device_id) = principal.strip_prefix("service:") else {
+            return false;
+        };
+        self.applied()
+            .and_then(|list| list.member(device_id))
+            .is_some_and(|m| {
+                m.status == MemberStatus::Removed
+                    && matches!(m.member.kind, MemberKind::Service { .. })
+            })
+    }
+}
+
+/// [`Store::open_delegated`] in `db`: a delegated task (one with an
+/// admission record) in a state that isn't settled; a record that doesn't
+/// read is none (it is settled unread at the first pass).
+fn open_delegated(db: &Connection) -> Result<usize> {
+    let n: i64 = db.query_row(
+        "SELECT count(*) FROM work WHERE state IN
+            ('queued','blocked','submitting','submitted','awaiting_result','outcome_unknown')
+        AND CASE WHEN json_valid(record) THEN json_extract(record,'$.delegated') END IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
 /// The store's file in the runtime's state directory.
 const STORE_FILE: &str = "host-work.sqlite";
 
@@ -1289,30 +1387,131 @@ const STORE_FILE: &str = "host-work.sqlite";
 const NEXT_STORE_FILE: &str = "host-work.sqlite.next";
 
 impl Store {
-    /// Keep enforcing previously loaded control feeds after opting out of
-    /// host messaging. An unreadable store is handled fail-closed at startup.
-    pub(super) fn keeps_control_state(state: &Path) -> Result<bool> {
-        // Paths on macOS can traverse the system's `/var` alias. Resolve
-        // the directory before checking the database file for symlinks.
-        let state = match state.canonicalize() {
-            Ok(state) => state,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+    /// The store in `state` as it is, for the read at a runtime's start
+    /// (`startup_features`): `None` without one (no directory or file;
+    /// nothing is made). Never through a symlink (the directory's own name,
+    /// as `worker::private_dir` checks it, and the file's), a private file
+    /// of this user only, and opened read-write without `CREATE`, so that a
+    /// hot rollback journal (a run killed mid-write) is rolled back as the
+    /// runtime's own open would, before anything is read: never read as a
+    /// store that can't be read.
+    fn open_existing(state: &Path) -> Result<Option<Connection>> {
+        let uid = unsafe { libc::getuid() };
+        let meta = match std::fs::symlink_metadata(state) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let path = state.join(STORE_FILE);
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+            bail!(
+                "{} is not this user's directory (a symlink is refused)",
+                state.display()
+            );
+        }
+        // Paths on macOS can traverse the system's `/var` alias: the
+        // directory is resolved before the file's own symlink check.
+        let path = state.canonicalize()?.join(STORE_FILE);
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
+        if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
             bail!("host work database is not private");
         }
         let db = Connection::open_with_flags(
             &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        super::delegated::feeds::FeedStore::kept_in_db(&db)
+        // A runtime check while the runtime writes waits for it.
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
+        Ok(Some(db))
+    }
+
+    /// What the store in `state` keeps of an earlier opt-in, read at a
+    /// runtime's start and by `atem runtime check` (`startup`): `None`
+    /// without a store. Its service parts are read as a load reads them,
+    /// against the pinned device list (`pin`; none pinned or none that
+    /// reads: the list each part names, and no removal taken from it). An
+    /// error is a store that exists and can't be read (the caller fails
+    /// closed for services only).
+    pub(super) fn kept_at_start(state: &Path, pin: Option<&Pinned>) -> Result<Option<Kept>> {
+        let Some(db) = Self::open_existing(state)? else {
+            return Ok(None);
+        };
+        let table = |name: &str| -> Result<bool> {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [name],
+                |r| r.get(0),
+            )?)
+        };
+        let rows = |name: &str, filter: &str| -> Result<bool> {
+            Ok(table(name)?
+                && db.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {name}{filter})"),
+                    [],
+                    |r| r.get(0),
+                )?)
+        };
+        let mut kept = Kept::default();
+        if super::delegated::feeds::FeedStore::kept_in_db(&db)? {
+            kept.controls = true;
+            // Never read in full, or a reset read from 0 under way.
+            kept.unread = rows("control_unread", "")? || rows("control_resets", "")?;
+            // A service's record waiting to apply (a host principal's waits
+            // for host senders' effects, which an opted-out host never
+            // applies: it keeps nothing).
+            kept.pending = rows("control_pending", " WHERE substr(principal,1,8)='service:'")?;
+            let mut st = db.prepare(
+                "SELECT principal, part FROM control_principals WHERE substr(principal,1,8)='service:'",
+            )?;
+            let parts =
+                st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let list = pin.map(|p| (p.account.as_str(), p.genesis.as_str()));
+            for part in parts {
+                let (principal, part) = part?;
+                // A part a load would refuse may hold anything (fail closed).
+                match super::delegated::feeds::stored_standing(&principal, &part, list) {
+                    Some(standing) if standing.revoked.is_some() => {
+                        // A revoke keeps the mode until the list removed the
+                        // service and nothing is owed for its records (the
+                        // removal: agreed with Astation, #120 7450924202; the
+                        // acknowledgments: Atem's own condition, stricter
+                        // than that answer); its part, results and receipts
+                        // are kept as they are. One held, then revoked,
+                        // counts here: the removal ends its hold too.
+                        let removed = pin.is_some_and(|p| p.removed(&principal));
+                        match (removed, removed && acks_owed(&db, &principal)?) {
+                            (true, false) => kept.removed += 1,
+                            (true, true) => kept.owing += 1,
+                            (false, _) => kept.revoked += 1,
+                        }
+                    }
+                    Some(standing) if standing.held => kept.held += 1,
+                    Some(_) => {}
+                    None => kept.damaged = true,
+                }
+            }
+        }
+        if table("work")? {
+            kept.tasks = open_delegated(&db)?;
+        }
+        Ok(Some(kept))
+    }
+
+    /// Whether an acknowledgment is still owed for `principal`'s records
+    /// ([`acks_owed`]).
+    pub fn acks_owed(&self, principal: &str) -> Result<bool> {
+        acks_owed(&self.db, principal)
+    }
+
+    /// The delegated tasks not settled (waiting, running, awaiting their
+    /// result, or of unknown outcome, which only the owner resolves).
+    pub fn open_delegated(&self) -> Result<usize> {
+        open_delegated(&self.db)
     }
 
     pub fn open(state: &Path) -> Result<Self> {
@@ -2500,18 +2699,333 @@ impl Store {
     }
 }
 
+/// A crash image of a store in `state` (a run killed mid-write): its
+/// database and hot rollback journal as they were inside a write
+/// transaction that spilled to the database file, copied while the
+/// transaction is open. Its tables are a fresh store's, `filler` too.
+#[cfg(test)]
+pub(in crate::runtime) fn hot_journal_store(state: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let live = tempfile::tempdir().unwrap();
+    drop(Store::open(live.path()).unwrap());
+    let file = live.path().join(STORE_FILE);
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch("CREATE TABLE filler (x BLOB); PRAGMA cache_size = 2;")
+        .unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for _ in 0..64 {
+        db.execute("INSERT INTO filler(x) VALUES(zeroblob(4096))", [])
+            .unwrap();
+    }
+    super::worker::private_dir(state).unwrap();
+    for name in [STORE_FILE, "host-work.sqlite-journal"] {
+        std::fs::copy(live.path().join(name), state.join(name)).unwrap();
+        std::fs::set_permissions(state.join(name), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    db.execute_batch("ROLLBACK").unwrap();
+}
+
 pub const EXAMPLE: &str = include_str!("../../configs/runtime.example.toml");
 
-/// Read once at runtime startup, for both the broker and its links.
-pub(super) fn startup_features(dir: &Path) -> HostFeatures {
-    let configured = Config::load(dir).is_ok_and(|config| config.host_senders.enabled);
-    let mut features = super::test_hooks::host_features();
-    features.senders |= configured;
-    // A previous run may have enforced service holds or revocations from
-    // the Station feed. Keep that enforcement when disabling the mailbox.
-    features.delegated |= features.senders
-        || Store::keeps_control_state(&super::state_dir(dir)).unwrap_or(true);
-    features
+/// Read once at runtime startup, for both the broker and its links; its
+/// `runtime.log` line names the result and why ([`startup_line`]).
+pub(super) fn startup_features(dir: &Path) -> (HostFeatures, HostMode) {
+    let (features, mode, line) = startup_logged(dir);
+    eprintln!("atem runtime: {line}");
+    (features, mode)
+}
+
+/// [`startup`], and its `runtime.log` line ([`startup_line`]).
+fn startup_logged(dir: &Path) -> (HostFeatures, HostMode, String) {
+    let (features, mode, unloaded) = startup_read(dir);
+    let line = startup_line(&mode, unloaded.as_deref());
+    (features, mode, line)
+}
+
+/// The start's `runtime.log` line: the mode and why
+/// ([`HostMode::log_line`]), and, when `runtime.toml` didn't load
+/// (`unloaded`, why), that its `[host_senders]` opt-in wasn't read: it
+/// counts as off for this whole run, even once the file is fixed (the
+/// opt-in is read only at a start).
+fn startup_line(mode: &HostMode, unloaded: Option<&str>) -> String {
+    let mut line = mode.log_line();
+    if let Some(error) = unloaded {
+        line.push_str(&format!(
+            "; runtime.toml doesn't load ({error}), so its [host_senders] opt-in wasn't read and counts as off for this whole run, even once the file is fixed; fix it, run `atem runtime check`, then `atem runtime restart`"
+        ));
+    }
+    line
+}
+
+/// What a host-work store keeps of an earlier opt-in (or of debug-hook
+/// runs), as read at a runtime's start ([`Store::kept_at_start`]), or as a
+/// running host has it (`HostBridge::host_senders_status`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Kept {
+    /// The store has control tables (a control state).
+    pub controls: bool,
+    /// Services its committed standings show revoked and the pinned device
+    /// list, as this host durably applied it, hasn't removed: they keep
+    /// the mode.
+    pub revoked: usize,
+    /// Services revoked and removed, an acknowledgment still owed for their
+    /// records: they keep the mode until it is delivered.
+    pub owing: usize,
+    /// Services revoked and since removed from the pinned device list as
+    /// this host durably applied it, nothing owed for their records: they
+    /// no longer keep the mode (the removal: agreed with Astation, #120
+    /// 7450924202; the acknowledgments: Atem's own condition, stricter
+    /// than that answer). Their revoke stays as it is, enforced by any run
+    /// that reads it.
+    pub removed: usize,
+    /// Services held and not revoked.
+    pub held: usize,
+    /// Its control state was never read in full, or a reset's read from 0
+    /// is under way: what it holds in force isn't known yet.
+    pub unread: bool,
+    /// A service's record is waiting to apply (pending).
+    pub pending: bool,
+    /// A stored service part the load's strict reader refuses: it may hold
+    /// anything.
+    pub damaged: bool,
+    /// Delegated tasks not settled ([`Store::open_delegated`]).
+    pub tasks: usize,
+}
+
+impl Kept {
+    /// Something an opted-out host keeps enforcing or finishing: a service
+    /// revoked or held, a control state not settled (unread, a service's
+    /// record pending, a part that doesn't read), a delegated task open.
+    pub fn any(&self) -> bool {
+        self.revoked > 0
+            || self.owing > 0
+            || self.held > 0
+            || self.unread
+            || self.pending
+            || self.damaged
+            || self.tasks > 0
+    }
+}
+
+/// What a runtime runs of delegated host work (host-work-v1 §11), decided
+/// once at its start ([`startup`]) and not again until the next start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostMode {
+    /// Opted in (`[host_senders] enabled = true`, or the debug hook's
+    /// `host.delegated`, named by `by`): `host.delegated` in the welcome,
+    /// new tasks of native members and covered services delegated, the
+    /// control feeds read and enforced.
+    On { by: &'static str },
+    /// Not opted in, with something kept from an earlier opt-in
+    /// ([`Kept::any`]), or a store that can't be read at the start (`Err`,
+    /// why): only the control feeds' enforcement for services (the
+    /// Station's feed read, services refused while unchecked, revoked or
+    /// held); delegated tasks already admitted finish or expire under
+    /// their rules; no `host.delegated`, new tasks v1, and no store
+    /// without a control state made into one with.
+    ControlsOnly(std::result::Result<Kept, String>),
+    /// Not opted in and nothing kept: host work v1, no Station control
+    /// call (as without delegated host work).
+    Off,
+}
+
+impl HostMode {
+    /// The features the mode runs, the debug hook's `host.alerts` with
+    /// `host.delegated`.
+    fn features(&self, configured: bool, hook: HostFeatures) -> HostFeatures {
+        match self {
+            HostMode::On { .. } => HostFeatures {
+                delegated: true,
+                alerts: hook.alerts,
+                senders: configured || hook.senders,
+                controls: true,
+            },
+            HostMode::ControlsOnly(_) => HostFeatures {
+                controls: true,
+                ..HostFeatures::default()
+            },
+            HostMode::Off => HostFeatures::default(),
+        }
+    }
+
+    /// What is kept, for `runtime.log`, `atem status` and `atem runtime
+    /// check`: `control-feed enforcement for N revoked/held services, M
+    /// delegated tasks finishing`, with what isn't settled, and the revoked
+    /// services removed from the device list that no longer count.
+    fn kept(kept: &Kept) -> String {
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let services = kept.revoked + kept.owing + kept.held;
+        let owing = format!("{} removed, acknowledgments still owed", kept.owing);
+        let removed = format!(
+            "{} more revoked, removed from the device list, no longer keep{} it",
+            kept.removed,
+            if kept.removed == 1 { "s" } else { "" }
+        );
+        let notes: Vec<&str> = [
+            (
+                kept.unread,
+                "its stored control state still to be read in full",
+            ),
+            (kept.pending, "records waiting to apply"),
+            (kept.damaged, "a stored part that doesn't read"),
+            (kept.owing > 0, owing.as_str()),
+            (kept.removed > 0, removed.as_str()),
+        ]
+        .into_iter()
+        .filter_map(|(on, note)| on.then_some(note))
+        .collect();
+        format!(
+            "control-feed enforcement for {services} revoked/held service{}{}, {} delegated task{} finishing",
+            plural(services),
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", notes.join("; "))
+            },
+            kept.tasks,
+            plural(kept.tasks)
+        )
+    }
+
+    /// What ends what `kept` keeps, each as it applies.
+    fn ends(kept: &Kept) -> Vec<&'static str> {
+        [
+            (
+                kept.revoked > 0,
+                "each revoked service removed from the device list by a manager (the removal: agreed with Astation, #120 7450924202)",
+            ),
+            (
+                kept.revoked + kept.owing > 0,
+                "the acknowledgments for its records delivered: each result kept to go once per connection sent on a connection that ended, or lasted 10 minutes, with no refusal, every other result dropped by the book (a result that goes once, when spent, and a service's own revoke, when its window is over) (the acknowledgments: Atem's own condition, stricter than that answer)",
+            ),
+            (kept.held > 0, "each hold released"),
+            (
+                kept.unread || kept.pending,
+                "the stored control state read in full and its records applied",
+            ),
+            (
+                kept.damaged,
+                "the damaged control state restored from a backup",
+            ),
+            (
+                kept.tasks > 0,
+                "the delegated tasks finished, expired or resolved (`atem task list --unknown`, `atem task resolve`)",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(on, end)| on.then_some(end))
+        .collect()
+    }
+
+    /// The `runtime.log` line at the start: the mode and why.
+    pub fn log_line(&self) -> String {
+        match self {
+            HostMode::On { by } => format!("delegated host work: on (opted in: {by})"),
+            HostMode::ControlsOnly(Ok(kept)) => format!(
+                "delegated host work: controls only (not opted in; kept from an earlier opt-in: {})",
+                Self::kept(kept)
+            ),
+            HostMode::ControlsOnly(Err(error)) => format!(
+                "delegated host work: controls only (not opted in; the host-work store can't be read at the start ({error}): for this run the Station link (its messages and device-list fetch), the proxied route proof on Astation's local link and the delegated clock run; services are refused (busy) while the runtime's own open can't read the store, and follow what it finds once it can; nothing delegated is admitted or advertised)"
+            ),
+            HostMode::Off => {
+                "delegated host work: off (not opted in; nothing kept from an earlier opt-in)"
+                    .into()
+            }
+        }
+    }
+
+    /// `Host senders:` for `atem status` and `atem runtime check` (with
+    /// `senders`: `host.senders` on): what is kept and what ends it (moving
+    /// the store aside is no way out: it discards evidence; Astation, #120
+    /// 7450924202). A store that can't be read (`store`: its path) says
+    /// why when `Err` holds a reason, and how to recover it.
+    pub fn senders_line(&self, senders: bool, store: &Path) -> String {
+        match self {
+            HostMode::On { .. } if senders => "enabled".into(),
+            HostMode::On { by } => format!("disabled; delegated host work on ({by})"),
+            HostMode::ControlsOnly(Ok(kept)) => {
+                let ends = Self::ends(kept);
+                format!(
+                    "disabled; kept: {}{}; host work v1 from the first start that keeps nothing",
+                    Self::kept(kept),
+                    if ends.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", until {}", ends.join("; "))
+                    }
+                )
+            }
+            HostMode::ControlsOnly(Err(error)) => format!(
+                "disabled; kept: control-feed enforcement, services refused (busy) while {} can't be read{}; restore it from a backup, then run `atem runtime restart` (moving it aside loses its records and the evidence they hold)",
+                store.display(),
+                if error.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({error})")
+                }
+            ),
+            HostMode::Off => "disabled".into(),
+        }
+    }
+}
+
+/// What this runtime runs of delegated host work (`startup_features`), from
+/// `runtime.toml`'s opt-in, the debug hook and the host-work store in
+/// `<dir>/runtime`, read once (a hot journal rolled back first):
+///
+/// - opted in: [`HostMode::On`];
+/// - not opted in, and the store keeps something ([`Kept::any`]: a service
+///   revoked or held in the committed standings, a control state not
+///   settled, a delegated task open): [`HostMode::ControlsOnly`];
+/// - a store that exists and can't be read: [`HostMode::ControlsOnly`] with
+///   why. Services are refused (`busy`) while the runtime's own open can't
+///   read the store (a revoked service is never revived by damage), and
+///   follow what that open finds once it can; for the run, the Station link
+///   (its messages and device-list fetch), the proxied route proof on
+///   Astation's local link and the delegated clock run; nothing delegated
+///   is admitted or advertised, and no control table is made;
+/// - otherwise [`HostMode::Off`]: host work v1, no Station control call.
+///
+/// Decided at the start only: what a run keeps meanwhile (a release, the
+/// last delegated task settled) counts at the next start.
+pub(in crate::runtime) fn startup(dir: &Path) -> (HostFeatures, HostMode) {
+    let (features, mode, _) = startup_read(dir);
+    (features, mode)
+}
+
+/// [`startup`], and why `runtime.toml` didn't load, if it didn't (its
+/// opt-in then reads as off).
+fn startup_read(dir: &Path) -> (HostFeatures, HostMode, Option<String>) {
+    let (configured, unloaded) = match Config::load(dir) {
+        Ok(config) => (config.host_senders.enabled, None),
+        Err(error) => (false, Some(format!("{error:#}"))),
+    };
+    let hook = super::test_hooks::host_features();
+    let mode = if configured {
+        HostMode::On {
+            by: "runtime.toml [host_senders] enabled = true",
+        }
+    } else if hook.delegated {
+        HostMode::On {
+            by: "the debug hook ATEM_TEST_HOST_FEATURES",
+        }
+    } else {
+        // Parts are read against the pinned device list, as a load reads
+        // them (one of another list is damage); a revoke's removal only
+        // from the list as committed and durably applied.
+        let state = super::state_dir(dir);
+        let pin = Pinned::read(
+            &crate::paths::ProfilePaths::in_dir(dir).pairing,
+            &state.join("journal"),
+        );
+        match Store::kept_at_start(&state, pin.as_ref()) {
+            Ok(Some(kept)) if kept.any() => HostMode::ControlsOnly(Ok(kept)),
+            Ok(_) => HostMode::Off,
+            Err(error) => HostMode::ControlsOnly(Err(format!("{error:#}"))),
+        }
+    };
+    (mode.features(configured, hook), mode, unloaded)
 }
 
 /// Create the disabled configuration once, without replacing existing approvals.
@@ -2541,6 +3055,20 @@ pub fn ensure_config(dir: &Path) -> Result<bool> {
     }
     Config::load(dir)?;
     Ok(created)
+}
+
+/// `atem runtime check`'s `Host senders after runtime restart:` text: what
+/// a start would decide ([`startup`], [`HostMode::senders_line`]), and
+/// `paused` where it would run host senders with agent hosting disabled in
+/// `config` (as the running host's `host_senders_status` would answer).
+fn senders_after_restart(dir: &Path, config: &Config) -> String {
+    let (features, mode) = startup(dir);
+    match (&mode, features.senders, config.enabled) {
+        (HostMode::On { .. }, true, false) => {
+            "paused (opted in, but agent hosting is disabled: set `enabled = true` for the host to offer host senders)".into()
+        }
+        _ => mode.senders_line(features.senders, &super::state_dir(dir).join(STORE_FILE)),
+    }
 }
 
 /// What `atem runtime check` checks, as this build reads it: the file, then
@@ -2618,11 +3146,7 @@ pub fn check(dir: &Path) -> Result<()> {
     let config = validate(dir)?;
     println!(
         "Host senders after runtime restart: {}",
-        if config.host_senders.enabled || super::test_hooks::host_features().senders {
-            "enabled"
-        } else {
-            "disabled"
-        }
+        senders_after_restart(dir, &config)
     );
     println!("Instance labels: {}", config.instance.labels.join(", "));
     println!(
@@ -5563,10 +6087,7 @@ profile_id = "backend-codex"
         }
         // Not the forms at all: as on main, and the list names the new ones.
         for other in [r#"["Project:a"]"#, r#"["hosts:a"]"#, r#"["project"]"#] {
-            let error = route_principals(other)
-                .validate()
-                .unwrap_err()
-                .to_string();
+            let error = route_principals(other).validate().unwrap_err().to_string();
             assert!(error.contains("is not a principal"), "{error}");
             assert!(
                 error.contains("`project:<name>` or `host:<host_id>` (host senders)"),
@@ -5587,6 +6108,63 @@ profile_id = "backend-codex"
         }
     }
 
+    /// `atem runtime check` names what the running host would report:
+    /// `enabled` opted in with hosting on, `paused` opted in with hosting
+    /// off (#227 review), `disabled` not opted in.
+    #[test]
+    fn runtime_check_says_paused_while_hosting_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = |text: &str| {
+            write_config(dir.path(), text);
+            senders_after_restart(dir.path(), &Config::load(dir.path()).unwrap())
+        };
+        let base = PROFILE.replace(
+            "project = \"local:backend\"\n",
+            "project = \"local:backend\"\nprincipals = [\"member:owner\"]\n",
+        );
+        let base = format!("{base}principals = [\"member:owner\"]\n");
+        let on = format!("{base}\n[host_senders]\nenabled = true\n");
+        assert_eq!(line(&on), "enabled");
+        let paused = line(&on.replacen("enabled = true", "enabled = false", 1));
+        assert!(
+            paused.starts_with("paused (opted in, but agent hosting is disabled"),
+            "{paused}"
+        );
+        assert_eq!(
+            line(&format!("{base}\n[host_senders]\nenabled = false\n")),
+            "disabled"
+        );
+    }
+
+    /// A `runtime.toml` that doesn't load at the start leaves its opt-in
+    /// unread for the whole run: the start's runtime.log line says so and
+    /// how to apply a fixed file (#227 review); a file that loads adds
+    /// nothing.
+    #[test]
+    fn the_start_line_says_an_unloaded_file_leaves_host_senders_off() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(
+            dir.path(),
+            "version = 1\nnot_a_key = 1\n[host_senders]\nenabled = true\n",
+        );
+        let (features, mode, line) = startup_logged(dir.path());
+        assert_eq!((features, &mode), (HostFeatures::default(), &HostMode::Off));
+        assert!(
+            line.starts_with(&format!("{}; runtime.toml doesn't load (", mode.log_line())),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(
+                "so its [host_senders] opt-in wasn't read and counts as off for this whole run, even once the file is fixed; fix it, run `atem runtime check`, then `atem runtime restart`"
+            ),
+            "{line}"
+        );
+        write_config(dir.path(), "version = 1\n[host_senders]\nenabled = true\n");
+        let (features, mode, line) = startup_logged(dir.path());
+        assert!(features.senders);
+        assert_eq!(line, mode.log_line());
+    }
+
     #[test]
     fn a_file_with_host_sender_routes_loads_after_opt_out() {
         let dir = tempfile::tempdir().unwrap();
@@ -5594,38 +6172,656 @@ profile_id = "backend-codex"
             "project = \"local:backend\"\n",
             "project = \"local:backend\"\nprincipals = [\"member:owner\"]\n",
         );
-        let text = format!(r#"{text}principals = ["project:astation", "host:host-b"]
+        let text = format!(
+            r#"{text}principals = ["project:astation", "host:host-b"]
 
 [host_senders]
 enabled = true
-"#);
+"#
+        );
         write_config(dir.path(), &text);
-        let on = startup_features(dir.path());
+        let (on, _) = startup(dir.path());
         assert!(on.senders && on.delegated);
-        write_config(dir.path(), &text.replace("[host_senders]\nenabled = true", "[host_senders]\nenabled = false"));
-        assert!(!startup_features(dir.path()).senders);
+        write_config(
+            dir.path(),
+            &text.replace(
+                "[host_senders]\nenabled = true",
+                "[host_senders]\nenabled = false",
+            ),
+        );
+        assert!(!startup(dir.path()).0.senders);
         let config = Config::load(dir.path()).unwrap();
-        assert_eq!(config.routes[0].principals, ["project:astation", "host:host-b"]);
+        assert_eq!(
+            config.routes[0].principals,
+            ["project:astation", "host:host-b"]
+        );
         assert!(config.enabled);
     }
 
+    /// A service's stored part as `ControlState::part` writes it, of the
+    /// device list `acct`/`11…`: one counted record (`n`), revoked by it,
+    /// held, or neither.
+    fn service_part(n: u8, revoked: bool, held: bool) -> String {
+        service_part_of("acct", &"11".repeat(32), n, revoked, held)
+    }
+
+    /// [`service_part`] of the device list `account`/`genesis` (hex).
+    fn service_part_of(account: &str, genesis: &str, n: u8, revoked: bool, held: bool) -> String {
+        let id = format!("0b9a8c7d-6e5f-4a3b-9c2d-{n:012x}");
+        let mut part = serde_json::json!({
+            "account_id": account,
+            "genesis_hash": genesis,
+            "held": held,
+            "interrupted": false,
+            "records": [[id, "22".repeat(32), 1000]],
+        });
+        if revoked {
+            part["revoked_by"] = serde_json::json!(id);
+        }
+        if held {
+            part["hold_issued_at"] = serde_json::json!(1000);
+        }
+        part.to_string()
+    }
+
+    /// #227 review I2 (the owner's decision, 2026-12-06): a host that isn't
+    /// opted in runs the control feeds only while its store keeps something
+    /// of an earlier opt-in, read at the start: a service revoked or held
+    /// in the committed standings, a control state not settled (never read
+    /// in full, a reset under way, a service's record pending, a part the
+    /// load's strict reader refuses), or a delegated task open. A service
+    /// with nothing in force, host principals' parts and pending records,
+    /// and settled tasks keep nothing: then it is v1 entirely (`Off`).
+    /// Never `host.delegated` without the opt-in. Read through a symlinked
+    /// profile directory too. Review M2, M3, M4 (a revoke keeps the mode
+    /// until its service is removed: the next test),
+    /// and the status line says so.
     #[test]
-    fn host_senders_status_opt_out_retains_service_control_enforcement() {
+    fn opting_out_keeps_the_control_feeds_only_while_the_store_keeps_something() {
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("profile");
         std::fs::create_dir(&profile).unwrap();
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&profile, &alias).unwrap();
         let state = crate::runtime::state_dir(&alias);
-        assert_eq!(startup_features(&alias), HostFeatures::default());
+        let controls = HostFeatures {
+            controls: true,
+            ..HostFeatures::default()
+        };
+        let only = |kept: Kept| (controls, HostMode::ControlsOnly(Ok(kept)));
+        let off = (HostFeatures::default(), HostMode::Off);
+        let kept = |f: fn(&mut Kept)| {
+            let mut kept = Kept {
+                controls: true,
+                ..Kept::default()
+            };
+            f(&mut kept);
+            kept
+        };
+        assert_eq!(startup(&alias), off);
         let store = Store::open(&state).unwrap();
-        assert!(!Store::keeps_control_state(&state).unwrap());
-        assert!(!startup_features(&alias).delegated);
+        assert_eq!(startup(&alias), off, "no control state");
         super::super::delegated::feeds::FeedStore::prepare(&store).unwrap();
+        let unread = kept(|k| k.unread = true);
+        assert_eq!(startup(&alias), only(unread.clone()), "never read");
+        let exec = |sql: &str| store.db.execute_batch(sql).unwrap();
+        exec("DELETE FROM control_unread");
+        assert_eq!(startup(&alias), off, "read in full, nothing in force");
+        exec("INSERT INTO control_resets(origin, restarted) VALUES('https://s', 'x')");
+        assert_eq!(startup(&alias), only(unread.clone()), "a reset under way");
+        exec("DELETE FROM control_resets");
+        // Pending: a service's record keeps the mode, a host principal's
+        // (it waits for host senders' effects) doesn't.
+        let pending = |principal: &str| {
+            format!(
+                "INSERT INTO control_pending(principal, record_id, record, source, reason, at_ms)
+                VALUES('{principal}', 'r', '{{}}', 'feed', 'waiting', 1)"
+            )
+        };
+        exec(&pending("host:host-b"));
+        assert_eq!(startup(&alias), off, "a host principal's record pending");
+        exec(&pending("service:svc-x"));
+        let waiting = kept(|k| k.pending = true);
+        assert_eq!(startup(&alias), only(waiting.clone()));
+        assert!(
+            HostMode::ControlsOnly(Ok(waiting))
+                .log_line()
+                .ends_with(": control-feed enforcement for 0 revoked/held services (records waiting to apply), 0 delegated tasks finishing)")
+        );
+        exec("DELETE FROM control_pending");
+        let insert = |principal: &str, part: &str| {
+            store
+                .db
+                .execute(
+                    "INSERT OR REPLACE INTO control_principals(principal, part) VALUES(?1, ?2)",
+                    [principal, part],
+                )
+                .unwrap();
+        };
+        insert("service:svc-revoked", &service_part(1, true, false));
+        insert("service:svc-held", &service_part(2, false, true));
+        insert("service:svc-nothing", &service_part(3, false, false));
+        insert(
+            "host:host-b",
+            &serde_json::json!({"account_id": "acct", "genesis_hash": "11".repeat(32),
+                "interrupted": [3],
+                "records": [["0b9a8c7d-6e5f-4a3b-9c2d-000000000004", "22".repeat(32), 1000]]})
+            .to_string(),
+        );
+        let two = kept(|k| {
+            k.revoked = 1;
+            k.held = 1;
+        });
+        let (features, mode) = startup(&alias);
+        assert_eq!((features, &mode), (controls, &only(two.clone()).1));
+        assert_eq!(
+            mode.log_line(),
+            "delegated host work: controls only (not opted in; kept from an earlier opt-in: control-feed enforcement for 2 revoked/held services, 0 delegated tasks finishing)"
+        );
+        let path = state.join(STORE_FILE);
+        // Brief C (the removal: agreed with Astation, #120 7450924202; the
+        // acknowledgments: Atem's own condition, stricter than that
+        // answer): what ends each, never moving the store aside.
+        assert_eq!(
+            mode.senders_line(false, &path),
+            "disabled; kept: control-feed enforcement for 2 revoked/held services, 0 delegated tasks finishing, until each revoked service removed from the device list by a manager (the removal: agreed with Astation, #120 7450924202); the acknowledgments for its records delivered: each result kept to go once per connection sent on a connection that ended, or lasted 10 minutes, with no refusal, every other result dropped by the book (a result that goes once, when spent, and a service's own revoke, when its window is over) (the acknowledgments: Atem's own condition, stricter than that answer); each hold released; host work v1 from the first start that keeps nothing"
+        );
+        // Against the pinned list: a part of another list is damage, as a
+        // load reads it.
+        let pinned = |account: &str| Pinned::without_list(account, &"11".repeat(32));
+        assert_eq!(
+            Store::kept_at_start(&state, Some(&pinned("acct"))).unwrap(),
+            Some(two.clone())
+        );
+        let other = Store::kept_at_start(&state, Some(&pinned("acct-other")))
+            .unwrap()
+            .unwrap();
+        assert!(other.damaged && other.revoked == 0, "{other:?}");
+        exec("DELETE FROM control_principals WHERE principal = 'service:svc-revoked'");
+        let held = kept(|k| k.held = 1);
+        assert_eq!(
+            only(held).1.senders_line(false, &path),
+            "disabled; kept: control-feed enforcement for 1 revoked/held service, 0 delegated tasks finishing, until each hold released; host work v1 from the first start that keeps nothing",
+            "a hold can be released"
+        );
+        exec("DELETE FROM control_principals WHERE principal = 'service:svc-held'");
+        assert_eq!(startup(&alias), off, "nothing in force, a host's part");
+        // A part the load's strict reader refuses keeps the mode, whatever
+        // a lax reading would find in it.
+        let damaged = kept(|k| k.damaged = true);
+        for part in [
+            "{damaged".to_string(),
+            service_part(5, false, false).replace("\"held\":false", "\"held\":\"true\""),
+            service_part(6, false, false)
+                .replace("\"held\":false", "\"held\":false,\"held\":false"),
+            service_part(7, false, false)
+                .replace("\"interrupted\":false", "\"interrupted\":false,\"extra\":1"),
+        ] {
+            insert("service:svc-x", &part);
+            assert_eq!(startup(&alias), only(damaged.clone()), "{part}");
+        }
+        exec("DELETE FROM control_principals");
+        // A delegated task open, of unknown outcome included; a v1 task, a
+        // settled one and a record that doesn't read keep nothing.
+        exec(
+            r#"INSERT INTO work(id, record, state) VALUES
+                ('t-v1', '{"delegated":null}', 'queued'),
+                ('t-done', '{"delegated":{"principal":"member:phone"}}', 'completed'),
+                ('t-bad', '{damaged', 'queued')"#,
+        );
+        assert_eq!(startup(&alias), off);
+        exec(
+            r#"INSERT INTO work(id, record, state) VALUES
+                ('t-open', '{"delegated":{"principal":"member:phone"}}', 'blocked'),
+                ('t-unknown', '{"delegated":{"principal":"member:phone"}}', 'outcome_unknown')"#,
+        );
+        assert_eq!(startup(&alias), only(kept(|k| k.tasks = 2)));
+        assert_eq!(store.open_delegated().unwrap(), 2);
+        exec("UPDATE work SET state='expired' WHERE id IN ('t-open', 't-unknown')");
+        assert_eq!(startup(&alias), off);
+        // A store with no control state and a delegated task open (an
+        // earlier build's) keeps it too.
         drop(store);
-        let features = startup_features(&alias);
-        assert!(features.delegated);
-        assert!(!features.senders);
+        std::fs::remove_file(&path).unwrap();
+        let store = Store::open(&state).unwrap();
+        store
+            .db
+            .execute_batch(
+                r#"INSERT INTO work(id, record, state) VALUES
+                ('t-open', '{"delegated":{"principal":"member:phone"}}', 'submitted')"#,
+            )
+            .unwrap();
+        let tasks = Kept {
+            tasks: 1,
+            ..Kept::default()
+        };
+        assert_eq!(startup(&alias), only(tasks));
+    }
+
+    /// Brief C: a service revoke stops keeping the mode only once the pinned
+    /// device list, as this host committed and durably applied it (the same
+    /// account and genesis), has removed that exact service (the removal:
+    /// agreed with Astation, #120 7450924202) and no acknowledgment is still
+    /// owed for its records (the acknowledgments: Atem's own condition,
+    /// stricter than that answer). Nothing is deleted: the part and the results stay as
+    /// they are. A removal with a result still owed, a service whose grant
+    /// expired but that was never removed, a part of another genesis, a pin
+    /// that doesn't read, a list whose fences aren't durable: the revoke
+    /// keeps counting. A hold keeps counting, removed or not.
+    #[test]
+    fn a_revoke_keeps_the_mode_until_its_service_is_removed_and_its_acks_delivered() {
+        use crate::session_protocol::membership::r9log::{TestLog, host_now, secret};
+        use crate::session_protocol::membership::{HostPin, MembershipHost};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let pairing = crate::paths::ProfilePaths::in_dir(profile).pairing;
+        let state = crate::runtime::state_dir(profile);
+        let journal = state.join("journal");
+        super::super::worker::private_dir(&journal).unwrap();
+        let mut log = TestLog::genesis("acct-c", &secret("brief c astation"));
+        log.add_host("host-c", 1, &secret("brief c host"));
+        let hour = host_now().wall_ms + 3_600_000;
+        for id in ["svc-removed", "svc-held"] {
+            log.add_service(id, &["host-c"], None, &["view"], hour);
+        }
+        // Its grant ends in a moment, and nothing removes it.
+        log.add_service(
+            "svc-expired",
+            &["host-c"],
+            None,
+            &["view"],
+            host_now().wall_ms + 200,
+        );
+        log.remove("svc-removed");
+        log.remove("svc-held");
+        let pin = HostPin {
+            host_id: "host-c".into(),
+            host_trust_gen: 1,
+        };
+        MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("brief c host")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let genesis = log.genesis_hash().to_hex();
+        let store = Store::open(&state).unwrap();
+        super::super::delegated::feeds::FeedStore::prepare(&store).unwrap();
+        super::super::delegated::acks::AckBook::load(&store.db).unwrap();
+        let exec = |sql: &str| store.db.execute_batch(sql).unwrap();
+        exec("DELETE FROM control_unread");
+        let insert = |principal: &str, part: &str| {
+            store
+                .db
+                .execute(
+                    "INSERT OR REPLACE INTO control_principals(principal, part) VALUES(?1, ?2)",
+                    [principal, part],
+                )
+                .unwrap();
+        };
+        let kept = |f: fn(&mut Kept)| {
+            let mut kept = Kept {
+                controls: true,
+                ..Kept::default()
+            };
+            f(&mut kept);
+            kept
+        };
+        let controls_only = |k: Kept| {
+            (
+                HostFeatures {
+                    controls: true,
+                    ..HostFeatures::default()
+                },
+                HostMode::ControlsOnly(Ok(k)),
+            )
+        };
+        let off = (HostFeatures::default(), HostMode::Off);
+        let revoked = kept(|k| k.revoked = 1);
+
+        // Removed, nothing owed: off, the revoke counted apart.
+        let part = service_part_of("acct-c", &genesis, 1, true, false);
+        insert("service:svc-removed", &part);
+        assert_eq!(startup(profile), off);
+        let pinned = Pinned::read(&pairing, &journal).unwrap();
+        assert!(pinned.removed("service:svc-removed"));
+        assert!(!pinned.removed("service:svc-expired"), "an expired grant");
+        assert_eq!(
+            Store::kept_at_start(&state, Some(&pinned)).unwrap(),
+            Some(kept(|k| k.removed = 1))
+        );
+        // An acknowledgment still owed for its records keeps the mode,
+        // counted apart (review M7). A row that doesn't read is owed.
+        let owing = kept(|k| k.owing = 1);
+        exec(
+            "INSERT INTO control_acks(origin, feed_id, key, principal, digest, effects, resend_until_ms)
+            VALUES('https://s', 'f', 'k', 'service:svc-removed', 'd', '[]', 0)",
+        );
+        let (_, mode) = startup(profile);
+        assert_eq!(mode, controls_only(owing.clone()).1);
+        assert_eq!(
+            mode.log_line(),
+            "delegated host work: controls only (not opted in; kept from an earlier opt-in: control-feed enforcement for 1 revoked/held service (1 removed, acknowledgments still owed), 0 delegated tasks finishing)"
+        );
+        exec("DELETE FROM control_acks");
+        assert_eq!(startup(profile), off);
+        // Through the book (the coordinator's ruling on brief C; Atem's own
+        // condition): a result that goes once is owed until spent; one kept
+        // only to go once per connection (a native's revoke) is delivered
+        // once a connection it went on ended with no refusal; sent on a
+        // refused connection, or when the run stopped before its connection
+        // ended, it is owed. The rows stay.
+        {
+            use super::super::delegated::acks::{AckBook, Acked, Claim, Resend, Subject};
+            use super::super::delegated::station::{LinkKind, StationLink};
+            use atem_client::control::{ApplicationResult, EffectKind, EffectResult};
+            let link = |n: u64| StationLink {
+                link_gen: n,
+                socket: n,
+                kind: LinkKind::Relay,
+                origin: Some("https://s".into()),
+            };
+            let claim = Claim {
+                account_id: "acct-c".into(),
+                genesis_hash: log.genesis_hash(),
+                host_id: "host-c".into(),
+                host_trust_gen: 1,
+            };
+            let mut book = AckBook::load(&store.db).unwrap();
+            let commit = |book: &mut AckBook, n: u8, resend: Resend| {
+                let tx = store.db.unchecked_transaction().unwrap();
+                book.on_committed(
+                    &tx,
+                    &[Acked {
+                        origin: "https://s".into(),
+                        feed_id: "f".into(),
+                        principal: "service:svc-removed".into(),
+                        subject: Subject::Record {
+                            record_id: format!("0b9a8c7d-6e5f-4a3b-9c2d-{n:012x}"),
+                            digest: atem_client::encoding::Hash32([n; 32]),
+                        },
+                        effects: vec![EffectResult {
+                            effect: EffectKind::Revocation,
+                            result: ApplicationResult::Applied,
+                            why: None,
+                        }],
+                        resend,
+                        collision: false,
+                        superseded: None,
+                    }],
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            };
+            let send = |book: &mut AckBook, n: u64| {
+                let due = book.due(&link(n), Some(("f", 1)), &claim, Some(1_000), true);
+                let tx = store.db.unchecked_transaction().unwrap();
+                book.sent(&tx, &link(n), Some(1_000), &due).unwrap();
+                tx.commit().unwrap();
+            };
+            let rows = || -> i64 {
+                store
+                    .db
+                    .query_row("SELECT count(*) FROM control_acks", [], |r| r.get(0))
+                    .unwrap()
+            };
+            // One that goes once: owed while the book holds it.
+            commit(&mut book, 9, Resend::Once);
+            assert_eq!(
+                startup(profile).1,
+                controls_only(owing.clone()).1,
+                "not sent"
+            );
+            send(&mut book, 1);
+            assert_eq!(
+                startup(profile).1,
+                controls_only(owing.clone()).1,
+                "not spent"
+            );
+            send(&mut book, 2);
+            assert_eq!(rows(), 0, "spent: the book dropped it");
+            assert_eq!(startup(profile), off);
+            // One kept only to go once per connection.
+            commit(&mut book, 10, Resend::PerConnection);
+            assert_eq!(
+                startup(profile).1,
+                controls_only(owing.clone()).1,
+                "never sent"
+            );
+            send(&mut book, 3);
+            assert_eq!(
+                startup(profile).1,
+                controls_only(owing.clone()).1,
+                "its connection still up: a run that stops now leaves it owed"
+            );
+            send(&mut book, 4);
+            assert_eq!(startup(profile), off, "connection 3 ended with no refusal");
+            // Another, its connection refused.
+            commit(&mut book, 11, Resend::PerConnection);
+            send(&mut book, 5);
+            book.on_refused();
+            send(&mut book, 6);
+            assert_eq!(
+                startup(profile).1,
+                controls_only(owing.clone()).1,
+                "refused on 5, 6 still up"
+            );
+            send(&mut book, 7);
+            assert_eq!(startup(profile), off, "6 ended with no refusal");
+            assert_eq!(rows(), 2, "the rows stay");
+            exec("DELETE FROM control_acks");
+        }
+        // Held, then revoked, then removed (review M6): the revoke's removal
+        // ends its hold too (nothing lifts a hold after a revoke).
+        insert(
+            "service:svc-removed",
+            &service_part_of("acct-c", &genesis, 1, true, true),
+        );
+        assert_eq!(
+            Store::kept_at_start(&state, Pinned::read(&pairing, &journal).as_ref()).unwrap(),
+            Some(kept(|k| k.removed = 1))
+        );
+        assert_eq!(startup(profile), off);
+        insert("service:svc-removed", &part);
+        // A freeze, a fault (or its mirror), an intent or a carriage record
+        // beside the list: no removal is taken (review M8 b).
+        for path in [
+            pairing.freeze.clone(),
+            pairing.fault.clone(),
+            pairing.intent.clone(),
+            pairing.carriage.clone(),
+            journal.join("membership_fault"),
+        ] {
+            crate::paths::write_test_file(&path, b"{}");
+            assert_eq!(
+                startup(profile),
+                controls_only(revoked.clone()),
+                "{}",
+                path.display()
+            );
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(startup(profile), off, "{}", path.display());
+        }
+        // Fences not durable (the applied head gone), or a pin that doesn't
+        // read: no removal is taken.
+        let applied = journal.join("membership_applied");
+        let applied_bytes = std::fs::read(&applied).unwrap();
+        std::fs::remove_file(&applied).unwrap();
+        assert_eq!(startup(profile), controls_only(revoked.clone()));
+        crate::paths::write_test_file(&applied, &applied_bytes);
+        assert_eq!(startup(profile), off);
+        let list_bytes = std::fs::read(&pairing.membership).unwrap();
+        crate::paths::write_test_file(&pairing.membership, b"{damaged");
+        assert_eq!(startup(profile), controls_only(revoked.clone()));
+        crate::paths::write_test_file(&pairing.membership, &list_bytes);
+        assert_eq!(startup(profile), off);
+        // A part of another genesis: damage, never a removal.
+        insert(
+            "service:svc-removed",
+            &service_part_of("acct-c", &"33".repeat(32), 1, true, false),
+        );
+        assert_eq!(startup(profile), controls_only(kept(|k| k.damaged = true)));
+        insert("service:svc-removed", &part);
+        // Revoked, its grant expired, never removed: it counts.
+        insert(
+            "service:svc-expired",
+            &service_part_of("acct-c", &genesis, 2, true, false),
+        );
+        let (_, mode) = startup(profile);
+        assert_eq!(
+            mode,
+            controls_only(kept(|k| {
+                k.revoked = 1;
+                k.removed = 1;
+            }))
+            .1
+        );
+        assert_eq!(
+            mode.log_line(),
+            "delegated host work: controls only (not opted in; kept from an earlier opt-in: control-feed enforcement for 1 revoked/held service (1 more revoked, removed from the device list, no longer keeps it), 0 delegated tasks finishing)"
+        );
+        exec("DELETE FROM control_principals WHERE principal = 'service:svc-expired'");
+        // Held and removed: a hold keeps counting.
+        insert(
+            "service:svc-held",
+            &service_part_of("acct-c", &genesis, 3, false, true),
+        );
+        assert_eq!(
+            startup(profile).1,
+            controls_only(kept(|k| {
+                k.held = 1;
+                k.removed = 1;
+            }))
+            .1
+        );
+        // Nothing was deleted or rewritten.
+        let stored: String = store
+            .db
+            .query_row(
+                "SELECT part FROM control_principals WHERE principal = 'service:svc-removed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, part);
+    }
+
+    /// #227 review I1: at a start, a store with a hot rollback journal (a
+    /// run killed mid-write) is rolled back and read, never taken as a
+    /// store that can't be read: a profile that never opted in and keeps no
+    /// control state turns nothing of delegated work on, and gets no
+    /// control table. (A read-only open, as before, couldn't read it.)
+    #[test]
+    fn a_hot_journal_at_the_start_is_rolled_back_and_turns_nothing_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::runtime::state_dir(dir.path());
+        hot_journal_store(&state);
+        let journal = state.join("host-work.sqlite-journal");
+        assert!(journal.exists());
+        // Resolved first, as the start read does: on macOS the temporary
+        // directory traverses the `/var` alias, which `NOFOLLOW` refuses.
+        let read_only = Connection::open_with_flags(
+            state.canonicalize().unwrap().join(STORE_FILE),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        assert!(
+            super::super::delegated::feeds::FeedStore::kept_in_db(&read_only).is_err(),
+            "a read-only open can't read a store with a hot journal"
+        );
+        drop(read_only);
+        let (features, mode) = startup(dir.path());
+        assert_eq!((features, &mode), (HostFeatures::default(), &HostMode::Off));
+        assert_eq!(
+            mode.log_line(),
+            "delegated host work: off (not opted in; nothing kept from an earlier opt-in)"
+        );
+        assert!(!journal.exists(), "rolled back");
+        let db = Connection::open(state.join(STORE_FILE)).unwrap();
+        let (filler, control): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM filler),
+                    (SELECT count(*) FROM sqlite_master WHERE name LIKE 'control%')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((filler, control), (0, 0));
+    }
+
+    /// #227 review I1: a store that exists and can't be read at the start
+    /// (not a database, or not private) turns on only the control feeds
+    /// (fail closed for services: a revoked service is never revived by
+    /// damage), never `host.delegated`, and the store is left as it was. No store, or a store with no control state, turns nothing
+    /// on. An opt-in turns everything on whatever the store.
+    #[test]
+    fn a_store_that_cant_be_read_at_the_start_refuses_services_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::runtime::state_dir(dir.path());
+        assert_eq!(startup(dir.path()).0, HostFeatures::default());
+        super::super::worker::private_dir(&state).unwrap();
+        assert_eq!(startup(dir.path()).0, HostFeatures::default());
+        let file = state.join(STORE_FILE);
+        let garbage = vec![0xA5u8; 8192];
+        std::fs::write(&file, &garbage).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let controls = HostFeatures {
+            controls: true,
+            ..HostFeatures::default()
+        };
+        let (features, mode) = startup(dir.path());
+        assert_eq!(features, controls);
+        assert!(matches!(mode, HostMode::ControlsOnly(Err(_))), "{mode:?}");
+        let why = mode.log_line();
+        assert!(
+            why.starts_with(
+                "delegated host work: controls only (not opted in; the host-work store can't be read at the start ("
+            ),
+            "{why}"
+        );
+        assert!(
+            why.ends_with(
+                "): for this run the Station link (its messages and device-list fetch), the proxied route proof on Astation's local link and the delegated clock run; services are refused (busy) while the runtime's own open can't read the store, and follow what it finds once it can; nothing delegated is admitted or advertised)"
+            ),
+            "{why}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), garbage, "left as it was");
+        // A store that isn't private can't be read either.
+        std::fs::remove_file(&file).unwrap();
+        drop(Store::open(&state).unwrap());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(startup(dir.path()).0, controls);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(startup(dir.path()).0, HostFeatures::default());
+        // An opt-in, whatever the store.
+        write_config(dir.path(), "version = 1\n[host_senders]\nenabled = true\n");
+        let (features, mode) = startup(dir.path());
+        assert!(features.delegated && features.senders && features.controls);
+        assert_eq!(
+            mode.log_line(),
+            "delegated host work: on (opted in: runtime.toml [host_senders] enabled = true)"
+        );
+        assert_eq!(mode.senders_line(true, &file), "enabled");
+    }
+
+    /// A symlink in place of `<config>/runtime` is refused, as
+    /// `worker::private_dir` refuses it (the runtime's own open fails
+    /// there): a store that can't be read. One through a symlinked profile
+    /// directory above it is read.
+    #[test]
+    fn the_start_read_refuses_a_symlinked_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        drop(Store::open(&elsewhere).unwrap());
+        let profile = dir.path().join("profile");
+        std::fs::create_dir(&profile).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, crate::runtime::state_dir(&profile)).unwrap();
+        assert!(Store::kept_at_start(&crate::runtime::state_dir(&profile), None).is_err());
+        let real = dir.path().join("real");
+        drop(Store::open(&crate::runtime::state_dir(&real)).unwrap());
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert_eq!(
+            Store::kept_at_start(&crate::runtime::state_dir(&alias), None).unwrap(),
+            Some(Kept::default())
+        );
     }
 
     /// The dev-host artifact's two profiles (`scripts/dev-host/profiles`,

@@ -7,7 +7,7 @@
 //! (its `attachment_gen`), a principal's attachments together (its §H
 //! `control_gen`). An op of a feature the welcome doesn't list (such as
 //! `control_records`, `host_enc_key_get` and `host_enc_key_new`, of
-//! `host.senders`, which only the debug-only hook lists) is
+//! `host.senders`, which only an opted-in host or the debug-only hook lists) is
 //! `unsupported_version`; with it listed, `control_records` is handed to the
 //! runtime ([`ControlRecordsCall`]) and the two key ops served.
 //!
@@ -403,11 +403,17 @@ pub struct R9Host {
     /// taken: a stop (ruling T27a), when the runtime can serve it.
     host_work_stops: bool,
     /// `host.delegated`, `host.alerts` and `host.senders` (the last two
-    /// only with `delegated`), as the runtime's debug-only hook turned them
-    /// on (step 4, Decision 10); listed only with hosting on.
+    /// only with `delegated`), as the runtime turned them on at its start
+    /// (its opt-in or the debug-only hook); listed only with hosting on.
     delegated: bool,
     alerts: bool,
     senders: bool,
+    /// The Station's messages to this host go to the Station link
+    /// ([`R9Host::relay_message`]): with `delegated`, and with the
+    /// runtime's control feeds on without it (`HostFeatures::controls`: an
+    /// opted-out host whose store keeps a control state), whatever the
+    /// welcome lists.
+    station: bool,
     host_work_requests: VecDeque<HostWorkRequest>,
     control_records: VecDeque<ControlRecordsCall>,
     limits: Limits,
@@ -730,6 +736,14 @@ impl R9Host {
         self.senders = senders;
     }
 
+    /// The runtime's control feeds (`HostFeatures::controls`): the
+    /// Station's messages to this host are taken for its Station link.
+    /// `delegated` needs it; an opted-out host that keeps a control state
+    /// has it without `delegated`.
+    pub fn set_station_feature(&mut self, station: bool) {
+        self.station = station;
+    }
+
     /// Whether this host currently offers `host.senders` in its welcome.
     fn senders_advertised(&self) -> bool {
         self.host_work_enabled && self.delegated && self.senders
@@ -902,6 +916,7 @@ impl R9Host {
             delegated: false,
             alerts: false,
             senders: false,
+            station: false,
             host_work_requests: VecDeque::new(),
             control_records: VecDeque::new(),
             limits,
@@ -2045,7 +2060,7 @@ impl R9Host {
     }
 
     /// At construction, before any channel: whether the control state
-    /// starts unchecked (with `host.delegated` on it does, until the runtime
+    /// starts unchecked (with the control feeds on it does, until the runtime
     /// loads it: fail closed from the start).
     pub fn start_services_unchecked(&mut self, unchecked: bool) {
         self.services_unchecked = unchecked;
@@ -2316,7 +2331,7 @@ impl R9Host {
             ) {
                 // A host-work op of a feature this host doesn't advertise
                 // (`host.delegated`'s and `host.alerts`', listed only as the
-                // runtime's debug-only hook turns them on) is refused as every
+                // runtime's opt-in or its debug-only hook turns them on) is refused as every
                 // host-work request the host can't take is (`busy`, host-work
                 // v1 §7), naming the feature; it is never decoded or queued.
                 // Advertised, it is queued for the runtime like the others.
@@ -2406,7 +2421,11 @@ impl R9Host {
                             } else {
                                 State::Disabled
                             };
-                            let status = Status { id: new_id(), re, state };
+                            let status = Status {
+                                id: new_id(),
+                                re,
+                                state,
+                            };
                             self.seal_to(att, status.to_json().to_string().as_bytes(), mono);
                         }
                         Err(_) => refuse(self, code::INVALID_REQUEST, None),
@@ -2671,15 +2690,25 @@ impl R9Host {
                 return refuse(self, code::BUSY, Some(host_policy::DETAIL_UNREADABLE));
             }
         };
-        let direct_reenabled = if matches!(&request, Request::Set { relay_only: false, .. })
-            && outcome.confirms()
+        let direct_reenabled = if matches!(
+            &request,
+            Request::Set {
+                relay_only: false,
+                ..
+            }
+        ) && outcome.confirms()
             && policy.state == atem_client::session::host_policy::PolicyState::Durable
         {
-            match crate::station_route::allow_direct(&pairing, &account, &genesis, policy.revision) {
+            match crate::station_route::allow_direct(&pairing, &account, &genesis, policy.revision)
+            {
                 Ok(changed) => changed,
-                Err(_) => return refuse(self, code::BUSY, Some("selected Station state unreadable")),
+                Err(_) => {
+                    return refuse(self, code::BUSY, Some("selected Station state unreadable"));
+                }
             }
-        } else { false };
+        } else {
+            false
+        };
         if direct_reenabled && outcome == Outcome::Unchanged {
             self.policy_changes.push(false);
         }
@@ -3152,16 +3181,17 @@ impl R9Host {
     /// (host-work-v1 §11.4) goes to the Station link, as received
     /// ([`R9Host::take_station_messages`]).
     pub fn relay_message(&mut self, text: &str) {
-        // With `host.delegated` on, the `op` alone is peeked with no
+        // With the control feeds on (`host.delegated`, or an opted-out host
+        // that keeps a control state), the `op` alone is peeked with no
         // whole-value parse: a Station page that isn't strict JSON elsewhere
         // (a lone surrogate) still reaches the Station link, whose strict
         // reader refuses it as a Station fault (host-work-v1 §11.4; Task 30
         // review 5); one the peek can't read (a duplicate `op` key, a page
         // cut short) by its top-level names, scanned (`peek`, Task 33 review
-        // m2). With it off (as on main, and in every release build: ruling
-        // T33c, N1) a relay message is read exactly as main reads it: a
-        // whole-value parse, its last `op` winning.
-        if self.delegated {
+        // m2). With them off (as on main: ruling T33c, N1) a relay message
+        // is read exactly as main reads it: a whole-value parse, its last
+        // `op` winning.
+        if self.delegated || self.station {
             #[derive(serde::Deserialize)]
             struct Peek {
                 op: Option<String>,

@@ -237,7 +237,7 @@ pub struct StartView {
     /// This host's id (a service scope's `hosts`; a host sender's
     /// receiving host, design II.2.3).
     pub host_id: String,
-    /// `host.senders` is on (the debug-only hook's): a host sender's tasks
+    /// `host.senders` is on (the opt-in, or the debug-only hook): a host sender's tasks
     /// may start only then; off, they wait (their stops aren't read).
     pub senders: bool,
     /// Host-work's applied device-list `seq` (design II.3.1) with the

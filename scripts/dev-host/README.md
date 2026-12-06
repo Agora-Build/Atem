@@ -97,9 +97,10 @@ relay. Both have one profile and one route, named after the host, for the fake a
 | profile `principals` | none: the paired Astation may launch | none: the paired Astation may launch |
 
 - `project:atem-p2-dev` is the route's consent to the hosts of the signed project
-  `atem-p2-dev`. A route's `project:<name>` and `host:<host_id>` principals load only on a
-  debug build's runtime started with `host.senders` in the hook (env.sh sets it, for `runtime
-  check` too); without it, and in every release build, the file doesn't load.
+  `atem-p2-dev`. A route's `project:<name>` and `host:<host_id>` principals load in every
+  build, opted in or not; the host admits by them only while it runs `host.senders` (here
+  the hook, which env.sh sets, for `runtime check` too; on an ordinary host the
+  `[host_senders] enabled = true` opt-in, `designs/agent-hosting.md` section 2).
 - `runtime.toml` holds no ops: the ops come from the device list (below).
 - `local` on Truck's route is what lets its agents send, and with `results = true` their
   replies come back to them. The project consent on Truck's route lets Genie send to it too

@@ -736,9 +736,329 @@
   "host_enc_key_pending_binding": {
     "enc_sig_input_hex": "000000146174656d2d686f73742d656e632d6b65792d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d61000000080000000000000001000000204f818193a8493b71dac868295b1449ec71b088ce9e49cd9967e5764975f8b871"
   },
+  "host_senders_status": [
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "host_senders_status",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "extra": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "host_senders_status",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_unknown_field",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "host_senders_status",
+          "v": 1
+        },
+        "extra": 1,
+        "type": "session"
+      },
+      "name": "host_senders_status_unknown_envelope_field",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "host_senders_status",
+          "v": 2
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_version",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "C1C2C3C4-0000-4000-8000-000000000001",
+          "op": "host_senders_status",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_id_is_lowercase",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
+          "op": "host_senders_status",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_id_is_uuid_v4",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": null,
+          "op": "host_senders_status",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_id_not_null",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "op": "host_senders_status",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_needs_an_id",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000001",
+          "op": "host_senders_status",
+          "v": 1
+        },
+        "type": "terminal"
+      },
+      "name": "host_senders_status_is_a_session_message",
+      "valid": false
+    },
+    {
+      "name": "host_senders_status_version_is_an_integer",
+      "raw": "{\"data\":{\"id\":\"c1c2c3c4-0000-4000-8000-000000000001\",\"op\":\"host_senders_status\",\"v\":1.5},\"type\":\"session\"}",
+      "valid": false
+    },
+    {
+      "name": "host_senders_status_duplicate_key",
+      "raw": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"host_senders_status\",\"id\":\"c1c2c3c4-0000-4000-8000-000000000001\",\"id\":\"c1c2c3c4-0000-4000-8000-000000000002\"}}",
+      "valid": false
+    },
+    {
+      "name": "host_senders_status_at_512_bytes",
+      "raw": "{\"data\":{\"id\":\"c1c2c3c4-0000-4000-8000-000000000001\",\"op\":\"host_senders_status\",\"v\":1},\"type\":\"session\"}                                                                                                                                                                                                                                                                                                                                                                                                                        ",
+      "valid": true
+    },
+    {
+      "name": "host_senders_status_over_512_bytes",
+      "raw": "{\"data\":{\"id\":\"c1c2c3c4-0000-4000-8000-000000000001\",\"op\":\"host_senders_status\",\"v\":1},\"type\":\"session\"}                                                                                                                                                                                                                                                                                                                                                                                                                         ",
+      "valid": false
+    }
+  ],
+  "host_senders_status_result": [
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000002",
+          "op": "host_senders_status_result",
+          "re": "c1c2c3c4-0000-4000-8000-000000000001",
+          "state": "disabled",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_result_disabled",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000002",
+          "op": "host_senders_status_result",
+          "re": "c1c2c3c4-0000-4000-8000-000000000001",
+          "state": "paused",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_result_paused",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000002",
+          "op": "host_senders_status_result",
+          "re": "c1c2c3c4-0000-4000-8000-000000000001",
+          "state": "enabled",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_result_enabled",
+      "valid": true
+    },
+    {
+      "message": {
+        "data": {
+          "extra": 1,
+          "id": "c1c2c3c4-0000-4000-8000-000000000002",
+          "op": "host_senders_status_result",
+          "re": "c1c2c3c4-0000-4000-8000-000000000001",
+          "state": "paused",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_result_unknown_field",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000002",
+          "op": "host_senders_status_result",
+          "re": "c1c2c3c4-0000-4000-8000-000000000001",
+          "state": "paused",
+          "v": 1
+        },
+        "extra": 1,
+        "type": "session"
+      },
+      "name": "host_senders_status_result_unknown_envelope_field",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000002",
+          "op": "host_senders_status_result",
+          "re": "c1c2c3c4-0000-4000-8000-000000000001",
+          "state": "paused",
+          "v": 2
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_result_version",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000002",
+          "op": "host_senders_status_result",
+          "re": "c1c2c3c4-0000-4000-8000-000000000001",
+          "state": "on",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_result_unknown_state",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000002",
+          "op": "host_senders_status_result",
+          "re": "c1c2c3c4-0000-4000-8000-000000000001",
+          "state": "Enabled",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_result_state_is_lowercase",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000002",
+          "op": "host_senders_status_result",
+          "re": "c1c2c3c4-0000-4000-8000-000000000001",
+          "state": null,
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_result_state_not_null",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000002",
+          "op": "host_senders_status_result",
+          "re": "c1c2c3c4-0000-4000-8000-000000000001",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_result_needs_a_state",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "C1C2C3C4-0000-4000-8000-000000000002",
+          "op": "host_senders_status_result",
+          "re": "c1c2c3c4-0000-4000-8000-000000000001",
+          "state": "paused",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_result_id_is_lowercase",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000002",
+          "op": "host_senders_status_result",
+          "re": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
+          "state": "paused",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_result_re_is_uuid_v4",
+      "valid": false
+    },
+    {
+      "message": {
+        "data": {
+          "id": "c1c2c3c4-0000-4000-8000-000000000002",
+          "op": "host_senders_status_result",
+          "state": "paused",
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "host_senders_status_result_needs_re",
+      "valid": false
+    },
+    {
+      "name": "host_senders_status_result_duplicate_key",
+      "raw": "{\"type\":\"session\",\"data\":{\"v\":1,\"op\":\"host_senders_status_result\",\"id\":\"c1c2c3c4-0000-4000-8000-000000000002\",\"re\":\"c1c2c3c4-0000-4000-8000-000000000001\",\"state\":\"paused\",\"state\":\"enabled\"}}",
+      "valid": false
+    }
+  ],
   "kind": "vectors",
   "name": "r9-vectors-delegated-wire",
-  "note": "Delegated host work's session-v1 shapes (R9.14, planned; not advertised): host_enc_key_get (exactly v, op and a UUID v4 id), its answer host_enc_key (exactly v, op, id, re, host_id, host_trust_gen, enc_key {alg: x25519, pub: 32 bytes}, enc_sig: 64 bytes), and receipts with provenance (task_id a UUID v4, or for a host: sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, for Astation's agreement), and sender member:/service:/host: with a 1-128 byte id, both or neither, on a prompt receipt only; absent, never null) and without; and the r9 welcome's optional verifier (R9.2 \"How a verifier reports itself\", R9.8; Atem's proposal, for Astation's agreement): absent, or exactly version (an integer from 1 to 2^32 - 1) and actions (1-64 names, sorted by bytes, each once, each 1-32 bytes of [a-z0-9_] starting with a letter; a name the reader doesn't know is read, never refused); `verifier` is this release's own (version 2: R9.2's sixteen actions). Each case is valid or refused as a whole; a `raw` case is read as its exact text. The valid answer's enc_key and enc_sig are r9-vectors-membership-log's first host_enc_key pair: enc_sig verifies with host-a's host_key of log L over enc_sig_input_hex. host_enc_key_new (the routine rotation, agreed with Astation on 2026-11-23, #120 comment 7089435308): exactly v, op, a UUID v4 id and a UUID v4 request_id; its answer (host_enc_key_pending) is a host_enc_key with that request's request_id and state \"pending\", both or neither (a get's answer has neither), its key log L's second host-a key (host_enc_key_pending_binding). host_enc_key_new_exchanges: one pending key per generation, so two managers' requests and a retry after a lost answer (the same request_id, a fresh id) get the same key, each answer echoing its own request's id (re) and request_id and answering no other.",
+  "note": "Delegated host work's session-v1 shapes (R9.14; listed by a host that opted in, [host_senders] enabled = true): host_enc_key_get (exactly v, op and a UUID v4 id), its answer host_enc_key (exactly v, op, id, re, host_id, host_trust_gen, enc_key {alg: x25519, pub: 32 bytes}, enc_sig: 64 bytes), and receipts with provenance (task_id a UUID v4, or for a host: sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, for Astation's agreement), and sender member:/service:/host: with a 1-128 byte id, both or neither, on a prompt receipt only; absent, never null) and without; and the r9 welcome's optional verifier (R9.2 \"How a verifier reports itself\", R9.8; Atem's proposal, for Astation's agreement): absent, or exactly version (an integer from 1 to 2^32 - 1) and actions (1-64 names, sorted by bytes, each once, each 1-32 bytes of [a-z0-9_] starting with a letter; a name the reader doesn't know is read, never refused); `verifier` is this release's own (version 2: R9.2's sixteen actions). Each case is valid or refused as a whole; a `raw` case is read as its exact text. The valid answer's enc_key and enc_sig are r9-vectors-membership-log's first host_enc_key pair: enc_sig verifies with host-a's host_key of log L over enc_sig_input_hex. host_enc_key_new (the routine rotation, agreed with Astation on 2026-11-23, #120 comment 7089435308): exactly v, op, a UUID v4 id and a UUID v4 request_id; its answer (host_enc_key_pending) is a host_enc_key with that request's request_id and state \"pending\", both or neither (a get's answer has neither), its key log L's second host-a key (host_enc_key_pending_binding). host_enc_key_new_exchanges: one pending key per generation, so two managers' requests and a retry after a lost answer (the same request_id, a fresh id) get the same key, each answer echoing its own request's id (re) and request_id and answering no other. host_senders_status (host-work-v1 §11.5 \"Host sender status\"; every r9 welcome lists host.senders.status): exactly v (1), op and a lowercase UUID v4 id, read as strict JSON of at most 512 bytes as received (whitespace counts); its answer host_senders_status_result: exactly v (1), op, id and re (lowercase UUID v4s) and state, one of disabled, paused and enabled.",
   "receipt": [
     {
       "message": {

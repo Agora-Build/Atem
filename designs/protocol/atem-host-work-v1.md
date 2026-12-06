@@ -839,7 +839,8 @@ dropped.
 - **Not implemented:** store-and-forward. Channel records can't be replayed on
   a new channel, so a Station can't deliver a stored envelope for its sender,
   and dispatch needs the sender's live channel. There is no origin proof for
-  a channel sender. Behind the debug-only hook of §11, a delegated sender's
+  a channel sender. Where §11's delegated work runs (an opted-in host,
+  `[host_senders] enabled = true`), a delegated sender's
   task is dispatched by the host without its sender's channel (§11.6), and
   host-to-host senders (`host.senders`) send signed, sealed objects through
   the receiving host's mailbox on the Station (§11.5); everyone else's work
@@ -848,8 +849,9 @@ dropped.
   its agent submits moves it to `awaiting_result`; otherwise it expires at
   `expires_at`), and deleting or archiving the host's records (every record
   is kept; only payloads go, §9). A delegated sender's unknown outcome is
-  resolved by hand behind the debug-only hook of §11 (`work_resolve`, §11.2;
-  the owner's `atem task resolve`, §11.6 "On the host").
+  resolved by hand where §11's delegated work runs (`work_resolve`, §11.2;
+  the owner's `atem task resolve`, §11.6 "On the host", which works in every
+  mode).
 
 ## 11. Delegated work
 
@@ -866,8 +868,107 @@ three features, defined in `atem_client::session::host_work`
 | `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` and `host_enc_key_new` (session-v1 R9.8, R9.14; §11.5, "The routine rotation of a host's key"); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (agreed with Astation 2026-11-16) |
 
 In an ordinary build, `[host_senders].enabled = true` activates
-`host.senders` and `host.delegated` at startup. An opted-out runtime keeps
-enforcing previously persisted service control feeds. In debug builds the
+`host.senders` and `host.delegated` at startup. A runtime decides at each
+start which of three modes it runs, and `runtime.log` names it and why
+(`delegated host work: on`, `controls only` or `off`):
+
+- **On**: opted in (or the debug hook below): everything this section
+  describes.
+- **Controls only** (**Atem's reading of the owner's decision of
+  2026-12-06, for Astation's agreement on #120**): not opted in, while the
+  host-work store keeps something of an earlier opt-in, read at the start:
+  a service its committed standings show revoked or held, a control state
+  not settled (never read in full, a reset under way, a service's record
+  waiting to apply, a part the load's strict reader refuses), or a
+  delegated task not settled (one of unknown outcome included). The host
+  keeps only the control feeds' enforcement for services: it reads its own
+  Station's feed (`heads`, `control_sync`, `control_ack`, the device-list
+  fetch its gate needs, the local link's proxied route proof), every
+  service is `busy`, `revocations not yet checked`, until the control state
+  is loaded and read, a revoked or held service is refused as on an
+  opted-in host, and a new host identity's store keeps a control state
+  when the store it replaces kept one (revoke is final). Nothing else: its
+  welcome lists neither `host.delegated` nor `host.senders` (so
+  `work_interrupt`, `work_resolve` and `control_records` are refused as ops
+  of features it doesn't list), new tasks of native members and covered
+  services are v1, and it never turns a store without a control state into
+  one with. Delegated tasks already admitted finish or expire under the
+  rule for `host.delegated` turned off (§11.6, "Details": an unstarted one
+  stays `blocked`, `host.delegated is off`, and expires at its deadline; a
+  started one follows its receipt, its turn interrupted at its deadline);
+  the owner resolves one of unknown outcome with `atem task resolve`. A
+  revoked service keeps the host reading its feed until a manager removes
+  that service from the device list (**the removal: agreed with Astation,
+  #120 7450924202**) and the acknowledgments for its records are delivered
+  (**the acknowledgments: Atem's own condition, stricter than that
+  answer**): the revoke stops counting only once the pinned device list,
+  as this host committed and durably applied it (the same account and
+  genesis as the revoke's part, its fences durable, no freeze, fault,
+  intent or carriage record pending), holds a signed, effective removal of
+  that exact service (the shared verifier keeps the removed member and
+  refuses its id again; an expired grant, a Portal status or absence from
+  the members in effect is no removal), and the acknowledgments' book owes
+  nothing for that service's records. A result kept only to go again once
+  per connection (a revoke not signed by the service itself, an
+  `interrupt_running` result, a kept duplicate) is delivered once a
+  connection it went on ended with no `control_ack_refused`, or lasted 10
+  minutes on `D` with none: the rule that spends a result that goes once
+  (§11.4). The book judges it where it would spend a result that goes
+  once: at its next write after that connection ended (the next
+  connection's first, as a rule), or once the 10 minutes passed on the
+  same one; it marks the row delivered then, and keeps the mark when the
+  result goes again. A refusal, or a suspension (which counts for every
+  connection on its socket), read before that judgement leaves no mark:
+  what went there goes again on the next connection and is judged there
+  afresh. One read after it doesn't undo a mark already written, just as
+  it doesn't bring back a result that goes once already spent (the result
+  still goes again). What the book sends doesn't depend on the mark, a
+  mark that doesn't read is none, and a mark it couldn't write leaves the
+  row owed. A row with no delivered mark (never sent, sent on a connection
+  whose refusal or suspension was read before its judgement, or sent when
+  the run stopped before its connection ended), one that goes once until
+  the book spends it, a service's own revoke until the book drops it, its
+  window over (§11.4: resent until 25 hours after its `issued_at`), a row
+  that doesn't read and a table that can't be read are owed. A service
+  held, then revoked, counts as revoked: the removal ends its hold too
+  (nothing releases a hold after a revoke; the state keeps it held). This
+  changes the start's mode only: the revoke's part, its standing, the
+  receipts and every result owed are kept as they are, and any run that
+  reads them (opted in, or controls only for another reason) enforces the
+  revoke as before. A hold ends with its release, a
+  state not settled once read in full and its records applied, a
+  delegated task once finished, expired or resolved. `atem status` (`Host
+  senders:`) and `atem runtime check` say what is kept and what ends it.
+  Moving `runtime/host-work.sqlite` aside is no opt-out: it discards the
+  evidence the store holds (Astation, #120 7450924202).
+- **Off**: not opted in and nothing kept: host work v1, no Station control
+  call, as without delegated host work. Results still owed the Station for
+  records that left nothing in force (a `cover`, a `release`), unsent when
+  the last run stopped, aren't sent once the host is off.
+
+The mode is decided at the start only: what a run settles meanwhile (a
+release, the last delegated task) counts at the next start. The start reads the
+host-work store as the runtime's own open does (read-write, never made,
+never through a symlink), so a hot rollback journal left by a run killed
+mid-write is rolled back before anything is read, and reads each stored
+service part as a load does, against the pinned device list. A store that
+exists and can't be read at the start (damaged, not private) runs for that
+run what reading a control state needs: the Station link (its messages and
+device-list fetch), the proxied route proof on Astation's local link and
+the delegated clock. Services are `busy`, `revocations not yet checked`,
+while the runtime's own open can't read the store (a revoked service is
+never revived by damage), and follow what that open finds once it can;
+nothing delegated is admitted or advertised (no `host.delegated`), and no
+control table is made (confirmed by Astation, #120 7450924202). To
+recover it, restore it from a backup and restart; moving it aside loses
+its records and the evidence they hold. Control tables are made only by an opted-in host,
+or by a new identity's store replacing one that kept a control state: a
+store without one never gets them otherwise.
+`runtime.log` names at each start what runs and why. What this section
+marks as built behind the debug-only hook (or "the hook"), written before
+#227, is what an opted-in host runs in every build (the **On** mode); only
+`host.alerts` (§11.3 and its push hints) and the test hooks' crash points
+and holds stay debug-only. In debug builds the
 test hook can also enable delegated features: an `atem runtime` started with
 `ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]` in its own
 environment (no client passes `ATEM_TEST_*` to a runtime it starts) lists
@@ -1403,7 +1504,16 @@ applies again; what needs the session host comes after that commit.
   one is unread from then. A host that never had a
   control state (hosting never configured, or never enabled, and no store)
   refuses no service: services keep session-v1 as without delegated tasks.
-  This never depends on the advertised `host.delegated`. On such a host the
+  This never depends on the advertised `host.delegated`. A host that isn't
+  opted in keeps one only in the "controls only" mode (§11): one whose
+  store keeps no service revoked or held, no control state still to
+  settle and no delegated task open runs v1 and refuses no service (Atem's
+  reading of the owner's decision of 2026-12-06, for Astation's agreement;
+  a revoked service the device list removed, the acknowledgments for its
+  records delivered, no longer counts: the removal agreed with Astation,
+  #120 7450924202; the acknowledgments Atem's own condition, stricter
+  than that answer).
+  On such a host the
   state is unchecked while it:
   - is damaged (a control part that doesn't read);
   - doesn't load (the store can't be opened or bound; a runtime starts
@@ -1556,11 +1666,15 @@ applies again; what needs the session host comes after that commit.
   which this identity's store loads and reads its feed
   while paused. Until then, and until the new store's first complete
   read, every service is `busy` (above).
-- **With `host.delegated` off** (the hook removed with delegated tasks
-  left), there is no Station sync and no carried record: only a pending
-  record re-verified when the device list moves still acts, and it
-  reaches the tasks the store holds, but nothing of session-v1: no fence
-  (a revoke's or a hold's), and no `hello` refused for the control state.
+- **With `host.delegated` off** (the opt-in turned off, or the hook
+  removed, with delegated tasks left): the start runs §11's controls-only
+  mode while such a task is open or the store keeps a service revoked or
+  held, or a control state not settled: the Station's feed is read and
+  enforced for services as above, and the tasks finish or expire (§11.6).
+  A host that keeps nothing runs §11's **Off** mode: no
+  Station sync, no carried record, nothing of session-v1 refused for the
+  control state (**Atem's reading of the owner's decision of 2026-12-06,
+  for Astation's agreement on #120**).
 
 **Resets** (**Atem's proposal, agreed with Astation (2026-11-11, #120
 comment 6810116314) and Auth/Portal (2026-11-12, #147 comment 6813332550)**: design I.5.2's snapshot re-issues "the latest revoke, hold or
@@ -2851,12 +2965,14 @@ A host reads each Station's control feed, acknowledges what it applied and
 fetches its own device list over its one link; the Station counts the
 acknowledgments and reports revocations to the Portal (design I.5.8,
 "Transport", "Which host is calling", "Heads", "Acknowledgment" and
-"Delivery progress is not application"; I.6.5). Release builds make none
-of these calls in this version. **Built in step 4 (2026-11-14), behind the
-debug-only hook:** with `host.delegated` on, the host makes all three of
+"Delivery progress is not application"; I.6.5). A host in §11's **Off**
+mode (not opted in, nothing kept) makes none of these calls. **Built in step 4 (2026-11-14), behind the
+debug-only hook:** with the control feeds on (an opted-in host, or §11's
+controls-only mode), the host makes all three of
 its calls, `membership_fetch`, `control_sync` and `control_ack`. They are
 relay messages, not session ops, so no welcome feature gates them: the
-host's own `host.delegated` does. (This section said they arrive "with
+host's own setting does (`host.delegated` in step 4; since #227 its control
+feeds, from the mode its start decides, §11). (This section said they arrive "with
 `host.senders` and delegated work"; the design's V.2 puts the feeds and
 the host's own fetch in step 4, Part I, so they come with `host.delegated`
 alone: **Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470)**. Astation agreed to the
@@ -3090,8 +3206,9 @@ calling"):
   the host's `host_channel_key` at its device list's head, carried through
   the proxy.
 
-**Built on the host** (**Atem's reading**, behind the debug-only hook
-`host.delegated`; session-v1 R9.7b, "Through Astation's `:8080` proxy").
+**Built on the host** (**Atem's reading**, with the control feeds on: an
+opted-in host, or §11's controls-only mode; session-v1 R9.7b, "Through
+Astation's `:8080` proxy").
 Through `:8080` the host answers the Station's challenge, which Astation's
 proxy forwards with the proof and the verdict unchanged, on its local link
 once Astation authenticated that link as the paired Astation, through the
@@ -3138,8 +3255,8 @@ Station refuses the link's calls as it does today, so the gate stays
 closed until a fresh proof verifies, and `atem status`'s `Control feeds:`
 line shows that refusal. The
 calls themselves (`control_sync`, `membership_fetch`, `control_ack` and
-the Station's `heads`) are unchanged. With the hook off a local link
-ignores the challenge, as before.
+the Station's `heads`) are unchanged. With the control feeds off (§11's
+**Off** mode) a local link ignores the challenge, as before.
 
 **One feed per account** (**Atem's proposal, agreed with Astation
 (2026-11-11, #120 comment 6810116314), for Auth/Portal's agreement**; the design's "each Station's control feed"
@@ -3593,10 +3710,11 @@ own Station's feed:
   native-signed record until every effect it carries is in force on every
   host it covers.
 
-**On the host (step 4; behind the debug-only `host.delegated`
-hook, so no release build sends one).** The host's book of what it owes
-its own Station (`src/runtime/delegated/acks.rs`, the `control_acks`
-table of `host-work.sqlite`, made only with the hook on):
+**On the host (step 4; with the control feeds on, an opted-in host or
+§11's controls-only mode: a host that is off sends none).** The host's book
+of what it owes its own Station (`src/runtime/delegated/acks.rs`, the
+`control_acks` table of `host-work.sqlite`, made only by an opted-in host,
+or for a new identity's store replacing one that kept a control state):
 
 - **Durable before acknowledged, as built.** Each record's result is
   written in the transaction that applies the record (a page's, or a
@@ -3970,8 +4088,9 @@ object each and may be up to 512 KiB (owner choice 13, so a host sender's Messag
 §5's 240 KiB bound): R9.9's drop-unread rule then exempts them up to that
 bound (**changed agreed meaning, agreed with Astation (2026-11-16, #120
 comment 6903887341)** with the mailbox calls' rule 9; session-v1 R9.9).
-Their wire is §11.5's ("The mailbox calls"). Behind the debug-only hook,
-the host's link reader keeps that bound for the mailbox messages.
+Their wire is §11.5's ("The mailbox calls"). With `host.senders` on (the
+opt-in, or the debug hook), the host's link reader keeps that bound for the
+mailbox messages.
 
 #### Fixtures
 
@@ -4699,7 +4818,7 @@ the two ends the agreed text names).
   entire pairing directory can restore older state and stamp the window
   again.
   **Erasure at the deadline** waits for the next pass at which the list
-  serves and `D` reads (the hook on; the pass is due at the deadline on
+  serves and `D` reads (`host.senders` on; the pass is due at the deadline on
   `D` and at the ceiling on the counter, or another boot, both read from
   the pass's own reading): nothing is opened with the key meanwhile, since
   every open brings the key file to the list first and judges the window
@@ -4740,7 +4859,8 @@ the two ends the agreed text names).
   of its end on the delegated clock and its elapsed ceiling, placed on the
   wall clock of the status's own reading of the counter, and that a reboot
   ends it; after one, that it goes at the next check), from the key file,
-  while the debug hook's `host.senders` is on. Ordinary-host opt-in status
+  while the running runtime runs `host.senders` (the opt-in, or the debug
+  hook). Ordinary-host opt-in status
   is available through the authenticated native read above.
 - **What a rotation can't do**: static-key HPKE gives no forward secrecy
   across a key compromise (design VI); `retire_previous` stops new exposure
@@ -4869,9 +4989,9 @@ choice, a Station that answers otherwise doesn't match the vectors):
   a Station that mints random ids (as it should) compares them up to a
   one-to-one renaming learned from the `heads`, answers and states.
 
-**On the receiving host** (built behind the debug-only hook's
-`host.senders`, which needs `host.delegated`; `runtime/delegated/mailbox.rs`,
-`mailbox_store.rs`, `mail_pass.rs`; with the hook off a host reads its link
+**On the receiving host** (built with `host.senders`, the release opt-in or
+the debug hook's, which needs `host.delegated`; `runtime/delegated/mailbox.rs`,
+`mailbox_store.rs`, `mail_pass.rs`; with it off a host reads its link
 exactly as without this section):
 
 - its Station link reads `heads` with its mailbox head (rule 6), keeps 512
@@ -5248,9 +5368,9 @@ exactly as without this section):
     stage 1's local task becomes `outcome_unknown` there). Without every
     condition the recipient resolves to the running agents only.
 
-**On the sending host** (built behind the debug-only hook's
-`host.senders`, with `host.delegated`; `runtime/delegated/send_plan.rs`,
-`remote_send.rs`, `outbox.rs`, `puts.rs`, `send_pass.rs`; with the hook off
+**On the sending host** (built with `host.senders`, the release opt-in or
+the debug hook's, with `host.delegated`; `runtime/delegated/send_plan.rs`,
+`remote_send.rs`, `outbox.rs`, `puts.rs`, `send_pass.rs`; with it off
 `atem message send` is stage 1's):
 
 - `atem message send` plans its target hosts from this host's committed
@@ -6056,8 +6176,8 @@ Astation requires, so a build without it couldn't pair.
   changed meanwhile (`atem unpair`, a new `atem pair`), with its own
   reason. A ceremony over a device list still pinned (only when the
   verification state was lost while the list stayed, as a re-verify on the
-  live link) replaces the live generation's record too; with the hook on,
-  a reconcile at the old generation can rebuild it until the pin adds the
+  live link) replaces the live generation's record too; with `host.senders`
+  on, a reconcile at the old generation can rebuild it until the pin adds the
   revealed id again, within the accepted residual for a record of another
   generation. The private key stays in memory until the pin.
 - **At the pin** the key is kept as the `current` key of
@@ -6145,8 +6265,8 @@ ending it), Astation agreed on 2026-12-05 (#120 comment 7430346822), each
 marked agreed where it is stated.
 Earlier: the receiving host's mailbox readings
 ([#120 comment 6938206284][c-6938206284]) and this section's wire ([#120
-comment 6903887341][c-6903887341]). All of it runs only behind the
-debug-only hook.
+comment 6903887341][c-6903887341]). All of it runs only with
+`host.senders` on: the release opt-in, or the debug hook.
 
 - **The host's acknowledgment of a host sender's revoke entry**, built
   behind the hook on 2026-11-23 (§11.4, "On the host", "A host sender's
@@ -6166,7 +6286,7 @@ debug-only hook.
 [c-6938206284]: https://github.com/Agora-Build/Atem/issues/120#issuecomment-6938206284
 [mailbox-calls]: #the-mailbox-calls-agreed-with-astation-2026-11-16
 
-### 11.6 Delegated lifecycle (built behind a debug-only hook; not advertised)
+### 11.6 Delegated lifecycle (a release opt-in, default off)
 
 Behind `host.delegated`, a task from a **delegated sender** has a lifecycle
 the host owns (design I.1 to I.6): it runs while the sender is offline,
@@ -6175,7 +6295,10 @@ signed data stops it. The delegated senders are a service its Station's
 control feed covers, a native member, and a host sender (`host:<host_id>`,
 on hosts that list `host.senders`). Browser grants, services no feed
 covers and `local` keep this document's v1 lifecycle (design I.1.3).
-No release build runs any of it in this version. The host built it in step
+A host runs it only when opted in (`[host_senders] enabled = true`, §11's
+**On**; in a debug build also with the hook); one in §11's controls-only
+mode only lets the tasks admitted earlier finish or expire under the rule
+for `host.delegated` turned off. The host built it in step
 4 of the design's order of work (2026-11-14), with the session-v1 revision
 of R9.14, behind the debug-only hook of §11; host senders' part is built
 behind the same hook's `host.senders`: the receiving host's rules below
@@ -6466,8 +6589,8 @@ As built in step 4:
   `session closed` not yet processed: the task becomes `expired`, not
   `failed`. Design I.6.3, "As built in step 4", has the details.
 - **With `host.delegated` turned off after tasks were accepted** (the
-  debug-only hook removed), a started task's turn is still interrupted at
-  its deadline.
+  opt-in turned off, §11's controls-only mode, or the debug-only hook
+  removed), a started task's turn is still interrupted at its deadline.
 - **A task of unknown outcome. Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470).**
   It gets no deadline interrupt: the host can't identify its turn (design
   I.6.3; its alert tells the owner, §11.3, "Unknown outcomes" below). So a

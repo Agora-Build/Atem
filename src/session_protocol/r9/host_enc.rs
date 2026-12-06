@@ -13,10 +13,11 @@
 //!   requires it (agreed with Astation 2026-11-16, no compatibility): it
 //!   becomes the key file's `current` key for the ceremony's trust
 //!   generation.
-//! - **Behind the debug-only hook's `host.senders`:** everything else (a
-//!   key made at a start, `host_enc_key_get`, `host_enc_key_new`, the stamp,
-//!   following the list, the receiver). With the hook off none of it runs:
-//!   both ops keep their refusal.
+//! - **Behind `host.senders`** (the `[host_senders]` opt-in, or the
+//!   debug-only hook): everything else (a key made at a start,
+//!   `host_enc_key_get`, `host_enc_key_new`, the stamp, following the list,
+//!   the receiver). With it off none of it runs: both ops keep their
+//!   refusal.
 //!
 //! ```text
 //! <profile>/pairing/host_enc_key        {"v":2,"host_trust_gen":N,
@@ -50,7 +51,8 @@
 //!     the ceremony's new `host_channel_key` (`enc_sig`), its id recorded
 //!     before the reveal carries it, and kept with the device list's pin as
 //!     the `current` key (in every build);
-//!   - with the hook, made at a runtime start (or a reopen of the list) on
+//!   - with `host.senders` on (the opt-in, or the debug hook), made at a
+//!     runtime start (or a reopen of the list) on
 //!     a pinned host that holds none for its generation (pinned before the
 //!     ceremony carried a key, or its key file lost or moved aside since).
 //!     One of an earlier generation is replaced then; one that can't be
@@ -58,7 +60,8 @@
 //!     why).
 //!
 //!   Later keys of the generation come from `host_enc_key_new` (the
-//!   routine rotation, below), and with the hook from `ensure` too, after a
+//!   routine rotation, below), and with `host.senders` on from `ensure`
+//!   too, after a
 //!   lost key file. A pin replaces both files with its
 //!   ceremony's; a pin taken back removes the key and keeps the record (the
 //!   reveal handed the key's id out); `atem unpair` deletes both. One left
@@ -1945,9 +1948,9 @@ pub(crate) fn recipient_with(
 /// name) shows the end on `D` only, as such. A reboot since the stamp, or
 /// the counter below it, says it goes at the next check. `None` without a
 /// key file (whichever build made it). `atem status` shows it only while the
-/// debug hook's `host.senders` is on: only then does a runtime reconcile
-/// the file with the list, so in a release build it could name a key the
-/// list has voided.
+/// running runtime reports `host.senders` on (the opt-in, or the debug
+/// hook): only then does a runtime reconcile the file with the list, so
+/// otherwise it could name a key the list has voided.
 pub fn status_text(
     pairing: &PairingPaths,
     now: impl FnOnce() -> Option<(BootAt, u64)>,

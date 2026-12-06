@@ -1172,7 +1172,7 @@ fn a_receipt_database_fault_leaves_every_service_unchecked() {
 /// Re-review of the M3 fix: with hosting on, a `host-work.sqlite` that can't
 /// be opened marks the control state unreadable and also faults the receipt
 /// database (`Store::open` fails, `work_fail`). `atem status` then names the
-/// store and the way out (move it aside or restore it), not the receipt
+/// store and the way out (restore it from a backup), not the receipt
 /// database's restart alone, which fails the same way.
 #[test]
 fn a_store_that_cant_be_opened_says_so_in_the_status_not_the_receipt_fault() {
@@ -1213,7 +1213,7 @@ fn a_store_that_cant_be_opened_says_so_in_the_status_not_the_receipt_fault() {
         let line = rig.bridge.feeds_status().unwrap_or_default();
         assert!(
             line.ends_with(&format!(
-                "; services are refused (busy) until the control state loads: {} can't be opened (move it aside or restore it, then run `atem runtime restart`)",
+                "; services are refused (busy) until the control state loads: {} can't be opened (restore it from a backup, then run `atem runtime restart`; moving it aside loses its records and the evidence they hold)",
                 store.display()
             )),
             "{line}"
@@ -2267,6 +2267,114 @@ fn a_bridge_opened_with_the_hook_starts_refusing_services() {
         )
         .unwrap();
         assert!(!off.r9.services_unchecked());
+    });
+}
+
+/// #227 review I1, in the bridge: a profile that never opted in, agent
+/// hosting on, whose store can't be read at the start: every service's
+/// `hello` is refused from the start (fail closed: the store may keep a
+/// revocation) and stays so while the store doesn't open, the store left as
+/// it was; nothing delegated is admitted or advertised (no
+/// `host.delegated`). The same profile with a hot journal in its store
+/// instead: rolled back at the start, nothing turned on, the store opened
+/// for hosting with no control table and no service refused.
+#[test]
+fn a_never_opted_in_profile_refuses_services_only_for_a_store_it_cant_read() {
+    use std::os::unix::fs::PermissionsExt;
+    local_test(async |root| {
+        let toml = root.join("runtime.toml");
+        std::fs::write(&toml, "version = 1\nenabled = true\n").unwrap();
+        std::fs::set_permissions(&toml, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let state = root.join("runtime");
+        crate::runtime::worker::private_dir(&state).unwrap();
+        let store = state.join("host-work.sqlite");
+        let garbage = vec![0xA5u8; 8192];
+        std::fs::write(&store, &garbage).unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let open = |features| {
+            let mut bridge = HostBridge::open_with_features(
+                &state.join("journal"),
+                None,
+                Clock::default(),
+                features,
+            )
+            .unwrap();
+            bridge.work.available = true;
+            bridge.work.refresh = Instant::now();
+            bridge
+        };
+        let delegated = |bridge: &HostBridge| {
+            bridge
+                .r9
+                .advertised_features()
+                .iter()
+                .any(|f| f == hw::DELEGATED_FEATURE)
+        };
+        let (features, mode) = crate::runtime::host_work::startup(root);
+        assert!(features.controls && !features.delegated);
+        let crate::runtime::host_work::HostMode::ControlsOnly(Err(why)) = mode.clone() else {
+            panic!("{mode:?}");
+        };
+        let mut bridge = open(features);
+        bridge.set_start_mode(Some(mode));
+        assert!(bridge.r9.services_unchecked(), "refused from the start");
+        // Review M6: `Host senders:` keeps the start's reason, and tells a
+        // store not open yet from one that can't be opened.
+        assert_eq!(
+            bridge.host_senders_status().unwrap(),
+            format!(
+                "disabled; kept: control-feed enforcement; {} isn't open yet (it couldn't be read at the start: {why})",
+                store.display()
+            )
+        );
+        bridge.work_config();
+        assert!(matches!(
+            bridge.work.kept,
+            Some(super::KeptControls::Unreadable)
+        ));
+        assert!(bridge.controls_unchecked());
+        assert_eq!(
+            bridge.host_senders_status().unwrap(),
+            format!(
+                "disabled; kept: control-feed enforcement, services refused (busy) while {} can't be read ({why}); restore it from a backup, then run `atem runtime restart` (moving it aside loses its records and the evidence they hold)",
+                store.display()
+            )
+        );
+        assert!(!delegated(&bridge));
+        assert_eq!(std::fs::read(&store).unwrap(), garbage, "left as it was");
+        drop(bridge);
+
+        std::fs::remove_file(&store).unwrap();
+        crate::runtime::host_work::hot_journal_store(&state);
+        let (features, _) = crate::runtime::host_work::startup(root);
+        assert_eq!(features, HostFeatures::default());
+        let mut bridge = open(features);
+        assert!(!bridge.r9.services_unchecked());
+        bridge.work_config();
+        assert!(bridge.hosting_enabled());
+        assert!(
+            bridge
+                .r9
+                .advertised_features()
+                .iter()
+                .any(|f| f == hw::WORK_FEATURE),
+            "hosting runs"
+        );
+        assert!(!delegated(&bridge));
+        assert!(!bridge.controls_unchecked());
+        let tables: i64 = bridge
+            .work
+            .store
+            .as_ref()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name LIKE 'control%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0, "no control table");
     });
 }
 

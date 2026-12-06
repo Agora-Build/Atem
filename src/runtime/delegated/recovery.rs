@@ -155,7 +155,7 @@ impl HostBridge {
             expired.extend(store.settle_awaiting_delegated(d)?);
         }
         steps.push(RecoveryStep::Deadlines(expired));
-        if self.features.delegated {
+        if self.features.controls {
             self.feeds_restart();
         }
         steps.push(RecoveryStep::GatesClosed);

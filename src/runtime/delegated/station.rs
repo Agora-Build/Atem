@@ -1,9 +1,10 @@
 //! The host's Station link (the delegated host-work design I.5.8;
 //! host-work-v1 §11.4): the Station's messages to this host on Atem's one
 //! link, read strictly by the shared reader (`atem_client::control::relay`),
-//! and the calls the host makes. Only with `host.delegated` on (step 4's
-//! Decision 11): no welcome feature gates relay messages, so the hook is
-//! the switch, and no call reaches today's relay or Station otherwise.
+//! and the calls the host makes. Only with the control feeds on (opted in,
+//! or controls only; step 4's Decision 11): no welcome feature gates relay
+//! messages, so the host's mode is the switch, and no call reaches the
+//! relay or Station otherwise.
 //!
 //! The link is whichever the host has: the relay (Astation authenticating
 //! it), Astation's local `:8080` (which proxies the calls to the Station),
@@ -165,7 +166,7 @@ pub struct Station {
     pub fetch: DeviceListFetch,
     /// The sync of the host's own Station's control feed.
     pub feed: FeedSync,
-    /// `host.senders` (the hook's, with `host.delegated`): `heads` is read
+    /// `host.senders` (the opt-in's, or the hook's with `host.delegated`): `heads` is read
     /// with its mailbox head (host-work-v1 §11.5 rule 6). Off, the link
     /// reads exactly as main.
     senders: bool,

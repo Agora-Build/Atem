@@ -1,9 +1,9 @@
 //! The sending host's live puts on its Station link (host-work-v1 §11.5,
-//! "The mailbox calls", rule 8), behind the debug-only hook's
-//! `host.senders`: what goes to the Station for the put engine's due rows
-//! ([`super::outbox`]), and which answers apply. Pure: the rows are handed
-//! in ([`PutClient::take`]) and the store's writes are the bridge's
-//! (`send_pass.rs`).
+//! "The mailbox calls", rule 8), behind `host.senders` (the `[host_senders]`
+//! opt-in, or the debug-only hook): what goes to the Station for the put
+//! engine's due rows ([`super::outbox`]), and which answers apply. Pure: the
+//! rows are handed in ([`PutClient::take`]) and the store's writes are the
+//! bridge's (`send_pass.rs`).
 //!
 //! - Puts go only once the Station associated the link with this host
 //!   (rule 1): after a `heads` on this link generation announcing this

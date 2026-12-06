@@ -1,12 +1,14 @@
 # Delegated host work and host-to-host senders: one design
 
-Status: **agreed; step 4 (Part I's host side) and Atem's side of Part II (host senders) built behind a debug-only
-hook and advertised by no release build; the rest planned** (2026-11-17; "Step 4 built" and "Part II built on
-Atem's side" below). Agreed by Atem, Astation and Auth/Portal on 2026-11-08
+Status: **agreed; step 4 (Part I's host side) and Atem's side of Part II (host senders) built, a release opt-in
+since #227 (`[host_senders] enabled = true` in the private `runtime.toml`, default off; `host.alerts` stays
+debug-only); the rest planned** (2026-11-17; "Step 4 built" and "Part II built on Atem's side" below). Agreed by Atem, Astation and Auth/Portal on 2026-11-08
 (revision 6b); the owner decided every choice (Appendix A, and owner choice 20 on 2026-11-08). Astation's
 confirmation is [Atem #120](https://github.com/Agora-Build/Atem/issues/120#issuecomment-6715069931); Portal PR #31
 records the agreement as D29. Nothing activates (features unadvertised, the signing gate closed) until the
-cross-team schemas are published, every strict verifier is compatible and the joint checks pass (V.2). Amended by
+cross-team schemas are published, every strict verifier is compatible and the joint checks pass (V.2); since #227
+Atem's side is a release opt-in: a host lists `host.delegated` and `host.senders` only when its owner opts in, and
+the signing gate stays as V.2 says (host-work-v1 §11 names the modes a host's start decides). Amended by
 the owner on 2026-11-15: Atem hosts talk to each other only as host senders, with no Station integration between
 them ("Amended by owner decision, 2026-11-15" below).
 
@@ -103,11 +105,17 @@ re-signing; host-work-v1 §11.4 wire rule 10). The design text below is unchange
 - with them, R9.7a's `expired` at a channel's lifetime end and the device-list verifier's inventory in `welcome`. The
   framing shipped before (PR #124, bindings #145).
 
-Only a debug build's `atem runtime` started with `ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]` in its own
-environment runs any of it, and only such a runtime lists `host.delegated` and `host.alerts` in its `welcome`. Release
-builds compile the hook out: no feature, no Station call, hosting as before. The same hook takes `host.senders` (only
-with `host.delegated`) for Atem's side of Part II ("Part II built on Atem's side" below). The signing gate stays
-closed. Activation is a later owner decision, after the joint check (V.2 step 7,
+Until #227 only a debug build's `atem runtime` started with `ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]`
+in its own environment ran any of it. Since #227 a runtime whose `runtime.toml` says `[host_senders] enabled = true`
+runs it in every build and lists `host.delegated` (with `host.senders`, Part II) in its `welcome`; the hook, which
+release builds compile out, still turns it on in a debug build and alone adds `host.alerts`. A host that isn't opted
+in runs host-work-v1 §11's controls-only mode while its store keeps something of an earlier opt-in or can't be read
+at the start (only the control feeds' enforcement for services, delegated tasks finishing or expiring; **Atem's
+reading of the owner's decision of 2026-12-06, for Astation's agreement on #120**), else none of it: no delegated
+feature (only `host.senders.status`, which every r9 welcome lists), no Station call, hosting as before. The
+same hook takes `host.senders` (only with `host.delegated`) for Atem's side of Part II ("Part II built on Atem's side"
+below). The signing gate stays
+closed. Activation beyond the opt-in is a later owner decision, after the joint check (V.2 step 7,
 VII.A); a dev host turns the features on as [agent-hosting.md](agent-hosting.md) section 14 says ("Delegated work
 on a dev host"). The contracts say what is built: host-work-v1 §11 (its "as built in step 4" passages) and session-v1
 R9.14. Astation answered step 4's contract questions on 2026-11-13 (#120 comments 6848326392 and 6848463998, #164
@@ -164,8 +172,10 @@ proposals (2026-11-15, agreed with Astation 2026-11-16)".
 
 **Part II built on Atem's side, behind the same debug-only hook (2026-11-17).** With `host.senders` (only with
 `host.delegated`), a debug build's `atem runtime` lists `host.senders` in its `welcome` while hosting is on and runs
-Atem's side of host senders, as the sending host and as the receiving host. With the hook off, and in every
-release build, none of it runs, and a `runtime.toml` that names a host-sender principal doesn't load. Each Part II
+Atem's side of host senders, as the sending host and as the receiving host. Until #227, with the hook off and in
+every release build none of it ran, and a `runtime.toml` that named a host-sender principal didn't load; since #227
+the `[host_senders] enabled = true` opt-in turns it on in every build, and such a file loads opted in or not (the
+consent is kept while host senders are off). Each Part II
 section opens with what of it is built; in short:
 - the host encryption key and `host_enc_key_get` (II.4.1);
 - on the receiving host: who `host:<host_id>` is, the route consents and both locks (II.2), the device list's effects
@@ -229,7 +239,7 @@ design; next to it stays only the diagram of the flows. It merges two designs:
   branch `feat/agent-collaboration`, `3e60fcc`).
 
 Nothing here is built. (**Status since agreement:** the prompt framing is built, and so are step 4, Part I's host side,
-and Atem's side of Part II, behind a debug-only hook and advertised by no release build; see the status block.) The
+and Atem's side of Part II, a release opt-in since #227; see the status block.) The
 owner has decided every
 choice: those of Appendix A on 2026-11-07, and owner choice 20,
 which Astation's review raised, on 2026-11-08 (VIII.2). Nothing is built from this design until Atem, Astation and
@@ -279,7 +289,7 @@ planned only (agent-collaboration.md §17, "Known limits"). Atem doesn't track w
 | **Owner decision 2026-11-07** | A change that applies the owner's decisions (Appendix A) |
 | **Owner decision 2026-11-08** | A change that applies the owner's decision on owner choice 20 (VIII.2) |
 | **Changed after Astation's review** | A change from Astation's review of revision 5b (revision 6) |
-| **Built**, **Not built** (and "As built in step 4") | What of a section Atem has built since the agreement, behind the debug-only hook unless it says otherwise; the design text after it is unchanged |
+| **Built**, **Not built** (and "As built in step 4") | What of a section Atem has built since the agreement, behind the debug-only hook unless it says otherwise (since #227 a release opt-in, `[host_senders] enabled = true`, except `host.alerts`, which stays debug-only); the design text after it is unchanged |
 
 Atem facts are cited by file and section. Atem files are on `feat/agent-collaboration` (`3e60fcc`). Short names:
 **session-v1** is `designs/protocol/atem-session-v1.md` (R9.x is its r9 appendix), **host-work-v1** is
@@ -730,7 +740,8 @@ R4 bounds accepted tasks by their original deadline (at most 24 h after admissio
   - A receipt-database fault holds the intents, which live in that database, until the restart it asks for. Recovery
     step 3 (I.6.2) and the first pass carry them out then.
   - A runtime started while paused opens and recovers its store only once hosting is on.
-- **With `host.delegated` turned off after tasks were accepted** (a debug-only hook in step 4), a started
+- **With `host.delegated` turned off after tasks were accepted** (a debug-only hook in step 4; since #227 the
+  opt-in turned off, host-work-v1 §11's controls-only mode), a started
   task's turn is still interrupted at its deadline. Atem-internal.
 
 ### I.4.5 Queries, cancel, complete, replies, and new operations
@@ -1861,8 +1872,9 @@ list, with its own sequence, head, carriage, rollback protection and fork rule.
 
 ### II.2.3 Route consent
 
-**Built behind the debug-only hook:** a route's `principals` take `project:<name>` and `host:<host_id>` only with
-`host.senders` (without it, and in every release build, a file that names one doesn't load); `atem runtime check`
+**Built** (a release opt-in since #227): a route's `principals` take `project:<name>` and `host:<host_id>` in every
+build, opted in or not (the consent is kept while host senders are off; until #227 only with `host.senders`, a file
+naming one not loading otherwise); `atem runtime check`
 prints a route's principals apart from its labels; admission and the start check need both locks (host-work-v1 §11.6,
 "Both locks"; hosting §2).
 
@@ -3247,8 +3259,9 @@ I.9) and Astation.
   within the device-list addressing of II.6 (`project:<name>` and `atem:<atem_id>[/<route_id>]` choose the hosts,
   each host expands the labels and answers `no_match`), and only inside host-sender envelopes: no channel carries
   `select` (host-work-v1 §11.5). The directory record that would show `host.senders` comes later (II.6). **Built:**
-  only a debug build's runtime with the debug-only hook's `host.senders` lists it, with hosting on; no release build
-  does (the status block, "Part II built on Atem's side").
+  a runtime lists it with hosting on when its `runtime.toml` opts in (`[host_senders] enabled = true`, since #227),
+  or, in a debug build, with the debug-only hook's `host.senders`; a host that isn't opted in doesn't (the status
+  block, "Part II built on Atem's side").
 - **Observable behaviour behind `host.delegated`.**
   - `receipt_id` is per attempt.
   - `outcome_unknown` doesn't expire, and a running turn is interrupted at its deadline.
@@ -3299,7 +3312,8 @@ Nothing is merged or deployed before step 1.
    not used between Atem hosts (II.1), so Astation builds none of it for Atem-to-Atem; step 9 follows step 7.
 9. **Stage 3:** every strict verifier of the test account upgraded first, then project grants, host encryption keys,
    host-sender revoke and readmit, the mailbox and `host.senders` (Part II), then a joint check (VII.B). **Built on
-   Atem's side, behind the debug-only hook (2026-11-17):** both hosts' sides of every item, run end to end by two real
+   Atem's side, behind the debug-only hook (2026-11-17; a release opt-in since #227):** both hosts' sides of every
+   item, run end to end by two real
    hosts against a fake Station (the status block, "Part II built on Atem's side"; VII.B, "Covered by Atem's tests").
    The host's side of the host encryption key in the ceremony is built in every build, and Atem's report of a host
    sender's revoke as applied too (2026-11-23). Astation's side is built: the Station's mailbox, running on
@@ -3775,7 +3789,7 @@ Station and Astation can show ("joint").
   `features::a_suspended_proof_gets_no_announcement_until_a_fresh_proof_verifies` and
   `suspended::on_the_local_link_a_suspension_keeps_the_link` (no `mailbox_sync` while suspended); the fake Station's
   own rule in `features::the_fake_station_takes_host_features_only_after_a_verified_proof`; a host without
-  `host.senders` (a step-4 debug host, and every release build):
+  `host.senders` (a step-4 debug host, and a host that isn't opted in, in every build):
   `mail::without_host_senders_heads_mailbox_is_refused_and_no_mailbox_table_is_made`,
   `mail::with_the_hook_off_the_host_reads_no_mailbox` and
   `features::with_the_hook_off_the_host_never_announces_host_senders`. The first half with a real Station, by the
@@ -4050,7 +4064,7 @@ forced binding; the rooms the migration can't resolve are refused until claimed 
    5 lists it as a contract change.
 7. Settle account-trust §3.4 and session-v1 R9.5 on the host's own relay fetch of the device list (V.3).
    **Answered in step 4 (2026-11-13).** The host fetches the device list itself over its one link
-   (`membership_fetch`, host-work-v1 §11.4), behind `host.delegated` until activation; account-trust §3.4 says so in
+   (`membership_fetch`, host-work-v1 §11.4), with the control feeds on (opted in, or controls only); account-trust §3.4 says so in
    place of "not implemented". It fetches when its Station's `heads` (every (re)connection, every 30 s, and at once
    when the Station stores a control record) name a head beyond its own, which takes the place of R9.5's 15-minute
    schedule (a Station that withholds `heads` could withhold the entries as well), and again at once when a deferral

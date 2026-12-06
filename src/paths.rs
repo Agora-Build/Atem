@@ -74,8 +74,9 @@ pub struct PairingPaths {
     /// `host_channel_key`: the host's atem-ch1 key (deleted by `atem unpair`).
     pub host_channel_key: PathBuf,
     /// `host_enc_key`: the host encryption key, X25519, of the current trust
-    /// generation (delegated host work II.4.1; only with the debug hook's
-    /// `host.senders`; deleted by `atem unpair` and at a new pin).
+    /// generation (delegated host work II.4.1; made in the verification
+    /// ceremony, and at a start only with `host.senders` on: the opt-in, or
+    /// the debug hook; deleted by `atem unpair` and at a new pin).
     pub host_enc_key: PathBuf,
     /// `host_enc_generated`: the `enc_kid` of every host encryption key made
     /// at the current trust generation, durable before a key is handed out
