@@ -1,17 +1,21 @@
-//! `host_features` (#120 7428460136, agreed with Astation): with the debug
-//! hook's `host.senders` a host announces it on a connection right after
-//! each route proof the Station verified there, and the Station takes it
-//! only on a link whose latest proof verified; a new challenge or proof, a
-//! refusal, a suspension and the link's end retire it, and the Station's
+//! `host_features` (#120 7428460136, agreed with Astation): with
+//! `host.senders` on (the `[host_senders] enabled = true` opt-in, or the
+//! debug hook's `host.senders`) a host announces it on a connection right
+//! after each route proof the Station verified there, and the Station takes
+//! it only on a link whose latest proof verified; a new challenge or proof,
+//! a refusal, a suspension and the link's end retire it, and the Station's
 //! `heads` carry the host's own mailbox only on a link that announced it
 //! (host-work-v1 §11.5 rule 6). Against the fake Station
 //! (tests/support/station.rs): first the fake itself, a raw client playing
 //! the host on Astation's local link; then the real runtime on the relay
 //! with Astation in the room, on a routed relay link and through
 //! Astation's local proxy, a fresh proof on the same connection, a refused
-//! proof, a suspended proof, and the hook off (release builds too: the hook
-//! compiles out, so the host never announces and no `heads` carries its
-//! mailbox).
+//! proof, a suspended proof (these with the debug hook, so debug builds
+//! only), and in every build: the hook off and not opted in (the host
+//! never announces and no `heads` carries its mailbox), the opt-in through
+//! `runtime.toml` turned on and off across restarts (`host_senders_status`
+//! read each time), a host that never opted in (host work v1, no Station
+//! control call) and an opted-out host that keeps a revoke.
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -462,8 +466,8 @@ impl Rig {
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        // A release build compiles the hook out: it runs with it set, and
-        // nothing may change.
+        // Only `Hook::Senders` sets the debug hook's variable; its tests
+        // are ignored in release builds, which compile the hook out.
         if self.hook == Hook::Senders {
             command.env("ATEM_TEST_HOST_FEATURES", "host.delegated,host.senders");
         }
@@ -1175,13 +1179,12 @@ fn a_suspended_proof_gets_no_announcement_until_a_fresh_proof_verifies() {
     assert_eq!(rig.heads(), Some(mailbox_id));
 }
 
-/// Hook off = main (and every release build, which runs this with the
-/// hook's variable set: compiled out): on the relay the Station verifies
-/// the host's proof and the host sends no `host_features` after it; through
-/// Astation's local proxy the host answers no challenge at all. The
-/// Station records nothing and its `heads` never carry the host's mailbox.
-/// Observed through the link (a round trip after the verdict), so a release
-/// build runs it too.
+/// Hook off and not opted in (nothing sets the hook's variable): on the
+/// relay the Station verifies the host's proof and the host sends no
+/// `host_features` after it; through Astation's local proxy the host
+/// answers no challenge at all. The Station records nothing and its
+/// `heads` never carry the host's mailbox. Observed through the link (a
+/// round trip after the verdict), so a release build runs it too.
 #[test]
 fn with_the_hook_off_the_host_never_announces_host_senders() {
     let rig = Rig::start(Via::Relay, Hook::Off);
