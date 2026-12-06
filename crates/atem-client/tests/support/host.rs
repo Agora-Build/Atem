@@ -102,6 +102,9 @@ pub struct HostCore {
     /// A misbehaving host for client tests: rewrites the routes it answers
     /// a `host_routes` with.
     pub host_routes_override: Option<fn(&mut Vec<atem_client::session::host_work::RouteInfo>)>,
+    /// Tests: edits a principal's authority as admitted (its ops or scope),
+    /// as a device-list entry granting it would, before its welcome.
+    pub authority_override: Option<fn(&mut Authority)>,
     /// The host policy (§R9.8a), in memory: (relay_only, revision) and the
     /// recorded changes (request_id, principal, relay_only, expected
     /// revision, committed revision).
@@ -153,6 +156,7 @@ impl HostCore {
             control_records_override: None,
             host_enc_key_override: None,
             host_routes_override: None,
+            authority_override: None,
             policy: (false, 0),
             policy_requests: Vec::new(),
         }
@@ -608,7 +612,7 @@ impl HostConn {
                 )
             }
         };
-        let authority = match authority {
+        let mut authority = match authority {
             Ok(a) => a,
             Err(Refusal::Membership(admission)) => {
                 let e = admission_error(&admission, re).unwrap();
@@ -620,6 +624,9 @@ impl HostConn {
                 return self.close(core, vec![f]);
             }
         };
+        if let Some(edit) = core.authority_override {
+            edit(&mut authority);
+        }
         let mut channel = match keyed.admit(&authority.key, authority.channel_deadline_ms(&now)) {
             Ok(c) => c,
             Err(refusal) => {
@@ -850,11 +857,7 @@ impl HostConn {
                     let sessions: Vec<RouteSession> = core
                         .sessions
                         .iter()
-                        .filter(|s| {
-                            let project = s.project.clone();
-                            let matches = move |entry: &str| Some(entry == project);
-                            authority.session_in_scope(&core.host_id, &s.session_id, &matches)
-                        })
+                        .filter(|s| core.in_scope(&authority, s))
                         .map(|s| RouteSession {
                             session_id: s.session_id.clone(),
                             process_gen: s.process_gen.clone(),

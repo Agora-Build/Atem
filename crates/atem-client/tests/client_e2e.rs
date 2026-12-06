@@ -2856,28 +2856,91 @@ mod host_routes_op {
         assert_eq!(error_code(&events).as_deref(), Some("forbidden"));
     }
 
+    /// A scoped caller reads only the sessions its scope covers, and a
+    /// session it names outside it is the host's `forbidden`: here
+    /// `svc-discord` (a `projects` scope covering `SES_A`'s project only),
+    /// granted `notify` as an entry would, through the stand-in's scope
+    /// filter (`HostCore::in_scope`, the shared core's `session_in_scope`).
+    #[test]
+    fn a_scoped_service_reads_only_the_sessions_in_its_scope() {
+        let world = World::new(&L);
+        advertise_routes(&world);
+        world.core.lock().unwrap().authority_override = Some(|a| {
+            a.scope
+                .as_mut()
+                .expect("a service's scope")
+                .ops
+                .insert(atem_client::principal::Op::Notify);
+        });
+        let log = world.log(&L);
+        let now = || world.mono();
+        let bot = Device::service(&world, "svc-discord", log);
+        let mut wire = world.tcp();
+        let mut attached = bot.connect(&mut wire).unwrap();
+        let frame = attached
+            .send(&message(&attached, MINE, None), now())
+            .unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            routes_of(e).is_some()
+        });
+        let routes = routes_of(&events).unwrap();
+        assert_eq!(ids(&routes[0]), vec![(SES_A, GEN_A)]);
+        let mine = message(
+            &attached,
+            "aaaaaaaa-0000-4000-8000-0000000000d6",
+            Some((SES_A, GEN_A)),
+        );
+        let frame = attached.send(&mine, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            routes_of(e).is_some()
+        });
+        assert!(routes_of(&events).unwrap()[0].lists(SES_A, GEN_A));
+        let other = message(
+            &attached,
+            "aaaaaaaa-0000-4000-8000-0000000000d7",
+            Some((SES_B, GEN_B)),
+        );
+        let frame = attached.send(&other, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            error_code(e).is_some()
+        });
+        assert_eq!(error_code(&events).as_deref(), Some("forbidden"));
+    }
+
     /// Asked for one session, a result with a route that doesn't list it (or
     /// lists it at another process generation) answers nothing: the
     /// connection refuses it as any unbound result. So does a result the
     /// reader refuses (routes out of order).
     #[test]
     fn a_result_that_answers_nothing_is_refused() {
-        for (what, rewrite) in [
+        // Unbound: it reads, and answers nothing asked; out of order: it
+        // doesn't read.
+        let (unbound, invalid) = ("unbound host work result", "invalid host work result");
+        for (what, rewrite, refused) in [
             (
                 "the session left out",
                 (|routes: &mut Vec<RouteInfo>| routes[0].sessions.clear())
                     as fn(&mut Vec<RouteInfo>),
+                unbound,
             ),
-            ("another process generation", |routes| {
-                for s in &mut routes[0].sessions {
-                    s.process_gen = "44444444-4444-4444-8444-444444444444".into();
-                }
-            }),
-            ("routes out of order", |routes| {
-                let mut first = routes[0].clone();
-                first.id = "zzz".into();
-                routes.insert(0, first);
-            }),
+            (
+                "another process generation",
+                |routes| {
+                    for s in &mut routes[0].sessions {
+                        s.process_gen = "44444444-4444-4444-8444-444444444444".into();
+                    }
+                },
+                unbound,
+            ),
+            (
+                "routes out of order",
+                |routes| {
+                    let mut first = routes[0].clone();
+                    first.id = "zzz".into();
+                    routes.insert(0, first);
+                },
+                invalid,
+            ),
         ] {
             let world = World::new(&L);
             advertise_routes(&world);
@@ -2892,11 +2955,9 @@ mod host_routes_op {
                 .unwrap();
             wire.send(&frame);
             let reply = wire.recv().expect("a reply");
-            assert!(
-                matches!(
-                    attached.on_frame(&reply, now()),
-                    Err(ConnectError::Malformed(_))
-                ),
+            assert_eq!(
+                attached.on_frame(&reply, now()).err(),
+                Some(ConnectError::Malformed(refused)),
                 "{what}"
             );
         }
