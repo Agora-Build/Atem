@@ -132,6 +132,13 @@ Set the top-level `enabled = true` for agent hosting and configure the receiving
 signed project grants. Sending from an agent also needs `[collab].send = true`.
 Run `atem runtime check` and `atem runtime restart` to apply the host-sender setting.
 The restart preserves running workers and reconnects the native and Station links.
+The setting is read only at a runtime's start. A `runtime.toml` that doesn't
+load at the start leaves it unread, so host senders stay off for that whole
+run, even once the file is fixed: the start's `runtime.log` line says so; fix
+the file, run `atem runtime check`, then `atem runtime restart`. Opted in with
+the top-level `enabled = false`, `atem runtime check` says `paused`, as the
+running host's status read does: the host offers no host work until hosting
+is enabled.
 
 To opt out, set `[host_senders].enabled = false` and restart. The host stops
 sending, syncing and admitting mailbox work, and its welcome lists neither

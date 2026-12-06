@@ -2622,11 +2622,33 @@ pub(in crate::runtime) fn hot_journal_store(state: &Path) {
 pub const EXAMPLE: &str = include_str!("../../configs/runtime.example.toml");
 
 /// Read once at runtime startup, for both the broker and its links; its
-/// `runtime.log` line names the result and why.
+/// `runtime.log` line names the result and why ([`startup_line`]).
 pub(super) fn startup_features(dir: &Path) -> (HostFeatures, HostMode) {
-    let (features, mode) = startup(dir);
-    eprintln!("atem runtime: {}", mode.log_line());
+    let (features, mode, line) = startup_logged(dir);
+    eprintln!("atem runtime: {line}");
     (features, mode)
+}
+
+/// [`startup`], and its `runtime.log` line ([`startup_line`]).
+fn startup_logged(dir: &Path) -> (HostFeatures, HostMode, String) {
+    let (features, mode, unloaded) = startup_read(dir);
+    let line = startup_line(&mode, unloaded.as_deref());
+    (features, mode, line)
+}
+
+/// The start's `runtime.log` line: the mode and why
+/// ([`HostMode::log_line`]), and, when `runtime.toml` didn't load
+/// (`unloaded`, why), that its `[host_senders]` opt-in wasn't read: it
+/// counts as off for this whole run, even once the file is fixed (the
+/// opt-in is read only at a start).
+fn startup_line(mode: &HostMode, unloaded: Option<&str>) -> String {
+    let mut line = mode.log_line();
+    if let Some(error) = unloaded {
+        line.push_str(&format!(
+            "; runtime.toml doesn't load ({error}), so its [host_senders] opt-in wasn't read and counts as off for this whole run, even once the file is fixed; fix it, run `atem runtime check`, then `atem runtime restart`"
+        ));
+    }
+    line
 }
 
 /// What a host-work store keeps of an earlier opt-in (or of debug-hook
@@ -2808,7 +2830,17 @@ impl HostMode {
 /// Decided at the start only: what a run keeps meanwhile (a release, the
 /// last delegated task settled) counts at the next start.
 pub(in crate::runtime) fn startup(dir: &Path) -> (HostFeatures, HostMode) {
-    let configured = Config::load(dir).is_ok_and(|config| config.host_senders.enabled);
+    let (features, mode, _) = startup_read(dir);
+    (features, mode)
+}
+
+/// [`startup`], and why `runtime.toml` didn't load, if it didn't (its
+/// opt-in then reads as off).
+fn startup_read(dir: &Path) -> (HostFeatures, HostMode, Option<String>) {
+    let (configured, unloaded) = match Config::load(dir) {
+        Ok(config) => (config.host_senders.enabled, None),
+        Err(error) => (false, Some(format!("{error:#}"))),
+    };
     let hook = super::test_hooks::host_features();
     let mode = if configured {
         HostMode::On {
@@ -2833,7 +2865,7 @@ pub(in crate::runtime) fn startup(dir: &Path) -> (HostFeatures, HostMode) {
             Err(error) => HostMode::ControlsOnly(Err(format!("{error:#}"))),
         }
     };
-    (mode.features(configured, hook), mode)
+    (mode.features(configured, hook), mode, unloaded)
 }
 
 /// Create the disabled configuration once, without replacing existing approvals.
@@ -2863,6 +2895,20 @@ pub fn ensure_config(dir: &Path) -> Result<bool> {
     }
     Config::load(dir)?;
     Ok(created)
+}
+
+/// `atem runtime check`'s `Host senders after runtime restart:` text: what
+/// a start would decide ([`startup`], [`HostMode::senders_line`]), and
+/// `paused` where it would run host senders with agent hosting disabled in
+/// `config` (as the running host's `host_senders_status` would answer).
+fn senders_after_restart(dir: &Path, config: &Config) -> String {
+    let (features, mode) = startup(dir);
+    match (&mode, features.senders, config.enabled) {
+        (HostMode::On { .. }, true, false) => {
+            "paused (opted in, but agent hosting is disabled: set `enabled = true` for the host to offer host senders)".into()
+        }
+        _ => mode.senders_line(features.senders, &super::state_dir(dir).join(STORE_FILE)),
+    }
 }
 
 /// What `atem runtime check` checks, as this build reads it: the file, then
@@ -2938,10 +2984,9 @@ fn route_lines(route: &Route, named: &dyn Fn(&[String]) -> String) -> Vec<String
 pub fn check(dir: &Path) -> Result<()> {
     let paired = paired_member(dir);
     let config = validate(dir)?;
-    let (features, mode) = startup(dir);
     println!(
         "Host senders after runtime restart: {}",
-        mode.senders_line(features.senders, &super::state_dir(dir).join(STORE_FILE))
+        senders_after_restart(dir, &config)
     );
     println!("Instance labels: {}", config.instance.labels.join(", "));
     println!(
@@ -5901,6 +5946,63 @@ profile_id = "backend-codex"
                 "{error}"
             );
         }
+    }
+
+    /// `atem runtime check` names what the running host would report:
+    /// `enabled` opted in with hosting on, `paused` opted in with hosting
+    /// off (#227 review), `disabled` not opted in.
+    #[test]
+    fn runtime_check_says_paused_while_hosting_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = |text: &str| {
+            write_config(dir.path(), text);
+            senders_after_restart(dir.path(), &Config::load(dir.path()).unwrap())
+        };
+        let base = PROFILE.replace(
+            "project = \"local:backend\"\n",
+            "project = \"local:backend\"\nprincipals = [\"member:owner\"]\n",
+        );
+        let base = format!("{base}principals = [\"member:owner\"]\n");
+        let on = format!("{base}\n[host_senders]\nenabled = true\n");
+        assert_eq!(line(&on), "enabled");
+        let paused = line(&on.replacen("enabled = true", "enabled = false", 1));
+        assert!(
+            paused.starts_with("paused (opted in, but agent hosting is disabled"),
+            "{paused}"
+        );
+        assert_eq!(
+            line(&format!("{base}\n[host_senders]\nenabled = false\n")),
+            "disabled"
+        );
+    }
+
+    /// A `runtime.toml` that doesn't load at the start leaves its opt-in
+    /// unread for the whole run: the start's runtime.log line says so and
+    /// how to apply a fixed file (#227 review); a file that loads adds
+    /// nothing.
+    #[test]
+    fn the_start_line_says_an_unloaded_file_leaves_host_senders_off() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(
+            dir.path(),
+            "version = 1\nnot_a_key = 1\n[host_senders]\nenabled = true\n",
+        );
+        let (features, mode, line) = startup_logged(dir.path());
+        assert_eq!((features, &mode), (HostFeatures::default(), &HostMode::Off));
+        assert!(
+            line.starts_with(&format!("{}; runtime.toml doesn't load (", mode.log_line())),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(
+                "so its [host_senders] opt-in wasn't read and counts as off for this whole run, even once the file is fixed; fix it, run `atem runtime check`, then `atem runtime restart`"
+            ),
+            "{line}"
+        );
+        write_config(dir.path(), "version = 1\n[host_senders]\nenabled = true\n");
+        let (features, mode, line) = startup_logged(dir.path());
+        assert!(features.senders);
+        assert_eq!(line, mode.log_line());
     }
 
     #[test]
