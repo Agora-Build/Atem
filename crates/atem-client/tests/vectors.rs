@@ -8211,9 +8211,10 @@ fn write_control_vectors() {
 
 // ------------------------------------------------- the delegated wire shapes
 //
-// `r9-vectors-delegated-wire` (session-v1 R9.14, planned): the shapes of
-// `host_enc_key_get` and its `host_enc_key` answer, and of receipts with and
-// without provenance (`task_id`, `sender`), valid and refused; and the r9
+// `r9-vectors-delegated-wire` (session-v1 R9.14; a host that opted in lists
+// it): the shapes of `host_enc_key_get` and its `host_enc_key` answer, of
+// receipts with and without provenance (`task_id`, `sender`) and of
+// `host_senders_status` and its result, valid and refused; and the r9
 // welcome's optional `verifier` (R9.2, R9.8; Atem's proposal, for
 // Astation's agreement) with this build's own inventory. Every value comes
 // from the crate's own builders; the valid answer's `enc_key` and `enc_sig`
@@ -8646,6 +8647,12 @@ fn delegated_wire_vectors(book: &Book) -> Value {
         receipts.push(case(name, false, m));
     }
 
+    // host_senders_status and its result (host-work-v1 §11.5 "Host sender
+    // status"): the request exactly v, op and a lowercase UUID v4 id, strict
+    // JSON of at most 512 bytes as received; the result exactly v, op, id,
+    // re (lowercase UUID v4s) and state, one of three words.
+    let (status_requests, status_results) = host_senders_status_cases();
+
     // The r9 welcome's optional `verifier` (R9.2 "How a verifier reports
     // itself", R9.8; Atem's proposal, for Astation's agreement): a welcome
     // without one (as v0.8.0 to v0.8.5 hosts send it), with this build's,
@@ -8657,7 +8664,9 @@ fn delegated_wire_vectors(book: &Book) -> Value {
         "name": "r9-vectors-delegated-wire",
         "kind": "vectors",
         "requires": "r9",
-        "note": "Delegated host work's session-v1 shapes (R9.14, planned; not advertised): host_enc_key_get (exactly v, op and a UUID v4 id), its answer host_enc_key (exactly v, op, id, re, host_id, host_trust_gen, enc_key {alg: x25519, pub: 32 bytes}, enc_sig: 64 bytes), and receipts with provenance (task_id a UUID v4, or for a host: sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, for Astation's agreement), and sender member:/service:/host: with a 1-128 byte id, both or neither, on a prompt receipt only; absent, never null) and without; and the r9 welcome's optional verifier (R9.2 \"How a verifier reports itself\", R9.8; Atem's proposal, for Astation's agreement): absent, or exactly version (an integer from 1 to 2^32 - 1) and actions (1-64 names, sorted by bytes, each once, each 1-32 bytes of [a-z0-9_] starting with a letter; a name the reader doesn't know is read, never refused); `verifier` is this release's own (version 2: R9.2's sixteen actions). Each case is valid or refused as a whole; a `raw` case is read as its exact text. The valid answer's enc_key and enc_sig are r9-vectors-membership-log's first host_enc_key pair: enc_sig verifies with host-a's host_key of log L over enc_sig_input_hex. host_enc_key_new (the routine rotation, agreed with Astation on 2026-11-23, #120 comment 7089435308): exactly v, op, a UUID v4 id and a UUID v4 request_id; its answer (host_enc_key_pending) is a host_enc_key with that request's request_id and state \"pending\", both or neither (a get's answer has neither), its key log L's second host-a key (host_enc_key_pending_binding). host_enc_key_new_exchanges: one pending key per generation, so two managers' requests and a retry after a lost answer (the same request_id, a fresh id) get the same key, each answer echoing its own request's id (re) and request_id and answering no other.",
+        "note": "Delegated host work's session-v1 shapes (R9.14; listed by a host that opted in, [host_senders] enabled = true): host_enc_key_get (exactly v, op and a UUID v4 id), its answer host_enc_key (exactly v, op, id, re, host_id, host_trust_gen, enc_key {alg: x25519, pub: 32 bytes}, enc_sig: 64 bytes), and receipts with provenance (task_id a UUID v4, or for a host: sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, for Astation's agreement), and sender member:/service:/host: with a 1-128 byte id, both or neither, on a prompt receipt only; absent, never null) and without; and the r9 welcome's optional verifier (R9.2 \"How a verifier reports itself\", R9.8; Atem's proposal, for Astation's agreement): absent, or exactly version (an integer from 1 to 2^32 - 1) and actions (1-64 names, sorted by bytes, each once, each 1-32 bytes of [a-z0-9_] starting with a letter; a name the reader doesn't know is read, never refused); `verifier` is this release's own (version 2: R9.2's sixteen actions). Each case is valid or refused as a whole; a `raw` case is read as its exact text. The valid answer's enc_key and enc_sig are r9-vectors-membership-log's first host_enc_key pair: enc_sig verifies with host-a's host_key of log L over enc_sig_input_hex. host_enc_key_new (the routine rotation, agreed with Astation on 2026-11-23, #120 comment 7089435308): exactly v, op, a UUID v4 id and a UUID v4 request_id; its answer (host_enc_key_pending) is a host_enc_key with that request's request_id and state \"pending\", both or neither (a get's answer has neither), its key log L's second host-a key (host_enc_key_pending_binding). host_enc_key_new_exchanges: one pending key per generation, so two managers' requests and a retry after a lost answer (the same request_id, a fresh id) get the same key, each answer echoing its own request's id (re) and request_id and answering no other. host_senders_status (host-work-v1 §11.5 \"Host sender status\"; every r9 welcome lists host.senders.status): exactly v (1), op and a lowercase UUID v4 id, read as strict JSON of at most 512 bytes as received (whitespace counts); its answer host_senders_status_result: exactly v (1), op, id and re (lowercase UUID v4s) and state, one of disabled, paused and enabled.",
+        "host_senders_status": status_requests,
+        "host_senders_status_result": status_results,
         "host_enc_key_binding": {
             "account_id": log.account_id(),
             "genesis_hash": genesis.to_hex(),
@@ -8677,6 +8686,165 @@ fn delegated_wire_vectors(book: &Book) -> Value {
         "verifier": atem_client::membership::VerifierInventory::ours().to_json(),
         "welcome": welcomes,
     })
+}
+
+/// The `host_senders_status` and `host_senders_status_result` sections of
+/// `r9-vectors-delegated-wire`: each built by the crate's own builders, then
+/// one refused case per rule; the request's bound at and over 512 bytes as
+/// exact `raw` text.
+fn host_senders_status_cases() -> (Vec<Value>, Vec<Value>) {
+    use atem_client::session::host_senders_status::{REQUEST, State, Status, request};
+    use serde_json::json;
+    let case = |name: &str, valid: bool, message: Value| json!({"name": name, "valid": valid, "message": message});
+    let valid = request(WIRE_ID);
+    let edit = |f: &dyn Fn(&mut Value)| {
+        let mut m = valid.clone();
+        f(&mut m);
+        m
+    };
+    let mut requests = vec![case("host_senders_status", true, valid.clone())];
+    for (name, m) in [
+        (
+            "host_senders_status_unknown_field",
+            edit(&|m| m["data"]["extra"] = json!(1)),
+        ),
+        (
+            "host_senders_status_unknown_envelope_field",
+            edit(&|m| m["extra"] = json!(1)),
+        ),
+        (
+            "host_senders_status_version",
+            edit(&|m| m["data"]["v"] = json!(2)),
+        ),
+        (
+            "host_senders_status_id_is_lowercase",
+            edit(&|m| m["data"]["id"] = json!(WIRE_ID.to_uppercase())),
+        ),
+        (
+            "host_senders_status_id_is_uuid_v4",
+            edit(&|m| m["data"]["id"] = json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")),
+        ),
+        (
+            "host_senders_status_id_not_null",
+            edit(&|m| m["data"]["id"] = Value::Null),
+        ),
+        (
+            "host_senders_status_needs_an_id",
+            edit(&|m| {
+                m["data"].as_object_mut().unwrap().remove("id");
+            }),
+        ),
+        (
+            "host_senders_status_is_a_session_message",
+            edit(&|m| m["type"] = json!("terminal")),
+        ),
+    ] {
+        requests.push(case(name, false, m));
+    }
+    // As text: the fixtures hold integers only.
+    let text = valid.to_string();
+    assert_eq!(text.matches(r#""v":1"#).count(), 1);
+    requests.push(json!({
+        "name": "host_senders_status_version_is_an_integer",
+        "valid": false,
+        "raw": text.replace(r#""v":1"#, r#""v":1.5"#),
+    }));
+    requests.push(json!({
+        "name": "host_senders_status_duplicate_key",
+        "valid": false,
+        "raw": format!(r#"{{"type":"session","data":{{"v":1,"op":"{REQUEST}","id":"{WIRE_ID}","id":"{WIRE_RE}"}}}}"#),
+    }));
+    let at = format!("{text}{}", " ".repeat(512 - text.len()));
+    requests.push(json!({"name": "host_senders_status_at_512_bytes", "valid": true, "raw": at}));
+    requests.push(json!({
+        "name": "host_senders_status_over_512_bytes",
+        "valid": false,
+        "raw": format!("{at} "),
+    }));
+
+    let result = |state| {
+        Status {
+            id: WIRE_RE.into(),
+            re: WIRE_ID.into(),
+            state,
+        }
+        .to_json()
+    };
+    let paused = result(State::Paused);
+    let edit = |f: &dyn Fn(&mut Value)| {
+        let mut m = paused.clone();
+        f(&mut m);
+        m
+    };
+    let mut results = vec![
+        case(
+            "host_senders_status_result_disabled",
+            true,
+            result(State::Disabled),
+        ),
+        case("host_senders_status_result_paused", true, paused.clone()),
+        case(
+            "host_senders_status_result_enabled",
+            true,
+            result(State::Enabled),
+        ),
+    ];
+    for (name, m) in [
+        (
+            "host_senders_status_result_unknown_field",
+            edit(&|m| m["data"]["extra"] = json!(1)),
+        ),
+        (
+            "host_senders_status_result_unknown_envelope_field",
+            edit(&|m| m["extra"] = json!(1)),
+        ),
+        (
+            "host_senders_status_result_version",
+            edit(&|m| m["data"]["v"] = json!(2)),
+        ),
+        (
+            "host_senders_status_result_unknown_state",
+            edit(&|m| m["data"]["state"] = json!("on")),
+        ),
+        (
+            "host_senders_status_result_state_is_lowercase",
+            edit(&|m| m["data"]["state"] = json!("Enabled")),
+        ),
+        (
+            "host_senders_status_result_state_not_null",
+            edit(&|m| m["data"]["state"] = Value::Null),
+        ),
+        (
+            "host_senders_status_result_needs_a_state",
+            edit(&|m| {
+                m["data"].as_object_mut().unwrap().remove("state");
+            }),
+        ),
+        (
+            "host_senders_status_result_id_is_lowercase",
+            edit(&|m| m["data"]["id"] = json!(WIRE_RE.to_uppercase())),
+        ),
+        (
+            "host_senders_status_result_re_is_uuid_v4",
+            edit(&|m| m["data"]["re"] = json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")),
+        ),
+        (
+            "host_senders_status_result_needs_re",
+            edit(&|m| {
+                m["data"].as_object_mut().unwrap().remove("re");
+            }),
+        ),
+    ] {
+        results.push(case(name, false, m));
+    }
+    results.push(json!({
+        "name": "host_senders_status_result_duplicate_key",
+        "valid": false,
+        "raw": format!(
+            r#"{{"type":"session","data":{{"v":1,"op":"host_senders_status_result","id":"{WIRE_RE}","re":"{WIRE_ID}","state":"paused","state":"enabled"}}}}"#
+        ),
+    }));
+    (requests, results)
 }
 
 /// The `welcome` section of `r9-vectors-delegated-wire`: one welcome to log
@@ -8909,6 +9077,46 @@ fn delegated_wire() {
             "{name}: {}",
             if case["valid"] == true {
                 "read"
+            } else {
+                "refused"
+            }
+        ));
+    }
+    // host_senders_status: the host's strict reader (`read_request`, the
+    // 512-byte bound as received), a valid case written back by the builder;
+    // its result: the client's (`Incoming::parse`), written back as read.
+    for case in run.get("host_senders_status").as_array().unwrap() {
+        use atem_client::session::host_senders_status::{read_request, request};
+        let name = s(case, "name");
+        let read = read_request(&bytes(case));
+        assert_eq!(read.is_ok(), case["valid"] == true, "{name}");
+        if let Ok(id) = read {
+            let message: Value = serde_json::from_slice(&bytes(case)).unwrap();
+            assert_eq!(request(&id), message, "{name}");
+        }
+        run.pass(format!(
+            "{name}: {}",
+            if case["valid"] == true {
+                "read"
+            } else {
+                "refused"
+            }
+        ));
+    }
+    for case in run.get("host_senders_status_result").as_array().unwrap() {
+        let name = s(case, "name");
+        let read = match Incoming::parse(&bytes(case)) {
+            Ok(Incoming::HostSendersStatus(status)) => Some(status),
+            _ => None,
+        };
+        assert_eq!(read.is_some(), case["valid"] == true, "{name}");
+        if let Some(status) = read {
+            assert_eq!(status.to_json(), case["message"], "{name}");
+        }
+        run.pass(format!(
+            "{name}: {}",
+            if case["valid"] == true {
+                "read and written back"
             } else {
                 "refused"
             }
