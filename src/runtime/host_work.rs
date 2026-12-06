@@ -1347,10 +1347,12 @@ impl Store {
     }
 
     /// What the store in `state` keeps of an earlier opt-in, read at a
-    /// runtime's start and by `atem runtime check` (`startup`): `None`
-    /// without a store. An error is a store that exists and can't be read
-    /// (the caller fails closed for services only).
-    pub(super) fn kept_at_start(state: &Path) -> Result<Option<Kept>> {
+    /// runtime's start and by `atem runtime check` (`startup`), its service
+    /// parts read as a load reads them against the pinned device list
+    /// `list` (account, hex genesis hash; none pinned: the list each part
+    /// names): `None` without a store. An error is a store that exists and
+    /// can't be read (the caller fails closed for services only).
+    pub(super) fn kept_at_start(state: &Path, list: Option<(&str, &str)>) -> Result<Option<Kept>> {
         let Some(db) = Self::open_existing(state)? else {
             return Ok(None);
         };
@@ -1361,34 +1363,36 @@ impl Store {
                 |r| r.get(0),
             )?)
         };
-        let rows = |name: &str| -> Result<bool> {
+        let rows = |name: &str, filter: &str| -> Result<bool> {
             Ok(table(name)?
-                && db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {name})"), [], |r| {
-                    r.get(0)
-                })?)
+                && db.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {name}{filter})"),
+                    [],
+                    |r| r.get(0),
+                )?)
         };
         let mut kept = Kept::default();
         if super::delegated::feeds::FeedStore::kept_in_db(&db)? {
             kept.controls = true;
-            // Never read in full, a reset read from 0 under way, records
-            // waiting to apply: what is in force isn't known yet.
-            kept.unsettled =
-                rows("control_unread")? || rows("control_resets")? || rows("control_pending")?;
+            // Never read in full, or a reset read from 0 under way.
+            kept.unread = rows("control_unread", "")? || rows("control_resets", "")?;
+            // A service's record waiting to apply (a host principal's waits
+            // for host senders' effects, which an opted-out host never
+            // applies: it keeps nothing).
+            kept.pending = rows("control_pending", " WHERE substr(principal,1,8)='service:'")?;
             let mut st = db.prepare(
-                "SELECT part FROM control_principals WHERE substr(principal,1,8)='service:'",
+                "SELECT principal, part FROM control_principals WHERE substr(principal,1,8)='service:'",
             )?;
-            let parts = st.query_map([], |r| r.get::<_, String>(0))?;
+            let parts =
+                st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for part in parts {
-                // A part that doesn't read may hold anything (fail closed).
-                match serde_json::from_str::<serde_json::Value>(&part?) {
-                    Ok(part) => {
-                        let revoked = part.get("revoked_by").is_some_and(|v| !v.is_null());
-                        let held = part.get("held") == Some(&serde_json::Value::Bool(true));
-                        if revoked || held {
-                            kept.services += 1;
-                        }
-                    }
-                    Err(_) => kept.unsettled = true,
+                let (principal, part) = part?;
+                // A part a load would refuse may hold anything (fail closed).
+                match super::delegated::feeds::stored_standing(&principal, &part, list) {
+                    Some(standing) if standing.revoked.is_some() => kept.revoked += 1,
+                    Some(standing) if standing.held => kept.held += 1,
+                    Some(_) => {}
+                    None => kept.damaged = true,
                 }
             }
         }
@@ -2626,26 +2630,40 @@ pub(super) fn startup_features(dir: &Path) -> (HostFeatures, HostMode) {
 }
 
 /// What a host-work store keeps of an earlier opt-in (or of debug-hook
-/// runs), as read at a runtime's start ([`Store::kept_at_start`]).
+/// runs), as read at a runtime's start ([`Store::kept_at_start`]), or as a
+/// running host has it (`HostBridge::host_senders_status`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Kept {
     /// The store has control tables (a control state).
     pub controls: bool,
-    /// Services its committed standings show revoked or held.
-    pub services: usize,
-    /// Its control state isn't settled: never read in full, a reset read
-    /// from 0 under way, records waiting to apply, or a part that doesn't
-    /// read. What it holds in force isn't known until its feed is read.
-    pub unsettled: bool,
+    /// Services its committed standings show revoked: a revoke is final
+    /// (its part is never dropped), so this is kept for good.
+    pub revoked: usize,
+    /// Services held and not revoked.
+    pub held: usize,
+    /// Its control state was never read in full, or a reset's read from 0
+    /// is under way: what it holds in force isn't known yet.
+    pub unread: bool,
+    /// A service's record is waiting to apply (pending).
+    pub pending: bool,
+    /// A stored service part the load's strict reader refuses: it may hold
+    /// anything.
+    pub damaged: bool,
     /// Delegated tasks not settled ([`Store::open_delegated`]).
     pub tasks: usize,
 }
 
 impl Kept {
     /// Something an opted-out host keeps enforcing or finishing: a service
-    /// revoked or held, a control state not settled, a delegated task open.
+    /// revoked or held, a control state not settled (unread, a service's
+    /// record pending, a part that doesn't read), a delegated task open.
     pub fn any(&self) -> bool {
-        self.services > 0 || self.unsettled || self.tasks > 0
+        self.revoked > 0
+            || self.held > 0
+            || self.unread
+            || self.pending
+            || self.damaged
+            || self.tasks > 0
     }
 }
 
@@ -2659,11 +2677,12 @@ pub enum HostMode {
     /// control feeds read and enforced.
     On { by: &'static str },
     /// Not opted in, with something kept from an earlier opt-in
-    /// ([`Kept::any`]), or a store that can't be read (`Err`, why): only
-    /// the control feeds' enforcement for services (the Station's feed
-    /// read, services refused while unchecked, revoked or held); delegated
-    /// tasks already admitted finish or expire under their rules; no
-    /// `host.delegated`, new tasks v1, no control table made.
+    /// ([`Kept::any`]), or a store that can't be read at the start (`Err`,
+    /// why): only the control feeds' enforcement for services (the
+    /// Station's feed read, services refused while unchecked, revoked or
+    /// held); delegated tasks already admitted finish or expire under
+    /// their rules; no `host.delegated`, new tasks v1, and no store
+    /// without a control state made into one with.
     ControlsOnly(std::result::Result<Kept, String>),
     /// Not opted in and nothing kept: host work v1, no Station control
     /// call (as without delegated host work).
@@ -2691,17 +2710,28 @@ impl HostMode {
 
     /// What is kept, for `runtime.log`, `atem status` and `atem runtime
     /// check`: `control-feed enforcement for N revoked/held services, M
-    /// delegated tasks finishing`.
+    /// delegated tasks finishing`, with what isn't settled.
     fn kept(kept: &Kept) -> String {
         let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let services = kept.revoked + kept.held;
+        let notes: Vec<&str> = [
+            (
+                kept.unread,
+                "its stored control state still to be read in full",
+            ),
+            (kept.pending, "records waiting to apply"),
+            (kept.damaged, "a stored part that doesn't read"),
+        ]
+        .into_iter()
+        .filter_map(|(on, note)| on.then_some(note))
+        .collect();
         format!(
-            "control-feed enforcement for {} revoked/held service{}{}, {} delegated task{} finishing",
-            kept.services,
-            plural(kept.services),
-            if kept.unsettled {
-                " (its stored control state still to be read in full)"
+            "control-feed enforcement for {services} revoked/held service{}{}, {} delegated task{} finishing",
+            plural(services),
+            if notes.is_empty() {
+                String::new()
             } else {
-                ""
+                format!(" ({})", notes.join("; "))
             },
             kept.tasks,
             plural(kept.tasks)
@@ -2717,7 +2747,7 @@ impl HostMode {
                 Self::kept(kept)
             ),
             HostMode::ControlsOnly(Err(error)) => format!(
-                "delegated host work: controls only (not opted in; the host-work store can't be read ({error}): services are refused (busy) until a start reads it; nothing else of delegated work runs)"
+                "delegated host work: controls only (not opted in; the host-work store can't be read at the start ({error}): for this run the Station link (its messages and device-list fetch), the proxied route proof on Astation's local link and the delegated clock run; services are refused (busy) while the runtime's own open can't read the store, and follow what it finds once it can; nothing delegated is admitted or advertised)"
             ),
             HostMode::Off => {
                 "delegated host work: off (not opted in; nothing kept from an earlier opt-in)"
@@ -2735,8 +2765,13 @@ impl HostMode {
             HostMode::On { .. } if senders => "enabled".into(),
             HostMode::On { by } => format!("disabled; delegated host work on ({by})"),
             HostMode::ControlsOnly(Ok(kept)) => format!(
-                "disabled; kept: {} (host work v1 from the first start that keeps nothing); for a clean slate, stop the runtime and move {} aside (its records are lost)",
+                "disabled; kept: {} ({}); for a clean slate, stop the runtime and move {} aside (its records are lost)",
                 Self::kept(kept),
+                if kept.revoked > 0 {
+                    "a revoked service is kept for good: only a clean slate ends this mode"
+                } else {
+                    "host work v1 from the first start that keeps nothing"
+                },
                 store.display()
             ),
             HostMode::ControlsOnly(Err(error)) => format!(
@@ -2762,8 +2797,12 @@ impl HostMode {
 ///   revoked or held in the committed standings, a control state not
 ///   settled, a delegated task open): [`HostMode::ControlsOnly`];
 /// - a store that exists and can't be read: [`HostMode::ControlsOnly`] with
-///   why, so services stay refused (`busy`) until a start reads it (a
-///   revoked service is never revived by damage), and nothing else;
+///   why. Services are refused (`busy`) while the runtime's own open can't
+///   read the store (a revoked service is never revived by damage), and
+///   follow what that open finds once it can; for the run, the Station link
+///   (its messages and device-list fetch), the proxied route proof on
+///   Astation's local link and the delegated clock run; nothing delegated
+///   is admitted or advertised, and no control table is made;
 /// - otherwise [`HostMode::Off`]: host work v1, no Station control call.
 ///
 /// Decided at the start only: what a run keeps meanwhile (a release, the
@@ -2780,7 +2819,15 @@ pub(in crate::runtime) fn startup(dir: &Path) -> (HostFeatures, HostMode) {
             by: "the debug hook ATEM_TEST_HOST_FEATURES",
         }
     } else {
-        match Store::kept_at_start(&super::state_dir(dir)) {
+        // Parts are read against the pinned device list, as a load reads
+        // them (one of another list is damage).
+        let pin = crate::session_protocol::membership::peek_pin_genesis(
+            &crate::paths::ProfilePaths::in_dir(dir).pairing,
+        );
+        let list = pin
+            .as_ref()
+            .map(|(account, _, genesis)| (account.as_str(), genesis.as_str()));
+        match Store::kept_at_start(&super::state_dir(dir), list) {
             Ok(Some(kept)) if kept.any() => HostMode::ControlsOnly(Ok(kept)),
             Ok(_) => HostMode::Off,
             Err(error) => HostMode::ControlsOnly(Err(format!("{error:#}"))),
@@ -5889,15 +5936,38 @@ enabled = true
         assert!(config.enabled);
     }
 
+    /// A service's stored part as `ControlState::part` writes it, of the
+    /// device list `acct`/`11…`: one counted record (`n`), revoked by it,
+    /// held, or neither.
+    fn service_part(n: u8, revoked: bool, held: bool) -> String {
+        let id = format!("0b9a8c7d-6e5f-4a3b-9c2d-{n:012x}");
+        let mut part = serde_json::json!({
+            "account_id": "acct",
+            "genesis_hash": "11".repeat(32),
+            "held": held,
+            "interrupted": false,
+            "records": [[id, "22".repeat(32), 1000]],
+        });
+        if revoked {
+            part["revoked_by"] = serde_json::json!(id);
+        }
+        if held {
+            part["hold_issued_at"] = serde_json::json!(1000);
+        }
+        part.to_string()
+    }
+
     /// #227 review I2 (the owner's decision, 2026-12-06): a host that isn't
     /// opted in runs the control feeds only while its store keeps something
     /// of an earlier opt-in, read at the start: a service revoked or held
     /// in the committed standings, a control state not settled (never read
-    /// in full, a reset under way, records pending, a part that doesn't
-    /// read), or a delegated task open. Covers, host principals' parts and
-    /// settled tasks keep nothing: then it is v1 entirely (`Off`). Never
-    /// `host.delegated` without the opt-in. Read through a symlinked
-    /// profile directory too.
+    /// in full, a reset under way, a service's record pending, a part the
+    /// load's strict reader refuses), or a delegated task open. A service
+    /// with nothing in force, host principals' parts and pending records,
+    /// and settled tasks keep nothing: then it is v1 entirely (`Off`).
+    /// Never `host.delegated` without the opt-in. Read through a symlinked
+    /// profile directory too. Review M2, M3, M4: a revoke is kept for good,
+    /// and the status line says so.
     #[test]
     fn opting_out_keeps_the_control_feeds_only_while_the_store_keeps_something() {
         let dir = tempfile::tempdir().unwrap();
@@ -5912,34 +5982,68 @@ enabled = true
         };
         let only = |kept: Kept| (controls, HostMode::ControlsOnly(Ok(kept)));
         let off = (HostFeatures::default(), HostMode::Off);
+        let kept = |f: fn(&mut Kept)| {
+            let mut kept = Kept {
+                controls: true,
+                ..Kept::default()
+            };
+            f(&mut kept);
+            kept
+        };
         assert_eq!(startup(&alias), off);
         let store = Store::open(&state).unwrap();
         assert_eq!(startup(&alias), off, "no control state");
         super::super::delegated::feeds::FeedStore::prepare(&store).unwrap();
-        let fresh = Kept {
-            controls: true,
-            unsettled: true,
-            ..Kept::default()
-        };
-        assert_eq!(startup(&alias), only(fresh.clone()), "never read");
+        let unread = kept(|k| k.unread = true);
+        assert_eq!(startup(&alias), only(unread.clone()), "never read");
         let exec = |sql: &str| store.db.execute_batch(sql).unwrap();
         exec("DELETE FROM control_unread");
         assert_eq!(startup(&alias), off, "read in full, nothing in force");
         exec("INSERT INTO control_resets(origin, restarted) VALUES('https://s', 'x')");
-        assert_eq!(startup(&alias), only(fresh.clone()), "a reset under way");
+        assert_eq!(startup(&alias), only(unread.clone()), "a reset under way");
         exec("DELETE FROM control_resets");
-        exec(
-            r#"INSERT INTO control_principals(principal, part) VALUES
-                ('service:svc-revoked', '{"revoked_by":"rec-1","held":false}'),
-                ('service:svc-held', '{"held":true}'),
-                ('service:svc-covered', '{"held":false,"coverage":{"origin":"https://s"}}'),
-                ('host:host-b', '{"interrupted":[3]}')"#,
-        );
-        let two = Kept {
-            controls: true,
-            services: 2,
-            ..Kept::default()
+        // Pending: a service's record keeps the mode, a host principal's
+        // (it waits for host senders' effects) doesn't.
+        let pending = |principal: &str| {
+            format!(
+                "INSERT INTO control_pending(principal, record_id, record, source, reason, at_ms)
+                VALUES('{principal}', 'r', '{{}}', 'feed', 'waiting', 1)"
+            )
         };
+        exec(&pending("host:host-b"));
+        assert_eq!(startup(&alias), off, "a host principal's record pending");
+        exec(&pending("service:svc-x"));
+        let waiting = kept(|k| k.pending = true);
+        assert_eq!(startup(&alias), only(waiting.clone()));
+        assert!(
+            HostMode::ControlsOnly(Ok(waiting))
+                .log_line()
+                .ends_with(": control-feed enforcement for 0 revoked/held services (records waiting to apply), 0 delegated tasks finishing)")
+        );
+        exec("DELETE FROM control_pending");
+        let insert = |principal: &str, part: &str| {
+            store
+                .db
+                .execute(
+                    "INSERT OR REPLACE INTO control_principals(principal, part) VALUES(?1, ?2)",
+                    [principal, part],
+                )
+                .unwrap();
+        };
+        insert("service:svc-revoked", &service_part(1, true, false));
+        insert("service:svc-held", &service_part(2, false, true));
+        insert("service:svc-nothing", &service_part(3, false, false));
+        insert(
+            "host:host-b",
+            &serde_json::json!({"account_id": "acct", "genesis_hash": "11".repeat(32),
+                "interrupted": [3],
+                "records": [["0b9a8c7d-6e5f-4a3b-9c2d-000000000004", "22".repeat(32), 1000]]})
+            .to_string(),
+        );
+        let two = kept(|k| {
+            k.revoked = 1;
+            k.held = 1;
+        });
         let (features, mode) = startup(&alias);
         assert_eq!((features, &mode), (controls, &only(two.clone()).1));
         assert_eq!(
@@ -5950,20 +6054,46 @@ enabled = true
         assert_eq!(
             mode.senders_line(false, &path),
             format!(
-                "disabled; kept: control-feed enforcement for 2 revoked/held services, 0 delegated tasks finishing (host work v1 from the first start that keeps nothing); for a clean slate, stop the runtime and move {} aside (its records are lost)",
+                "disabled; kept: control-feed enforcement for 2 revoked/held services, 0 delegated tasks finishing (a revoked service is kept for good: only a clean slate ends this mode); for a clean slate, stop the runtime and move {} aside (its records are lost)",
                 path.display()
             )
         );
-        exec(
-            "DELETE FROM control_principals WHERE principal IN ('service:svc-revoked', 'service:svc-held')",
-        );
-        assert_eq!(startup(&alias), off, "a cover and a host's part");
-        exec("INSERT INTO control_principals(principal, part) VALUES('service:svc-x', '{damaged')");
+        // Against the pinned list: a part of another list is damage, as a
+        // load reads it.
+        let pinned = ("acct", "11".repeat(32));
         assert_eq!(
-            startup(&alias),
-            only(fresh.clone()),
-            "a part that doesn't read"
+            Store::kept_at_start(&state, Some((pinned.0, &pinned.1))).unwrap(),
+            Some(two.clone())
         );
+        let other = Store::kept_at_start(&state, Some(("acct-other", &pinned.1)))
+            .unwrap()
+            .unwrap();
+        assert!(other.damaged && other.revoked == 0, "{other:?}");
+        exec("DELETE FROM control_principals WHERE principal = 'service:svc-revoked'");
+        let held = kept(|k| k.held = 1);
+        assert!(
+            only(held)
+                .1
+                .senders_line(false, &path)
+                .contains("(host work v1 from the first start that keeps nothing)"),
+            "a hold can be released"
+        );
+        exec("DELETE FROM control_principals WHERE principal = 'service:svc-held'");
+        assert_eq!(startup(&alias), off, "nothing in force, a host's part");
+        // A part the load's strict reader refuses keeps the mode, whatever
+        // a lax reading would find in it.
+        let damaged = kept(|k| k.damaged = true);
+        for part in [
+            "{damaged".to_string(),
+            service_part(5, false, false).replace("\"held\":false", "\"held\":\"true\""),
+            service_part(6, false, false)
+                .replace("\"held\":false", "\"held\":false,\"held\":false"),
+            service_part(7, false, false)
+                .replace("\"interrupted\":false", "\"interrupted\":false,\"extra\":1"),
+        ] {
+            insert("service:svc-x", &part);
+            assert_eq!(startup(&alias), only(damaged.clone()), "{part}");
+        }
         exec("DELETE FROM control_principals");
         // A delegated task open, of unknown outcome included; a v1 task, a
         // settled one and a record that doesn't read keep nothing.
@@ -5979,12 +6109,7 @@ enabled = true
                 ('t-open', '{"delegated":{"principal":"member:phone"}}', 'blocked'),
                 ('t-unknown', '{"delegated":{"principal":"member:phone"}}', 'outcome_unknown')"#,
         );
-        let tasks = Kept {
-            controls: true,
-            tasks: 2,
-            ..Kept::default()
-        };
-        assert_eq!(startup(&alias), only(tasks));
+        assert_eq!(startup(&alias), only(kept(|k| k.tasks = 2)));
         assert_eq!(store.open_delegated().unwrap(), 2);
         exec("UPDATE work SET state='expired' WHERE id IN ('t-open', 't-unknown')");
         assert_eq!(startup(&alias), off);
@@ -6049,10 +6174,9 @@ enabled = true
     }
 
     /// #227 review I1: a store that exists and can't be read at the start
-    /// (not a database, or not private) turns on only the control feeds'
-    /// enforcement for services (fail closed: a revoked service is never
-    /// revived by damage), never `host.delegated`, and the store is left as
-    /// it was. No store, or a store with no control state, turns nothing
+    /// (not a database, or not private) turns on only the control feeds
+    /// (fail closed for services: a revoked service is never revived by
+    /// damage), never `host.delegated`, and the store is left as it was. No store, or a store with no control state, turns nothing
     /// on. An opt-in turns everything on whatever the store.
     #[test]
     fn a_store_that_cant_be_read_at_the_start_refuses_services_only() {
@@ -6076,12 +6200,14 @@ enabled = true
         let why = mode.log_line();
         assert!(
             why.starts_with(
-                "delegated host work: controls only (not opted in; the host-work store can't be read ("
+                "delegated host work: controls only (not opted in; the host-work store can't be read at the start ("
             ),
             "{why}"
         );
         assert!(
-            why.ends_with("nothing else of delegated work runs)"),
+            why.ends_with(
+                "): for this run the Station link (its messages and device-list fetch), the proxied route proof on Astation's local link and the delegated clock run; services are refused (busy) while the runtime's own open can't read the store, and follow what it finds once it can; nothing delegated is admitted or advertised)"
+            ),
             "{why}"
         );
         assert_eq!(std::fs::read(&file).unwrap(), garbage, "left as it was");
@@ -6115,13 +6241,13 @@ enabled = true
         let profile = dir.path().join("profile");
         std::fs::create_dir(&profile).unwrap();
         std::os::unix::fs::symlink(&elsewhere, crate::runtime::state_dir(&profile)).unwrap();
-        assert!(Store::kept_at_start(&crate::runtime::state_dir(&profile)).is_err());
+        assert!(Store::kept_at_start(&crate::runtime::state_dir(&profile), None).is_err());
         let real = dir.path().join("real");
         drop(Store::open(&crate::runtime::state_dir(&real)).unwrap());
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&real, &alias).unwrap();
         assert_eq!(
-            Store::kept_at_start(&crate::runtime::state_dir(&alias)).unwrap(),
+            Store::kept_at_start(&crate::runtime::state_dir(&alias), None).unwrap(),
             Some(Kept::default())
         );
     }

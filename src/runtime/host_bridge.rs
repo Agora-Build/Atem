@@ -557,6 +557,9 @@ pub struct HostBridge {
     /// its start (`host_work::startup_features`: the opt-in, the debug-only
     /// hook, and the control state the store keeps).
     features: super::test_hooks::HostFeatures,
+    /// The mode the start decided them by, with its reason (`None`: not
+    /// given, as in tests): `atem status`'s `Host senders:` line.
+    start_mode: Option<super::host_work::HostMode>,
     /// The `host-work` principal's internal attachment (session-v1 R9.14
     /// item 1), only with `host.delegated`: new at every start.
     host_work: Option<String>,
@@ -920,6 +923,7 @@ impl HostBridge {
         Ok(Self {
             local: None,
             features,
+            start_mode: None,
             host_work: None,
             start_view,
             work: host_work_bridge::State::open(dir, profile.is_some()),

@@ -185,9 +185,13 @@ pub struct HostFeatures {
     /// §11.4): the host's Station link (its `heads`, `control_sync`,
     /// `control_ack`, `membership_fetch`, the local link's proxied route
     /// proof), the stored control state loaded, and services refused
-    /// while it is unchecked or once revoked or held. With `delegated`,
-    /// and without it on a host that keeps a control state it can't drop
-    /// (opted out since, or a store that can't be read).
+    /// while it is unchecked or once revoked or held; delegated tasks
+    /// already admitted are finished there (their deadlines, intents and
+    /// receipts). With `delegated`, and without it on a host whose store
+    /// keeps something of an earlier opt-in (`host_work::Kept::any`: a
+    /// service revoked or held, a control state not settled, or only
+    /// delegated tasks still open, with or without control tables) or
+    /// can't be read at the start.
     pub controls: bool,
 }
 

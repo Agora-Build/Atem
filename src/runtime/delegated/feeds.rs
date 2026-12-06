@@ -41,9 +41,11 @@
 //!   new pairing or verification, the only pairing change that permits a
 //!   fresh state: Astation on #120, 2026-11-13) makes it: the old one is
 //!   moved aside.
-//!   The `control_*` tables are made by the first load: a store whose
-//!   feeds never load (the hook off, no delegated task) has none, as on
-//!   main.
+//!   The `control_*` tables are made by an opted-in host's first load (and
+//!   by a new identity's store replacing one that kept a control state); a
+//!   host that isn't opted in loads only a store that has them (its load
+//!   adds a later build's tables beside them), so a store without a control
+//!   state never gets one there: as on main.
 //! - **Pending records** (I.5.4) wait, written with the record's
 //!   transaction (a stop past the cursor survives a crash), and are applied
 //!   again by [`FeedStore::reverify_pending`] after every device-list
@@ -416,6 +418,38 @@ pub struct FeedStore {
     lines: Vec<String>,
     publisher: Option<StandingsPublisher>,
     clock: Box<dyn Fn() -> HostNow + Send + Sync>,
+}
+
+/// A stored service part (`control_principals.part`) read as a load reads
+/// it ([`parse_strict`], then the part's own strict reader through
+/// [`ControlState::from_json`]), of the pinned device list `list` (its
+/// account and hex genesis hash; without one, the list the part names):
+/// what it holds in force, or `None` for a part a load would refuse (one of
+/// another list included). For the read at a runtime's start
+/// (`Store::kept_at_start`), which has no device list open.
+pub(in crate::runtime) fn stored_standing(
+    principal: &str,
+    text: &str,
+    list: Option<(&str, &str)>,
+) -> Option<atem_client::control::Standing> {
+    let part = parse_strict(text.as_bytes(), MAX_PART_BYTES, Numbers::IntegersOnly).ok()?;
+    let (account, genesis) = match list {
+        Some((account, genesis)) => (account.to_owned(), genesis.to_owned()),
+        None => (
+            part.get("account_id")?.as_str()?.to_owned(),
+            part.get("genesis_hash")?.as_str()?.to_owned(),
+        ),
+    };
+    // The state's durable form (`ControlState::to_json`, `"v": 2`) around
+    // this one part.
+    let state = ControlState::from_json(&json!({
+        "v": 2,
+        "account_id": account,
+        "genesis_hash": genesis,
+        "principals": {principal: part},
+    }))
+    .ok()?;
+    Some(state.standing(principal))
 }
 
 impl FeedStore {
@@ -1152,6 +1186,16 @@ impl FeedStore {
     /// Records pending now (at most [`KEPT`]).
     pub fn pending_len(&self) -> usize {
         self.mem.pending.len()
+    }
+
+    /// Whether a service's record is pending now (one about a host
+    /// principal waits for host senders' effects, which an opted-out host
+    /// never applies).
+    pub fn services_pending(&self) -> bool {
+        self.mem
+            .pending
+            .iter()
+            .any(|p| !p.record.principal().is_host())
     }
 
     /// Tests: readings from `clock`.

@@ -1079,11 +1079,12 @@ impl HostBridge {
 
     /// `atem status`'s `Control feeds:` line (host-work-v1 §11.4, Decisions
     /// 12 and 20): a control state that doesn't read, with the way out;
-    /// else, with `host.delegated` on, the host's own Station's gate in the
+    /// else, with the control feeds on (`host.delegated`, or an opted-out
+    /// host's controls-only mode), the host's own Station's gate in the
     /// start check's order (`device list update pending` before
     /// `revocations not yet checked`), with the evidence and pending
     /// counts and the sync's alerts (how many in this run, the latest; their
-    /// runtime.log lines are hourly). None otherwise (the hook off: as
+    /// runtime.log lines are hourly). None otherwise (the feeds off: as
     /// main).
     pub fn feeds_status(&self) -> Option<String> {
         let store = self

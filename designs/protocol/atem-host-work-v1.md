@@ -876,40 +876,53 @@ start which of three modes it runs, and `runtime.log` names it and why
   2026-12-06, for Astation's agreement on #120**): not opted in, while the
   host-work store keeps something of an earlier opt-in, read at the start:
   a service its committed standings show revoked or held, a control state
-  not settled (never read in full, a reset under way, records pending, a
-  part that doesn't read), or a delegated task not settled (one of unknown
-  outcome included). The host keeps only the control feeds' enforcement
-  for services: it reads its own Station's feed (`heads`, `control_sync`,
-  `control_ack`, the device-list fetch its gate needs, the local link's
-  proxied route proof), every service is `busy`, `revocations not yet
-  checked`, until the control state is loaded and read, a revoked or held
-  service is refused as on an opted-in host, and a new host identity's
-  store keeps a control state (revoke is final). Nothing else: its welcome
-  lists neither `host.delegated` nor `host.senders` (so `work_interrupt`,
-  `work_resolve` and `control_records` are refused as ops of features it
-  doesn't list), new tasks of native members and covered services are v1,
-  and it makes no control table. Delegated tasks already admitted finish
-  or expire under the rule for `host.delegated` turned off (§11.6,
-  "Details": an unstarted one stays `blocked`, `host.delegated is off`,
-  and expires at its deadline; a started one follows its receipt, its turn
-  interrupted at its deadline); the owner resolves one of unknown outcome
-  with `atem task resolve`. `atem status` (`Host senders:`) and `atem
-  runtime check` say what is kept, and the way to a clean slate: stop the
-  runtime and move `runtime/host-work.sqlite` aside (its records are
-  lost).
+  not settled (never read in full, a reset under way, a service's record
+  waiting to apply, a part the load's strict reader refuses), or a
+  delegated task not settled (one of unknown outcome included). The host
+  keeps only the control feeds' enforcement for services: it reads its own
+  Station's feed (`heads`, `control_sync`, `control_ack`, the device-list
+  fetch its gate needs, the local link's proxied route proof), every
+  service is `busy`, `revocations not yet checked`, until the control state
+  is loaded and read, a revoked or held service is refused as on an
+  opted-in host, and a new host identity's store keeps a control state
+  when the store it replaces kept one (revoke is final). Nothing else: its
+  welcome lists neither `host.delegated` nor `host.senders` (so
+  `work_interrupt`, `work_resolve` and `control_records` are refused as ops
+  of features it doesn't list), new tasks of native members and covered
+  services are v1, and it never turns a store without a control state into
+  one with. Delegated tasks already admitted finish or expire under the
+  rule for `host.delegated` turned off (§11.6, "Details": an unstarted one
+  stays `blocked`, `host.delegated is off`, and expires at its deadline; a
+  started one follows its receipt, its turn interrupted at its deadline);
+  the owner resolves one of unknown outcome with `atem task resolve`. A
+  service revoke is final (its part is never dropped), so a host that ever
+  applied one stays in this mode until its store is moved aside, which
+  drops that enforcement with the records; a hold, a record waiting to
+  apply or a delegated task ends with its release, its application or its
+  settling. `atem status` (`Host senders:`) and `atem runtime check` say
+  what is kept, and the way to a clean slate: stop the runtime and move
+  `runtime/host-work.sqlite` aside (its records are lost).
 - **Off**: not opted in and nothing kept: host work v1, no Station control
-  call, as without delegated host work.
+  call, as without delegated host work. Results still owed the Station for
+  records that left nothing in force (a `cover`, a `release`), unsent when
+  the last run stopped, aren't sent once the host is off.
 
 The mode is decided at the start only: what a run settles meanwhile (a
 release, the last delegated task) counts at the next start. The start reads the
 host-work store as the runtime's own open does (read-write, never made,
 never through a symlink), so a hot rollback journal left by a run killed
-mid-write is rolled back before anything is read. A store that exists and
-can't be read (damaged, not private) turns on only the control feeds'
-enforcement for services: every service is `busy`, `revocations not yet
-checked`, until a start reads the store (a revoked service is never
-revived by damage), and nothing else: no `host.delegated`, no delegated
-task, no control table made. Only an opted-in host makes control tables.
+mid-write is rolled back before anything is read, and reads each stored
+service part as a load does, against the pinned device list. A store that
+exists and can't be read at the start (damaged, not private) runs for that
+run what reading a control state needs: the Station link (its messages and
+device-list fetch), the proxied route proof on Astation's local link and
+the delegated clock. Services are `busy`, `revocations not yet checked`,
+while the runtime's own open can't read the store (a revoked service is
+never revived by damage), and follow what that open finds once it can;
+nothing delegated is admitted or advertised (no `host.delegated`), and no
+control table is made. Control tables are made only by an opted-in host,
+or by a new identity's store replacing one that kept a control state: a
+store without one never gets them otherwise.
 `runtime.log` names at each start what runs and why. In debug builds the
 test hook can also enable delegated features: an `atem runtime` started with
 `ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]` in its own

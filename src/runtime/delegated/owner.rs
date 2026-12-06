@@ -83,13 +83,23 @@ impl HostBridge {
         delegated.then_some(DelegatedStatus { unresolved })
     }
 
+    /// The mode the runtime's start decided its features by
+    /// (`host_work::startup_features`), with its reason: what the
+    /// `Host senders:` line names for a store that can't be read.
+    pub fn set_start_mode(&mut self, mode: Option<crate::runtime::host_work::HostMode>) {
+        self.start_mode = mode;
+    }
+
     /// The `Host senders:` line's text (`atem status`; host-work-v1 §11):
     /// only on a host that runs the control feeds without having opted in
     /// (`HostMode::ControlsOnly`), what it keeps now and the way to a clean
     /// slate. Read live: the services the committed standings show revoked
-    /// or held (once the control state loaded), whether it is still to be
-    /// read in full, and the delegated tasks still open; a store that
-    /// doesn't open, or a control state that can't be read, says so.
+    /// or held (once the control state loaded), what isn't settled (never
+    /// read in full, a service's record waiting to apply, a control state
+    /// that doesn't read) and the delegated tasks still open. A store that
+    /// can't be opened, or whose control state can't be read, says so with
+    /// the start's reason when the start couldn't read it either; one not
+    /// open yet says that.
     pub fn host_senders_status(&self) -> Option<String> {
         use crate::runtime::host_work::{HostMode, Kept};
         if !self.features.controls || self.features.delegated {
@@ -100,12 +110,26 @@ impl HostBridge {
             .parent()
             .unwrap_or(&self.dir)
             .join("host-work.sqlite");
+        let start_error = match &self.start_mode {
+            Some(HostMode::ControlsOnly(Err(error))) => Some(error.as_str()),
+            _ => None,
+        };
         let store = match (&self.work.store, &self.work.kept) {
-            (Some(store), kept) if !matches!(kept, Some(KeptControls::Unreadable)) => store,
-            _ => {
-                let mode = HostMode::ControlsOnly(Err(String::new()));
+            (_, Some(KeptControls::Unreadable)) => {
+                let why = start_error.unwrap_or("the runtime can't open it");
+                let mode = HostMode::ControlsOnly(Err(why.to_owned()));
                 return Some(mode.senders_line(false, &path));
             }
+            (None, _) => {
+                return Some(format!(
+                    "disabled; kept: control-feed enforcement; {} isn't open yet{}",
+                    path.display(),
+                    start_error
+                        .map(|error| format!(" (it couldn't be read at the start: {error})"))
+                        .unwrap_or_default()
+                ));
+            }
+            (Some(store), _) => store,
         };
         let mut kept = Kept {
             controls: self.keeps_controls(),
@@ -114,18 +138,21 @@ impl HostBridge {
         };
         match &self.work.feeds {
             Feeds::Loaded(feeds) => {
-                kept.unsettled = feeds.never_read() || feeds.pending_len() > 0;
-                kept.services = self
-                    .start_view()
-                    .standings
-                    .iter()
-                    .filter(|(principal, standing)| {
-                        principal.starts_with("service:")
-                            && (standing.revoked.is_some() || standing.held)
-                    })
-                    .count();
+                kept.unread = feeds.never_read();
+                kept.pending = feeds.services_pending();
+                for (principal, standing) in self.start_view().standings.iter() {
+                    if !principal.starts_with("service:") {
+                        continue;
+                    }
+                    if standing.revoked.is_some() {
+                        kept.revoked += 1;
+                    } else if standing.held {
+                        kept.held += 1;
+                    }
+                }
             }
-            _ => kept.unsettled = kept.controls,
+            Feeds::Damaged => kept.damaged = true,
+            Feeds::Unloaded => kept.unread = kept.controls,
         }
         Some(HostMode::ControlsOnly(Ok(kept)).senders_line(false, &path))
     }

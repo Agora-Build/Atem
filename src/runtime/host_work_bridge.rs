@@ -392,8 +392,8 @@ impl State {
             recheck_grants: true,
             named: HashSet::new(),
             refused: HashMap::new(),
-            // Constructed once the store is open (`ensure_clock`): with
-            // `host.delegated`, or while the store holds a delegated task.
+            // Constructed once the store is open (`ensure_clock`): with the
+            // control feeds on, or while the store holds a delegated task.
             clock: None,
             clock_due: Instant::now(),
             clock_checked: false,
@@ -647,8 +647,8 @@ impl HostBridge {
                     // An opted-in host's store keeps a control state from
                     // its open, never read if fresh (ruling T35d, B): this
                     // pass's `hello`s come before its first load. Only an
-                    // opted-in host (`host.delegated`) makes the control
-                    // tables: without it a store keeps only what it has.
+                    // opted-in host (`host.delegated`) makes control tables
+                    // here: without it a store keeps only what it has.
                     let prepared = !(self.features.delegated && self.work.config.enabled)
                         || FeedStore::prepare(&store).is_ok();
                     self.work.store = Some(store);
@@ -843,9 +843,11 @@ impl HostBridge {
             Feeds::Damaged => return,
             Feeds::Unloaded => {}
         }
-        // Only an opted-in host (`host.delegated`) makes the control tables
-        // (a load makes them if missing): without it a store loads only the
-        // control state it keeps.
+        // A load makes the control tables if missing; only an opted-in host
+        // (`host.delegated`), or a new identity's store replacing one that
+        // kept a control state (`work_store_ready`), makes them. Without
+        // the opt-in a store loads only once it has them: one without a
+        // control state never gets one here.
         if !self.features.delegated {
             self.read_kept();
             if !matches!(self.work.kept, Some(KeptControls::Of(_))) {
@@ -1105,8 +1107,10 @@ impl HostBridge {
     }
 
     /// The delegated clock, built once the store is open (host-work-v1
-    /// §11.6): with `host.delegated` on, or while the store holds a
-    /// delegated task whatever the hook says now (step 4's Decision 10,
+    /// §11.6): with the control feeds on (`host.delegated`, or an
+    /// opted-out host's controls-only mode: their acknowledgments and the
+    /// Station's time run on it), or while the store holds a delegated
+    /// task whatever the opt-in says now (step 4's Decision 10,
     /// ruling T18a: such a task still expires at its deadline on it). The
     /// store is asked once (an open-record index read); a store that can't
     /// answer gets one.
@@ -1135,7 +1139,7 @@ impl HostBridge {
     /// record, or with no reading at all (delegated work waits then). Taken
     /// once a scheduling pass, and every 100 ms whatever the pass does,
     /// hosting on or off (Task 19 review M3), into the start view with the
-    /// journal's halt while `host.delegated` is on.
+    /// journal's halt while the control feeds are on.
     fn take_reading(&mut self) -> Option<u64> {
         self.work.read_due = Instant::now() + READ_EVERY;
         let reading = self
@@ -1158,7 +1162,7 @@ impl HostBridge {
     }
 
     /// The parts of the start view that follow the scheduling pass, while
-    /// `host.delegated` is on (with it off nothing reads the view, so
+    /// the control feeds are on (with them off nothing reads the view, so
     /// nothing is copied: Task 19 review M1): the device list and
     /// `runtime.toml` (which also tell it at commit), the host's id and the
     /// project-scope hashes.

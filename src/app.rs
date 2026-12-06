@@ -107,6 +107,9 @@ pub struct App {
     pub host_route: crate::session_protocol::r9::route::RouteHandle,
     /// Host-work feature settings from runtime startup, shared with the broker.
     pub host_features: crate::runtime::test_hooks::HostFeatures,
+    /// The mode runtime startup decided them by, and why (`atem status`'s
+    /// `Host senders:` line keeps the start's reason).
+    pub host_mode: Option<crate::runtime::host_work::HostMode>,
     /// Inside `atem runtime` with `host.delegated` on (see
     /// [`local_route_proof_for`]): the local link (Astation's `:8080`) answers
     /// the Station's `host_challenge` that Astation's proxy forwards, from
@@ -214,6 +217,7 @@ impl App {
             hosted: None,
             host_route: crate::session_protocol::r9::route::new_handle(),
             host_features: Default::default(),
+            host_mode: None,
             local_route_proof: false,
             route_reconnect: None,
             identity_reconnect: None,

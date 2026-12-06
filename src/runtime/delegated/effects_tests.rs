@@ -2274,10 +2274,10 @@ fn a_bridge_opened_with_the_hook_starts_refusing_services() {
 /// hosting on, whose store can't be read at the start: every service's
 /// `hello` is refused from the start (fail closed: the store may keep a
 /// revocation) and stays so while the store doesn't open, the store left as
-/// it was; nothing else of delegated work runs (no `host.delegated`). The
-/// same profile with a hot journal in its store instead: rolled back at the
-/// start, nothing turned on, the store opened for hosting with no control
-/// table and no service refused.
+/// it was; nothing delegated is admitted or advertised (no
+/// `host.delegated`). The same profile with a hot journal in its store
+/// instead: rolled back at the start, nothing turned on, the store opened
+/// for hosting with no control table and no service refused.
 #[test]
 fn a_never_opted_in_profile_refuses_services_only_for_a_store_it_cant_read() {
     use std::os::unix::fs::PermissionsExt;
@@ -2310,16 +2310,36 @@ fn a_never_opted_in_profile_refuses_services_only_for_a_store_it_cant_read() {
                 .iter()
                 .any(|f| f == hw::DELEGATED_FEATURE)
         };
-        let (features, _) = crate::runtime::host_work::startup(root);
+        let (features, mode) = crate::runtime::host_work::startup(root);
         assert!(features.controls && !features.delegated);
+        let crate::runtime::host_work::HostMode::ControlsOnly(Err(why)) = mode.clone() else {
+            panic!("{mode:?}");
+        };
         let mut bridge = open(features);
+        bridge.set_start_mode(Some(mode));
         assert!(bridge.r9.services_unchecked(), "refused from the start");
+        // Review M6: `Host senders:` keeps the start's reason, and tells a
+        // store not open yet from one that can't be opened.
+        assert_eq!(
+            bridge.host_senders_status().unwrap(),
+            format!(
+                "disabled; kept: control-feed enforcement; {} isn't open yet (it couldn't be read at the start: {why})",
+                store.display()
+            )
+        );
         bridge.work_config();
         assert!(matches!(
             bridge.work.kept,
             Some(super::KeptControls::Unreadable)
         ));
         assert!(bridge.controls_unchecked());
+        assert_eq!(
+            bridge.host_senders_status().unwrap(),
+            format!(
+                "disabled; kept: control-feed enforcement, services refused (busy) while {} can't be read ({why}); move it aside or restore it, then run `atem runtime restart`",
+                store.display()
+            )
+        );
         assert!(!delegated(&bridge));
         assert_eq!(std::fs::read(&store).unwrap(), garbage, "left as it was");
         drop(bridge);

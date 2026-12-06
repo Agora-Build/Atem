@@ -250,7 +250,10 @@ pub async fn serve(
         options.clock.clone(),
         app.host_features,
     ) {
-        Ok(bridge) => (Some(bridge), None),
+        Ok(mut bridge) => {
+            bridge.set_start_mode(app.host_mode.clone());
+            (Some(bridge), None)
+        }
         // Stopped while it waited for the journal's lock: nothing was
         // opened, so nothing closes cleanly; the loop ends at once. Any
         // other failure is logged as such, a stop pending or not.
