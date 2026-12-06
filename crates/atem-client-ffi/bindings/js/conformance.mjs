@@ -1,8 +1,8 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
-// framing-size-v1.json) and the host-work request, result_id, answers and reply
-// result vectors (fixtures/host-work/requests-v1.json) run through the WASM
-// binding under Node. Usage:
+// framing-size-v1.json) and the host-work request, result_id, answers, reply
+// result and routes result vectors (fixtures/host-work/requests-v1.json) run
+// through the WASM binding under Node. Usage:
 //   node conformance.mjs <wasm-bindgen nodejs pkg dir> <fixtures dir>
 // The same checks run through Kotlin (bindings/kotlin/Conformance.kt) and
 // Swift (bindings/swift/Tests/…/ConformanceTests.swift).
@@ -2226,11 +2226,11 @@ check("host work: result_id known answers and the reply check (§11.5)", () => {
 // answers case correlated as the connection correlates a result it reads.
 check("host work: request vectors and result correlation (§11.2, §11.5)", () => {
   for (const c of requests.cases) eq(m.hostWorkRequestValid(c.raw !== undefined ? c.raw : str(c.message)), c.valid, c.name);
-  for (const name of ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task"]) {
+  for (const name of ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session"]) {
     if (!requests.cases.some((c) => c.name === name && c.valid)) throw new Error(`${name} missing`);
   }
   eq(m.hostWorkRequestValid("not json"), false);
-  eq(requests.answers.length, 13);
+  eq(requests.answers.length, 21);
   for (const c of requests.answers) eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), c.answers, c.name);
   // Read as strictly as the connection reads a record: a duplicate key
   // (here a wrong `re` before the right one) is no result.
@@ -2316,6 +2316,33 @@ check("host work: reply results read as the core reads them (§4, §11.2)", () =
     }
   }
   eq(moved, 13);
+});
+
+// Every routes result of the vectors (results; host_routes, agreed with
+// Astation, #120 comment 7370905131) through hostWorkResultAnswers, as the
+// answer to host_routes (list_routes, whose id and host every result names):
+// it answers exactly when it is valid; asked for one session
+// (list_routes_of_a_session), a valid result answers only when every route
+// lists that session at the process generation asked.
+check("host work: routes results read as the core reads them (host_routes)", () => {
+  const named = (name) => requests.cases.find((c) => c.name === name).message;
+  const all = named("list_routes");
+  const one = named("list_routes_of_a_session");
+  eq(m.hostWorkRequestValid(str(all)), true, "list_routes");
+  eq(m.hostWorkRequestValid(str(one)), true, "list_routes_of_a_session");
+  const routes = requests.results.filter((c) => c.result.result.kind === "routes");
+  eq(routes.length, 29);
+  let listed = 0;
+  for (const c of routes) {
+    eq(m.hostWorkResultAnswers(str(all), str(c.result)), c.valid, c.name);
+    if (!c.valid) continue;
+    const listsIt = c.result.result.routes.every((r) =>
+      r.sessions.some((s) => s.session_id === one.data.session_id && s.process_gen === one.data.process_gen),
+    );
+    if (listsIt) listed++;
+    eq(m.hostWorkResultAnswers(str(one), str(c.result)), listsIt, `${c.name}: asked for one session`);
+  }
+  eq(listed > 0, true, "a result listing the session");
 });
 
 console.log(`wasm conformance: ${passed} passed, ${failures.length} failed`);

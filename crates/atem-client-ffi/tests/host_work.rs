@@ -8,9 +8,10 @@
 //! every request case, the owner's ops naming a host sender's selector task
 //! (§11.2) among them; and its result correlation
 //! (`host_work_result_answers`) over every `answers` case, the owner's
-//! `reply_query` of a selector task in each reply state among them. The
-//! Swift, Kotlin and JS suites run the same vectors against the same
-//! exports.
+//! `reply_query` of a selector task in each reply state among them, and
+//! `host_routes` (`host.routes`, agreed with Astation, #120 comment
+//! 7370905131) with every `routes` result. The Swift, Kotlin and JS suites
+//! run the same vectors against the same exports.
 use atem_client_ffi::host_work::host_work_result_id;
 use serde_json::Value;
 
@@ -98,6 +99,8 @@ fn every_request_case_reads_as_the_vectors_say() {
         "reply_query_selector_task",
         "work_interrupt_selector_task",
         "work_resolve_selector_task",
+        "list_routes",
+        "list_routes_of_a_session",
     ] {
         assert!(
             cases
@@ -117,7 +120,7 @@ fn every_answers_case_correlates_as_the_vectors_say() {
     use atem_client_ffi::host_work::host_work_result_answers;
     let file = vectors();
     let cases = file["answers"].as_array().unwrap();
-    assert_eq!(cases.len(), 13);
+    assert_eq!(cases.len(), 21);
     for case in cases {
         assert_eq!(
             host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
@@ -347,4 +350,67 @@ fn a_result_with_a_duplicate_key_answers_nothing() {
             "{what}"
         );
     }
+}
+
+/// Every `routes` result of the vectors (`results`) through
+/// `host_work_result_answers`, as the answer to `host_routes`
+/// (`list_routes`, whose `id` and `host` every result names): it answers
+/// exactly when it is valid, so every routes form, positive and negative, is
+/// read by the bindings as the core reads it; and asked for one session, a
+/// result answers only when every route lists that session at the process
+/// generation asked.
+#[test]
+fn every_routes_result_reads_as_the_vectors_say() {
+    use atem_client_ffi::host_work::{host_work_request_valid, host_work_result_answers};
+    let file = vectors();
+    let named = |name: &str| -> Value {
+        file["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("{name}"))["message"]
+            .clone()
+    };
+    let all = named("list_routes");
+    assert!(host_work_request_valid(all.to_string()));
+    let routes: Vec<&Value> = file["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["result"]["result"]["kind"] == "routes")
+        .collect();
+    assert_eq!(routes.len(), 29);
+    for case in &routes {
+        assert_eq!(
+            host_work_result_answers(all.to_string(), case["result"].to_string()),
+            case["valid"].as_bool().unwrap(),
+            "{}",
+            case["name"]
+        );
+    }
+    let one = named("list_routes_of_a_session");
+    let (session_id, process_gen) = (&one["data"]["session_id"], &one["data"]["process_gen"]);
+    let mut listed = 0;
+    for case in routes.iter().filter(|c| c["valid"] == true) {
+        let lists_it = case["result"]["result"]["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| {
+                r["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| &s["session_id"] == session_id && &s["process_gen"] == process_gen)
+            });
+        listed += usize::from(lists_it);
+        assert_eq!(
+            host_work_result_answers(one.to_string(), case["result"].to_string()),
+            lists_it,
+            "{}: asked for one session",
+            case["name"]
+        );
+    }
+    assert!(listed > 0);
 }

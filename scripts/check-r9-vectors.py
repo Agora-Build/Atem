@@ -52,7 +52,9 @@ snapshot checker's answers and the stops in force of
 from its `checks`, as the bound and O1 take each step's result); and, from host-work-v1 §4 and §11.2, the
 verdicts of `host-work/requests-v1`'s requests that name a task (the
 owner's ops naming a host sender's selector task among them), of its `work`
-and `reply` results and of its `answers` correlation.
+and `reply` results and of its `answers` correlation; and of its
+`host_routes` requests, `routes` results and their correlation (agreed
+with Astation, #120 comment 7370905131).
 
 Usage: python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures
 
@@ -6548,6 +6550,8 @@ def check_host_work_task_requests(file, data, report):
             case.equal(reply_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
     with report.case(file, "answers") as case:
         for c in data["answers"]:
+            if c["request"]["data"].get("op") not in TASK_OPS:
+                continue  # `check_host_work_routes`'
             text = json.dumps(c["request"], ensure_ascii=False)
             case.check(task_request_ok(text), f"{c['name']}: its request reads")
             case.check(work_result_ok(c["result"]) or reply_result_ok(c["result"]), f"{c['name']}: its result reads")
@@ -6555,6 +6559,204 @@ def check_host_work_task_requests(file, data, report):
         case.check(
             any(c["answers"] and c["request"]["data"]["op"] == "reply_query" and is_uuid(c["request"]["data"]["task_id"], 5) and c["result"]["result"]["kind"] == "reply" and c["result"]["result"]["reply"] is not None for c in data["answers"]),
             "a selector task's reply answers its reply_query",
+        )
+
+
+# ------------------------------------------ host-work/requests-v1 (routes)
+
+# `host_routes` (`host.routes`, agreed with Astation, #120 comment
+# 7370905131): the routes whose consent admits the caller, for a task
+# composer. A session is named by both of its ids or by none.
+MAX_ROUTES = 64
+MAX_ROUTE_SESSIONS = 64
+SESSION_ID = r"ses-[a-z2-7]{12}"
+
+
+def routes_request_ok(text):
+    """A whole `host_routes` request: strict JSON, `{"type":"session",
+    "data":{...}}`, exactly v 1, a UUID v4 id, the host and the op, and
+    `session_id` (`ses-` and 12 of `[a-z2-7]`) with `process_gen` (a
+    lowercase UUID v4) both or neither."""
+    try:
+        message = json.loads(text, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant)
+    except (ValueError, NotStrict):
+        return False
+    if not isinstance(message, dict) or sorted(message) != ["data", "type"] or message["type"] != "session":
+        return False
+    d = message["data"]
+    if not isinstance(d, dict) or d.get("op") != "host_routes":
+        return False
+    keys = sorted(d)
+    plain = sorted(["v", "id", "host", "op"])
+    if keys == plain:
+        session_ok = True
+    elif keys == sorted(plain + ["session_id", "process_gen"]):
+        session_ok = (
+            isinstance(d["session_id"], str) and re.fullmatch(SESSION_ID, d["session_id"]) is not None
+            and is_uuid(d["process_gen"], 4)
+        )
+    else:
+        return False
+    return d["v"] == 1 and type(d["v"]) is int and is_uuid(d["id"], 4) and host_target_ok(d["host"]) and session_ok
+
+
+def profiles_request_ok(text):
+    """A whole `host_profiles` request (§3): exactly v 1, a UUID v4 id, the
+    host and the op."""
+    try:
+        message = json.loads(text, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant)
+    except (ValueError, NotStrict):
+        return False
+    if not isinstance(message, dict) or sorted(message) != ["data", "type"] or message["type"] != "session":
+        return False
+    d = message["data"]
+    return (
+        isinstance(d, dict) and sorted(d) == ["host", "id", "op", "v"] and d["op"] == "host_profiles"
+        and d["v"] == 1 and type(d["v"]) is int and is_uuid(d["id"], 4) and host_target_ok(d["host"])
+    )
+
+
+def label_ok(label):
+    """A label shown to people, as `runtime.toml` approves a profile's: 1-128
+    bytes, no control character."""
+    import unicodedata
+
+    return isinstance(label, str) and 1 <= len(label.encode()) <= 128 and not any(unicodedata.category(c) == "Cc" for c in label)
+
+
+def route_ok(r):
+    """One route of a `routes` result: exactly id, revision, profile_id,
+    label and sessions; opaque ids, a revision from 1 (a safe integer), the
+    profile's label, and at most 64 sessions of exactly `session_id` and
+    `process_gen` (a lowercase UUID v4), sorted by `session_id`, each once."""
+    if not isinstance(r, dict) or sorted(r) != ["id", "label", "profile_id", "revision", "sessions"]:
+        return False
+    sessions = r["sessions"]
+    if not isinstance(sessions, list) or len(sessions) > MAX_ROUTE_SESSIONS:
+        return False
+    for s in sessions:
+        if not (
+            isinstance(s, dict) and sorted(s) == ["process_gen", "session_id"]
+            and isinstance(s["session_id"], str) and re.fullmatch(SESSION_ID, s["session_id"]) is not None
+            and is_uuid(s["process_gen"], 4)
+        ):
+            return False
+    ids = [s["session_id"].encode() for s in sessions]
+    return (
+        all(isinstance(r[k], str) and re.fullmatch(OPAQUE_ID, r[k]) is not None for k in ("id", "profile_id"))
+        and safe_int(r["revision"], 1)
+        and label_ok(r["label"])
+        and all(a < b for a, b in zip(ids, ids[1:]))
+    )
+
+
+def host_result_ok(r, kind, body_ok):
+    """A `host_work_result` (§7) of `kind`, as its data, its body read by
+    `body_ok` (the body's fields besides `kind`)."""
+    return (
+        isinstance(r, dict)
+        and sorted(r) == ["attachment_gen", "channel_id", "host", "id", "op", "re", "result", "v"]
+        and r["v"] == 1 and type(r["v"]) is int and r["op"] == "host_work_result"
+        and all(is_uuid(r[k], 4) for k in ("id", "re", "attachment_gen"))
+        and host_target_ok(r["host"])
+        and isinstance(r["channel_id"], str) and r["channel_id"] != ""
+        and isinstance(r["result"], dict) and r["result"].get("kind") == kind
+        and body_ok(r["result"])
+    )
+
+
+def routes_result_ok(r):
+    """A `routes` result: at most 64 routes, each valid, sorted by `id` (by
+    bytes) and each once; nothing beside them."""
+
+    def body_ok(b):
+        routes = b.get("routes")
+        if sorted(b) != ["kind", "routes"] or not isinstance(routes, list) or len(routes) > MAX_ROUTES:
+            return False
+        if not all(route_ok(x) for x in routes):
+            return False
+        ids = [x["id"].encode() for x in routes]
+        return all(a < b for a, b in zip(ids, ids[1:]))
+
+    return host_result_ok(r, "routes", body_ok)
+
+
+def profiles_result_ok(r):
+    """A `profiles` result (§3): at most 64 profiles of exactly id,
+    revision, label and provider."""
+
+    def body_ok(b):
+        profiles = b.get("profiles")
+        return (
+            sorted(b) == ["kind", "profiles"] and isinstance(profiles, list) and len(profiles) <= 64
+            and all(
+                isinstance(p, dict) and sorted(p) == ["id", "label", "provider", "revision"]
+                and isinstance(p["id"], str) and re.fullmatch(OPAQUE_ID, p["id"]) is not None
+                and safe_int(p["revision"], 1) and label_ok(p["label"]) and p["provider"] in ("claude", "codex")
+                for p in profiles
+            )
+        )
+
+    return host_result_ok(r, "profiles", body_ok)
+
+
+def routes_answer(request, result):
+    """Whether a result (its data) answers a request: its `re` and host, a
+    `routes` result to a `host_routes`, and, asked for one session, every
+    route listing that session at the process generation asked."""
+    d = request["data"]
+    if result["re"] != d["id"] or result["host"] != d["host"]:
+        return False
+    body = result["result"]
+    if d["op"] == "host_profiles":
+        return body["kind"] == "profiles"
+    if d["op"] != "host_routes" or body["kind"] != "routes":
+        return False
+    if "session_id" not in d:
+        return True
+    asked = {"session_id": d["session_id"], "process_gen": d["process_gen"]}
+    return all(asked in r["sessions"] for r in body["routes"])
+
+
+def check_host_work_routes(file, data, report):
+    """host-work/requests-v1's `host_routes` requests, `routes` results and
+    the `answers` cases about either: each verdict recomputed from the rules
+    above, and the correlation of each `answers` case, its request and
+    result read first."""
+
+    def op_of(c):
+        m = c.get("message")
+        return m["data"].get("op") if isinstance(m, dict) and isinstance(m.get("data"), dict) else None
+
+    with report.case(file, "routes requests") as case:
+        cases = [c for c in data["cases"] if op_of(c) == "host_routes" or "host_routes" in c.get("raw", "")]
+        case.check(any(c["valid"] and "session_id" not in c["message"]["data"] for c in cases if "message" in c), "the caller's routes read")
+        case.check(any(c["valid"] and "session_id" in c["message"]["data"] for c in cases if "message" in c), "one session's routes read")
+        case.check(
+            any(not c["valid"] and ("session_id" in c["message"]["data"]) != ("process_gen" in c["message"]["data"]) for c in cases if "message" in c),
+            "one id without the other refused",
+        )
+        for c in cases:
+            text = c["raw"] if "raw" in c else json.dumps(c["message"], ensure_ascii=False)
+            case.equal(routes_request_ok(text), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
+    with report.case(file, "routes results") as case:
+        routes = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "routes"]
+        case.check(any(c["valid"] and len(c["result"]["result"]["routes"]) == MAX_ROUTES for c in routes), "64 routes read")
+        case.check(any(not c["valid"] and isinstance(c["result"]["result"].get("routes"), list) and len(c["result"]["result"]["routes"]) == MAX_ROUTES + 1 for c in routes), "65 routes refused")
+        for c in routes:
+            case.equal(routes_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
+    with report.case(file, "routes answers") as case:
+        answers = [c for c in data["answers"] if c["request"]["data"].get("op") in ("host_routes", "host_profiles")]
+        case.check(any(c["answers"] and "session_id" in c["request"]["data"] and c["result"]["result"]["routes"] for c in answers), "a session's routes answer it")
+        for c in answers:
+            text = json.dumps(c["request"], ensure_ascii=False)
+            case.check(routes_request_ok(text) or profiles_request_ok(text), f"{c['name']}: its request reads")
+            case.check(routes_result_ok(c["result"]) or profiles_result_ok(c["result"]), f"{c['name']}: its result reads")
+            case.equal(routes_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
+        case.equal(
+            len(answers) + sum(c["request"]["data"].get("op") in TASK_OPS for c in data["answers"]),
+            len(data["answers"]),
+            "every answers case checked",
         )
 
 
@@ -6605,7 +6807,9 @@ def main(argv):
             )
         check_control_ack(name, data, report, context)
     requests = "host-work/requests-v1"
-    check_host_work_task_requests(requests, load_strict(fixtures / f"{requests}.json"), report)
+    requests_data = load_strict(fixtures / f"{requests}.json")
+    check_host_work_task_requests(requests, requests_data, report)
+    check_host_work_routes(requests, requests_data, report)
     print(f"{report.cases} cases, {report.failures} failed")
     return 1 if report.failures else 0
 

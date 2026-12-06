@@ -2637,3 +2637,268 @@ mod alert_list_op {
         );
     }
 }
+
+/// `host_routes` (feature `host.routes`; agreed with Astation, #120 comment
+/// 7370905131) on the client: a host-work request under the `notify` op,
+/// sent only to a host that lists the feature, read as the host reads it (a
+/// session named by both of its ids or by none), tracked until the host
+/// answers, and its `routes` result taken only when it reads and answers:
+/// asked for one session, every route lists that session at the process
+/// generation asked. The host here is a stand-in (one route every session
+/// matches); which routes and sessions a caller gets is the runtime's.
+mod host_routes_op {
+    use super::*;
+    use atem_client::session::host_work::{ROUTES_FEATURE, RouteInfo};
+
+    const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000d1";
+    const GEN_A: &str = "22222222-2222-4222-8222-222222222222";
+    const GEN_B: &str = "33333333-3333-4333-8333-333333333333";
+
+    /// The message an app builds, for the host `attached` is on, naming
+    /// `session` (its id and process generation) if any.
+    fn message(attached: &Attached, id: &str, session: Option<(&str, &str)>) -> Value {
+        let w = attached.welcome();
+        let mut data = json!({
+            "v": 1, "id": id, "op": "host_routes",
+            "host": {
+                "account_id": w.account_id,
+                "atem_device_id": w.atem_device_id,
+                "host_trust_gen": w.host_trust_gen,
+            },
+        });
+        if let Some((session_id, process_gen)) = session {
+            data["session_id"] = json!(session_id);
+            data["process_gen"] = json!(process_gen);
+        }
+        json!({"type": "session", "data": data})
+    }
+
+    fn advertise_routes(world: &World) {
+        world.core.lock().unwrap().welcome_override =
+            Some(|w| w.features.push(ROUTES_FEATURE.into()));
+    }
+
+    /// The `routes` result a family event carries, if it is one.
+    fn routes_of(events: &[Event]) -> Option<Vec<RouteInfo>> {
+        events.iter().find_map(|e| match e {
+            Event::Family(f) => f
+                .data
+                .as_ref()
+                .filter(|d| d["op"] == "host_work_result" && d["result"]["kind"] == "routes")
+                .map(|d| serde_json::from_value(d["result"]["routes"].clone()).unwrap()),
+            _ => None,
+        })
+    }
+
+    fn ids(route: &RouteInfo) -> Vec<(&str, &str)> {
+        route
+            .sessions
+            .iter()
+            .map(|s| (s.session_id.as_str(), s.process_gen.as_str()))
+            .collect()
+    }
+
+    /// A host that doesn't list `host.routes` is never sent the request: it
+    /// fails before anything is sealed, so the channel carries on.
+    #[test]
+    fn client_refuses_without_feature() {
+        let world = World::new(&L);
+        let log = world.log(&L);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", log);
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        assert!(
+            !attached
+                .welcome()
+                .features
+                .iter()
+                .any(|f| f == ROUTES_FEATURE)
+        );
+        assert_eq!(
+            attached.send(&message(&attached, MINE, None), now()).err(),
+            Some(ConnectError::Request("host feature not available"))
+        );
+        assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
+    }
+
+    /// A native member holding `control` reads its routes, then the routes
+    /// of one session; each request goes once while it waits, and what the
+    /// host wouldn't read is refused before sealing.
+    #[test]
+    fn a_native_with_control_reads_its_routes() {
+        let world = World::new(&L);
+        advertise_routes(&world);
+        let log = world.log(&L);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", log);
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        let all = message(&attached, MINE, None);
+        let frame = attached.send(&all, now()).unwrap();
+        assert_eq!(
+            attached.send(&all, now()).err(),
+            Some(ConnectError::Request("duplicate host work message id"))
+        );
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            routes_of(e).is_some()
+        });
+        let routes = routes_of(&events).unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!((routes[0].id.as_str(), routes[0].revision), ("backend", 1));
+        assert_eq!(ids(&routes[0]), vec![(SES_A, GEN_A), (SES_B, GEN_B)]);
+        // Answered: the id is free again.
+        let frame = attached.send(&all, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            routes_of(e).is_some()
+        });
+        assert_eq!(routes_of(&events).unwrap(), routes);
+
+        // One session, by both of its ids.
+        let one = message(
+            &attached,
+            "aaaaaaaa-0000-4000-8000-0000000000d2",
+            Some((SES_B, GEN_B)),
+        );
+        let frame = attached.send(&one, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            routes_of(e).is_some()
+        });
+        assert!(routes_of(&events).unwrap()[0].lists(SES_B, GEN_B));
+        // Another process generation of it: the host's `forbidden`.
+        let other = message(
+            &attached,
+            "aaaaaaaa-0000-4000-8000-0000000000d3",
+            Some((SES_B, GEN_A)),
+        );
+        let frame = attached.send(&other, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            error_code(e).is_some()
+        });
+        assert_eq!(error_code(&events).as_deref(), Some("forbidden"));
+
+        // Refused before sealing: one id without the other, a `null`, an
+        // id out of its form, a field the request doesn't have, another
+        // host's target.
+        let refused = |edit: fn(&mut Value)| {
+            let mut m = message(
+                &attached,
+                "aaaaaaaa-0000-4000-8000-0000000000d4",
+                Some((SES_A, GEN_A)),
+            );
+            edit(&mut m["data"]);
+            m
+        };
+        for (what, sent) in [
+            (
+                "a session without its process generation",
+                refused(|d| {
+                    d.as_object_mut().unwrap().remove("process_gen");
+                }),
+            ),
+            (
+                "a process generation without its session",
+                refused(|d| {
+                    d.as_object_mut().unwrap().remove("session_id");
+                }),
+            ),
+            (
+                "null",
+                refused(|d| {
+                    d["session_id"] = Value::Null;
+                    d["process_gen"] = Value::Null;
+                }),
+            ),
+            (
+                "an uppercase session id",
+                refused(|d| d["session_id"] = json!("ses-AAAAAAAAAAAA")),
+            ),
+            (
+                "a process generation that is no UUID v4",
+                refused(|d| d["process_gen"] = json!("80160896-4fcd-5e6e-adac-98bac5497321")),
+            ),
+            (
+                "a route named",
+                refused(|d| d["route_id"] = json!("backend")),
+            ),
+        ] {
+            assert_eq!(
+                attached.send(&sent, now()).err(),
+                Some(ConnectError::Request("invalid_request")),
+                "{what}"
+            );
+        }
+        let mut stale = message(&attached, "aaaaaaaa-0000-4000-8000-0000000000d5", None);
+        stale["data"]["host"]["host_trust_gen"] = json!(99);
+        assert_eq!(
+            attached.send(&stale, now()).err(),
+            Some(ConnectError::Request("stale host target"))
+        );
+    }
+
+    /// A service without `notify` in its ops gets `forbidden`, before
+    /// anything is read (the one authority check, `notify`).
+    #[test]
+    fn a_service_without_notify_is_forbidden() {
+        let world = World::new(&L);
+        advertise_routes(&world);
+        let log = world.log(&L);
+        let now = || world.mono();
+        let bot = Device::service(&world, "svc-discord", log);
+        let mut wire = world.tcp();
+        let mut attached = bot.connect(&mut wire).unwrap();
+        let frame = attached
+            .send(&message(&attached, MINE, None), now())
+            .unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            error_code(e).is_some()
+        });
+        assert_eq!(error_code(&events).as_deref(), Some("forbidden"));
+    }
+
+    /// Asked for one session, a result with a route that doesn't list it (or
+    /// lists it at another process generation) answers nothing: the
+    /// connection refuses it as any unbound result. So does a result the
+    /// reader refuses (routes out of order).
+    #[test]
+    fn a_result_that_answers_nothing_is_refused() {
+        for (what, rewrite) in [
+            (
+                "the session left out",
+                (|routes: &mut Vec<RouteInfo>| routes[0].sessions.clear())
+                    as fn(&mut Vec<RouteInfo>),
+            ),
+            ("another process generation", |routes| {
+                for s in &mut routes[0].sessions {
+                    s.process_gen = "44444444-4444-4444-8444-444444444444".into();
+                }
+            }),
+            ("routes out of order", |routes| {
+                let mut first = routes[0].clone();
+                first.id = "zzz".into();
+                routes.insert(0, first);
+            }),
+        ] {
+            let world = World::new(&L);
+            advertise_routes(&world);
+            world.core.lock().unwrap().host_routes_override = Some(rewrite);
+            let log = world.log(&L);
+            let now = || world.mono();
+            let phone = Device::native(&world, "dev-phone", log);
+            let mut wire = world.tcp();
+            let mut attached = phone.connect(&mut wire).unwrap();
+            let frame = attached
+                .send(&message(&attached, MINE, Some((SES_A, GEN_A))), now())
+                .unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert!(
+                matches!(
+                    attached.on_frame(&reply, now()),
+                    Err(ConnectError::Malformed(_))
+                ),
+                "{what}"
+            );
+        }
+    }
+}

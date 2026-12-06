@@ -1723,6 +1723,10 @@ impl HostBridge {
                     .map(Profile::info)
                     .collect(),
             }),
+            // Not served yet: no welcome lists `host.routes`, and the channel
+            // hands no `host_routes` to the runtime (the session host answers
+            // it `unsupported_version`); one that got here is answered so too.
+            Request::HostRoutes { .. } => Err("unsupported_version".into()),
             Request::Launch {
                 request_id,
                 profile_id,
