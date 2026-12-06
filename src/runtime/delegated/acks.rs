@@ -75,17 +75,24 @@
 //!   removed service's revoke stops keeping the control feeds only once
 //!   nothing is owed for its records; the removal: agreed with Astation,
 //!   #120 7450924202; the acknowledgments: Atem's own condition, stricter
-//!   than that answer). A
-//!   result kept only to go again once per connection is delivered once a
-//!   connection it went on ended with no refusal (a suspension's counts
-//!   for every connection on its socket), or lasted [`ONCE_KEPT_MS`] with
-//!   none: the rule that spends a result that goes once. The book records it in the row (`delivered_gen`, written where
-//!   it would spend a result that goes once; kept when the result goes
-//!   again; cleared when a new result replaces it). Nothing it sends
-//!   depends on it. A mark whose write fails leaves the row owed.
-//!   [`AckBook::owed`] reads it, read only: a row with no mark, one that
-//!   goes once (until spent), a service's own revoke (until the book drops
-//!   it, its window over), and a row that doesn't read are owed.
+//!   than that answer). A result kept only to go again once per connection
+//!   is delivered once a connection it went on ended with no refusal, or
+//!   lasted [`ONCE_KEPT_MS`] with none: the rule that spends a result that
+//!   goes once, judged where it would spend one, at the book's next write
+//!   after that connection ended (the next connection's first, as a rule)
+//!   or once the time passed on the same one. The book records it in the
+//!   row then (`delivered_gen`; kept when the result goes again; cleared
+//!   when a new result replaces it). A refusal, or a suspension (for every
+//!   connection on its socket), read before that judgement leaves no mark:
+//!   what went there reads as never sent and is judged afresh where it goes
+//!   next. One read after it doesn't undo a mark already written, just as
+//!   it doesn't bring back a result that goes once already spent (the
+//!   result still goes again). Nothing the book sends depends on the mark,
+//!   and a mark that doesn't read is none. A mark whose write fails leaves
+//!   the row owed. [`AckBook::owed`] reads it, read only: a row with no
+//!   mark, one that goes once (until spent), a service's own revoke (until
+//!   the book drops it, its window over), and a row that doesn't read are
+//!   owed.
 //! - **The cursor** ("the ack of the cursor itself goes on"). An ack also
 //!   goes when the committed cursor moved since the last ack of this run,
 //!   with whatever results are due (none, for a page with no record).
@@ -664,7 +671,9 @@ fn read_rows(
                     },
                     alone: alone? != 0,
                     superseded,
-                    delivered: delivered?.is_some(),
+                    // A mark that doesn't read is no mark (owed): the row
+                    // reads and goes as before (review N2).
+                    delivered: delivered.flatten().is_some(),
                 };
                 writable(&row.result()).then_some(row)
             },

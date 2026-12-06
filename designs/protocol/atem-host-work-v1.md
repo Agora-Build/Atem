@@ -913,23 +913,29 @@ start which of three modes it runs, and `runtime.log` names it and why
   `interrupt_running` result, a kept duplicate) is delivered once a
   connection it went on ended with no `control_ack_refused`, or lasted 10
   minutes on `D` with none: the rule that spends a result that goes once
-  (§11.4). A refusal, and a suspension (which counts for every connection
-  on its socket), make what went there go again on the next connection,
-  judged afresh. The book marks the row delivered as it would spend a
-  result that goes once, and keeps the mark when the result goes again;
-  what it sends doesn't depend on the mark, and a mark it couldn't write
-  leaves the row owed. A row with no delivered mark (never sent, sent on a
-  connection a refusal or a suspension came on, or sent when the run
-  stopped before its connection ended), one that goes once until the book
-  spends it, a service's own revoke until the book drops it, its window
-  over (§11.4: resent until 25 hours after its `issued_at`), a row that
-  doesn't read and a table that can't be read are owed. A service held,
-  then revoked, counts as revoked: the removal ends its hold too (nothing
-  releases a hold after a revoke; the state keeps it held). This changes
-  the start's mode only: the revoke's part, its standing, the receipts and
-  every result owed are kept as they are, and any run that reads them
-  (opted in, or controls only for another reason) enforces the revoke as
-  before. A hold ends with its release, a
+  (§11.4). The book judges it where it would spend a result that goes
+  once: at its next write after that connection ended (the next
+  connection's first, as a rule), or once the 10 minutes passed on the
+  same one; it marks the row delivered then, and keeps the mark when the
+  result goes again. A refusal, or a suspension (which counts for every
+  connection on its socket), read before that judgement leaves no mark:
+  what went there goes again on the next connection and is judged there
+  afresh. One read after it doesn't undo a mark already written, just as
+  it doesn't bring back a result that goes once already spent (the result
+  still goes again). What the book sends doesn't depend on the mark, a
+  mark that doesn't read is none, and a mark it couldn't write leaves the
+  row owed. A row with no delivered mark (never sent, sent on a connection
+  whose refusal or suspension was read before its judgement, or sent when
+  the run stopped before its connection ended), one that goes once until
+  the book spends it, a service's own revoke until the book drops it, its
+  window over (§11.4: resent until 25 hours after its `issued_at`), a row
+  that doesn't read and a table that can't be read are owed. A service
+  held, then revoked, counts as revoked: the removal ends its hold too
+  (nothing releases a hold after a revoke; the state keeps it held). This
+  changes the start's mode only: the revoke's part, its standing, the
+  receipts and every result owed are kept as they are, and any run that
+  reads them (opted in, or controls only for another reason) enforces the
+  revoke as before. A hold ends with its release, a
   state not settled once read in full and its records applied, a
   delegated task once finished, expired or resolved. `atem status` (`Host
   senders:`) and `atem runtime check` say what is kept and what ends it.

@@ -622,6 +622,152 @@ fn a_start_reads_what_is_delivered_from_the_table() {
     assert!(owed("service:svc-two"), "a row that doesn't read");
 }
 
+/// Review N3: a suspension read before the book judges a result kept to go
+/// once per connection leaves no delivered mark, whether a Station link
+/// took it ([`AckBook::on_suspended`], a re-authentication's next
+/// generation on the same socket included) or none did, its socket gone
+/// ([`AckBook::on_socket_suspended`]): what went there is judged afresh
+/// where it goes next. A mark that doesn't read is none (review N2): the
+/// row still reads, goes as before, and is owed.
+#[test]
+fn a_suspension_before_the_judgement_leaves_no_delivered_mark() {
+    let (db, mut book) = fresh();
+    let native = |service: &str| {
+        record(
+            service,
+            ControlSigner::Member("dev-mac".into()),
+            ControlAction::Revoke {
+                interrupt_running: false,
+            },
+            ISSUED,
+        )
+    };
+    let on = |link_gen: u64, socket: u64| StationLink {
+        link_gen,
+        socket,
+        kind: LinkKind::Relay,
+        origin: Some(ORIGIN.into()),
+    };
+    let delivered = |principal: &str| -> Option<i64> {
+        db.query_row(
+            "SELECT delivered_gen FROM control_acks WHERE principal=?1",
+            [principal],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let owed = |principal: &str| AckBook::owed(&db, principal).unwrap();
+    let one = native("svc-one");
+    commit(
+        &db,
+        &mut book,
+        &[Acked::of(
+            &one,
+            &in_force(EffectKind::Revocation),
+            Some(&at(1)),
+        )],
+    );
+    // A Station link's suspension: sent on generation 1 of socket 1, the
+    // notice read, then generation 2 on the same socket.
+    send(&db, &mut book, &on(1, 1), 1, ISSUED);
+    book.on_suspended(&on(1, 1));
+    send(&db, &mut book, &on(2, 1), 1, ISSUED);
+    assert_eq!(delivered("service:svc-one"), None, "suspended before");
+    assert!(owed("service:svc-one"));
+    book.on_resumed();
+    send(&db, &mut book, &on(3, 2), 1, ISSUED);
+    send(&db, &mut book, &on(4, 3), 1, ISSUED);
+    assert!(!owed("service:svc-one"), "a later connection ended clean");
+    // A notice for a socket no Station link took (gone first).
+    let two = native("svc-two");
+    commit(
+        &db,
+        &mut book,
+        &[Acked::of(
+            &two,
+            &in_force(EffectKind::Revocation),
+            Some(&at(2)),
+        )],
+    );
+    send(&db, &mut book, &on(5, 5), 2, ISSUED);
+    book.on_socket_suspended(5);
+    send(&db, &mut book, &on(6, 6), 2, ISSUED);
+    assert_eq!(delivered("service:svc-two"), None, "suspended before");
+    assert!(owed("service:svc-two"));
+    send(&db, &mut book, &on(7, 7), 2, ISSUED);
+    assert_eq!(delivered("service:svc-two"), Some(6));
+    assert!(!owed("service:svc-two"));
+    // A mark that doesn't read: no mark, the row read and sent as before.
+    db.execute(
+        "UPDATE control_acks SET delivered_gen='not a generation' WHERE principal='service:svc-two'",
+        [],
+    )
+    .unwrap();
+    assert!(owed("service:svc-two"), "a mark that doesn't read is none");
+    let reloaded = AckBook::load(&db).unwrap();
+    let row = reloaded
+        .rows
+        .iter()
+        .find(|r| r.principal == "service:svc-two")
+        .expect("the row still reads");
+    assert!(!row.delivered);
+    assert!(
+        reloaded
+            .due(&on(8, 8), Some((FEED, 2)), &claim(), Some(ISSUED), true)
+            .iter()
+            .any(|d| keys(std::slice::from_ref(&d.ack.results))
+                .contains(&two.record_id().to_owned())),
+        "it still goes"
+    );
+}
+
+/// Review N3: a delivered mark whose write fails leaves the row owed; the
+/// book's failure path marks the sends in memory as before, and the result
+/// is judged again where it went last, marked once that write succeeds.
+#[test]
+fn a_mark_that_cant_be_written_leaves_the_row_owed() {
+    let (db, mut book) = fresh();
+    let native = record(
+        "svc-one",
+        ControlSigner::Member("dev-mac".into()),
+        ControlAction::Revoke {
+            interrupt_running: false,
+        },
+        ISSUED,
+    );
+    commit(
+        &db,
+        &mut book,
+        &[Acked::of(
+            &native,
+            &in_force(EffectKind::Revocation),
+            Some(&at(1)),
+        )],
+    );
+    let owed = || AckBook::owed(&db, "service:svc-one").unwrap();
+    send(&db, &mut book, &link(1), 1, ISSUED);
+    db.execute_batch(
+        "CREATE TRIGGER no_mark BEFORE UPDATE OF delivered_gen ON control_acks
+        BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+    // Connection 1 ended clean: the mark is due on 2, its write fails, the
+    // transaction rolls back; the feed store then marks the sends in
+    // memory (its failure path).
+    let due = book.due(&link(2), Some((FEED, 1)), &claim(), Some(ISSUED), true);
+    let mut next = book.clone();
+    {
+        let tx = db.unchecked_transaction().unwrap();
+        assert!(next.sent(&tx, &link(2), Some(ISSUED), &due).is_err());
+    }
+    book.mark_sent(&link(2), Some(ISSUED), &due);
+    assert!(owed(), "the mark wasn't written");
+    db.execute_batch("DROP TRIGGER no_mark").unwrap();
+    // Judged again where it went last: connection 2 ended clean.
+    send(&db, &mut book, &link(3), 1, ISSUED);
+    assert!(!owed());
+}
+
 /// The delivered mark is a column a table of an earlier build lacks: the
 /// book's load adds it, and a start's read-only reader takes that table as
 /// owing (fail safe).

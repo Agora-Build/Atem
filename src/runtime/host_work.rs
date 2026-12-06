@@ -6319,8 +6319,9 @@ enabled = true
             "delegated host work: controls only (not opted in; kept from an earlier opt-in: control-feed enforcement for 2 revoked/held services, 0 delegated tasks finishing)"
         );
         let path = state.join(STORE_FILE);
-        // Brief C (#120 7450924202): what ends each, never moving the
-        // store aside.
+        // Brief C (the removal: agreed with Astation, #120 7450924202; the
+        // acknowledgments: Atem's own condition, stricter than that
+        // answer): what ends each, never moving the store aside.
         assert_eq!(
             mode.senders_line(false, &path),
             "disabled; kept: control-feed enforcement for 2 revoked/held services, 0 delegated tasks finishing, until each revoked service removed from the device list by a manager (the removal: agreed with Astation, #120 7450924202); the acknowledgments for its records delivered: each result kept to go once per connection sent on a connection that ended, or lasted 10 minutes, with no refusal, every other result dropped by the book (a result that goes once, when spent, and a service's own revoke, when its window is over) (the acknowledgments: Atem's own condition, stricter than that answer); each hold released; host work v1 from the first start that keeps nothing"
