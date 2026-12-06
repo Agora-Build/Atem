@@ -866,8 +866,42 @@ three features, defined in `atem_client::session::host_work`
 | `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` and `host_enc_key_new` (session-v1 R9.8, R9.14; §11.5, "The routine rotation of a host's key"); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (agreed with Astation 2026-11-16) |
 
 In an ordinary build, `[host_senders].enabled = true` activates
-`host.senders` and `host.delegated` at startup. An opted-out runtime keeps
-enforcing previously persisted service control feeds. The start reads the
+`host.senders` and `host.delegated` at startup. A runtime decides at each
+start which of three modes it runs, and `runtime.log` names it and why
+(`delegated host work: on`, `controls only` or `off`):
+
+- **On**: opted in (or the debug hook below): everything this section
+  describes.
+- **Controls only** (**Atem's reading of the owner's decision of
+  2026-12-06, for Astation's agreement on #120**): not opted in, while the
+  host-work store keeps something of an earlier opt-in, read at the start:
+  a service its committed standings show revoked or held, a control state
+  not settled (never read in full, a reset under way, records pending, a
+  part that doesn't read), or a delegated task not settled (one of unknown
+  outcome included). The host keeps only the control feeds' enforcement
+  for services: it reads its own Station's feed (`heads`, `control_sync`,
+  `control_ack`, the device-list fetch its gate needs, the local link's
+  proxied route proof), every service is `busy`, `revocations not yet
+  checked`, until the control state is loaded and read, a revoked or held
+  service is refused as on an opted-in host, and a new host identity's
+  store keeps a control state (revoke is final). Nothing else: its welcome
+  lists neither `host.delegated` nor `host.senders` (so `work_interrupt`,
+  `work_resolve` and `control_records` are refused as ops of features it
+  doesn't list), new tasks of native members and covered services are v1,
+  and it makes no control table. Delegated tasks already admitted finish
+  or expire under the rule for `host.delegated` turned off (§11.6,
+  "Details": an unstarted one stays `blocked`, `host.delegated is off`,
+  and expires at its deadline; a started one follows its receipt, its turn
+  interrupted at its deadline); the owner resolves one of unknown outcome
+  with `atem task resolve`. `atem status` (`Host senders:`) and `atem
+  runtime check` say what is kept, and the way to a clean slate: stop the
+  runtime and move `runtime/host-work.sqlite` aside (its records are
+  lost).
+- **Off**: not opted in and nothing kept: host work v1, no Station control
+  call, as without delegated host work.
+
+The mode is decided at the start only: what a run settles meanwhile (a
+release, the last delegated task) counts at the next start. The start reads the
 host-work store as the runtime's own open does (read-write, never made,
 never through a symlink), so a hot rollback journal left by a run killed
 mid-write is rolled back before anything is read. A store that exists and
@@ -1412,7 +1446,12 @@ applies again; what needs the session host comes after that commit.
   one is unread from then. A host that never had a
   control state (hosting never configured, or never enabled, and no store)
   refuses no service: services keep session-v1 as without delegated tasks.
-  This never depends on the advertised `host.delegated`. On such a host the
+  This never depends on the advertised `host.delegated`. A host that isn't
+  opted in keeps one only in the "controls only" mode (§11): one whose
+  store keeps no service revoked or held, no control state still to
+  settle and no delegated task open runs v1 and refuses no service (Atem's
+  reading of the owner's decision of 2026-12-06, for Astation's agreement).
+  On such a host the
   state is unchecked while it:
   - is damaged (a control part that doesn't read);
   - doesn't load (the store can't be opened or bound; a runtime starts

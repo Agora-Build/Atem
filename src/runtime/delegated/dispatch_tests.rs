@@ -621,6 +621,59 @@ fn hook_off_after_acceptance_blocks_and_expires_on_the_delegated_clock() {
     });
 }
 
+/// #227 review I2 (the owner's decision, 2026-12-06): opted out with a
+/// control state kept, the host runs the control feeds only (`controls`
+/// without `delegated`). A task accepted while it was opted in, not
+/// started, follows the agreed rule for `host.delegated` turned off
+/// (host-work-v1 §11.6 "Details"): `blocked`, `host.delegated is off`,
+/// never dispatched, holding no session, expired at its deadline on `D`.
+/// A new task of the same native member is v1 (no admission record).
+#[test]
+fn opted_out_with_a_control_state_kept_old_tasks_expire_and_new_ones_are_v1() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let task = enqueue(&mut rig, &phone, "KEPT_PROMPT");
+        assert!(stored_record(&rig, &task).delegated.is_some());
+        assert_eq!(rig.bridge.host_senders_status(), None, "opted in");
+        // Started again opted out, the store keeping a control state.
+        rig.bridge.features = HostFeatures {
+            controls: true,
+            ..HostFeatures::default()
+        };
+        let kept = |rig: &LocalRig, tasks: &str| {
+            let line = rig.bridge.host_senders_status().unwrap();
+            let store = root.join("runtime/host-work.sqlite");
+            assert_eq!(
+                line,
+                format!(
+                    "disabled; kept: control-feed enforcement for 0 revoked/held services (its stored control state still to be read in full), {tasks} finishing (host work v1 from the first start that keeps nothing); for a clean slate, stop the runtime and move {} aside (its records are lost)",
+                    store.display()
+                )
+            );
+        };
+        kept(&rig, "1 delegated task");
+        rig.until(|r| stored_record(r, &task).status.detail == details::HOST_DELEGATED_IS_OFF)
+            .await;
+        assert_eq!(stored_record(&rig, &task).status.state, WorkState::Blocked);
+        local_task_runs(&mut rig, "LOCAL_AFTER_OPT_OUT").await;
+        assert!(attempts(&rig, &task).is_empty());
+        assert!(!input(&rig).contains("KEPT_PROMPT"));
+        // (Its sender offline, a v1 task waits for it, holding the session:
+        // after the local task.)
+        let v1 = enqueue(&mut rig, &phone, "V1_AFTER_OPT_OUT");
+        assert_eq!(stored_record(&rig, &v1).delegated, None, "a v1 task");
+        let deadline = stored_record(&rig, &task).task.expires_at;
+        let wall = os.0.lock().unwrap().wall_ms;
+        os.pass(deadline - wall);
+        rig.until(|r| stored_record(r, &task).status.state == WorkState::Expired)
+            .await;
+        assert!(attempts(&rig, &task).is_empty());
+        kept(&rig, "0 delegated tasks");
+    });
+}
+
 /// Design I.6.4, I.4.3: an attempt the start check withdraws for a hold
 /// isn't counted, one withdrawn for another event is; the task takes the
 /// event's state, which beats `too many attempts` (here a revocation's

@@ -244,31 +244,28 @@ pub async fn serve(
         adoptions_tx,
     ));
     let journal = options.launcher.state().join("journal");
-    let (bridge, host_error) =
-        match HostBridge::open_with_features(
-            &journal,
-            options.profile.as_ref(),
-            options.clock.clone(),
-            app.host_features,
-        ) {
-            Ok(bridge) => (Some(bridge), None),
-            // Stopped while it waited for the journal's lock: nothing was
-            // opened, so nothing closes cleanly; the loop ends at once. Any
-            // other failure is logged as such, a stop pending or not.
-            Err(error) if error.to_string() == crate::session_protocol::file_journal::STOPPING => {
-                eprintln!(
-                    "atem runtime: stopped while starting; the session journal wasn't opened"
-                );
-                (None, None)
-            }
-            Err(error) => {
-                // Never repaired behind the user's back: remote sessions stay
-                // off until the cause is fixed and the runtime restarts.
-                let text = format!("remote sessions disabled: {error:#}");
-                eprintln!("atem runtime: {text}");
-                (None, Some(text))
-            }
-        };
+    let (bridge, host_error) = match HostBridge::open_with_features(
+        &journal,
+        options.profile.as_ref(),
+        options.clock.clone(),
+        app.host_features,
+    ) {
+        Ok(bridge) => (Some(bridge), None),
+        // Stopped while it waited for the journal's lock: nothing was
+        // opened, so nothing closes cleanly; the loop ends at once. Any
+        // other failure is logged as such, a stop pending or not.
+        Err(error) if error.to_string() == crate::session_protocol::file_journal::STOPPING => {
+            eprintln!("atem runtime: stopped while starting; the session journal wasn't opened");
+            (None, None)
+        }
+        Err(error) => {
+            // Never repaired behind the user's back: remote sessions stay
+            // off until the cause is fixed and the runtime restarts.
+            let text = format!("remote sessions disabled: {error:#}");
+            eprintln!("atem runtime: {text}");
+            (None, Some(text))
+        }
+    };
     app.hosted = Some(crate::app::hosted::Hosted::default());
     // §R9.7b: the relay link (already connecting) answers the relay's
     // challenge from the device list as opened, then as each pass leaves it.
@@ -1704,6 +1701,10 @@ impl Server {
             clock: self.bridge.as_ref().and_then(HostBridge::clock_status),
             feeds: self.bridge.as_ref().and_then(HostBridge::feeds_status),
             delegated: self.bridge.as_ref().and_then(HostBridge::delegated_status),
+            host_senders: self
+                .bridge
+                .as_ref()
+                .and_then(HostBridge::host_senders_status),
         }
     }
 

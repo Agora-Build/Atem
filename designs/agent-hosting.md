@@ -134,16 +134,29 @@ Run `atem runtime check` and `atem runtime restart` to apply the host-sender set
 The restart preserves running workers and reconnects the native and Station links.
 
 To opt out, set `[host_senders].enabled = false` and restart. The host stops
-sending, syncing and admitting mailbox work. Retained tasks and replies follow the existing
-deadlines, retention and receipt recovery rules. Pending work cannot start while disabled.
-Re-enabling goes through the existing authority and freshness checks before anything resumes.
-Previously enabled service control-feed enforcement continues, including service holds and revocations.
-At each start `runtime.log` names what runs and why (`delegated host work: on`, `controls only` or `off`, with the reason). A
-`runtime/host-work.sqlite` that exists and can't be read at the start
-(damaged or not private) keeps every service refused (`busy`, `revocations
-not yet checked`) without turning anything else on, whether or not the host
-ever opted in: move it aside or restore it, then `atem runtime restart`. A
-store a crash left mid-write is rolled back and read as usual.
+sending, syncing and admitting mailbox work, and its welcome lists neither
+`host.senders` nor `host.delegated`: new tasks of native members and services
+are v1. Pending host-sender work cannot start while disabled. What an earlier
+opt-in left in `runtime/host-work.sqlite` is read at each start. While it
+holds a service revoked or held, a control state not yet settled, or a
+delegated task still open, the host keeps only the control-feed enforcement
+security needs: it reads its Station's control feed, services are `busy`
+until it has, and revoked or held services stay refused. Delegated tasks
+already accepted finish or expire: unstarted ones wait `blocked`
+(`host.delegated is off`) until their deadlines, started ones follow their
+receipts, and an unknown outcome waits for `atem task resolve`. Once nothing is
+kept, the next start runs host work v1 with no Station control call. `atem
+status` (`Host senders:`) and `atem runtime check` say what is kept. For a
+clean slate, stop the runtime and move `runtime/host-work.sqlite` aside: its
+records, tasks and replies are lost. Re-enabling goes through the existing
+authority and freshness checks before anything resumes.
+At each start `runtime.log` names what runs and why (`delegated host work:
+on`, `controls only` or `off`, with the reason). A `runtime/host-work.sqlite`
+that exists and can't be read at the start (damaged or not private) keeps
+every service refused (`busy`, `revocations not yet checked`) without turning
+anything else on, whether or not the host ever opted in: move it aside or
+restore it, then `atem runtime restart`. A store a crash left mid-write is
+rolled back and read as usual.
 An authenticated native manager can read the running host's state even while disabled
 ([status wire contract](protocol/atem-host-work-v1.md#host-sender-status)).
 
@@ -814,9 +827,12 @@ its environment holds.
      started ones follow their receipts, and a turn still running at its
      deadline is still interrupted;
    - `atem task list --unknown` and `atem task resolve` still work;
-   - no Station call goes, and the control state refuses no service any
-     more: a service a record revoked gets session-v1 back. Don't turn the
-     hook off in the middle of a revocation check.
+   - while the store keeps a service revoked or held, a control state not
+     yet settled or a delegated task open, the runtime keeps only the
+     control-feed enforcement for services, as an opted-out host does
+     (section 2, "Host senders"): it reads its Station's feed, and revoked
+     or held services stay refused; once nothing is kept, the next start
+     makes no Station call.
 6. **Known limits for the check.**
    - **A runtime started paused** (hosting off in `runtime.toml`, or a file
      that doesn't load) carries out no stop until hosting resumes. Control

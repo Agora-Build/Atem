@@ -470,7 +470,8 @@ pub struct RuntimeStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<String>,
     /// The control feeds' line (host-work-v1 §11.4, `HostBridge::
-    /// feeds_status`): with `host.delegated` on, or a control state that
+    /// feeds_status`): with the control feeds on (`host.delegated`, or an
+    /// opted-out host that keeps a control state), or a control state that
     /// doesn't read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feeds: Option<String>,
@@ -479,6 +480,12 @@ pub struct RuntimeStatus {
     /// open, or an outcome unresolved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated: Option<DelegatedStatus>,
+    /// The host senders' line (host-work-v1 §11, `HostBridge::
+    /// host_senders_status`): only on a host that runs the control feeds
+    /// without having opted in (`HostMode::ControlsOnly`), what it keeps
+    /// and the way to a clean slate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_senders: Option<String>,
 }
 
 /// What `atem status`'s `Delegated:` line shows.

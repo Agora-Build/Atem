@@ -1,7 +1,7 @@
 //! The owner's own commands on the host, in the bridge (host-work-v1 §11.6
 //! "On the host"; design I.4.6; step 4's open question 2): `atem task list
 //! --unknown` and `atem task resolve`, and `atem status`'s `Delegated:`
-//! line.
+//! and `Host senders:` lines.
 //!
 //! - **The unresolved outcomes** are the host's unresolved alerts
 //!   ([`Store::unresolved`]): one per delegated task of unknown outcome
@@ -81,6 +81,53 @@ impl HostBridge {
         let delegated =
             self.features.delegated || unresolved > 0 || store.has_delegated().unwrap_or(false);
         delegated.then_some(DelegatedStatus { unresolved })
+    }
+
+    /// The `Host senders:` line's text (`atem status`; host-work-v1 §11):
+    /// only on a host that runs the control feeds without having opted in
+    /// (`HostMode::ControlsOnly`), what it keeps now and the way to a clean
+    /// slate. Read live: the services the committed standings show revoked
+    /// or held (once the control state loaded), whether it is still to be
+    /// read in full, and the delegated tasks still open; a store that
+    /// doesn't open, or a control state that can't be read, says so.
+    pub fn host_senders_status(&self) -> Option<String> {
+        use crate::runtime::host_work::{HostMode, Kept};
+        if !self.features.controls || self.features.delegated {
+            return None;
+        }
+        let path = self
+            .dir
+            .parent()
+            .unwrap_or(&self.dir)
+            .join("host-work.sqlite");
+        let store = match (&self.work.store, &self.work.kept) {
+            (Some(store), kept) if !matches!(kept, Some(KeptControls::Unreadable)) => store,
+            _ => {
+                let mode = HostMode::ControlsOnly(Err(String::new()));
+                return Some(mode.senders_line(false, &path));
+            }
+        };
+        let mut kept = Kept {
+            controls: self.keeps_controls(),
+            tasks: store.open_delegated().unwrap_or(0),
+            ..Kept::default()
+        };
+        match &self.work.feeds {
+            Feeds::Loaded(feeds) => {
+                kept.unsettled = feeds.never_read() || feeds.pending_len() > 0;
+                kept.services = self
+                    .start_view()
+                    .standings
+                    .iter()
+                    .filter(|(principal, standing)| {
+                        principal.starts_with("service:")
+                            && (standing.revoked.is_some() || standing.held)
+                    })
+                    .count();
+            }
+            _ => kept.unsettled = kept.controls,
+        }
+        Some(HostMode::ControlsOnly(Ok(kept)).senders_line(false, &path))
     }
 
     /// `atem task list --unknown`: the unresolved outcomes, in the host's
