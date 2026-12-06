@@ -595,8 +595,8 @@ impl HostBridge {
             return Some("target session unavailable");
         };
         // Not `session_matches`: this check compares the project the task
-        // was admitted with (`r.project`), and a profile `runtime.toml` no
-        // longer holds still lets the directory and provider pass here
+        // was admitted with (`r.project`), not the profile's, and a profile
+        // `runtime.toml` no longer holds leaves the session unavailable here
         // (the start check's condition 4 refuses a changed route or profile
         // on its own, before this).
         let profile = self.work.config.profile(&r.profile_id);

@@ -211,7 +211,7 @@ routes. `host_routes` lists them.
   Only sessions in a scoped caller's scope are considered. Routes are
   listed only to a caller that also holds `prompt`, as `work_enqueue`
   needs: a service or browser grant with `notify` alone may ask, and gets
-  `"routes": []`.
+  `"routes": []` (Atem's reading, for Astation's confirmation).
 - **Feature.** `host.routes`, listed whenever hosting is on (§1). A client
   asks only when it is listed.
 
