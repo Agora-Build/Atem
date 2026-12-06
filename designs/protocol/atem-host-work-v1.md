@@ -208,7 +208,10 @@ routes. `host_routes` lists them.
 - **Authorization.** The `notify` op: a native member needs the `control`
   role, as for `work_enqueue`; a service or a browser grant needs `notify`
   in its ops (the channel refuses anyone else `forbidden` before decoding).
-  Only sessions in a scoped caller's scope are considered.
+  Only sessions in a scoped caller's scope are considered. Routes are
+  listed only to a caller that also holds `prompt`, as `work_enqueue`
+  needs: a service or browser grant with `notify` alone may ask, and gets
+  `"routes": []`.
 - **Feature.** `host.routes`, listed whenever hosting is on (§1). A client
   asks only when it is listed.
 
@@ -239,11 +242,17 @@ by `work_enqueue`'s own checks (§2, "Work"):
   Astation's confirmation**: a route the caller could never target isn't
   shown to it).
 - **With `session_id` and `process_gen`:** only the routes that session
-  matches at that process generation, each listing it. A session the host
-  doesn't have, one that ended, another process generation or a session
-  outside the caller's scope is `forbidden`, as `work_enqueue` answers such
-  a target. A session in scope that no admitted route matches gets
-  `"routes": []`.
+  matches at that process generation, each listing it. `host_routes` lists
+  and accepts only live sessions: a session the host doesn't have, one that
+  ended, another process generation or a session outside the caller's
+  scope is `forbidden`. `work_enqueue` answers the other three `forbidden`
+  too, but still queues a task for a registered session that isn't live
+  (it waits blocked) (**Atem's reading, for Astation's confirmation**). A
+  session in scope that no admitted route matches gets `"routes": []`.
+  Right after a launch, the named form answers `forbidden` until the
+  session's worker is connected, and `"routes": []` until the host has
+  recorded its launch project key: a client that launches and asks at once
+  reads again once the registry shows the session running.
 - **Bounds.** At most 64 routes (a `runtime.toml` holds at most 64), sorted
   by `id` by bytes, each once. **Atem's reading, for Astation's
   confirmation:** a route's sessions are sorted by `session_id`, each once
@@ -261,9 +270,14 @@ session, or all), then sends `work_enqueue` with the `route_id` and
 `route_revision` it read: `work_enqueue` keeps both, so the sender's
 consent stays explicit and pinned to the revision the owner approved. One
 route: the client selects it; several: it shows a choice. A revision that
-changes between the read and `work_enqueue` is still `forbidden` there
-(the route changed); the client then reads `host_routes` again and selects
-or shows the choice again. A refusal never re-sends the prompt by itself
+changes between the read and `work_enqueue` is `forbidden` there, with no
+detail: `work_enqueue` doesn't tell a stale revision from consent withdrawn
+or a target gone. On any `forbidden` from `work_enqueue` the client reads
+`host_routes` again and selects or shows the choice again; a route no
+longer listed is gone for it (**Atem's reading, for Astation's
+confirmation**: the agreed text names `route changed`, which is the detail
+of a task that failed because its route changed, "Status" below, never of
+an enqueue refusal). A refusal never re-sends the prompt by itself
 (Astation's agreement). Vectors: `fixtures/host-work/requests-v1.json`
 (the request forms, the `routes` results and their correlation).
 

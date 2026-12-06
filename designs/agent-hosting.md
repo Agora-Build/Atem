@@ -267,7 +267,7 @@ owner's local consent in `runtime.toml`.
 | Action | Native member | Service | Browser grant |
 |---|---|---|---|
 | List and use profiles, launch | `control` role | `launch` op, no `sessions` restriction | `launch` op, no session in the grant |
-| List routes (`host_routes`) | `control` role | `notify` op | `notify` op |
+| List routes (`host_routes`) | `control` role | `notify` op (routes listed only with `prompt` too) | `notify` op (routes listed only with `prompt` too) |
 | Enqueue and manage work | `control` role | `notify` and `prompt` ops | `notify` and `prompt` ops |
 | Host or project notices, uploads | any member | `message` op | refused |
 | Local consent | profile or route `principals` | same | same |
@@ -462,12 +462,17 @@ for a task composer"), for that session (its `session_id` and
 paired Astation by default) while it holds `notify` and `prompt`, each with
 its current revision, its profile's id and label, and the live sessions in
 the caller's scope that match the profile. It never names a route's
-principals, and a named session the caller can't target (unknown, ended,
-another process generation, out of scope) is `forbidden`. It is a read:
-`work_enqueue` still names the `route_id` and `route_revision`, so when the
-owner approves a new revision in between, the enqueue is `forbidden` and the
-client reads the routes again (one route: it selects it; several: it shows a
-choice), never re-sending the prompt by itself.
+principals. It lists and accepts only live sessions: a named session that is
+unknown, ended, of another process generation or out of scope is
+`forbidden` (an ended one only here: `work_enqueue` still queues a task for
+a registered session that isn't live, which waits blocked; Atem's reading,
+for Astation's confirmation). It is a read: `work_enqueue` still names the
+`route_id` and `route_revision`, so when the owner approves a new revision
+in between, the enqueue is `forbidden`, with no detail (Atem's reading, for
+Astation's confirmation: the agreed text named `route changed`, a settled
+task's detail), and on any `forbidden` from `work_enqueue` the client reads
+the routes again (one route: it selects it; several: it shows a choice),
+never re-sending the prompt by itself.
 
 **Scheduling.** The runtime checks the queue every 100 ms; no model call or
 agent polling is involved. Tasks run FIFO per session, mark tasks included. An

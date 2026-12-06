@@ -347,10 +347,13 @@ task composer, the routes a `work_enqueue` from the caller could name now
 its profile's label and the live sessions in the caller's scope that match
 the profile), by `work_enqueue`'s own consent and matching checks; never a
 route's `principals`; with `session_id` and `process_gen`, only that
-session's routes, and a session the caller can't target (unknown, ended,
-another process generation, out of scope) `forbidden`. A read: `work_enqueue`
-keeps `route_id` and `route_revision`, and a revision changed meanwhile is
-`forbidden` there, so the client reads again. Not
+session's routes, and a session that is unknown, ended (only live sessions
+are listed or accepted, while `work_enqueue` still queues for a registered
+session that isn't live), of another process generation or out of scope
+`forbidden`. A read: `work_enqueue` keeps `route_id` and `route_revision`,
+and a revision changed meanwhile is a plain `forbidden` there (no detail),
+on which the client reads again; both readings are Atem's, for Astation's
+confirmation. Not
 implemented: boot-service installation and Station publication/replay. Strict
 membership verifiers must know the launch/message/notify scope ops before a
 service is enrolled with them. The default runtime idle policy is unchanged.
