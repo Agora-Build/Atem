@@ -364,3 +364,235 @@ fn host_routes_lists_up_to_64_routes_sorted_by_id() {
         assert!(listed(&routes).iter().all(|(_, s)| *s == [sid.as_str()]));
     });
 }
+
+/// `a`'s `work_enqueue` through `route` at `revision` to the rig's session
+/// at its process generation, as its channel hands it to the bridge.
+fn enqueue(
+    rig: &mut LocalRig,
+    a: &Authority,
+    route: &str,
+    revision: u64,
+) -> Result<ResultBody, HostWorkError> {
+    let host = rig.bridge.work_host();
+    let id = || uuid::Uuid::new_v4().to_string();
+    let req = hw::Request::Enqueue {
+        v: 1,
+        id: id(),
+        host: host.clone(),
+        route_id: route.into(),
+        route_revision: revision,
+        task: hw::WorkTask {
+            task_id: id(),
+            workflow_id: id(),
+            target: wire::Target {
+                account_id: host.account_id,
+                atem_device_id: host.atem_device_id,
+                host_trust_gen: host.host_trust_gen,
+                session_id: rig.sid.to_string(),
+                process_gen: rig.sessions[&rig.sid].process_gen.clone(),
+            },
+            expires_at: host_now().wall_ms + 60_000,
+            prompt: "HOST_ROUTES_ENQUEUE".into(),
+            context: vec![],
+            attachments: vec![],
+        },
+    };
+    rig.bridge.work_request_as(
+        "att-routes",
+        &req,
+        Sender::Remote(Box::new(a.clone())),
+        &mut Cx {
+            client: &rig.app.astation_client,
+            sessions: &mut rig.sessions,
+        },
+    )
+}
+
+/// Services scoped to `projects` (R9.6), on the pinned list, with the
+/// launch projects hashed by a test cred agent: both scope checks
+/// `work_enqueue` makes (the session's own launch project, and the route
+/// profile's project). One covering the rig's project (`svc-proj`) gets the
+/// rig's route with the session; one covering only the other profile's
+/// project (`svc-elsewhere`) gets that route with no session, and the
+/// rig's session named is `forbidden`; one covering neither
+/// (`svc-neither`) gets nothing, and the session named is `forbidden`.
+/// Each listed (route, session) is one its `work_enqueue` takes, and each
+/// pair not listed one it refuses.
+#[test]
+fn host_routes_follows_a_projects_scope() {
+    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, TableAgent};
+    use crate::session_protocol::membership::{HostPin, MembershipHost};
+    const KID: &str = "0a0b0c0d";
+    const PROJECT: &str =
+        "h1.0a0b0c0d.1111111111111111111111111111111111111111111111111111111111111111";
+    const ELSEWHERE: &str =
+        "h1.0a0b0c0d.2222222222222222222222222222222222222222222222222222222222222222";
+    const NEITHER: &str =
+        "h1.0a0b0c0d.3333333333333333333333333333333333333333333333333333333333333333";
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let sid = rig.sid.to_string();
+        let pg = rig.sessions[&rig.sid].process_gen.clone();
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let mut q = rig.bridge.work.config.profiles[0].clone();
+        q.id = "q".into();
+        q.label = "Elsewhere Claude".into();
+        q.cwd = elsewhere;
+        q.project = "local:elsewhere".into();
+        let (p_key, q_key) = (
+            rig.bridge.work.config.profiles[0].scope_key(),
+            q.scope_key(),
+        );
+        rig.bridge.work.config.profiles.push(q);
+
+        // The list: three services scoped to one project each, pinned.
+        let mut log = TestLog::genesis("acct", &secret("routes astation"));
+        log.add_host("host", 1, &secret("routes host"));
+        let expires = now().wall_ms + 3_600_000;
+        let ops = ["notify", "prompt", "view"];
+        for (id, project) in [
+            ("svc-proj", PROJECT),
+            ("svc-elsewhere", ELSEWHERE),
+            ("svc-neither", NEITHER),
+        ] {
+            log.add_service_projects(id, &["host"], Some(&[project]), None, &ops, expires);
+        }
+        let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
+            .paths
+            .pairing;
+        let pin = HostPin {
+            host_id: "host".into(),
+            host_trust_gen: 1,
+        };
+        MembershipHost::pin(
+            &pairing,
+            &rig.bridge.dir,
+            &pin,
+            &log.log,
+            &secret("routes host"),
+        )
+        .unwrap();
+        rig.bridge.pairing = Some(pairing);
+        rig.bridge.reopen_list_if_changed(&mut Cx {
+            client: &rig.app.astation_client,
+            sessions: &mut rig.sessions,
+        });
+        rig.bridge.pairing = None;
+        assert!(rig.bridge.membership.is_some() && rig.bridge.host_key.is_some());
+        let service = |id: &str| {
+            Authority::resolve(
+                &log.log,
+                &Principal::Service {
+                    device_id: id.into(),
+                },
+                None,
+                "host",
+                1,
+                &now(),
+                &|_| false,
+            )
+            .unwrap()
+        };
+        let (proj, elsewhere, neither) = (
+            service("svc-proj"),
+            service("svc-elsewhere"),
+            service("svc-neither"),
+        );
+        let all = [
+            "service:svc-proj",
+            "service:svc-elsewhere",
+            "service:svc-neither",
+        ];
+        rig.bridge
+            .work
+            .config
+            .routes
+            .extend([route("rs", 1, "p", &all), route("rq", 1, "q", &all)]);
+        rig.bridge.work.config.validate().unwrap();
+
+        // The launch projects hashed under the services' kid.
+        let agent = TableAgent::new(true);
+        agent.table.lock().unwrap().extend([
+            (("local:project".into(), KID.into()), PROJECT.into()),
+            (("local:elsewhere".into(), KID.into()), ELSEWHERE.into()),
+        ]);
+        rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
+            agent: agent.clone(),
+            astation_id: "astation-test".into(),
+        }));
+        for (key, project) in [
+            (sid.as_str(), "local:project"),
+            (p_key.as_str(), "local:project"),
+            (q_key.as_str(), "local:elsewhere"),
+        ] {
+            rig.bridge.projects.session(key, Some(project.into()));
+        }
+        rig.until(|r| {
+            r.bridge.projects.matches(&sid, PROJECT) == Some(true)
+                && r.bridge.projects.matches(&p_key, PROJECT) == Some(true)
+                && r.bridge.projects.matches(&q_key, ELSEWHERE) == Some(true)
+        })
+        .await;
+
+        let named = Some((sid.as_str(), pg.as_str()));
+        let forbidden = Err("forbidden".into());
+        assert_eq!(
+            listed(&host_routes(&mut rig, &proj, None).unwrap()),
+            [("rs", vec![sid.as_str()])]
+        );
+        assert_eq!(
+            listed(&host_routes(&mut rig, &proj, named).unwrap()),
+            [("rs", vec![sid.as_str()])]
+        );
+        assert_eq!(
+            listed(&host_routes(&mut rig, &elsewhere, None).unwrap()),
+            [("rq", vec![])]
+        );
+        assert_eq!(host_routes(&mut rig, &elsewhere, named), forbidden);
+        assert_eq!(host_routes(&mut rig, &neither, None), Ok(vec![]));
+        assert_eq!(host_routes(&mut rig, &neither, named), forbidden);
+
+        // What `work_enqueue` takes from each: exactly the pairs listed.
+        let queued = |reply: Result<ResultBody, HostWorkError>| matches!(reply, Ok(ResultBody::Work { work }) if work.state == WorkState::Queued);
+        assert!(queued(enqueue(&mut rig, &proj, "rs", 1)));
+        for (who, a, route) in [
+            ("svc-proj", &proj, "rq"),
+            ("svc-elsewhere", &elsewhere, "rs"),
+            ("svc-elsewhere", &elsewhere, "rq"),
+            ("svc-neither", &neither, "rs"),
+            ("svc-neither", &neither, "rq"),
+        ] {
+            assert_eq!(
+                enqueue(&mut rig, a, route, 1),
+                Err("forbidden".into()),
+                "{who} through {route}"
+            );
+        }
+    });
+}
+
+/// A `routes` result a reader would refuse is never sent: `busy`, and
+/// runtime.log says why once (here a route `runtime.toml` couldn't hold, a
+/// revision over 2^53 − 1, put in place of the file's).
+#[test]
+fn a_routes_result_a_reader_would_refuse_is_busy_and_said_once() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let c = callers(&rig);
+        rig.bridge.work.config.routes.push(route(
+            "huge",
+            atem_client::canonical::MAX_SAFE_INTEGER + 1,
+            "p",
+            &["member:dev-phone"],
+        ));
+        for _ in 0..2 {
+            assert_eq!(host_routes(&mut rig, &c.phone, None), Err("busy".into()));
+        }
+        let logged: Vec<&String> = rig.bridge.work.routes_unlisted.keys().collect();
+        assert_eq!(
+            logged,
+            ["route `huge`: its revision is not one a reader takes"]
+        );
+    });
+}

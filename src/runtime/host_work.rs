@@ -372,7 +372,7 @@ impl Config {
             } else if !revision_ok(p.revision) {
                 Some(REVISION_RULE.into())
             } else if !atem_client::session::host_work::is_label(&p.label) {
-                Some("label must be 1-128 printable characters".into())
+                Some("label must be 1-128 bytes with no control character".into())
             } else if !matches!(p.provider.as_str(), "claude" | "codex") {
                 Some("provider must be `claude` or `codex`".into())
             } else if !p.cwd.is_absolute() {
@@ -5930,8 +5930,9 @@ profile_id = "backend-codex"
     /// `host_launch` or `work_enqueue` naming it): a file with a bigger one
     /// (TOML holds up to 2^63 − 1) doesn't load, naming the profile or
     /// route and the rule; 2^53 − 1 itself loads. A profile's label is the
-    /// readers' rule (`host_work::is_label`): a control character, C1 and
-    /// DEL included, is refused, a format character (U+200B) isn't.
+    /// readers' rule (`host_work::is_label`): 1-128 bytes, so 64 two-byte
+    /// characters but not 65; a control character, C1 and DEL included, is
+    /// refused, a format character (U+200B) isn't.
     #[test]
     fn revisions_and_labels_are_what_every_reader_takes() {
         let dir = tempfile::tempdir().unwrap();
@@ -5965,11 +5966,15 @@ profile_id = "backend-codex"
         assert_eq!(Config::load(dir.path()).unwrap().profiles[0].revision, max);
         write_config(dir.path(), &route_revision(max));
         assert_eq!(Config::load(dir.path()).unwrap().routes[0].revision, max);
+        // Bytes, not characters: 64 two-byte characters fit, 65 don't.
+        let (fits, over) = ("é".repeat(64), "é".repeat(65));
         for (label, ok) in [
             ("Back\\u0085end", false),
             ("Back\\u007fend", false),
             ("Back\\tend", false),
             ("Back\\u200bend", true),
+            (fits.as_str(), true),
+            (over.as_str(), false),
         ] {
             write_config(
                 dir.path(),
@@ -5986,7 +5991,7 @@ profile_id = "backend-codex"
                     assert!(!ok, "{label}");
                     assert_eq!(
                         error.to_string(),
-                        "profile `backend-codex`: label must be 1-128 printable characters"
+                        "profile `backend-codex`: label must be 1-128 bytes with no control character"
                     );
                 }
             }

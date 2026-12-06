@@ -594,6 +594,11 @@ impl HostBridge {
         let Some(s) = SessionId::parse(sid).and_then(|id| cx.sessions.get(&id)) else {
             return Some("target session unavailable");
         };
+        // Not `session_matches`: this check compares the project the task
+        // was admitted with (`r.project`), and a profile `runtime.toml` no
+        // longer holds still lets the directory and provider pass here
+        // (the start check's condition 4 refuses a changed route or profile
+        // on its own, before this).
         let profile = self.work.config.profile(&r.profile_id);
         if s.process_gen != r.task.target.process_gen
             || profile.is_none_or(|p| s.cwd != p.cwd || s.provider != p.provider)

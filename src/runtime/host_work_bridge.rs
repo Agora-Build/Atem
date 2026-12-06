@@ -317,6 +317,9 @@ pub(super) struct State {
     /// then at powers of two).
     ack_failures: u64,
     ack_unbuilt: u64,
+    /// Why a `routes` result was refused (`host_routes` answered `busy`),
+    /// by reason, and when runtime.log last said so (`routes_unlisted`).
+    routes_unlisted: HashMap<String, Instant>,
     /// Whether this host keeps a control state (ruling T35d, A), read once
     /// when the store opens (`read_kept`; none: not read yet).
     kept: Option<KeptControls>,
@@ -423,6 +426,7 @@ impl State {
             mail_crash_probe: Vec::new(),
             ack_failures: 0,
             ack_unbuilt: 0,
+            routes_unlisted: HashMap::new(),
             kept: None,
             alert_tally: Default::default(),
             intents: Default::default(),
@@ -1095,9 +1099,11 @@ impl HostBridge {
 
     /// Whether `session` is one `profile` targets: the profile's directory,
     /// provider and launch project key (host-work-v1 §4, "Enqueue"). The
-    /// one matching of a session to a route's profile: `work_enqueue` and
-    /// its later checks, `host_routes`, and local collaboration's
-    /// candidates, directory and origins.
+    /// matching shared by `work_enqueue` and its later checks,
+    /// `host_routes`, local collaboration's candidates, directory and
+    /// origins, and host senders' admission (`host_target_ok`). The
+    /// delegated start check keeps its own (`delegated_session_blocker`:
+    /// the task's recorded project, a profile that may be gone).
     fn session_matches(&self, session: &BrokerSession, profile: &Profile) -> bool {
         session.cwd == profile.cwd
             && session.provider == profile.provider
@@ -1125,16 +1131,19 @@ impl HostBridge {
     /// with its current revision and the live sessions it matches in `a`'s
     /// scope, by `work_enqueue`'s own checks (`route_admits`,
     /// `session_matches`, `authority_session`, `route_target_in_scope`).
-    /// With `named` (a session and its process generation), only the
-    /// routes that session matches; one that is unknown, ended, of another
-    /// process generation or outside `a`'s scope is `forbidden`, as
-    /// `work_enqueue` answers a target it can't use. A route whose profile
-    /// `a`'s scope doesn't cover (a `projects` scope without its project,
-    /// a `sessions` scope) is listed only with a session `a` may target.
-    /// A read: it reserves, grants and stores nothing, and never names a
-    /// route's `principals`.
+    /// Only live sessions are listed or accepted: with `named` (a session
+    /// and its process generation), only the routes that session matches,
+    /// and one that is unknown, ended, of another process generation or
+    /// outside `a`'s scope is `forbidden` (`work_enqueue` refuses the
+    /// others too, but queues for a registered session that isn't live:
+    /// Atem's reading, host-work-v1 §4). A route whose profile `a`'s scope
+    /// doesn't cover (a `projects` scope without its project, a `sessions`
+    /// scope) is listed only with a session `a` may target. A read: it
+    /// reserves, grants and stores nothing (it keeps only when runtime.log
+    /// last said why a result was refused), and never names a route's
+    /// `principals`.
     fn host_routes(
-        &self,
+        &mut self,
         a: &Sender,
         named: Option<(&str, &str)>,
         sessions: &BTreeMap<SessionId, BrokerSession>,
@@ -1152,7 +1161,7 @@ impl HostBridge {
             ],
             None => sessions.values().filter(|s| target(s)).collect(),
         };
-        let routes = self
+        let routes: Vec<hw::RouteInfo> = self
             .work
             .config
             .routes
@@ -1188,8 +1197,28 @@ impl HostBridge {
         // `runtime.toml` holds only what a reader takes (`Config::validate`:
         // ids, revisions up to 2^53 − 1, labels by the readers' own rule, at
         // most 64 routes) and the registry at most 16 live sessions; a
-        // result a reader would refuse is never sent.
-        hw::routes_result(routes).map_err(|_| "busy".into())
+        // result a reader would refuse is never sent: `busy`, and why in
+        // runtime.log.
+        let listed = routes.clone();
+        hw::routes_result(routes).map_err(|_| {
+            self.routes_unlisted(&listed);
+            "busy".into()
+        })
+    }
+
+    /// A `routes` result a reader would refuse (`host_routes` answered
+    /// `busy`): why, in runtime.log once per distinct reason an hour, at
+    /// most 32 reasons at a time (no route's principals, no session's).
+    fn routes_unlisted(&mut self, routes: &[hw::RouteInfo]) {
+        let reason = routes_unlisted_reason(routes);
+        let now = Instant::now();
+        let logged = &mut self.work.routes_unlisted;
+        logged.retain(|_, at| now.duration_since(*at) < Duration::from_secs(3600));
+        if logged.contains_key(&reason) || logged.len() >= 32 {
+            return;
+        }
+        eprintln!("atem runtime: host_routes answered busy: {reason}");
+        logged.insert(reason, now);
     }
 
     /// The delegated clock (host-work-v1 §11.6), when there is one: once a
@@ -3151,6 +3180,40 @@ fn turn_interrupted(receipt: &wire::Receipt) -> bool {
 
 fn attachment_owner(a: &Sender) -> String {
     a.owner()
+}
+
+/// Why a `routes` result built from `routes` (as `host_routes` found them,
+/// before sorting) is one a reader would refuse: the first route that
+/// isn't, by its id and what of it, or the count.
+fn routes_unlisted_reason(routes: &[hw::RouteInfo]) -> String {
+    if routes.len() > hw::MAX_ROUTES {
+        return format!(
+            "{} routes listed, more than a result carries ({})",
+            routes.len(),
+            hw::MAX_ROUTES
+        );
+    }
+    let invalid = routes.iter().find(|route| {
+        let mut sorted = (*route).clone();
+        sorted.sessions.sort();
+        !sorted.valid()
+    });
+    match invalid {
+        Some(route) => {
+            let what = if !(1..=atem_client::canonical::MAX_SAFE_INTEGER).contains(&route.revision)
+            {
+                "its revision"
+            } else if !hw::is_label(&route.label) {
+                "its profile's label"
+            } else if route.sessions.len() > hw::MAX_ROUTE_SESSIONS {
+                "its count of sessions"
+            } else {
+                "an id, or a session's"
+            };
+            format!("route `{}`: {what} is not one a reader takes", route.id)
+        }
+        None => "a route listed twice".into(),
+    }
 }
 
 /// Whether `route`'s consent admits `a` now, as `work_enqueue` checks it
