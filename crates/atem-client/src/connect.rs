@@ -694,6 +694,19 @@ impl Attached {
         Ok(self.channel.seal(message.to_string().as_bytes(), now_ms)?)
     }
 
+    /// Test-only (feature `test-vectors`, never in the bindings): `message`
+    /// sealed as it is, with none of [`Attached::send`]'s checks and no
+    /// request tracked, so a host's tests can send what a conforming client
+    /// refuses to (a service's or a browser's `host_senders_status`).
+    #[cfg(feature = "test-vectors")]
+    pub fn seal_unchecked(
+        &mut self,
+        message: &Value,
+        now_ms: u64,
+    ) -> Result<Vec<u8>, ConnectError> {
+        self.seal(message, now_ms)
+    }
+
     fn seal_op(&mut self, id: &str, op: Op, now_ms: u64) -> Result<Vec<u8>, ConnectError> {
         let env = Envelope::Session(SessionMessage {
             id: id.into(),
@@ -719,7 +732,9 @@ impl Attached {
         if message["type"] == "session" && data["op"] == "host_enc_key_new" {
             return self.send_host_enc_key_new_message(message, now_ms);
         }
-        if message["type"] == "session" && data["op"] == crate::session::host_senders_status::REQUEST {
+        if message["type"] == "session"
+            && data["op"] == crate::session::host_senders_status::REQUEST
+        {
             return self.send_host_senders_status_message(message, now_ms);
         }
         if message["type"] == "session"
@@ -969,10 +984,7 @@ impl Attached {
 
     /// Ask the current host for its effective host-sender state. Repeating
     /// a lost query replaces the outstanding ID on this attachment.
-    pub fn host_senders_status(
-        &mut self,
-        now_ms: u64,
-    ) -> Result<(String, Vec<u8>), ConnectError> {
+    pub fn host_senders_status(&mut self, now_ms: u64) -> Result<(String, Vec<u8>), ConnectError> {
         let id = new_id();
         let frame = self.send_host_senders_status_message(
             &crate::session::host_senders_status::request(&id),
