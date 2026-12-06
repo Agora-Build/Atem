@@ -1038,10 +1038,13 @@ impl HostBridge {
         };
         self.work_route_allowed(record, a)
             && session.process_gen == record.task.target.process_gen
-            && session.cwd == profile.cwd
-            && session.provider == profile.provider
-            && authority_session(a, &record.task.target, &self.projects)
-            && self.projects.key_of(&record.task.target.session_id) == Some(record.project.as_str())
+            && self.session_matches(session, profile)
+            && authority_session(
+                a,
+                &record.task.target.atem_device_id,
+                &record.task.target.session_id,
+                &self.projects,
+            )
             && self.collab_result_delivery(record).is_ok_and(|result| {
                 result.is_none_or(|(grant, _)| {
                     grant.origin.route.as_ref().is_some_and(|r| r.results)
@@ -1076,19 +1079,116 @@ impl HostBridge {
         route.revision == record.route_revision
             && (record.attachment_owner.is_empty()
                 || record.attachment_owner == attachment_owner(a))
-            && route.principals.contains(&a.name())
+            && route_admits(route, a)
             && profile.id == record.profile_id
             && profile.revision == record.profile_revision
             && profile.project == record.project
-            && a.allows(Need::Op(Op::Notify))
-            && a.allows(Need::Op(Op::Prompt))
             && self.host.control_gen(&a.name()) == record.control_gen
             && self.work_host().contains(&record.task.target)
-            && a.in_scope(
+            && self.route_target_in_scope(
+                a,
                 &record.task.target.atem_device_id,
                 &record.task.target.session_id,
-                &|e| self.projects.matches(&profile.scope_key(), e),
+                profile,
             )
+    }
+
+    /// Whether `session` is one `profile` targets: the profile's directory,
+    /// provider and launch project key (host-work-v1 §4, "Enqueue"). The
+    /// one matching of a session to a route's profile: `work_enqueue` and
+    /// its later checks, `host_routes`, and local collaboration's
+    /// candidates, directory and origins.
+    fn session_matches(&self, session: &BrokerSession, profile: &Profile) -> bool {
+        session.cwd == profile.cwd
+            && session.provider == profile.provider
+            && self.projects.key_of(session.id.as_str()) == Some(profile.project.as_str())
+    }
+
+    /// Whether `a`'s scope covers `session_id` on `host_id` as the target
+    /// of a route whose profile is `profile`: the host, the session, and
+    /// the profile's project (host-work-v1 §2, "Work"). Beside it,
+    /// `authority_session` checks the session's own launch project.
+    fn route_target_in_scope(
+        &self,
+        a: &Sender,
+        host_id: &str,
+        session_id: &str,
+        profile: &Profile,
+    ) -> bool {
+        a.in_scope(host_id, session_id, &|e| {
+            self.projects.matches(&profile.scope_key(), e)
+        })
+    }
+
+    /// `host_routes` (`host.routes`, agreed with Astation, #120 comment
+    /// 7370905131): the routes `a` may name in a `work_enqueue` now, each
+    /// with its current revision and the live sessions it matches in `a`'s
+    /// scope, by `work_enqueue`'s own checks (`route_admits`,
+    /// `session_matches`, `authority_session`, `route_target_in_scope`).
+    /// With `named` (a session and its process generation), only the
+    /// routes that session matches; one that is unknown, ended, of another
+    /// process generation or outside `a`'s scope is `forbidden`, as
+    /// `work_enqueue` answers a target it can't use. A route whose profile
+    /// `a`'s scope doesn't cover (a `projects` scope without its project,
+    /// a `sessions` scope) is listed only with a session `a` may target.
+    /// A read: it reserves, grants and stores nothing, and never names a
+    /// route's `principals`.
+    fn host_routes(
+        &self,
+        a: &Sender,
+        named: Option<(&str, &str)>,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+    ) -> Result<ResultBody, HostWorkError> {
+        let host_id = self.host.context().atem_device_id.clone();
+        let target = |s: &BrokerSession| {
+            s.is_live() && authority_session(a, &host_id, s.id.as_str(), &self.projects)
+        };
+        let targets: Vec<&BrokerSession> = match named {
+            Some((session_id, process_gen)) => vec![
+                SessionId::parse(session_id)
+                    .and_then(|id| sessions.get(&id))
+                    .filter(|s| s.process_gen == process_gen && target(s))
+                    .ok_or("forbidden")?,
+            ],
+            None => sessions.values().filter(|s| target(s)).collect(),
+        };
+        let routes = self
+            .work
+            .config
+            .routes
+            .iter()
+            .filter(|route| route_admits(route, a))
+            .filter_map(|route| {
+                let profile = self.work.config.profile(&route.profile_id)?;
+                let matched: Vec<hw::RouteSession> = targets
+                    .iter()
+                    .filter(|s| {
+                        self.session_matches(s, profile)
+                            && self.route_target_in_scope(a, &host_id, s.id.as_str(), profile)
+                    })
+                    .map(|s| hw::RouteSession {
+                        session_id: s.id.to_string(),
+                        process_gen: s.process_gen.clone(),
+                    })
+                    .collect();
+                let listed = if named.is_some() {
+                    !matched.is_empty()
+                } else {
+                    !matched.is_empty() || self.profile_allowed(profile, a, false)
+                };
+                listed.then(|| hw::RouteInfo {
+                    id: route.id.clone(),
+                    revision: route.revision,
+                    profile_id: profile.id.clone(),
+                    label: profile.label.clone(),
+                    sessions: matched,
+                })
+            })
+            .collect();
+        // `runtime.toml` holds what a reader takes (ids, labels, at most
+        // 64 routes) and the registry at most 16 live sessions; a result a
+        // reader would refuse is never sent.
+        hw::routes_result(routes).map_err(|_| "busy".into())
     }
 
     /// The delegated clock (host-work-v1 §11.6), when there is one: once a
@@ -1723,10 +1823,17 @@ impl HostBridge {
                     .map(Profile::info)
                     .collect(),
             }),
-            // Not served yet: no welcome lists `host.routes`, and the channel
-            // hands no `host_routes` to the runtime (the session host answers
-            // it `unsupported_version`); one that got here is answered so too.
-            Request::HostRoutes { .. } => Err("unsupported_version".into()),
+            // A read under `notify` (agreed with Astation, #120 comment
+            // 7370905131): nothing reserved, granted or stored.
+            Request::HostRoutes {
+                session_id,
+                process_gen,
+                ..
+            } => self.host_routes(
+                &a,
+                session_id.as_deref().zip(process_gen.as_deref()),
+                cx.sessions,
+            ),
             Request::Launch {
                 request_id,
                 profile_id,
@@ -3045,10 +3152,25 @@ fn attachment_owner(a: &Sender) -> String {
     a.owner()
 }
 
-fn authority_session(a: &Sender, target: &wire::Target, projects: &ProjectScopes) -> bool {
-    a.in_scope(&target.atem_device_id, &target.session_id, &|e| {
-        projects.matches(&target.session_id, e)
-    })
+/// Whether `route`'s consent admits `a` now, as `work_enqueue` checks it
+/// (host-work-v1 §2, "Work"): the route's `principals` name it (a route
+/// that lists none has the paired Astation's `member:<id>`, filled in when
+/// `runtime.toml` loads), and it holds `notify` and `prompt`.
+fn route_admits(route: &crate::runtime::host_work::Route, a: &Sender) -> bool {
+    route.principals.contains(&a.name())
+        && a.allows(Need::Op(Op::Notify))
+        && a.allows(Need::Op(Op::Prompt))
+}
+
+/// Whether `a`'s scope covers the session `session_id` on `host_id`: the
+/// host, the session and the session's own launch project.
+fn authority_session(
+    a: &Sender,
+    host_id: &str,
+    session_id: &str,
+    projects: &ProjectScopes,
+) -> bool {
+    a.in_scope(host_id, session_id, &|e| projects.matches(session_id, e))
 }
 
 #[cfg(test)]
@@ -3080,6 +3202,11 @@ mod local_tests {
         include!("delegated/results_tests.rs");
         include!("delegated/remote_stops_tests.rs");
         include!("delegated/host_launch_tests.rs");
+    }
+    /// `host_routes` (`host.routes`), beside the rig.
+    mod host_routes_tests {
+        use super::*;
+        include!("host_routes_tests.rs");
     }
     use crate::runtime::adopt::SpawnRequest;
     use crate::runtime::broker::{InProcess, Launcher};

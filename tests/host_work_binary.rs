@@ -3472,6 +3472,112 @@ fn a_remote_task_awaiting_its_result_fails_when_its_route_changes() {
     wait_stored(&rig, &t["task_id"], "failed", "route changed");
 }
 
+/// `dev`'s `host_routes` (for the session `named` with its process
+/// generation): the reply, a `routes` result or an error.
+fn host_routes(dev: &mut Dev, r: &mut Router, named: Option<&Value>) -> Value {
+    let mut request = json!({"op":"host_routes","host":host()});
+    if let Some(launch) = named {
+        request["session_id"] = launch["session_id"].clone();
+        request["process_gen"] = launch["process_gen"].clone();
+    }
+    dev.request(r, request)
+}
+
+/// `host_routes` (`host.routes`, agreed with Astation, #120 comment
+/// 7370905131) over an r9 channel, as a task composer uses it: the welcome
+/// lists it; a native holding `control` that the route names reads the
+/// route, its current revision, its profile's label and the live session
+/// it matches (also asked for that session alone; another process
+/// generation `forbidden`), never the route's principals; a native the
+/// route doesn't name reads none, one with `view` only is `forbidden`.
+/// The owner approves a new revision in `runtime.toml`: the next read
+/// shows it, `work_enqueue` with the old one is `forbidden` (the client
+/// reads again) and with the new one is queued.
+#[test]
+fn a_composer_reads_its_routes_and_reads_again_after_a_revision_change() {
+    let rig = Rig::new("claude");
+    let mut r = Router::new(&rig.astation);
+    let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
+    assert!(
+        owner
+            .a
+            .welcome()
+            .features
+            .iter()
+            .any(|f| f == "host.routes"),
+        "{:?}",
+        owner.a.welcome().features
+    );
+    let rid = uuid();
+    owner.launch(&mut r, &rid);
+    let launch = owner.launched(&mut r, &rid);
+    let session = json!([{"session_id":launch["session_id"],"process_gen":launch["process_gen"]}]);
+    let route = |revision: u64| {
+        json!({"kind":"routes","routes":[{"id":"backend","revision":revision,
+            "profile_id":"backend","label":"Backend","sessions":session}]})
+    };
+    // Its session is listed once the host knows its launch project.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let read = host_routes(&mut owner, &mut r, None);
+        if read["result"] == route(1) {
+            assert!(!read.to_string().contains("principals"), "{read}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "never listed: {read}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        host_routes(&mut owner, &mut r, Some(&launch))["result"],
+        route(1)
+    );
+    let mut other = launch.clone();
+    other["process_gen"] = json!(uuid());
+    assert_eq!(
+        host_routes(&mut owner, &mut r, Some(&other))["code"],
+        "forbidden"
+    );
+    // A service the route names reads it too; a native it doesn't name
+    // reads none; `view` alone is no `notify`.
+    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
+    assert_eq!(host_routes(&mut service, &mut r, None)["result"], route(1));
+    let mut unnamed = Dev::new(&mut r, &rig.log, "unapproved", false);
+    assert_eq!(
+        host_routes(&mut unnamed, &mut r, None)["result"],
+        json!({"kind":"routes","routes":[]})
+    );
+    let mut viewer = Dev::new(&mut r, &rig.log, "messenger", false);
+    assert_eq!(host_routes(&mut viewer, &mut r, None)["code"], "forbidden");
+
+    // The owner approves a new revision of the route.
+    let path = rig.sandbox.config().join("runtime.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let old = "[[routes]]\nid = \"backend\"\nrevision = 1";
+    assert!(text.contains(old));
+    private(
+        &path,
+        &text.replace(old, "[[routes]]\nid = \"backend\"\nrevision = 2"),
+    );
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let read = host_routes(&mut owner, &mut r, Some(&launch));
+        if read["result"] == route(2) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never revision 2: {read}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The revision read before is refused; the one read again is taken.
+    let stale = enqueue(&mut owner, &mut r, &task(&launch, "under revision one"));
+    assert_eq!(stale["code"], "forbidden", "{stale}");
+    let current = owner.request(
+        &mut r,
+        json!({"op":"work_enqueue","host":host(),"route_id":"backend","route_revision":2,
+            "task":task(&launch, "under revision two")}),
+    );
+    assert_eq!(current["result"]["work"]["state"], "queued", "{current}");
+}
+
 /// A rig whose runtime lets agents send (`[collab] send = true`) to `peer`,
 /// a route of the same profile that lists `local` (`tag:peer`).
 fn collab_rig() -> Rig {

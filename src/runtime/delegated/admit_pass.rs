@@ -1404,10 +1404,7 @@ impl HostBridge {
             && SessionId::parse(&target.session_id)
                 .and_then(|id| sessions.get(&id))
                 .is_some_and(|s| {
-                    s.process_gen == target.process_gen
-                        && s.cwd == profile.cwd
-                        && s.provider == profile.provider
-                        && self.projects.key_of(s.id.as_str()) == Some(profile.project.as_str())
+                    s.process_gen == target.process_gen && self.session_matches(s, profile)
                 })
     }
 

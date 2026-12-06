@@ -42,11 +42,14 @@ hosts, so it comes with host senders (§11.5, agreed with Astation
 | `host.launch` | `host_profiles`, `host_launch`, `host_launch_query` |
 | `host.work` | `work_enqueue`, `work_query`, `work_cancel`, `work_complete` |
 | `host.reply` | `reply_query` |
+| `host.routes` | `host_routes` (§4, "Routes for a task composer") |
 | `host.messages` | `message_publish`, `message_query` |
 | `host.attachments` | `attachment_put` |
 
-A host lists all five in r9 `welcome.features` when hosting is enabled and
+A host lists all six in r9 `welcome.features` when hosting is enabled and
 healthy and its work database is open, else none; a host without a pinned list serves no remote client at all.
+`host.routes` is listed with the others, in release builds too, never tied
+to `host.delegated` or `host.senders`.
 `host.delegated`, `host.alerts` and `host.senders` belong to delegated work
 (§11). The host also lists the native manager read `host.senders.status`
 independently of hosting (§11.5).
@@ -81,7 +84,7 @@ R9.6 gains three ops for service `scope.ops` and browser grant `ops`:
 | Op | Requests | Control op |
 |---|---|---|
 | `launch` | `host_profiles`, `host_launch`, `host_launch_query` | yes |
-| `notify` | `work_enqueue`, `work_query`, `reply_query`, `work_cancel`, `work_complete`, `work_interrupt`, `work_resolve` (the last two: `host.delegated`, §11.2) | yes |
+| `notify` | `host_routes`, `work_enqueue`, `work_query`, `reply_query`, `work_cancel`, `work_complete`, `work_interrupt`, `work_resolve` (the last two: `host.delegated`, §11.2) | yes |
 | `message` | `message_publish`, `message_query`, `attachment_put` | no |
 
 A native member needs the `control` role for the `launch` and `notify`
@@ -176,11 +179,93 @@ receipts once its activity is `ready`.
 
 | Op | Fields | Result `kind` |
 |---|---|---|
+| `host_routes` | `session_id`?, `process_gen`? (both or neither) | `routes` (feature `host.routes`) |
 | `work_enqueue` | `route_id`, `route_revision`, `task` | `work` |
 | `work_query` | `task_id` | `work` |
 | `work_cancel` | `task_id` | `work` |
 | `work_complete` | `task_id`, `result` | `work` |
 | `reply_query` | `task_id` | `reply` (feature `host.reply`) |
+
+### Routes for a task composer (`host_routes`)
+
+**Agreed with Astation, #120 comment 7370905131** (Atem's proposal,
+7357168239). A client that composes a task needs a `route_id` and the
+route's current `route_revision` for `work_enqueue`. `host_profiles` lists
+launch profiles under the `launch` op, and the registry (`list`,
+`session_changed`) carries sessions, not routes. A route's target is any
+live session that matches its profile, so a client can't derive a session's
+routes. `host_routes` lists them.
+
+```json
+{"type":"session","data":{"v":1,"op":"host_routes","id":"11111111-1111-4111-8111-111111111111",
+  "host":{"account_id":"account","atem_device_id":"host","host_trust_gen":1},
+  "session_id":"ses-abcdefghijkl","process_gen":"22222222-2222-4222-8222-222222222222"}}
+```
+
+- **Fields.** `session_id` (a session id) and `process_gen` (UUID v4),
+  together or not at all. One without the other, or either `null`, is
+  `invalid_request`.
+- **Authorization.** The `notify` op: a native member needs the `control`
+  role, as for `work_enqueue`; a service or a browser grant needs `notify`
+  in its ops (the channel refuses anyone else `forbidden` before decoding).
+  Only sessions in a scoped caller's scope are considered.
+- **Feature.** `host.routes`, listed whenever hosting is on (§1). A client
+  asks only when it is listed.
+
+The reply lists the routes a `work_enqueue` from the caller could name now,
+by `work_enqueue`'s own checks (§2, "Work"):
+
+```json
+{"kind":"routes","routes":[{"id":"backend","revision":1,"profile_id":"backend","label":"Backend Claude",
+  "sessions":[{"session_id":"ses-abcdefghijkl","process_gen":"22222222-2222-4222-8222-222222222222"}]}]}
+```
+
+- **Which routes.** Those whose consent admits the caller now: the route's
+  `principals` name it (none listed: the paired Astation's `member:<id>`),
+  and it holds `notify` and `prompt`. Nothing about other principals: never
+  a route's `principals`, never a route that doesn't admit the caller.
+- **Each route** carries its `id`, its current `revision`, its
+  `profile_id`, and `label`, its profile's label (as `host_profiles` gives
+  it: 1–128 bytes, no control character). A route has no display label of
+  its own: its `labels` are selectors for agents (local collaboration) and
+  are never sent.
+- **Its sessions** are the live sessions that match its profile (the
+  directory, provider and project key `work_enqueue` matches, "Enqueue"
+  below) and that the caller's scope covers (the session, its launch
+  project and the profile's project), each with its `process_gen`. A route
+  with none of them is listed with `"sessions": []` when the caller's scope
+  covers its profile (no `sessions` restriction, and a `projects`
+  restriction covering its project), else not at all (**Atem's reading, for
+  Astation's confirmation**: a route the caller could never target isn't
+  shown to it).
+- **With `session_id` and `process_gen`:** only the routes that session
+  matches at that process generation, each listing it. A session the host
+  doesn't have, one that ended, another process generation or a session
+  outside the caller's scope is `forbidden`, as `work_enqueue` answers such
+  a target. A session in scope that no admitted route matches gets
+  `"routes": []`.
+- **Bounds.** At most 64 routes (a `runtime.toml` holds at most 64), sorted
+  by `id` by bytes, each once. **Atem's reading, for Astation's
+  confirmation:** a route's sessions are sorted by `session_id`, each once
+  (one process generation), at most 64 (a host runs at most 16 live
+  sessions); and a result for a request naming a session answers it only
+  when every route lists that session at the asked process generation (no
+  route answers too). The client core refuses any other result.
+- **A read.** It reserves, grants and stores nothing; asked again, it
+  reflects `runtime.toml` and the registry as they are then. With hosting
+  off, or while `runtime.toml` doesn't load, it is `busy` (§1), as
+  `host_profiles` is.
+
+**Read, then enqueue.** The composer reads `host_routes` (for the selected
+session, or all), then sends `work_enqueue` with the `route_id` and
+`route_revision` it read: `work_enqueue` keeps both, so the sender's
+consent stays explicit and pinned to the revision the owner approved. One
+route: the client selects it; several: it shows a choice. A revision that
+changes between the read and `work_enqueue` is still `forbidden` there
+(the route changed); the client then reads `host_routes` again and selects
+or shows the choice again. A refusal never re-sends the prompt by itself
+(Astation's agreement). Vectors: `fixtures/host-work/requests-v1.json`
+(the request forms, the `routes` results and their correlation).
 
 ### Task
 
@@ -776,7 +861,7 @@ Every success is a `host_work_result`:
 ```json
 {"type":"session","data":{"v":1,"op":"host_work_result","id":"<fresh UUID v4>","re":"<request id>",
   "host":{…},"attachment_gen":"<the channel's>","channel_id":"<the channel's>",
-  "result":{"kind":"profiles|launch|work|reply|message|attachment",…}}}
+  "result":{"kind":"profiles|routes|launch|work|reply|message|attachment",…}}}
 ```
 
 A failure is the ordinary encrypted session `error` with `re` set to the
@@ -784,7 +869,7 @@ request's `id`:
 
 | Code | When |
 |---|---|
-| `forbidden` | a missing op or local consent, out of scope, an unknown id or another principal's, a sender mismatch |
+| `forbidden` | a missing op or local consent, out of scope, an unknown id or another principal's, a sender mismatch; a `host_routes` session the host doesn't have, ended, of another process generation or out of scope |
 | `unauthorized` | the caller's authority is no longer current |
 | `stale_target` | the host triple doesn't match; an `alert_list` cursor the host has no alert for (§11.3) |
 | `invalid_request` | decoding, a field rule, an expiry, an upload gap, bad PNG bytes |
@@ -802,7 +887,8 @@ triple and the feature against `welcome`, refuses a duplicate exchange `id`
 and keeps at most 64 exchanges outstanding. A `host_work_result` is accepted
 only on the channel's `attachment_gen` and `channel_id`, for an outstanding
 exchange it answers (same host and ids; for a `reply_query` a `reply` result,
-bounded as above; for a message the digest, sender and
+bounded as above; for a `host_routes` a `routes` result, every route
+listing the session asked for, at its process generation; for a message the digest, sender and
 this host's recipient ids in order; for an upload the descriptor and progress
 past the chunk; for `work_complete` the same result), and is emitted as
 `Event::Family` (family `session`). A session `error` with `re` ends the

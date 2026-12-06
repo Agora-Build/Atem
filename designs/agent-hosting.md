@@ -264,6 +264,7 @@ owner's local consent in `runtime.toml`.
 | Action | Native member | Service | Browser grant |
 |---|---|---|---|
 | List and use profiles, launch | `control` role | `launch` op, no `sessions` restriction | `launch` op, no session in the grant |
+| List routes (`host_routes`) | `control` role | `notify` op | `notify` op |
 | Enqueue and manage work | `control` role | `notify` and `prompt` ops | `notify` and `prompt` ops |
 | Host or project notices, uploads | any member | `message` op | refused |
 | Local consent | profile or route `principals` | same | same |
@@ -447,6 +448,23 @@ a route and an exact target: a live session (launched locally or remotely)
 whose process generation, directory, provider and project match the route's
 profile. The runtime renders the prompt with the task and workflow ids and each
 context snapshot (version and digest), and adds verified screenshot paths.
+
+**Which route (a task composer).** A client that composes a task for a
+session asks `host_routes` (feature `host.routes`, listed with hosting on;
+under the `notify` op; agreed with Astation, #120 comment 7370905131;
+[protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §4, "Routes
+for a task composer"), for that session (its `session_id` and
+`process_gen`) or for all. The runtime answers from the same checks
+`work_enqueue` makes: the routes whose `principals` name the caller (or the
+paired Astation by default) while it holds `notify` and `prompt`, each with
+its current revision, its profile's id and label, and the live sessions in
+the caller's scope that match the profile. It never names a route's
+principals, and a named session the caller can't target (unknown, ended,
+another process generation, out of scope) is `forbidden`. It is a read:
+`work_enqueue` still names the `route_id` and `route_revision`, so when the
+owner approves a new revision in between, the enqueue is `forbidden` and the
+client reads the routes again (one route: it selects it; several: it shows a
+choice), never re-sending the prompt by itself.
 
 **Scheduling.** The runtime checks the queue every 100 ms; no model call or
 agent polling is involved. Tasks run FIFO per session, mark tasks included. An
@@ -679,7 +697,9 @@ Delegated work adds these (on a host that opted in, section 2):
   receiving host's mailbox, is the same release opt-in
   ([delegated-host-work.md](delegated-host-work.md), Part II).
 - **Not implemented:** remote selector routing and context subscriptions.
-  Remote senders resolve recipients (host, route, session, process) themselves.
+  Remote senders resolve recipients (host, route, session, process)
+  themselves; `host_routes` (section 7) tells them the routes they may name
+  and the sessions each matches.
   Local collaboration expands selectors once and persists that resolution, and
   so, with host senders on, does a host sender's receiving host.
 - **Not implemented:** cross-instance result routing and workflow limits.
@@ -760,9 +780,10 @@ design:
 fake CLIs in temp profiles: `runtime start`/`check` and pairing, concurrent
 starts, approved exports, launch deduplication and adoption after restart,
 scoped and local consent, drafts, leases, approvals, cancel and expiry, sender
-fencing and the failures it causes, route changes, launches that wait out a
-pause, message fanout, uploads, mark tasks, replies read with `reply_query`,
-and records kept with their payloads dropped. Shared request vectors are
+fencing and the failures it causes, route changes, a task composer's
+`host_routes` read and read again after a revision change, launches that
+wait out a pause, message fanout, uploads, mark tasks, replies read with
+`reply_query`, and records kept with their payloads dropped. Shared request vectors are
 `protocol/fixtures/host-work/requests-v1.json`. Real provider APIs, OS services
 and Station delivery are not exercised.
 
