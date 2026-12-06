@@ -6714,8 +6714,10 @@ enabled = true
         hot_journal_store(&state);
         let journal = state.join("host-work.sqlite-journal");
         assert!(journal.exists());
+        // Resolved first, as the start read does: on macOS the temporary
+        // directory traverses the `/var` alias, which `NOFOLLOW` refuses.
         let read_only = Connection::open_with_flags(
-            state.join(STORE_FILE),
+            state.canonicalize().unwrap().join(STORE_FILE),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .unwrap();
