@@ -277,8 +277,8 @@ owner's local consent in `runtime.toml`.
   grant doesn't revive it, and its sender can no longer read it (`forbidden`).
   A sender that merely has no authorized channel open waits, and its task holds
   its session's queue until the task's deadline.
-- **Delegated senders** (built behind a debug-only hook; advertised by no
-  release build). With `host.delegated` on, the task of a native member, or
+- **Delegated senders** (on a host that opted in, section 2, "Host
+  senders"; host-work-v1 §11's **On** mode). With `host.delegated` on, the task of a native member, or
   of a service whose Station's control feed covers it, is delegated (decided
   when it is admitted; [delegated-host-work.md](delegated-host-work.md)
   I.1.3). For it, the start check replaces the checks above, made when an
@@ -492,9 +492,8 @@ the turn and leaves the task awaiting its result). A task not submitted by its
 becomes `expired`; nothing is resubmitted. A task whose sender's authority or
 whose route approval changed fails before its deadline (section 4, section 2).
 
-**Delegated senders** (built behind a debug-only hook; advertised by no
-release build; [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md)
-§11.6). A delegated sender's task (section 4) is dispatched by the host
+**Delegated senders** (on a host that opted in, section 2;
+[protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §11.6). A delegated sender's task (section 4) is dispatched by the host
 itself, not on its sender's channel:
 
 - **Attempts.** Each dispatch is an attempt with a fresh `receipt_id`,
@@ -589,8 +588,9 @@ collaboration](agent-collaboration.md) section 10 ("Records and retention") has
 the details. Files and the database are owner-private but not encrypted at
 rest; keep secrets out of screenshots and context.
 
-**Delegated work** (built behind a debug-only hook; advertised by no release
-build). The same database holds the delegated state: each delegated task's
+**Delegated work** (made by a host that opted in, section 2; what an earlier
+opt-in left is read at each start, host-work-v1 §11). The same database holds
+the delegated state: each delegated task's
 admission record (in its work record), its attempts (`attempts`), the
 interrupt intents (`intents`), the owner alerts (`alerts`), the delegated
 clock's record (`clock`), the control state, one part per principal, with
@@ -621,8 +621,7 @@ read, every service is `busy` (section 4; **Atem's reading, agreed with Astation
 | Request and task lifetime | ≤ 24 h |
 | Host-work requests waiting for the runtime's next pass | 64 |
 
-Delegated work adds these (built behind a debug-only hook; advertised by no
-release build):
+Delegated work adds these (on a host that opted in, section 2):
 
 | Item | Limit |
 |---|---|
@@ -655,8 +654,8 @@ release build):
 
 - **Not implemented:** automatic launch when remote work arrives. A coordinator
   can launch, wait for readiness, then enqueue. Local collaboration supports
-  `launch = "on_message"` on an explicitly approved route, and so, behind the
-  debug-only hook, does a host sender's message that asks for it
+  `launch = "on_message"` on an explicitly approved route, and so, with host
+  senders on (section 2), does a host sender's message that asks for it
   (host-work-v1 §11.5, "A `select`'s `launch`").
 - **Not implemented:** durable delivery through the Station: atomic
   write-and-notify with memory or vault, an outbox, replay with cursors across
@@ -664,23 +663,23 @@ release build):
   while it is online.
 - **Not implemented:** work from an offline sender. Dispatch uses the sender's
   live channel, so its tasks wait until it reconnects. There is no origin proof
-  that would let the Station replay an envelope. Behind the debug-only hook, a
-  delegated sender's accepted task runs while the sender is offline (section
-  7); it still has to reach the host to send it. Cross-instance sending, as
-  host senders whose sealed envelopes wait in the receiving host's mailbox,
-  is built only behind that hook
+  that would let the Station replay an envelope. On a host that opted in
+  (section 2), a delegated sender's accepted task runs while the sender is
+  offline (section 7); it still has to reach the host to send it.
+  Cross-instance sending, as host senders whose sealed envelopes wait in the
+  receiving host's mailbox, is the same release opt-in
   ([delegated-host-work.md](delegated-host-work.md), Part II).
 - **Not implemented:** remote selector routing and context subscriptions.
   Remote senders resolve recipients (host, route, session, process) themselves.
   Local collaboration expands selectors once and persists that resolution, and
-  so, behind the debug-only hook, does a host sender's receiving host.
+  so, with host senders on, does a host sender's receiving host.
 - **Not implemented:** cross-instance result routing and workflow limits.
   A remote sender reads an agent's reply with `reply_query` (feature
   `host.reply`) and completes the task with `work_complete`; progress goes back
   through `work_query`/`message_query`. Local collaboration has durable workflow
   limits counted in messages and one correlated reply per task for every
   sender, delivered into a local sender's agent only with origin-route
-  consent. Behind the debug-only hook, a host sender's results come back
+  consent. With host senders on, a host sender's results come back
   through the mailbox and are delivered the same way, and its workflow's
   limits count across hosts (host-work-v1 §11.5).
 - **Not implemented:** progress push. Launch and task status are query-only.
@@ -688,9 +687,9 @@ release build):
   its session's queue until it expires at its deadline ("expired with its
   outcome unknown"; nothing is resubmitted), unless its agent submits a reply
   first (the task becomes `awaiting_result`) or, for a local task, its sender
-  completes it. Behind the debug-only hook, a delegated sender's unknown
-  outcome is resolved by hand (`work_resolve`, `atem task resolve`; section
-  7).
+  completes it. On a host that opted in, a delegated sender's unknown
+  outcome is resolved by hand (`work_resolve`; `atem task resolve`, which
+  also works once the host opted out; section 7).
 - **Not implemented:** deleting, archiving or compacting records in
   `host-work.sqlite` (every receipt is kept and only payloads go, section 9),
   and dropping an upload that no task ever named.
@@ -720,10 +719,10 @@ fences launches not yet started; a halted session journal holds local tasks
 the same way until that restart; `[collab] send = false` only refuses new
 sends. A session is launched only for `atem message send --launch` on a route
 with `launch = "on_message"`, and only for a Claude Code profile.
-Cross-instance sending, as host senders through the Station mailbox, is
-built only behind the debug-only hook ([delegated-host-work.md](delegated-host-work.md),
+Cross-instance sending, as host senders through the Station mailbox, is a
+release opt-in (section 2, "Host senders"; [delegated-host-work.md](delegated-host-work.md),
 Part II; section 14, "Host senders on a dev host"). **Not implemented:** the
-shared directory, and anything of it in a release build.
+shared directory.
 
 ### OS service and boot startup (not implemented)
 
@@ -783,7 +782,11 @@ test), `tests/host_senders_binary.rs` two real hosts end to end (sends,
 replies delivered as data, cancel, complete, launch on message, lost
 answers, a kill, a revoke, the limits, hook off). The delegated design's
 VII.B, "Covered by Atem's tests (fake Station)", maps them onto its joint
-tests.
+tests. The `runtime.toml` opt-in itself (section 2) runs in every build:
+`tests/host_features_binary.rs` turns it on and off across restarts and
+covers a host that never opted in and an opted-out host that keeps a
+revoke; `tests/host_senders_binary.rs` runs two hosts opted in through
+`runtime.toml` and restarts one opted out and in again.
 
 ```bash
 cargo test --test host_mail_binary --test host_senders_binary -- --test-threads=1
@@ -792,9 +795,11 @@ cargo test --test host_mail_binary --test host_senders_binary -- --test-threads=
 ## 14. Delegated work on a dev host (debug builds only)
 
 For the joint dev check of delegated work (the delegated host-work design's
-VII.A, its V.2 step 7). A release build ignores all of this: it compiles the
-hook out, lists none of the features and makes no Station call, whatever
-its environment holds.
+VII.A, its V.2 step 7). A release build ignores the hook: it compiles it
+out, whatever its environment holds; there the `runtime.toml` opt-in of
+section 2 turns on `host.delegated` and `host.senders` (never
+`host.alerts`), and a host that isn't opted in runs the modes host-work-v1
+§11 names.
 
 1. **A debug build.** Build with `cargo build` (no `--release`), and use
    that one binary for every `atem` command on the dev host's profile (put
@@ -921,9 +926,11 @@ from one commit: `scripts/dev-host/README.md`, `scripts/package-dev-host.sh`,
    verification ceremony and kept with the pin, in every build; at its
    start a pinned host that holds none for its trust generation makes
    one. Run `atem runtime check` with the same
-   variable in its environment (source `env.sh` first): without it a debug
-   build reads `runtime.toml` as a release build does, and a route that
-   names a host-sender principal doesn't load.
+   variable in its environment (source `env.sh` first), so its `Host
+   senders after runtime restart:` line reads the hook as the runtime will
+   (a route that names a host-sender principal loads in every build). An
+   opted-in `runtime.toml` (section 2) does the same without the hook, in
+   any build, but without `host.alerts`.
 2. **`runtime.toml`.** A route takes work from other hosts only when its
    `principals` consent: `project:<name>` (every host of that signed
    project) or `host:<host_id>` (that host; a host's `host_id` is its

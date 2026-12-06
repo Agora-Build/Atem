@@ -7,7 +7,7 @@
 //! (its `attachment_gen`), a principal's attachments together (its §H
 //! `control_gen`). An op of a feature the welcome doesn't list (such as
 //! `control_records`, `host_enc_key_get` and `host_enc_key_new`, of
-//! `host.senders`, which only the debug-only hook lists) is
+//! `host.senders`, which only an opted-in host or the debug-only hook lists) is
 //! `unsupported_version`; with it listed, `control_records` is handed to the
 //! runtime ([`ControlRecordsCall`]) and the two key ops served.
 //!
@@ -2060,7 +2060,7 @@ impl R9Host {
     }
 
     /// At construction, before any channel: whether the control state
-    /// starts unchecked (with `host.delegated` on it does, until the runtime
+    /// starts unchecked (with the control feeds on it does, until the runtime
     /// loads it: fail closed from the start).
     pub fn start_services_unchecked(&mut self, unchecked: bool) {
         self.services_unchecked = unchecked;
@@ -2331,7 +2331,7 @@ impl R9Host {
             ) {
                 // A host-work op of a feature this host doesn't advertise
                 // (`host.delegated`'s and `host.alerts`', listed only as the
-                // runtime's debug-only hook turns them on) is refused as every
+                // runtime's opt-in or its debug-only hook turns them on) is refused as every
                 // host-work request the host can't take is (`busy`, host-work
                 // v1 §7), naming the feature; it is never decoded or queued.
                 // Advertised, it is queued for the runtime like the others.

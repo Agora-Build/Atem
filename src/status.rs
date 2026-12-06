@@ -102,7 +102,8 @@ pub struct StatusReport {
     /// after a repair or a lowering.
     pub clock: Option<Line>,
     /// The runtime's control feeds (`Control feeds:`, host-work-v1 §11.4;
-    /// step 4's Decisions 12 and 20), with `host.delegated` on or a
+    /// step 4's Decisions 12 and 20), with the control feeds on (opted in,
+    /// or controls only) or a
     /// control state that doesn't read: the host's own Station's gate and
     /// why it is closed, a refusal included.
     pub feeds: Option<Line>,

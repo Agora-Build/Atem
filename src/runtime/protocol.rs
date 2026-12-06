@@ -502,8 +502,7 @@ pub struct DelegatedStatus {
 }
 
 /// `atem message cancel` or `complete` of a task on another host (host
-/// senders, behind the debug-only hook): its host and what became of the
-/// stop.
+/// senders, with `host.senders` on): its host and what became of the stop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteStop {
     pub host: String,
@@ -585,7 +584,7 @@ pub enum RuntimeMsg {
     MessageSent {
         message_id: String,
         /// The hosts a `project:` fan-out skipped, each `<host>: <why>`
-        /// (host senders, behind the debug-only hook).
+        /// (host senders, with `host.senders` on).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skipped: Vec<String>,
     },

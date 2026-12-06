@@ -469,7 +469,7 @@ pub struct MembershipHost {
     /// [`DeferredStop`]).
     deferred: Option<DeferredStop>,
     /// The deferral is kept in `membership_deferred`, and its changes
-    /// logged (only with `host.delegated` on:
+    /// logged (only with the runtime's control feeds on:
     /// [`MembershipHost::set_persist_deferred`]).
     persist_deferred: bool,
     /// `membership_deferred` couldn't be read at the start (why): logged
@@ -1133,8 +1133,8 @@ impl MembershipHost {
     /// Where the deferral stands now. Only a change of where it stopped
     /// (`seq`, `on`) counts: the estimated end moves with every carriage's
     /// clocks (each read to the millisecond on its own) and is kept as first
-    /// estimated. A change is logged and kept on disk only with
-    /// `host.delegated` on (`persist_deferred`): without it the host logs
+    /// estimated. A change is logged and kept on disk only with the
+    /// runtime's control feeds on (`persist_deferred`): without them the host logs
     /// and writes nothing main doesn't (Task 19 review I1).
     fn set_deferred(&mut self, next: Option<DeferredStop>) {
         let at = |d: &Option<DeferredStop>| d.map(|d| (d.seq, d.on));

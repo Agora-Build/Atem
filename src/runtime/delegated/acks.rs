@@ -4,7 +4,7 @@
 //! progress is not application"; step 4's Decision 20): the results a host
 //! owes its Station, written in the transaction that applies their records,
 //! sent once it committed, and sent again as §11.4 says. Only with
-//! `host.delegated` on: the book and its table exist only then (the feed
+//! the control feeds on: the book and its table exist only then (the feed
 //! store's [`super::feeds::FeedStore::with_acks`]).
 //!
 //! - **Durable before acknowledged.** A record's result is written in the
@@ -128,7 +128,7 @@ pub const RESENT_PER_PRINCIPAL: usize = 4;
 /// lasts (a refusal answers an ack at once); else when the connection ends.
 pub const ONCE_KEPT_MS: u64 = 600_000;
 
-/// The book's table, made with the book (`host.delegated` on only).
+/// The book's table, made with the book (the control feeds on only).
 /// `resend_until_ms`: 0, sent once; `NULL`, once per connection; else
 /// every connection and every 10 minutes until then, on `D`. `sent_gen`
 /// and `sent_ms`: the link generation and `D` of its last send (`NULL`:

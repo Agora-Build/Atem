@@ -6,7 +6,7 @@
 //! it changes; the pending records re-verified when the list moves; the
 //! `atem status` line.
 //!
-//! - **When the sync runs.** On every pass with `host.delegated` on, the
+//! - **When the sync runs.** On every pass with the control feeds on, the
 //!   feeds loaded and the receipt database healthy, a pause included (an
 //!   invalid `runtime.toml`, hosting switched off): a record's standing is
 //!   published at its commit whatever host-work's pass does (Decision 16),
@@ -734,7 +734,7 @@ impl HostBridge {
     /// out after the Station's messages and in host-work's pass, hosting
     /// paused or not (a stop always wins), in their order:
     /// - **the fences** first, at once (a later error drops none): with
-    ///   `host.delegated` on, session-v1's §H fence of the revoked service,
+    ///   the control feeds on, session-v1's §H fence of the revoked service,
     ///   each attachment closed after `unauthorized`, `revoked`
     ///   (`R9Host::fence_revoked`, once per revoke), and of the held one,
     ///   each closed after `busy`, `paused` (`R9Host::fence_held`, when the
@@ -824,9 +824,10 @@ impl HostBridge {
 
     /// The services' r9 admission as the host's control state stands, so
     /// it never disagrees with host work's answer to the same service
-    /// (`service_refused`; ruling T35c). Only with `host.delegated` on;
-    /// with it off nothing is refused for the control state, delegated rows
-    /// or not (review m2: hook off = main for session-v1).
+    /// (`service_refused`; ruling T35c). Only with the control feeds on
+    /// (opted in, or controls only); with them off nothing is refused for
+    /// the control state, delegated rows or not (review m2: off = main for
+    /// session-v1).
     /// - **Unchecked** (`controls_unchecked`: damaged, not loaded, never
     ///   read, another identity's, or a receipt-database fault): every
     ///   service's `hello` is refused `busy`, `revocations not yet

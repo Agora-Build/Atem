@@ -1,6 +1,6 @@
 //! (`impl HostBridge`) The sending host's results back (the delegated
 //! host-work design II.4.4; host-work-v1 §11.5, "On the sending host"),
-//! with the debug-only hook's `host.senders` on; its store is
+//! with `host.senders` on (the `[host_senders]` opt-in, or the debug-only hook); its store is
 //! [`results_back`].
 //!
 //! - **The drain** ([`HostBridge::results_drain`]): every status and result

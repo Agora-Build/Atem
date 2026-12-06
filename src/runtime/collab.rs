@@ -420,8 +420,8 @@ pub struct MessageView {
     pub delivery: String,
     pub detail: String,
     pub tasks: Vec<TaskView>,
-    /// Its delivery rows to other hosts (host senders, behind the
-    /// debug-only hook) and what came back: shown with the message's own
+    /// Its delivery rows to other hosts (host senders, with `host.senders`
+    /// on) and what came back: shown with the message's own
     /// tasks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote: Vec<RemoteView>,
@@ -516,7 +516,7 @@ pub(super) struct Publication {
     /// The sender's `--launch`, kept until the message is accepted.
     pub launch: bool,
     pub context: Vec<super::collab_context::ContextSpec>,
-    /// Its part for other hosts (host senders, behind the debug-only hook),
+    /// Its part for other hosts (host senders, with `host.senders` on),
     /// sealed once the context is frozen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<crate::runtime::delegated::remote_send::RemotePart>,

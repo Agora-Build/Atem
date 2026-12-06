@@ -5,16 +5,19 @@ prompt framing); sections 10 and 17 give its lifecycle, retention and
 known limits. Agents in one Atem runtime can send work and reply through the
 existing host queue. **Cross-instance delivery**, agents on different
 instances as host senders ([delegated-host-work.md](delegated-host-work.md),
-Part II), is not released. Both its sides are built behind a debug-only hook
-that no release build turns on: planning from the device list, sealing and
-the puts (section 7), admission and launch on message on the receiving host
-(section 5), the results back and `message status`, `cancel` and `complete`
-across hosts (section 10), run end to end by two real hosts in the tests.
+Part II), is a release opt-in, default off: `[host_senders] enabled = true`
+in the private `runtime.toml` of both hosts, read at the runtime's start
+([agent-hosting.md](agent-hosting.md) section 2). Both its sides are built
+(behind a debug-only hook until #227; where this document still says so, an
+opted-in host runs it in every build): planning from the device list,
+sealing and the puts (section 7), admission and launch on message on the
+receiving host (section 5), the results back and `message status`, `cancel`
+and `complete` across hosts (section 10), run end to end by two real hosts
+in the tests.
 A Station's side of the mailbox is Astation's, running on station-dev
 (Astation #309, #311, #312), where two physical hosts ran a request and its
 reply (#120 comment 7433924199); its production activation is pending.
-**Not implemented:** the directory in the vault, and anything of it in a
-release build.
+**Not implemented:** the directory in the vault.
 Security is at user authentication and authorization (section 6): a principal
 allowed to reach an agent acts through it with the local user's permissions,
 `atem message send` included, so a route that lists `local` takes work from
@@ -66,7 +69,7 @@ It comes in two steps:
 | Stage | Covers | Depends on |
 |---|---|---|
 | 1. Local (released in v0.8.5) | Agents on the same Atem instance | Atem only; owner opts in through runtime.toml |
-| Cross-instance (built behind a debug-only hook, not released): host senders | Agents on different instances, online or offline (store-and-forward for up to 24 h), with project-level permissions | See [delegated-host-work.md](delegated-host-work.md) (II.2 to II.9) |
+| Cross-instance (a release opt-in, default off): host senders | Agents on different instances, online or offline (store-and-forward for up to 24 h), with project-level permissions | See [delegated-host-work.md](delegated-host-work.md) (II.2 to II.9) |
 
 The agreed design had two cross-instance stages: stage 2, an instance enrolled
 as a Station integration, online only, and stage 3, the instance itself as a
@@ -134,7 +137,7 @@ The agent working on token scopes in the Auth repo adds `self:tokens` itself.
 - Labels only address. Adding `self:tokens` makes an agent reachable by
   messages addressed to `self:tokens`; whether a sender may give it work is
   still decided by permissions (section 6). A project grants nothing either
-  (signed project grants, built only behind the debug-only hook:
+  (signed project grants, used with host senders on:
   [delegated-host-work.md](delegated-host-work.md), II.2.2). Labels do decide
   where content goes, which is why only the owner sets `project:` and `tag:`.
 
@@ -230,7 +233,7 @@ is `local`, whoever prompted the agent that sent it (below).
 | Stage | Sender identity | Account permission | Route consent |
 |---|---|---|---|
 | 1. Local | `local`: an internal attachment of the session host, never welcomed over a link | none: the message never leaves the machine (the same-user boundary every local command has); the sending agent's session is verified from its process (below) | the route lists `local` in `principals` |
-| Cross-instance (built behind the debug-only hook) | the instance itself as `host:<host_id>` (an instance doesn't enroll as a Station integration: owner decision 2026-11-15) | see [delegated-host-work.md](delegated-host-work.md), II.2 | see [delegated-host-work.md](delegated-host-work.md), II.2.3 |
+| Cross-instance (a release opt-in) | the instance itself as `host:<host_id>` (an instance doesn't enroll as a Station integration: owner decision 2026-11-15) | see [delegated-host-work.md](delegated-host-work.md), II.2 | see [delegated-host-work.md](delegated-host-work.md), II.2.3 |
 
 **Trust model: security is at user authentication.** Prompts must come from
 an authenticated, authorized user, neither forged nor altered on the way.
@@ -457,8 +460,8 @@ Host-work v1, unchanged except for the selector destination:
 - a task is submitted as a session-v1 prompt with `acquire` on its sender's
   attachment, and the prompt's receipt drives the task's states. A remote
   sender's attachment is its live channel. A delegated sender's task (a
-  native member's, or a covered service's; built behind a debug-only hook
-  and advertised by no release build) is submitted instead by the host-local
+  native member's, or a covered service's; on a host that opted in,
+  `[host_senders] enabled = true`) is submitted instead by the host-local
   `host-work` principal, attempt by attempt, with no channel of its sender
   ([delegated-host-work.md](delegated-host-work.md), I.4.2;
   [agent-hosting.md](agent-hosting.md) sections 4 and 7). A local task's
@@ -476,7 +479,7 @@ Host-work v1, unchanged except for the selector destination:
   agent knows what it answers and to whom, in the framing of section 10;
 - routes with `launch = "on_message"` start a session when none matches
   (section 5);
-- with delegated work on (the debug-only hook), local tasks keep this
+- with delegated work on (the opt-in, or the debug-only hook), local tasks keep this
   lifecycle: they are never delegated, never wait for a revocation gate and
   never count toward the unresolved-outcome limits. A delegated task waiting
   for the gate, a hold or a deferred device-list entry doesn't hold its
@@ -932,8 +935,8 @@ debug-only hook):** each side's records survive a restart, and objects are
 committed before they are put or marked done (host-work-v1 §11.5); see
 [delegated-host-work.md](delegated-host-work.md), Part II.
 
-**Delegated senders** (built behind a debug-only hook; advertised by no
-release build). A delegated task left `submitting` at a restart doesn't
+**Delegated senders** (on a host that opted in, `[host_senders] enabled =
+true`; built behind a debug-only hook until #227). A delegated task left `submitting` at a restart doesn't
 become `outcome_unknown` as a v1 task does: it is reconciled, as one left
 `submitted` is, by its attempt's receipt ([delegated-host-work.md](delegated-host-work.md),
 I.6.3). An attempt never admitted, or withdrawn at recovery from `accepted`,
@@ -988,7 +991,7 @@ id = "auth"
 revision = 1
 profile_id = "auth"
 labels = ["tag:auth"]
-principals = ["local"]      # local agents; project:<name> and host:<host_id> only behind the debug-only hook (delegated-host-work.md II.2.3)
+principals = ["local"]      # local agents; project:<name> and host:<host_id> for host senders, with [host_senders] enabled = true (delegated-host-work.md II.2.3)
 launch = "on_message"       # optional; the profile must be Claude Code in stage 1
 results = true              # off by default: results of tasks this route's agents sent reach them
 auto_report = "status"      # or "final_message" (opt-in)
@@ -998,9 +1001,9 @@ auto_report = "status"      # or "final_message" (opt-in)
 |---|---|
 | `atem message send --to <selector>… [--memory <id>]… [--vault <id>[:<entry>]@<version>]… [--launch] [--expires <duration>] <text>` | Queue one request; prints its id. `--launch` (with an `atem:<atem_id>/<route_id>` selector) lets it start a Claude session on a route with `launch = "on_message"` when none matches |
 | `atem message reply [--task <id>] [--memory <id>]… [--vault <id>:<entry>@<version>]… <text>` | From inside a task's session, for a task from any sender: its result, bound to that task, session, process and turn. A vault reference names its entry |
-| `atem message complete <task id>` | The local sending agent (or the owner, outside any session) completes its task with the submitted reply, if any; also stops a queued delivery. A task on another host (behind the debug-only hook): a `complete` naming the reply it sent back |
+| `atem message complete <task id>` | The local sending agent (or the owner, outside any session) completes its task with the submitted reply, if any; also stops a queued delivery. A task on another host (host senders on): a `complete` naming the reply it sent back |
 | `atem message status [<id>]` | Delivery per instance and execution per task; inside a session, only its own messages and the local tasks sent to it |
-| `atem message cancel <task id>` | While the task is queued or blocked; inside a session, only its own messages. A task on another host (behind the debug-only hook): a `cancel` sent there, its effect in `message status` |
+| `atem message cancel <task id>` | While the task is queued or blocked; inside a session, only its own messages. A task on another host (host senders on): a `cancel` sent there, its effect in `message status` |
 | `atem message directory [<selector>]` | Local routes and agents a selector reaches now; no cross-instance directory yet |
 | `atem agent tag add\|remove\|list [<name>]` | The calling agent's own `self:` tags |
 
@@ -1015,7 +1018,7 @@ validate it with `atem runtime check`. Repeat `--to` for a union of selectors.
 
 The local items below are implemented; Codex launch on message and atomic
 write-and-notify are planned. The cross-instance items are built on Atem's
-side behind the debug-only hook only (below).
+side, a release opt-in since #227 (below).
 
 | Item | Owner | Depends on |
 |---|---|---|
@@ -1028,7 +1031,7 @@ side behind the debug-only hook only (below).
 | Launch on message for Codex | Atem | Codex's first-prompt readiness fixed and tested first |
 | Atomic write-and-notify | Station | a transaction over encrypted context versions and pending envelopes, with its boundary specified |
 
-**Cross-instance (Atem's side built behind the debug-only hook, not released):** host senders: the mailbox, origin-signed
+**Cross-instance (Atem's side built; a release opt-in since #227, default off):** host senders: the mailbox, origin-signed
 envelopes, the `host:` principal and signed projects (no Station integration
 between Atem instances, owner decision 2026-11-15; the directory in the vault
 comes later, for discovery and display): see
@@ -1071,7 +1074,7 @@ Cross-instance (stages 2 and 3):
 
 **6-8.** Answered in [delegated-host-work.md](delegated-host-work.md) (II.1,
 II.2.1, II.2.2): stage 2 isn't used between Atem hosts, and Atem's side of
-stage 3 is built behind the debug-only hook.
+stage 3 is built, a release opt-in since #227.
 
 Still open:
 
@@ -1223,8 +1226,9 @@ fencing.
 These are runtime and protocol tests with fake providers. They do not claim a
 live Claude/Codex conversation, native app acceptance or deployed cross-host
 delivery. Cross-instance delivery (host senders: the mailbox, signed
-projects, results across hosts) is built only behind the debug-only hook and
-tested there (`tests/host_mail_binary.rs`, `tests/host_senders_binary.rs`,
+projects, results across hosts) is built, a release opt-in since #227
+(`[host_senders] enabled = true`), and tested (`tests/host_mail_binary.rs`,
+`tests/host_senders_binary.rs`, `tests/host_features_binary.rs`,
 against a fake Station); the directory in the vault remains outside this
 implementation ([delegated-host-work.md](delegated-host-work.md));
 the Station's typed adapters and capacity were stage 2's, which Atem hosts

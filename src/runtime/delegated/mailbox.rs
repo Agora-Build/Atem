@@ -1,6 +1,6 @@
 //! The receiving host's mailbox client (host-work-v1 §11.5, "The mailbox
-//! calls"; the delegated host-work design II.4.2, II.4.3, II.5), behind the
-//! debug-only hook's `host.senders` (with `host.delegated`): the host's own
+//! calls"; the delegated host-work design II.4.2, II.4.3, II.5), behind
+//! `host.senders` (the `[host_senders]` opt-in, or the debug-only hook; with `host.delegated`): the host's own
 //! mailbox on its Station, read over the host's Station link (relay, local
 //! `:8080` or routed: [`super::station`]), as the feed's sync reads the
 //! control feed ([`super::sync`]). Pure: the store's committed cursor is

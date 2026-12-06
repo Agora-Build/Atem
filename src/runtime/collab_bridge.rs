@@ -728,7 +728,7 @@ impl HostBridge {
     /// Inside a session only the task's sending session may; from outside
     /// any session, the owner. A remote sender completes its tasks with
     /// `work_complete`. A task on another host this host's message reached
-    /// (host senders, behind the debug-only hook) gets a sealed `complete`
+    /// (host senders, with `host.senders` on) gets a sealed `complete`
     /// ([`HostBridge::remote_stop`]): `Some(its host)`.
     pub fn collab_complete(
         &mut self,
@@ -1490,7 +1490,7 @@ impl HostBridge {
             &request.memory,
             &request.vault,
         )?;
-        // Other hosts (host senders, behind the debug-only hook): the plan
+        // Other hosts (host senders, with `host.senders` on): the plan
         // checks `--launch` itself; without one, stage 1's rule.
         let remote = self.remote_plan(atem_id, &request.to, request.launch)?;
         if remote.is_none()

@@ -1,7 +1,7 @@
 //! (`impl HostBridge`) Admission of host senders' mail on the receiving
 //! host (the delegated host-work design II.4.2 step 7, II.4.4, II.6, II.7;
-//! host-work-v1 §11.5, "On the receiving host"), with the debug-only hook's
-//! `host.senders` on. Each pass while hosting runs, gate open or not (an
+//! host-work-v1 §11.5, "On the receiving host"), with `host.senders` on
+//! (the `[host_senders]` opt-in, or the debug-only hook). Each pass while hosting runs, gate open or not (an
 //! inbox row holds its own sender's task starts, so admission never waits
 //! for the gate): every inbox row the mailbox committed becomes a decision
 //! in its own `BEGIN IMMEDIATE` transaction of the host-work store, with

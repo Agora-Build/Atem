@@ -691,7 +691,7 @@ pub struct AstationClient {
     /// App to take with the link: that authentication still pending, or
     /// failed.
     routed_auth: Option<RoutedAuth>,
-    /// With `host.delegated` on (`with_local_host_route`): the relay room
+    /// With the control feeds on (`with_local_host_route`): the relay room
     /// its local links answer the Station's challenge for (the pairing's
     /// Astation id, the room its relay link uses).
     local_room: Option<String>,
@@ -704,9 +704,9 @@ pub struct AstationClient {
     /// connect then fails ([`ServiceSuspendedError`]); a local link keeps
     /// it for the App (`take_connect_suspension`).
     connect_suspension: Option<String>,
-    /// The debug hook's `host.senders` (`test_hooks::host_features`, read
-    /// for the runtime's links by `with_host_route` and
-    /// `with_local_host_route`; off in every release build): its links
+    /// The runtime's `host.senders` (`HostFeatures::senders`, as its start
+    /// decided them: the `[host_senders]` opt-in, or the debug hook; set by
+    /// `with_runtime_host_features`, off for any other client): its links
     /// announce `host_features` after each verified route proof, on the
     /// same socket (#120 7428460136; `LinkRoute::announcement`).
     announce_senders: bool,
@@ -903,7 +903,7 @@ impl AstationClient {
         self
     }
 
-    /// With `host.delegated` on: its local links (Astation's `:8080`)
+    /// With the control feeds on: its local links (Astation's `:8080`)
     /// answer the Station's `host_challenge`, which Astation's proxy
     /// forwards, from `handle`, for `room`: the pairing's Astation id, the
     /// relay room its relay links answer for (§R9.7b; design I.5.8).
@@ -924,7 +924,7 @@ impl AstationClient {
     /// the link (one proof at a time: the authentication's first at once, a
     /// fresh one 30 s after the previous one's verdict), a verdict checked;
     /// a verified proof's `ok` followed on the link by `host_features` with
-    /// the debug hook's `host.senders` (#120 7428460136).
+    /// the runtime's `host.senders` on (#120 7428460136).
     /// The verdict, when one counted.
     pub(crate) fn local_route_message(
         &mut self,
@@ -1338,9 +1338,9 @@ impl AstationClient {
         route
     }
 
-    /// Pretend the debug hook's `host.senders` is `on` for this client's
-    /// links (`with_host_route` and `with_local_host_route` read the hook,
-    /// which no unit test sets).
+    /// Pretend the runtime's `host.senders` is `on` for this client's links,
+    /// mid-test (`with_runtime_host_features` sets it when a client is
+    /// built).
     #[cfg(test)]
     pub(crate) fn announce_senders_for_test(&mut self, on: bool) {
         self.announce_senders = on;
@@ -1507,7 +1507,7 @@ impl AstationClient {
     }
 
     async fn connect_with_auth_mode(&mut self, url: &str, allow_pairing: bool) -> Result<()> {
-        // With `host.delegated` on, the link answers the Station's challenge
+        // With the control feeds on, the link answers the Station's challenge
         // Astation's proxy forwards, for the relay link's room and `atem_id`
         // (§R9.7b; design I.5.8).
         if let Some(room) = self.local_room.clone() {
@@ -1733,8 +1733,8 @@ impl AstationClient {
                             }
                             // §R9.7b: the relay's reply to this link's proof,
                             // checked here (never passed on raw). After a
-                            // verified proof, with the debug hook's
-                            // `host.senders`, `host_features` goes on this
+                            // verified proof, with the runtime's
+                            // `host.senders` on, `host_features` goes on this
                             // socket's own queue before anything the App
                             // sends once it hears of the verdict (#120
                             // 7428460136).
@@ -3411,11 +3411,12 @@ mod tests {
             "]".repeat(300)
         );
         assert!(is_relay_message(&deep));
-        // With `host.delegated` on, a Station page cut short (or with a
-        // duplicate key) still goes to the Station link; another relay
-        // message that doesn't read doesn't. With it off (as on main, and in
-        // every release build: ruling T33c, N1) neither does: dropped
-        // unread, as main drops them, taking no relay slot.
+        // With the control feeds on (`station_messages`), a Station page cut
+        // short (or with a duplicate key) still goes to the Station link;
+        // another relay message that doesn't read doesn't. With them off (as
+        // on main, and on a host that isn't opted in and keeps nothing:
+        // ruling T33c, N1) neither does: dropped unread, as main drops them,
+        // taking no relay slot.
         let cut = r#"{"type":"relay","op":"control_sync_result","records":[{"#;
         let twice = r#"{"type":"relay","type":"relay","op":"heads","feeds":[]}"#;
         let ack = r#"{"type":"relay","type":"relay","op":"push_ack","acks":[]}"#;
@@ -3685,7 +3686,7 @@ mod tests {
         }
     }
 
-    /// #120 7428460136 on the relay: with the debug hook's `host.senders`, a
+    /// #120 7428460136 on the relay: with the runtime's `host.senders` on, a
     /// relay identity link whose proof the relay verified (`host_route_ok`,
     /// the link routed) sends `host_features` listing `host.senders` on that
     /// socket, once; after a refusal or a `service_suspended` refusal
@@ -4008,7 +4009,7 @@ mod tests {
     }
 
     /// Design I.5.8 through Astation's `:8080` proxy (session-v1 R9.7b,
-    /// Atem's reading for a local link; `host.delegated` only): the
+    /// Atem's reading for a local link; the control feeds on only): the
     /// Station's challenge is answered on the authenticated local link with
     /// the relay link's proof (the shared verifier takes it for the relay
     /// room, the pairing's Astation id, and this host's `atem_id`), in order
@@ -4223,8 +4224,8 @@ mod tests {
         assert_eq!(server.await.unwrap().len(), 1);
     }
 
-    /// #120 7428460136 through Astation's `:8080` proxy: with the debug
-    /// hook's `host.senders`, each verified proof's `ok` the local route
+    /// #120 7428460136 through Astation's `:8080` proxy: with the runtime's
+    /// `host.senders` on, each verified proof's `ok` the local route
     /// counts is followed on the link by `host_features` listing
     /// `host.senders` (a fresh proof's on the same socket too); a duplicate
     /// `ok`, a refusal and a `service_suspended` refusal send nothing, and

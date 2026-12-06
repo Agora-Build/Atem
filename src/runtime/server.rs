@@ -325,7 +325,7 @@ pub async fn serve(
                 let admitting = server.bridge.as_ref().is_some_and(HostBridge::r9_admitting);
                 server.app.route_reconnect_due(op_running, admitting);
                 // §11.4 "An identity change": the host's identity moved on
-                // its live link (`host.delegated` only), or a relay route
+                // its live link (the control feeds on only), or a relay route
                 // found another identity at a fresh challenge (§R9.7b, every
                 // build), once no operation runs.
                 server.app.identity_reconnect_due(op_running, admitting);

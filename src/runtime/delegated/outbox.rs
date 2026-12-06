@@ -1,6 +1,6 @@
 //! The sending host's put engine (host-work-v1 §11.5, "The mailbox calls",
 //! rules 3 and 8; the delegated host-work design II.4.3, II.4.4), behind
-//! the debug-only hook's `host.senders`: every object this host puts into
+//! `host.senders` (the `[host_senders]` opt-in, or the debug-only hook): every object this host puts into
 //! another host's mailbox on its Station, whatever made it. A row is one
 //! object to put: its target host, its exact sealed bytes, its state, and
 //! when it is put again. Its users are the remote delivery rows (envelopes:

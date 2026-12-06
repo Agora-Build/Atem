@@ -110,8 +110,9 @@ pub struct App {
     /// The mode runtime startup decided them by, and why (`atem status`'s
     /// `Host senders:` line keeps the start's reason).
     pub host_mode: Option<crate::runtime::host_work::HostMode>,
-    /// Inside `atem runtime` with `host.delegated` on (see
-    /// [`local_route_proof_for`]): the local link (Astation's `:8080`) answers
+    /// Inside `atem runtime` with the control feeds on (see
+    /// [`local_route_proof_for`]: opted in, or controls only): the local
+    /// link (Astation's `:8080`) answers
     /// the Station's `host_challenge` that Astation's proxy forwards, from
     /// `host_route` (§R9.7b; the delegated host-work design I.5.8, "Which
     /// host is calling"). Off, a local link ignores it, as before.
@@ -122,8 +123,8 @@ pub struct App {
     /// Astation operation runs (`hosted::App::route_reconnect_due`): when
     /// that happened.
     pub route_reconnect: Option<Instant>,
-    /// With `host.delegated` on, the host's identity changed while its link
-    /// was up (a re-verify on the live link, a new trust generation,
+    /// With the control feeds on (opted in, or controls only), the host's
+    /// identity changed while its link was up (a re-verify on the live link, a new trust generation,
     /// account or genesis), or, in every build, the relay link's route
     /// found another route identity at a fresh challenge (§R9.7b): that
     /// link's socket is reconnected once, so the next one is
@@ -554,7 +555,7 @@ impl App {
             let room = record.map(|record| record.astation_id);
 
             // Local first: the pairing's saved session, else the loopback
-            // bootstrap proof (never pairing). With `host.delegated` on it
+            // bootstrap proof (never pairing). With the control feeds on it
             // answers the Station's challenge that Astation's proxy forwards
             // (§R9.7b; design I.5.8), with the relay link's inputs.
             if local_allowed {
@@ -1150,7 +1151,7 @@ mod tests {
         assert_eq!(app.selected_index, 6); // clamped to last valid index
     }
 
-    /// Design I.5.8 (`host.delegated` on: `local_route_proof`): the
+    /// Design I.5.8 (the control feeds on: `local_route_proof`): the
     /// runtime's connect gives its local link (Astation's `:8080`) the
     /// relay link's route inputs, the relay room (the pairing's Astation id)
     /// and this host's `atem_id`, and once Astation authenticated the link

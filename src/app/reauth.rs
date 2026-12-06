@@ -268,7 +268,7 @@ mod tests {
     }
 
     /// [`connected_app`]; with `local`, the link is a local link with the
-    /// host route `local` (`host.delegated` on: it answers the Station's
+    /// host route `local` (the control feeds on: it answers the Station's
     /// challenge Astation's proxy forwards, design I.5.8), authenticated as
     /// the connect path does.
     async fn connected_app_with(
@@ -993,7 +993,7 @@ mod tests {
             .collect()
     }
 
-    /// Design I.5.8 through Astation's `:8080` proxy (`host.delegated` on;
+    /// Design I.5.8 through Astation's `:8080` proxy (the control feeds on;
     /// session-v1 R9.7b, Atem's reading for a local link): the App answers
     /// the Station's challenge on its authenticated local link with the
     /// relay link's proof (for the pairing's Astation id and this host's

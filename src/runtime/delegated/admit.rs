@@ -1,7 +1,8 @@
 //! Admission of host senders' mail on the receiving host, its store (the
 //! delegated host-work design II.4.2 step 7, II.4.4, II.7; host-work-v1
-//! §11.5, "On the receiving host"), behind the debug-only hook's
-//! `host.senders`: its tables are made only then ([`prepare`]), with the
+//! §11.5, "On the receiving host"), behind `host.senders` (the
+//! `[host_senders]` opt-in, or the debug-only hook): its tables are made
+//! only then ([`prepare`]), with the
 //! mailbox's. The decisions themselves are the bridge's (`admit_pass.rs`);
 //! here is what they keep.
 //!

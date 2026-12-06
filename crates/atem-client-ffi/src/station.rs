@@ -1,8 +1,9 @@
 //! The Station's side of delegated host work (design I.5.8;
 //! `designs/protocol/atem-host-work-v1.md` §11.4): the relay calls a host
 //! makes to its Station and their answers, and the Station's reference
-//! acknowledgment ledger. Planned: no release build announces
-//! `host.senders` yet (debug hook only).
+//! acknowledgment ledger. A host makes these calls with its control feeds
+//! on: opted in (`[host_senders] enabled = true`, a release opt-in, default
+//! off), or in host-work-v1 §11's controls-only mode.
 //!
 //! These are production exports for Station builders (plan decision 6): a
 //! Station that isn't written in Rust uses them instead of reimplementing

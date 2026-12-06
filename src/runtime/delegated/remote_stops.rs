@@ -1,7 +1,7 @@
 //! (`impl HostBridge`) `atem message cancel` and `complete` of a task on
 //! another host (the delegated host-work design II.4.4, II.7; host-work-v1
-//! §11.5, "On the sending host"), with the debug-only hook's
-//! `host.senders` on (with it off, or for a task no status of another host
+//! §11.5, "On the sending host"), with `host.senders` on (the `[host_senders]` opt-in, or the debug-only hook;
+//! with it off, or for a task no status of another host
 //! named, the commands are stage 1's).
 //!
 //! - **Which task.** A task id another host's status recorded for one of

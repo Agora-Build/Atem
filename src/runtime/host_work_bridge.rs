@@ -225,9 +225,9 @@ pub(super) struct State {
     /// live-session limit, a restart): the detail of its local tasks.
     refused: HashMap<String, String>,
     /// The delegated clock (host-work-v1 §11.6), beside the store whose
-    /// `clock` table holds its record: built with `host.delegated` on, or
-    /// while the store holds a delegated task (step 4's Decision 10, ruling
-    /// T18a). `None` otherwise, as on main; then, as with a damaged record,
+    /// `clock` table holds its record: built with the control feeds on
+    /// (`HostFeatures::controls`: opted in, or controls only), or while the
+    /// store holds a delegated task (step 4's Decision 10, ruling T18a). `None` otherwise, as on main; then, as with a damaged record,
     /// delegated work waits.
     clock: Option<HostClock>,
     /// When the clock next takes a reading (`clock_pass`).
@@ -2032,8 +2032,8 @@ impl HostBridge {
             // alerts, for native members holding `control`.
             Request::AlertList { after, .. } => self.alert_list(&a, req, after.as_deref()),
             // `host.delegated`'s ops: the channel takes them only while the
-            // host advertises the feature (the debug-only hook, step 4's
-            // Decision 10); one that got here otherwise is refused as
+            // host advertises the feature (opted in, or the debug-only hook;
+            // step 4's Decision 10); one that got here otherwise is refused as
             // before, never half-served. `work_resolve` (design I.4.6) and
             // `work_interrupt` (I.4.5) are served.
             Request::WorkResolve {

@@ -1,9 +1,13 @@
 //! Delegated host work (the delegated host-work design, Part I;
 //! host-work-v1 §11 and §11.6, session-v1 R9.14): the lifecycle a delegated
 //! sender's task has, behind `host.delegated` and `host.alerts`, and host
-//! senders' side of it behind `host.senders`. Nothing of it runs unless the
-//! debug-only hook turns the features on (`test_hooks::host_features`,
-//! read once when the runtime starts); a release build never does.
+//! senders' side of it behind `host.senders`. The runtime's start decides
+//! them once (`host_work::startup_features`, `HostMode`): `host.delegated`
+//! and `host.senders` with the `[host_senders]` opt-in, in every build;
+//! `host.alerts` only with the debug-only hook (`test_hooks::host_features`),
+//! which can turn the others on too and which release builds compile out.
+//! Not opted in, a host keeps at most the control feeds' enforcement
+//! (controls only) and admits nothing delegated.
 //!
 //! Here: who is delegated ([`classify`]: design I.1.3),
 //! the admission record a delegated sender's task gets ([`Admission`],
@@ -24,8 +28,9 @@
 //! tasks, in that transaction ([`effects`], I.5.5 to I.5.7), and the
 //! acknowledgments of their results to the host's Station, written there
 //! too ([`acks`], I.5.8, §11.4). Host senders (`host:<host_id>`, design
-//! Part II; host-work-v1 §11.5), behind `host.senders`, which the hook
-//! turns on only with `host.delegated`: who they are and what they may do
+//! Part II; host-work-v1 §11.5), behind `host.senders`, which the opt-in
+//! turns on with `host.delegated` (and the hook only with it): who they are
+//! and what they may do
 //! ([`host_senders`]); on the receiving host the mailbox ([`mailbox`],
 //! [`mailbox_store`]) and the admission of what it opens ([`admit`]); on
 //! the sending host the plan, the delivery rows and the puts

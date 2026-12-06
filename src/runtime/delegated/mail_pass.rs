@@ -1,6 +1,6 @@
 //! The receiving host's mailbox client in the bridge (host-work-v1 §11.5,
 //! "The mailbox calls"; the delegated host-work design II.4.2, II.4.3,
-//! II.5), with the debug-only hook's `host.senders` on: the Station link's
+//! II.5), with `host.senders` on (the `[host_senders]` opt-in, or the debug-only hook): the Station link's
 //! mailbox messages handed to the client ([`MailboxClient`]) with the store
 //! as committed, each page committed in one transaction before anything of
 //! it is visible ([`mailbox_store::commit_page`]), a reset marked durably

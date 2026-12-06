@@ -665,7 +665,7 @@ pub struct HostBridge {
     r9_link: Option<u64>,
     r9_socket: u64,
     /// The host's Station link (its calls and the Station's messages,
-    /// host-work-v1 §11.4): only with `host.delegated` (Decision 11).
+    /// host-work-v1 §11.4): only with the control feeds on (Decision 11).
     station: Option<Station>,
     /// The App's record of the Station's suspension of this host's service
     /// (the delegated host-work design III.5), as the last pass read it:
@@ -2187,8 +2187,8 @@ impl HostBridge {
         if crate::session_protocol::r9::route::set(&app.host_route, self.route_state()) {
             app.route_reconnect = Some(std::time::Instant::now());
         }
-        // §11.4 "An identity change" (`host.delegated` only: the Station
-        // link is there only then): the host's identity moved while its link
+        // §11.4 "An identity change" (with the control feeds on only: the
+        // Station link is there only then): the host's identity moved while its link
         // was up (a re-verify on the live link, this pass's re-pin
         // included), or while Astation authenticated the link again (its
         // Station link down until Astation answers, on the same socket):

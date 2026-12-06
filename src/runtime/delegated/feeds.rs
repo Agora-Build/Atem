@@ -295,7 +295,7 @@ struct Mem {
     /// Station's feed up to its announced head.
     unread: bool,
     /// The results owed the host's own Station (Task 36, [`AckBook`]),
-    /// written with their records' transaction: with `host.delegated` on
+    /// written with their records' transaction: with the control feeds on
     /// only ([`FeedStore::with_acks`]).
     acks: Option<AckBook>,
 }
@@ -601,7 +601,7 @@ impl FeedStore {
         )?)
     }
 
-    /// The store's acknowledgments (Task 36), with `host.delegated` on: its
+    /// The store's acknowledgments (Task 36), with the control feeds on: its
     /// table made if missing, the results it holds read.
     pub fn with_acks(mut self, store: &Store) -> Result<FeedStore> {
         self.mem.acks = Some(AckBook::load(&store.db)?);

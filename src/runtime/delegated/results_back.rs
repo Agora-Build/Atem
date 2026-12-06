@@ -1,7 +1,7 @@
 //! Results back between hosts, their store (the delegated host-work design
 //! II.4.4; host-work-v1 §11.5, "On the receiving host" and "On the sending
-//! host"), behind the debug-only hook's `host.senders`: its tables are made
-//! only then ([`prepare`]), with the mailbox's.
+//! host"), behind `host.senders` (the `[host_senders]` opt-in, or the debug-only hook): its tables are
+//! made only then ([`prepare`]), with the mailbox's.
 //!
 //! - **On the receiving host: a result owed** (`mail_result_owed`). A
 //!   trigger on `results` marks a host sender's task's reply owed in the
