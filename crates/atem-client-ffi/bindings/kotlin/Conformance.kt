@@ -1,8 +1,8 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
-// framing-size-v1.json) and the host-work request, result_id, answers and
-// reply result vectors (fixtures/host-work/requests-v1.json) run through the
-// Kotlin binding (UniFFI + JNA), the same checks as the WASM
+// framing-size-v1.json) and the host-work request, result_id, answers, reply
+// result and routes result vectors (fixtures/host-work/requests-v1.json) run
+// through the Kotlin binding (UniFFI + JNA), the same checks as the WASM
 // (bindings/js/conformance.mjs) and Swift runs. Usage:
 //   java -Djna.library.path=<dir of libatem_client_ffi.so> -cp … \
 //     atem.bindings.test.ConformanceKt <fixtures dir>
@@ -2630,12 +2630,12 @@ fun main(args: Array<String>) {
             val text = if (c.obj().containsKey("raw")) c["raw"].s() else Json.write(c["message"])
             eq(hostWorkRequestValid(text), c["valid"] as Boolean, c["name"].s())
         }
-        for (name in listOf("work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task")) {
+        for (name in listOf("work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session")) {
             eq(cases.any { it["name"] == name && it["valid"] == true }, true, name)
         }
         eq(hostWorkRequestValid("not json"), false)
         val answers = requests["answers"].arr()
-        eq(answers.size, 13)
+        eq(answers.size, 23)
         for (c in answers) {
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), c["answers"] as Boolean, c["name"].s())
         }
@@ -2723,6 +2723,36 @@ fun main(args: Array<String>) {
             }
         }
         eq(moved, 13)
+    }
+
+    // Every routes result of the vectors (results; host_routes, agreed with
+    // Astation, #120 comment 7370905131) through hostWorkResultAnswers, as
+    // the answer to host_routes (list_routes, whose id and host every result
+    // names): it answers exactly when it is valid; asked for one session
+    // (list_routes_of_a_session), a valid result answers only when every
+    // route lists that session at the process generation asked.
+    check("host work: routes results read as the core reads them (host_routes)") {
+        fun named(name: String) = requests["cases"].arr().first { it["name"] == name }["message"]
+        val all = named("list_routes")
+        val one = named("list_routes_of_a_session")
+        eq(hostWorkRequestValid(Json.write(all)), true, "list_routes")
+        eq(hostWorkRequestValid(Json.write(one)), true, "list_routes_of_a_session")
+        val routes = requests["results"].arr().filter { it["result"]["result"]["kind"] == "routes" }
+        eq(routes.size, 35)
+        var listed = 0
+        for (c in routes) {
+            val valid = c["valid"] as Boolean
+            eq(hostWorkResultAnswers(Json.write(all), Json.write(c["result"])), valid, c["name"].s())
+            if (!valid) continue
+            val listsIt = c["result"]["result"]["routes"].arr().all { r ->
+                r["sessions"].arr().any {
+                    it["session_id"] == one["data"]["session_id"] && it["process_gen"] == one["data"]["process_gen"]
+                }
+            }
+            if (listsIt) listed++
+            eq(hostWorkResultAnswers(Json.write(one), Json.write(c["result"])), listsIt, "${c["name"].s()}: asked for one session")
+        }
+        eq(listed > 0, true, "a result listing the session")
     }
 
     println("kotlin conformance: $passed passed, ${failures.size} failed")

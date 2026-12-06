@@ -4698,3 +4698,157 @@ fn with_the_hook_off_relay_messages_are_read_as_main_reads_them() {
     assert_eq!(rig.engine.input_lines_written(), before);
     assert_eq!(rig.engine.take_station_messages(), [twice, surrogate]);
 }
+
+/// `host_routes` (`host.routes`, agreed with Astation, #120 comment
+/// 7370905131) on the channel: listed with the host-work features whenever
+/// hosting is on (never with it off; no delegated feature needed), taken
+/// under the `notify` op (a native holding `control`, a service with
+/// `notify`; one without it `forbidden`), read strictly and queued for the
+/// runtime, which judges the session it names (the channel checks none:
+/// the request names no binding); with hosting off `busy`, as
+/// `host_profiles`.
+mod host_routes {
+    use super::*;
+    use atem_client::session::host_work::{
+        ALERTS_FEATURE, DELEGATED_FEATURE, ROUTES_FEATURE, Request, SENDERS_FEATURE,
+    };
+
+    const ID: &str = "aaaaaaaa-0000-4000-8000-0000000000f1";
+
+    /// A rig with hosting `on` (no delegated feature) before anyone
+    /// connects: the phone, the bot (no `notify`) and `svc-notify`
+    /// (`notify`, `prompt` and `view`, scoped to `SID_B`).
+    fn rig(on: bool) -> Rig {
+        let mut rig = Rig::with(|log| {
+            log.add_service(
+                "svc-notify",
+                &[HOST],
+                Some(&[SID_B]),
+                &["notify", "prompt", "view"],
+                r9log::host_now().wall_ms + 3_600_000,
+            );
+        });
+        rig.engine.enable_host_work(on);
+        rig.link_up();
+        rig.connect("ch-phone", phone());
+        rig.advance(1000);
+        rig.connect("ch-bot", bot());
+        rig.advance(1000);
+        rig.connect(
+            "ch-notify",
+            Identity::service("svc-notify", r9log::auth("svc-notify")),
+        );
+        rig
+    }
+
+    /// `handle`'s `op` with `fields` beside its `v`, `id`, `op` and `host`,
+    /// handed to the host as its channel would: what `handle` got back.
+    fn ask(rig: &mut Rig, handle: &str, op: &str, fields: Value) -> Vec<CEvent> {
+        let w = welcome(rig, handle);
+        let mut data = json!({
+            "v": 1, "id": ID, "op": op,
+            "host": {
+                "account_id": w.account_id,
+                "atem_device_id": w.atem_device_id,
+                "host_trust_gen": w.host_trust_gen,
+            },
+        });
+        for (k, v) in fields.as_object().unwrap() {
+            data[k] = v.clone();
+        }
+        let plain = json!({"type": "session", "data": data})
+            .to_string()
+            .into_bytes();
+        let (att, authority) = match &rig.engine.chans[handle].phase {
+            Phase::Open(a) => (a.attachment.clone(), a.authority.clone()),
+            _ => panic!("{handle} is open"),
+        };
+        rig.run(|e, p| ((), e.on_record(&att, &authority, &plain, p)));
+        rig.pump();
+        rig.events(handle)
+    }
+
+    /// The one error `events` hold, naming the request.
+    fn refused(events: &[CEvent]) -> (String, Option<String>) {
+        assert_eq!(events.len(), 1, "{events:?}");
+        let CEvent::Error(e) = &events[0] else {
+            panic!("an error: {events:?}");
+        };
+        assert_eq!(e.re.as_deref(), Some(ID));
+        (e.code.clone(), e.detail.clone())
+    }
+
+    #[test]
+    fn listed_and_taken_with_hosting_on() {
+        let mut rig = rig(true);
+        let features = welcome(&mut rig, "ch-phone").features;
+        for feature in ["host.work", ROUTES_FEATURE] {
+            assert!(features.iter().any(|f| f == feature), "{features:?}");
+        }
+        for feature in [DELEGATED_FEATURE, ALERTS_FEATURE, SENDERS_FEATURE] {
+            assert!(!features.iter().any(|f| f == feature), "{feature}");
+        }
+        // A native holding `control`: both forms queued, as decoded.
+        assert!(ask(&mut rig, "ch-phone", "host_routes", json!({})).is_empty());
+        let session = json!({"session_id": SID, "process_gen": PGEN});
+        assert!(ask(&mut rig, "ch-phone", "host_routes", session.clone()).is_empty());
+        // A service with `notify` naming a session outside its scope: the
+        // channel doesn't judge it (the runtime answers `forbidden`).
+        assert!(ask(&mut rig, "ch-notify", "host_routes", session).is_empty());
+        let queued: Vec<_> = rig
+            .engine
+            .take_host_work()
+            .into_iter()
+            .map(|q| match q.request {
+                Request::HostRoutes {
+                    session_id,
+                    process_gen,
+                    ..
+                } => (session_id, process_gen),
+                other => panic!("host_routes: {other:?}"),
+            })
+            .collect();
+        let named = (Some(SID.to_string()), Some(PGEN.to_string()));
+        assert_eq!(queued, [(None, None), named.clone(), named]);
+        // A service without `notify`: `forbidden`, nothing queued.
+        assert_eq!(
+            refused(&ask(&mut rig, "ch-bot", "host_routes", json!({}))),
+            ("forbidden".into(), None)
+        );
+        // One of the session's ids without the other, or a null: refused
+        // as read, nothing queued.
+        for fields in [
+            json!({"session_id": SID}),
+            json!({"process_gen": PGEN}),
+            json!({"session_id": SID, "process_gen": null}),
+        ] {
+            assert_eq!(
+                refused(&ask(&mut rig, "ch-phone", "host_routes", fields.clone())).0,
+                "invalid_request",
+                "{fields}"
+            );
+        }
+        assert!(rig.engine.take_host_work().is_empty());
+    }
+
+    #[test]
+    fn busy_with_hosting_off_as_host_profiles() {
+        let mut rig = rig(false);
+        let features = welcome(&mut rig, "ch-phone").features;
+        assert!(
+            !features.iter().any(|f| f == ROUTES_FEATURE),
+            "{features:?}"
+        );
+        for op in ["host_routes", "host_profiles"] {
+            assert_eq!(
+                refused(&ask(&mut rig, "ch-phone", op, json!({}))),
+                (
+                    "busy".into(),
+                    Some("agent hosting is disabled or busy".into())
+                ),
+                "{op}"
+            );
+        }
+        assert!(rig.engine.take_host_work().is_empty());
+    }
+}

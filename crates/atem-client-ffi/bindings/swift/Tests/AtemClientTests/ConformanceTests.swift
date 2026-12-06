@@ -1,8 +1,8 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
-// framing-size-v1.json) and the host-work request, result_id, answers and
-// reply result vectors (fixtures/host-work/requests-v1.json) run through the
-// Swift binding, the same checks as the Kotlin
+// framing-size-v1.json) and the host-work request, result_id, answers, reply
+// result and routes result vectors (fixtures/host-work/requests-v1.json) run
+// through the Swift binding, the same checks as the Kotlin
 // (bindings/kotlin/Conformance.kt) and WASM (bindings/js/conformance.mjs)
 // runs. ATEM_FIXTURES names the fixtures directory.
 import CryptoKit
@@ -3141,12 +3141,12 @@ final class ConformanceTests: XCTestCase {
                 let text = c["raw"] != nil ? s(c["raw"]) : js(o(c["message"]))
                 try eq(hostWorkRequestValid(messageJson: text), c["valid"] as! Bool, s(c["name"]))
             }
-            for name in ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task"] {
+            for name in ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session"] {
                 try eq(cases.contains { s($0["name"]) == name && ($0["valid"] as! Bool) }, true, name)
             }
             try eq(hostWorkRequestValid(messageJson: "not json"), false)
             let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 13)
+            try eq(answers.count, 23)
             for c in answers {
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
             }
@@ -3256,9 +3256,47 @@ final class ConformanceTests: XCTestCase {
             try eq(moved, 13)
         }
 
+        // Every routes result of the vectors (results; host_routes, agreed
+        // with Astation, #120 comment 7370905131) through
+        // hostWorkResultAnswers, as the answer to host_routes (list_routes,
+        // whose id and host every result names): it answers exactly when it
+        // is valid; asked for one session (list_routes_of_a_session), a valid
+        // result answers only when every route lists that session at the
+        // process generation asked.
+        check("host work: routes results read as the core reads them (host_routes)") {
+            func named(_ name: String) throws -> [String: Any] {
+                guard let c = a(requests["cases"]).map(o).first(where: { s($0["name"]) == name }) else {
+                    throw Failure(description: "\(name) missing")
+                }
+                return o(c["message"])
+            }
+            let all = try named("list_routes")
+            let one = try named("list_routes_of_a_session")
+            try eq(hostWorkRequestValid(messageJson: js(all)), true, "list_routes")
+            try eq(hostWorkRequestValid(messageJson: js(one)), true, "list_routes_of_a_session")
+            let asked = o(one["data"])
+            let routes = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "routes" }
+            try eq(routes.count, 35)
+            var listed = 0
+            for c in routes {
+                let valid = c["valid"] as! Bool
+                let result = o(c["result"])
+                try eq(hostWorkResultAnswers(requestJson: js(all), resultJson: js(result)), valid, s(c["name"]))
+                if !valid { continue }
+                let listsIt = a(o(result["result"])["routes"]).map(o).allSatisfy { route in
+                    a(route["sessions"]).map(o).contains {
+                        s($0["session_id"]) == s(asked["session_id"]) && s($0["process_gen"]) == s(asked["process_gen"])
+                    }
+                }
+                if listsIt { listed += 1 }
+                try eq(hostWorkResultAnswers(requestJson: js(one), resultJson: js(result)), listsIt, "\(s(c["name"])): asked for one session")
+            }
+            try eq(listed > 0, true, "a result listing the session")
+        }
+
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 160)
+        XCTAssertEqual(passed, 161)
     }
 }

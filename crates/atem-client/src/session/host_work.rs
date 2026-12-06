@@ -11,6 +11,17 @@ pub const LAUNCH_FEATURE: &str = "host.launch";
 pub const WORK_FEATURE: &str = "host.work";
 /// `reply_query`: the reply the agent working on a task submitted.
 pub const REPLY_FEATURE: &str = "host.reply";
+/// `host_routes`: the task routes a caller may use now, for a task
+/// composer (agreed with Astation, #120 comment 7370905131). A host lists it
+/// whenever hosting is on; a client asks only when it is listed.
+pub const ROUTES_FEATURE: &str = "host.routes";
+/// The most routes one `routes` result carries (a `runtime.toml` holds at
+/// most 64).
+pub const MAX_ROUTES: usize = 64;
+/// The most sessions one route of a `routes` result lists (**Atem's
+/// reading**: a bound for the reader; a host runs at most 16 live
+/// sessions).
+pub const MAX_ROUTE_SESSIONS: usize = 64;
 /// Delegated host work (`work_interrupt`, `work_resolve`, and each
 /// attempt's own `receipt_id`; delegated host-work design I.4.5, I.6.4,
 /// plan decision 4). Planned: no host advertises it yet, so a client never
@@ -259,6 +270,24 @@ pub enum Request {
     },
     #[serde(rename = "host_profiles")]
     Profiles { v: u8, id: String, host: HostTarget },
+    /// The task routes whose consent admits the caller now, each with its
+    /// current revision and the live sessions it matches in the caller's
+    /// scope (`host.routes`; agreed with Astation, #120 comment
+    /// 7370905131). A read under the `notify` op: it reserves and grants
+    /// nothing, and `work_enqueue` still names `route_id` and
+    /// `route_revision`. `session_id` and `process_gen` come together or
+    /// not at all: with them, only the routes that session matches at that
+    /// process generation (one the caller can't use is `forbidden`).
+    #[serde(rename = "host_routes")]
+    HostRoutes {
+        v: u8,
+        id: String,
+        host: HostTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process_gen: Option<String>,
+    },
     #[serde(rename = "host_launch")]
     Launch {
         v: u8,
@@ -418,6 +447,7 @@ impl Request {
     pub fn id(&self) -> &str {
         match self {
             Self::Profiles { id, .. }
+            | Self::HostRoutes { id, .. }
             | Self::AttachmentPut { id, .. }
             | Self::Launch { id, .. }
             | Self::LaunchQuery { id, .. }
@@ -437,6 +467,7 @@ impl Request {
     pub fn host(&self) -> &HostTarget {
         match self {
             Self::Profiles { host, .. }
+            | Self::HostRoutes { host, .. }
             | Self::AttachmentPut { host, .. }
             | Self::Launch { host, .. }
             | Self::LaunchQuery { host, .. }
@@ -469,6 +500,8 @@ impl Request {
             super::messages::FEATURE
         } else if matches!(self, Self::ReplyQuery { .. }) {
             REPLY_FEATURE
+        } else if matches!(self, Self::HostRoutes { .. }) {
+            ROUTES_FEATURE
         } else if matches!(self, Self::WorkInterrupt { .. } | Self::WorkResolve { .. }) {
             DELEGATED_FEATURE
         } else if matches!(self, Self::AlertList { .. }) {
@@ -552,6 +585,18 @@ impl Request {
                     task_id, result, ..
                 } => is_uuid_v4(task_id) && result.valid(),
                 Self::Profiles { .. } => true,
+                // A session named by both of its ids, or none.
+                Self::HostRoutes {
+                    session_id,
+                    process_gen,
+                    ..
+                } => match (session_id, process_gen) {
+                    (None, None) => true,
+                    (Some(session_id), Some(process_gen)) => {
+                        is_session_id(session_id) && is_uuid_v4(process_gen)
+                    }
+                    _ => false,
+                },
                 Self::AlertList { after, .. } => after.as_deref().is_none_or(is_uuid_v4),
                 Self::Publish { host, message, .. } => {
                     message.valid() && message.recipients.iter().any(|r| &r.host == host)
@@ -577,6 +622,92 @@ pub struct ProfileInfo {
     pub revision: u64,
     pub label: String,
     pub provider: String,
+}
+
+/// A label shown to people, as `runtime.toml` approves a profile's: 1-128
+/// bytes, no control character (Cc; a format character such as U+200B is
+/// no control character). The one rule for a `profiles` or `routes`
+/// result's `label` and for the host's `runtime.toml`, so what a host
+/// approves is what a reader takes.
+pub fn is_label(label: &str) -> bool {
+    !label.is_empty() && label.len() <= 128 && !label.chars().any(char::is_control)
+}
+
+/// A live session a route matches, as the registry names it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteSession {
+    pub session_id: String,
+    pub process_gen: String,
+}
+
+/// One route of a `routes` result (`host_routes`): its id and current
+/// revision (what `work_enqueue` names), its profile, the profile's label
+/// (a route has no display label of its own; its `labels` in
+/// `runtime.toml` are selectors for agents and are never sent), and the
+/// live sessions it matches in the caller's scope. Never its `principals`.
+/// **Atem's reading, for Astation's confirmation:** the sessions are
+/// sorted by `session_id`, each once (one process generation), at most
+/// [`MAX_ROUTE_SESSIONS`]; and a result for a `host_routes` naming a
+/// session answers it only when every route lists that session at the
+/// process generation asked ([`Response::answers`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteInfo {
+    pub id: String,
+    pub revision: u64,
+    pub profile_id: String,
+    pub label: String,
+    pub sessions: Vec<RouteSession>,
+}
+
+impl RouteInfo {
+    pub fn valid(&self) -> bool {
+        is_opaque_id(&self.id)
+            && (1..=MAX_SAFE_INTEGER).contains(&self.revision)
+            && is_opaque_id(&self.profile_id)
+            && is_label(&self.label)
+            && self.sessions.len() <= MAX_ROUTE_SESSIONS
+            && self
+                .sessions
+                .iter()
+                .all(|s| is_session_id(&s.session_id) && is_uuid_v4(&s.process_gen))
+            && self
+                .sessions
+                .windows(2)
+                .all(|pair| pair[0].session_id < pair[1].session_id)
+    }
+
+    /// Whether it lists `session_id` at `process_gen`.
+    pub fn lists(&self, session_id: &str, process_gen: &str) -> bool {
+        self.sessions
+            .iter()
+            .any(|s| s.session_id == session_id && s.process_gen == process_gen)
+    }
+}
+
+/// A `routes` result as a reader takes it: at most [`MAX_ROUTES`] routes,
+/// sorted by `id` (by bytes), each once, each valid.
+pub fn routes_valid(routes: &[RouteInfo]) -> bool {
+    routes.len() <= MAX_ROUTES
+        && routes.iter().all(RouteInfo::valid)
+        && routes.windows(2).all(|pair| pair[0].id < pair[1].id)
+}
+
+/// The host's `routes` result from the routes it found: sorted by `id`,
+/// each route's sessions by `session_id`. `Err` when a reader would refuse
+/// it (more than [`MAX_ROUTES`] routes, a route twice, a session twice in
+/// a route, a field out of its form), so a host never sends one.
+pub fn routes_result(mut routes: Vec<RouteInfo>) -> Result<ResultBody, &'static str> {
+    routes.sort_by(|a, b| a.id.cmp(&b.id));
+    for route in &mut routes {
+        route.sessions.sort();
+    }
+    if routes_valid(&routes) {
+        Ok(ResultBody::Routes { routes })
+    } else {
+        Err("invalid host work result")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -790,6 +921,10 @@ pub enum ResultBody {
     Profiles {
         profiles: Vec<ProfileInfo>,
     },
+    /// `host_routes`: the routes the caller may use now ([`routes_result`]).
+    Routes {
+        routes: Vec<RouteInfo>,
+    },
     Launch {
         launch: LaunchStatus,
     },
@@ -847,12 +982,11 @@ impl Response {
                         is_opaque_id(&p.id)
                             && p.revision > 0
                             && p.revision <= MAX_SAFE_INTEGER
-                            && !p.label.is_empty()
-                            && p.label.len() <= 128
-                            && !p.label.chars().any(char::is_control)
+                            && is_label(&p.label)
                             && matches!(p.provider.as_str(), "claude" | "codex")
                     })
             }
+            ResultBody::Routes { routes } => routes_valid(routes),
             ResultBody::Launch { launch } => {
                 is_uuid_v4(&launch.request_id)
                     && is_session_id(&launch.session_id)
@@ -905,6 +1039,21 @@ impl Response {
                 &message.message_id == message_id
             }
             (ResultBody::Profiles { .. }, Request::Profiles { .. }) => true,
+            // Asked for one session: every route listed is one that session
+            // matches, so each lists it, at the process generation asked.
+            (
+                ResultBody::Routes { routes },
+                Request::HostRoutes {
+                    session_id,
+                    process_gen,
+                    ..
+                },
+            ) => match (session_id, process_gen) {
+                (Some(session_id), Some(process_gen)) => {
+                    routes.iter().all(|r| r.lists(session_id, process_gen))
+                }
+                _ => true,
+            },
             (
                 ResultBody::Launch { launch },
                 Request::Launch { request_id, .. } | Request::LaunchQuery { request_id, .. },
@@ -1063,6 +1212,29 @@ mod tests {
                 "{name}"
             );
         }
+        // `host_routes` (`host.routes`, agreed with Astation, #120 comment
+        // 7370905131): a session named by both of its ids or by none.
+        for (name, valid) in [
+            ("list_routes", true),
+            ("list_routes_of_a_session", true),
+            ("host_routes_session_id_needs_its_process_gen", false),
+            ("host_routes_process_gen_needs_its_session_id", false),
+            ("host_routes_ids_null", false),
+            ("host_routes_session_id_form", false),
+            ("host_routes_process_gen_must_be_uuid_v4", false),
+            ("host_routes_names_no_route", false),
+            ("host_routes_names_no_principals", false),
+            ("host_routes_process_gen_null", false),
+            ("host_routes_session_id_not_a_string", false),
+            ("host_routes_process_gen_upper_case", false),
+        ] {
+            assert!(
+                cases
+                    .iter()
+                    .any(|c| c["name"] == name && c["valid"] == valid),
+                "{name}"
+            );
+        }
         for (name, valid) in [
             ("alert_list_first_page", true),
             ("alert_list_after", true),
@@ -1194,6 +1366,38 @@ mod tests {
                 "{name}"
             );
         }
+        // Routes results (`host_routes`): sorted, bounded, the reply's exact
+        // fields, never a route's principals.
+        for (name, valid) in [
+            ("routes_empty", true),
+            ("routes_sorted_by_id", true),
+            ("routes_64", true),
+            ("route_sessions_64", true),
+            ("route_label_128_bytes", true),
+            ("routes_at_most_64", false),
+            ("routes_out_of_order", false),
+            ("routes_each_once", false),
+            ("route_revision_from_one", false),
+            ("route_revision_is_a_safe_integer", false),
+            ("route_label_null", false),
+            ("route_never_names_principals", false),
+            ("route_sessions_at_most_64", false),
+            ("route_sessions_in_order", false),
+            ("route_session_once_at_one_generation", false),
+            ("route_revision_string", false),
+            ("route_revision_negative", false),
+            ("route_revision_boolean", false),
+            ("route_label_c1_control", false),
+            ("route_label_delete", false),
+            ("route_label_format_character", true),
+        ] {
+            assert!(
+                cases
+                    .iter()
+                    .any(|c| c["name"] == name && c["valid"] == valid),
+                "{name}"
+            );
+        }
         // Work results too: a task's current attempt and a resolved task.
         assert!(
             cases.iter().any(
@@ -1214,7 +1418,9 @@ mod tests {
     /// known answers (host-work-v1 §11.5, "`result_id`"), and each `answers`
     /// case is a request and a result that decodes, with whether the result
     /// answers it: a reply answers its `reply_query` only with the asked
-    /// task's `result_id`, and no reply yet always does.
+    /// task's `result_id`, and no reply yet always does; a `routes` result
+    /// answers its `host_routes`, asked for one session only when every
+    /// route lists that session at the process generation asked.
     #[test]
     fn shared_host_work_fixture_answers() {
         let fixtures: Value = serde_json::from_str(include_str!(
@@ -1252,6 +1458,20 @@ mod tests {
             ("another_tasks_reply_does_not_answer_a_selector_task", false),
             ("a_reply_does_not_answer_a_work_query", false),
             ("a_work_status_does_not_answer_a_reply_query", false),
+            // `host_routes`: asked for one session, every route lists it at
+            // the process generation asked; no route answers too.
+            ("routes_answer_host_routes", true),
+            ("routes_of_a_session_list_it", true),
+            ("no_route_answers_a_session", true),
+            ("a_route_without_the_session_does_not_answer", false),
+            (
+                "a_route_with_the_session_at_another_generation_does_not_answer",
+                false,
+            ),
+            ("routes_do_not_answer_host_profiles", false),
+            ("profiles_do_not_answer_host_routes", false),
+            ("routes_with_another_re_do_not_answer", false),
+            ("routes_for_another_host_do_not_answer", false),
         ] {
             assert!(
                 cases
@@ -2476,5 +2696,409 @@ mod tests {
         assert!(Response::from_data(&wire["data"]).is_ok());
         wire["data"]["result"]["work"]["resolved"] = json!(null);
         assert!(Response::from_data(&wire["data"]).is_err());
+    }
+
+    const SES_A: &str = "ses-aaaaaaaaaaaa";
+    const SES_B: &str = "ses-bbbbbbbbbbbb";
+    const GEN_A: &str = "22222222-2222-4222-8222-222222222222";
+    const GEN_B: &str = "33333333-3333-4333-8333-333333333333";
+
+    fn host_routes(session: Option<(&str, &str)>) -> Request {
+        Request::HostRoutes {
+            v: 1,
+            id: super::super::new_id(),
+            host: reply_host(),
+            session_id: session.map(|(s, _)| s.to_owned()),
+            process_gen: session.map(|(_, g)| g.to_owned()),
+        }
+    }
+
+    fn session(session_id: &str, process_gen: &str) -> RouteSession {
+        RouteSession {
+            session_id: session_id.into(),
+            process_gen: process_gen.into(),
+        }
+    }
+
+    fn route(id: &str, sessions: Vec<RouteSession>) -> RouteInfo {
+        RouteInfo {
+            id: id.into(),
+            revision: 1,
+            profile_id: "backend".into(),
+            label: "Backend Claude".into(),
+            sessions,
+        }
+    }
+
+    /// The `host_work_result` for `request` carrying `routes` as they are,
+    /// read back (`Err` when the reader refuses it).
+    fn routes_answer(request: &Request, routes: Vec<RouteInfo>) -> Result<Response, &'static str> {
+        let json = result(
+            &super::super::new_id(),
+            request.id(),
+            request.host(),
+            &super::super::new_id(),
+            "channel",
+            ResultBody::Routes { routes },
+        );
+        Response::from_data(&json["data"])
+    }
+
+    /// `host_routes` is a `host.routes` request with exactly the fields of
+    /// `host_profiles`, and a session named by both of its ids or by none
+    /// (agreed with Astation, #120 comment 7370905131).
+    #[test]
+    fn host_routes_names_a_session_by_both_ids_or_none() {
+        assert_eq!(ROUTES_FEATURE, "host.routes");
+        for request in [host_routes(None), host_routes(Some((SES_A, GEN_A)))] {
+            assert_eq!(request.feature(), ROUTES_FEATURE);
+            assert!(!request.is_launch());
+            let data = request.to_json()["data"].clone();
+            assert_eq!(data["op"], "host_routes");
+            assert_eq!(Request::from_data(&data), Ok(request.clone()));
+            assert_eq!(
+                Request::decode(request.to_json().to_string().as_bytes()),
+                Ok(request)
+            );
+        }
+        let all = host_routes(None);
+        assert_eq!(
+            all.to_json()["data"],
+            json!({"v": 1, "id": all.id(), "host": reply_host(), "op": "host_routes"})
+        );
+        let one = host_routes(Some((SES_A, GEN_A)));
+        let data = one.to_json()["data"].clone();
+        assert_eq!(data["session_id"], SES_A);
+        assert_eq!(data["process_gen"], GEN_A);
+        for (what, edit) in [
+            (
+                "no process_gen",
+                (|d: &mut Value| {
+                    d.as_object_mut().unwrap().remove("process_gen");
+                }) as fn(&mut Value),
+            ),
+            ("no session_id", |d| {
+                d.as_object_mut().unwrap().remove("session_id");
+            }),
+            ("null ids", |d| {
+                d["session_id"] = Value::Null;
+                d["process_gen"] = Value::Null;
+            }),
+            ("a null process_gen", |d| d["process_gen"] = Value::Null),
+            ("an uppercase session id", |d| {
+                d["session_id"] = json!("ses-AAAAAAAAAAAA")
+            }),
+            ("a short session id", |d| {
+                d["session_id"] = json!("ses-aaaa")
+            }),
+            ("a session id that is no string", |d| {
+                d["session_id"] = json!(1)
+            }),
+            ("a UUID v5 process_gen", |d| {
+                d["process_gen"] = json!("80160896-4fcd-5e6e-adac-98bac5497321")
+            }),
+            ("an uppercase process_gen", |d| {
+                d["process_gen"] = json!("AAAAAAAA-0000-4000-8000-0000000000AB")
+            }),
+            ("a route", |d| d["route_id"] = json!("backend")),
+            ("principals", |d| {
+                d["principals"] = json!(["member:dev-phone"])
+            }),
+            ("v 2", |d| d["v"] = json!(2)),
+            ("no host", |d| {
+                d.as_object_mut().unwrap().remove("host");
+            }),
+            ("an id that is no UUID v4", |d| d["id"] = json!("routes-1")),
+        ] {
+            let mut bad = data.clone();
+            edit(&mut bad);
+            assert!(Request::from_data(&bad).is_err(), "{what}: {bad}");
+        }
+    }
+
+    /// A `routes` result reads only as the reply's shape: at most 64 routes,
+    /// sorted by `id` and each once; each route's revision a safe positive
+    /// integer, its profile's label as `host_profiles` has it, its sessions
+    /// sorted by `session_id` and each once (at most 64); nothing else (never
+    /// a route's `principals`).
+    #[test]
+    fn a_routes_result_is_sorted_bounded_and_strict() {
+        let request = host_routes(None);
+        let good = vec![
+            route(
+                "backend",
+                vec![session(SES_A, GEN_A), session(SES_B, GEN_B)],
+            ),
+            route("frontend", vec![]),
+        ];
+        let answer = routes_answer(&request, good.clone()).unwrap();
+        assert!(answer.answers(&request));
+        let wire = serde_json::to_value(&answer.result).unwrap();
+        assert_eq!(
+            wire,
+            json!({"kind": "routes", "routes": [
+                {"id": "backend", "revision": 1, "profile_id": "backend",
+                 "label": "Backend Claude", "sessions": [
+                    {"session_id": SES_A, "process_gen": GEN_A},
+                    {"session_id": SES_B, "process_gen": GEN_B}]},
+                {"id": "frontend", "revision": 1, "profile_id": "backend",
+                 "label": "Backend Claude", "sessions": []}]})
+        );
+        assert!(routes_answer(&request, vec![]).unwrap().answers(&request));
+        // 64 routes read; 65 don't.
+        let many = |n: usize| -> Vec<RouteInfo> {
+            (0..n).map(|i| route(&format!("r{i:03}"), vec![])).collect()
+        };
+        assert!(routes_answer(&request, many(MAX_ROUTES)).is_ok());
+        assert!(routes_answer(&request, many(MAX_ROUTES + 1)).is_err());
+        // 64 sessions in a route read; 65 don't.
+        let sessions = |n: usize| -> Vec<RouteSession> {
+            (0..n)
+                .map(|i| {
+                    let (high, low) = (
+                        (b'a' + (i / 26) as u8) as char,
+                        (b'a' + (i % 26) as u8) as char,
+                    );
+                    session(&format!("ses-aaaaaaaaaa{high}{low}"), GEN_A)
+                })
+                .collect()
+        };
+        assert!(routes_answer(&request, vec![route("a", sessions(MAX_ROUTE_SESSIONS))]).is_ok());
+        assert!(
+            routes_answer(&request, vec![route("a", sessions(MAX_ROUTE_SESSIONS + 1))]).is_err()
+        );
+        for (what, edit) in [
+            (
+                "routes out of order",
+                (|r: &mut Vec<RouteInfo>| r.swap(0, 1)) as fn(&mut Vec<RouteInfo>),
+            ),
+            ("a route twice", |r| r[1].id = r[0].id.clone()),
+            ("revision 0", |r| r[0].revision = 0),
+            ("an unsafe revision", |r| {
+                r[0].revision = MAX_SAFE_INTEGER + 1
+            }),
+            ("an id out of its form", |r| r[0].id = "back end".into()),
+            ("an empty id", |r| r[0].id = String::new()),
+            ("a profile id out of its form", |r| {
+                r[0].profile_id = "back end".into()
+            }),
+            ("an empty label", |r| r[0].label = String::new()),
+            ("a label over 128 bytes", |r| r[0].label = "x".repeat(129)),
+            ("a control character in a label", |r| {
+                r[0].label = "Back\nend".into()
+            }),
+            ("sessions out of order", |r| r[0].sessions.swap(0, 1)),
+            ("a session twice", |r| {
+                let first = r[0].sessions[0].clone();
+                r[0].sessions[1] = first;
+            }),
+            ("a session twice, at two generations", |r| {
+                r[0].sessions[1].session_id = SES_A.into();
+            }),
+            ("a session id out of its form", |r| {
+                r[0].sessions[0].session_id = "ses-A".into()
+            }),
+            ("a process_gen that is no UUID v4", |r| {
+                r[0].sessions[0].process_gen = "80160896-4fcd-5e6e-adac-98bac5497321".into()
+            }),
+        ] {
+            let mut bad = good.clone();
+            edit(&mut bad);
+            assert!(routes_answer(&request, bad.clone()).is_err(), "{what}");
+            assert!(!routes_valid(&bad), "{what}");
+        }
+        // A label of 128 bytes, any script, reads.
+        let mut long = good.clone();
+        long[0].label = "é".repeat(64);
+        assert!(routes_answer(&request, long).is_ok());
+        // Exact fields: nothing more, nothing less, never `null`.
+        let wire = result(
+            &super::super::new_id(),
+            request.id(),
+            request.host(),
+            &super::super::new_id(),
+            "channel",
+            ResultBody::Routes { routes: good },
+        );
+        assert!(Response::from_data(&wire["data"]).is_ok());
+        for (what, edit) in [
+            (
+                "a route's principals",
+                (|r: &mut Value| r["routes"][0]["principals"] = json!(["member:dev-phone"]))
+                    as fn(&mut Value),
+            ),
+            ("a route's provider", |r| {
+                r["routes"][0]["provider"] = json!("claude")
+            }),
+            ("no label", |r| {
+                r["routes"][0].as_object_mut().unwrap().remove("label");
+            }),
+            ("a null label", |r| r["routes"][0]["label"] = Value::Null),
+            ("no sessions", |r| {
+                r["routes"][0].as_object_mut().unwrap().remove("sessions");
+            }),
+            ("null sessions", |r| {
+                r["routes"][0]["sessions"] = Value::Null
+            }),
+            ("no revision", |r| {
+                r["routes"][0].as_object_mut().unwrap().remove("revision");
+            }),
+            ("a revision as text", |r| {
+                r["routes"][0]["revision"] = json!("1")
+            }),
+            // Floats aren't in the shared vectors (strict I-JSON, integers
+            // only; a binding suite's own JSON writer may print 1.0 as 1):
+            // here, as a reader gets them.
+            ("a revision as a float", |r| {
+                r["routes"][0]["revision"] = json!(1.0)
+            }),
+            ("a revision with a fraction", |r| {
+                r["routes"][0]["revision"] = json!(1.5)
+            }),
+            ("a negative revision", |r| {
+                r["routes"][0]["revision"] = json!(-1)
+            }),
+            ("a revision as a boolean", |r| {
+                r["routes"][0]["revision"] = json!(true)
+            }),
+            ("no profile_id", |r| {
+                r["routes"][0].as_object_mut().unwrap().remove("profile_id");
+            }),
+            ("a session's extra field", |r| {
+                r["routes"][0]["sessions"][0]["state"] = json!("ready")
+            }),
+            ("a session without its process_gen", |r| {
+                r["routes"][0]["sessions"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("process_gen");
+            }),
+            ("a session as its id", |r| {
+                r["routes"][0]["sessions"][0] = json!(SES_A)
+            }),
+            ("no routes", |r| {
+                r.as_object_mut().unwrap().remove("routes");
+            }),
+            ("null routes", |r| r["routes"] = Value::Null),
+            ("a field beside the routes", |r| r["more"] = json!(false)),
+        ] {
+            let mut bad = wire.clone();
+            edit(&mut bad["data"]["result"]);
+            assert!(Response::from_data(&bad["data"]).is_err(), "{what}");
+        }
+    }
+
+    /// The host's builder sorts what it found (routes by `id`, each route's
+    /// sessions by `session_id`) and refuses what no reader takes.
+    #[test]
+    fn the_routes_builder_sorts_and_refuses_what_no_reader_takes() {
+        let built = routes_result(vec![
+            route("frontend", vec![]),
+            route(
+                "backend",
+                vec![session(SES_B, GEN_B), session(SES_A, GEN_A)],
+            ),
+        ])
+        .unwrap();
+        let ResultBody::Routes { routes } = &built else {
+            panic!("routes")
+        };
+        assert_eq!(
+            routes.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["backend", "frontend"]
+        );
+        assert_eq!(
+            routes[0].sessions,
+            [session(SES_A, GEN_A), session(SES_B, GEN_B)]
+        );
+        let request = host_routes(None);
+        let ResultBody::Routes { routes } = built else {
+            unreachable!()
+        };
+        assert!(routes_answer(&request, routes).is_ok());
+        assert_eq!(
+            routes_result(vec![]),
+            Ok(ResultBody::Routes { routes: vec![] })
+        );
+        for bad in [
+            vec![route("a", vec![]), route("a", vec![])],
+            vec![route(
+                "a",
+                vec![session(SES_A, GEN_A), session(SES_A, GEN_B)],
+            )],
+            (0..=MAX_ROUTES)
+                .map(|i| route(&format!("r{i:03}"), vec![]))
+                .collect(),
+            vec![RouteInfo {
+                label: String::new(),
+                ..route("a", vec![])
+            }],
+            vec![RouteInfo {
+                revision: 0,
+                ..route("a", vec![])
+            }],
+        ] {
+            assert_eq!(routes_result(bad), Err("invalid host work result"));
+        }
+    }
+
+    /// A `routes` result answers its `host_routes` (its `re`, its host);
+    /// asked for one session, only when every route lists that session at
+    /// the process generation asked (no route is an answer too: the session
+    /// matches none). It answers no other request, and no other result
+    /// answers a `host_routes`.
+    #[test]
+    fn routes_answer_their_request_and_list_the_session_asked() {
+        let all = host_routes(None);
+        let both = vec![
+            route(
+                "backend",
+                vec![session(SES_A, GEN_A), session(SES_B, GEN_B)],
+            ),
+            route("frontend", vec![session(SES_B, GEN_B)]),
+        ];
+        assert!(routes_answer(&all, both.clone()).unwrap().answers(&all));
+        let one = host_routes(Some((SES_B, GEN_B)));
+        assert!(routes_answer(&one, both.clone()).unwrap().answers(&one));
+        assert!(routes_answer(&one, vec![]).unwrap().answers(&one));
+        let a = host_routes(Some((SES_A, GEN_A)));
+        assert!(!routes_answer(&a, both.clone()).unwrap().answers(&a));
+        assert!(
+            routes_answer(&a, vec![both[0].clone()])
+                .unwrap()
+                .answers(&a)
+        );
+        let other_gen = host_routes(Some((SES_B, GEN_A)));
+        assert!(
+            !routes_answer(&other_gen, both.clone())
+                .unwrap()
+                .answers(&other_gen)
+        );
+        // Another request's id or host: no answer.
+        let mut answer = routes_answer(&all, both.clone()).unwrap();
+        answer.re = super::super::new_id();
+        assert!(!answer.answers(&all));
+        let mut answer = routes_answer(&all, both.clone()).unwrap();
+        answer.host.host_trust_gen += 1;
+        assert!(!answer.answers(&all));
+        // A `routes` result answers no `host_profiles`, and a `profiles`
+        // result no `host_routes`.
+        let profiles = Request::Profiles {
+            v: 1,
+            id: all.id().to_owned(),
+            host: reply_host(),
+        };
+        assert!(!routes_answer(&all, both).unwrap().answers(&profiles));
+        let json = result(
+            &super::super::new_id(),
+            all.id(),
+            all.host(),
+            &super::super::new_id(),
+            "channel",
+            ResultBody::Profiles { profiles: vec![] },
+        );
+        let listed = Response::from_data(&json["data"]).unwrap();
+        assert!(listed.answers(&profiles));
+        assert!(!listed.answers(&all));
     }
 }

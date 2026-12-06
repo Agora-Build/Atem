@@ -564,7 +564,7 @@ fn flushed(rig: &mut LocalRig, handle: &str) -> (Vec<Vec<u8>>, Vec<Option<String
 
 /// Every kind of request a service sends, now: `work_enqueue`,
 /// `work_query` of `task`, a notice-only `message_publish`,
-/// `attachment_put`, `host_profiles`, `host_launch` and
+/// `attachment_put`, `host_profiles`, `host_routes`, `host_launch` and
 /// `host_launch_query`, by kind.
 fn every_request(rig: &LocalRig, task: &str) -> Vec<(&'static str, hw::Request)> {
     let host = rig.bridge.work_host();
@@ -622,6 +622,16 @@ fn every_request(rig: &LocalRig, task: &str) -> Vec<(&'static str, hw::Request)>
                 v: 1,
                 id: id(),
                 host: host.clone(),
+            },
+        ),
+        (
+            "host_routes",
+            hw::Request::HostRoutes {
+                v: 1,
+                id: id(),
+                host: host.clone(),
+                session_id: None,
+                process_gen: None,
             },
         ),
         (
@@ -732,7 +742,8 @@ fn a_revoked_senders_requests_are_refused_and_its_attachments_fenced() {
 /// the control state doesn't read, every request of a service is `busy`
 /// and stores nothing (its revocation and hold can't be checked): a
 /// notice-only `message_publish`, `attachment_put`, `host_profiles`,
-/// `host_launch` and its query too; the phone, a native, is unaffected.
+/// `host_routes`, `host_launch` and its query too; the phone, a native, is
+/// unaffected.
 #[test]
 fn a_damaged_control_state_answers_every_service_request_busy() {
     local_test(async |root| {

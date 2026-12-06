@@ -99,6 +99,12 @@ pub struct HostCore {
     /// A misbehaving host for client tests: rewrites its `host_enc_key`
     /// answer.
     pub host_enc_key_override: Option<fn(&mut atem_client::session::r9::HostEncKey)>,
+    /// A misbehaving host for client tests: rewrites the routes it answers
+    /// a `host_routes` with.
+    pub host_routes_override: Option<fn(&mut Vec<atem_client::session::host_work::RouteInfo>)>,
+    /// Tests: edits a principal's authority as admitted (its ops or scope),
+    /// as a device-list entry granting it would, before its welcome.
+    pub authority_override: Option<fn(&mut Authority)>,
     /// The host policy (§R9.8a), in memory: (relay_only, revision) and the
     /// recorded changes (request_id, principal, relay_only, expected
     /// revision, committed revision).
@@ -149,6 +155,8 @@ impl HostCore {
             welcome_json_override: None,
             control_records_override: None,
             host_enc_key_override: None,
+            host_routes_override: None,
+            authority_override: None,
             policy: (false, 0),
             policy_requests: Vec::new(),
         }
@@ -604,7 +612,7 @@ impl HostConn {
                 )
             }
         };
-        let authority = match authority {
+        let mut authority = match authority {
             Ok(a) => a,
             Err(Refusal::Membership(admission)) => {
                 let e = admission_error(&admission, re).unwrap();
@@ -616,6 +624,9 @@ impl HostConn {
                 return self.close(core, vec![f]);
             }
         };
+        if let Some(edit) = core.authority_override {
+            edit(&mut authority);
+        }
         let mut channel = match keyed.admit(&authority.key, authority.channel_deadline_ms(&now)) {
             Ok(c) => c,
             Err(refusal) => {
@@ -822,6 +833,66 @@ impl HostConn {
                         rewrite(&mut result);
                     }
                     return vec![result.to_json().to_string().into_bytes()];
+                }
+                Some("host_routes") => {
+                    // A stand-in for the real host (routes are the runtime's
+                    // `runtime.toml`): one route, `backend`, that every
+                    // session matches, listing the caller's sessions in its
+                    // scope; a session named that isn't one of them at that
+                    // process generation is `forbidden`.
+                    use atem_client::session::host_work::{
+                        self, Request, ResultBody, RouteInfo, RouteSession,
+                    };
+                    let Ok(request) = Request::decode(plain) else {
+                        return vec![error(code::INVALID_REQUEST, None)];
+                    };
+                    let Request::HostRoutes {
+                        session_id,
+                        process_gen,
+                        ..
+                    } = &request
+                    else {
+                        return vec![error(code::INVALID_REQUEST, None)];
+                    };
+                    let sessions: Vec<RouteSession> = core
+                        .sessions
+                        .iter()
+                        .filter(|s| core.in_scope(&authority, s))
+                        .map(|s| RouteSession {
+                            session_id: s.session_id.clone(),
+                            process_gen: s.process_gen.clone(),
+                        })
+                        .collect();
+                    if let (Some(session_id), Some(process_gen)) = (session_id, process_gen)
+                        && !sessions
+                            .iter()
+                            .any(|s| &s.session_id == session_id && &s.process_gen == process_gen)
+                    {
+                        return vec![error(code::FORBIDDEN, None)];
+                    }
+                    let mut routes = vec![RouteInfo {
+                        id: "backend".into(),
+                        revision: 1,
+                        profile_id: "backend".into(),
+                        label: "Backend Claude".into(),
+                        sessions,
+                    }];
+                    if let Some(rewrite) = core.host_routes_override {
+                        rewrite(&mut routes);
+                    }
+                    let a = &core.attachments[&self.id];
+                    return vec![
+                        host_work::result(
+                            &uuid(0x9006),
+                            &id,
+                            request.host(),
+                            &a.attachment_gen,
+                            &a.channel_id,
+                            ResultBody::Routes { routes },
+                        )
+                        .to_string()
+                        .into_bytes(),
+                    ];
                 }
                 Some(op @ ("host_enc_key_get" | "host_enc_key_new")) => {
                     // A stand-in for the real host: a manager gets this

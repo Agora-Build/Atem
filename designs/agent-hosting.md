@@ -84,8 +84,8 @@ profile_id = "backend-codex"
 | Profile field | Rule |
 |---|---|
 | `id` | Opaque id: 1–128 bytes of letters, digits, `.`, `_`, `:`, `-`; unique |
-| `revision` | ≥ 1; raise it when the profile's approvals or launch settings change |
-| `label` | 1–128 printable characters |
+| `revision` | 1 to 2^53 − 1 (what every client reads); raise it when the profile's approvals or launch settings change |
+| `label` | 1–128 bytes, no control character (C0, DEL or C1); the label clients show (`host_profiles`, `host_routes`) |
 | `provider` | `claude` or `codex` |
 | `cwd` | Absolute and canonical (symlinks resolved); must exist at launch |
 | `project` | The cwd's project key: its normalized Git remote (no scheme, user or `.git`), else `local:<folder>` |
@@ -95,7 +95,10 @@ profile_id = "backend-codex"
 | `env_file` | Optional absolute path to a private JSON object of names to string values |
 
 A route (`id`, `revision`, `profile_id`, `principals`) names a profile and who
-may send work to sessions that match it. At most 64 profiles and 64 routes.
+may send work to sessions that match it; its `revision` follows the profile's
+rule. At most 64 profiles and 64 routes. A route has no display label of its
+own (its `labels` are selectors that address agents in local collaboration,
+never sent to clients): clients show its profile's `label`.
 
 **Principals.** Entries are `member:<device_id>`, `service:<device_id>` or
 `browser:<grant_id>`: enrolled identities, not hostnames or logins. A profile
@@ -264,6 +267,7 @@ owner's local consent in `runtime.toml`.
 | Action | Native member | Service | Browser grant |
 |---|---|---|---|
 | List and use profiles, launch | `control` role | `launch` op, no `sessions` restriction | `launch` op, no session in the grant |
+| List routes (`host_routes`) | `control` role | `notify` op (routes listed only with `prompt` too) | `notify` op (routes listed only with `prompt` too) |
 | Enqueue and manage work | `control` role | `notify` and `prompt` ops | `notify` and `prompt` ops |
 | Host or project notices, uploads | any member | `message` op | refused |
 | Local consent | profile or route `principals` | same | same |
@@ -447,6 +451,28 @@ a route and an exact target: a live session (launched locally or remotely)
 whose process generation, directory, provider and project match the route's
 profile. The runtime renders the prompt with the task and workflow ids and each
 context snapshot (version and digest), and adds verified screenshot paths.
+
+**Which route (a task composer).** A client that composes a task for a
+session asks `host_routes` (feature `host.routes`, listed with hosting on;
+under the `notify` op; agreed with Astation, #120 comment 7370905131;
+[protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §4, "Routes
+for a task composer"), for that session (its `session_id` and
+`process_gen`) or for all. The runtime answers from the same checks
+`work_enqueue` makes: the routes whose `principals` name the caller (or the
+paired Astation by default) while it holds `notify` and `prompt`, each with
+its current revision, its profile's id and label, and the live sessions in
+the caller's scope that match the profile. It never names a route's
+principals. It lists and accepts only live sessions: a named session that is
+unknown, ended, of another process generation or out of scope is
+`forbidden` (an ended one only here: `work_enqueue` still queues a task for
+a registered session that isn't live, which waits blocked; Atem's reading,
+for Astation's confirmation). It is a read: `work_enqueue` still names the
+`route_id` and `route_revision`, so when the owner approves a new revision
+in between, the enqueue is `forbidden`, with no detail (Atem's reading, for
+Astation's confirmation: the agreed text named `route changed`, a settled
+task's detail), and on any `forbidden` from `work_enqueue` the client reads
+the routes again (one route: it selects it; several: it shows a choice),
+never re-sending the prompt by itself.
 
 **Scheduling.** The runtime checks the queue every 100 ms; no model call or
 agent polling is involved. Tasks run FIFO per session, mark tasks included. An
@@ -679,7 +705,9 @@ Delegated work adds these (on a host that opted in, section 2):
   receiving host's mailbox, is the same release opt-in
   ([delegated-host-work.md](delegated-host-work.md), Part II).
 - **Not implemented:** remote selector routing and context subscriptions.
-  Remote senders resolve recipients (host, route, session, process) themselves.
+  Remote senders resolve recipients (host, route, session, process)
+  themselves; `host_routes` (section 7) tells them the routes they may name
+  and the sessions each matches.
   Local collaboration expands selectors once and persists that resolution, and
   so, with host senders on, does a host sender's receiving host.
 - **Not implemented:** cross-instance result routing and workflow limits.
@@ -760,9 +788,10 @@ design:
 fake CLIs in temp profiles: `runtime start`/`check` and pairing, concurrent
 starts, approved exports, launch deduplication and adoption after restart,
 scoped and local consent, drafts, leases, approvals, cancel and expiry, sender
-fencing and the failures it causes, route changes, launches that wait out a
-pause, message fanout, uploads, mark tasks, replies read with `reply_query`,
-and records kept with their payloads dropped. Shared request vectors are
+fencing and the failures it causes, route changes, a task composer's
+`host_routes` read and read again after a revision change, launches that
+wait out a pause, message fanout, uploads, mark tasks, replies read with
+`reply_query`, and records kept with their payloads dropped. Shared request vectors are
 `protocol/fixtures/host-work/requests-v1.json`. Real provider APIs, OS services
 and Station delivery are not exercised.
 

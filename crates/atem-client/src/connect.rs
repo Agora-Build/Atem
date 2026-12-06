@@ -742,6 +742,7 @@ impl Attached {
                 data["op"].as_str(),
                 Some(
                     "host_profiles"
+                        | "host_routes"
                         | "host_launch"
                         | "host_launch_query"
                         | "work_enqueue"

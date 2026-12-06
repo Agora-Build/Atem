@@ -190,9 +190,7 @@ impl HostBridge {
                 .is_some_and(|p| {
                     p.revision == approved.profile_revision
                         && p.project == approved.project
-                        && p.cwd == session.cwd
-                        && p.provider == session.provider
-                        && self.projects.key_of(session.id.as_str()) == Some(p.project.as_str())
+                        && self.session_matches(session, p)
                 })
         })
     }
@@ -1343,12 +1341,10 @@ impl HostBridge {
             let Some(profile) = self.work.config.profile(&route.profile_id) else {
                 continue;
             };
-            for session in sessions.values().filter(|s| {
-                s.is_live()
-                    && s.cwd == profile.cwd
-                    && s.provider == profile.provider
-                    && self.projects.key_of(s.id.as_str()) == Some(profile.project.as_str())
-            }) {
+            for session in sessions
+                .values()
+                .filter(|s| s.is_live() && self.session_matches(s, profile))
+            {
                 let labels = self
                     .work
                     .config
@@ -1393,12 +1389,7 @@ impl HostBridge {
                 .ok_or_else(|| anyhow!("missing route profile"))?;
             let matched: Vec<_> = sessions
                 .values()
-                .filter(|s| {
-                    s.is_live()
-                        && s.cwd == profile.cwd
-                        && s.provider == profile.provider
-                        && self.projects.key_of(s.id.as_str()) == Some(profile.project.as_str())
-                })
+                .filter(|s| s.is_live() && self.session_matches(s, profile))
                 .collect();
             for session in matched
                 .iter()

@@ -23,7 +23,11 @@ the admitted welcome's features, then send session-family JSON through
 The core checks the exact host, channel, attachment and request correlation
 before emitting that event, a `reply_query`'s non-null reply only with the
 asked task's `result_id` (`UUIDv5(NAMESPACE_OID, "result:" + task_id)`,
-exported as `host_work_result_id`); a result that answers nothing fails
+exported as `host_work_result_id`), and a `host_routes` result naming one
+session only when every route it lists carries that session at the process
+generation asked (**Atem's reading, for Astation's confirmation**, as are a
+route's sessions sorted by `session_id`, each once, at most 64; host-work-v1
+§4, "Routes for a task composer"); a result that answers nothing fails
 `on_frame` with `malformed` and closes the channel, like any unbound result
 (the app reconnects and asks again with a new id). The core also refuses to
 seal a `message_publish` whose Message has a `select` recipient: no channel
@@ -39,15 +43,17 @@ exports give an app the core's checks for its own use:
 and the request correlation applied to every result, a duplicate key
 refused; not the channel binding of `attachment_gen` and `channel_id`,
 which only the connection has); the conformance suites run
-`requests-v1.json`'s `cases`, `answers` and `reply` results (each as the
-answer to the owner's `reply_query` of the selector task) through them.
-Apps still inspect errors and each result state.
+`requests-v1.json`'s `cases`, `answers`, `reply` results (each as the
+answer to the owner's `reply_query` of the selector task) and `routes`
+results (each as the answer to `host_routes`, and to `host_routes` of one
+session) through them. Apps still inspect errors and each result state.
 
 | Feature | Operations | Contract |
 |---|---|---|
 | `host.launch` | `host_profiles`, `host_launch`, `host_launch_query` | [Host work](atem-host-work-v1.md) |
 | `host.work` | `work_enqueue`, `work_query`, `work_cancel`, `work_complete` | [Host work](atem-host-work-v1.md) |
 | `host.reply` | `reply_query` (the owner's also names a host sender's selector task, its UUID v5, as below) | [Host work](atem-host-work-v1.md#reply) |
+| `host.routes` (listed with hosting on; agreed with Astation, #120 comment 7370905131) | `host_routes` (the task routes a caller may name in `work_enqueue` now, under the `notify` op: each route's `id`, current `revision`, `profile_id`, its profile's `label` (a route has no display label of its own: its `labels` are selectors, never sent) and the live sessions it matches in the caller's scope; `session_id` with `process_gen`, both or neither, for one session's routes; a read that reserves nothing) | [Host work](atem-host-work-v1.md#routes-for-a-task-composer-host_routes) |
 | `host.messages` | `message_publish`, `message_query` | [Host work](atem-host-work-v1.md#5-messages) |
 | `host.attachments` | `attachment_put` | [Host work](atem-host-work-v1.md#6-attachments-and-mark) |
 | `host.delegated` (listed by a host that opted in, `[host_senders] enabled = true`, or a debug build's runtime started with its debug-only hook; step 4) | `work_interrupt`, `work_resolve` (the owner's ops also name a host sender's selector task, its UUID v5: `work_query` under `host.work`, `reply_query` under `host.reply`, these two here; such tasks exist only on a host running host senders) | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve) |
