@@ -120,7 +120,7 @@ fn every_answers_case_correlates_as_the_vectors_say() {
     use atem_client_ffi::host_work::host_work_result_answers;
     let file = vectors();
     let cases = file["answers"].as_array().unwrap();
-    assert_eq!(cases.len(), 21);
+    assert_eq!(cases.len(), 23);
     for case in cases {
         assert_eq!(
             host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
@@ -380,7 +380,7 @@ fn every_routes_result_reads_as_the_vectors_say() {
         .iter()
         .filter(|c| c["result"]["result"]["kind"] == "routes")
         .collect();
-    assert_eq!(routes.len(), 29);
+    assert_eq!(routes.len(), 35);
     for case in &routes {
         assert_eq!(
             host_work_result_answers(all.to_string(), case["result"].to_string()),

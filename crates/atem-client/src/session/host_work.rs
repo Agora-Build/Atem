@@ -1219,6 +1219,9 @@ mod tests {
             ("host_routes_process_gen_must_be_uuid_v4", false),
             ("host_routes_names_no_route", false),
             ("host_routes_names_no_principals", false),
+            ("host_routes_process_gen_null", false),
+            ("host_routes_session_id_not_a_string", false),
+            ("host_routes_process_gen_upper_case", false),
         ] {
             assert!(
                 cases
@@ -1376,6 +1379,12 @@ mod tests {
             ("route_sessions_at_most_64", false),
             ("route_sessions_in_order", false),
             ("route_session_once_at_one_generation", false),
+            ("route_revision_string", false),
+            ("route_revision_negative", false),
+            ("route_revision_boolean", false),
+            ("route_label_c1_control", false),
+            ("route_label_delete", false),
+            ("route_label_format_character", true),
         ] {
             assert!(
                 cases
@@ -1456,6 +1465,8 @@ mod tests {
             ),
             ("routes_do_not_answer_host_profiles", false),
             ("profiles_do_not_answer_host_routes", false),
+            ("routes_with_another_re_do_not_answer", false),
+            ("routes_for_another_host_do_not_answer", false),
         ] {
             assert!(
                 cases
@@ -2929,6 +2940,21 @@ mod tests {
             }),
             ("a revision as text", |r| {
                 r["routes"][0]["revision"] = json!("1")
+            }),
+            // Floats aren't in the shared vectors (strict I-JSON, integers
+            // only; a binding suite's own JSON writer may print 1.0 as 1):
+            // here, as a reader gets them.
+            ("a revision as a float", |r| {
+                r["routes"][0]["revision"] = json!(1.0)
+            }),
+            ("a revision with a fraction", |r| {
+                r["routes"][0]["revision"] = json!(1.5)
+            }),
+            ("a negative revision", |r| {
+                r["routes"][0]["revision"] = json!(-1)
+            }),
+            ("a revision as a boolean", |r| {
+                r["routes"][0]["revision"] = json!(true)
             }),
             ("no profile_id", |r| {
                 r["routes"][0].as_object_mut().unwrap().remove("profile_id");

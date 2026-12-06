@@ -2635,7 +2635,7 @@ fun main(args: Array<String>) {
         }
         eq(hostWorkRequestValid("not json"), false)
         val answers = requests["answers"].arr()
-        eq(answers.size, 21)
+        eq(answers.size, 23)
         for (c in answers) {
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), c["answers"] as Boolean, c["name"].s())
         }
@@ -2738,7 +2738,7 @@ fun main(args: Array<String>) {
         eq(hostWorkRequestValid(Json.write(all)), true, "list_routes")
         eq(hostWorkRequestValid(Json.write(one)), true, "list_routes_of_a_session")
         val routes = requests["results"].arr().filter { it["result"]["result"]["kind"] == "routes" }
-        eq(routes.size, 29)
+        eq(routes.size, 35)
         var listed = 0
         for (c in routes) {
             val valid = c["valid"] as Boolean

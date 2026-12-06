@@ -2510,6 +2510,49 @@
           "op": "host_routes"
         }
       }
+    },
+    {
+      "name": "host_routes_process_gen_null",
+      "valid": false,
+      "raw": "{\"type\": \"session\", \"data\": {\"v\": 1, \"id\": \"11111111-1111-4111-8111-111111111111\", \"host\": {\"account_id\": \"account\", \"atem_device_id\": \"host\", \"host_trust_gen\": 1}, \"op\": \"host_routes\", \"session_id\": \"ses-aaaaaaaaaaaa\", \"process_gen\": null}}"
+    },
+    {
+      "name": "host_routes_session_id_not_a_string",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_routes",
+          "session_id": 7,
+          "process_gen": "66666666-6666-4666-8666-666666666666"
+        }
+      }
+    },
+    {
+      "name": "host_routes_process_gen_upper_case",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_routes",
+          "session_id": "ses-aaaaaaaaaaaa",
+          "process_gen": "ABCDEF01-2345-4678-89AB-CDEF01234567"
+        }
+      }
     }
   ],
   "results": [
@@ -7459,6 +7502,180 @@
           "routes": null
         }
       }
+    },
+    {
+      "name": "route_revision_string",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "routes",
+          "routes": [
+            {
+              "id": "backend",
+              "revision": "1",
+              "profile_id": "backend",
+              "label": "Backend",
+              "sessions": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "route_revision_negative",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "routes",
+          "routes": [
+            {
+              "id": "backend",
+              "revision": -1,
+              "profile_id": "backend",
+              "label": "Backend",
+              "sessions": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "route_revision_boolean",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "routes",
+          "routes": [
+            {
+              "id": "backend",
+              "revision": true,
+              "profile_id": "backend",
+              "label": "Backend",
+              "sessions": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "route_label_c1_control",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "routes",
+          "routes": [
+            {
+              "id": "backend",
+              "revision": 1,
+              "profile_id": "backend",
+              "label": "Back\u0085end",
+              "sessions": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "route_label_delete",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "routes",
+          "routes": [
+            {
+              "id": "backend",
+              "revision": 1,
+              "profile_id": "backend",
+              "label": "Back\u007fend",
+              "sessions": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "route_label_format_character",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "routes",
+          "routes": [
+            {
+              "id": "backend",
+              "revision": 1,
+              "profile_id": "backend",
+              "label": "Back\u200bend",
+              "sessions": []
+            }
+          ]
+        }
+      }
     }
   ],
   "result_ids": [
@@ -8430,6 +8647,122 @@
         "result": {
           "kind": "profiles",
           "profiles": []
+        }
+      }
+    },
+    {
+      "name": "routes_with_another_re_do_not_answer",
+      "answers": false,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_routes"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "99999999-9999-4999-8999-999999999999",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "routes",
+          "routes": [
+            {
+              "id": "backend",
+              "revision": 1,
+              "profile_id": "backend",
+              "label": "Backend Claude",
+              "sessions": [
+                {
+                  "session_id": "ses-aaaaaaaaaaaa",
+                  "process_gen": "66666666-6666-4666-8666-666666666666"
+                },
+                {
+                  "session_id": "ses-bbbbbbbbbbbb",
+                  "process_gen": "77777777-7777-4777-8777-777777777777"
+                }
+              ]
+            },
+            {
+              "id": "frontend",
+              "revision": 1,
+              "profile_id": "backend",
+              "label": "Backend Claude",
+              "sessions": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "routes_for_another_host_do_not_answer",
+      "answers": false,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_routes"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host-b",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "routes",
+          "routes": [
+            {
+              "id": "backend",
+              "revision": 1,
+              "profile_id": "backend",
+              "label": "Backend Claude",
+              "sessions": [
+                {
+                  "session_id": "ses-aaaaaaaaaaaa",
+                  "process_gen": "66666666-6666-4666-8666-666666666666"
+                },
+                {
+                  "session_id": "ses-bbbbbbbbbbbb",
+                  "process_gen": "77777777-7777-4777-8777-777777777777"
+                }
+              ]
+            },
+            {
+              "id": "frontend",
+              "revision": 1,
+              "profile_id": "backend",
+              "label": "Backend Claude",
+              "sessions": []
+            }
+          ]
         }
       }
     }

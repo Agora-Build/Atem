@@ -2230,7 +2230,7 @@ check("host work: request vectors and result correlation (§11.2, §11.5)", () =
     if (!requests.cases.some((c) => c.name === name && c.valid)) throw new Error(`${name} missing`);
   }
   eq(m.hostWorkRequestValid("not json"), false);
-  eq(requests.answers.length, 21);
+  eq(requests.answers.length, 23);
   for (const c of requests.answers) eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), c.answers, c.name);
   // Read as strictly as the connection reads a record: a duplicate key
   // (here a wrong `re` before the right one) is no result.
@@ -2331,7 +2331,7 @@ check("host work: routes results read as the core reads them (host_routes)", () 
   eq(m.hostWorkRequestValid(str(all)), true, "list_routes");
   eq(m.hostWorkRequestValid(str(one)), true, "list_routes_of_a_session");
   const routes = requests.results.filter((c) => c.result.result.kind === "routes");
-  eq(routes.length, 29);
+  eq(routes.length, 35);
   let listed = 0;
   for (const c of routes) {
     eq(m.hostWorkResultAnswers(str(all), str(c.result)), c.valid, c.name);

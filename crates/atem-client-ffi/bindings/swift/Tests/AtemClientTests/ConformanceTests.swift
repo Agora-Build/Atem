@@ -3146,7 +3146,7 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(hostWorkRequestValid(messageJson: "not json"), false)
             let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 21)
+            try eq(answers.count, 23)
             for c in answers {
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
             }
@@ -3276,7 +3276,7 @@ final class ConformanceTests: XCTestCase {
             try eq(hostWorkRequestValid(messageJson: js(one)), true, "list_routes_of_a_session")
             let asked = o(one["data"])
             let routes = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "routes" }
-            try eq(routes.count, 29)
+            try eq(routes.count, 35)
             var listed = 0
             for c in routes {
                 let valid = c["valid"] as! Bool
