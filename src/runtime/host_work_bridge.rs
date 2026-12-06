@@ -1185,9 +1185,10 @@ impl HostBridge {
                 })
             })
             .collect();
-        // `runtime.toml` holds what a reader takes (ids, labels, at most
-        // 64 routes) and the registry at most 16 live sessions; a result a
-        // reader would refuse is never sent.
+        // `runtime.toml` holds only what a reader takes (`Config::validate`:
+        // ids, revisions up to 2^53 − 1, labels by the readers' own rule, at
+        // most 64 routes) and the registry at most 16 live sessions; a
+        // result a reader would refuse is never sent.
         hw::routes_result(routes).map_err(|_| "busy".into())
     }
 

@@ -84,8 +84,8 @@ profile_id = "backend-codex"
 | Profile field | Rule |
 |---|---|
 | `id` | Opaque id: 1–128 bytes of letters, digits, `.`, `_`, `:`, `-`; unique |
-| `revision` | ≥ 1; raise it when the profile's approvals or launch settings change |
-| `label` | 1–128 printable characters |
+| `revision` | 1 to 2^53 − 1 (what every client reads); raise it when the profile's approvals or launch settings change |
+| `label` | 1–128 bytes, no control character (C0, DEL or C1); the label clients show (`host_profiles`, `host_routes`) |
 | `provider` | `claude` or `codex` |
 | `cwd` | Absolute and canonical (symlinks resolved); must exist at launch |
 | `project` | The cwd's project key: its normalized Git remote (no scheme, user or `.git`), else `local:<folder>` |
@@ -95,7 +95,10 @@ profile_id = "backend-codex"
 | `env_file` | Optional absolute path to a private JSON object of names to string values |
 
 A route (`id`, `revision`, `profile_id`, `principals`) names a profile and who
-may send work to sessions that match it. At most 64 profiles and 64 routes.
+may send work to sessions that match it; its `revision` follows the profile's
+rule. At most 64 profiles and 64 routes. A route has no display label of its
+own (its `labels` address agents, section 2's collaboration): clients show
+its profile's `label`.
 
 **Principals.** Entries are `member:<device_id>`, `service:<device_id>` or
 `browser:<grant_id>`: enrolled identities, not hostnames or logins. A profile

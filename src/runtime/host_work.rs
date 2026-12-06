@@ -270,6 +270,15 @@ fn paired_member(dir: &Path) -> Option<String> {
         .map(|r| format!("member:{}", r.astation_id))
 }
 
+/// A profile's or route's revision a client can name: from 1 to 2^53 − 1,
+/// the largest integer every reader takes (host-work-v1 §1); `host_profiles`,
+/// `host_routes`, `host_launch` and `work_enqueue` carry it.
+fn revision_ok(revision: u64) -> bool {
+    (1..=atem_client::canonical::MAX_SAFE_INTEGER).contains(&revision)
+}
+
+const REVISION_RULE: &str = "revision must be 1 to 9007199254740991 (2^53 - 1)";
+
 /// The parser's own reason and line; never the file's text.
 fn schema_error(text: &str, error: &toml::de::Error) -> anyhow::Error {
     match error.span() {
@@ -360,12 +369,9 @@ impl Config {
                 Some("id must be 1-64 letters, digits, `.`, `_`, `:` or `-`".to_string())
             } else if !profiles.insert(p.id.clone()) {
                 Some("id is used by another profile".into())
-            } else if p.revision == 0 {
-                Some("revision must be at least 1".into())
-            } else if p.label.is_empty()
-                || p.label.len() > 128
-                || p.label.chars().any(char::is_control)
-            {
+            } else if !revision_ok(p.revision) {
+                Some(REVISION_RULE.into())
+            } else if !atem_client::session::host_work::is_label(&p.label) {
                 Some("label must be 1-128 printable characters".into())
             } else if !matches!(p.provider.as_str(), "claude" | "codex") {
                 Some("provider must be `claude` or `codex`".into())
@@ -404,8 +410,8 @@ impl Config {
                 Some("id must be 1-64 letters, digits, `.`, `_`, `:` or `-`".to_string())
             } else if !routes.insert(&r.id) {
                 Some("id is used by another route".into())
-            } else if r.revision == 0 {
-                Some("revision must be at least 1".into())
+            } else if !revision_ok(r.revision) {
+                Some(REVISION_RULE.into())
             } else if !profiles.contains(&r.profile_id) {
                 Some(format!("profile_id `{}` names no profile", r.profile_id))
             } else if r.launch == RouteLaunch::OnMessage
@@ -5917,6 +5923,74 @@ profile_id = "backend-codex"
         );
         let error = load_error(dir.path());
         assert_eq!(error, "route `backend`: profile_id `nope` names no profile");
+    }
+
+    /// A profile's and a route's revision is one every reader takes, 1 to
+    /// 2^53 − 1 (a `host_profiles` or `host_routes` result, a
+    /// `host_launch` or `work_enqueue` naming it): a file with a bigger one
+    /// (TOML holds up to 2^63 − 1) doesn't load, naming the profile or
+    /// route and the rule; 2^53 − 1 itself loads. A profile's label is the
+    /// readers' rule (`host_work::is_label`): a control character, C1 and
+    /// DEL included, is refused, a format character (U+200B) isn't.
+    #[test]
+    fn revisions_and_labels_are_what_every_reader_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::pairing::tests::write_bound(dir.path(), "astation-X1", 2, "binding-1", ("s", "t"));
+        let profile = "revision = 1\nlabel";
+        let route = "[[routes]]\nid = \"backend\"\nrevision = 1";
+        assert!(PROFILE.contains(profile) && PROFILE.contains(route));
+        let profile_revision = |n: u64| PROFILE.replace(profile, &format!("revision = {n}\nlabel"));
+        let route_revision = |n: u64| {
+            PROFILE.replace(
+                route,
+                &format!("[[routes]]\nid = \"backend\"\nrevision = {n}"),
+            )
+        };
+        let max = atem_client::canonical::MAX_SAFE_INTEGER;
+        for n in [0, max + 1, i64::MAX as u64] {
+            write_config(dir.path(), &profile_revision(n));
+            assert_eq!(
+                load_error(dir.path()),
+                format!("profile `backend-codex`: {REVISION_RULE}"),
+                "{n}"
+            );
+            write_config(dir.path(), &route_revision(n));
+            assert_eq!(
+                load_error(dir.path()),
+                format!("route `backend`: {REVISION_RULE}"),
+                "{n}"
+            );
+        }
+        write_config(dir.path(), &profile_revision(max));
+        assert_eq!(Config::load(dir.path()).unwrap().profiles[0].revision, max);
+        write_config(dir.path(), &route_revision(max));
+        assert_eq!(Config::load(dir.path()).unwrap().routes[0].revision, max);
+        for (label, ok) in [
+            ("Back\\u0085end", false),
+            ("Back\\u007fend", false),
+            ("Back\\tend", false),
+            ("Back\\u200bend", true),
+        ] {
+            write_config(
+                dir.path(),
+                &PROFILE.replace("\"Backend Codex\"", &format!("\"{label}\"")),
+            );
+            match Config::load(dir.path()) {
+                Ok(config) => {
+                    assert!(ok, "{label}");
+                    assert!(atem_client::session::host_work::is_label(
+                        &config.profiles[0].label
+                    ));
+                }
+                Err(error) => {
+                    assert!(!ok, "{label}");
+                    assert_eq!(
+                        error.to_string(),
+                        "profile `backend-codex`: label must be 1-128 printable characters"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

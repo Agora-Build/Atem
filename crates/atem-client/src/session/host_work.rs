@@ -625,8 +625,11 @@ pub struct ProfileInfo {
 }
 
 /// A label shown to people, as `runtime.toml` approves a profile's: 1-128
-/// bytes, no control character.
-fn is_label(label: &str) -> bool {
+/// bytes, no control character (Cc; a format character such as U+200B is
+/// no control character). The one rule for a `profiles` or `routes`
+/// result's `label` and for the host's `runtime.toml`, so what a host
+/// approves is what a reader takes.
+pub fn is_label(label: &str) -> bool {
     !label.is_empty() && label.len() <= 128 && !label.chars().any(char::is_control)
 }
 
