@@ -4908,6 +4908,36 @@ mod host_routes {
             "invalid_request"
         );
         assert!(rig.engine.take_host_work().is_empty());
+        // `host_routes`' workspace form: `true` queued, `false` no request.
+        assert!(
+            ask(
+                &mut rig,
+                "ch-phone",
+                "host_routes",
+                json!({"include_workspace": true})
+            )
+            .is_empty()
+        );
+        assert!(matches!(
+            rig.engine.take_host_work()[..],
+            [HostWorkRequest {
+                request: Request::HostRoutes {
+                    include_workspace: Some(true),
+                    ..
+                },
+                ..
+            }]
+        ));
+        assert_eq!(
+            refused(&ask(
+                &mut rig,
+                "ch-phone",
+                "host_routes",
+                json!({"include_workspace": false})
+            ))
+            .0,
+            "invalid_request"
+        );
     }
 
     #[test]

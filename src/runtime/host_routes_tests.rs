@@ -105,12 +105,40 @@ fn host_routes(
     a: &Authority,
     named: Option<(&str, &str)>,
 ) -> Result<Vec<hw::RouteInfo>, HostWorkError> {
+    match ask_routes(rig, a, named, false)? {
+        ResultBody::Routes { routes } => Ok(routes),
+        other => panic!("a routes result: {other:?}"),
+    }
+}
+
+/// [`host_routes`] in its workspace form (`include_workspace: true`).
+fn workspace_routes(
+    rig: &mut LocalRig,
+    a: &Authority,
+    named: Option<(&str, &str)>,
+) -> Result<Vec<hw::WorkspaceRouteInfo>, HostWorkError> {
+    match ask_routes(rig, a, named, true)? {
+        ResultBody::WorkspaceRoutes { routes } => Ok(routes),
+        other => panic!("a workspace_routes result: {other:?}"),
+    }
+}
+
+/// `a`'s `host_routes`, with `include_workspace: true` when
+/// `with_workspace`: its result, checked as a reader takes it (it answers
+/// the request, and names no principal).
+fn ask_routes(
+    rig: &mut LocalRig,
+    a: &Authority,
+    named: Option<(&str, &str)>,
+    with_workspace: bool,
+) -> Result<ResultBody, HostWorkError> {
     let req = hw::Request::HostRoutes {
         v: 1,
         id: uuid::Uuid::new_v4().to_string(),
         host: rig.bridge.work_host(),
         session_id: named.map(|(s, _)| s.to_string()),
         process_gen: named.map(|(_, g)| g.to_string()),
+        include_workspace: with_workspace.then_some(true),
     };
     let body = rig.bridge.work_request_as(
         "att-routes",
@@ -136,10 +164,7 @@ fn host_routes(
     }
     let read = hw::Response::from_data(&wire["data"]).unwrap();
     assert!(read.answers(&req), "{text}");
-    match body {
-        ResultBody::Routes { routes } => Ok(routes),
-        other => panic!("a routes result: {other:?}"),
-    }
+    Ok(body)
 }
 
 /// Each route listed, with the ids of the sessions it lists.
@@ -574,5 +599,116 @@ fn a_routes_result_a_reader_would_refuse_is_busy_and_said_once() {
             logged,
             ["host_routes: route `huge`: its revision is not one a reader takes"]
         );
+    });
+}
+
+/// The workspace form (Astation's choice, #120 comment 7476817767): a
+/// `host_routes` with `include_workspace: true` lists the routes the
+/// ordinary form would, each session with its `workspace_id` (the
+/// session's own, the same under every route that lists it), named or
+/// not, for every caller as its scope allows; the ordinary reply keeps
+/// #231's bytes while `host.workspaces` is on. A session that runs in no
+/// workspace (a worker adopted from a build before workspaces) is in no
+/// route of either form: named, it gets no route at all.
+#[test]
+fn host_routes_workspace_form_names_each_sessions_workspace() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let c = callers(&rig);
+        let sid = rig.sid.to_string();
+        let pg = rig.sessions[&rig.sid].process_gen.clone();
+        let workspace = rig.sessions[&rig.sid].workspace_id.clone().unwrap();
+        rig.bridge.work.config.routes.extend([
+            route("rm", 1, "p", &["member:dev-phone"]),
+            route("rn", 2, "p", &["member:dev-phone", "service:svc-in"]),
+            Route {
+                paths: vec!["elsewhere".into()],
+                ..route("rq", 1, "p", &["member:dev-phone"])
+            },
+        ]);
+        rig.bridge.work.config.validate().unwrap();
+        // The ordinary reply, byte for byte (the welcome lists
+        // `host.workspaces` with hosting on: host_work_binary).
+        let ordinary = ask_routes(&mut rig, &c.phone, None, false).unwrap();
+        let session = format!(r#"{{"session_id":"{sid}","process_gen":"{pg}"}}"#);
+        assert_eq!(
+            serde_json::to_string(&ordinary).unwrap(),
+            format!(
+                r#"{{"kind":"routes","routes":[{{"id":"rm","revision":1,"profile_id":"p","label":"p","sessions":[{session}]}},{{"id":"rn","revision":2,"profile_id":"p","label":"p","sessions":[{session}]}},{{"id":"rq","revision":1,"profile_id":"p","label":"p","sessions":[]}}]}}"#
+            )
+        );
+        // The workspace form: the same routes, each session's workspace.
+        let placed = |routes: &[hw::WorkspaceRouteInfo]| -> Vec<(String, Vec<(String, String)>)> {
+            routes
+                .iter()
+                .map(|r| {
+                    (
+                        r.id.clone(),
+                        r.sessions
+                            .iter()
+                            .map(|s| (s.session_id.clone(), s.workspace_id.clone()))
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+        let ours = vec![(sid.clone(), workspace.clone())];
+        let all = workspace_routes(&mut rig, &c.phone, None).unwrap();
+        assert_eq!(
+            placed(&all),
+            [
+                ("rm".to_string(), ours.clone()),
+                ("rn".to_string(), ours.clone()),
+                ("rq".to_string(), vec![]),
+            ]
+        );
+        assert!(all[0].sessions.iter().all(|s| s.process_gen == pg));
+        assert_eq!(
+            (
+                all[1].revision,
+                all[1].profile_id.as_str(),
+                all[1].label.as_str()
+            ),
+            (2, "p", "p")
+        );
+        let named = Some((sid.as_str(), pg.as_str()));
+        assert_eq!(
+            placed(&workspace_routes(&mut rig, &c.phone, named).unwrap()),
+            [
+                ("rm".to_string(), ours.clone()),
+                ("rn".to_string(), ours.clone())
+            ]
+        );
+        assert_eq!(
+            placed(&workspace_routes(&mut rig, &c.svc_in, None).unwrap()),
+            [("rn".to_string(), ours.clone())]
+        );
+        assert_eq!(workspace_routes(&mut rig, &c.svc_out, None), Ok(vec![]));
+        assert_eq!(
+            workspace_routes(&mut rig, &c.svc_out, named),
+            Err("forbidden".into())
+        );
+        // A session with no workspace: in no route of either form.
+        rig.sessions.get_mut(&rig.sid).unwrap().workspace_id = None;
+        let empty = |routes: &[hw::WorkspaceRouteInfo]| {
+            routes
+                .iter()
+                .map(|r| (r.id.clone(), r.sessions.len()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            empty(&workspace_routes(&mut rig, &c.phone, None).unwrap()),
+            [
+                ("rm".to_string(), 0),
+                ("rn".to_string(), 0),
+                ("rq".to_string(), 0)
+            ]
+        );
+        assert_eq!(
+            listed(&host_routes(&mut rig, &c.phone, None).unwrap()),
+            [("rm", vec![]), ("rn", vec![]), ("rq", vec![])]
+        );
+        assert_eq!(workspace_routes(&mut rig, &c.phone, named), Ok(vec![]));
+        assert_eq!(host_routes(&mut rig, &c.phone, named), Ok(vec![]));
     });
 }

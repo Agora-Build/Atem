@@ -3689,8 +3689,10 @@ fn read_answer(detail: &str, mut ask: impl FnMut() -> Value) -> Value {
 /// `busy` first), launches its profile in a subdirectory with `{root,
 /// path}`, finds that workspace with its session in `workspace_list` (each
 /// directory's project read off the pass too) and marked in a browse
-/// again, and `host_routes` still lists the route with the session; a
-/// native with `view` only is `forbidden`.
+/// again, and `host_routes` still lists the route with the session (the
+/// ordinary reply as before; with `include_workspace: true`, the
+/// `workspace_routes` form naming the session's workspace); a native with
+/// `view` only is `forbidden`.
 #[test]
 fn a_native_browses_launches_into_a_workspace_and_finds_its_session() {
     let rig = Rig::new("claude");
@@ -3785,20 +3787,39 @@ fn a_native_browses_launches_into_a_workspace_and_finds_its_session() {
         home(&again),
         json!({"name":"home","git":false,"workspace_id":workspace["id"],"in_use":true})
     );
-    // `host_routes` still lists the route with the session.
+    // `host_routes` still lists the route with the session, the ordinary
+    // reply exactly as before; asked for the workspace form (the welcome
+    // lists both features), each session names its workspace.
+    let session = json!({"session_id":launch["session_id"],"process_gen":launch["process_gen"]});
     let deadline = Instant::now() + WAIT;
     loop {
         let read = host_routes(&mut owner, &mut r, None);
-        let sessions = &read["result"]["routes"][0]["sessions"];
-        if sessions
-            == &json!([{"session_id":launch["session_id"],"process_gen":launch["process_gen"]}])
-        {
-            assert_eq!(read["result"]["routes"][0]["id"], "backend");
+        if read["result"]["routes"][0]["sessions"] == json!([session]) {
+            assert_eq!(
+                read["result"],
+                json!({"kind":"routes","routes":[{"id":"backend","revision":1,
+                    "profile_id":"backend","label":"Backend","sessions":[session]}]})
+            );
             break;
         }
         assert!(Instant::now() < deadline, "never routed: {read}");
         std::thread::sleep(Duration::from_millis(100));
     }
+    let mut placed = session.clone();
+    placed["workspace_id"] = workspace["id"].clone();
+    let expected = json!({"kind":"workspace_routes","routes":[{"id":"backend","revision":1,
+        "profile_id":"backend","label":"Backend","sessions":[placed]}]});
+    let opted = owner.request(
+        &mut r,
+        json!({"op":"host_routes","host":host(),"include_workspace":true}),
+    );
+    assert_eq!(opted["result"], expected, "{opted}");
+    let named = owner.request(
+        &mut r,
+        json!({"op":"host_routes","host":host(),"include_workspace":true,
+            "session_id":launch["session_id"],"process_gen":launch["process_gen"]}),
+    );
+    assert_eq!(named["result"], expected, "{named}");
     // `view` alone is no `launch`.
     let mut viewer = Dev::new(&mut r, &rig.log, "messenger", false);
     let refused = viewer.request(&mut r, json!({"op":"workspace_list","host":host()}));

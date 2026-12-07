@@ -542,7 +542,9 @@ for a task composer"), for that session (its `session_id` and
 `work_enqueue` makes: the routes whose `principals` name the caller (or the
 paired Astation by default) while it holds `notify` and `prompt`, each with
 its current revision, its profile's id and label, and the live sessions in
-the caller's scope that match the profile. It never names a route's
+the caller's scope that match the profile; asked with `include_workspace:
+true` (a host listing `host.workspaces` too), the `workspace_routes` form
+names each session's workspace. It never names a route's
 principals. It lists and accepts only live sessions: a named session that is
 unknown, ended, of another process generation or out of scope is
 `forbidden` (an ended one only here: `work_enqueue` still queues a task for

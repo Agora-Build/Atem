@@ -358,6 +358,9 @@ pub(super) struct State {
     /// then at powers of two).
     ack_failures: u64,
     ack_unbuilt: u64,
+    /// The sessions `host_routes`' workspace form left out for running in
+    /// no workspace, each logged once (`session_unplaced`).
+    unplaced_logged: HashSet<String>,
     /// Why a result a reader would refuse wasn't sent (`host_routes`,
     /// `workspace_list` or `workspace_browse` answered `busy`), by op and
     /// reason, and when runtime.log last said so (`answer_unsent`).
@@ -474,6 +477,7 @@ impl State {
             mail_crash_probe: Vec::new(),
             ack_failures: 0,
             ack_unbuilt: 0,
+            unplaced_logged: HashSet::new(),
             routes_unlisted: HashMap::new(),
             kept: None,
             alert_tally: Default::default(),
@@ -1253,10 +1257,20 @@ impl HostBridge {
     /// reserves, grants and stores nothing (it keeps only when runtime.log
     /// last said why a result was refused), and never names a route's
     /// `principals`.
+    ///
+    /// `with_workspace` (`include_workspace: true`, Astation's choice,
+    /// #120 comment 7476817767): the same routes as a `workspace_routes`
+    /// result, each with only those of its sessions that run in a
+    /// workspace, each with its `workspace_id` (the session's own, one per
+    /// session: `BrokerSession::workspace_id`). A session with none (a
+    /// worker adopted from a build before workspaces) is left out, one
+    /// runtime.log line per session; a named one leaves `"routes": []`.
+    /// Without it, the ordinary `routes` result, byte for byte as before.
     fn host_routes(
         &mut self,
         a: &Sender,
         named: Option<(&str, &str)>,
+        with_workspace: bool,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Result<ResultBody, HostWorkError> {
         let host_id = self.host.context().atem_device_id.clone();
@@ -1307,6 +1321,44 @@ impl HostBridge {
                 shown.then_some((route, profile, matched))
             })
             .collect();
+        if with_workspace {
+            let mut unplaced = Vec::new();
+            let mut routes: Vec<hw::WorkspaceRouteInfo> = listed
+                .into_iter()
+                .map(|(route, profile, matched)| hw::WorkspaceRouteInfo {
+                    id: route.id.clone(),
+                    revision: route.revision,
+                    profile_id: profile.id.clone(),
+                    label: profile.label.clone(),
+                    sessions: matched
+                        .into_iter()
+                        .filter_map(|s| match &s.workspace_id {
+                            Some(workspace_id) => Some(hw::WorkspaceRouteSession {
+                                session_id: s.id.to_string(),
+                                process_gen: s.process_gen.clone(),
+                                workspace_id: workspace_id.clone(),
+                            }),
+                            None => {
+                                unplaced.push(s.id.to_string());
+                                None
+                            }
+                        })
+                        .collect(),
+                })
+                .collect();
+            // Never a route without the session named: none at all then.
+            if named.is_some() {
+                routes.retain(|route| !route.sessions.is_empty());
+            }
+            for sid in unplaced {
+                self.session_unplaced(&sid);
+            }
+            let reason = workspace_routes_unlisted_reason(&routes);
+            return hw::workspace_routes_result(routes).map_err(|_| {
+                self.answer_unsent("host_routes", reason);
+                "busy".into()
+            });
+        }
         let routes: Vec<hw::RouteInfo> = listed
             .into_iter()
             .map(|(route, profile, matched)| hw::RouteInfo {
@@ -1340,6 +1392,21 @@ impl HostBridge {
     /// most 32 reasons at a time (no route's principals, no session's).
     fn routes_unlisted(&mut self, routes: &[hw::RouteInfo]) {
         self.answer_unsent("host_routes", routes_unlisted_reason(routes));
+    }
+
+    /// A session `host_routes`' workspace form left out for running in no
+    /// workspace (a worker adopted from a build before workspaces): one
+    /// runtime.log line per session, at most [`MAX_UNPLACED_LOGGED`]
+    /// remembered.
+    fn session_unplaced(&mut self, sid: &str) {
+        let logged = &mut self.work.unplaced_logged;
+        if logged.contains(sid) || logged.len() >= MAX_UNPLACED_LOGGED {
+            return;
+        }
+        eprintln!(
+            "atem runtime: host_routes: session {sid} runs in no workspace (a worker from a build before workspaces); left out of workspace_routes until it is launched again"
+        );
+        logged.insert(sid.to_string());
     }
 
     /// The delegated clock (host-work-v1 §11.6), when there is one: once a
@@ -1986,10 +2053,12 @@ impl HostBridge {
             Request::HostRoutes {
                 session_id,
                 process_gen,
+                include_workspace,
                 ..
             } => self.host_routes(
                 &a,
                 session_id.as_deref().zip(process_gen.as_deref()),
+                *include_workspace == Some(true),
                 cx.sessions,
             ),
             Request::Launch {
@@ -3376,6 +3445,10 @@ fn keep_project(projects: &mut ProjectScopes, kept: &mut KeptProjects, project: 
     kept.keep(projects, project);
 }
 
+/// The most sessions `host_routes`' workspace form remembers it logged
+/// (`session_unplaced`).
+const MAX_UNPLACED_LOGGED: usize = 256;
+
 /// The most projects kept hashed for work ([`KeptProjects`]).
 const MAX_KEPT_PROJECTS: usize = 1024;
 /// The most projects hashed for launches not (yet) accepted.
@@ -3512,6 +3585,38 @@ fn projects_scoped(a: &Sender) -> bool {
     a.remote()
         .and_then(|a| a.scope.as_ref())
         .is_some_and(|scope| scope.projects.is_some())
+}
+
+/// [`routes_unlisted_reason`] for a `workspace_routes` result: the
+/// ordinary routes' reason, else a session's workspace id.
+fn workspace_routes_unlisted_reason(routes: &[hw::WorkspaceRouteInfo]) -> String {
+    let ordinary: Vec<hw::RouteInfo> = routes
+        .iter()
+        .map(|route| hw::RouteInfo {
+            id: route.id.clone(),
+            revision: route.revision,
+            profile_id: route.profile_id.clone(),
+            label: route.label.clone(),
+            sessions: route
+                .sessions
+                .iter()
+                .map(|s| hw::RouteSession {
+                    session_id: s.session_id.clone(),
+                    process_gen: s.process_gen.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    if hw::routes_result(ordinary.clone()).is_err() {
+        return routes_unlisted_reason(&ordinary);
+    }
+    match routes.iter().find(|route| !route.valid()) {
+        Some(route) => format!(
+            "route `{}`: a session's workspace id is not one a reader takes",
+            route.id
+        ),
+        None => "a session listed in two workspaces".into(),
+    }
 }
 
 /// Why a `routes` result built from `routes` (as `host_routes` found them,

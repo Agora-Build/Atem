@@ -349,8 +349,10 @@ the launch fails with the reason (a clone error, a ref the patterns refuse, a
 limit), and the half-made workspace is removed.
 
 `host_profiles` and `work_enqueue` are unchanged. `host_routes` gains each
-session's `workspace_id` in an opt-in form; §8 covers how that reaches the
-strict readers.
+session's `workspace_id` as an opt-in: a request with `include_workspace:
+true` gets `{kind: "workspace_routes"}`, under the existing features
+(`host.routes` and `host.workspaces`; Astation, #120 comment 7476817767).
+The ordinary reply is unchanged (§8).
 
 ## 5. Launching
 
@@ -383,7 +385,10 @@ A route stays what the owner writes: consent (`principals`) and addressing
   them. The directory no longer has to match exactly.
 - **`work_enqueue`** keeps `route_id` and `route_revision`, so a sender's
   consent stays explicit and pinned.
-- **`host_routes`** lists each matching session with its workspace.
+- **`host_routes`** lists each matching session with its workspace when
+  asked with `include_workspace: true` (`workspace_routes`, under the
+  existing features; Astation, #120 comment 7476817767). The ordinary reply
+  is unchanged.
 - **Launch on message** (`launch = "on_message"`) needs a workspace. The send
   names it with `--workspace ws-…` or `--path <root>/<path>`, or asks for a
   new one with `--create [--repo … --ref …]`.
@@ -416,8 +421,9 @@ A route stays what the owner writes: consent (`principals`) and addressing
 - **`host_routes` and the strict reader.** The SDK's strict reader refuses
   an unknown field, so `workspace_id` ships as the opt-in form
   `include_workspace: true`, answered `{kind: "workspace_routes"}` with each
-  session's `workspace_id` (agreed with Astation, #120 comment 7476817767).
-  The ordinary reply is unchanged.
+  session's `workspace_id`, under the existing features (`host.routes` and
+  `host.workspaces`; Astation, #120 comment 7476817767). The ordinary reply
+  is unchanged.
 
 ### Stages
 

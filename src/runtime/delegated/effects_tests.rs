@@ -632,6 +632,7 @@ fn every_request(rig: &LocalRig, task: &str) -> Vec<(&'static str, hw::Request)>
                 host: host.clone(),
                 session_id: None,
                 process_gen: None,
+                include_workspace: None,
             },
         ),
         (
