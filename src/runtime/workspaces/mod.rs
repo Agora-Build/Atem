@@ -32,10 +32,10 @@
 //!   `<state>/repos` of this runtime's profile. A worktree of another
 //!   store (another profile's, or this one moved) counts as a clone of a
 //!   repo no one can name (its configuration stays out), not as Atem's.
-//! - A created workspace moved within its root keeps its record only if a
-//!   launch (or a lookup by its content) reaches it at its new place before
-//!   a [`WorkspaceStore::validated`] of its record, which finds its old
-//!   path empty and retires the record.
+//! - A created workspace moved keeping its identity (same filesystem)
+//!   keeps its record only if a launch (or a lookup by its content)
+//!   reaches it at its new place before a [`WorkspaceStore::validated`] of
+//!   its record, which finds its old path empty and retires the record.
 //! - A mount point under a root that is unmounted reads as a directory
 //!   gone under the root (not found, or another directory there), so the
 //!   records under it are retired; nothing on disk is removed because a

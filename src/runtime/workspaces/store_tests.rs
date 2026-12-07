@@ -1145,7 +1145,8 @@ fn content_moves_a_record_only_onto_its_own_directory() {
 
 /// A created record never moves onto a root itself (deleting the
 /// workspace would take the root): its own directory configured as a
-/// root, the lookup waits.
+/// root (its old root no longer is), the record is retired and the root
+/// recorded as any other directory.
 #[test]
 fn a_created_record_never_moves_onto_a_root() {
     let disk = Disk::new(&["a/ws"]);
@@ -1153,14 +1154,33 @@ fn a_created_record_never_moves_onto_a_root() {
     let new_root = disk.path("a/ws").to_str().unwrap().to_string();
     let roots = Roots::checked(std::slice::from_ref(&new_root), None, checker(&[])).unwrap();
     let at = roots.existing(&rp(&new_root, "")).unwrap();
-    assert!(matches!(
-        disk.store().record_existing(&roots, &at, "local:ws", 2),
-        Err(StoreError::Busy)
-    ));
-    assert_eq!(disk.store().by_id(&ws.id).unwrap(), Some(ws));
+    let row = disk
+        .store()
+        .record_existing(&roots, &at, "local:ws", 2)
+        .unwrap();
+    assert_ne!(row.id, ws.id);
+    assert_eq!(
+        (row.kind, row.root.as_str(), row.path.as_str()),
+        (WorkspaceKind::Existing, new_root.as_str(), "")
+    );
+    let ws = disk.store().by_id(&ws.id).unwrap().unwrap();
+    assert_eq!(
+        (ws.state, ws.reason.as_deref()),
+        (WorkspaceState::Deleted, Some(DIRECTORY_GONE))
+    );
+    // Launchable under it from now on.
+    disk.fx.dir("r/a/ws/sub");
+    let at = roots.existing(&rp(&new_root, "sub")).unwrap();
+    let sub = disk
+        .store()
+        .record_existing(&roots, &at, "local:sub", 3)
+        .unwrap();
+    assert_eq!(sub.kind, WorkspaceKind::Existing);
 }
 
-/// Nor onto a directory holding another live created record.
+/// Nor onto a directory holding another live created record: the record
+/// whose own path is gone is retired, and its directory is recorded as an
+/// existing workspace.
 #[test]
 fn a_created_record_never_moves_onto_a_directory_holding_another() {
     let disk = Disk::new(&["moved/b"]);
@@ -1177,8 +1197,18 @@ fn a_created_record_never_moves_onto_a_directory_holding_another() {
             .unwrap(),
         None
     );
-    assert_eq!(disk.store().by_id(&a.id).unwrap().unwrap().path, "p");
-    assert_eq!(disk.store().by_id(&b.id).unwrap(), Some(b));
+    let now = disk.store().by_id(&a.id).unwrap().unwrap();
+    assert_eq!(
+        (now.state, now.path.as_str()),
+        (WorkspaceState::Deleted, "p")
+    );
+    let moved = disk.record("moved");
+    assert_eq!(
+        (moved.kind, moved.path.as_str()),
+        (WorkspaceKind::Existing, "moved")
+    );
+    assert_eq!(disk.store().by_id(&b.id).unwrap(), Some(b.clone()));
+    assert_eq!(disk.record("moved/b"), b);
 }
 
 /// The record content leads to can't be checked now: the lookup waits.
@@ -1250,4 +1280,406 @@ fn an_unreadable_record_on_the_way_down_blocks_nothing() {
         .unwrap();
     let row = disk.record("a/b");
     assert_eq!(row.path, "a/b");
+}
+
+// --- round 5: a record never keeps an identity that isn't its own ---
+
+/// Two created records whose directories swapped inodes (a restore): each
+/// is re-stamped at its own directory, both live, whichever is checked
+/// first and however.
+#[test]
+fn created_records_that_swapped_inodes_each_follow_their_own() {
+    let mut disk = Disk::new(&["a", "b", "c", "d"]);
+    let mut swapped = |x: &str, y: &str, ids: [&str; 2], inos: [u64; 2]| {
+        disk.renumber(x, renumbered(inos[0], Some(inos[0])));
+        let x_row = disk.marked(ids[0], x);
+        disk.renumber(y, renumbered(inos[1], Some(inos[1])));
+        let y_row = disk.marked(ids[1], y);
+        // Restored: each has the other's device and inode, new births.
+        disk.renumber(x, renumbered(inos[1], Some(inos[1] + 100)));
+        disk.renumber(y, renumbered(inos[0], Some(inos[0] + 100)));
+        (x_row, y_row)
+    };
+    let (a, b) = swapped("a", "b", ["ws-aaaaaaaaaaaa", "ws-bbbbbbbbbbbb"], [1, 2]);
+    let (c, d) = swapped("c", "d", ["ws-cccccccccccc", "ws-dddddddddddd"], [3, 4]);
+    let now = |disk: &Disk, id: &str| {
+        let row = disk.store().by_id(id).unwrap().unwrap();
+        (row.state, row.dir_id)
+    };
+    let ready = |ino: u64| (WorkspaceState::Ready, renumbered(ino, Some(ino + 100)));
+
+    // Checked by its record (a launch by id).
+    match disk.store().validated(&disk.roots, &a).unwrap() {
+        Validity::Current { row, .. } => {
+            assert_eq!(
+                (row.id.as_str(), row.state),
+                (a.id.as_str(), WorkspaceState::Ready)
+            );
+            assert_eq!(row.dir_id, renumbered(2, Some(102)));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(now(&disk, &b.id), ready(1));
+    assert!(matches!(
+        disk.store().validated(&disk.roots, &b).unwrap(),
+        Validity::Current { .. }
+    ));
+    // Found by its path (a launch by path).
+    assert_eq!(disk.record("d").id, d.id);
+    assert_eq!(now(&disk, &d.id), ready(3));
+    assert_eq!(now(&disk, &c.id), ready(4));
+    assert_eq!(disk.record("c").id, c.id);
+    assert_eq!(disk.live(), vec![a.id, b.id, c.id, d.id]);
+}
+
+/// A chain of reused inodes (each directory restored onto the next one's):
+/// every record re-stamped at its own directory; one whose directory is
+/// gone, at the chain's end, retired.
+#[test]
+fn a_chain_of_reused_inodes_is_followed_to_its_end() {
+    let mut disk = Disk::new(&["a", "b", "c", "x", "y"]);
+    let ids = ["ws-aaaaaaaaaaaa", "ws-bbbbbbbbbbbb", "ws-cccccccccccc"];
+    for (rel, (id, ino)) in ["a", "b", "c"].into_iter().zip(ids.into_iter().zip(1..)) {
+        disk.renumber(rel, renumbered(ino, Some(ino)));
+        disk.marked(id, rel);
+    }
+    // `a` on `b`'s inode, `b` on `c`'s, `c` on `a`'s.
+    disk.renumber("a", renumbered(2, Some(12)));
+    disk.renumber("b", renumbered(3, Some(13)));
+    disk.renumber("c", renumbered(1, Some(11)));
+    assert_eq!(disk.record("a").id, ids[0]);
+    for (id, ino) in ids.into_iter().zip([2, 3, 1]) {
+        let row = disk.store().by_id(id).unwrap().unwrap();
+        assert_eq!(
+            (row.state, row.dir_id),
+            (WorkspaceState::Ready, renumbered(ino, Some(ino + 10))),
+            "{id}"
+        );
+    }
+
+    // `x` on `y`'s inode, `y`'s directory gone.
+    disk.renumber("x", renumbered(4, Some(4)));
+    let x = disk.marked("ws-xxxxxxxxxxxx", "x");
+    disk.renumber("y", renumbered(5, Some(5)));
+    let y = disk.marked("ws-yyyyyyyyyyyy", "y");
+    std::fs::remove_file(disk.path("y").join(MARKER)).unwrap();
+    std::fs::remove_dir(disk.path("y")).unwrap();
+    disk.renumber("x", renumbered(5, Some(15)));
+    match disk.store().validated(&disk.roots, &x).unwrap() {
+        Validity::Current { row, .. } => assert_eq!(row.dir_id, renumbered(5, Some(15))),
+        other => panic!("{other:?}"),
+    }
+    let y = disk.store().by_id(&y.id).unwrap().unwrap();
+    assert_eq!(
+        (y.state, y.reason.as_deref()),
+        (WorkspaceState::Deleted, Some(DIRECTORY_GONE))
+    );
+}
+
+/// A record deleted meanwhile (the caller's copy read before) is never
+/// handed back as current, even where its content would re-stamp it.
+#[test]
+fn a_record_deleted_meanwhile_is_never_current() {
+    let mut disk = Disk::new(&["a"]);
+    let a = disk.marked("ws-aaaaaaaaaaaa", "a");
+    disk.store()
+        .set_state(&a.id, WorkspaceState::Deleted, Some("expired"))
+        .unwrap();
+    disk.renumber("a", renumbered(1, Some(1)));
+    assert_eq!(
+        disk.store().validated(&disk.roots, &a).unwrap(),
+        Validity::Gone
+    );
+    let now = disk.store().by_id(&a.id).unwrap().unwrap();
+    assert_eq!(
+        (now.state, now.reason.as_deref(), now.dir_id),
+        (WorkspaceState::Deleted, Some("expired"), a.dir_id)
+    );
+}
+
+/// Records under a root no longer configured, holding the device and
+/// inode another directory has now (another birth time): theirs can't be
+/// that directory, so they give them up (retired: their own paths can't be
+/// checked) rather than keep it waiting; through a lookup, a creation and
+/// another record's re-stamp alike.
+#[test]
+fn a_holder_under_an_unconfigured_root_gives_up_a_reused_identity() {
+    let mut disk = Disk::new(&["old1", "old2", "old3"]);
+    let old = ["ws-aaaaaaaaaaaa", "ws-bbbbbbbbbbbb", "ws-cccccccccccc"];
+    for (rel, (id, ino)) in ["old1", "old2", "old3"]
+        .into_iter()
+        .zip(old.into_iter().zip(1..))
+    {
+        disk.renumber(rel, renumbered(ino, Some(ino)));
+        disk.marked(id, rel);
+    }
+    // `r` dropped from the configuration; `r2`'s directories reuse its
+    // records' inodes (another birth time).
+    let r2 = disk.fx.root("r2");
+    for d in ["n", "m", "c"] {
+        disk.fx.dir(&format!("r2/{d}"));
+    }
+    let mut c = checker(&[]);
+    for (d, ino) in [("n", 1), ("m", 2), ("c", 20)] {
+        c.renumbered.insert(
+            disk.fx.base.join("r2").join(d),
+            renumbered(ino, Some(ino + 10)),
+        );
+    }
+    let mut roots = Roots::checked(std::slice::from_ref(&r2), None, c).unwrap();
+    let at = |roots: &Roots, path: &str| roots.existing(&rp(&r2, path)).unwrap();
+    let in_r2 = |id: &str, path: &str, dir_id: DirId| WorkspaceRow {
+        root: r2.clone(),
+        path: path.to_string(),
+        dir_id,
+        ..disk.created(id, "old1", false)
+    };
+
+    // A lookup.
+    let n = disk
+        .store()
+        .record_existing(&roots, &at(&roots, "n"), "local:n", 2)
+        .unwrap();
+    assert_eq!((n.kind, n.path.as_str()), (WorkspaceKind::Existing, "n"));
+    // A creation.
+    let m = in_r2("ws-mmmmmmmmmmmm", "m", renumbered(2, Some(12)));
+    disk.store().insert_created(&roots, &m).unwrap();
+    // A created record re-stamped by its content onto `old3`'s inode.
+    write_marker(&disk.fx.base.join("r2/c"), "ws-ffffffffffff").unwrap();
+    let f = in_r2("ws-ffffffffffff", "c", renumbered(20, Some(30)));
+    disk.store().insert_created(&roots, &f).unwrap();
+    roots
+        .checker
+        .renumbered
+        .insert(disk.fx.base.join("r2/c"), renumbered(3, Some(13)));
+    match disk.store().validated(&roots, &f).unwrap() {
+        Validity::Current { row, .. } => assert_eq!(row.dir_id, renumbered(3, Some(13))),
+        other => panic!("{other:?}"),
+    }
+    for id in old {
+        let row = disk.store().by_id(id).unwrap().unwrap();
+        assert_eq!(
+            (row.state, row.reason.as_deref()),
+            (WorkspaceState::Deleted, Some(DIRECTORY_GONE)),
+            "{id}"
+        );
+    }
+    let mut live = vec![n.id, m.id, f.id];
+    live.sort();
+    assert_eq!(disk.live(), live);
+}
+
+/// An existing record holding a reused device and inode follows its own
+/// directory renumbered by a remount (`validated`'s rule: the same inode
+/// and birth time, another device) rather than being retired (Linux).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_displaced_existing_record_follows_a_remount() {
+    let mut disk = Disk::new(&["e", "f"]);
+    let before = DirId {
+        dev: 1,
+        ino: 9,
+        born: Some(5),
+    };
+    disk.renumber("e", before);
+    let e = disk.record("e");
+    let after = DirId { dev: 2, ..before };
+    disk.renumber("e", after);
+    disk.renumber(
+        "f",
+        DirId {
+            born: Some(8),
+            ..before
+        },
+    );
+    let f = disk.record("f");
+    assert_ne!(f.id, e.id);
+    let e = disk.store().by_id(&e.id).unwrap().unwrap();
+    assert_eq!((e.state, e.dir_id), (WorkspaceState::Ready, after));
+}
+
+/// A created workspace moved while its old path is refused under its root
+/// (its old parent another user's now): its birth time proves the new
+/// place is its directory (Linux), so its record follows it there, by its
+/// content or by identity alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_created_record_follows_its_proven_directory_from_a_refused_path() {
+    let mut disk = Disk::new(&["x/ws", "x/plain", "y"]);
+    let moved = |disk: &mut Disk, from: &str, to: &str, id: DirId| {
+        std::fs::rename(disk.path(from), disk.path(to)).unwrap();
+        disk.renumber(to, id);
+    };
+    let ws_id = DirId {
+        dev: 1,
+        ino: 9,
+        born: Some(5),
+    };
+    disk.renumber("x/ws", ws_id);
+    let ws = disk.marked("ws-aaaaaaaaaaaa", "x/ws");
+    let plain_id = DirId {
+        ino: 10,
+        born: Some(6),
+        ..ws_id
+    };
+    disk.renumber("x/plain", plain_id);
+    let plain = disk.created("ws-pppppppppppp", "x/plain", false);
+    disk.store().insert_created(&disk.roots, &plain).unwrap();
+    moved(&mut disk, "x/ws", "y/ws", ws_id);
+    moved(&mut disk, "x/plain", "y/plain", plain_id);
+    disk.roots.checker.foreign = [disk.path("x")].into();
+    // Its marker with it: by content.
+    let row = disk.record("y/ws");
+    assert_eq!(
+        (row.id.as_str(), row.path.as_str(), row.dir_id),
+        (ws.id.as_str(), "y/ws", ws_id)
+    );
+    // No marker: by identity.
+    let row = disk.record("y/plain");
+    assert_eq!(
+        (row.id.as_str(), row.path.as_str(), row.dir_id),
+        (plain.id.as_str(), "y/plain", plain_id)
+    );
+}
+
+/// A record whose root itself is refused (another user's now), while its
+/// birth time proves a directory under another root is its own (the
+/// identity seam; Linux): it follows there rather than keep it waiting.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_record_whose_root_is_refused_follows_its_proven_directory() {
+    let disk = Disk::new(&["p"]);
+    let p_id = DirId {
+        dev: 1,
+        ino: 9,
+        born: Some(5),
+    };
+    let r2 = disk.fx.root("r2");
+    disk.fx.dir("r2/q");
+    let mut c = checker(&[]);
+    c.renumbered.insert(disk.path("p"), p_id);
+    c.renumbered.insert(disk.fx.base.join("r2/q"), p_id);
+    let both = [disk.root.clone(), r2.clone()];
+    let mut roots = Roots::checked(&both, None, c).unwrap();
+    let p = disk
+        .store()
+        .record_existing(
+            &roots,
+            &roots.existing(&rp(&disk.root, "p")).unwrap(),
+            "local:p",
+            1,
+        )
+        .unwrap();
+    roots.checker.foreign.insert(disk.fx.base.join("r"));
+    let row = disk
+        .store()
+        .record_existing(
+            &roots,
+            &roots.existing(&rp(&r2, "q")).unwrap(),
+            "local:q",
+            2,
+        )
+        .unwrap();
+    assert_eq!(
+        (row.id.as_str(), row.root.as_str(), row.path.as_str()),
+        (p.id.as_str(), r2.as_str(), "q")
+    );
+}
+
+/// On the identity path too (its own path refused, its birth time proving
+/// the caller's directory is its own; Linux), a created record never moves
+/// onto a directory holding another live created record nor onto a root:
+/// it is retired, and the directory recorded as an existing workspace.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_created_record_following_by_identity_never_moves_onto_a_root_or_another() {
+    let mut disk = Disk::new(&["p", "q/b", "c"]);
+    let a_id = DirId {
+        dev: 1,
+        ino: 9,
+        born: Some(5),
+    };
+    disk.renumber("p", a_id);
+    let a = disk.created("ws-aaaaaaaaaaaa", "p", false);
+    disk.store().insert_created(&disk.roots, &a).unwrap();
+    let b = disk.marked("ws-bbbbbbbbbbbb", "q/b");
+    // `q` is `a`'s directory, `b` inside it; `a`'s own path refused.
+    disk.renumber("q", a_id);
+    disk.roots.checker.foreign = [disk.path("p")].into();
+    let q = disk.record("q");
+    assert_ne!(q.id, a.id);
+    assert_eq!(
+        (q.kind, q.path.as_str(), q.dir_id),
+        (WorkspaceKind::Existing, "q", a_id)
+    );
+    assert_eq!(
+        disk.store().by_id(&a.id).unwrap().unwrap().state,
+        WorkspaceState::Deleted
+    );
+    assert_eq!(disk.store().by_id(&b.id).unwrap(), Some(b));
+
+    // A second root that is `c`'s directory (the identity seam).
+    let c_id = DirId {
+        ino: 11,
+        born: Some(7),
+        ..a_id
+    };
+    disk.renumber("c", c_id);
+    let c = disk.created("ws-cccccccccccc", "c", false);
+    disk.store().insert_created(&disk.roots, &c).unwrap();
+    let r2 = disk.fx.root("r2");
+    let mut checker = checker(&[disk.path("c")]);
+    checker.renumbered.insert(disk.path("c"), c_id);
+    checker.renumbered.insert(disk.fx.base.join("r2"), c_id);
+    let both = [disk.root.clone(), r2.clone()];
+    let roots = Roots::checked(&both, None, checker).unwrap();
+    let row = disk
+        .store()
+        .record_existing(&roots, &roots.existing(&rp(&r2, "")).unwrap(), "local:c", 2)
+        .unwrap();
+    assert_eq!(
+        (row.kind, row.root.as_str(), row.path.as_str()),
+        (WorkspaceKind::Existing, r2.as_str(), "")
+    );
+    assert_eq!(
+        disk.store().by_id(&c.id).unwrap().unwrap().state,
+        WorkspaceState::Deleted
+    );
+}
+
+/// A holder whose own path leads to the very directory being freed (made
+/// again there, a new birth on its inode, its content proving it) is
+/// re-stamped onto it, then weighed as a record of that directory, never
+/// left holding an identity another record takes (the identity seam: `d`
+/// and `alias` are one directory).
+#[test]
+fn a_holder_restamped_onto_the_directory_being_freed_is_weighed_again() {
+    let mut disk = Disk::new(&["d", "alias", "e", "other"]);
+    let x = renumbered(1, Some(2));
+    disk.renumber("d", renumbered(1, Some(1)));
+    let h = disk.marked("ws-hhhhhhhhhhhh", "d");
+    disk.renumber("alias", renumbered(9, Some(9)));
+    let r = disk.marked("ws-rrrrrrrrrrrr", "alias");
+    disk.renumber("d", x);
+    disk.renumber("alias", x);
+    // `r` checked: both contents prove their records there; the record
+    // checked wins (the content decides), the other retired.
+    match disk.store().validated(&disk.roots, &r).unwrap() {
+        Validity::Current { row, .. } => assert_eq!(row.dir_id, x),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        disk.store().by_id(&h.id).unwrap().unwrap().state,
+        WorkspaceState::Deleted
+    );
+
+    // Found by identity from another spelling: the holder re-stamped onto
+    // it is that directory's record.
+    let y = renumbered(3, Some(4));
+    disk.renumber("e", renumbered(3, Some(3)));
+    let e = disk.marked("ws-eeeeeeeeeeee", "e");
+    disk.renumber("e", y);
+    disk.renumber("other", y);
+    let row = disk.record("other");
+    assert_eq!((row.id.as_str(), row.dir_id), (e.id.as_str(), y));
 }
