@@ -92,7 +92,7 @@ fn workspace() -> crate::runtime::workspace_launch::ResolvedWorkspace {
     crate::runtime::workspace_launch::ResolvedWorkspace {
         id: "ws-aaaaaaaaaaaa".into(),
         dir: "/tmp/start-check/project".into(),
-        project: "local:project".into(),
+        project: Some("local:project".into()),
         no_repo_config: false,
         root: "/tmp/start-check".into(),
         path: "project".into(),
@@ -108,7 +108,7 @@ fn workspace() -> crate::runtime::workspace_launch::ResolvedWorkspace {
 /// The key a launch's `projects` scope is compared on: its workspace's
 /// project's (`task_project_key`).
 fn launch_key() -> String {
-    crate::runtime::project_scope::task_project_key(&workspace().project)
+    crate::runtime::project_scope::task_project_key(workspace().project.as_deref().unwrap())
 }
 
 fn feed() -> FeedRef {

@@ -25,12 +25,15 @@ use atem_client::session::workspace::{
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{DirId, PathRefusal, Resolved, Roots, Where, atem_clone_of, marker_id, marker_matches};
+use super::created::CloneInfo;
+use super::{DirId, PathRefusal, Resolved, Roots, Where, atem_clone_of, marker_id};
 
 /// A created Git workspace's clone, as its content names it: the bare
 /// clone's name in Atem's store (`<slug>.git`) and the worktree's name in
@@ -388,6 +391,12 @@ fn id_text(raw: &[Value]) -> String {
     }
 }
 
+/// The project a record gets when it is first made for a directory whose
+/// project couldn't be read (ruling R10): bookkeeping only, never shown or
+/// compared (a list and a launch read the directory's own key), replaced
+/// by the first key read ([`WorkspaceStore::set_project`]).
+pub const UNREAD_PROJECT: &str = "local:unread";
+
 /// Why a record became `deleted` when its directory was found gone, or
 /// when it gave up a directory's identity it could no longer follow (its
 /// `runtime.log` line says why).
@@ -427,9 +436,52 @@ enum Held {
 /// The workspace records in a connection ([`WorkspaceDb::store`]), and
 /// where Atem's bare clones are (`repos`, to tell its created Git
 /// workspaces by their content).
+///
+/// No write lock is held across a disk check (ruling R10's companion): an
+/// operation reads what the disk says first ([`Probed`], before its
+/// transaction opens), then opens a short IMMEDIATE transaction that reads
+/// the records again and decides from them and from those facts; a fact the
+/// transaction needs that wasn't read first is read live (a path other than
+/// the ones the records led to).
 pub struct WorkspaceStore<'a> {
     db: &'a Connection,
     repos: &'a Path,
+    disk: RefCell<Probed>,
+}
+
+/// What the disk said about the paths one operation looks at, read before
+/// its transaction opened, and kept only until it ends.
+#[derive(Default)]
+struct Probed {
+    /// A recorded `{root, path}` walked ([`Roots::recorded_where`]).
+    wheres: HashMap<(String, String), Result<Resolved, (PathRefusal, Where)>>,
+    /// A recorded `{root, path}` under a configured root ([`Roots::recorded`]).
+    recorded: HashMap<(String, String), Result<Resolved, PathRefusal>>,
+    /// A directory's Atem clone names.
+    clones: HashMap<PathBuf, Option<CloneInfo>>,
+    /// A directory's marker's id.
+    markers: HashMap<PathBuf, Option<String>>,
+    /// Whether what is read now is kept (before the transaction opens).
+    keeping: bool,
+    /// Tests: runs before each read of the disk.
+    #[cfg(test)]
+    hook: Option<std::rc::Rc<dyn Fn()>>,
+}
+
+/// An operation's [`Probed`] facts, forgotten when it ends.
+struct ProbeScope<'s, 'a>(&'s WorkspaceStore<'a>);
+
+impl Drop for ProbeScope<'_, '_> {
+    fn drop(&mut self) {
+        let mut disk = self.0.disk.borrow_mut();
+        let hooked = std::mem::take(&mut *disk);
+        #[cfg(test)]
+        {
+            disk.hook = hooked.hook;
+        }
+        #[cfg(not(test))]
+        drop(hooked);
+    }
 }
 
 impl<'a> WorkspaceStore<'a> {
@@ -437,7 +489,151 @@ impl<'a> WorkspaceStore<'a> {
         Self {
             db,
             repos: repos_dir,
+            disk: RefCell::new(Probed::default()),
         }
+    }
+
+    /// Tests: `hook` runs before each read of the disk.
+    #[cfg(test)]
+    pub fn on_disk_read(&self, hook: impl Fn() + 'static) {
+        self.disk.borrow_mut().hook = Some(std::rc::Rc::new(hook));
+    }
+
+    /// An operation's facts start being kept (until its scope ends).
+    fn probing(&self) -> ProbeScope<'_, 'a> {
+        self.disk.borrow_mut().keeping = true;
+        ProbeScope(self)
+    }
+
+    /// What is read from now on isn't kept: the transaction is open.
+    fn probed(&self) {
+        self.disk.borrow_mut().keeping = false;
+    }
+
+    #[cfg(test)]
+    fn before_read(&self) {
+        let hook = self.disk.borrow().hook.clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn before_read(&self) {}
+
+    /// [`Roots::recorded_where`], as probed before the transaction.
+    fn where_of(
+        &self,
+        roots: &Roots,
+        root: &str,
+        path: &str,
+    ) -> Result<Resolved, (PathRefusal, Where)> {
+        let key = (root.to_string(), path.to_string());
+        if let Some(hit) = self.disk.borrow().wheres.get(&key) {
+            return hit.clone();
+        }
+        self.before_read();
+        let found = roots.recorded_where(root, path);
+        if self.disk.borrow().keeping {
+            self.disk.borrow_mut().wheres.insert(key, found.clone());
+        }
+        found
+    }
+
+    /// [`Roots::recorded`], as probed before the transaction.
+    fn recorded_of(&self, roots: &Roots, root: &str, path: &str) -> Result<Resolved, PathRefusal> {
+        let key = (root.to_string(), path.to_string());
+        if let Some(hit) = self.disk.borrow().recorded.get(&key) {
+            return hit.clone();
+        }
+        self.before_read();
+        let found = roots.recorded(root, path);
+        if self.disk.borrow().keeping {
+            self.disk.borrow_mut().recorded.insert(key, found.clone());
+        }
+        found
+    }
+
+    /// [`atem_clone_of`], as probed before the transaction.
+    fn clone_of(&self, dir: &Path) -> Option<CloneInfo> {
+        if let Some(hit) = self.disk.borrow().clones.get(dir) {
+            return hit.clone();
+        }
+        self.before_read();
+        let found = atem_clone_of(dir, self.repos);
+        if self.disk.borrow().keeping {
+            self.disk
+                .borrow_mut()
+                .clones
+                .insert(dir.to_path_buf(), found.clone());
+        }
+        found
+    }
+
+    /// [`marker_id`], as probed before the transaction.
+    fn marker_of(&self, dir: &Path) -> Option<String> {
+        if let Some(hit) = self.disk.borrow().markers.get(dir) {
+            return hit.clone();
+        }
+        self.before_read();
+        let found = marker_id(dir);
+        if self.disk.borrow().keeping {
+            self.disk
+                .borrow_mut()
+                .markers
+                .insert(dir.to_path_buf(), found.clone());
+        }
+        found
+    }
+
+    /// Reads, before any transaction, what checking `row` looks at: its
+    /// recorded path, what that directory's content proves, and (for the
+    /// directory it leads to, or a root re-spelled) the record holding that
+    /// directory, down to a few levels (`displace`, `free_for`).
+    fn prefetch_row(
+        &self,
+        roots: &Roots,
+        row: &WorkspaceRow,
+        depth: usize,
+    ) -> rusqlite::Result<()> {
+        if depth > 4 || row.state == WorkspaceState::Deleted {
+            return Ok(());
+        }
+        let found = match self.where_of(roots, &row.root, &row.path) {
+            Ok(at) => {
+                self.proves(row, at.dir());
+                Some(at)
+            }
+            Err((PathRefusal::UnknownRoot, _)) => roots.configured().iter().find_map(|root| {
+                self.recorded_of(roots, root, &row.path)
+                    .ok()
+                    .filter(|at| at.id().same(&row.dir_id))
+            }),
+            Err(_) => None,
+        };
+        if let Some(at) = found
+            && let Some(holder) = self.by_dir(at.id())?
+            && holder.id != row.id
+        {
+            self.prefetch_row(roots, &holder, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Reads, before any transaction, what finding the workspace at (or
+    /// enclosing) `at` looks at: each directory of its chain's content and
+    /// the record holding it.
+    fn prefetch_spot(&self, roots: &Roots, at: &Resolved) -> rusqlite::Result<()> {
+        for k in 0..at.chain().len() {
+            let spot = at.upto(k);
+            if let Some(row) = self.content_row(spot.dir())? {
+                self.prefetch_row(roots, &row, 0)?;
+            }
+            if let Some(holder) = self.by_dir(spot.id())? {
+                self.prefetch_row(roots, &holder, 0)?;
+            }
+        }
+        Ok(())
     }
 
     /// The record `id`, whatever its state (none when this build can't
@@ -492,13 +688,36 @@ impl<'a> WorkspaceStore<'a> {
     /// - Any other refusal at or above its root (the root missing,
     ///   unmounted or refused), or another refusal under it: `Unusable`,
     ///   kept, never `Gone`.
+    ///
+    /// The disk is read first, outside any transaction; then a short
+    /// IMMEDIATE one reads `row` again and applies the retirement,
+    /// re-stamp or move only if it is unchanged. A row that changed in
+    /// between is checked again once from its new state, and a second
+    /// change is `Unusable` (`Unreadable`: not checked now, left as it is).
     pub fn validated(&self, roots: &Roots, row: &WorkspaceRow) -> rusqlite::Result<Validity> {
-        let tx = self.begin()?;
-        let validity = self.check(roots, row, None)?;
-        if let Some(tx) = tx {
-            tx.commit()?;
+        let mut row = row.clone();
+        for _ in 0..2 {
+            let _scope = self.probing();
+            self.prefetch_row(roots, &row, 0)?;
+            self.probed();
+            let Some(tx) = self.begin()? else {
+                // The caller's transaction is open: its own to keep short.
+                return self.check(roots, &row, None);
+            };
+            let now = self.by_id(&row.id)?;
+            if now.as_ref() == Some(&row) {
+                let validity = self.check(roots, &row, None)?;
+                tx.commit()?;
+                return Ok(validity);
+            }
+            drop(tx);
+            match now {
+                Some(now) => row = now,
+                // A record this build can't read now: not checked.
+                None => break,
+            }
         }
-        Ok(validity)
+        Ok(Validity::Unusable(PathRefusal::Unreadable))
     }
 
     /// An IMMEDIATE transaction, unless the caller's is open.
@@ -521,7 +740,7 @@ impl<'a> WorkspaceStore<'a> {
         if row.state == WorkspaceState::Deleted {
             return Ok(Validity::Gone);
         }
-        let at = match roots.recorded_where(&row.root, &row.path) {
+        let at = match self.where_of(roots, &row.root, &row.path) {
             Ok(at) => at,
             Err((
                 PathRefusal::NotFound | PathRefusal::NotDirectory | PathRefusal::Symlink,
@@ -536,8 +755,7 @@ impl<'a> WorkspaceStore<'a> {
                     .cloned()
                     .or_else(|| {
                         roots.configured().iter().find_map(|root| {
-                            roots
-                                .recorded(root, &row.path)
+                            self.recorded_of(roots, root, &row.path)
                                 .ok()
                                 .filter(|at| at.id().same(&row.dir_id))
                         })
@@ -603,6 +821,9 @@ impl<'a> WorkspaceStore<'a> {
         roots: &Roots,
         at: &Resolved,
     ) -> Result<Option<WorkspaceRow>, StoreError> {
+        let _scope = self.probing();
+        self.prefetch_spot(roots, at)?;
+        self.probed();
         let tx = self.begin()?;
         let row = self.enclosing_in(roots, at)?;
         if let Some(tx) = tx {
@@ -648,9 +869,12 @@ impl<'a> WorkspaceStore<'a> {
         &self,
         roots: &Roots,
         at: &Resolved,
-        project: &str,
+        project: Option<&str>,
         now: u64,
     ) -> Result<WorkspaceRow, StoreError> {
+        let _scope = self.probing();
+        self.prefetch_spot(roots, at)?;
+        self.probed();
         let tx = self.begin()?;
         let row = match self.enclosing_in(roots, at)? {
             Some(created) => created,
@@ -664,7 +888,7 @@ impl<'a> WorkspaceStore<'a> {
                         path: at.path().to_string(),
                         dir_id: at.id(),
                         kind: WorkspaceKind::Existing,
-                        project: project.to_string(),
+                        project: project.unwrap_or(UNREAD_PROJECT).to_string(),
                         state: WorkspaceState::Ready,
                         git_ref: None,
                         branch: None,
@@ -699,6 +923,11 @@ impl<'a> WorkspaceStore<'a> {
     // Task 5 (created workspaces): a workspace Atem creates, recorded.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn insert_created(&self, roots: &Roots, row: &WorkspaceRow) -> Result<(), StoreError> {
+        let _scope = self.probing();
+        if let Some(holder) = self.by_dir(row.dir_id)? {
+            self.prefetch_row(roots, &holder, 0)?;
+        }
+        self.probed();
         let tx = self.begin()?;
         if let Some(holder) = self.by_dir(row.dir_id)?
             && !holder.dir_id.same(&row.dir_id)
@@ -805,20 +1034,20 @@ impl<'a> WorkspaceStore<'a> {
             return false;
         }
         match &row.repo {
-            Some(_) => match (atem_clone_of(dir, self.repos), &row.clone) {
+            Some(_) => match (self.clone_of(dir), &row.clone) {
                 (Some(info), Some(clone)) => {
                     info.bare_name == clone.bare && info.worktree_name == clone.worktree
                 }
                 _ => false,
             },
-            None => marker_matches(dir, &row.id),
+            None => is_workspace_id(&row.id) && self.marker_of(dir).as_deref() == Some(&row.id),
         }
     }
 
     /// The live created record `dir`'s content names: one of Atem's clones
     /// by its names, else its marker by the record's id.
     fn content_row(&self, dir: &Path) -> rusqlite::Result<Option<WorkspaceRow>> {
-        if let Some(info) = atem_clone_of(dir, self.repos) {
+        if let Some(info) = self.clone_of(dir) {
             return self.one(
                 &format!(
                     "SELECT {COLUMNS} FROM workspaces
@@ -828,7 +1057,7 @@ impl<'a> WorkspaceStore<'a> {
                 [Value::Text(info.bare_name), Value::Text(info.worktree_name)],
             );
         }
-        let Some(id) = marker_id(dir) else {
+        let Some(id) = self.marker_of(dir) else {
             return Ok(None);
         };
         Ok(self.by_id(&id)?.filter(|row| {
@@ -864,7 +1093,7 @@ impl<'a> WorkspaceStore<'a> {
         row: WorkspaceRow,
         spot: &Resolved,
     ) -> Result<Option<WorkspaceRow>, StoreError> {
-        match roots.recorded_where(&row.root, &row.path) {
+        match self.where_of(roots, &row.root, &row.path) {
             Ok(own) if self.proves(&row, own.dir()) => {
                 if !own.id().same(&spot.id()) {
                     return Ok(None);
@@ -972,7 +1201,7 @@ impl<'a> WorkspaceStore<'a> {
         holder: &WorkspaceRow,
         on_way: &mut Vec<String>,
     ) -> rusqlite::Result<()> {
-        let home = match roots.recorded_where(&holder.root, &holder.path) {
+        let home = match self.where_of(roots, &holder.root, &holder.path) {
             Err((PathRefusal::UnknownRoot, _)) => Err("its root isn't configured".to_string()),
             Err((
                 PathRefusal::NotFound | PathRefusal::NotDirectory | PathRefusal::Symlink,

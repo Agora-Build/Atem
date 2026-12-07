@@ -8,7 +8,7 @@
 //! - [`created`]: whether Atem created a directory, decided by what's in it,
 //!   never by a record: a worktree linked into Atem's own bare clones
 //!   ([`atem_clone_of`], [`created_clones_on`]) or a directory holding its
-//!   workspace's marker ([`marker_matches`]). That holds across reboots,
+//!   workspace's marker ([`marker_id`]). That holds across reboots,
 //!   remounts, restores, renames, reused inodes and any spelling;
 //! - [`WorkspaceDb`] and [`WorkspaceStore`]: the workspaces Atem has used or
 //!   made, in `runtime/workspaces.sqlite`, a file of its own (a new host
@@ -26,8 +26,19 @@
 //! the disk (and Git): callers run them off the async pass
 //! (`spawn_blocking`).
 //!
+//! A directory's project key is read, never guessed (ruling R10,
+//! [`KeyRead`]): what Git answered, `local:<folder>` only where no `.git`
+//! is on the way from the directory up to its root, else nothing. No
+//! caller turns an unread key into one; each says what it does without
+//! (`workspace_requests.rs`, `workspace_launch.rs`).
+//!
 //! Limits:
 //!
+//! - Roots bound the search for a `.git`: one above a root (dotfiles in
+//!   `~`, with `~/Dev` a root) is out of view, as a root bounds everything
+//!   else a workspace is, so a directory under the root with none on the
+//!   way is outside Git (its folder's key, no Git work), never in the
+//!   repository above.
 //! - One runtime per set of roots: Atem's clones are known by their store,
 //!   `<state>/repos` of this runtime's profile. A worktree of another
 //!   store (another profile's, or this one moved) counts as a clone of a
@@ -64,7 +75,9 @@ mod store_tests;
 #[cfg(test)]
 mod tests;
 
-pub use created::{atem_clone_of, created_clones_on, marker_id, marker_matches};
+#[cfg(test)]
+pub use created::marker_matches;
+pub use created::{atem_clone_of, created_clones_on, marker_id};
 // Task 5 (created workspaces): what makes a created non-Git workspace Atem's.
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use created::{CloneInfo, MARKER, write_marker};
@@ -73,7 +86,7 @@ pub use store::{StoreError, Validity, WorkspaceDb, WorkspaceRow, repos_dir};
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use store::CloneName;
 #[cfg(test)]
-pub use store::DB_FILE;
+pub use store::{DB_FILE, UNREAD_PROJECT};
 
 /// A directory's identity on disk: its device and inode, and on Linux its
 /// birth time where the filesystem keeps one (`statx`'s `stx_btime`),
@@ -768,61 +781,142 @@ pub fn new_workspace_id() -> String {
 /// Each Git call of [`project_key`].
 pub const PROJECT_KEY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A directory's project key, today's rule (`memory::project`): its
-/// repository's `origin` ([`atem_client::project::project_key_of_remote`]),
-/// else `local:<the repository root's folder name>`, else `local:<its own
-/// folder name>`; Git bounded ([`project_key_bounded`] with
-/// [`PROJECT_KEY_TIMEOUT`]). Read from the directory at each use, never
-/// from a record. Blocking: off the async pass.
-pub fn project_key(dir: &Path) -> String {
-    project_key_bounded(dir, PROJECT_KEY_TIMEOUT)
+/// A directory's project key as read (ruling R10): what Git answered, the
+/// folder's own key where no Git is on the way, or nothing. Never a guess:
+/// no caller turns [`KeyRead::Unknown`] into a key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyRead {
+    /// Git answered: its repository's `origin`
+    /// ([`atem_client::project::project_key_of_remote`]), else
+    /// `local:<the repository root's folder name>`.
+    Read(String),
+    /// No `.git` from the directory up to its root (roots bound the
+    /// search: one above the root isn't looked at): `local:<its folder
+    /// name>`.
+    NoGit(String),
+    /// A `.git` is on the way and Git failed, ran out of time or was cut
+    /// short (a deadline, no slot): no key.
+    Unknown,
 }
 
-/// [`project_key`] with each Git call ([`git::run`]) given `timeout`: on
-/// an error or a timeout, the folder name's key, as `project_key_for` falls
-/// back when Git fails.
-pub fn project_key_bounded(dir: &Path, timeout: Duration) -> String {
-    project_key_until(dir, timeout, None)
+impl KeyRead {
+    /// The key, when one was read.
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            Self::Read(key) | Self::NoGit(key) => Some(key),
+            Self::Unknown => None,
+        }
+    }
+
+    /// [`KeyRead::key`], owned.
+    pub fn into_key(self) -> Option<String> {
+        match self {
+            Self::Read(key) | Self::NoGit(key) => Some(key),
+            Self::Unknown => None,
+        }
+    }
 }
 
-/// [`project_key_bounded`], no Git call running past `deadline`.
+/// `at`'s project key, today's rule (`memory::project`) bounded by `at`'s
+/// root (ruling R10, [`KeyRead`]): its repository's `origin`, else
+/// `local:<the repository root's folder name>`, when a `.git` is on the
+/// way from it up to its root; `local:<its own folder name>` when none is;
+/// else [`KeyRead::Unknown`]. Git bounded ([`PROJECT_KEY_TIMEOUT`] a
+/// call). Read from the directory at each use, never from a record.
+/// Blocking: off the async pass.
+pub fn project_key(at: &Resolved) -> KeyRead {
+    project_key_until(at, PROJECT_KEY_TIMEOUT, None, None)
+}
+
+/// [`project_key`] with each Git call ([`git::run`]) given `timeout`, none
+/// running past `deadline`, and, with `slots`, Git run only in one of
+/// them (waited for until `deadline`): [`KeyRead::Unknown`] on an error, a
+/// timeout, the deadline or no slot.
 pub(crate) fn project_key_until(
-    dir: &Path,
+    at: &Resolved,
     timeout: Duration,
     deadline: Option<Instant>,
-) -> String {
-    let fallback = || atem_client::project::local_project_key(&git::folder_name(dir));
+    slots: Option<&git::Slots>,
+) -> KeyRead {
+    project_key_in(at.dir(), at.path(), timeout, deadline, slots)
+}
+
+/// [`project_key_until`] for `dir`, `path` (relative to its root) its
+/// spelling under the root.
+pub(crate) fn project_key_in(
+    dir: &Path,
+    path: &str,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    slots: Option<&git::Slots>,
+) -> KeyRead {
+    if !git_on_the_way_in(dir, path) {
+        let key = atem_client::project::local_project_key(&git::folder_name(dir));
+        return match is_project_key(&key) {
+            true => KeyRead::NoGit(key),
+            false => KeyRead::Unknown,
+        };
+    }
+    let wait = || deadline.unwrap_or_else(|| Instant::now() + timeout);
+    let _slot = match slots {
+        Some(slots) => match slots.take(wait()) {
+            Some(slot) => Some(slot),
+            None => return KeyRead::Unknown,
+        },
+        None => None,
+    };
     let left = || {
         deadline.map_or(timeout, |d| {
             timeout.min(d.saturating_duration_since(Instant::now()))
         })
     };
     if left().is_zero() {
-        return fallback();
+        return KeyRead::Unknown;
     }
     match git::run(dir, &["remote", "get-url", "origin"], left()) {
         Ok(url) => {
             if let Some(key) = atem_client::project::project_key_of_remote(url.trim())
                 .filter(|key| is_project_key(key))
             {
-                return key;
+                return KeyRead::Read(key);
             }
         }
         // Git hangs here: asking again would too.
-        Err(git::GitError::Timeout) => return fallback(),
+        Err(git::GitError::Timeout) => return KeyRead::Unknown,
+        // No `origin` (or no repository: the next call says).
         Err(_) => {}
     }
     if left().is_zero() {
-        return fallback();
+        return KeyRead::Unknown;
     }
     match git::run(dir, &["rev-parse", "--show-toplevel"], left()) {
-        Ok(top) if !top.trim().is_empty() => Some(atem_client::project::local_project_key(
-            &git::folder_name(Path::new(top.trim())),
-        ))
-        .filter(|key| is_project_key(key))
-        .unwrap_or_else(fallback),
-        _ => fallback(),
+        Ok(top) if !top.trim().is_empty() => {
+            let key =
+                atem_client::project::local_project_key(&git::folder_name(Path::new(top.trim())));
+            match is_project_key(&key) {
+                true => KeyRead::Read(key),
+                false => KeyRead::Unknown,
+            }
+        }
+        _ => KeyRead::Unknown,
     }
+}
+
+/// Whether a `.git` (directory, file or anything else) is in `at`'s
+/// directory or one above it up to its root. One above the root (dotfiles
+/// in `~`) isn't looked at: roots bound the search, as a root bounds
+/// everything else a workspace is (its key, its Git work).
+pub(crate) fn git_on_the_way(at: &Resolved) -> bool {
+    git_on_the_way_in(at.dir(), at.path())
+}
+
+/// [`git_on_the_way`] for `dir`, `path` (relative to its root) its
+/// spelling under the root.
+fn git_on_the_way_in(dir: &Path, path: &str) -> bool {
+    let below = path.split('/').filter(|c| !c.is_empty()).count();
+    dir.ancestors()
+        .take(below + 1)
+        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
 }
 
 /// The longest [`repo_slug`]: with `-` and a workspace id it stays within

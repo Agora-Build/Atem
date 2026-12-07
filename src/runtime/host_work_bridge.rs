@@ -2148,12 +2148,10 @@ impl HostBridge {
                     .map_err(|_| "busy")?;
                 // A scoped caller's launch keeps its workspace's project
                 // hashed (its check at the spawn boundary compares it).
-                if projects_scoped(&a) {
-                    keep_project(
-                        &mut self.projects,
-                        &mut self.work.kept_projects,
-                        &ws.project,
-                    );
+                // (A scoped caller's launch whose project couldn't be read
+                // never gets here: `resolve_workspace` refused it.)
+                if let (true, Some(project)) = (projects_scoped(&a), &ws.project) {
+                    keep_project(&mut self.projects, &mut self.work.kept_projects, project);
                 }
                 let (guard, check, delegated) = match delegated {
                     Some((launch, guard, check)) => (guard, Some(check), Some(launch)),
@@ -3490,6 +3488,11 @@ pub(super) struct KeptProjects {
     /// reordering).
     listed: VecDeque<String>,
     listed_keys: HashSet<String>,
+    /// Keys no eviction of `listed` takes (a read still comparing them),
+    /// so a read can't stay pending because its keys were forgotten for
+    /// room: the lists' snapshots being compared, and the browse in hand.
+    pinned_lists: Vec<Arc<HashSet<String>>>,
+    pinned_browse: HashSet<String>,
 }
 
 impl KeptProjects {
@@ -3538,12 +3541,38 @@ impl KeptProjects {
         }
         self.listed_keys.insert(key.clone());
         self.listed.push_back(key);
-        while self.listed.len() > MAX_LISTED_PROJECTS {
-            if let Some(old) = self.listed.pop_front() {
-                self.listed_keys.remove(&old);
-                self.release(projects, &old);
+        // Over the bound only for what is pinned (at most what a list
+        // snapshot and a browse hold).
+        let mut passed = 0;
+        while self.listed.len() > MAX_LISTED_PROJECTS && passed < self.listed.len() {
+            let Some(old) = self.listed.pop_front() else {
+                break;
+            };
+            if self.pinned(&old) {
+                self.listed.push_back(old);
+                passed += 1;
+                continue;
             }
+            passed = 0;
+            self.listed_keys.remove(&old);
+            self.release(projects, &old);
         }
+    }
+
+    /// Whether a read still compares `key`.
+    fn pinned(&self, key: &str) -> bool {
+        self.pinned_browse.contains(key) || self.pinned_lists.iter().any(|set| set.contains(key))
+    }
+
+    /// The list snapshots reads are comparing now (each pass): their keys
+    /// stay hashed while any of them is.
+    pub(super) fn pin_lists(&mut self, sets: Vec<Arc<HashSet<String>>>) {
+        self.pinned_lists = sets;
+    }
+
+    /// The keys of the browse being compared: held until the next one.
+    pub(super) fn pin_browse(&mut self, keys: HashSet<String>) {
+        self.pinned_browse = keys;
     }
 
     /// `project`'s key, registered with `projects` if it isn't.

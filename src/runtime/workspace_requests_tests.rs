@@ -378,7 +378,7 @@ fn wr_a_list_of_many_records_answers_after_one_ask() {
                 .workspace_db()
                 .unwrap()
                 .store()
-                .record_existing(&roots, &at, &format!("local:{name}"), 1_000 + i as u64)
+                .record_existing(&roots, &at, Some(&format!("local:{name}")), 1_000 + i as u64)
                 .unwrap();
         }
         let phone = ws_phone();
@@ -814,5 +814,228 @@ fn wr_a_route_path_that_cannot_be_read_now_waits() {
         );
         let ready = rig.bridge.local_launch_workspace(None, &route).unwrap();
         assert_eq!(ready.dir, root.join("locked/sub"));
+    });
+}
+
+/// Ruling R10: a row whose project couldn't be read (a `.git` Git can't
+/// read) is left out of a list and a browse for every caller, scoped or
+/// not, never shown under `local:<folder>`, and its record never takes a
+/// guessed key; a service whose scope holds `local:<folder>`'s hash sees
+/// nothing of it. Read again once it reads.
+#[test]
+fn wr_a_row_whose_project_was_cut_short_is_left_out_not_guessed() {
+    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &["service:svc-proj"], "");
+        std::fs::create_dir_all(root.join("fine")).unwrap();
+        std::fs::create_dir_all(root.join("broken")).unwrap();
+        std::fs::write(root.join("broken/.git"), "gitdir: /nowhere/at/all\n").unwrap();
+        let top = root.to_str().unwrap().to_string();
+        let roots = rig.bridge.work_roots().unwrap();
+        let at = roots
+            .existing(&RootPath {
+                root: top.clone(),
+                path: "broken".into(),
+            })
+            .unwrap();
+        let store_row = |rig: &mut LocalRig| {
+            rig.bridge
+                .workspace_db()
+                .unwrap()
+                .store()
+                .by_dir(at.id())
+                .unwrap()
+                .unwrap()
+        };
+        rig.bridge
+            .workspace_db()
+            .unwrap()
+            .store()
+            .record_existing(&roots, &at, Some("local:stale"), 1_000)
+            .unwrap();
+        // A caller that sees every project: it is left out (not under
+        // `local:broken`), the plain one is not, and the record is as it was.
+        let phone = ws_phone();
+        let (_, answer) = ws_launch(&mut rig, &phone, ws_at(root, "fine"));
+        assert!(matches!(answer, Ok(ResultBody::Launch { .. })), "{answer:?}");
+        rig.bridge.take_remote_launches();
+        rig.bridge.work.lists.forget();
+        let listed = wr_workspaces(wr_list(&mut rig, &phone, None, None));
+        assert_eq!(wr_paths(&listed), ["fine", "project"]);
+        assert!(listed.iter().all(|w| w.project != "local:broken"));
+        let others = ["chat", "fake", "profile", "runtime", "ws"];
+        assert_eq!(store_row(&mut rig).project, "local:stale");
+        let entries = wr_entries(wr_browse(&mut rig, &phone, &top, ""));
+        let names = |entries: &[BrowseEntry]| -> Vec<String> {
+            entries
+                .iter()
+                .map(|e| e.name.clone())
+                .filter(|n| !others.contains(&n.as_str()))
+                .collect()
+        };
+        assert_eq!(names(&entries), ["fine", "project"]);
+        // A service holding `local:broken`'s hash (and nothing else's).
+        ws_scoped_service(&mut rig, &["launch", "view"]);
+        let service = wr_scoped(&["launch", "view"], &[&wr_hash(7)]);
+        let agent = ws_table();
+        {
+            let mut table = agent.table.lock().unwrap();
+            for entry in std::fs::read_dir(root).unwrap() {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                table.insert((format!("local:{name}"), WS_KID.into()), wr_hash(7));
+            }
+        }
+        rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
+            agent,
+            astation_id: "astation-test".into(),
+        }));
+        // Its scope holds `local:fine` and `local:project` under that
+        // hash here, so only the unread one separates the answers: it is
+        // missing from the list and from the browse.
+        let mut listed = Vec::new();
+        ws_until(&mut rig, |rig| match wr_list(rig, &service, None, None) {
+            Ok(answer) => {
+                listed = wr_workspaces(Ok(answer));
+                true
+            }
+            Err(_) => false,
+        })
+        .await;
+        assert_eq!(wr_paths(&listed), ["fine", "project"]);
+        let mut entries = Vec::new();
+        ws_until(&mut rig, |rig| match wr_browse(rig, &service, &top, "") {
+            Ok(answer) => {
+                entries = wr_entries(Ok(answer));
+                true
+            }
+            Err(_) => false,
+        })
+        .await;
+        assert_eq!(names(&entries), ["fine", "project"]);
+        // Read again once it reads: Git can read it now.
+        std::fs::remove_file(root.join("broken/.git")).unwrap();
+        wr_git(&root.join("broken"), &["init", "-q"]);
+        rig.bridge.work.lists.forget();
+        let listed = wr_workspaces(wr_list(&mut rig, &phone, None, None));
+        assert!(wr_paths(&listed).contains(&"broken".to_string()));
+        assert_eq!(store_row(&mut rig).project, "local:broken");
+    });
+}
+
+/// A caller holds at most four list reads (a fifth is `busy`), and a read
+/// nobody asks about for five minutes is dropped in whatever stage.
+#[test]
+fn wr_a_caller_holds_four_reads_and_an_unasked_one_is_dropped() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let phone = ws_phone();
+        rig.bridge.work.lists.forget();
+        rig.bridge.work.lists.inline = false;
+        let reading = ws_refused("busy", "reading the workspaces' projects");
+        for i in 0..4 {
+            let filter = format!("local:x{i}");
+            assert_eq!(
+                wr_list(&mut rig, &phone, None, Some(&filter)).unwrap_err(),
+                reading
+            );
+        }
+        assert_eq!(
+            wr_list(&mut rig, &phone, None, Some("local:x4")).unwrap_err(),
+            reading
+        );
+        assert_eq!(rig.bridge.work.lists.held(), 4);
+        // Another caller's reads aren't counted against it.
+        assert_eq!(
+            wr_list(&mut rig, &wr_stranger(), None, Some("local:x4")).unwrap_err(),
+            ws_refused("forbidden", "the caller may launch no profile")
+        );
+        rig.bridge.work.lists.pretend_unasked();
+        rig.bridge.list_reads_pass();
+        assert_eq!(rig.bridge.work.lists.held(), 0);
+    });
+}
+
+/// A browse's answer is kept for [`BROWSE_TTL`] after it is first given
+/// (not from when the scan ended), and a scan nobody asks for again is
+/// dropped after five minutes: a client slower than the scan still gets its
+/// answer once.
+#[test]
+fn wr_a_browse_answer_is_kept_from_when_it_is_first_given() {
+    use crate::runtime::workspaces::DirId;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        std::fs::create_dir_all(root.join("one")).unwrap();
+        let phone = ws_phone();
+        let top = root.to_str().unwrap().to_string();
+        rig.bridge.work.browses.inline = false;
+        assert_eq!(
+            wr_browse(&mut rig, &phone, &top, "").unwrap_err(),
+            ws_refused("busy", "reading the directory")
+        );
+        let id = DirId::of(&std::fs::symlink_metadata(root).unwrap());
+        // The pass collects it with no further ask, and holds it past the
+        // time a retry slower than the scan would be answered.
+        ws_until(&mut rig, |r| !r.bridge.work.browses.scanning(&id)).await;
+        std::thread::sleep(Duration::from_millis(300));
+        let first = wr_entries(wr_browse(&mut rig, &phone, &top, ""));
+        assert!(first.iter().any(|e| e.name == "one"));
+        // Given: new subdirectories aren't seen until its time is out.
+        std::fs::create_dir_all(root.join("two")).unwrap();
+        let again = wr_entries(wr_browse(&mut rig, &phone, &top, ""));
+        assert_eq!(again.len(), first.len());
+        rig.bridge.work.browses.expire_given();
+        assert_eq!(
+            wr_browse(&mut rig, &phone, &top, "").unwrap_err(),
+            ws_refused("busy", "reading the directory")
+        );
+    });
+}
+
+/// An answer given is kept [`LIST_KEPT`] and dropped by a change of the
+/// records (given again from a fresh read), one not yet given is kept; and
+/// a snapshot serves a read only if the records didn't change between its
+/// start and the read's.
+#[test]
+fn wr_a_change_and_the_kept_time_drop_an_answer_given() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let phone = ws_phone();
+        rig.bridge.work.lists.forget();
+        wr_workspaces(wr_list(&mut rig, &phone, None, None));
+        assert_eq!(rig.bridge.work.lists.held(), 1);
+        rig.bridge.work.lists.records_changed();
+        assert_eq!(rig.bridge.work.lists.held(), 0, "an answer given goes");
+        wr_workspaces(wr_list(&mut rig, &phone, None, None));
+        assert_eq!(rig.bridge.work.lists.held(), 1);
+        rig.bridge.work.lists.pretend_kept_out();
+        rig.bridge.list_reads_pass();
+        assert_eq!(rig.bridge.work.lists.held(), 0, "kept only so long");
+        // One read, not asked for again: kept (its answer not given yet).
+        rig.bridge.work.lists.forget();
+        rig.bridge.work.lists.inline = false;
+        let _ = wr_list(&mut rig, &phone, None, None);
+        rig.bridge.work.lists.records_changed();
+        assert_eq!(rig.bridge.work.lists.held(), 1);
+
+        // Which snapshot serves which read.
+        let mut lists = super::super::workspace_requests::ListReads::new(Default::default());
+        let t0 = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        lists.seed(t0);
+        let t1 = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(lists.serves(t1), "no change since");
+        lists.records_changed();
+        let t2 = Instant::now();
+        assert!(lists.serves(t1), "a change after the read began");
+        assert!(!lists.serves(t2), "a change before it, after the snapshot");
+        let t3 = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        lists.seed(t3);
+        assert!(lists.serves(Instant::now()), "a snapshot begun after");
     });
 }

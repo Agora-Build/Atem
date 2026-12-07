@@ -2,10 +2,11 @@
 //! launch resolved it, what its directory's content says, and the
 //! directory a local launch belongs to.
 //!
-//! - [`DirFacts`]: a directory's project key (Git, bounded) and Atem's
-//!   clones on its way down from `/`, read off the async pass
-//!   ([`DirFactsCache`]: one job per directory, the answer kept 60 s, keyed
-//!   by the directory's identity); [`GitWork`], what a list shows of a
+//! - [`DirFacts`]: a directory's project key (Git, bounded; none when it
+//!   couldn't be read, never a guess: ruling R10) and Atem's clones on its
+//!   way down from `/`, read off the async pass ([`DirFactsCache`]: one
+//!   job per directory, the answer kept 60 s, 10 s without a project,
+//!   keyed by the directory's identity); [`GitWork`], what a list shows of a
 //!   checkout's work; [`JobBudget`], the deadline and the bound every
 //!   background read of the workspaces shares;
 //! - [`ResolvedWorkspace`]: a launch's workspace as resolved from those
@@ -19,31 +20,36 @@
 //! Which of these a request or a send names, and what it may do, is the
 //! bridge's (`workspace_bridge.rs`).
 use super::host_work::Config;
-use super::workspaces::{DirId, Resolved, Roots, created_clones_on, project_key, repo_slug};
+use super::workspaces::git::Slots;
+use super::workspaces::{
+    DirId, KeyRead, PROJECT_KEY_TIMEOUT, Resolved, Roots, created_clones_on, git_on_the_way,
+    project_key, project_key_in, repo_slug,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// What a directory's content says, read off the async pass
-/// ([`DirFacts::read`]): its project key, and each of Atem's clones from
-/// `/` down to it (the bare clone's `<slug>.git`; none for a `.git` file
-/// another user owns, whose repo can't be told). A list reads its
-/// workspaces' Git work on its own ([`GitWork`], `workspace_requests.rs`).
+/// ([`DirFacts::read`]): its project key (none when it couldn't be read,
+/// ruling R10: never guessed), and each of Atem's clones from `/` down to
+/// it (the bare clone's `<slug>.git`; none for a `.git` file another user
+/// owns, whose repo can't be told). A list reads its workspaces' Git work
+/// on its own ([`GitWork`], `workspace_requests.rs`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirFacts {
-    pub project: String,
+    pub project: Option<String>,
     clones: Vec<Option<String>>,
 }
 
 impl DirFacts {
-    /// `at`'s, read now: its project key ([`project_key`]: Git, bounded)
-    /// and the clones on its way down
+    /// `at`'s, read now: its project key ([`project_key`]: Git, bounded;
+    /// none for [`KeyRead::Unknown`]) and the clones on its way down
     /// ([`created_clones_on`](super::workspaces::created_clones_on), Atem's
     /// in `repos_dir`). Blocking (Git and the disk).
     pub fn read(at: &Resolved, repos_dir: &Path) -> DirFacts {
         DirFacts {
-            project: project_key(at.dir()),
+            project: project_key(at).into_key(),
             clones: clones_of(at, repos_dir),
         }
     }
@@ -59,7 +65,7 @@ impl DirFacts {
     #[cfg(test)]
     pub fn of(project: &str, clones: &[Option<&str>]) -> DirFacts {
         DirFacts {
-            project: project.into(),
+            project: Some(project.into()),
             clones: clones.iter().map(|c| c.map(str::to_string)).collect(),
         }
     }
@@ -87,29 +93,40 @@ impl GitWork {
     };
 
     /// `at`'s, read now (Git, each call within `per_call` and none past
+    /// `deadline`, and with `slots` only in one of them, waited for until
     /// `deadline`; `core.fsmonitor` off, so no command a repository's own
     /// configuration names runs). Only a directory with no `.git` from it
-    /// up to its root is outside Git (none). Inside Git, whatever Git can't
-    /// tell (a failure, a timeout, the deadline: a worktree whose gitdir is
-    /// gone, a repository another user owns or a damaged one) is
-    /// [`GitWork::UNKNOWN`], never clean; a repository with no commit has
-    /// none unpushed. Blocking.
-    pub fn read(at: &Resolved, per_call: Duration, deadline: Instant) -> GitWork {
+    /// up to its root is outside Git (none; roots bound the search: one
+    /// above the root isn't looked at, and no Git runs). Inside Git,
+    /// whatever Git can't tell (a failure, a timeout, the deadline, no
+    /// slot: a worktree whose gitdir is gone, a repository another user
+    /// owns or a damaged one) is [`GitWork::UNKNOWN`], never clean; a
+    /// repository with no commit has none unpushed. Blocking.
+    pub fn read(
+        at: &Resolved,
+        per_call: Duration,
+        deadline: Instant,
+        slots: Option<&Slots>,
+    ) -> GitWork {
         use super::workspaces::git::{GitError, run};
-        let left = || per_call.min(deadline.saturating_duration_since(Instant::now()));
-        let git_above = git_on_the_way(at);
-        let not_git = if git_above {
-            GitWork::UNKNOWN
-        } else {
-            GitWork::default()
+        if !git_on_the_way(at) {
+            return GitWork::default();
+        }
+        let _slot = match slots {
+            Some(slots) => match slots.take(deadline) {
+                Some(slot) => Some(slot),
+                None => return GitWork::UNKNOWN,
+            },
+            None => None,
         };
+        let left = || per_call.min(deadline.saturating_duration_since(Instant::now()));
         if left().is_zero() {
-            return not_git;
+            return GitWork::UNKNOWN;
         }
         match run(at.dir(), &["rev-parse", "--is-inside-work-tree"], left()) {
             Ok(inside) if inside.trim() == "true" => {}
-            Ok(_) | Err(GitError::Failed { .. }) => return not_git,
-            Err(_) => return GitWork::UNKNOWN,
+            // A `.git` on the way that isn't a work tree's.
+            _ => return GitWork::UNKNOWN,
         }
         let status = [
             "-c",
@@ -142,16 +159,6 @@ impl GitWork {
             unknown: false,
         }
     }
-}
-
-/// Whether a `.git` (directory, file or anything else) is in `at`'s
-/// directory or one above it up to its root.
-fn git_on_the_way(at: &Resolved) -> bool {
-    let below = at.path().split('/').filter(|c| !c.is_empty()).count();
-    at.dir()
-        .ancestors()
-        .take(below + 1)
-        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
 }
 
 /// `f` over each of `items`, `workers` at a time on scoped threads, in
@@ -229,6 +236,21 @@ pub fn repo_config_off(config: &Config, at: &Resolved, repos_dir: &Path) -> bool
 
 /// How long a directory's facts are taken as read (ruling R7).
 pub const FACTS_TTL: Duration = Duration::from_secs(60);
+/// How long facts whose project couldn't be read are kept (ruling R10):
+/// a launch they hold back (a scoped caller's, `busy`) reads them again
+/// soon.
+pub const UNREAD_FACTS_TTL: Duration = Duration::from_secs(10);
+
+impl DirFacts {
+    /// How long these are taken as read: [`FACTS_TTL`], or
+    /// [`UNREAD_FACTS_TTL`] when the project couldn't be read.
+    fn ttl(&self) -> Duration {
+        match self.project {
+            Some(_) => FACTS_TTL,
+            None => UNREAD_FACTS_TTL,
+        }
+    }
+}
 /// The most directories whose facts are kept.
 const MAX_FACTS: usize = 1024;
 /// The most reads that run at once (each runs Git): a directory beyond
@@ -252,7 +274,13 @@ const ABANDONED: u8 = 2;
 /// What every background read of the workspaces shares: how long one may
 /// run, and how many were given up while their threads still run (a
 /// thread blocked in a disk call can't be stopped: it is counted until it
-/// returns).
+/// returns, or panics).
+///
+/// The bound is soft: it counts jobs given up, not threads. Jobs not given
+/// up yet run beside them (each cache bounds its own: 16 facts, 4 scans,
+/// the list's snapshot and one Git read per list read), so at most
+/// [`MAX_ABANDONED`] plus those run at once, and none new starts while
+/// [`MAX_ABANDONED`] given up still run.
 #[derive(Clone)]
 pub struct JobBudget {
     abandoned: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -284,16 +312,15 @@ impl JobBudget {
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let state = std::sync::Arc::new(AtomicU8::new(RUNNING));
-        let (ended, abandoned) = (state.clone(), self.abandoned.clone());
+        let ended = Ended {
+            state: state.clone(),
+            abandoned: self.abandoned.clone(),
+        };
         let run = move || {
             let out = read();
-            // Given up meanwhile: no longer counted once it returns.
-            if ended
-                .compare_exchange(RUNNING, DONE, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
-                abandoned.fetch_sub(1, Ordering::SeqCst);
-            }
+            // Ended before its answer goes: a poll then sees it (ready, or
+            // just about to be).
+            drop(ended);
             let _ = tx.send(out);
         };
         match tokio::runtime::Handle::try_current() {
@@ -326,6 +353,27 @@ impl JobBudget {
     }
 }
 
+/// A job's thread ending, however it ends (it returns, or panics): if it
+/// was given up meanwhile, it is no longer counted.
+struct Ended {
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    abandoned: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self
+            .state
+            .compare_exchange(RUNNING, DONE, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            // Given up: counted when it was (`Job::poll`).
+            self.abandoned.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// A background read ([`JobBudget::spawn`]).
 pub struct Job<T> {
     started: Instant,
@@ -352,18 +400,22 @@ impl<T> Job<T> {
             Err(TryRecvError::Closed) => Polled::Gone,
             Err(TryRecvError::Empty) if self.started.elapsed() >= self.budget.deadline => {
                 use std::sync::atomic::Ordering;
+                // Counted before it is marked given up, so its thread's end
+                // never takes it below zero.
+                self.budget.abandoned.fetch_add(1, Ordering::SeqCst);
                 if self
                     .state
                     .compare_exchange(RUNNING, ABANDONED, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
                 {
-                    self.budget.abandoned.fetch_add(1, Ordering::SeqCst);
                     return Polled::Gone;
                 }
-                // It ended just now.
+                self.budget.abandoned.fetch_sub(1, Ordering::SeqCst);
+                // It ended just now: its answer is on its way (or here).
                 match self.answer.try_recv() {
                     Ok(out) => Polled::Ready(out),
-                    Err(_) => Polled::Gone,
+                    Err(TryRecvError::Empty) => Polled::Running,
+                    Err(TryRecvError::Closed) => Polled::Gone,
                 }
             }
             Err(TryRecvError::Empty) => Polled::Running,
@@ -384,7 +436,7 @@ pub struct DirFactsCache {
     jobs: HashMap<DirId, Job<Option<DirFacts>>>,
     budget: JobBudget,
     /// The projects read since the bridge last took them (at most
-    /// [`MAX_FACTS`], the oldest dropped).
+    /// [`MAX_FACTS`], the oldest dropped; none that couldn't be read).
     fresh: Vec<(DirId, String)>,
     /// Tests: a miss is read at once, on the caller's thread (the bridge's
     /// tests that aren't about the miss).
@@ -413,7 +465,7 @@ impl DirFactsCache {
         let id = at.id();
         self.collect(&id);
         if let Some((when, facts)) = self.read.get(&id)
-            && when.elapsed() < FACTS_TTL
+            && when.elapsed() < facts.ttl()
         {
             return Some(facts.clone());
         }
@@ -447,7 +499,8 @@ impl DirFactsCache {
         for id in ids {
             self.collect(&id);
         }
-        self.read.retain(|_, (when, _)| when.elapsed() < FACTS_TTL);
+        self.read
+            .retain(|_, (when, facts)| when.elapsed() < facts.ttl());
         while self.read.len() > MAX_FACTS {
             let Some(oldest) = self
                 .read
@@ -469,10 +522,12 @@ impl DirFactsCache {
 
     /// `facts`, just read for `id`, kept.
     fn keep(&mut self, id: DirId, facts: DirFacts) {
-        if self.fresh.len() >= MAX_FACTS {
-            self.fresh.remove(0);
+        if let Some(project) = &facts.project {
+            if self.fresh.len() >= MAX_FACTS {
+                self.fresh.remove(0);
+            }
+            self.fresh.push((id, project.clone()));
         }
-        self.fresh.push((id, facts.project.clone()));
         self.read.insert(id, (Instant::now(), facts));
     }
 
@@ -504,7 +559,9 @@ impl DirFactsCache {
 /// A launch's workspace, resolved (designs/agent-workspaces.md §5): its
 /// record's id, the directory it runs in (as `{root, path}` names it, and
 /// its identity on disk), the directory's project key (read from it, never
-/// from a record) and whether the repo's own agent configuration stays out
+/// from a record; none when it couldn't be read, ruling R10: only a launch
+/// outside every `projects` scope goes ahead so, and its session is in
+/// none) and whether the repo's own agent configuration stays out
 /// (decided by the directory's content: an Atem-made clone of a repo
 /// without `agent_config`). Checked again at the spawn boundary
 /// ([`ResolvedWorkspace::still`]).
@@ -512,7 +569,7 @@ impl DirFactsCache {
 pub struct ResolvedWorkspace {
     pub id: String,
     pub dir: PathBuf,
-    pub project: String,
+    pub project: Option<String>,
     pub no_repo_config: bool,
     /// The root as configured.
     pub root: String,
@@ -553,9 +610,10 @@ impl ResolvedWorkspace {
     /// the spawn boundary), from the directory's content now (never the
     /// facts' cache): its `{root, path}` under the roots configured now,
     /// the same directory (by identity) at the same place, of the same
-    /// project, and the same decision on the repo's agent configuration
-    /// (`config`'s repos as re-read, every clone on the way down: ruling
-    /// R6). Blocking (the disk and Git).
+    /// project ([`ResolvedWorkspace::same_project`]), and the same decision
+    /// on the repo's agent configuration (`config`'s repos as re-read,
+    /// every clone on the way down: ruling R6). Blocking (the disk and
+    /// Git).
     pub fn still(&self, config: &Config) -> bool {
         let Ok(roots) = config.roots() else {
             return false;
@@ -563,9 +621,21 @@ impl ResolvedWorkspace {
         roots.recorded(&self.root, &self.path).is_ok_and(|at| {
             at.dir() == self.dir
                 && at.id().same(&self.dir_id)
-                && project_key(at.dir()) == self.project
+                && self.same_project(&project_key(&at))
                 && repo_config_off(config, &at, &self.repos_dir) == self.no_repo_config
         })
+    }
+
+    /// Whether its project, read again (`now`), is still the one resolved
+    /// (ruling R10): the same key, never one that couldn't be read. A
+    /// launch resolved with none (a native's, where it couldn't be read:
+    /// its session is in no `projects` scope) takes whatever reads now,
+    /// its session still in none.
+    fn same_project(&self, now: &KeyRead) -> bool {
+        match &self.project {
+            Some(project) => now.key() == Some(project.as_str()),
+            None => true,
+        }
     }
 
     /// Before a launch is prepared (its spawn boundary checks
@@ -581,8 +651,14 @@ impl ResolvedWorkspace {
         if !meta.is_dir() || !DirId::of(&meta).same(&self.dir_id) {
             anyhow::bail!("the launch's workspace changed");
         }
-        if project_key(&self.dir) != self.project {
-            anyhow::bail!("the launch's workspace's Git project changed");
+        let now = project_key_in(&self.dir, &self.path, PROJECT_KEY_TIMEOUT, None, None);
+        if !self.same_project(&now) {
+            match now {
+                KeyRead::Unknown => {
+                    anyhow::bail!("the launch's workspace's Git project couldn't be read")
+                }
+                _ => anyhow::bail!("the launch's workspace's Git project changed"),
+            }
         }
         Ok(())
     }
@@ -617,11 +693,13 @@ pub fn still_approved(
 
 /// The workspace a launch runs in, as its record keeps it: the workspace's
 /// id and project key, as resolved when the launch was reserved (the
-/// project of the tasks waiting for its session).
+/// project of the tasks waiting for its session; none when it couldn't be
+/// read, ruling R10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchedWorkspace {
     pub id: String,
-    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// What a local launch in `cwd` (`atem agent launch`, absolute) runs with
@@ -718,7 +796,7 @@ pub fn workspace_in(config: &Config, state: &Path, cwd: &Path) -> Option<Resolve
         .record_existing(
             &roots,
             &at,
-            &facts.project,
+            facts.project.as_deref(),
             crate::session_protocol::membership::host_now().wall_ms,
         )
         .map_err(|error| log_once(&format!("{error}")))
@@ -961,6 +1039,7 @@ mod tests {
                 at,
                 Duration::from_secs(10),
                 Instant::now() + Duration::from_secs(30),
+                None,
             )
         };
         let gone = at("gone");
@@ -988,7 +1067,7 @@ mod tests {
         assert_eq!(read(&fresh), GitWork::default());
         // Past its deadline, inside Git: unknown.
         assert_eq!(
-            GitWork::read(&fresh, Duration::from_secs(10), Instant::now()),
+            GitWork::read(&fresh, Duration::from_secs(10), Instant::now(), None),
             GitWork::UNKNOWN
         );
     }
@@ -1031,5 +1110,32 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// A given-up read that then panics no longer counts (the drop guard),
+    /// and one that ended just as it was given up isn't lost: its poll says
+    /// it still runs, then has its answer.
+    #[test]
+    fn a_given_up_read_that_panics_is_no_longer_counted() {
+        let budget = JobBudget::with(Duration::from_millis(20), 1);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let mut stuck = budget
+            .spawn(move || {
+                let _ = held.recv();
+                panic!("a read that fails after it was given up");
+                #[allow(unreachable_code)]
+                1
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(matches!(stuck.poll(), Polled::Gone));
+        assert_eq!(budget.abandoned(), 1);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while budget.abandoned() > 0 {
+            assert!(Instant::now() < deadline, "leaked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(budget.spawn(|| 1).is_some(), "room again");
     }
 }

@@ -222,7 +222,7 @@ fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
         let ws = handed[0].workspace.clone();
         assert_eq!(ws.dir, root.join("proj-a"));
         assert_eq!(
-            (ws.root.as_str(), ws.path.as_str(), ws.project.as_str()),
+            (ws.root.as_str(), ws.path.as_str(), ws.project.as_deref().unwrap()),
             (root.to_str().unwrap(), "proj-a", "local:proj-a")
         );
         assert!(!ws.no_repo_config, "an existing directory: its own config");
@@ -231,7 +231,7 @@ fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
             record.unwrap().workspace,
             Some(crate::runtime::workspace_launch::LaunchedWorkspace {
                 id: ws.id.clone(),
-                project: "local:proj-a".into(),
+                project: Some("local:proj-a".into()),
             })
         );
 
@@ -505,7 +505,7 @@ fn ws_a_scoped_service_launches_only_into_its_projects() {
         assert_eq!(
             handed
                 .iter()
-                .map(|l| l.workspace.project.as_str())
+                .map(|l| l.workspace.project.as_deref().unwrap())
                 .collect::<Vec<_>>(),
             ["local:proj-a", "local:proj-b"]
         );
@@ -644,7 +644,7 @@ fn ws_a_local_launch_belongs_to_the_workspace_it_is_in() {
         };
         let inside = at(&root.join("team/app")).unwrap();
         assert_eq!(
-            (inside.path.as_str(), inside.project.as_str()),
+            (inside.path.as_str(), inside.project.as_deref().unwrap()),
             ("team/app", "local:app")
         );
         assert_eq!(at(&root.join("team/app")).unwrap().id, inside.id);
@@ -885,7 +885,7 @@ fn ws_a_launch_waits_while_its_workspaces_project_is_read() {
             "{answer:?}"
         );
         let launched = rig.bridge.take_remote_launches();
-        assert_eq!(launched[0].workspace.project, "local:proj-r");
+        assert_eq!(launched[0].workspace.project.as_deref(), Some("local:proj-r"));
 
         // A local send whose launch waits for its workspace's project.
         std::fs::create_dir_all(root.join("launch-q")).unwrap();
@@ -1383,4 +1383,143 @@ fn ws_a_local_launch_decides_a_clones_configuration_without_a_record() {
         assert!(launch(&clone).no_repo_config, "any clone: off");
         assert!(!launch(&plain).no_repo_config);
     });
+}
+
+/// Ruling R10: a project that couldn't be read is never guessed. A `.git`
+/// Git can't read (here a worktree whose gitdir is gone) leaves the
+/// directory's project unread: a scoped caller's launch there is `busy`
+/// (never `forbidden`, never `local:<folder>`), a native's goes ahead with
+/// no project, and its session is in no `projects` scope; a service whose
+/// scope holds `local:<folder>`'s hash never matches it.
+#[test]
+fn ws_a_project_that_cannot_be_read_is_never_guessed() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &["service:svc-proj"], "");
+        std::fs::create_dir_all(root.join("broken/sub")).unwrap();
+        std::fs::write(root.join("broken/.git"), "gitdir: /nowhere/at/all\n").unwrap();
+        // The service holds `local:proj-a` (WS_PROJECT); the table also
+        // answers for the folder names a guess would have used.
+        let service = ws_scoped_service(&mut rig, &["launch", "view"]);
+        let agent = ws_table();
+        agent
+            .table
+            .lock()
+            .unwrap()
+            .insert(("local:broken".into(), WS_KID.into()), WS_PROJECT.into());
+        agent
+            .table
+            .lock()
+            .unwrap()
+            .insert(("local:sub".into(), WS_KID.into()), WS_PROJECT.into());
+        rig.bridge.projects = crate::runtime::project_scope::ProjectScopes::new(Arc::new(
+            crate::runtime::project_scope::CredAgentHasher {
+                agent,
+                astation_id: "astation-test".into(),
+            },
+        ));
+        for path in ["broken", "broken/sub"] {
+            let (id, out) = ws_launch(&mut rig, &service, ws_at(root, path));
+            assert_eq!(
+                out.unwrap_err(),
+                ws_refused("busy", "the workspace's project couldn't be read"),
+                "{path}"
+            );
+            let store = rig.bridge.work.store.as_ref().unwrap();
+            assert!(store.launch(&id).unwrap().is_none(), "nothing reserved");
+        }
+        // A native's goes ahead, with no project.
+        let phone = ws_phone();
+        let (_, out) = ws_launch(&mut rig, &phone, ws_at(root, "broken"));
+        assert!(matches!(out, Ok(ResultBody::Launch { .. })), "{out:?}");
+        let handed = rig.bridge.take_remote_launches();
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0].workspace.project, None);
+        assert_eq!(handed[0].workspace.launched().project, None);
+        assert_eq!(SpawnWorkspace::of(&handed[0].workspace).project, None);
+        // Its record never took a guessed key from the read.
+        let record = rig
+            .bridge
+            .workspace_db()
+            .unwrap()
+            .store()
+            .by_id(&handed[0].workspace.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.project, crate::runtime::workspaces::UNREAD_PROJECT);
+        // Its session (launched as the runtime's own attachment: a remote
+        // sender's is fenced here, no channel): no launch project, so in no
+        // scope.
+        let (_, out) = ws_launch_as(&mut rig, None, ws_at(root, "broken"));
+        assert!(matches!(out, Ok(ResultBody::Launch { .. })), "{out:?}");
+        let own = rig.bridge.take_remote_launches();
+        assert_eq!(own[0].workspace.project, None);
+        let sid = ws_spawn(&mut rig, &own[0]).await.unwrap();
+        assert!(rig.bridge.projects.key_of(sid.as_str()).is_none());
+        let service_in = service.session_in_scope("host", sid.as_str(), &|entry| {
+            rig.bridge.projects.matches(sid.as_str(), entry)
+        });
+        assert!(!service_in, "a session with no project is in no scope");
+    });
+}
+
+/// Ruling R10, at the spawn boundary: a launch resolved with a project
+/// whose Git can't be read now fails (`still` never takes an unread key
+/// for the same), while one resolved with none goes on.
+#[test]
+fn ws_the_spawn_check_never_takes_an_unread_project_for_the_same() {
+    use crate::runtime::workspace_launch::ResolvedWorkspace;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        std::fs::create_dir_all(root.join("proj-a")).unwrap();
+        let phone = ws_phone();
+        let (_, out) = ws_launch(&mut rig, &phone, ws_at(root, "proj-a"));
+        assert!(matches!(out, Ok(ResultBody::Launch { .. })), "{out:?}");
+        let handed = rig.bridge.take_remote_launches();
+        let workspace: ResolvedWorkspace = handed[0].workspace.clone();
+        assert_eq!(workspace.project.as_deref(), Some("local:proj-a"));
+        assert!(workspace.still(&rig.bridge.work.config));
+        // The directory becomes a checkout Git can't read.
+        std::fs::write(root.join("proj-a/.git"), "gitdir: /nowhere/at/all\n").unwrap();
+        assert!(!workspace.still(&rig.bridge.work.config));
+        let error = workspace.present().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the launch's workspace's Git project couldn't be read"
+        );
+        // Resolved with none (a native's, unread): it takes what reads now.
+        let mut unread = workspace.clone();
+        unread.project = None;
+        assert!(unread.still(&rig.bridge.work.config));
+        assert!(unread.present().is_ok());
+    });
+}
+
+/// A list's keys a read is comparing are never forgotten for room: with
+/// the list's keys pinned, listing more than the bound keeps them all.
+#[test]
+fn ws_a_pinned_list_keeps_its_keys_past_the_bound() {
+    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, task_project_key};
+    let mut projects = ProjectScopes::new(Arc::new(CredAgentHasher {
+        agent: ws_table(),
+        astation_id: "astation-test".into(),
+    }));
+    let mut kept = KeptProjects::default();
+    let names: Vec<String> = (0..MAX_LISTED_PROJECTS + 40)
+        .map(|i| format!("local:l{i}"))
+        .collect();
+    let keys: HashSet<String> = names.iter().map(|n| task_project_key(n)).collect();
+    kept.pin_lists(vec![Arc::new(keys)]);
+    for name in &names {
+        kept.listed(&mut projects, name);
+    }
+    let held = |projects: &ProjectScopes, n: &String| projects.key_of(&task_project_key(n)).is_some();
+    assert!(names.iter().all(|n| held(&projects, n)), "all kept hashed");
+    // Unpinned, the next listing brings it back to the bound.
+    kept.pin_lists(Vec::new());
+    kept.listed(&mut projects, "local:after");
+    assert_eq!(kept.counts().2, MAX_LISTED_PROJECTS);
+    assert!(!held(&projects, &names[0]));
+    assert!(held(&projects, &"local:after".to_string()));
 }

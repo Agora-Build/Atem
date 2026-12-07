@@ -100,7 +100,9 @@ impl HostBridge {
         // A launch has no route: the profile stands for it, and its
         // `projects` entries are matched against its workspace's project
         // (kept hashed by `resolve_workspace`).
-        let key = crate::runtime::project_scope::task_project_key(&workspace.project);
+        let key = crate::runtime::project_scope::task_project_key(
+            workspace.project.as_deref().unwrap_or_default(),
+        );
         let Some(admission) = self.admission(a, "", 0, &key)? else {
             return Ok(None);
         };

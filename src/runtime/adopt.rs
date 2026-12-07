@@ -204,7 +204,9 @@ pub struct SpawnRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpawnWorkspace {
     pub id: String,
-    pub project: String,
+    /// None when the launch couldn't read it (ruling R10): the session has
+    /// no project key, so it is in no `projects` scope.
+    pub project: Option<String>,
     pub dir_id: super::workspaces::DirId,
 }
 
@@ -588,7 +590,8 @@ pub async fn spawn(
 /// the runtime's pass).
 pub async fn launch_project(request: &SpawnRequest) -> Option<String> {
     if let Some(workspace) = &request.workspace {
-        return Some(workspace.project.clone());
+        // Never the directory's own guess: none when it couldn't be read.
+        return workspace.project.clone();
     }
     let cwd = request.cwd.clone();
     tokio::task::spawn_blocking(move || crate::memory::project::project_key_for(&cwd))

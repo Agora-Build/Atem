@@ -158,7 +158,17 @@ Every workspace Atem has used or made has:
 - its root and its path relative to the root;
 - its kind;
 - its project key: from the Git `origin` as today, or `local:<directory
-  name>` when it isn't a Git checkout (today's rule);
+  name>` when it isn't a Git checkout (today's rule). It is read, never
+  guessed (**Atem's reading, for Astation**): when a `.git` is on the way
+  from the directory up to its root and Git fails or runs out of time, the
+  project can't be read. A `workspace_list` then leaves the workspace out
+  until it reads, a `workspace_browse` leaves out a checkout whose key
+  can't be read (and, to a caller scoped to `projects`, a plain directory
+  whose launch key can't be), a scoped caller's launch there is `busy`, and
+  a native's goes ahead with no project, its session in no `projects`
+  scope. Roots bound the search for a `.git`: one above a root is out of
+  view. An answer nobody asked for meanwhile may be up to five minutes old,
+  its keys too; a launch reads fresh and checks again at the spawn;
 - for a created one, the repo and ref it started from (if any), and who
   created it;
 - its state: `preparing`, `ready`, `failed` or `deleted`;

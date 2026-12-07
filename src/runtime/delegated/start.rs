@@ -801,7 +801,9 @@ fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result
     if !launch.profile.permits(&authority) {
         return Err(Event::Narrowed);
     }
-    let project = &launch.workspace.project;
+    // "" when the launch couldn't read it (ruling R10): no hash is ever
+    // made for it, so a `projects` scope never holds it.
+    let project = launch.workspace.project.as_deref().unwrap_or_default();
     let scope_pending = scope_pending(
         view,
         adm,

@@ -272,7 +272,9 @@ pub fn marker_id(dir: &Path) -> Option<String> {
         .filter(|id| is_workspace_id(id))
 }
 
-/// Whether `dir`'s marker names `ws_id` ([`marker_id`]).
+/// Whether `dir`'s marker names `ws_id` ([`marker_id`]); the store reads it
+/// through its probes (`WorkspaceStore::proves`).
+#[cfg(test)]
 pub fn marker_matches(dir: &Path, ws_id: &str) -> bool {
     is_workspace_id(ws_id) && marker_id(dir).as_deref() == Some(ws_id)
 }

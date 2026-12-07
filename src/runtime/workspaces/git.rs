@@ -151,3 +151,63 @@ pub(super) fn folder_name(dir: &Path) -> String {
         .map(|name| name.into_owned())
         .unwrap_or_else(|| "root".into())
 }
+
+/// A bound on how many reads run Git at once, shared by every reader that
+/// holds a clone (the list's background reads: one bound for all of
+/// them). A slot is held for one read's Git calls, each bounded by its own
+/// timeout, so it is never held past them.
+#[derive(Clone)]
+pub struct Slots {
+    taken: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+    max: usize,
+}
+
+/// A slot of [`Slots`], given back when dropped.
+pub struct Slot {
+    taken: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+}
+
+impl Slots {
+    /// At most `max` (at least one) at once.
+    pub fn new(max: usize) -> Self {
+        Self {
+            taken: Default::default(),
+            max: max.max(1),
+        }
+    }
+
+    /// A slot, waiting for one until `deadline`: none then.
+    pub fn take(&self, deadline: Instant) -> Option<Slot> {
+        let (taken, freed) = &*self.taken;
+        let mut n = taken.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= self.max {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            n = freed
+                .wait_timeout(n, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *n += 1;
+        Some(Slot {
+            taken: self.taken.clone(),
+        })
+    }
+
+    /// How many are taken now (tests).
+    #[cfg(test)]
+    pub fn taken(&self) -> usize {
+        *self.taken.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let (taken, freed) = &*self.taken;
+        let mut n = taken.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+        freed.notify_one();
+    }
+}

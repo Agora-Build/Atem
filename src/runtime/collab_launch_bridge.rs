@@ -323,7 +323,7 @@ impl HostBridge {
     /// The project of the task `plan` resolved to `r`'s session: its
     /// launch's workspace's (reserved by `plan`, under way, or started with
     /// its session's project not read yet), else the session's own launch
-    /// project ("" when unknown: no route matches it yet).
+    /// project ("" when unknown or unread: no route matches it).
     pub(super) fn resolved_project(&self, plan: &Resolution, r: &ResolvedTask) -> Result<String> {
         if let Some(id) = &r.launch_request_id {
             if let Some(launch) = plan
@@ -331,10 +331,10 @@ impl HostBridge {
                 .iter()
                 .find(|l| &l.record.status.request_id == id)
             {
-                return Ok(launch.workspace.project.clone());
+                return Ok(launch.workspace.project.clone().unwrap_or_default());
             }
             if let Some(pending) = self.work.pending.get(id) {
-                return Ok(pending.workspace.project.clone());
+                return Ok(pending.workspace.project.clone().unwrap_or_default());
             }
             if let Some(workspace) = self
                 .work
@@ -344,7 +344,7 @@ impl HostBridge {
                 .launch(id)?
                 .and_then(|l| l.workspace)
             {
-                return Ok(workspace.project);
+                return Ok(workspace.project.unwrap_or_default());
             }
         }
         Ok(self

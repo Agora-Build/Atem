@@ -45,6 +45,10 @@ pub(in crate::runtime) const CREATE_NOT_YET: &str = "creating workspaces isn't a
 /// A workspace whose directory's project is being read off the pass
 /// (ruling R7): asked again shortly, it answers.
 pub(in crate::runtime) const READING_PROJECT: &str = "reading the workspace's project";
+/// A scoped caller's launch whose directory's project couldn't be read
+/// (Git failed or ran out of time: ruling R10, never a guessed key): asked
+/// again shortly, it reads again.
+pub(in crate::runtime) const PROJECT_UNREAD: &str = "the workspace's project couldn't be read";
 /// A workspace id no live record has (or whose directory is gone).
 const NO_SUCH_WORKSPACE: &str = "no such workspace";
 /// A recorded workspace that was deleted.
@@ -145,7 +149,7 @@ impl From<HostWorkError> for LaunchWorkspaceError {
         let detail = error.detail.unwrap_or(error.code);
         match error.code {
             "forbidden" => Self::Refused(format!("the launch's workspace: {detail}")),
-            _ if detail == READING_PROJECT => Self::Reading,
+            _ if detail == READING_PROJECT || detail == PROJECT_UNREAD => Self::Reading,
             _ => Self::Unavailable(detail),
         }
     }
@@ -338,7 +342,7 @@ impl HostBridge {
             ),
         };
         let facts = self.dir_facts(&at).ok_or(busy(READING_PROJECT))?;
-        self.workspace_in_scope(a, &facts.project)?;
+        self.workspace_in_scope(a, facts.project.as_deref())?;
         match recorded {
             Some(id) => Ok(ResolvedWorkspace::of(
                 &at,
@@ -369,7 +373,7 @@ impl HostBridge {
             .ok_or(busy(RECORDS_UNAVAILABLE))?;
         let row = db
             .store()
-            .record_existing(roots, at, &facts.project, host_now().wall_ms)
+            .record_existing(roots, at, facts.project.as_deref(), host_now().wall_ms)
             .map_err(|error| match error {
                 StoreError::Busy => busy(RECORD_UNCHECKED),
                 StoreError::Db(_) => busy(RECORDS_UNAVAILABLE),
@@ -440,7 +444,21 @@ impl HostBridge {
     /// is pending; `local`, natives and unscoped callers always. The
     /// project is hashed as a probe (bounded: a refused launch keeps
     /// nothing for good); an accepted launch keeps it (`keep_project`).
-    fn workspace_in_scope(&mut self, a: &Sender, project: &str) -> Result<(), HostWorkError> {
+    ///
+    /// A project that couldn't be read (`None`, ruling R10: never guessed)
+    /// is out of every `projects` scope: `busy` for a scoped caller (the
+    /// read is tried again), a launch with no project for the others.
+    fn workspace_in_scope(
+        &mut self,
+        a: &Sender,
+        project: Option<&str>,
+    ) -> Result<(), HostWorkError> {
+        let Some(project) = project else {
+            return match projects_scoped(a) {
+                true => Err(busy(PROJECT_UNREAD)),
+                false => Ok(()),
+            };
+        };
         match self.project_scope(a, project, false) {
             InScope::Yes => Ok(()),
             InScope::Pending => Err(busy(SCOPE_PENDING)),

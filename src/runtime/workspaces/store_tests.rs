@@ -359,7 +359,7 @@ impl Disk {
     /// `rel` recorded as an existing workspace.
     fn record(&self, rel: &str) -> WorkspaceRow {
         self.store()
-            .record_existing(&self.roots, &self.at(rel), &format!("local:{rel}"), 1)
+            .record_existing(&self.roots, &self.at(rel), Some(&format!("local:{rel}")), 1)
             .unwrap()
     }
 
@@ -781,12 +781,12 @@ fn recording_waits_for_a_record_it_cannot_check() {
     let at = |path: &str| disk.roots.existing(&rp(&disk.root, path)).unwrap();
     assert!(matches!(
         disk.store()
-            .record_existing(&disk.roots, &at("alias"), "local:p", 2),
+            .record_existing(&disk.roots, &at("alias"), Some("local:p"), 2),
         Err(StoreError::Busy)
     ));
     assert!(matches!(
         disk.store()
-            .record_existing(&disk.roots, &at("other"), "local:ws", 2),
+            .record_existing(&disk.roots, &at("other"), Some("local:ws"), 2),
         Err(StoreError::Busy)
     ));
     assert!(matches!(
@@ -824,7 +824,7 @@ fn a_record_follows_its_root_respelled() {
     // Recorded again under the new spelling: the same record.
     let row = disk
         .store()
-        .record_existing(&roots, &at("q"), "local:q", 2)
+        .record_existing(&roots, &at("q"), Some("local:q"), 2)
         .unwrap();
     assert_eq!(
         (row.id.as_str(), row.root.as_str()),
@@ -833,7 +833,7 @@ fn a_record_follows_its_root_respelled() {
     // A created workspace, through its content.
     let row = disk
         .store()
-        .record_existing(&roots, &at("a/ws/sub"), "local:sub", 2)
+        .record_existing(&roots, &at("a/ws/sub"), Some("local:sub"), 2)
         .unwrap();
     assert_eq!(
         (row.id.as_str(), row.root.as_str()),
@@ -864,7 +864,12 @@ fn a_record_follows_its_directory_to_another_root() {
     let repos = fx.base.join("state/repos");
     let store = WorkspaceStore::new(&db, &repos);
     let p = store
-        .record_existing(&old, &old.existing(&rp(&r, "p")).unwrap(), "local:p", 1)
+        .record_existing(
+            &old,
+            &old.existing(&rp(&r, "p")).unwrap(),
+            Some("local:p"),
+            1,
+        )
         .unwrap();
     let mut c = checker(&[]);
     c.renumbered.insert(fx.base.join("r2/q"), p.dir_id);
@@ -876,7 +881,12 @@ fn a_record_follows_its_directory_to_another_root() {
     );
     // Resolved there by the caller: it moves.
     let row = store
-        .record_existing(&new, &new.existing(&rp(&r2, "q")).unwrap(), "local:q", 2)
+        .record_existing(
+            &new,
+            &new.existing(&rp(&r2, "q")).unwrap(),
+            Some("local:q"),
+            2,
+        )
         .unwrap();
     assert_eq!(
         (row.id.as_str(), row.root.as_str(), row.path.as_str()),
@@ -1026,7 +1036,7 @@ fn the_workspace_db_is_a_private_file_of_its_own() {
     let wdb = WorkspaceDb::open(&state).unwrap();
     let row = wdb
         .store()
-        .record_existing(&roots, &at, "local:p", 1)
+        .record_existing(&roots, &at, Some("local:p"), 1)
         .unwrap();
     drop(wdb);
     let meta = std::fs::symlink_metadata(state.join(DB_FILE)).unwrap();
@@ -1040,7 +1050,7 @@ fn the_workspace_db_is_a_private_file_of_its_own() {
     assert_eq!(
         other
             .store()
-            .record_existing(&roots, &at, "local:p", 2)
+            .record_existing(&roots, &at, Some("local:p"), 2)
             .unwrap(),
         row
     );
@@ -1156,7 +1166,7 @@ fn a_created_record_never_moves_onto_a_root() {
     let at = roots.existing(&rp(&new_root, "")).unwrap();
     let row = disk
         .store()
-        .record_existing(&roots, &at, "local:ws", 2)
+        .record_existing(&roots, &at, Some("local:ws"), 2)
         .unwrap();
     assert_ne!(row.id, ws.id);
     assert_eq!(
@@ -1173,7 +1183,7 @@ fn a_created_record_never_moves_onto_a_root() {
     let at = roots.existing(&rp(&new_root, "sub")).unwrap();
     let sub = disk
         .store()
-        .record_existing(&roots, &at, "local:sub", 3)
+        .record_existing(&roots, &at, Some("local:sub"), 3)
         .unwrap();
     assert_eq!(sub.kind, WorkspaceKind::Existing);
 }
@@ -1220,7 +1230,7 @@ fn content_whose_record_cannot_be_checked_waits() {
     disk.roots.checker.foreign = [disk.path("a")].into();
     assert!(matches!(
         disk.store()
-            .record_existing(&disk.roots, &disk.at("b"), "local:b", 2),
+            .record_existing(&disk.roots, &disk.at("b"), Some("local:b"), 2),
         Err(StoreError::Busy)
     ));
     assert_eq!(disk.store().by_id(&ws.id).unwrap(), Some(ws));
@@ -1259,7 +1269,7 @@ fn a_record_refused_under_its_root_follows_its_proven_directory() {
     disk.roots.checker.foreign.insert(disk.path("x"));
     assert!(matches!(
         disk.store()
-            .record_existing(&disk.roots, &disk.at("y"), "local:y", 2),
+            .record_existing(&disk.roots, &disk.at("y"), Some("local:y"), 2),
         Err(StoreError::Busy)
     ));
 }
@@ -1438,7 +1448,7 @@ fn a_holder_under_an_unconfigured_root_gives_up_a_reused_identity() {
     // A lookup.
     let n = disk
         .store()
-        .record_existing(&roots, &at(&roots, "n"), "local:n", 2)
+        .record_existing(&roots, &at(&roots, "n"), Some("local:n"), 2)
         .unwrap();
     assert_eq!((n.kind, n.path.as_str()), (WorkspaceKind::Existing, "n"));
     // A creation.
@@ -1566,7 +1576,7 @@ fn a_record_whose_root_is_refused_follows_its_proven_directory() {
         .record_existing(
             &roots,
             &roots.existing(&rp(&disk.root, "p")).unwrap(),
-            "local:p",
+            Some("local:p"),
             1,
         )
         .unwrap();
@@ -1576,7 +1586,7 @@ fn a_record_whose_root_is_refused_follows_its_proven_directory() {
         .record_existing(
             &roots,
             &roots.existing(&rp(&r2, "q")).unwrap(),
-            "local:q",
+            Some("local:q"),
             2,
         )
         .unwrap();
@@ -1635,7 +1645,12 @@ fn a_created_record_following_by_identity_never_moves_onto_a_root_or_another() {
     let roots = Roots::checked(&both, None, checker).unwrap();
     let row = disk
         .store()
-        .record_existing(&roots, &roots.existing(&rp(&r2, "")).unwrap(), "local:c", 2)
+        .record_existing(
+            &roots,
+            &roots.existing(&rp(&r2, "")).unwrap(),
+            Some("local:c"),
+            2,
+        )
         .unwrap();
     assert_eq!(
         (row.kind, row.root.as_str(), row.path.as_str()),
@@ -1682,4 +1697,82 @@ fn a_holder_restamped_onto_the_directory_being_freed_is_weighed_again() {
     disk.renumber("other", y);
     let row = disk.record("other");
     assert_eq!((row.id.as_str(), row.dir_id), (e.id.as_str(), y));
+}
+
+// --- no write lock across a disk check ---
+
+/// A store call whose disk check blocks holds no write lock: another
+/// connection's write goes through meanwhile (the check is made before the
+/// transaction opens).
+#[test]
+fn a_disk_check_never_holds_the_write_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Instant;
+    let fx = Fx::new();
+    let r = fx.root("r");
+    fx.dir("r/p");
+    let roots = fx.roots(&["r"]);
+    let state = fx.base.join("state");
+    let db = WorkspaceDb::open(&state).unwrap();
+    let row = db
+        .store()
+        .record_existing(
+            &roots,
+            &roots.existing(&rp(&r, "p")).unwrap(),
+            Some("local:p"),
+            1,
+        )
+        .unwrap();
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let (state2, row2, roots2) = (state.clone(), row.clone(), roots.clone());
+    let worker = std::thread::spawn(move || {
+        let db = WorkspaceDb::open(&state2).unwrap();
+        let store = db.store();
+        let first = AtomicBool::new(true);
+        store.on_disk_read(move || {
+            // Only the first read blocks (the retry's don't).
+            if first.swap(false, Ordering::SeqCst) {
+                let _ = entered_tx.send(());
+                let _ = released.recv_timeout(Duration::from_secs(20));
+            }
+        });
+        store.validated(&roots2, &row2).unwrap()
+    });
+    entered.recv_timeout(Duration::from_secs(20)).unwrap();
+    // The write goes through at once: no lock held by the blocked check.
+    let started = Instant::now();
+    db.store().touch(&row.id, 99).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    release.send(()).unwrap();
+    // The row changed under the check: checked again once from its new
+    // state, and (the directory still there) it is current, as touched.
+    match worker.join().unwrap() {
+        Validity::Current { row, .. } => assert_eq!(row.last_used, 99),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The retirement is applied only to the row the disk check was made for:
+/// a record that changed meanwhile is checked from its new state.
+#[test]
+fn a_retirement_applies_only_to_the_row_that_was_checked() {
+    let disk = Disk::new(&["p"]);
+    let row = disk.record("p");
+    std::fs::remove_dir(disk.path("p")).unwrap();
+    // The caller's copy is stale (another writer touched the record).
+    disk.store().touch(&row.id, 50).unwrap();
+    assert_eq!(
+        disk.store().validated(&disk.roots, &row).unwrap(),
+        Validity::Gone
+    );
+    assert_eq!(
+        disk.store().by_id(&row.id).unwrap().unwrap().state,
+        WorkspaceState::Deleted
+    );
 }

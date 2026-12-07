@@ -1315,7 +1315,7 @@ impl HostBridge {
             if let Some(record) = shared {
                 launching.profiles.insert(record.profile_id.clone());
                 candidates.push(self.launch_candidate(route, &record, message.created_at));
-                let project = record.workspace.map(|w| w.project).unwrap_or_default();
+                let project = record.workspace.and_then(|w| w.project).unwrap_or_default();
                 waiting.insert(
                     record.status.session_id,
                     (record.status.request_id, project),
@@ -1374,7 +1374,10 @@ impl HostBridge {
             candidates.push(self.launch_candidate(route, &record, message.created_at));
             waiting.insert(
                 record.status.session_id.clone(),
-                (record.status.request_id.clone(), workspace.project.clone()),
+                (
+                    record.status.request_id.clone(),
+                    workspace.project.clone().unwrap_or_default(),
+                ),
             );
             launching.new.push(HostLaunch {
                 start: StartLaunch {

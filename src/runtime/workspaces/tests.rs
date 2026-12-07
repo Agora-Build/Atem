@@ -914,12 +914,18 @@ pub(super) fn atem_clone(fx: &Fx, repos: &Path, slug: &str, wt: &Path) {
 #[test]
 fn project_keys_are_the_origin_or_the_folder() {
     let fx = Fx::new();
-    let plain = fx.dir("Plain");
-    assert_eq!(project_key(&plain), "local:Plain");
-    let repo = fx.dir("repo");
-    git(&repo, &["init", "-q"]);
+    let roots = fx.roots(&["keys"]);
+    let root = fx.root("keys");
+    let at = |rel: &str| {
+        fx.dir(&format!("keys/{rel}"));
+        roots.existing(&rp(&root, rel)).unwrap()
+    };
+    let plain = at("Plain");
+    assert_eq!(project_key(&plain), KeyRead::NoGit("local:Plain".into()));
+    let repo = at("repo");
+    git(repo.dir(), &["init", "-q"]);
     git(
-        &repo,
+        repo.dir(),
         &[
             "remote",
             "add",
@@ -927,39 +933,100 @@ fn project_keys_are_the_origin_or_the_folder() {
             "https://github.com/Example/Repo.git",
         ],
     );
-    assert_eq!(project_key(&repo), "github.com/example/repo");
-    // Inside a repository: the repository's.
-    let sub = fx.dir("repo/sub");
-    assert_eq!(project_key(&sub), "github.com/example/repo");
-    // No origin: the repository root's folder.
-    let local = fx.dir("Local");
-    git(&local, &["init", "-q"]);
-    let inner = fx.dir("Local/inner");
-    assert_eq!(project_key(&inner), "local:Local");
     assert_eq!(
         project_key(&repo),
-        crate::memory::project::project_key_for(&repo)
+        KeyRead::Read("github.com/example/repo".into())
+    );
+    // Inside a repository: the repository's.
+    let sub = at("repo/sub");
+    assert_eq!(
+        project_key(&sub),
+        KeyRead::Read("github.com/example/repo".into())
+    );
+    // No origin: the repository root's folder.
+    let local = at("Local");
+    git(local.dir(), &["init", "-q"]);
+    let inner = at("Local/inner");
+    assert_eq!(project_key(&inner), KeyRead::Read("local:Local".into()));
+    assert_eq!(
+        project_key(&repo).key(),
+        Some(crate::memory::project::project_key_for(repo.dir()).as_str())
     );
     assert_eq!(
-        project_key(&inner),
-        crate::memory::project::project_key_for(&inner)
+        project_key(&inner).key(),
+        Some(crate::memory::project::project_key_for(inner.dir()).as_str())
     );
+    // A `.git` that Git can't read: no key, never the folder's.
+    let broken = at("Broken");
+    std::fs::write(broken.dir().join(".git"), "gitdir: /nowhere/at/all\n").unwrap();
+    assert_eq!(project_key(&broken), KeyRead::Unknown);
+    assert_eq!(project_key(&at("Broken/below")), KeyRead::Unknown);
 }
 
+/// Roots bound the search: a `.git` above the root (dotfiles in `~`) isn't
+/// looked at, so a directory under the root with none on the way is
+/// outside Git (its folder's key, no Git work), never in the repository
+/// above.
+#[test]
+fn a_git_above_the_root_is_out_of_view() {
+    let fx = Fx::new();
+    let home = fx.dir("home");
+    git(&home, &["init", "-q"]);
+    git(
+        &home,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/a/dotfiles.git",
+        ],
+    );
+    let roots = fx.roots(&["home/Dev"]);
+    fx.dir("home/Dev/Plain");
+    let at = roots.existing(&rp(&fx.root("home/Dev"), "Plain")).unwrap();
+    assert_eq!(project_key(&at), KeyRead::NoGit("local:Plain".into()));
+    assert!(!git_on_the_way(&at));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let work = crate::runtime::workspace_launch::GitWork::read(
+        &at,
+        Duration::from_secs(5),
+        deadline,
+        None,
+    );
+    assert_eq!(work, crate::runtime::workspace_launch::GitWork::default());
+}
+
+/// A Git that hangs: no key (ruling R10), never the folder's name, and
+/// never a wait past the call's bound.
 #[test]
 fn project_keys_never_wait_for_a_hanging_git() {
     let fx = Fx::new();
-    let stuck = fx.base.join("Stuck");
+    let roots = fx.roots(&["hang"]);
+    let stuck = fx.base.join("hang/Stuck");
     hanging_checkout(&stuck);
+    let at = roots.existing(&rp(&fx.root("hang"), "Stuck")).unwrap();
     let started = Instant::now();
     assert_eq!(
-        project_key_bounded(&stuck, Duration::from_millis(300)),
-        "local:Stuck"
+        project_key_until(&at, Duration::from_millis(300), None, None),
+        KeyRead::Unknown
     );
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "{:?}",
         started.elapsed()
+    );
+    // Cut short by a deadline, or for want of a slot: no key either.
+    let past = Instant::now();
+    assert_eq!(
+        project_key_until(&at, Duration::from_secs(5), Some(past), None),
+        KeyRead::Unknown
+    );
+    let slots = git::Slots::new(1);
+    let _held = slots.take(Instant::now()).unwrap();
+    let soon = Instant::now() + Duration::from_millis(100);
+    assert_eq!(
+        project_key_until(&at, Duration::from_secs(5), Some(soon), Some(&slots)),
+        KeyRead::Unknown
     );
 }
 
@@ -1159,6 +1226,9 @@ fn browse_marks_git_checkouts_known_workspaces_and_live_ones() {
     assert!(browse_result(root, String::new(), entries, more).is_ok());
 }
 
+/// Checkouts whose Git ran out of time are left out of the answer (ruling
+/// R10: it names a checkout's project, and none is guessed): never shown
+/// under their folder's name.
 #[test]
 fn browse_never_waits_for_git_past_its_deadline() {
     let fx = Fx::new();
@@ -1166,6 +1236,7 @@ fn browse_never_waits_for_git_past_its_deadline() {
     for name in ["s1", "s2", "s3", "s4"] {
         hanging_checkout(&fx.base.join("r").join(name));
     }
+    fx.dir("r/plain");
     let roots = fx.roots(&["r"]);
     let (known, live) = none();
     let limits = Limits {
@@ -1181,14 +1252,8 @@ fn browse_never_waits_for_git_past_its_deadline() {
         started.elapsed()
     );
     assert!(!more);
-    assert_eq!(names(&entries), vec!["s1", "s2", "s3", "s4"]);
-    for e in &entries {
-        assert!(e.git);
-        assert_eq!(
-            e.project.as_deref(),
-            Some(format!("local:{}", e.name).as_str())
-        );
-    }
+    assert_eq!(names(&entries), vec!["plain"]);
+    assert!(!entries[0].git);
 }
 
 #[test]
@@ -1208,4 +1273,20 @@ fn browse_refuses_what_existing_refuses() {
     assert_eq!(refused(rp(&root, "nope")), PathRefusal::NotFound);
     assert_eq!(refused(rp(&root, "file")), PathRefusal::NotDirectory);
     assert_eq!(refused(rp(&root, "theirs")), PathRefusal::NotOwned);
+}
+
+/// The Git slots every list job shares: at most `max` held at once, the
+/// rest waiting until their deadline, a slot given back when dropped.
+#[test]
+fn git_slots_bound_what_runs_at_once() {
+    let slots = git::Slots::new(2);
+    let soon = || Instant::now() + Duration::from_millis(50);
+    let a = slots.take(soon()).unwrap();
+    let _b = slots.take(soon()).unwrap();
+    assert_eq!(slots.taken(), 2);
+    // A clone is the same bound.
+    assert!(slots.clone().take(soon()).is_none());
+    drop(a);
+    assert_eq!(slots.taken(), 1);
+    assert!(slots.clone().take(soon()).is_some());
 }

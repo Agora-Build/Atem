@@ -7,7 +7,10 @@
 //! caller bounds how many browses run at once and gives up on one past its
 //! deadline, answering `busy` (`workspace_requests.rs`, the job budget of
 //! `workspace_launch.rs`).
-use super::{DirId, Own, PathRefusal, Roots, io_refusal, project_key_until};
+use super::{
+    DirId, KeyRead, Own, PathRefusal, Roots, git_on_the_way, io_refusal, project_key_in,
+    project_key_until,
+};
 #[cfg(test)]
 use atem_client::session::workspace::{BrowseEntry, MAX_BROWSE, is_workspace_id};
 use atem_client::session::workspace::{RootPath, browse_name_ok};
@@ -22,8 +25,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// How a browse bounds its Git: each call, the whole browse's (after which
-/// the checkouts left get their folder name's key), and how many run at
-/// once.
+/// the checkouts left have no key read, so they are left out: ruling R10),
+/// and how many run at once.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Limits {
     pub per_call: Duration,
@@ -39,15 +42,17 @@ pub(super) const LIMITS: Limits = Limits {
 
 /// One subdirectory a [`scan`] found: its name, its identity, its project
 /// key when it is a Git checkout (what a browse shows), and the project key
-/// a launch there takes (`key`: a checkout's own; else the browsed
-/// directory's when that is in a Git work tree; else `local:<name>`), what
-/// a scoped caller's scope is compared with.
+/// a launch there takes (`key`), what a scoped caller's scope is compared
+/// with: a checkout's own; else `local:<name>` when no `.git` is on the
+/// browsed directory's way up to its root; else the browsed directory's,
+/// read only for a scan that reads keys (a scoped caller's), none when it
+/// wasn't read or couldn't be (ruling R10: never a guess).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Subdir {
     pub name: String,
     pub id: DirId,
     pub project: Option<String>,
-    pub key: String,
+    pub key: Option<String>,
 }
 
 /// A directory's subdirectories as [`scan`] read them: the directory's own
@@ -66,12 +71,15 @@ pub struct Scan {
 /// user's, or writable by others and not sticky), and one whose name a
 /// request couldn't name ([`browse_name_ok`]: hidden, a control character,
 /// not UTF-8). Each Git checkout (a `.git` directory or file in it) with
-/// its project key (Git bounded: 2 s a call, 8 at once, 10 s in all, then
-/// the folder name's key); every subdirectory with the key a launch there
-/// takes ([`Subdir::key`]). `workspace_browse` marks the workspaces and the
-/// directories agents run in from the identities, when it answers.
-pub fn scan(roots: &Roots, rp: &RootPath, limit: usize) -> Result<Scan, PathRefusal> {
-    scan_limited(roots, rp, limit, LIMITS)
+/// its project key (Git bounded: 2 s a call, 8 at once, 10 s in all); one
+/// whose key couldn't be read in that time is left out too (ruling R10:
+/// the answer names a checkout's project, and none is guessed). Every
+/// subdirectory with the key a launch there takes ([`Subdir::key`]; the
+/// browsed directory's Git asked only with `keys`, for a scoped caller).
+/// `workspace_browse` marks the workspaces and the directories agents run
+/// in from the identities, when it answers.
+pub fn scan(roots: &Roots, rp: &RootPath, limit: usize, keys: bool) -> Result<Scan, PathRefusal> {
+    scan_limited(roots, rp, limit, keys, LIMITS)
 }
 
 /// [`scan`] as a browse answers it (tests): the first [`MAX_BROWSE`],
@@ -96,7 +104,7 @@ pub(super) fn browse_limited(
     live: &HashSet<DirId>,
     limits: Limits,
 ) -> Result<(Vec<BrowseEntry>, bool), PathRefusal> {
-    let scan = scan_limited(roots, rp, MAX_BROWSE, limits)?;
+    let scan = scan_limited(roots, rp, MAX_BROWSE, false, limits)?;
     let entries = scan
         .subdirs
         .into_iter()
@@ -119,6 +127,7 @@ pub(super) fn scan_limited(
     roots: &Roots,
     rp: &RootPath,
     limit: usize,
+    keys: bool,
     limits: Limits,
 ) -> Result<Scan, PathRefusal> {
     let at = roots.existing(rp)?;
@@ -159,33 +168,41 @@ pub(super) fn scan_limited(
     eligible.truncate(limit);
     let deadline = Instant::now() + limits.overall;
     // A subdirectory that isn't a checkout is in the browsed directory's
-    // repository, if that is in one (as a launch there reads its key).
-    let enclosing = enclosing_key(dir, limits, deadline);
-    let checkouts: Vec<PathBuf> = eligible
+    // repository when a `.git` is on its way (as a launch there reads its
+    // key): read only for a scoped caller's scan.
+    let in_git = git_on_the_way(&at);
+    let enclosing = (keys && in_git)
+        .then(|| project_key_until(&at, limits.per_call, Some(deadline), None).into_key())
+        .flatten();
+    let checkouts: Vec<(PathBuf, String)> = eligible
         .iter()
-        .map(|(name, _)| dir.join(name))
-        .filter(|dir| is_checkout(dir))
+        .map(|(name, _)| (dir.join(name), sub_path(at.path(), name)))
+        .filter(|(dir, _)| is_checkout(dir))
         .collect();
-    let mut keys: HashMap<PathBuf, String> = checkouts
+    let mut read: HashMap<PathBuf, KeyRead> = checkouts
         .iter()
-        .cloned()
+        .map(|(dir, _)| dir.clone())
         .zip(project_keys(&checkouts, limits, deadline))
         .collect();
     let subdirs = eligible
         .into_iter()
-        .map(|(name, id)| {
-            let project = keys.remove(&dir.join(&name));
-            let key = project.clone().unwrap_or_else(|| {
-                enclosing
-                    .clone()
-                    .unwrap_or_else(|| atem_client::project::local_project_key(&name))
-            });
-            Subdir {
+        .filter_map(|(name, id)| {
+            let (project, key) = match read.remove(&dir.join(&name)) {
+                // A checkout whose key couldn't be read: left out.
+                Some(KeyRead::Unknown) => return None,
+                Some(read) => {
+                    let project = read.into_key();
+                    (project.clone(), project)
+                }
+                None if in_git => (None, enclosing.clone()),
+                None => (None, Some(atem_client::project::local_project_key(&name))),
+            };
+            Some(Subdir {
                 project,
                 key,
                 id,
                 name,
-            }
+            })
         })
         .collect();
     Ok(Scan {
@@ -226,43 +243,40 @@ fn is_checkout(dir: &Path) -> bool {
         .is_ok_and(|meta| meta.file_type().is_dir() || meta.file_type().is_file())
 }
 
-/// `dir`'s project key when it is in a Git work tree (Git within
-/// `limits.per_call` and `deadline`); none outside one, or when Git can't
-/// tell in time.
-fn enclosing_key(dir: &Path, limits: Limits, deadline: Instant) -> Option<String> {
-    let left = limits
-        .per_call
-        .min(deadline.saturating_duration_since(Instant::now()));
-    let inside = super::git::run(dir, &["rev-parse", "--is-inside-work-tree"], left).ok()?;
-    (inside.trim() == "true").then(|| project_key_until(dir, limits.per_call, Some(deadline)))
+/// `name`'s path under the root, in the directory at `path`.
+fn sub_path(path: &str, name: &str) -> String {
+    match path {
+        "" => name.to_string(),
+        path => format!("{path}/{name}"),
+    }
 }
 
-/// Each of `dirs`' project key, in order, computed `limits.workers` at a
-/// time, each Git call within `limits.per_call` and none past `deadline`
-/// (the rest: their folder name's key).
-fn project_keys(dirs: &[PathBuf], limits: Limits, deadline: Instant) -> Vec<String> {
+/// Each of `dirs`' project key (a directory and its path under its root),
+/// in order, read `limits.workers` at a time, each Git call within
+/// `limits.per_call` and none past `deadline` (the rest:
+/// [`KeyRead::Unknown`]).
+fn project_keys(dirs: &[(PathBuf, String)], limits: Limits, deadline: Instant) -> Vec<KeyRead> {
     let next = AtomicUsize::new(0);
-    let keys: Vec<Mutex<Option<String>>> = dirs.iter().map(|_| Mutex::new(None)).collect();
+    let keys: Vec<Mutex<Option<KeyRead>>> = dirs.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|s| {
         for _ in 0..limits.workers.clamp(1, dirs.len().max(1)) {
             s.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(dir) = dirs.get(i) else { break };
-                    let key = project_key_until(dir, limits.per_call, Some(deadline));
+                    let Some((dir, path)) = dirs.get(i) else {
+                        break;
+                    };
+                    let key = project_key_in(dir, path, limits.per_call, Some(deadline), None);
                     *keys[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
                 }
             });
         }
     });
     keys.into_iter()
-        .zip(dirs)
-        .map(|(key, dir)| {
+        .map(|key| {
             key.into_inner()
                 .unwrap_or_else(|e| e.into_inner())
-                .unwrap_or_else(|| {
-                    atem_client::project::local_project_key(&super::git::folder_name(dir))
-                })
+                .unwrap_or(KeyRead::Unknown)
         })
         .collect()
 }
