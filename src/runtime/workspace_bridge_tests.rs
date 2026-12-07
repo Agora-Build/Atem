@@ -1624,6 +1624,29 @@ fn ws_message_query(rig: &LocalRig, publish: &hw::Request) -> hw::Request {
 
 /// Each recipient's delivery, by its state and code (`work`, `stored`,
 /// `refused:<code>`), in envelope order.
+/// The same message's receipt: its id, digest, sender and each
+/// recipient's delivery kind. A queued task's state and detail move with
+/// the host's passes, so a query is compared by these, not byte for byte.
+fn ws_same_message(got: &ResultBody, want: &ResultBody) {
+    let (ResultBody::Message { message: got_m }, ResultBody::Message { message: want_m }) =
+        (got, want)
+    else {
+        panic!("message results: {got:?} and {want:?}");
+    };
+    assert_eq!(
+        (&got_m.message_id, &got_m.digest, &got_m.sender),
+        (&want_m.message_id, &want_m.digest, &want_m.sender)
+    );
+    let ids = |m: &atem_client::session::messages::MessageReceipt| {
+        m.recipients
+            .iter()
+            .map(|r| r.recipient_id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(got_m), ids(want_m));
+    assert_eq!(ws_deliveries(got), ws_deliveries(want));
+}
+
 fn ws_deliveries(body: &ResultBody) -> Vec<String> {
     use atem_client::session::messages::Delivery;
     let ResultBody::Message { message } = body else {
@@ -1697,7 +1720,7 @@ fn ws_a_scoped_services_messages_follow_its_sessions_projects() {
         assert_eq!(ws_deliveries(&stored), ["stored", "refused:forbidden"]);
         // The query returns the stored receipt.
         let query = ws_message_query(&rig, &tasks);
-        assert_eq!(ws_ask(&mut rig, &service, &query).unwrap(), published);
+        ws_same_message(&ws_ask(&mut rig, &service, &query).unwrap(), &published);
         let query_notices = ws_message_query(&rig, &notices);
         assert_eq!(ws_ask(&mut rig, &service, &query_notices).unwrap(), stored);
 
@@ -1720,8 +1743,9 @@ fn ws_a_scoped_services_messages_follow_its_sessions_projects() {
         let key = crate::runtime::project_scope::task_project_key("local:proj-a");
         rig.until(|r| r.bridge.projects.matches(&key, WS_PROJECT) == Some(true))
             .await;
+        // Its task waits now (its session gone), so its state moved.
         let query = ws_message_query(&rig, &tasks);
-        assert_eq!(ws_ask(&mut rig, &service, &query).unwrap(), published);
+        ws_same_message(&ws_ask(&mut rig, &service, &query).unwrap(), &published);
     });
 }
 
