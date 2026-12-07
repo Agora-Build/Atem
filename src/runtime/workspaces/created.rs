@@ -40,9 +40,11 @@ pub struct CloneInfo {
 enum GitFile {
     /// None, a directory, a symlink: no worktree's link.
     None,
-    /// A `.git` file another user owns: whose clone it names can't be
-    /// trusted.
-    Foreign,
+    /// A clone of a repo no one can name: a `.git` file another user owns
+    /// (whose clone it names can't be trusted), or one naming a worktree of
+    /// another Atem store (`…/runtime/repos/<x>.git/worktrees/<n>`: another
+    /// profile's, or this one's moved).
+    Unknown,
     /// One of Atem's worktrees.
     Atem(CloneInfo),
     /// Another worktree's link (the owner's own).
@@ -73,11 +75,39 @@ fn git_file(dir: &Path, repos_dir: &Path, owner_of: &dyn Fn(&Metadata) -> u32) -
         return GitFile::None;
     }
     if owner_of(&meta) != unsafe { libc::getuid() } {
-        return GitFile::Foreign;
+        return GitFile::Unknown;
     }
-    match read_link(&gitfile).and_then(|target| clone_named(dir, &target, repos_dir)) {
-        Some(info) => GitFile::Atem(info),
-        None => GitFile::Other,
+    let Some(target) = read_link(&gitfile) else {
+        return GitFile::Other;
+    };
+    if let Some(info) = clone_named(dir, &target, repos_dir) {
+        return GitFile::Atem(info);
+    }
+    let target = dir.join(OsStr::from_bytes(&target));
+    let shaped = [normalized(&target), std::fs::canonicalize(&target).ok()]
+        .iter()
+        .flatten()
+        .any(|t| store_shaped(t));
+    if shaped {
+        GitFile::Unknown
+    } else {
+        GitFile::Other
+    }
+}
+
+/// `target` shaped as a worktree of an Atem store:
+/// `…/runtime/repos/<x>.git/worktrees/<n>`.
+fn store_shaped(target: &Path) -> bool {
+    let parts: Vec<&OsStr> = target.iter().collect();
+    match parts.as_slice() {
+        [.., runtime, repos, bare, worktrees, _name] => {
+            *runtime == "runtime"
+                && *repos == "repos"
+                && *worktrees == "worktrees"
+                && bare.len() > ".git".len()
+                && bare.as_bytes().ends_with(b".git")
+        }
+        _ => false,
     }
 }
 
@@ -170,9 +200,10 @@ fn worktree_under(store: &Path, target: &Path) -> Option<CloneInfo> {
 /// Every directory of `dirs_from_slash` (every directory from `/` down to
 /// one a launch resolved: [`super::Resolved::dirs_from_slash`]) that is a
 /// worktree of one of Atem's bare clones, outermost first, with which; and
-/// every one whose `.git` file another user owns, with none (a clone of a
-/// repo no one can name: whatever asks treats it as unknown, never as no
-/// clone).
+/// with none every one whose `.git` file another user owns, or names a
+/// worktree of another Atem store (`…/runtime/repos/<x>.git/worktrees/<n>`):
+/// a clone of a repo no one can name, which whatever asks treats as
+/// unknown, never as no clone.
 pub fn created_clones_on(
     dirs_from_slash: &[PathBuf],
     repos_dir: &Path,
@@ -182,7 +213,7 @@ pub fn created_clones_on(
 
 /// [`created_clones_on`] with who owns a `.git` file read by `owner_of`
 /// (the tests' seam).
-pub(super) fn clones_on(
+pub(crate) fn clones_on(
     dirs_from_slash: &[PathBuf],
     repos_dir: &Path,
     owner_of: &dyn Fn(&Metadata) -> u32,
@@ -191,7 +222,7 @@ pub(super) fn clones_on(
         .iter()
         .filter_map(|dir| match git_file(dir, repos_dir, owner_of) {
             GitFile::Atem(info) => Some((dir.clone(), Some(info))),
-            GitFile::Foreign => Some((dir.clone(), None)),
+            GitFile::Unknown => Some((dir.clone(), None)),
             GitFile::None | GitFile::Other => None,
         })
         .collect()

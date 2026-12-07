@@ -204,6 +204,20 @@ fn a_repos_agent_configuration_loads_only_where_every_clone_allows_it() {
     fx.dir("r/ok/sub");
     atem_clone(&fx, &repos, "other", &fx.base.join("r/ok/sub/off"));
     atem_clone(&fx, &repos, "nope", &fx.base.join("r/unknown"));
+    // A worktree of another Atem store (another profile's), and the
+    // owner's own worktree of anything else.
+    let other_store = fx.dir("r/other-store");
+    std::fs::write(
+        other_store.join(".git"),
+        b"gitdir: /elsewhere/.config/atem/runtime/repos/repo.git/worktrees/w\n",
+    )
+    .unwrap();
+    let owners = fx.dir("r/owners");
+    std::fs::write(
+        owners.join(".git"),
+        b"gitdir: /elsewhere/project/.git/worktrees/w\n",
+    )
+    .unwrap();
     let roots = fx.roots(&["r"]);
     let repo = |key: &str, agent_config: bool| RepoConfig {
         repo: key.into(),
@@ -225,6 +239,13 @@ fn a_repos_agent_configuration_loads_only_where_every_clone_allows_it() {
     assert!(!off("ok/sub"));
     assert!(off("ok/sub/off"), "inside a clone of a repo without it");
     assert!(off("unknown"), "a clone of no listed repo");
+    assert!(off("other-store"), "a worktree of another Atem store");
+    assert!(!off("owners"), "the owner's own worktree");
+    let at = roots.existing(&rp(&root, "other-store")).unwrap();
+    assert_eq!(
+        created_clones_on(&at.dirs_from_slash(), &repos),
+        vec![(other_store, None)]
+    );
 }
 
 // --- markers ---
@@ -371,7 +392,7 @@ impl Disk {
     fn marked(&self, id: &str, rel: &str) -> WorkspaceRow {
         write_marker(&self.path(rel), id).unwrap();
         let row = self.created(id, rel, false);
-        self.store().insert_created(&row).unwrap();
+        self.store().insert_created(&self.roots, &row).unwrap();
         row
     }
 
@@ -445,10 +466,10 @@ fn recording_inside_a_created_workspace_is_that_workspace() {
 fn one_live_record_per_directory_and_per_clone() {
     let disk = Disk::new(&["a", "b"]);
     let a = disk.created("ws-aaaaaaaaaaaa", "a", false);
-    disk.store().insert_created(&a).unwrap();
+    disk.store().insert_created(&disk.roots, &a).unwrap();
     // Another live record of the same directory.
     let mut again = disk.created("ws-bbbbbbbbbbbb", "a", false);
-    assert!(disk.store().insert_created(&again).is_err());
+    assert!(disk.store().insert_created(&disk.roots, &again).is_err());
     // Deleted, the directory is free again.
     disk.store()
         .set_state(&a.id, WorkspaceState::Deleted, Some("expired"))
@@ -457,10 +478,10 @@ fn one_live_record_per_directory_and_per_clone() {
     let deleted = disk.store().by_id(&a.id).unwrap().unwrap();
     assert_eq!(deleted.state, WorkspaceState::Deleted);
     assert_eq!(deleted.reason.as_deref(), Some("expired"));
-    disk.store().insert_created(&again).unwrap();
+    disk.store().insert_created(&disk.roots, &again).unwrap();
     // An id is never taken twice.
     again.dir_id = disk.at("b").id();
-    assert!(disk.store().insert_created(&again).is_err());
+    assert!(disk.store().insert_created(&disk.roots, &again).is_err());
     // One live record per clone.
     let c1 = disk.created("ws-cccccccccccc", "a", true);
     let mut c2 = disk.created("ws-dddddddddddd", "b", true);
@@ -468,12 +489,12 @@ fn one_live_record_per_directory_and_per_clone() {
     disk.store()
         .set_state(&again.id, WorkspaceState::Deleted, None)
         .unwrap();
-    disk.store().insert_created(&c1).unwrap();
-    assert!(disk.store().insert_created(&c2).is_err());
+    disk.store().insert_created(&disk.roots, &c1).unwrap();
+    assert!(disk.store().insert_created(&disk.roots, &c2).is_err());
     // An existing workspace has no repo, ref, clone or creator.
     let mut bad = disk.created("ws-eeeeeeeeeeee", "b", true);
     bad.kind = WorkspaceKind::Existing;
-    assert!(disk.store().insert_created(&bad).is_err());
+    assert!(disk.store().insert_created(&disk.roots, &bad).is_err());
 }
 
 #[test]
@@ -484,7 +505,7 @@ fn a_record_holding_a_reused_inode_gives_way_to_a_new_one() {
     // Another directory with the same device and inode, another birth.
     disk.renumber("new", renumbered(9, Some(200)));
     let row = disk.created("ws-nnnnnnnnnnnn", "new", false);
-    disk.store().insert_created(&row).unwrap();
+    disk.store().insert_created(&disk.roots, &row).unwrap();
     let old = disk.store().by_id(&old.id).unwrap().unwrap();
     assert_eq!(old.state, WorkspaceState::Deleted);
     assert_eq!(old.reason.as_deref(), Some(DIRECTORY_GONE));
@@ -499,7 +520,7 @@ fn the_records_are_listed_and_counted_live() {
         ("ws-dddddddddddd", "d"),
     ] {
         disk.store()
-            .insert_created(&disk.created(id, path, false))
+            .insert_created(&disk.roots, &disk.created(id, path, false))
             .unwrap();
     }
     let existing = disk.record("e");
@@ -533,7 +554,7 @@ fn the_records_are_listed_and_counted_live() {
 fn a_record_this_build_cannot_read_is_left_out() {
     let disk = Disk::new(&["a"]);
     let good = disk.created("ws-aaaaaaaaaaaa", "a", false);
-    disk.store().insert_created(&good).unwrap();
+    disk.store().insert_created(&disk.roots, &good).unwrap();
     // Rows the schema takes but this build doesn't: an id, a path and a
     // project of no form.
     for (id, path, project, ino) in [
@@ -551,15 +572,18 @@ fn a_record_this_build_cannot_read_is_left_out() {
             .unwrap();
     }
     assert_eq!(disk.store().list().unwrap(), vec![good]);
-    assert!(disk.store().by_id("ws-bbbbbbbbbbbb").is_err());
-    assert!(
+    // Looked up, it's none (and logged once), not an error for every
+    // lookup that meets it.
+    assert_eq!(disk.store().by_id("ws-bbbbbbbbbbbb").unwrap(), None);
+    assert_eq!(
         disk.store()
             .by_dir(DirId {
                 dev: 7,
                 ino: 4,
                 born: None
             })
-            .is_err()
+            .unwrap(),
+        None
     );
 }
 
@@ -742,7 +766,11 @@ fn an_existing_record_follows_a_remount() {
 #[test]
 fn recording_waits_for_a_record_it_cannot_check() {
     let mut disk = Disk::new(&["p", "a/ws/sub", "alias", "other"]);
+    // No birth times: nothing proves `alias` and `other` are those
+    // directories but their device and inode.
+    disk.renumber("p", renumbered(31, None));
     let p = disk.record("p");
+    disk.renumber("a/ws", renumbered(32, None));
     let ws = disk.marked("ws-aaaaaaaaaaaa", "a/ws");
     // `alias` and `other` are those directories under other names (the
     // identity seam), while their own paths are refused for now.
@@ -864,12 +892,12 @@ fn a_renumbered_created_workspace_is_found_by_its_content() {
     let clone_dir = disk.path("clone");
     atem_clone(&disk.fx, &disk.repos, "repo", &clone_dir);
     let clone = disk.created("ws-cccccccccccc", "clone", true);
-    disk.store().insert_created(&clone).unwrap();
+    disk.store().insert_created(&disk.roots, &clone).unwrap();
     let marked = disk.marked("ws-mmmmmmmmmmmm", "marked");
     let plain = disk.created("ws-pppppppppppp", "plain", false);
-    disk.store().insert_created(&plain).unwrap();
+    disk.store().insert_created(&disk.roots, &plain).unwrap();
     let theirs = disk.created("ws-tttttttttttt", "theirs", false);
-    disk.store().insert_created(&theirs).unwrap();
+    disk.store().insert_created(&disk.roots, &theirs).unwrap();
     write_marker(&disk.path("theirs"), "ws-zzzzzzzzzzzz").unwrap();
     // A stale record holding the clone's new device and inode with another
     // birth time.
@@ -919,7 +947,7 @@ fn a_clone_proves_only_its_own_record() {
     atem_clone(&disk.fx, &disk.repos, "repo", &a);
     atem_clone(&disk.fx, &disk.repos, "repo", &b);
     let row = disk.created("ws-aaaaaaaaaaaa", "a", true);
-    disk.store().insert_created(&row).unwrap();
+    disk.store().insert_created(&disk.roots, &row).unwrap();
     // `a` replaced by `b` (another worktree of the same clone).
     std::fs::remove_file(a.join(".git")).unwrap();
     std::fs::copy(b.join(".git"), a.join(".git")).unwrap();
@@ -1041,4 +1069,184 @@ fn the_workspace_db_is_never_opened_through_a_symlink() {
     fx.file("elsewhere.sqlite");
     symlink(fx.base.join("elsewhere.sqlite"), state.join(DB_FILE)).unwrap();
     assert!(WorkspaceDb::open(&state).is_err());
+}
+
+// --- round 4 ---
+
+/// A created record found by identity with another birth time (its
+/// directory restored elsewhere, its inode reused): its content decides
+/// where it is now, and it is re-stamped there, never retired for it.
+#[test]
+fn a_created_record_on_a_reused_inode_follows_its_content() {
+    let mut disk = Disk::new(&["c", "n", "m"]);
+    disk.renumber("c", renumbered(1, Some(1)));
+    let c = disk.marked("ws-cccccccccccc", "c");
+    // Restored: `c` is (5, born 5) now; (1) is `n`'s, born 9.
+    disk.renumber("c", renumbered(5, Some(5)));
+    disk.renumber("n", renumbered(1, Some(9)));
+    let n = disk.record("n");
+    assert_ne!(n.id, c.id);
+    let now = disk.store().by_id(&c.id).unwrap().unwrap();
+    assert_eq!(
+        (now.state, now.dir_id),
+        (WorkspaceState::Ready, renumbered(5, Some(5)))
+    );
+    // A created record inserted on its stored device and inode.
+    disk.renumber("c", renumbered(6, Some(6)));
+    disk.renumber("m", renumbered(5, Some(7)));
+    let m = disk.created("ws-mmmmmmmmmmmm", "m", false);
+    disk.store().insert_created(&disk.roots, &m).unwrap();
+    let now = disk.store().by_id(&c.id).unwrap().unwrap();
+    assert_eq!(
+        (now.state, now.dir_id),
+        (WorkspaceState::Ready, renumbered(6, Some(6)))
+    );
+    assert_eq!(disk.store().created_count().unwrap(), 2);
+}
+
+/// A re-stamp onto an identity another created record holds with another
+/// birth time moves that one off by its own content first.
+#[test]
+fn a_restamp_moves_a_created_holder_off_by_its_content() {
+    let mut disk = Disk::new(&["a", "b"]);
+    disk.renumber("a", renumbered(1, Some(1)));
+    let a = disk.marked("ws-aaaaaaaaaaaa", "a");
+    disk.renumber("b", renumbered(2, Some(2)));
+    let b = disk.marked("ws-bbbbbbbbbbbb", "b");
+    // Both restored: `a` has `b`'s device and inode (another birth).
+    disk.renumber("a", renumbered(2, Some(3)));
+    disk.renumber("b", renumbered(7, Some(7)));
+    match disk.store().validated(&disk.roots, &a).unwrap() {
+        Validity::Current { row, .. } => assert_eq!(row.dir_id, renumbered(2, Some(3))),
+        other => panic!("{other:?}"),
+    }
+    let b = disk.store().by_id(&b.id).unwrap().unwrap();
+    assert_eq!(
+        (b.state, b.dir_id),
+        (WorkspaceState::Ready, renumbered(7, Some(7)))
+    );
+}
+
+/// Content alone moves a record only onto its very directory: a copy
+/// restored elsewhere isn't it.
+#[test]
+fn content_moves_a_record_only_onto_its_own_directory() {
+    let disk = Disk::new(&["ws", "copy"]);
+    let ws = disk.marked("ws-aaaaaaaaaaaa", "ws");
+    std::fs::copy(disk.path("ws").join(MARKER), disk.path("copy").join(MARKER)).unwrap();
+    std::fs::remove_file(disk.path("ws").join(MARKER)).unwrap();
+    std::fs::remove_dir(disk.path("ws")).unwrap();
+    let copy = disk.record("copy");
+    assert_ne!(copy.id, ws.id);
+    assert_eq!(copy.kind, WorkspaceKind::Existing);
+    assert_eq!(disk.store().by_id(&ws.id).unwrap().unwrap().path, "ws");
+}
+
+/// A created record never moves onto a root itself (deleting the
+/// workspace would take the root): its own directory configured as a
+/// root, the lookup waits.
+#[test]
+fn a_created_record_never_moves_onto_a_root() {
+    let disk = Disk::new(&["a/ws"]);
+    let ws = disk.marked("ws-aaaaaaaaaaaa", "a/ws");
+    let new_root = disk.path("a/ws").to_str().unwrap().to_string();
+    let roots = Roots::checked(std::slice::from_ref(&new_root), None, checker(&[])).unwrap();
+    let at = roots.existing(&rp(&new_root, "")).unwrap();
+    assert!(matches!(
+        disk.store().record_existing(&roots, &at, "local:ws", 2),
+        Err(StoreError::Busy)
+    ));
+    assert_eq!(disk.store().by_id(&ws.id).unwrap(), Some(ws));
+}
+
+/// Nor onto a directory holding another live created record.
+#[test]
+fn a_created_record_never_moves_onto_a_directory_holding_another() {
+    let disk = Disk::new(&["moved/b"]);
+    // `a`'s directory is `moved` (its identity and marker), its record
+    // still at `p`; `b`, created, inside it.
+    write_marker(&disk.path("moved"), "ws-aaaaaaaaaaaa").unwrap();
+    let mut a = disk.created("ws-aaaaaaaaaaaa", "moved", false);
+    a.path = "p".into();
+    disk.store().insert_created(&disk.roots, &a).unwrap();
+    let b = disk.marked("ws-bbbbbbbbbbbb", "moved/b");
+    assert_eq!(
+        disk.store()
+            .enclosing(&disk.roots, &disk.at("moved"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(disk.store().by_id(&a.id).unwrap().unwrap().path, "p");
+    assert_eq!(disk.store().by_id(&b.id).unwrap(), Some(b));
+}
+
+/// The record content leads to can't be checked now: the lookup waits.
+#[test]
+fn content_whose_record_cannot_be_checked_waits() {
+    let mut disk = Disk::new(&["a/ws", "b"]);
+    let ws = disk.marked("ws-aaaaaaaaaaaa", "a/ws");
+    std::fs::copy(disk.path("a/ws").join(MARKER), disk.path("b").join(MARKER)).unwrap();
+    disk.roots.checker.foreign = [disk.path("a")].into();
+    assert!(matches!(
+        disk.store()
+            .record_existing(&disk.roots, &disk.at("b"), "local:b", 2),
+        Err(StoreError::Busy)
+    ));
+    assert_eq!(disk.store().by_id(&ws.id).unwrap(), Some(ws));
+}
+
+/// A record whose own path is refused under its root, while its birth
+/// time proves the caller's directory is its own (Linux), follows it there
+/// by identity; without a birth time it can't be told, and waits.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_record_refused_under_its_root_follows_its_proven_directory() {
+    let mut disk = Disk::new(&["p", "q", "x", "y"]);
+    disk.renumber(
+        "p",
+        DirId {
+            dev: 1,
+            ino: 9,
+            born: Some(5),
+        },
+    );
+    let p = disk.record("p");
+    disk.renumber("q", p.dir_id);
+    disk.roots.checker.foreign = [disk.path("p")].into();
+    let row = disk.record("q");
+    assert_eq!((row.id.as_str(), row.path.as_str()), (p.id.as_str(), "q"));
+    disk.renumber(
+        "x",
+        DirId {
+            dev: 1,
+            ino: 10,
+            born: None,
+        },
+    );
+    let x = disk.record("x");
+    disk.renumber("y", x.dir_id);
+    disk.roots.checker.foreign.insert(disk.path("x"));
+    assert!(matches!(
+        disk.store()
+            .record_existing(&disk.roots, &disk.at("y"), "local:y", 2),
+        Err(StoreError::Busy)
+    ));
+}
+
+/// A record this build can't read, holding the identity of a directory
+/// on the way down, blocks no launch under it.
+#[test]
+fn an_unreadable_record_on_the_way_down_blocks_nothing() {
+    let disk = Disk::new(&["a/b"]);
+    let a = disk.at("a").id();
+    disk.db
+        .execute(
+            "INSERT INTO workspaces(id, root, path, dev, ino, kind, project, state,
+                created_at, last_used, agent_config)
+            VALUES('ws-BAD', ?1, 'a', ?2, ?3, 'created', 'local:a', 'ready', 1, 1, 1)",
+            rusqlite::params![disk.root, a.dev as i64, a.ino as i64],
+        )
+        .unwrap();
+    let row = disk.record("a/b");
+    assert_eq!(row.path, "a/b");
 }

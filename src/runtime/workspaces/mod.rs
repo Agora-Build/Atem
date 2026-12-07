@@ -26,10 +26,20 @@
 //! the disk (and Git): callers run them off the async pass
 //! (`spawn_blocking`).
 //!
-//! One runtime per set of roots: Atem's clones are known by their store,
-//! `<state>/repos` of this runtime's profile, so a store moved elsewhere,
-//! or another profile's, isn't recognized (its worktrees read as the
-//! owner's own).
+//! Limits:
+//!
+//! - One runtime per set of roots: Atem's clones are known by their store,
+//!   `<state>/repos` of this runtime's profile. A worktree of another
+//!   store (another profile's, or this one moved) counts as a clone of a
+//!   repo no one can name (its configuration stays out), not as Atem's.
+//! - A created workspace moved within its root keeps its record only if a
+//!   launch (or a lookup by its content) reaches it at its new place before
+//!   a [`WorkspaceStore::validated`] of its record, which finds its old
+//!   path empty and retires the record.
+//! - A mount point under a root that is unmounted reads as a directory
+//!   gone under the root (not found, or another directory there), so the
+//!   records under it are retired; nothing on disk is removed because a
+//!   record was retired (Git's worktree metadata included).
 // Launches use the roots, the records, project keys and the created-clone
 // check; `workspace_browse` and created workspaces (their spots, markers,
 // states and lists) are wired by the next steps of
@@ -328,7 +338,9 @@ impl Checker {
 /// the user and lists no other member (a user private group, as `useradd`
 /// makes by default); else none. What remains: an ACL (POSIX or macOS)
 /// can let others write a directory whose mode bits don't say so, and no
-/// check here reads ACLs.
+/// check here reads ACLs; and a group's members don't list the users whose
+/// primary group it is, so another user whose primary gid is this group
+/// would go unseen.
 fn private_gid(uid: u32) -> Option<u32> {
     use std::ffi::CStr;
     let mut buf = vec![0 as libc::c_char; 16 * 1024];

@@ -1297,28 +1297,32 @@ fn ws_a_sessions_spot_follows_its_record() {
         let id = crate::runtime::workspaces::new_workspace_id();
         crate::runtime::workspaces::write_marker(&ws, &id).unwrap();
         let meta = std::fs::symlink_metadata(&ws).unwrap();
+        let roots = rig.bridge.work.config.roots().unwrap();
         rig.bridge
             .workspace_db()
             .unwrap()
             .store()
-            .insert_created(&crate::runtime::workspaces::WorkspaceRow {
-                id: id.clone(),
-                root: root.to_str().unwrap().into(),
-                path: "old/ws1".into(),
-                dir_id: crate::runtime::workspaces::DirId::of(&meta),
-                kind: WorkspaceKind::Created,
-                project: "local:ws1".into(),
-                state: WorkspaceState::Ready,
-                git_ref: None,
-                branch: None,
-                repo: None,
-                clone: None,
-                created_by: Some("member:owner".into()),
-                created_at: 1,
-                last_used: 1,
-                reason: None,
-                agent_config: true,
-            })
+            .insert_created(
+                &roots,
+                &crate::runtime::workspaces::WorkspaceRow {
+                    id: id.clone(),
+                    root: root.to_str().unwrap().into(),
+                    path: "old/ws1".into(),
+                    dir_id: crate::runtime::workspaces::DirId::of(&meta),
+                    kind: WorkspaceKind::Created,
+                    project: "local:ws1".into(),
+                    state: WorkspaceState::Ready,
+                    git_ref: None,
+                    branch: None,
+                    repo: None,
+                    clone: None,
+                    created_by: Some("member:owner".into()),
+                    created_at: 1,
+                    last_used: 1,
+                    reason: None,
+                    agent_config: true,
+                },
+            )
             .unwrap();
         let sid = ws_session(&mut rig, &ws).await;
         assert_eq!(

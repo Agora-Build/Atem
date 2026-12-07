@@ -520,4 +520,55 @@ mod tests {
         );
         assert!(off(&[Some("denied.git"), Some("allowed.git")]));
     }
+
+    /// A `.git` file another user owns reads as a clone no one can name
+    /// (the ownership seam of `created_clones_on`), which keeps the repo's
+    /// configuration out whatever the listed repos allow.
+    #[test]
+    fn another_users_git_file_keeps_the_repo_configuration_out() {
+        use std::os::unix::fs::MetadataExt;
+        let (_profile, _scope) = crate::test_profile::temp();
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let repos = tmp.path().join("state/repos");
+        std::fs::write(
+            ws.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                repos.join("allowed.git/worktrees/ws").display()
+            ),
+        )
+        .unwrap();
+        let foreign = std::fs::symlink_metadata(ws.join(".git")).unwrap().ino();
+        let owner = |meta: &std::fs::Metadata| {
+            if meta.ino() == foreign {
+                meta.uid().wrapping_add(1)
+            } else {
+                meta.uid()
+            }
+        };
+        let names = |owner: &dyn Fn(&std::fs::Metadata) -> u32| -> Vec<Option<String>> {
+            crate::runtime::workspaces::created::clones_on(std::slice::from_ref(&ws), &repos, owner)
+                .into_iter()
+                .map(|(_, clone)| clone.map(|c| c.bare_name))
+                .collect()
+        };
+        let config = Config {
+            repos: vec![repo("example.com/a/allowed", true)],
+            ..Default::default()
+        };
+        let off = |names: &[Option<String>]| {
+            let names: Vec<Option<&str>> = names.iter().map(|n| n.as_deref()).collect();
+            DirFacts::of("p", &names).repo_config_off(&config)
+        };
+        // This user's: a clone of a repo that allows it.
+        let own = names(&|meta: &std::fs::Metadata| meta.uid());
+        assert_eq!(own, vec![Some("allowed.git".to_string())]);
+        assert!(!off(&own));
+        // Another user's: unknown, out.
+        let theirs = names(&owner);
+        assert_eq!(theirs, vec![None]);
+        assert!(off(&theirs));
+    }
 }
