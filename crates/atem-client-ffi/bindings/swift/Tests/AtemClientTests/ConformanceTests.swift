@@ -1,8 +1,9 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
 // framing-size-v1.json) and the host-work request, result_id, answers, reply
-// result and routes result vectors (fixtures/host-work/requests-v1.json) run
-// through the Swift binding, the same checks as the Kotlin
+// result, routes result and workspace result vectors
+// (fixtures/host-work/requests-v1.json) run through the Swift binding, the
+// same checks as the Kotlin
 // (bindings/kotlin/Conformance.kt) and WASM (bindings/js/conformance.mjs)
 // runs. ATEM_FIXTURES names the fixtures directory.
 import CryptoKit
@@ -3141,12 +3142,17 @@ final class ConformanceTests: XCTestCase {
                 let text = c["raw"] != nil ? s(c["raw"]) : js(o(c["message"]))
                 try eq(hostWorkRequestValid(messageJson: text), c["valid"] as! Bool, s(c["name"]))
             }
-            for name in ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session"] {
+            for name in ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete"] {
                 try eq(cases.contains { s($0["name"]) == name && ($0["valid"] as! Bool) }, true, name)
+            }
+            // A launch without its workspace isn't sealed any more
+            // (host.workspaces).
+            for name in ["approved_profile_launch_without_workspace", "launch_without_workspace_is_refused"] {
+                try eq(cases.contains { s($0["name"]) == name && !($0["valid"] as! Bool) }, true, name)
             }
             try eq(hostWorkRequestValid(messageJson: "not json"), false)
             let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 23)
+            try eq(answers.count, 48)
             for c in answers {
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
             }
@@ -3294,9 +3300,35 @@ final class ConformanceTests: XCTestCase {
             try eq(listed > 0, true, "a result listing the session")
         }
 
+        // Every workspaces, browse and workspace_deleted result of the
+        // vectors (results; host.workspaces) through hostWorkResultAnswers,
+        // as the answer to its request (workspace_list,
+        // workspace_browse_subdirectory and workspace_delete, whose id, host,
+        // directory and workspace every result of that kind names): it
+        // answers exactly when it is valid.
+        check("host work: workspace results read as the core reads them (host.workspaces)") {
+            for (kind, name, count) in [
+                ("workspaces", "workspace_list", 62),
+                ("browse", "workspace_browse_subdirectory", 31),
+                ("workspace_deleted", "workspace_delete", 6),
+            ] {
+                guard let c = a(requests["cases"]).map(o).first(where: { s($0["name"]) == name }) else {
+                    throw Failure(description: "\(name) missing")
+                }
+                let request = js(o(c["message"]))
+                try eq(hostWorkRequestValid(messageJson: request), true, name)
+                let results = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == kind }
+                try eq(results.count, count, kind)
+                try eq(results.contains { $0["valid"] as! Bool }, true, "\(kind): a valid result")
+                for r in results {
+                    try eq(hostWorkResultAnswers(requestJson: request, resultJson: js(o(r["result"]))), r["valid"] as! Bool, s(r["name"]))
+                }
+            }
+        }
+
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 161)
+        XCTAssertEqual(passed, 162)
     }
 }

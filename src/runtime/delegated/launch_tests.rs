@@ -78,6 +78,7 @@ fn phone_launch(rig: &mut LocalRig, phone: &Authority, ms: u64) -> String {
         profile_id: "p".into(),
         profile_revision: 1,
         expires_at: host_now().wall_ms + ms,
+        workspace: rig.workspace(),
     };
     let ResultBody::Launch { launch } = as_phone(rig, phone, &req).unwrap() else {
         panic!("a launch result");
@@ -811,6 +812,7 @@ fn a_damaged_control_state_makes_a_services_launch_busy_storing_nothing() {
                 profile_id: "p".into(),
                 profile_revision: 1,
                 expires_at: host_now().wall_ms + HOUR_MS,
+                workspace: rig.workspace(),
             };
             (request_id, req)
         };

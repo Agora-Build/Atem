@@ -31,7 +31,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 use support::astation::{ASTATION, Event, FakeAstation, RelayEvent, Reply, write_verified_pairing};
-use support::delegated::{Dev, HostIds, WAIT, enqueue, hosting_toml, private, task};
+use support::delegated::{Dev, HostIds, HostRig, WAIT, enqueue, hosting_toml, private, task};
 use support::host_clock::HostClock;
 use support::r9::{Router, client_ms, write_pin};
 use support::r9log::{MAC, TestLog, auth, secret};
@@ -369,6 +369,16 @@ struct Rig {
     hook: Hook,
     relay_url: String,
     log: TestLog,
+}
+
+impl HostRig for Rig {
+    fn config_dir(&self) -> PathBuf {
+        self.sandbox.config()
+    }
+
+    fn fake_dir(&self) -> PathBuf {
+        self.sandbox.dir.path().join("fake")
+    }
 }
 
 impl Rig {
@@ -961,7 +971,7 @@ fn an_opted_out_host_keeps_a_revoke_and_its_feed_and_admits_new_tasks_v1() {
     for feature in ["host.delegated", "host.senders"] {
         assert!(!features.iter().any(|f| f == feature), "{features:?}");
     }
-    let launch = mac.session(&mut router);
+    let launch = mac.session(&mut router, &rig);
     let new = task(IDS, &launch, "V1_AFTER_OPT_OUT", 60_000);
     enqueue(&mut mac, &mut router, &new);
     let record: String = rig

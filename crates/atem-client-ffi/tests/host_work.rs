@@ -10,8 +10,11 @@
 //! (`host_work_result_answers`) over every `answers` case, the owner's
 //! `reply_query` of a selector task in each reply state among them, and
 //! `host_routes` (`host.routes`, agreed with Astation, #120 comment
-//! 7370905131) with every `routes` result. The Swift, Kotlin and JS suites
-//! run the same vectors against the same exports.
+//! 7370905131) with every `routes` result, and agent workspaces
+//! (`host.workspaces`: `host_launch` with its required `workspace`,
+//! `workspace_list`, `workspace_browse`, `workspace_delete`) with every
+//! `workspaces`, `browse` and `workspace_deleted` result. The Swift, Kotlin
+//! and JS suites run the same vectors against the same exports.
 use atem_client_ffi::host_work::host_work_result_id;
 use serde_json::Value;
 
@@ -101,11 +104,29 @@ fn every_request_case_reads_as_the_vectors_say() {
         "work_resolve_selector_task",
         "list_routes",
         "list_routes_of_a_session",
+        "approved_profile_launch_workspace_id",
+        "approved_profile_launch_workspace_path",
+        "approved_profile_launch_workspace_create",
+        "workspace_list",
+        "workspace_browse_root",
+        "workspace_delete",
     ] {
         assert!(
             cases
                 .iter()
                 .any(|c| c["name"] == name && c["valid"] == true),
+            "{name}"
+        );
+    }
+    // A launch without its workspace isn't sealed any more.
+    for name in [
+        "approved_profile_launch_without_workspace",
+        "launch_without_workspace_is_refused",
+    ] {
+        assert!(
+            cases
+                .iter()
+                .any(|c| c["name"] == name && c["valid"] == false),
             "{name}"
         );
     }
@@ -120,7 +141,7 @@ fn every_answers_case_correlates_as_the_vectors_say() {
     use atem_client_ffi::host_work::host_work_result_answers;
     let file = vectors();
     let cases = file["answers"].as_array().unwrap();
-    assert_eq!(cases.len(), 23);
+    assert_eq!(cases.len(), 48);
     for case in cases {
         assert_eq!(
             host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
@@ -413,4 +434,50 @@ fn every_routes_result_reads_as_the_vectors_say() {
         );
     }
     assert!(listed > 0);
+}
+
+/// Every `workspaces`, `browse` and `workspace_deleted` result of the
+/// vectors (`results`; `host.workspaces`) through `host_work_result_answers`,
+/// as the answer to its request (`workspace_list`, `workspace_browse_subdirectory`
+/// and `workspace_delete`, whose `id`, `host`, directory and workspace every
+/// result of that kind names): it answers exactly when it is valid, so every
+/// form, positive and negative, is read by the bindings as the core reads
+/// it.
+#[test]
+fn every_workspace_result_reads_as_the_vectors_say() {
+    use atem_client_ffi::host_work::{host_work_request_valid, host_work_result_answers};
+    let file = vectors();
+    let named = |name: &str| -> Value {
+        file["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("{name}"))["message"]
+            .clone()
+    };
+    for (kind, request, count) in [
+        ("workspaces", "workspace_list", 62),
+        ("browse", "workspace_browse_subdirectory", 31),
+        ("workspace_deleted", "workspace_delete", 6),
+    ] {
+        let request = named(request);
+        assert!(host_work_request_valid(request.to_string()), "{kind}");
+        let results: Vec<&Value> = file["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["result"]["result"]["kind"] == kind)
+            .collect();
+        assert_eq!(results.len(), count, "{kind}");
+        assert!(results.iter().any(|c| c["valid"] == true), "{kind}");
+        for case in results {
+            assert_eq!(
+                host_work_result_answers(request.to_string(), case["result"].to_string()),
+                case["valid"].as_bool().unwrap(),
+                "{}",
+                case["name"]
+            );
+        }
+    }
 }

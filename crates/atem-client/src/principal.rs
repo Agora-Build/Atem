@@ -181,9 +181,16 @@ impl Need {
             ("session", "control_records") => Need::ControlRecords,
             ("session", "alert_list") => Need::Alerts,
             ("session", "host_enc_key_get" | "host_enc_key_new") => Need::HostEncKey,
-            ("session", "host_profiles" | "host_launch" | "host_launch_query") => {
-                Need::Op(Op::Launch)
-            }
+            // Agent workspaces (`host.workspaces`, designs/agent-workspaces.md
+            // §4): listing and browsing them, and choosing or creating one
+            // with `host_launch`, need what launching needs; deleting one
+            // Atem created, only `view` (owner decision).
+            (
+                "session",
+                "host_profiles" | "host_launch" | "host_launch_query" | "workspace_list"
+                | "workspace_browse",
+            ) => Need::Op(Op::Launch),
+            ("session", "workspace_delete") => Need::Op(Op::View),
             // Directed work. `work_interrupt` and `work_resolve` (delegated
             // host work, I.4.5) are directed-work requests like the rest: the
             // channel checks `notify` before decoding and a native member
@@ -196,7 +203,9 @@ impl Need {
                 "work_enqueue" | "work_query" | "reply_query" | "work_cancel" | "work_complete"
                 | "work_interrupt" | "work_resolve" | "host_routes",
             ) => Need::Op(Op::Notify),
-            ("session", "message_publish" | "message_query" | "attachment_put") => Need::Op(Op::Message),
+            ("session", "message_publish" | "message_query" | "attachment_put") => {
+                Need::Op(Op::Message)
+            }
             ("session", "membership") => Need::Op(Op::View),
             ("terminal", "input" | "resize") => Need::Op(Op::Terminal),
             ("terminal", "stop") => Need::Op(Op::Stop),
@@ -785,9 +794,13 @@ impl Authority {
         match (&self.scope, need) {
             (_, Need::Control) => control,
             (_, Need::RevokeGrant) => self.client_kind != ClientKind::Browser && control,
-            (_, Need::HostPolicy | Need::ControlRecords | Need::HostEncKey | Need::HostSendersStatus) => {
-                self.client_kind == ClientKind::Native
-            }
+            (
+                _,
+                Need::HostPolicy
+                | Need::ControlRecords
+                | Need::HostEncKey
+                | Need::HostSendersStatus,
+            ) => self.client_kind == ClientKind::Native,
             (_, Need::Alerts) => self.client_kind == ClientKind::Native && control,
             (None, Need::Seen) => control,
             (Some(scope), Need::Seen) => control && scope.ops.contains(&Op::Approval),

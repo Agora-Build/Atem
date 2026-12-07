@@ -1,8 +1,9 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
 // framing-size-v1.json) and the host-work request, result_id, answers, reply
-// result and routes result vectors (fixtures/host-work/requests-v1.json) run
-// through the Kotlin binding (UniFFI + JNA), the same checks as the WASM
+// result, routes result and workspace result vectors
+// (fixtures/host-work/requests-v1.json) run through the Kotlin binding
+// (UniFFI + JNA), the same checks as the WASM
 // (bindings/js/conformance.mjs) and Swift runs. Usage:
 //   java -Djna.library.path=<dir of libatem_client_ffi.so> -cp … \
 //     atem.bindings.test.ConformanceKt <fixtures dir>
@@ -2630,12 +2631,16 @@ fun main(args: Array<String>) {
             val text = if (c.obj().containsKey("raw")) c["raw"].s() else Json.write(c["message"])
             eq(hostWorkRequestValid(text), c["valid"] as Boolean, c["name"].s())
         }
-        for (name in listOf("work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session")) {
+        for (name in listOf("work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete")) {
             eq(cases.any { it["name"] == name && it["valid"] == true }, true, name)
+        }
+        // A launch without its workspace isn't sealed any more (host.workspaces).
+        for (name in listOf("approved_profile_launch_without_workspace", "launch_without_workspace_is_refused")) {
+            eq(cases.any { it["name"] == name && it["valid"] == false }, true, name)
         }
         eq(hostWorkRequestValid("not json"), false)
         val answers = requests["answers"].arr()
-        eq(answers.size, 23)
+        eq(answers.size, 48)
         for (c in answers) {
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), c["answers"] as Boolean, c["name"].s())
         }
@@ -2753,6 +2758,28 @@ fun main(args: Array<String>) {
             eq(hostWorkResultAnswers(Json.write(one), Json.write(c["result"])), listsIt, "${c["name"].s()}: asked for one session")
         }
         eq(listed > 0, true, "a result listing the session")
+    }
+
+    // Every workspaces, browse and workspace_deleted result of the vectors
+    // (results; host.workspaces) through hostWorkResultAnswers, as the answer
+    // to its request (workspace_list, workspace_browse_subdirectory and
+    // workspace_delete, whose id, host, directory and workspace every result
+    // of that kind names): it answers exactly when it is valid.
+    check("host work: workspace results read as the core reads them (host.workspaces)") {
+        for ((kind, name, count) in listOf(
+            Triple("workspaces", "workspace_list", 62),
+            Triple("browse", "workspace_browse_subdirectory", 31),
+            Triple("workspace_deleted", "workspace_delete", 6),
+        )) {
+            val request = requests["cases"].arr().first { it["name"] == name }["message"]
+            eq(hostWorkRequestValid(Json.write(request)), true, name)
+            val results = requests["results"].arr().filter { it["result"]["result"]["kind"] == kind }
+            eq(results.size, count, kind)
+            eq(results.any { it["valid"] == true }, true, "$kind: a valid result")
+            for (c in results) {
+                eq(hostWorkResultAnswers(Json.write(request), Json.write(c["result"])), c["valid"] as Boolean, c["name"].s())
+            }
+        }
     }
 
     println("kotlin conformance: $passed passed, ${failures.size} failed")

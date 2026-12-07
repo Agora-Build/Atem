@@ -1,8 +1,9 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
 // framing-size-v1.json) and the host-work request, result_id, answers, reply
-// result and routes result vectors (fixtures/host-work/requests-v1.json) run
-// through the WASM binding under Node. Usage:
+// result, routes result and workspace result vectors
+// (fixtures/host-work/requests-v1.json) run through the WASM binding under
+// Node. Usage:
 //   node conformance.mjs <wasm-bindgen nodejs pkg dir> <fixtures dir>
 // The same checks run through Kotlin (bindings/kotlin/Conformance.kt) and
 // Swift (bindings/swift/Tests/…/ConformanceTests.swift).
@@ -2226,11 +2227,15 @@ check("host work: result_id known answers and the reply check (§11.5)", () => {
 // answers case correlated as the connection correlates a result it reads.
 check("host work: request vectors and result correlation (§11.2, §11.5)", () => {
   for (const c of requests.cases) eq(m.hostWorkRequestValid(c.raw !== undefined ? c.raw : str(c.message)), c.valid, c.name);
-  for (const name of ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session"]) {
+  for (const name of ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete"]) {
     if (!requests.cases.some((c) => c.name === name && c.valid)) throw new Error(`${name} missing`);
   }
+  // A launch without its workspace isn't sealed any more (host.workspaces).
+  for (const name of ["approved_profile_launch_without_workspace", "launch_without_workspace_is_refused"]) {
+    if (!requests.cases.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
+  }
   eq(m.hostWorkRequestValid("not json"), false);
-  eq(requests.answers.length, 23);
+  eq(requests.answers.length, 48);
   for (const c of requests.answers) eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), c.answers, c.name);
   // Read as strictly as the connection reads a record: a duplicate key
   // (here a wrong `re` before the right one) is no result.
@@ -2343,6 +2348,26 @@ check("host work: routes results read as the core reads them (host_routes)", () 
     eq(m.hostWorkResultAnswers(str(one), str(c.result)), listsIt, `${c.name}: asked for one session`);
   }
   eq(listed > 0, true, "a result listing the session");
+});
+
+// Every workspaces, browse and workspace_deleted result of the vectors
+// (results; host.workspaces) through hostWorkResultAnswers, as the answer to
+// its request (workspace_list, workspace_browse_subdirectory and
+// workspace_delete, whose id, host, directory and workspace every result of
+// that kind names): it answers exactly when it is valid.
+check("host work: workspace results read as the core reads them (host.workspaces)", () => {
+  for (const [kind, name, count] of [
+    ["workspaces", "workspace_list", 62],
+    ["browse", "workspace_browse_subdirectory", 31],
+    ["workspace_deleted", "workspace_delete", 6],
+  ]) {
+    const request = requests.cases.find((c) => c.name === name).message;
+    eq(m.hostWorkRequestValid(str(request)), true, name);
+    const results = requests.results.filter((c) => c.result.result.kind === kind);
+    eq(results.length, count, kind);
+    eq(results.some((c) => c.valid), true, `${kind}: a valid result`);
+    for (const c of results) eq(m.hostWorkResultAnswers(str(request), str(c.result)), c.valid, c.name);
+  }
 });
 
 console.log(`wasm conformance: ${passed} passed, ${failures.length} failed`);

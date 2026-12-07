@@ -2184,6 +2184,13 @@ impl HostBridge {
                 ..
             } => self.work_resolve(&a, req, task_id, resolution),
             Request::WorkInterrupt { task_id, .. } => self.work_interrupt(&a, req, task_id, cx),
+            // Agent workspaces (designs/agent-workspaces.md §4): not served
+            // yet (the channel queues none of them, and the welcome doesn't
+            // list `host.workspaces`); answered as an op this host doesn't
+            // take.
+            Request::WorkspaceList { .. }
+            | Request::WorkspaceBrowse { .. }
+            | Request::WorkspaceDelete { .. } => Err("unsupported_version".into()),
             Request::Publish { .. }
             | Request::MessageQuery { .. }
             | Request::AttachmentPut { .. } => unreachable!(),
@@ -3286,6 +3293,18 @@ mod local_tests {
     }
 
     impl LocalRig {
+        /// The rig's project directory (its profiles' `cwd`) as a
+        /// `host_launch` workspace: `{root, path}`, the rig's root and
+        /// `project` (the host ignores it until workspaces are built).
+        fn workspace(&self) -> atem_client::session::workspace::WorkspaceSpec {
+            atem_client::session::workspace::WorkspaceSpec::Path(
+                atem_client::session::workspace::RootPath {
+                    root: self.fake.parent().unwrap().to_str().unwrap().into(),
+                    path: "project".into(),
+                },
+            )
+        }
+
         async fn new(root: &Path) -> Self {
             let app = App::new();
             let mut bridge =

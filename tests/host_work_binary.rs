@@ -13,7 +13,7 @@ use support::astation::{ASTATION, FakeAstation, write_encryption_mode, write_ver
 use support::host_clock::{Delegated, HostClock};
 use support::r9::{Out, Router, client_ms, write_pin};
 use support::r9log::{self, MAC, TestLog, auth, secret};
-use support::{Sandbox, within};
+use support::{Sandbox, home_workspace, within};
 
 /// The longest a "wait until" helper waits. A passing run never gets near it;
 /// a slow runner (the Intel macOS CI one takes ~340 s for ~45 s of tests) needs
@@ -349,7 +349,10 @@ impl Dev {
         let deadline = Instant::now() + WAIT;
         loop {
             let id = uuid();
-            self.send_raw(r, json!({"type":"session","data":{"v":1,"op":"list","id":id}}));
+            self.send_raw(
+                r,
+                json!({"type":"session","data":{"v":1,"op":"list","id":id}}),
+            );
             let sessions = self.wait(r, |v| v["op"] == "sessions");
             if sessions["sessions"]
                 .as_array()
@@ -416,9 +419,12 @@ impl Dev {
             );
         }
     }
-    fn launch(&mut self, r: &mut Router, rid: &str) -> Value {
+    /// Its `host_launch` of profile `backend` in `home` (the rig's
+    /// sandbox home, the profile's `cwd`).
+    fn launch(&mut self, r: &mut Router, rid: &str, home: &Path) -> Value {
         self.request(r, json!({"op":"host_launch","host":host(),"request_id":rid,
-            "profile_id":"backend","profile_revision":1,"expires_at":r9log::host_now().wall_ms+60_000}))
+            "profile_id":"backend","profile_revision":1,"expires_at":r9log::host_now().wall_ms+60_000,
+            "workspace":home_workspace(home)}))
     }
     fn launched(&mut self, r: &mut Router, rid: &str) -> Value {
         let deadline = Instant::now() + WAIT;
@@ -634,7 +640,7 @@ fn a_service_task_takes_a_reply_from_its_target_session_only() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let first = task(&launch, "Answer with atem message reply");
     enqueue(&mut dev, &mut r, &first);
@@ -795,14 +801,29 @@ impl Watch {
             .unwrap_or_default()
     }
 
-    fn until(&mut self, r: &mut Router, what: &str, done: impl Fn(&Watch) -> bool) -> (Vec<Value>, Vec<Value>) {
+    fn until(
+        &mut self,
+        r: &mut Router,
+        what: &str,
+        done: impl Fn(&Watch) -> bool,
+    ) -> (Vec<Value>, Vec<Value>) {
         let (c0, v0) = (self.control_seen.len(), self.viewer_seen.len());
         let deadline = Instant::now() + WAIT;
         while !done(self) {
-            assert!(Instant::now() < deadline, "{what}: {:?}", self.control_seen[c0..].iter().filter(|v| v["__type"] != "terminal").collect::<Vec<_>>());
+            assert!(
+                Instant::now() < deadline,
+                "{what}: {:?}",
+                self.control_seen[c0..]
+                    .iter()
+                    .filter(|v| v["__type"] != "terminal")
+                    .collect::<Vec<_>>()
+            );
             self.step(r);
         }
-        (self.control_seen[c0..].to_vec(), self.viewer_seen[v0..].to_vec())
+        (
+            self.control_seen[c0..].to_vec(),
+            self.viewer_seen[v0..].to_vec(),
+        )
     }
 }
 
@@ -819,7 +840,7 @@ fn view_only_attachments_never_see_a_live_tag() {
     let mut r = Router::new(&rig.astation);
     let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    sender.launch(&mut r, &rid);
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = sender.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let pg = launch["process_gen"].as_str().unwrap().to_string();
@@ -847,10 +868,14 @@ fn view_only_attachments_never_see_a_live_tag() {
     // terminal; the viewer gets the placeholder and no frame in the turn.
     let first = long_task(&launch, "First framed task");
     enqueue(&mut sender, &mut r, &first);
-    let (c, v) = w.until(&mut r, "the first prompt on the control holder's terminal", |w| {
-        let text = user_texts(&w.control_seen).concat();
-        tag_in(&text).is_some_and(|tag| w.control_screen().contains(&tag))
-    });
+    let (c, v) = w.until(
+        &mut r,
+        "the first prompt on the control holder's terminal",
+        |w| {
+            let text = user_texts(&w.control_seen).concat();
+            tag_in(&text).is_some_and(|tag| w.control_screen().contains(&tag))
+        },
+    );
     let tag1 = tag_in(&user_texts(&w.control_seen).concat()).unwrap();
     let (c2, v2) = w.until(&mut r, "the viewer's user message", |w| {
         user_texts(&w.viewer_seen)
@@ -858,7 +883,10 @@ fn view_only_attachments_never_see_a_live_tag() {
             .any(|t| t.contains("First framed task"))
     });
     let during: Vec<Value> = [v, v2].concat();
-    assert!(frames_in(&during).is_empty(), "frames during the turn: {during:?}");
+    assert!(
+        frames_in(&during).is_empty(),
+        "frames during the turn: {during:?}"
+    );
     let control_text = user_texts(&[c, c2].concat())
         .into_iter()
         .find(|t| t.contains("First framed task"))
@@ -893,13 +921,19 @@ fn view_only_attachments_never_see_a_live_tag() {
     // Two framed prompts back to back: each pauses the viewer's frames, and
     // neither tag reaches its chat.
     wait_state(&mut sender, &mut r, &first["task_id"], "awaiting_result");
-    let (second, third) = (long_task(&launch, "Second framed task"), long_task(&launch, "Third framed task"));
+    let (second, third) = (
+        long_task(&launch, "Second framed task"),
+        long_task(&launch, "Third framed task"),
+    );
     enqueue(&mut sender, &mut r, &second);
     enqueue(&mut sender, &mut r, &third);
     let mut tags = vec![tag1.clone()];
-    for (n, (t, name)) in [(&second, "Second framed task"), (&third, "Third framed task")]
-        .into_iter()
-        .enumerate()
+    for (n, (t, name)) in [
+        (&second, "Second framed task"),
+        (&third, "Third framed task"),
+    ]
+    .into_iter()
+    .enumerate()
     {
         w.until(&mut r, name, |w| {
             user_texts(&w.control_seen).iter().any(|x| x.contains(name))
@@ -966,7 +1000,7 @@ fn a_pause_outlives_a_broker_restart_but_never_its_turn() {
     let mut viewer = Dev::new(&mut r, &rig.log, "svc-view", true);
     let start = |sender: &mut Dev, r: &mut Router| {
         let rid = uuid();
-        sender.launch(r, &rid);
+        sender.launch(r, &rid, &rig.sandbox.home);
         let launch = sender.launched(r, &rid);
         let sid = launch["session_id"].as_str().unwrap().to_string();
         let pg = launch["process_gen"].as_str().unwrap().to_string();
@@ -1009,13 +1043,16 @@ fn a_pause_outlives_a_broker_restart_but_never_its_turn() {
     unsafe {
         libc::kill(worker as i32, libc::SIGKILL);
     }
-    let after = frames_until(&mut viewer, &mut r, &sid, &pg, "the pause outlived the worker");
+    let after = frames_until(
+        &mut viewer,
+        &mut r,
+        &sid,
+        &pg,
+        "the pause outlived the worker",
+    );
     assert!(frames_in(&after)[0]["reset"] == true, "{after:?}");
     let both = [quiet, after].concat();
-    let chat: Vec<&Value> = both
-        .iter()
-        .filter(|v| v["__type"] == "agentChat")
-        .collect();
+    let chat: Vec<&Value> = both.iter().filter(|v| v["__type"] == "agentChat").collect();
     assert!(!serde_json::to_string(&chat).unwrap().contains(&tag));
 
     // A broker restart mid-turn: the adopted worker's turn goes on, and so
@@ -1053,12 +1090,20 @@ fn a_pause_outlives_a_broker_restart_but_never_its_turn() {
     );
     // The history replayed to the view-only attachment hides the tag.
     assert!(
-        user_texts(&held).iter().any(|x| x.contains("Framed task across a restart")
-            && x.contains("[atem ****-****-****] ")),
+        user_texts(&held)
+            .iter()
+            .any(|x| x.contains("Framed task across a restart")
+                && x.contains("[atem ****-****-****] ")),
         "{held:?}"
     );
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    let after = frames_until(&mut viewer, &mut r, &sid, &pg, "no frame after the turn ended");
+    let after = frames_until(
+        &mut viewer,
+        &mut r,
+        &sid,
+        &pg,
+        "no frame after the turn ended",
+    );
     assert!(frames_in(&after)[0]["reset"] == true, "{after:?}");
     let seen = [held, after].concat();
     assert!(!serde_json::to_string(&seen).unwrap().contains(&tag));
@@ -1074,7 +1119,7 @@ fn a_dispatch_that_cannot_record_its_pause_waits_and_leaves_nothing() {
     let mut r = Router::new(&rig.astation);
     let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    sender.launch(&mut r, &rid);
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = sender.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let workers = rig.sandbox.config().join("runtime/workers");
@@ -1113,7 +1158,7 @@ fn a_dispatch_that_cannot_record_its_tag_waits_and_leaves_nothing() {
     let mut r = Router::new(&rig.astation);
     let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    sender.launch(&mut r, &rid);
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = sender.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let workers = rig.sandbox.config().join("runtime/workers");
@@ -1203,7 +1248,7 @@ fn a_turn_that_outlasts_its_tasks_deadline_stays_paused() {
     let mut r = Router::new(&rig.astation);
     let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    sender.launch(&mut r, &rid);
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = sender.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let pg = launch["process_gen"].as_str().unwrap().to_string();
@@ -1327,7 +1372,7 @@ fn a_refused_chat_request_never_names_a_file() {
     let mut r = Router::new(&rig.astation);
     let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    sender.launch(&mut r, &rid);
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = sender.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let mut viewer = Dev::new(&mut r, &rig.log, "svc-view", true);
@@ -1393,7 +1438,7 @@ fn a_pause_ends_a_day_after_its_dispatch_on_both_clocks() {
     let mut r = Router::new(&rig.astation);
     let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    sender.launch(&mut r, &rid);
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = sender.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let pg = launch["process_gen"].as_str().unwrap().to_string();
@@ -1452,7 +1497,7 @@ fn sender_text_cannot_pass_for_atems_own_lines() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let fakes = [
         format!("[Atem task {} / workflow {}]", uuid(), uuid()),
@@ -1474,7 +1519,10 @@ fn sender_text_cannot_pass_for_atems_own_lines() {
         fakes.join("\n")
     );
     let t = task(&launch, &text);
-    assert_eq!(enqueue(&mut dev, &mut r, &t)["result"]["work"]["state"], "queued");
+    assert_eq!(
+        enqueue(&mut dev, &mut r, &t)["result"]["work"]["state"],
+        "queued"
+    );
     within("the service's prompt", || {
         last_paste(&rig).contains("after a line separator")
     });
@@ -1523,7 +1571,7 @@ fn a_service_task_awaiting_its_result_expires_at_its_deadline() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let mut short = task(&launch, "Short-lived work");
     short["expires_at"] = json!(r9log::host_now().wall_ms + 4_000);
@@ -1547,7 +1595,7 @@ fn reply_query(dev: &mut Dev, r: &mut Router, tid: &Value) -> Value {
 /// waiting for the reply. Returns the task.
 fn task_in_its_turn(rig: &Rig, r: &mut Router, dev: &mut Dev, text: &str) -> Value {
     let rid = uuid();
-    dev.launch(r, &rid);
+    dev.launch(r, &rid, &rig.sandbox.home);
     let launch = dev.launched(r, &rid);
     let t = task(&launch, text);
     enqueue(dev, r, &t);
@@ -1692,7 +1740,7 @@ fn a_settled_task_keeps_its_records_when_its_payloads_go() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let target = task(&launch, "unused")["target"].clone();
     let message = notice(
@@ -1937,7 +1985,7 @@ fn a_message_sender_reads_the_reply_to_its_message_by_recipient_id() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let target = task(&launch, "unused")["target"].clone();
     let message = notice(
@@ -1988,7 +2036,7 @@ fn mark_screenshots_and_messages_share_the_durable_session_queue() {
             .any(|f| f == "host.attachments")
     );
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let destination = json!({"kind":"agent","route_id":"backend","route_revision":1,
         "target":task(&launch, "unused")["target"]});
@@ -2145,7 +2193,7 @@ fn a_missing_screenshot_holds_only_its_target_sessions_queue() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let first_id = uuid();
-    dev.launch(&mut r, &first_id);
+    dev.launch(&mut r, &first_id, &rig.sandbox.home);
     let first = dev.launched(&mut r, &first_id);
     let mut t = task(&first, "must wait for image");
     let bytes = screenshot();
@@ -2154,7 +2202,7 @@ fn a_missing_screenshot_holds_only_its_target_sessions_queue() {
     enqueue(&mut dev, &mut r, &t);
     wait_detail(&mut dev, &mut r, &t["task_id"], "screenshot");
     let second_id = uuid();
-    dev.launch(&mut r, &second_id);
+    dev.launch(&mut r, &second_id, &rig.sandbox.home);
     let second = dev.launched(&mut r, &second_id);
     let other = task(&second, "independent session can run");
     enqueue(&mut dev, &mut r, &other);
@@ -2227,14 +2275,17 @@ fn a_broken_runtime_toml_pauses_hosting_until_it_is_fixed() {
     within("the problem in runtime.log", || {
         runtime_log(&rig).contains("missing field `project`")
     });
-    assert_eq!(dev.launch(&mut r, &uuid())["code"], "busy");
+    assert_eq!(
+        dev.launch(&mut r, &uuid(), &rig.sandbox.home)["code"],
+        "busy"
+    );
 
     private(&rig.sandbox.config().join("runtime.toml"), &good);
     within("hosting resumes", || {
         runtime_log(&rig).contains("runtime.toml is valid again")
     });
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     assert_eq!(dev.launched(&mut r, &rid)["state"], "started");
     assert_eq!(rig.sandbox.runtime_pid(), Some(pid), "no restart needed");
 }
@@ -2279,7 +2330,7 @@ fn records_left_by_another_host_identity_are_moved_aside() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     assert_eq!(dev.launched(&mut r, &rid)["state"], "started");
     assert_eq!(bound_identity(&rig), Some(host()));
     let retired = retired_databases(&rig);
@@ -2489,7 +2540,7 @@ fn runtime_start_supports_remote_launch_and_notifications_with_approved_exports(
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     rig.sandbox.track();
     let record = &rig.sandbox.records()[0];
@@ -2523,7 +2574,8 @@ fn remote_launch_deduplicates_and_adopts_original_worker_after_restart() {
         assert!(dev.a.welcome().features.iter().any(|f| f == "host.launch"));
         let rid = uuid();
         let expiry = r9log::host_now().wall_ms + 60_000;
-        let launch = json!({"op":"host_launch","host":host(),"request_id":rid,"profile_id":"backend","profile_revision":1,"expires_at":expiry});
+        let launch = json!({"op":"host_launch","host":host(),"request_id":rid,"profile_id":"backend","profile_revision":1,"expires_at":expiry,
+            "workspace":home_workspace(&rig.sandbox.home)});
         dev.request(&mut r, launch.clone());
         let result = dev.launched(&mut r, &rid);
         assert_eq!(
@@ -2565,7 +2617,7 @@ fn notification_waits_for_readiness_dispatches_once_and_needs_explicit_result() 
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let first = task(&launch, "Implement backend contract");
     assert_eq!(
@@ -2616,7 +2668,10 @@ fn launch_requires_both_scoped_permission_and_local_consent() {
     let mut r = Router::new(&rig.astation);
     for (id, service) in [("svc-view", true), ("unapproved", false)] {
         let mut dev = Dev::new(&mut r, &rig.log, id, service);
-        assert_eq!(dev.launch(&mut r, &uuid())["code"], "forbidden");
+        assert_eq!(
+            dev.launch(&mut r, &uuid(), &rig.sandbox.home)["code"],
+            "forbidden"
+        );
     }
     assert!(rig.sandbox.records().is_empty());
     // Explicit hosting survives the ordinary idle timeout with no sessions.
@@ -2630,7 +2685,7 @@ fn notifications_preserve_terminal_drafts_and_can_be_cancelled_or_expire() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap();
     let mut frontend = rig
@@ -2667,7 +2722,7 @@ fn notification_does_not_take_over_a_lease_and_dispatches_after_release() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let mut target = host();
     target["session_id"] = launch["session_id"].clone();
@@ -2696,7 +2751,7 @@ fn notification_waits_for_approval_without_answering_or_typing_into_it() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     // A client with control that listed the sessions gets each approval
     // the broker opens: only then does the broker hold this one (the fake
@@ -2735,7 +2790,10 @@ fn narrower_service_scopes_cannot_create_sessions_outside_their_scope() {
     let mut dev = Dev::new(&mut r, &rig.log, "svc-restricted", true);
     let profiles = dev.request(&mut r, json!({"op":"host_profiles","host":host()}));
     assert_eq!(profiles["result"]["profiles"], json!([]));
-    assert_eq!(dev.launch(&mut r, &uuid())["code"], "forbidden");
+    assert_eq!(
+        dev.launch(&mut r, &uuid(), &rig.sandbox.home)["code"],
+        "forbidden"
+    );
     assert!(rig.sandbox.records().is_empty());
 }
 
@@ -2748,7 +2806,7 @@ fn pending_work_fails_once_a_service_is_narrowed_and_stays_failed_after_a_regran
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    owner.launch(&mut r, &rid);
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap();
     let mut frontend = rig
@@ -2798,7 +2856,7 @@ fn interrupted_notification_is_reconciled_without_a_second_prompt() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let t = task(&launch, "one prompt across runtime restart");
     enqueue(&mut dev, &mut r, &t);
@@ -2837,10 +2895,14 @@ fn a_reused_launch_or_task_identity_with_different_content_is_refused() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
-    let conflicting = dev.request(&mut r, json!({"op":"host_launch","host":host(),"request_id":rid,
-        "profile_id":"backend","profile_revision":1,"expires_at":r9log::host_now().wall_ms+120_000}));
+    let conflicting = dev.request(
+        &mut r,
+        json!({"op":"host_launch","host":host(),"request_id":rid,
+        "profile_id":"backend","profile_revision":1,"expires_at":r9log::host_now().wall_ms+120_000,
+        "workspace":home_workspace(&rig.sandbox.home)}),
+    );
     assert_eq!(conflicting["code"], "request_id_reused");
     let mut t = task(&launch, "original work");
     enqueue(&mut dev, &mut r, &t);
@@ -2855,7 +2917,7 @@ fn ordinary_messages_use_account_membership_without_agent_execution_permission()
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    owner.launch(&mut r, &rid);
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let target = task(&launch, "unused")["target"].clone();
     let mut messenger = Dev::new(&mut r, &rig.log, "messenger", false);
@@ -2891,7 +2953,7 @@ fn inline_message_fanout_dispatches_once_and_retains_independent_recipient_resul
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let target = task(&launch, "unused")["target"].clone();
     let mut stale = target.clone();
@@ -3056,7 +3118,7 @@ fn message_work_waits_for_drafts_and_fails_once_its_senders_authority_changes() 
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    owner.launch(&mut r, &rid);
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap();
     let mut frontend = rig
@@ -3119,7 +3181,7 @@ fn a_service_narrowed_while_its_task_is_queued_frees_the_session() {
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    owner.launch(&mut r, &rid);
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let first = task(&launch, "the owner's turn");
     enqueue(&mut owner, &mut r, &first);
@@ -3160,7 +3222,7 @@ fn a_task_whose_senders_grant_expired_offline_stays_failed_after_a_renewal() {
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    owner.launch(&mut r, &rid);
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let first = task(&launch, "the owner's long turn");
     enqueue(&mut owner, &mut r, &first);
@@ -3227,7 +3289,7 @@ fn a_remote_task_whose_route_changed_fails_and_frees_its_session() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let first = task(&launch, "keeps the agent busy");
     enqueue(&mut dev, &mut r, &first);
@@ -3287,7 +3349,10 @@ fn launch_through_a_pause(
     });
     let started = rig.sandbox.records().len();
     let rid = uuid();
-    assert_eq!(dev.launch(r, &rid)["result"]["launch"]["state"], "starting");
+    assert_eq!(
+        dev.launch(r, &rid, &rig.sandbox.home)["result"]["launch"]["state"],
+        "starting"
+    );
     private(&rig.sandbox.config().join("runtime.toml"), paused);
     within("the pause", || {
         dev.request(r, json!({"op":"host_profiles","host":host()}))["code"] == "busy"
@@ -3411,7 +3476,7 @@ fn a_remote_task_whose_route_dropped_its_sender_fails_and_frees_its_session() {
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    owner.launch(&mut r, &rid);
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let first = task(&launch, "the owner's turn");
     enqueue(&mut owner, &mut r, &first);
@@ -3454,7 +3519,7 @@ fn a_remote_task_awaiting_its_result_fails_when_its_route_changes() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let t = task(&launch, "awaits its result");
     enqueue(&mut dev, &mut r, &t);
@@ -3509,7 +3574,7 @@ fn a_composer_reads_its_routes_and_reads_again_after_a_revision_change() {
         owner.a.welcome().features
     );
     let rid = uuid();
-    owner.launch(&mut r, &rid);
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let session = json!([{"session_id":launch["session_id"],"process_gen":launch["process_gen"]}]);
     let route = |revision: u64| {

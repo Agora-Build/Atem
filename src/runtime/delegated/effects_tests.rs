@@ -644,6 +644,7 @@ fn every_request(rig: &LocalRig, task: &str) -> Vec<(&'static str, hw::Request)>
                 profile_id: "p".into(),
                 profile_revision: 1,
                 expires_at: host_now().wall_ms + HOUR,
+                workspace: rig.workspace(),
             },
         ),
         (

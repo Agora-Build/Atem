@@ -7,7 +7,7 @@
 
 use super::r9::{Out, Router, client_ms};
 use super::r9log::{self, TestLog, auth};
-use super::within;
+use super::{home_workspace, within};
 use atem_client::connect::{Attached, Event, Identity};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
@@ -56,6 +56,12 @@ pub trait HostRig {
     fn config_dir(&self) -> PathBuf;
     /// The fake agent's directory (`input`, `complete`, `run-<n>`).
     fn fake_dir(&self) -> PathBuf;
+    /// The profile's home, the directory `hosting_toml`'s profile runs in
+    /// (the config directory's grandparent).
+    fn home(&self) -> PathBuf {
+        let config = self.config_dir();
+        config.parent().unwrap().parent().unwrap().to_path_buf()
+    }
 }
 
 /// `runtime.toml` with agent hosting on: the profile `backend` (the fake
@@ -271,16 +277,17 @@ impl Dev {
         }
     }
 
-    /// A session it launches on profile `backend`: its `launch` (session
-    /// id and process generation).
-    pub fn session(&mut self, r: &mut Router) -> Value {
+    /// A session it launches on profile `backend`, in `rig`'s home: its
+    /// `launch` (session id and process generation).
+    pub fn session(&mut self, r: &mut Router, rig: &impl HostRig) -> Value {
         let rid = uuid();
         let host = self.ids.json();
         let launch = self.request(
             r,
             json!({"op":"host_launch","host":host,"request_id":rid,
                 "profile_id":"backend","profile_revision":1,
-                "expires_at":r9log::host_now().wall_ms + 60_000}),
+                "expires_at":r9log::host_now().wall_ms + 60_000,
+                "workspace":home_workspace(&rig.home())}),
         );
         assert!(launch["result"].is_object(), "{launch}");
         let deadline = Instant::now() + WAIT;

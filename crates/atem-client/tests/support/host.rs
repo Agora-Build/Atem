@@ -102,6 +102,10 @@ pub struct HostCore {
     /// A misbehaving host for client tests: rewrites the routes it answers
     /// a `host_routes` with.
     pub host_routes_override: Option<fn(&mut Vec<atem_client::session::host_work::RouteInfo>)>,
+    /// A misbehaving host for client tests: rewrites the result body (its
+    /// JSON) it answers a workspace request (`host_launch`,
+    /// `workspace_list`, `workspace_browse`, `workspace_delete`) with.
+    pub workspace_result_override: Option<fn(&mut Value)>,
     /// Tests: edits a principal's authority as admitted (its ops or scope),
     /// as a device-list entry granting it would, before its welcome.
     pub authority_override: Option<fn(&mut Authority)>,
@@ -156,6 +160,7 @@ impl HostCore {
             control_records_override: None,
             host_enc_key_override: None,
             host_routes_override: None,
+            workspace_result_override: None,
             authority_override: None,
             policy: (false, 0),
             policy_requests: Vec::new(),
@@ -893,6 +898,144 @@ impl HostConn {
                         .to_string()
                         .into_bytes(),
                     ];
+                }
+                Some(
+                    "host_launch" | "workspace_list" | "workspace_browse" | "workspace_delete",
+                ) => {
+                    // A stand-in for the real host (workspaces are the
+                    // runtime's: its roots, `[[repos]]` and records): two
+                    // roots, one repo, two workspaces (`ws-aaaaaaaaaaaa`,
+                    // the owner's `~/Dev/atem`; `ws-bbbbbbbbbbbb`, one it
+                    // created under `~/atem-workspaces`). A launch into any
+                    // workspace starts; a root it doesn't have is
+                    // `forbidden`, and so is deleting a workspace it didn't
+                    // create.
+                    use atem_client::session::host_work::{
+                        self, LaunchState, LaunchStatus, Request, ResultBody,
+                    };
+                    use atem_client::session::workspace::{
+                        BrowseEntry, RefName, RepoBound, WorkspaceInfo, WorkspaceKind,
+                        WorkspaceState,
+                    };
+                    const ROOTS: [&str; 2] = ["~/Dev", "~/atem-workspaces"];
+                    let Ok(request) = Request::decode(plain) else {
+                        return vec![error(code::INVALID_REQUEST, None)];
+                    };
+                    let workspaces = [
+                        WorkspaceInfo {
+                            id: "ws-aaaaaaaaaaaa".into(),
+                            root: ROOTS[0].into(),
+                            path: "atem".into(),
+                            kind: WorkspaceKind::Existing,
+                            project: "github.com/agora-build/atem".into(),
+                            state: WorkspaceState::Ready,
+                            git_ref: None,
+                            branch: None,
+                            sessions: vec![core.sessions[0].session_id.clone()],
+                            last_used: core.now.wall_ms,
+                            dirty: true,
+                            unpushed: false,
+                            reason: None,
+                        },
+                        WorkspaceInfo {
+                            id: "ws-bbbbbbbbbbbb".into(),
+                            root: ROOTS[1].into(),
+                            path: "atem-ws-bbbbbbbbbbbb".into(),
+                            kind: WorkspaceKind::Created,
+                            project: "github.com/agora-build/atem".into(),
+                            state: WorkspaceState::Ready,
+                            git_ref: Some(RefName::Branch("main".into())),
+                            branch: None,
+                            sessions: vec![],
+                            last_used: core.now.wall_ms,
+                            dirty: false,
+                            unpushed: false,
+                            reason: None,
+                        },
+                    ];
+                    let body = match &request {
+                        Request::Launch { request_id, .. } => ResultBody::Launch {
+                            launch: LaunchStatus {
+                                request_id: request_id.clone(),
+                                session_id: "ses-cccccccccccc".into(),
+                                process_gen: uuid(0x9007),
+                                state: LaunchState::Starting,
+                            },
+                        },
+                        Request::WorkspaceList { root, project, .. } => {
+                            host_work::workspaces_result(
+                                ROOTS.map(String::from).to_vec(),
+                                vec![RepoBound {
+                                    repo: "github.com/agora-build/atem".into(),
+                                    refs: vec!["main".into(), "release/*".into()],
+                                }],
+                                workspaces
+                                    .into_iter()
+                                    .filter(|w| {
+                                        root.as_ref().is_none_or(|r| &w.root == r)
+                                            && project.as_ref().is_none_or(|p| &w.project == p)
+                                    })
+                                    .collect(),
+                            )
+                            .unwrap()
+                        }
+                        Request::WorkspaceBrowse { root, path, .. } => {
+                            if !ROOTS.contains(&root.as_str()) {
+                                return vec![error(code::FORBIDDEN, None)];
+                            }
+                            let entries = if root == ROOTS[0] && path.is_empty() {
+                                vec![
+                                    BrowseEntry {
+                                        name: "atem".into(),
+                                        git: true,
+                                        project: Some("github.com/agora-build/atem".into()),
+                                        workspace_id: Some("ws-aaaaaaaaaaaa".into()),
+                                        in_use: true,
+                                    },
+                                    BrowseEntry {
+                                        name: "notes".into(),
+                                        git: false,
+                                        project: None,
+                                        workspace_id: None,
+                                        in_use: false,
+                                    },
+                                ]
+                            } else {
+                                vec![]
+                            };
+                            host_work::browse_result(root.clone(), path.clone(), entries).unwrap()
+                        }
+                        Request::WorkspaceDelete {
+                            request_id,
+                            workspace_id,
+                            ..
+                        } => {
+                            if !workspaces
+                                .iter()
+                                .any(|w| &w.id == workspace_id && w.kind == WorkspaceKind::Created)
+                            {
+                                return vec![error(code::FORBIDDEN, None)];
+                            }
+                            ResultBody::WorkspaceDeleted {
+                                request_id: request_id.clone(),
+                                workspace_id: workspace_id.clone(),
+                            }
+                        }
+                        _ => return vec![error(code::INVALID_REQUEST, None)],
+                    };
+                    let a = &core.attachments[&self.id];
+                    let mut answer = host_work::result(
+                        &uuid(0x9008),
+                        &id,
+                        request.host(),
+                        &a.attachment_gen,
+                        &a.channel_id,
+                        body,
+                    );
+                    if let Some(rewrite) = core.workspace_result_override {
+                        rewrite(&mut answer["data"]["result"]);
+                    }
+                    return vec![answer.to_string().into_bytes()];
                 }
                 Some(op @ ("host_enc_key_get" | "host_enc_key_new")) => {
                     // A stand-in for the real host: a manager gets this

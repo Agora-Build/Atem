@@ -75,6 +75,16 @@ pub struct Sandbox {
     seen: Mutex<Vec<(u32, u64)>>,
 }
 
+/// The `host_launch` workspace of `home`, the directory a test's
+/// `runtime.toml` profile runs in (its `cwd`): `{root, path}`, its parent
+/// directory and its name.
+pub fn home_workspace(home: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "root": home.parent().unwrap().to_str().unwrap(),
+        "path": home.file_name().unwrap().to_str().unwrap(),
+    })
+}
+
 impl Sandbox {
     pub fn new() -> Self {
         // Unix socket paths are short: keep the sandbox in /tmp.
