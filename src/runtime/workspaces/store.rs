@@ -294,7 +294,9 @@ fn parse_row(v: &[Value]) -> Option<WorkspaceRow> {
         "created" => WorkspaceKind::Created,
         _ => return None,
     };
-    let project = text(7).filter(|p| is_project_key(p))?;
+    // Empty: first recorded with its project unread ([`UNREAD_PROJECT`]),
+    // never a key a reader could take.
+    let project = text(7).filter(|p| p.is_empty() || is_project_key(p))?;
     let state = match text(8)?.as_str() {
         "preparing" => WorkspaceState::Preparing,
         "ready" => WorkspaceState::Ready,
@@ -395,7 +397,7 @@ fn id_text(raw: &[Value]) -> String {
 /// project couldn't be read (ruling R10): bookkeeping only, never shown or
 /// compared (a list and a launch read the directory's own key), replaced
 /// by the first key read ([`WorkspaceStore::set_project`]).
-pub const UNREAD_PROJECT: &str = "local:unread";
+pub const UNREAD_PROJECT: &str = "";
 
 /// Why a record became `deleted` when its directory was found gone, or
 /// when it gave up a directory's identity it could no longer follow (its

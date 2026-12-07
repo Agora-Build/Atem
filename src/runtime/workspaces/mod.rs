@@ -883,8 +883,10 @@ pub(crate) fn project_key_in(
         }
         // Git hangs here: asking again would too.
         Err(git::GitError::Timeout) => return KeyRead::Unknown,
-        // No `origin` (or no repository: the next call says).
-        Err(_) => {}
+        // No such remote: Git's exit code 2 (the next call says where the
+        // repository is). Any other failure can't say, so no key.
+        Err(git::GitError::Failed { code: Some(2), .. }) => {}
+        Err(_) => return KeyRead::Unknown,
     }
     if left().is_zero() {
         return KeyRead::Unknown;
@@ -916,7 +918,18 @@ fn git_on_the_way_in(dir: &Path, path: &str) -> bool {
     let below = path.split('/').filter(|c| !c.is_empty()).count();
     dir.ancestors()
         .take(below + 1)
-        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+        .any(|dir| git_entry(dir) != Some(false))
+}
+
+/// Whether `dir` holds a `.git` of any kind (a symlink included): `Some`
+/// when the disk said (only `NotFound` is "none"), none when it couldn't
+/// (EIO, ESTALE, EACCES…: not known to be absent, so read as there).
+pub(crate) fn git_entry(dir: &Path) -> Option<bool> {
+    match std::fs::symlink_metadata(dir.join(".git")) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
 }
 
 /// The longest [`repo_slug`]: with `-` and a workspace id it stays within

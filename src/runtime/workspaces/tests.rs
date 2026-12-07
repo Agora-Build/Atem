@@ -1290,3 +1290,53 @@ fn git_slots_bound_what_runs_at_once() {
     assert_eq!(slots.taken(), 1);
     assert!(slots.clone().take(soon()).is_some());
 }
+
+/// Only a missing `.git` is "none": a symlinked one is a `.git` on the way
+/// (a checkout in a browse, its key from Git or unknown, never
+/// `local:<name>`), and one the disk can't stat isn't known absent.
+#[test]
+fn only_a_missing_git_is_no_git() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let roots = fx.roots(&["g"]);
+    let root = fx.root("g");
+    let plain = fx.dir("g/plain");
+    assert_eq!(git_entry(&plain), Some(false));
+    let linked = fx.dir("g/linked");
+    std::os::unix::fs::symlink("/nowhere", linked.join(".git")).unwrap();
+    assert_eq!(git_entry(&linked), Some(true));
+    let at = roots.existing(&rp(&root, "linked")).unwrap();
+    assert!(git_on_the_way(&at));
+    assert_eq!(project_key(&at), KeyRead::Unknown);
+    let (known, live) = none();
+    let (entries, _) =
+        browse_limited(&roots, &rp(&root, ""), &known, &live, browse::LIMITS).unwrap();
+    let linked = entries.iter().find(|e| e.name == "linked");
+    assert!(
+        linked.is_none(),
+        "a checkout whose key is unknown is left out"
+    );
+    // Not stat-able (EACCES): not known absent.
+    if unsafe { libc::getuid() } != 0 {
+        let sealed = fx.dir("g/sealed");
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0)).unwrap();
+        let seen = git_entry(&sealed);
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(seen, None);
+    }
+}
+
+/// Only Git's "no such remote" (exit 2) goes on to the repository root's
+/// folder; another failure (a damaged config, exit 128) is no key.
+#[test]
+fn only_a_missing_remote_falls_back_to_the_repository_root() {
+    let fx = Fx::new();
+    let roots = fx.roots(&["m"]);
+    let root = fx.root("m");
+    let no_origin = fx.dir("m/no-origin");
+    git(&no_origin, &["init", "-q"]);
+    let at = roots.existing(&rp(&root, "no-origin")).unwrap();
+    assert_eq!(project_key(&at), KeyRead::Read("local:no-origin".into()));
+    std::fs::write(no_origin.join(".git/config"), "[remote\n").unwrap();
+    assert_eq!(project_key(&at), KeyRead::Unknown);
+}

@@ -236,11 +236,11 @@ impl Ord for ByName {
     }
 }
 
-/// A Git checkout: `.git` in it, a directory (a clone) or a file (a
-/// worktree's), not a symlink.
+/// A Git checkout, as far as its key goes: any `.git` in it (a directory,
+/// a worktree's file, a symlink, or one the disk can't say is absent): its
+/// key comes from Git or is unknown, never `local:<name>`.
 fn is_checkout(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir.join(".git"))
-        .is_ok_and(|meta| meta.file_type().is_dir() || meta.file_type().is_file())
+    super::git_entry(dir) != Some(false)
 }
 
 /// `name`'s path under the root, in the directory at `path`.

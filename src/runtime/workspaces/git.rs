@@ -208,6 +208,6 @@ impl Drop for Slot {
         let (taken, freed) = &*self.taken;
         let mut n = taken.lock().unwrap_or_else(|e| e.into_inner());
         *n = n.saturating_sub(1);
-        freed.notify_one();
+        freed.notify_all();
     }
 }

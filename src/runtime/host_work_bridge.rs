@@ -999,6 +999,10 @@ impl HostBridge {
     /// then).
     fn keep_task_projects(&mut self, projects: impl IntoIterator<Item = String>) {
         for project in projects {
+            // "" is a project that couldn't be read: never hashed.
+            if project.is_empty() {
+                continue;
+            }
             keep_project(&mut self.projects, &mut self.work.kept_projects, &project);
         }
     }
