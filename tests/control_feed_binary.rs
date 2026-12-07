@@ -2099,7 +2099,7 @@ fn a_revoked_service_is_refused_across_restarts_and_every_service_is_busy_while_
     rig.set_part(&principal, &revoked);
     let toml = rig.sandbox.config().join("runtime.toml");
     let hosting = std::fs::read_to_string(&toml).unwrap();
-    replace(&toml, "version = 1\nenabled = maybe\n");
+    replace(&toml, "version = 2\nenabled = maybe\n");
     rig.start_again();
     within("the pause", || {
         rig.runtime_log()
@@ -2528,7 +2528,7 @@ fn a_reset_read_in_a_pause_after_the_link_dropped_lowers_the_cursor_first() {
     // Hosting pauses.
     replace(
         &rig.sandbox.config().join("runtime.toml"),
-        "version = 1\nenabled = maybe\n",
+        "version = 2\nenabled = maybe\n",
     );
     within("the pause", || {
         rig.runtime_log()

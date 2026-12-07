@@ -75,12 +75,29 @@ pub struct Sandbox {
     seen: Mutex<Vec<(u32, u64)>>,
 }
 
+/// The workspace root of a test's `runtime.toml` whose agents run in
+/// `home`: its parent directory, canonical (a root has no symlinked
+/// component, and macOS's `/tmp` is one), as configured.
+pub fn workspace_root(home: &Path) -> String {
+    std::fs::canonicalize(home.parent().unwrap())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+/// `runtime.toml`'s `[workspaces]` table for agents that run in `home`
+/// ([`workspace_root`]).
+pub fn workspaces_toml(home: &Path) -> String {
+    format!("[workspaces]\nroots = [{:?}]\n", workspace_root(home))
+}
+
 /// The `host_launch` workspace of `home`, the directory a test's
-/// `runtime.toml` profile runs in (its `cwd`): `{root, path}`, its parent
-/// directory and its name.
+/// `runtime.toml` profile runs in: `{root, path}`, its parent directory
+/// as configured ([`workspace_root`]) and its name.
 pub fn home_workspace(home: &Path) -> serde_json::Value {
     serde_json::json!({
-        "root": home.parent().unwrap().to_str().unwrap(),
+        "root": workspace_root(home),
         "path": home.file_name().unwrap().to_str().unwrap(),
     })
 }

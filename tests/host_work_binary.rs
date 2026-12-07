@@ -119,15 +119,14 @@ impl Rig {
             &sandbox.config().join("runtime.toml"),
             &format!(
                 r#"
-version = 1
+version = 2
 enabled = true
+{workspaces}
 [[profiles]]
 id = "backend"
 revision = 1
 label = "Backend"
 provider = {provider:?}
-cwd = {cwd:?}
-project = "local:home"
 args = ["--profile", "oss"]
 principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
 env_names = [{env_name:?}, "FAKE_DIR", "PROVIDER_TEST_KEY"]
@@ -138,7 +137,7 @@ revision = 1
 profile_id = "backend"
 principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
 "#,
-                cwd = sandbox.home.to_str().unwrap(),
+                workspaces = support::workspaces_toml(&sandbox.home),
                 env_file = env_file.to_str().unwrap()
             ),
         );
@@ -2251,15 +2250,23 @@ fn hosting_binds_no_records_before_the_host_is_verified() {
     assert_eq!(bound_identity(&rig), None);
 }
 
-/// `runtime.toml` without the profile's required `project`.
+/// `runtime.toml` with a version 1 profile's `cwd`, which version 2
+/// doesn't support (designs/agent-workspaces.md §8): refused naming it.
 fn break_config(rig: &Rig) -> String {
     let path = rig.sandbox.config().join("runtime.toml");
     let good = std::fs::read_to_string(&path).unwrap();
-    let broken = good.replace("project = \"local:home\"\n", "");
+    let broken = good.replace(
+        "label = \"Backend\"\n",
+        "label = \"Backend\"\ncwd = \"/tmp\"\n",
+    );
     assert_ne!(broken, good);
     private(&path, &broken);
     good
 }
+
+/// What runtime.log, `atem runtime check` and `restart` say of
+/// [`break_config`]'s file.
+const BROKEN: &str = "profile `backend`: `cwd` isn't supported in version 2";
 
 fn runtime_log(rig: &Rig) -> String {
     std::fs::read_to_string(rig.sandbox.dir.path().join("runtime.log")).unwrap_or_default()
@@ -2273,7 +2280,7 @@ fn a_broken_runtime_toml_pauses_hosting_until_it_is_fixed() {
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let good = break_config(&rig);
     within("the problem in runtime.log", || {
-        runtime_log(&rig).contains("missing field `project`")
+        runtime_log(&rig).contains(BROKEN)
     });
     assert_eq!(
         dev.launch(&mut r, &uuid(), &rig.sandbox.home)["code"],
@@ -2298,7 +2305,8 @@ fn runtime_restart_refuses_a_runtime_toml_that_fails_its_check() {
     let (out, err, ok) = rig.sandbox.atem(&["runtime", "restart"]);
     rig.sandbox.track();
     assert!(!ok, "{out}{err}");
-    assert!(err.contains("missing field `project`"), "{err}");
+    assert!(err.contains(BROKEN), "{err}");
+    assert!(err.contains("designs/agent-workspaces.md §2"), "{err}");
     assert!(err.contains("atem runtime restart"), "{err}");
     assert_eq!(rig.sandbox.runtime_pid(), Some(pid), "nothing was stopped");
 }
@@ -2395,7 +2403,7 @@ fn runtime_start_initializes_once_and_check_does_not_start_a_runtime() {
 
     private(
         &path,
-        "version = 1\nenabled = false\ninvalid_setting = true\n",
+        "version = 2\nenabled = false\ninvalid_setting = true\n",
     );
     for command in ["start", "check"] {
         let (out, err, ok) = sandbox.atem(&["runtime", command]);
@@ -3341,7 +3349,6 @@ fn launch_through_a_pause(
     let held = rig.faults().join("hold_launches");
     private(&held, "");
     let mut dev = Dev::new(r, &rig.log, sender, true);
-    // In scope (a `projects` scope once its hashes are known).
     within("the profile in scope", || {
         dev.request(r, json!({"op":"host_profiles","host":host()}))["result"]["profiles"]
             .as_array()
@@ -3349,10 +3356,18 @@ fn launch_through_a_pause(
     });
     let started = rig.sandbox.records().len();
     let rid = uuid();
-    assert_eq!(
-        dev.launch(r, &rid, &rig.sandbox.home)["result"]["launch"]["state"],
-        "starting"
-    );
+    // In scope (a `projects` scope once its workspace's project is hashed:
+    // `busy` until then, nothing stored).
+    within("the launch in scope", || {
+        let reply = dev.launch(r, &rid, &rig.sandbox.home);
+        match reply["result"]["launch"]["state"].as_str() {
+            Some(state) => state == "starting",
+            None => {
+                assert_eq!(reply["code"], "busy", "{reply}");
+                false
+            }
+        }
+    });
     private(&rig.sandbox.config().join("runtime.toml"), paused);
     within("the pause", || {
         dev.request(r, json!({"op":"host_profiles","host":host()}))["code"] == "busy"
@@ -3404,7 +3419,10 @@ fn a_remote_launch_waits_out_an_invalid_file_but_not_hosting_off() {
     let (mut rig, good) = hooked_rig(|_| {});
     rig.start();
     let mut r = Router::new(&rig.astation);
-    let invalid = good.replace("project = \"local:home\"\n", "");
+    let invalid = good.replace(
+        "label = \"Backend\"\n",
+        "label = \"Backend\"\ncwd = \"/tmp\"\n",
+    );
     let state = launch_through_a_pause(&rig, &mut r, "svc-work", &invalid, &good);
     assert_eq!(state, "started");
     let started = rig.sandbox.records().len();
@@ -3424,7 +3442,10 @@ fn a_remote_launch_waits_out_an_invalid_file_but_not_hosting_off() {
 fn a_remote_launch_whose_profile_changed_in_a_pause_never_starts() {
     let (mut rig, good) = hooked_rig(|_| {});
     rig.start();
-    let invalid = good.replace("project = \"local:home\"\n", "");
+    let invalid = good.replace(
+        "label = \"Backend\"\n",
+        "label = \"Backend\"\ncwd = \"/tmp\"\n",
+    );
     let profile = "[[profiles]]\nid = \"backend\"\nrevision = 1";
     assert!(good.contains(profile));
     let changed = good.replace(profile, "[[profiles]]\nid = \"backend\"\nrevision = 2");
@@ -3461,7 +3482,10 @@ fn a_project_scoped_launch_waits_out_an_invalid_runtime_toml() {
     );
     rig.projects = Some(table);
     rig.start();
-    let invalid = good.replace("project = \"local:home\"\n", "");
+    let invalid = good.replace(
+        "label = \"Backend\"\n",
+        "label = \"Backend\"\ncwd = \"/tmp\"\n",
+    );
     let mut r = Router::new(&rig.astation);
     let state = launch_through_a_pause(&rig, &mut r, "svc-restricted", &invalid, &good);
     assert_eq!(state, "started");

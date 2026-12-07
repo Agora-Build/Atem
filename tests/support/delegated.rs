@@ -64,22 +64,22 @@ pub trait HostRig {
     }
 }
 
-/// `runtime.toml` with agent hosting on: the profile `backend` (the fake
-/// Claude, its environment from `env_file`, its directory `home`) and its
-/// route of the same name, both for `principals`.
+/// `runtime.toml` with agent hosting on: `home`'s parent its workspace
+/// root, the profile `backend` (the fake Claude, its environment from
+/// `env_file`; its launches name `home`, `home_workspace`) and its route of
+/// the same name (any workspace), both for `principals`.
 pub fn hosting_toml(home: &Path, env_file: &Path, principals: &[String]) -> String {
     let principals = format!("{principals:?}");
     format!(
         r#"
-version = 1
+version = 2
 enabled = true
+{workspaces}
 [[profiles]]
 id = "backend"
 revision = 1
 label = "Backend"
 provider = "claude"
-cwd = {cwd:?}
-project = "local:home"
 principals = {principals}
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
 env_file = {env_file:?}
@@ -89,7 +89,7 @@ revision = 1
 profile_id = "backend"
 principals = {principals}
 "#,
-        cwd = home.to_str().unwrap(),
+        workspaces = super::workspaces_toml(home),
         env_file = env_file.to_str().unwrap()
     )
 }
