@@ -343,9 +343,10 @@ owner's local consent in `runtime.toml`.
 - `launch` and `notify` are control ops: a service holding one has `control`.
   `message` is not and grants no agent input.
 - A service restricted to `projects` launches only into workspaces whose
-  project key is in its scope, and lists and browses only those (a plain
-  directory in a browse has no project key: it is in no scope); one
-  restricted to `sessions` can't launch at all.
+  project key is in its scope, and lists and browses only those (by the
+  key a launch there takes, `local:<name>` for a plain directory) and the
+  repos whose key is in its scope; one restricted to `sessions` can't
+  launch at all.
 - Before launch and before each dispatch the runtime checks again: membership
   not held, frozen or faulted, journal healthy, channel not expired, the
   caller's key unchanged, its `control_gen` unchanged, scope and local consent

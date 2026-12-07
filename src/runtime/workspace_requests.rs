@@ -5,39 +5,46 @@
 //! to launch some profile; `workspace_delete` waits for created
 //! workspaces.
 //!
-//! - `workspace_list`: the host's bounds (its roots as configured, the
-//!   repos Atem may clone with their ref patterns) and the workspaces it
-//!   knows, each record checked on disk first
-//!   ([`WorkspaceStore::validated`](crate::runtime::workspaces::WorkspaceStore::validated):
-//!   a gone one retired, one that can't be checked now left out), its
-//!   project and Git work read from its directory off the pass
-//!   ([`DirFactsCache`](crate::runtime::workspace_launch::DirFactsCache);
-//!   never the record's stored key), its live sessions those the caller
-//!   may see;
-//! - `workspace_browse`: one directory's subdirectories, read off the pass
-//!   ([`BrowseCache`]), each marked as the workspace it is and whether a
-//!   session the caller may see runs there, when it answers.
+//! - `workspace_list` ([`ListReads`]): one ask starts a read that the
+//!   runtime's pass drives to its end, whatever the client's retry
+//!   cadence. A background job (its own connection to the records) checks
+//!   each record on disk (`WorkspaceStore::validated`: a gone one retired,
+//!   one that can't be checked now left out) and reads each directory's
+//!   project key (never the record's stored key, which takes the one
+//!   read); the pass then chooses the rows (the caller's scope first, then
+//!   the filters; waiting while a comparison is pending); a second job
+//!   reads the chosen rows' Git work. Nothing of it runs on the pass but
+//!   the choosing. The answer is kept for the caller's retries.
+//! - `workspace_browse` ([`BrowseCache`]): one directory's subdirectories,
+//!   scanned off the pass, each marked as the workspace it is and whether
+//!   a session the caller may see runs there, when it answers.
 //!
-//! A directory not read in the last minute (or browsed in the last
-//! [`BROWSE_TTL`]) answers `busy` first, with its own detail, while it is
-//! read; the client asks again. A caller scoped to `projects` sees only
-//! what its scope holds (a directory with no project key, not a Git
-//! checkout, is in none), `busy` while that comparison is pending; for a
-//! browse, before the first [`MAX_BROWSE`] are cut. Every answer is built
-//! by the shared core's builders, and one a reader would refuse is never
-//! sent: `busy`, and why in `runtime.log`.
+//! Until a read ends, the request is `busy` with its own detail; the
+//! client asks again. Every background read shares the job budget
+//! ([`JobBudget`]: given up past its deadline, a bound on those given up).
+//! A caller scoped to `projects` sees only what its scope holds, by the
+//! project key a launch there takes (`local:<name>` for a plain
+//! directory), `busy` while that comparison is pending: the workspaces,
+//! the repos, a browse's subdirectories (compared before the first
+//! [`MAX_BROWSE`] are cut). Every answer is built by the shared core's
+//! builders, and one a reader would refuse is never sent: `busy`, and why
+//! in `runtime.log`.
 use super::workspace_bridge::{
     InScope, RECORDS_UNAVAILABLE, ROOTS_UNAVAILABLE, Spot, busy, forbidden,
 };
 use super::*;
+use crate::runtime::workspace_launch::{GitWork, Job, JobBudget, Polled, read_all};
 use crate::runtime::workspaces::browse::{Scan, scan};
-use crate::runtime::workspaces::{DirId, PathRefusal, Resolved, Roots, Validity};
+use crate::runtime::workspaces::{
+    DirId, PathRefusal, Resolved, Roots, Validity, WorkspaceDb, WorkspaceRow, project_key_until,
+};
 use atem_client::session::workspace::{
     BrowseEntry, MAX_BROWSE, MAX_LIST, MAX_SESSIONS, RepoBound, RootPath, WorkspaceInfo,
 };
+use std::sync::Arc;
 
-/// The workspaces' directories being read off the pass (their projects,
-/// their Git work): asked again shortly, the list answers.
+/// A list being read off the pass (its records checked, their projects
+/// and Git work read): asked again shortly, it answers.
 pub(in crate::runtime) const READING_PROJECTS: &str = "reading the workspaces' projects";
 /// The directory browsed being read off the pass: asked again shortly, the
 /// browse answers.
@@ -52,8 +59,7 @@ pub(in crate::runtime) const DELETE_NOT_YET: &str = "deleting workspaces isn't a
 /// A workspace whose Git work couldn't be read: both flags are set, and
 /// this is its reason.
 const GIT_WORK_UNKNOWN: &str = "its Git state couldn't be read";
-/// The most records one list reads, the most recently used first (each is
-/// checked on disk on the pass).
+/// The most records one list reads, the most recently used first.
 const MAX_LIST_SCAN: usize = 1024;
 /// The subdirectories a scoped caller's browse compares with its scope, by
 /// name, before the first [`MAX_BROWSE`] in its scope are listed (Atem's
@@ -65,11 +71,31 @@ pub(in crate::runtime) const MAX_SCOPED_SCAN: usize = super::MAX_LISTED_PROJECTS
 /// current to within this.
 pub(in crate::runtime) const BROWSE_TTL: Duration = Duration::from_secs(10);
 /// The most scans that run at once (each reads a directory and runs Git,
-/// bounded; a hung mount holds one): a directory beyond them waits, as one
-/// being scanned does.
+/// bounded; one stuck in a disk call is given up at its deadline): a
+/// directory beyond them waits, as one being scanned does.
 const MAX_BROWSE_JOBS: usize = 4;
 /// The most scans kept.
 const MAX_BROWSES: usize = 64;
+
+/// A snapshot of the records serves the list reads begun within this of
+/// its start.
+const SNAPSHOT_REUSE: Duration = Duration::from_secs(10);
+/// A list's answer, once given, is kept this long for the caller's retries
+/// (a list asked for again later is read again).
+pub(in crate::runtime) const LIST_KEPT: Duration = Duration::from_secs(10);
+/// A list's answer never asked for again is dropped after this.
+const LIST_UNASKED: Duration = Duration::from_secs(300);
+/// The most list reads at a time (by caller and filters).
+const MAX_LIST_READS: usize = 32;
+/// After a list's background read failed or was given up, the next one
+/// starts no sooner than this.
+const LIST_RETRY: Duration = Duration::from_secs(10);
+/// A list's Git, per call and for all of one background read (each
+/// read's rows left then: their folder name's key, unknown Git work).
+const LIST_GIT_PER_CALL: Duration = Duration::from_secs(2);
+const LIST_GIT_OVERALL: Duration = Duration::from_secs(20);
+/// Threads one list read runs Git on.
+const LIST_READERS: usize = 8;
 
 /// A scan: the directory's identity and how many names it reads.
 type BrowseKey = (DirId, usize);
@@ -78,22 +104,25 @@ type Scanned = Result<Scan, PathRefusal>;
 
 /// The directories `workspace_browse` names, scanned off the async pass
 /// ([`scan`]: the disk, and Git once per checkout, bounded): one job per
-/// directory at a time, at most [`MAX_BROWSE_JOBS`] at once, its answer
-/// kept [`BROWSE_TTL`] under the directory's identity, and dropped when
-/// the directory read is another than the one asked about.
+/// directory at a time, at most [`MAX_BROWSE_JOBS`] at once, each given up
+/// past its deadline ([`JobBudget`]), its answer kept [`BROWSE_TTL`] under
+/// the directory's identity, and dropped when the directory read is
+/// another than the one asked about.
 pub(in crate::runtime) struct BrowseCache {
     read: HashMap<BrowseKey, (Instant, Scanned)>,
-    jobs: HashMap<BrowseKey, tokio::sync::oneshot::Receiver<Option<Scanned>>>,
+    jobs: HashMap<BrowseKey, Job<Option<Scanned>>>,
+    budget: JobBudget,
     /// Tests: a miss is scanned at once, on the caller's thread.
     #[cfg(test)]
     pub inline: bool,
 }
 
 impl BrowseCache {
-    pub(in crate::runtime) fn new() -> Self {
+    pub(in crate::runtime) fn new(budget: JobBudget) -> Self {
         Self {
             read: HashMap::new(),
             jobs: HashMap::new(),
+            budget,
             #[cfg(test)]
             inline: true,
         }
@@ -123,28 +152,26 @@ impl BrowseCache {
             return Some(scanned);
         }
         if !self.jobs.contains_key(&key) && self.jobs.len() < MAX_BROWSE_JOBS {
-            let (tx, rx) = tokio::sync::oneshot::channel();
             let (roots, rp) = (roots.clone(), rp.clone());
-            let read = move || {
+            let job = self.budget.spawn(move || {
                 let scanned = scan(&roots, &rp, limit);
                 // The directory read is the one asked about.
                 let same = match &scanned {
                     Ok(scan) => scan.id.same(&key.0),
                     Err(_) => true,
                 };
-                let _ = tx.send(same.then_some(scanned));
-            };
-            match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => drop(runtime.spawn_blocking(read)),
-                Err(_) => drop(std::thread::spawn(read)),
+                same.then_some(scanned)
+            });
+            if let Some(job) = job {
+                self.jobs.insert(key, job);
             }
-            self.jobs.insert(key, rx);
         }
         None
     }
 
-    /// The finished scans collected and the expired ones dropped (each
-    /// pass), at most [`MAX_BROWSES`] kept (the oldest go first).
+    /// The finished scans collected (one past its deadline given up) and
+    /// the expired ones dropped (each pass), at most [`MAX_BROWSES`] kept
+    /// (the oldest go first).
     pub(in crate::runtime) fn pass(&mut self) {
         let keys: Vec<BrowseKey> = self.jobs.keys().copied().collect();
         for key in keys {
@@ -165,18 +192,18 @@ impl BrowseCache {
     }
 
     /// `key`'s scan, if it ended: kept (none: the directory changed
-    /// meanwhile, or the job went away).
+    /// meanwhile, the job went away or was given up).
     fn collect(&mut self, key: &BrowseKey) {
         let Some(job) = self.jobs.get_mut(key) else {
             return;
         };
-        match job.try_recv() {
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-            Ok(Some(scanned)) => {
+        match job.poll() {
+            Polled::Running => {}
+            Polled::Ready(Some(scanned)) => {
                 self.jobs.remove(key);
                 self.read.insert(*key, (Instant::now(), scanned));
             }
-            Ok(None) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            Polled::Ready(None) | Polled::Gone => {
                 self.jobs.remove(key);
             }
         }
@@ -187,6 +214,248 @@ impl BrowseCache {
     pub(in crate::runtime) fn scanning(&self, id: &DirId) -> bool {
         self.jobs.keys().any(|(dir, _)| dir == id)
     }
+}
+
+/// One record as a list's background read found it: checked on disk (its
+/// row as it is now, its directory resolved) and its directory's project
+/// key.
+#[derive(Clone)]
+struct Listed {
+    row: WorkspaceRow,
+    at: Resolved,
+    project: String,
+}
+
+/// The records as one background read found them, the most recently used
+/// first, and whether more were left unread ([`MAX_LIST_SCAN`]).
+struct Snapshot {
+    began: Instant,
+    rows: Vec<Listed>,
+    cut: bool,
+}
+
+/// A list read: who asked (its principal) and its filters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ListKey {
+    caller: String,
+    root: Option<String>,
+    project: Option<String>,
+}
+
+/// Where a list read is.
+enum ListStage {
+    /// Waiting for a snapshot of the records begun no earlier than
+    /// [`SNAPSHOT_REUSE`] before the read.
+    Snapshot,
+    /// Choosing its rows on the pass: the caller's scope, then the
+    /// filters (waiting while a comparison is pending: `pending`).
+    Select {
+        snapshot: Arc<Snapshot>,
+        pending: bool,
+    },
+    /// Reading the chosen rows' Git work off the pass.
+    Work {
+        rows: Vec<Listed>,
+        repos: Vec<RepoBound>,
+        more: bool,
+        job: Option<Job<Vec<GitWork>>>,
+        retry: Instant,
+    },
+    /// Read: its answer, kept for the caller ([`LIST_KEPT`] once given,
+    /// [`LIST_UNASKED`] until then).
+    Done {
+        at: Instant,
+        given: Option<Instant>,
+        rows: Vec<(Listed, GitWork)>,
+        repos: Vec<RepoBound>,
+        more: bool,
+    },
+}
+
+struct ListRead {
+    key: ListKey,
+    asker: Sender,
+    began: Instant,
+    stage: ListStage,
+}
+
+/// The list reads under way and done ([`HostBridge::list_reads_pass`]
+/// drives them each pass), and the snapshot of the records they share
+/// (one background read of them at a time).
+pub(in crate::runtime) struct ListReads {
+    budget: JobBudget,
+    snapshot: Option<Arc<Snapshot>>,
+    job: Option<Job<Result<Snapshot, String>>>,
+    /// No snapshot read starts before then (after one failed or was given
+    /// up).
+    retry: Instant,
+    /// When the bridge last changed the records (a workspace recorded, a
+    /// session's use): a read begun since takes a snapshot begun since.
+    changed: Instant,
+    /// Why the last snapshot read failed, as runtime.log said.
+    failure: Option<String>,
+    reads: Vec<ListRead>,
+    /// Tests: a background read runs at once, on the caller's thread.
+    #[cfg(test)]
+    pub inline: bool,
+}
+
+impl ListReads {
+    pub(in crate::runtime) fn new(budget: JobBudget) -> Self {
+        Self {
+            budget,
+            snapshot: None,
+            job: None,
+            retry: Instant::now(),
+            changed: Instant::now(),
+            failure: None,
+            reads: Vec::new(),
+            #[cfg(test)]
+            inline: true,
+        }
+    }
+
+    /// Whether the read for `caller` with these filters is done (tests).
+    #[cfg(test)]
+    pub(in crate::runtime) fn done(
+        &self,
+        caller: &str,
+        root: Option<&str>,
+        project: Option<&str>,
+    ) -> bool {
+        self.reads.iter().any(|r| {
+            r.key.caller == caller
+                && r.key.root.as_deref() == root
+                && r.key.project.as_deref() == project
+                && matches!(r.stage, ListStage::Done { .. })
+        })
+    }
+
+    /// The snapshot read's answer, if it ended: kept, or why it failed
+    /// (once in runtime.log), and none for [`LIST_RETRY`].
+    fn collect(&mut self) {
+        let Some(job) = self.job.as_mut() else {
+            return;
+        };
+        let failed = match job.poll() {
+            Polled::Running => return,
+            Polled::Ready(Ok(snapshot)) => {
+                self.snapshot = Some(Arc::new(snapshot));
+                self.failure = None;
+                None
+            }
+            Polled::Ready(Err(why)) => Some(why),
+            Polled::Gone => Some("its read took too long".to_string()),
+        };
+        self.job = None;
+        if let Some(why) = failed {
+            if self.failure.as_deref() != Some(why.as_str()) {
+                eprintln!("atem runtime: workspace_list: the records couldn't be read ({why})");
+            }
+            self.failure = Some(why);
+            self.retry = Instant::now() + LIST_RETRY;
+        }
+    }
+
+    /// The snapshot that serves a read begun `began`, if one was taken:
+    /// begun at most [`SNAPSHOT_REUSE`] before it, and after the records
+    /// last changed if the read began after that (a change never holds back
+    /// a read begun before it).
+    fn serving(&self, began: Instant) -> Option<Arc<Snapshot>> {
+        self.snapshot
+            .as_ref()
+            .filter(|s| {
+                s.began + SNAPSHOT_REUSE >= began
+                    && (began < self.changed || s.began >= self.changed)
+            })
+            .cloned()
+    }
+
+    /// The bridge changed the records (a workspace recorded, a session's
+    /// use): reads begun from now take a fresh snapshot, and an answer
+    /// already given isn't given again.
+    pub(in crate::runtime) fn records_changed(&mut self) {
+        self.changed = Instant::now();
+        self.reads
+            .retain(|r| !matches!(r.stage, ListStage::Done { given: Some(_), .. }));
+    }
+
+    /// Every read and snapshot forgotten (tests: what's on disk changed).
+    #[cfg(test)]
+    pub(in crate::runtime) fn forget(&mut self) {
+        self.reads.clear();
+        self.snapshot = None;
+    }
+
+    /// A snapshot read of the records (`state`'s, under `roots`), unless
+    /// one runs or is due later.
+    fn start_snapshot(&mut self, state: PathBuf, roots: Roots) {
+        if self.job.is_some() || Instant::now() < self.retry {
+            return;
+        }
+        #[cfg(test)]
+        if self.inline {
+            match read_records(&state, &roots) {
+                Ok(snapshot) => self.snapshot = Some(Arc::new(snapshot)),
+                Err(why) => {
+                    self.failure = Some(why);
+                    self.retry = Instant::now() + LIST_RETRY;
+                }
+            }
+            return;
+        }
+        self.job = self.budget.spawn(move || read_records(&state, &roots));
+    }
+}
+
+/// The records of `state` read off the pass, the [`MAX_LIST_SCAN`] most
+/// recently used: each checked on disk (`validated`, in this connection's
+/// own transactions: a gone one retired, one moved under another spelling
+/// of its root followed, one that can't be checked now left out), each
+/// directory's project key read ([`LIST_READERS`] at a time, Git within
+/// [`LIST_GIT_PER_CALL`] and [`LIST_GIT_OVERALL`]) and written to its
+/// record. Blocking.
+fn read_records(state: &Path, roots: &Roots) -> Result<Snapshot, String> {
+    let began = Instant::now();
+    let db = WorkspaceDb::open(state).map_err(|e| format!("{e:#}"))?;
+    let store = db.store();
+    let mut rows = store.list().map_err(|e| e.to_string())?;
+    rows.sort_by(|x, y| y.last_used.cmp(&x.last_used).then_with(|| x.id.cmp(&y.id)));
+    let cut = rows.len() > MAX_LIST_SCAN;
+    rows.truncate(MAX_LIST_SCAN);
+    let mut current = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Validity::Current { row, at } =
+            store.validated(roots, &row).map_err(|e| e.to_string())?
+        {
+            current.push((row, at));
+        }
+    }
+    let deadline = Instant::now() + LIST_GIT_OVERALL;
+    let projects = read_all(&current, LIST_READERS, |(_, at)| {
+        project_key_until(at.dir(), LIST_GIT_PER_CALL, Some(deadline))
+    });
+    let rows = current
+        .into_iter()
+        .zip(projects)
+        .map(|((row, at), project)| {
+            if row.project != project {
+                let _ = store.set_project(at.id(), &project);
+            }
+            Listed { row, at, project }
+        })
+        .collect();
+    Ok(Snapshot { began, rows, cut })
+}
+
+/// The Git work of `rows` read off the pass ([`LIST_READERS`] at a time,
+/// within [`LIST_GIT_PER_CALL`] and [`LIST_GIT_OVERALL`]; a row left
+/// then, unknown when it is in Git). Blocking.
+fn read_work(rows: &[Listed]) -> Vec<GitWork> {
+    let deadline = Instant::now() + LIST_GIT_OVERALL;
+    read_all(rows, LIST_READERS, |l| {
+        GitWork::read(&l.at, LIST_GIT_PER_CALL, deadline)
+    })
 }
 
 impl HostBridge {
@@ -222,19 +491,12 @@ impl HostBridge {
     /// the most recently used (sorted by id in the reply), `more` when it
     /// left others out.
     ///
-    /// Each record (of the [`MAX_LIST_SCAN`] most recently used) is checked
-    /// on disk first: a gone one is retired, one that can't be checked now
-    /// left out, one moved under another spelling of its root followed
-    /// there. `root` and `project` are exact filters, both applying when
-    /// both are named (Atem's reading); `root` matches the record's root as
-    /// configured, `project` its directory's key as read now. A caller
-    /// scoped to `projects` sees only the workspaces whose key its scope
-    /// holds. `sessions` lists the live sessions there that `a` may see.
-    ///
-    /// `busy`, "reading the workspaces' projects", while a directory's
-    /// project or Git work is being read off the pass (ruling R7; at most
-    /// [`MAX_FACT_JOBS`](crate::runtime::workspace_launch::MAX_FACT_JOBS)
-    /// at once); `busy` while a scoped caller's comparison is pending.
+    /// The ask starts a read the pass drives to its end
+    /// ([`HostBridge::list_reads_pass`]): `busy`, "reading the workspaces'
+    /// projects", until it is done; then its answer, kept for retries. Its
+    /// rows are checked again for `a`'s scope as it is now (one no longer
+    /// in it left out, `busy` while a comparison is pending), and its
+    /// sessions are those live now that `a` may see.
     pub(in crate::runtime) fn workspace_list(
         &mut self,
         a: &Sender,
@@ -242,57 +504,81 @@ impl HostBridge {
         project: Option<&str>,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Result<ResultBody, HostWorkError> {
-        use crate::runtime::workspace_launch::{GitWork, MAX_FACT_JOBS};
         if !self.may_launch_any(a) {
             return Err(forbidden(NO_PROFILE));
         }
-        let roots = self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
-        let mut rows = self
-            .workspace_db()
-            .ok_or(busy(RECORDS_UNAVAILABLE))?
-            .store()
-            .list()
-            .map_err(|_| busy(RECORDS_UNAVAILABLE))?;
-        rows.sort_by(|x, y| y.last_used.cmp(&x.last_used).then_with(|| x.id.cmp(&y.id)));
-        let cut = rows.len() > MAX_LIST_SCAN;
-        rows.truncate(MAX_LIST_SCAN);
+        self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
+        let key = ListKey {
+            caller: a.name(),
+            root: root.map(str::to_string),
+            project: project.map(str::to_string),
+        };
+        if !self.work.lists.reads.iter().any(|r| r.key == key) {
+            let reads = &mut self.work.lists.reads;
+            if reads.len() >= MAX_LIST_READS {
+                // Room: the oldest read done goes first.
+                let oldest = reads
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| matches!(r.stage, ListStage::Done { .. }))
+                    .min_by_key(|(_, r)| r.began)
+                    .map(|(i, _)| i);
+                match oldest {
+                    Some(i) => drop(reads.remove(i)),
+                    None => return Err(busy(READING_PROJECTS)),
+                }
+            }
+            reads.push(ListRead {
+                key: key.clone(),
+                asker: a.clone(),
+                began: Instant::now(),
+                stage: ListStage::Snapshot,
+            });
+            // Started at once (the pass goes on with it either way).
+            self.list_reads_pass();
+        }
+        let Some(read) = self.work.lists.reads.iter_mut().find(|r| r.key == key) else {
+            return Err(busy(READING_PROJECTS));
+        };
+        if let ListStage::Select { pending: true, .. } = read.stage {
+            return Err(busy(COMPARING_PROJECTS));
+        }
+        let ListStage::Done {
+            rows,
+            repos,
+            more,
+            given,
+            ..
+        } = &mut read.stage
+        else {
+            return Err(busy(READING_PROJECTS));
+        };
+        given.get_or_insert_with(Instant::now);
+        let (rows, repos, more) = (rows.clone(), repos.clone(), *more);
+        self.list_answer(a, rows, repos, more, sessions)
+    }
+
+    /// A list read's answer for `a` now: its rows and repos still in `a`'s
+    /// scope (`busy` while a comparison is pending), each row with the
+    /// live sessions there `a` may see.
+    fn list_answer(
+        &mut self,
+        a: &Sender,
+        rows: Vec<(Listed, GitWork)>,
+        repos: Vec<RepoBound>,
+        more: bool,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+    ) -> Result<ResultBody, HostWorkError> {
         let mut seen: HashMap<String, Vec<String>> = HashMap::new();
         for s in self.sessions_seen(a, sessions) {
             if let Some(id) = &s.workspace_id {
                 seen.entry(id.clone()).or_default().push(s.id.to_string());
             }
         }
-        let mut listed: Vec<WorkspaceInfo> = Vec::new();
-        let (mut reading, mut pending, mut more) = (0, false, false);
-        for row in rows {
-            let validity = self
-                .work
-                .workspaces
-                .as_ref()
-                .ok_or(busy(RECORDS_UNAVAILABLE))?
-                .store()
-                .validated(&roots, &row)
-                .map_err(|_| busy(RECORDS_UNAVAILABLE))?;
-            let Validity::Current { row, at } = validity else {
-                continue;
-            };
-            self.work.spots.insert(row.id.clone(), Spot::from(&row));
-            if root.is_some_and(|root| row.root != root) {
-                continue;
-            }
-            let Some(facts) = self.dir_facts_work(&at) else {
-                // Read off the pass; once the reads that can run at once
-                // are out, the rest wait for the next ask.
-                reading += 1;
-                if reading >= MAX_FACT_JOBS {
-                    break;
-                }
-                continue;
-            };
-            if project.is_some_and(|project| facts.project != project) {
-                continue;
-            }
-            match self.project_scope(a, &facts.project, true) {
+        let mut pending = false;
+        let mut listed = Vec::with_capacity(rows.len());
+        for (l, work) in rows {
+            match self.project_scope(a, &l.project, true) {
                 InScope::Yes => {}
                 InScope::No => continue,
                 InScope::Pending => {
@@ -300,20 +586,16 @@ impl HostBridge {
                     continue;
                 }
             }
-            if listed.len() == MAX_LIST {
-                more = true;
-                break;
-            }
-            let work = facts.work.unwrap_or(GitWork::UNKNOWN);
-            let mut ids = seen.get(&row.id).cloned().unwrap_or_default();
+            let mut ids = seen.get(&l.row.id).cloned().unwrap_or_default();
             ids.sort();
             ids.truncate(MAX_SESSIONS);
+            let row = l.row;
             listed.push(WorkspaceInfo {
                 id: row.id,
                 root: row.root,
                 path: row.path,
                 kind: row.kind,
-                project: facts.project,
+                project: l.project,
                 state: row.state,
                 git_ref: row.git_ref,
                 branch: row.branch,
@@ -326,14 +608,160 @@ impl HostBridge {
                     .or_else(|| work.unknown.then(|| GIT_WORK_UNKNOWN.to_string())),
             });
         }
-        if reading > 0 {
-            return Err(busy(READING_PROJECTS));
-        }
-        if pending {
-            return Err(busy(COMPARING_PROJECTS));
-        }
-        more |= cut && listed.len() == MAX_LIST;
+        let repos = match self.repos_in_scope(a, repos) {
+            Some(repos) if !pending => repos,
+            _ => return Err(busy(COMPARING_PROJECTS)),
+        };
+        // A row left out now: the list is no longer full.
+        let more = more && listed.len() == MAX_LIST;
         let roots = self.work.config.workspaces.roots.clone();
+        let reason = workspaces_unsent_reason(&roots, &repos, &listed);
+        hw::workspaces_result(roots, repos, listed, more).map_err(|_| {
+            self.answer_unsent("workspace_list", reason);
+            "busy".into()
+        })
+    }
+
+    /// `repos` a caller may see: every one to a caller not scoped to
+    /// `projects` (the host's bounds), else only those whose key (a project
+    /// key) its scope holds (Atem's reading, for Astation); none while a
+    /// comparison is pending.
+    fn repos_in_scope(&mut self, a: &Sender, repos: Vec<RepoBound>) -> Option<Vec<RepoBound>> {
+        if !projects_scoped(a) {
+            return Some(repos);
+        }
+        let mut pending = false;
+        let mut kept = Vec::with_capacity(repos.len());
+        for repo in repos {
+            match self.project_scope(a, &repo.repo, true) {
+                InScope::Yes => kept.push(repo),
+                InScope::No => {}
+                InScope::Pending => pending = true,
+            }
+        }
+        (!pending).then_some(kept)
+    }
+
+    /// The list reads, driven each pass (and at the ask that starts one):
+    /// a snapshot of the records read off the pass when a read waits for
+    /// one; each read's rows chosen on the pass (`a`'s scope first, so a
+    /// pending comparison never tells whether a filtered project exists,
+    /// then the filters), the chosen rows' Git work read off the pass; an
+    /// answer dropped [`LIST_KEPT`] after it was first given, or
+    /// [`LIST_UNASKED`] after it was read when never given. No record's
+    /// directory is read on the pass.
+    pub(in crate::runtime) fn list_reads_pass(&mut self) {
+        self.work.lists.collect();
+        let mut reads = std::mem::take(&mut self.work.lists.reads);
+        reads.retain(|r| match &r.stage {
+            ListStage::Done { at, given, .. } => match given {
+                Some(given) => given.elapsed() < LIST_KEPT,
+                None => at.elapsed() < LIST_UNASKED,
+            },
+            _ => true,
+        });
+        let mut served = None;
+        let mut waiting = false;
+        for read in &mut reads {
+            if matches!(read.stage, ListStage::Snapshot) {
+                match self.work.lists.serving(read.began) {
+                    Some(snapshot) => {
+                        served = Some(snapshot.clone());
+                        read.stage = ListStage::Select {
+                            snapshot,
+                            pending: false,
+                        };
+                    }
+                    None => waiting = true,
+                }
+            }
+        }
+        if waiting && let Ok(roots) = self.work_roots() {
+            let state = self.workspace_state();
+            self.work.lists.start_snapshot(state, roots);
+            // Read at once (tests): taken by the reads waiting for it.
+            if let Some(snapshot) = self.work.lists.serving(Instant::now()) {
+                for read in &mut reads {
+                    if matches!(read.stage, ListStage::Snapshot) {
+                        served = Some(snapshot.clone());
+                        read.stage = ListStage::Select {
+                            snapshot: snapshot.clone(),
+                            pending: false,
+                        };
+                    }
+                }
+            }
+        }
+        // A snapshot taken up: the sessions' spots follow its records.
+        if let Some(snapshot) = served {
+            for l in &snapshot.rows {
+                self.work.spots.insert(l.row.id.clone(), Spot::from(&l.row));
+            }
+        }
+        for read in &mut reads {
+            if let ListStage::Select { snapshot, .. } = &read.stage {
+                let snapshot = snapshot.clone();
+                read.stage = match self.list_select(read, &snapshot) {
+                    Some((rows, repos, more)) => ListStage::Work {
+                        rows,
+                        repos,
+                        more,
+                        job: None,
+                        retry: Instant::now(),
+                    },
+                    None => ListStage::Select {
+                        snapshot,
+                        pending: true,
+                    },
+                };
+            }
+            if let ListStage::Work { .. } = read.stage {
+                self.list_work(read);
+            }
+        }
+        self.work.lists.reads = reads;
+    }
+
+    /// `read`'s rows chosen from `snapshot` on the pass: the caller's
+    /// scope first (none while a comparison is pending, every row's
+    /// compared so its hash is made), then the root and project filters,
+    /// the first [`MAX_LIST`], `more` when another followed (or the
+    /// snapshot left records unread); its repos in the caller's scope.
+    #[allow(clippy::type_complexity)]
+    fn list_select(
+        &mut self,
+        read: &ListRead,
+        snapshot: &Snapshot,
+    ) -> Option<(Vec<Listed>, Vec<RepoBound>, bool)> {
+        let a = &read.asker;
+        let mut rows = Vec::new();
+        let (mut pending, mut more) = (false, false);
+        for l in &snapshot.rows {
+            if read
+                .key
+                .root
+                .as_ref()
+                .is_some_and(|root| &l.row.root != root)
+            {
+                continue;
+            }
+            match self.project_scope(a, &l.project, true) {
+                InScope::Yes => {}
+                InScope::No => continue,
+                InScope::Pending => {
+                    pending = true;
+                    continue;
+                }
+            }
+            if read.key.project.as_ref().is_some_and(|p| &l.project != p) {
+                continue;
+            }
+            if rows.len() == MAX_LIST {
+                more = true;
+                break;
+            }
+            rows.push(l.clone());
+        }
         let repos: Vec<RepoBound> = self
             .work
             .config
@@ -344,11 +772,63 @@ impl HostBridge {
                 refs: r.refs.clone(),
             })
             .collect();
-        let reason = workspaces_unsent_reason(&roots, &repos, &listed, more);
-        hw::workspaces_result(roots, repos, listed, more).map_err(|_| {
-            self.answer_unsent("workspace_list", reason);
-            "busy".into()
-        })
+        let repos = self.repos_in_scope(a, repos);
+        if pending {
+            return None;
+        }
+        more |= snapshot.cut && rows.len() == MAX_LIST;
+        Some((rows, repos?, more))
+    }
+
+    /// A read in its `Work` stage: its rows' Git work read off the pass
+    /// (a job started, or collected; one that failed or was given up
+    /// started again after [`LIST_RETRY`]), then done.
+    fn list_work(&mut self, read: &mut ListRead) {
+        let ListStage::Work {
+            rows,
+            repos,
+            more,
+            job,
+            retry,
+        } = &mut read.stage
+        else {
+            return;
+        };
+        if job.is_none() && Instant::now() >= *retry {
+            #[cfg(test)]
+            if self.work.lists.inline {
+                let works = read_work(rows);
+                read.stage = ListStage::Done {
+                    at: Instant::now(),
+                    given: None,
+                    rows: std::mem::take(rows).into_iter().zip(works).collect(),
+                    repos: std::mem::take(repos),
+                    more: *more,
+                };
+                return;
+            }
+            let chosen = rows.clone();
+            *job = self.work.lists.budget.spawn(move || read_work(&chosen));
+        }
+        let Some(running) = job.as_mut() else {
+            return;
+        };
+        match running.poll() {
+            Polled::Running => {}
+            Polled::Ready(works) => {
+                read.stage = ListStage::Done {
+                    at: Instant::now(),
+                    given: None,
+                    rows: std::mem::take(rows).into_iter().zip(works).collect(),
+                    repos: std::mem::take(repos),
+                    more: *more,
+                };
+            }
+            Polled::Gone => {
+                *job = None;
+                *retry = Instant::now() + LIST_RETRY;
+            }
+        }
     }
 
     /// `workspace_browse` (designs/agent-workspaces.md §4): the
@@ -358,8 +838,9 @@ impl HostBridge {
     /// `more` when it left others out (no cursor). Each says whether it is
     /// a Git checkout with its project key, the workspace it is (by its
     /// record's directory identity) and whether a session `a` may see runs
-    /// there. A caller scoped to `projects` sees only the checkouts whose
-    /// key its scope holds, compared before the cut among the first
+    /// there. A caller scoped to `projects` sees only the subdirectories
+    /// whose key (the one a launch there takes: `local:<name>` for a plain
+    /// directory) its scope holds, compared before the cut among the first
     /// [`MAX_SCOPED_SCAN`] by name.
     ///
     /// `busy`, "reading the directory", while it is scanned off the pass;
@@ -410,11 +891,10 @@ impl HostBridge {
         let mut entries = Vec::new();
         let mut pending = false;
         for subdir in scan.subdirs {
+            // The key a launch there takes (`local:<name>` for a plain
+            // directory), as a list and a launch compare it.
             if scoped {
-                let Some(project) = &subdir.project else {
-                    continue;
-                };
-                match self.project_scope(a, project, true) {
+                match self.project_scope(a, &subdir.key, true) {
                     InScope::Yes => {}
                     InScope::No => continue,
                     InScope::Pending => {
@@ -439,7 +919,7 @@ impl HostBridge {
         }
         let more = entries.len() > MAX_BROWSE || (scan.more && entries.len() >= MAX_BROWSE);
         entries.truncate(MAX_BROWSE);
-        let reason = browse_unsent_reason(&entries, more);
+        let reason = browse_unsent_reason(&entries);
         hw::browse_result(rp.root, rp.path, entries, more).map_err(|_| {
             self.answer_unsent("workspace_browse", reason);
             "busy".into()
@@ -469,7 +949,6 @@ fn workspaces_unsent_reason(
     roots: &[String],
     repos: &[RepoBound],
     workspaces: &[WorkspaceInfo],
-    more: bool,
 ) -> String {
     use atem_client::session::workspace::{MAX_REPOS, MAX_ROOTS, root_ok};
     if roots.len() > MAX_ROOTS || !roots.iter().all(|r| root_ok(r)) {
@@ -484,14 +963,14 @@ fn workspaces_unsent_reason(
     if let Some(workspace) = workspaces.iter().find(|w| !w.valid()) {
         return format!("workspace {} isn't one a reader takes", workspace.id);
     }
-    format!("{} workspaces, more {more}", workspaces.len())
+    "the result's bounds".into()
 }
 
 /// Why a `browse` result is one a reader would refuse (never a name: a
 /// position).
-fn browse_unsent_reason(entries: &[BrowseEntry], more: bool) -> String {
+fn browse_unsent_reason(entries: &[BrowseEntry]) -> String {
     match entries.iter().position(|e| !e.valid()) {
         Some(at) => format!("entry {at} isn't one a reader takes"),
-        None => format!("{} entries, more {more}", entries.len()),
+        None => "the result's bounds".into(),
     }
 }

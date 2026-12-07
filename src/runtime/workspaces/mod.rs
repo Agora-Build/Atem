@@ -69,9 +69,6 @@ pub use created::{atem_clone_of, created_clones_on, marker_id, marker_matches};
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use created::{CloneInfo, MARKER, write_marker};
 pub use store::{StoreError, Validity, WorkspaceDb, WorkspaceRow, repos_dir};
-// The bridge's documentation names it (`WorkspaceStore::validated`).
-#[allow(unused_imports)]
-pub use store::WorkspaceStore;
 // Task 5 (created workspaces): a created Git workspace's clone, recorded.
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use store::CloneName;
@@ -789,7 +786,11 @@ pub fn project_key_bounded(dir: &Path, timeout: Duration) -> String {
 }
 
 /// [`project_key_bounded`], no Git call running past `deadline`.
-fn project_key_until(dir: &Path, timeout: Duration, deadline: Option<Instant>) -> String {
+pub(crate) fn project_key_until(
+    dir: &Path,
+    timeout: Duration,
+    deadline: Option<Instant>,
+) -> String {
     let fallback = || atem_client::project::local_project_key(&git::folder_name(dir));
     let left = || {
         deadline.map_or(timeout, |d| {

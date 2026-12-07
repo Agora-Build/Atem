@@ -438,8 +438,9 @@ fn enqueue(
 /// rig's route with the session, and not the route that reaches no session
 /// (`rq`); one covering another project (`svc-elsewhere`) or none of them
 /// (`svc-neither`) gets nothing, and the rig's session named is
-/// `forbidden`. Each listed (route, session) is one its `work_enqueue`
-/// takes, and each pair not listed one it refuses.
+/// `forbidden`; the workspace form (`include_workspace: true`) the same,
+/// each session with its workspace. Each listed (route, session) is one its
+/// `work_enqueue` takes, and each pair not listed one it refuses.
 #[test]
 fn host_routes_follows_a_projects_scope() {
     use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, TableAgent};
@@ -556,6 +557,33 @@ fn host_routes_follows_a_projects_scope() {
         for other in [&elsewhere, &neither] {
             assert_eq!(host_routes(&mut rig, other, None), Ok(vec![]));
             assert_eq!(host_routes(&mut rig, other, named), forbidden);
+        }
+        // The workspace form, to the same callers: the same routes and
+        // sessions (R8 alike), each session with its workspace.
+        let workspace = rig.sessions[&rig.sid].workspace_id.clone().unwrap();
+        for asked in [None, named] {
+            let placed = workspace_routes(&mut rig, &proj, asked).unwrap();
+            assert_eq!(
+                placed
+                    .iter()
+                    .map(|r| (
+                        r.id.as_str(),
+                        r.sessions
+                            .iter()
+                            .map(|s| (s.session_id.as_str(), s.workspace_id.as_str()))
+                            .collect::<Vec<_>>()
+                    ))
+                    .collect::<Vec<_>>(),
+                [("rs", vec![(sid.as_str(), workspace.as_str())])],
+                "{asked:?}"
+            );
+        }
+        for other in [&elsewhere, &neither] {
+            assert_eq!(workspace_routes(&mut rig, other, None), Ok(vec![]));
+            assert_eq!(
+                workspace_routes(&mut rig, other, named),
+                Err("forbidden".into())
+            );
         }
 
         // What `work_enqueue` takes from each: exactly the pairs listed.

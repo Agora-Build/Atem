@@ -5,7 +5,9 @@
 //! - [`DirFacts`]: a directory's project key (Git, bounded) and Atem's
 //!   clones on its way down from `/`, read off the async pass
 //!   ([`DirFactsCache`]: one job per directory, the answer kept 60 s, keyed
-//!   by the directory's identity);
+//!   by the directory's identity); [`GitWork`], what a list shows of a
+//!   checkout's work; [`JobBudget`], the deadline and the bound every
+//!   background read of the workspaces shares;
 //! - [`ResolvedWorkspace`]: a launch's workspace as resolved from those
 //!   facts, checked again at the spawn boundary from fresh content
 //!   ([`ResolvedWorkspace::still`]: the same directory, project and agent
@@ -24,29 +26,25 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// What a directory's content says, read off the async pass
-/// ([`DirFacts::read`]): its project key, each of Atem's clones from `/`
-/// down to it (the bare clone's `<slug>.git`; none for a `.git` file
-/// another user owns, whose repo can't be told), and, when a list asked
-/// for it, its Git work ([`GitWork`]).
+/// ([`DirFacts::read`]): its project key, and each of Atem's clones from
+/// `/` down to it (the bare clone's `<slug>.git`; none for a `.git` file
+/// another user owns, whose repo can't be told). A list reads its
+/// workspaces' Git work on its own ([`GitWork`], `workspace_requests.rs`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirFacts {
     pub project: String,
     clones: Vec<Option<String>>,
-    /// Read only for `workspace_list` (launches don't need it).
-    pub work: Option<GitWork>,
 }
 
 impl DirFacts {
     /// `at`'s, read now: its project key ([`project_key`]: Git, bounded)
     /// and the clones on its way down
     /// ([`created_clones_on`](super::workspaces::created_clones_on), Atem's
-    /// in `repos_dir`); with `work`, its Git work too. Blocking (Git and
-    /// the disk).
-    pub fn read(at: &Resolved, repos_dir: &Path, work: bool) -> DirFacts {
+    /// in `repos_dir`). Blocking (Git and the disk).
+    pub fn read(at: &Resolved, repos_dir: &Path) -> DirFacts {
         DirFacts {
             project: project_key(at.dir()),
             clones: clones_of(at, repos_dir),
-            work: work.then(|| GitWork::read(at.dir())),
         }
     }
 
@@ -63,7 +61,6 @@ impl DirFacts {
         DirFacts {
             project: project.into(),
             clones: clones.iter().map(|c| c.map(str::to_string)).collect(),
-            work: None,
         }
     }
 }
@@ -89,16 +86,29 @@ impl GitWork {
         unknown: true,
     };
 
-    /// `dir`'s, read now (Git, each call bounded; `core.fsmonitor` off, so
-    /// no command a repository's own configuration names runs): none
-    /// outside a work tree; a repository with no commit has none unpushed.
-    /// Blocking.
-    pub fn read(dir: &Path) -> GitWork {
-        use super::workspaces::PROJECT_KEY_TIMEOUT as LIMIT;
+    /// `at`'s, read now (Git, each call within `per_call` and none past
+    /// `deadline`; `core.fsmonitor` off, so no command a repository's own
+    /// configuration names runs). Only a directory with no `.git` from it
+    /// up to its root is outside Git (none). Inside Git, whatever Git can't
+    /// tell (a failure, a timeout, the deadline: a worktree whose gitdir is
+    /// gone, a repository another user owns or a damaged one) is
+    /// [`GitWork::UNKNOWN`], never clean; a repository with no commit has
+    /// none unpushed. Blocking.
+    pub fn read(at: &Resolved, per_call: Duration, deadline: Instant) -> GitWork {
         use super::workspaces::git::{GitError, run};
-        match run(dir, &["rev-parse", "--is-inside-work-tree"], LIMIT) {
+        let left = || per_call.min(deadline.saturating_duration_since(Instant::now()));
+        let git_above = git_on_the_way(at);
+        let not_git = if git_above {
+            GitWork::UNKNOWN
+        } else {
+            GitWork::default()
+        };
+        if left().is_zero() {
+            return not_git;
+        }
+        match run(at.dir(), &["rev-parse", "--is-inside-work-tree"], left()) {
             Ok(inside) if inside.trim() == "true" => {}
-            Ok(_) | Err(GitError::Failed { .. }) => return GitWork::default(),
+            Ok(_) | Err(GitError::Failed { .. }) => return not_git,
             Err(_) => return GitWork::UNKNOWN,
         }
         let status = [
@@ -109,22 +119,22 @@ impl GitWork {
             "--untracked-files=normal",
             "--ignore-submodules=none",
         ];
-        let dirty = match run(dir, &status, LIMIT) {
+        let dirty = match run(at.dir(), &status, left()) {
             Ok(changes) => !changes.trim().is_empty(),
             Err(_) => return GitWork::UNKNOWN,
         };
-        let unpushed = match run(dir, &["rev-parse", "--verify", "--quiet", "HEAD"], LIMIT) {
+        let head = ["rev-parse", "--verify", "--quiet", "HEAD"];
+        let unpushed = match run(at.dir(), &head, left()) {
             // No commit yet.
             Err(GitError::Failed { .. }) => false,
             Err(_) => return GitWork::UNKNOWN,
-            Ok(_) => match run(
-                dir,
-                &["rev-list", "-n", "1", "HEAD", "--not", "--remotes"],
-                LIMIT,
-            ) {
-                Ok(commits) => !commits.trim().is_empty(),
-                Err(_) => return GitWork::UNKNOWN,
-            },
+            Ok(_) => {
+                let commits = ["rev-list", "-n", "1", "HEAD", "--not", "--remotes"];
+                match run(at.dir(), &commits, left()) {
+                    Ok(commits) => !commits.trim().is_empty(),
+                    Err(_) => return GitWork::UNKNOWN,
+                }
+            }
         };
         GitWork {
             dirty,
@@ -132,6 +142,48 @@ impl GitWork {
             unknown: false,
         }
     }
+}
+
+/// Whether a `.git` (directory, file or anything else) is in `at`'s
+/// directory or one above it up to its root.
+fn git_on_the_way(at: &Resolved) -> bool {
+    let below = at.path().split('/').filter(|c| !c.is_empty()).count();
+    at.dir()
+        .ancestors()
+        .take(below + 1)
+        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+}
+
+/// `f` over each of `items`, `workers` at a time on scoped threads, in
+/// order. Blocking: off the pass.
+pub fn read_all<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let out: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers.clamp(1, items.len().max(1)) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    let r = f(item);
+                    *out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                }
+            });
+        }
+    });
+    out.into_iter()
+        .map(|r| {
+            r.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("each item read")
+        })
+        .collect()
 }
 
 /// Atem's clones from `/` down to `at` (bare names; none: another user's).
@@ -183,18 +235,154 @@ const MAX_FACTS: usize = 1024;
 /// them waits, as a read under way does.
 pub const MAX_FACT_JOBS: usize = 16;
 
-/// The facts of the directories launches and lists name, read off the
-/// async pass (ruling R7: no Git on the bridge's pass): one background job
-/// per directory at a time (`spawn_blocking`), at most [`MAX_FACT_JOBS`]
-/// at once, its answer kept [`FACTS_TTL`] under the directory's identity
-/// ([`DirId`], its birth time included), and dropped when the directory
-/// at its path is another by the time the read ends. The pass collects
-/// finished jobs ([`DirFactsCache::pass`]) and the projects read since,
-/// for the records ([`DirFactsCache::take_read`]).
-#[derive(Default)]
+/// How long a background read (a directory's facts, a browse's scan, a
+/// list's) may run before its slot is given up: one stuck in a disk call
+/// (a hung mount) no longer holds it.
+pub const JOB_DEADLINE: Duration = Duration::from_secs(30);
+/// The most background reads given up while their threads still run
+/// ([`JOB_DEADLINE`]): beyond them nothing new starts (the request is
+/// `busy`) until one ends.
+pub const MAX_ABANDONED: usize = 16;
+
+/// A job's state, between its thread and the pass.
+const RUNNING: u8 = 0;
+const DONE: u8 = 1;
+const ABANDONED: u8 = 2;
+
+/// What every background read of the workspaces shares: how long one may
+/// run, and how many were given up while their threads still run (a
+/// thread blocked in a disk call can't be stopped: it is counted until it
+/// returns).
+#[derive(Clone)]
+pub struct JobBudget {
+    abandoned: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    deadline: Duration,
+    max: usize,
+}
+
+impl Default for JobBudget {
+    fn default() -> Self {
+        Self {
+            abandoned: Default::default(),
+            deadline: JOB_DEADLINE,
+            max: MAX_ABANDONED,
+        }
+    }
+}
+
+impl JobBudget {
+    /// `read` on a blocking thread (`spawn_blocking` within a runtime, a
+    /// thread without): its job, or none when [`MAX_ABANDONED`] reads given
+    /// up still run.
+    pub fn spawn<T: Send + 'static>(
+        &self,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<Job<T>> {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        if self.abandoned.load(Ordering::SeqCst) >= self.max {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let state = std::sync::Arc::new(AtomicU8::new(RUNNING));
+        let (ended, abandoned) = (state.clone(), self.abandoned.clone());
+        let run = move || {
+            let out = read();
+            // Given up meanwhile: no longer counted once it returns.
+            if ended
+                .compare_exchange(RUNNING, DONE, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                abandoned.fetch_sub(1, Ordering::SeqCst);
+            }
+            let _ = tx.send(out);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(run)),
+            Err(_) => drop(std::thread::spawn(run)),
+        }
+        Some(Job {
+            started: Instant::now(),
+            answer: rx,
+            state,
+            budget: self.clone(),
+        })
+    }
+
+    /// A budget whose reads are given up after `deadline`, at most `max`
+    /// at a time (tests).
+    #[cfg(test)]
+    pub fn with(deadline: Duration, max: usize) -> Self {
+        Self {
+            abandoned: Default::default(),
+            deadline,
+            max,
+        }
+    }
+
+    /// How many reads given up still run (tests).
+    #[cfg(test)]
+    pub fn abandoned(&self) -> usize {
+        self.abandoned.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A background read ([`JobBudget::spawn`]).
+pub struct Job<T> {
+    started: Instant,
+    answer: tokio::sync::oneshot::Receiver<T>,
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    budget: JobBudget,
+}
+
+/// What a [`Job`] has now.
+pub enum Polled<T> {
+    Ready(T),
+    Running,
+    /// Given up at its deadline (its thread counted until it returns), or
+    /// gone: none will come.
+    Gone,
+}
+
+impl<T> Job<T> {
+    /// Its answer, if it ended; given up once past its deadline.
+    pub fn poll(&mut self) -> Polled<T> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        match self.answer.try_recv() {
+            Ok(out) => Polled::Ready(out),
+            Err(TryRecvError::Closed) => Polled::Gone,
+            Err(TryRecvError::Empty) if self.started.elapsed() >= self.budget.deadline => {
+                use std::sync::atomic::Ordering;
+                if self
+                    .state
+                    .compare_exchange(RUNNING, ABANDONED, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    self.budget.abandoned.fetch_add(1, Ordering::SeqCst);
+                    return Polled::Gone;
+                }
+                // It ended just now.
+                match self.answer.try_recv() {
+                    Ok(out) => Polled::Ready(out),
+                    Err(_) => Polled::Gone,
+                }
+            }
+            Err(TryRecvError::Empty) => Polled::Running,
+        }
+    }
+}
+
+/// The facts of the directories launches name, read off the async pass
+/// (ruling R7: no Git on the bridge's pass): one background job per
+/// directory at a time ([`JobBudget`]), at most [`MAX_FACT_JOBS`] at once,
+/// each given up past [`JOB_DEADLINE`], its answer kept [`FACTS_TTL`]
+/// under the directory's identity ([`DirId`], its birth time included),
+/// and dropped when the directory at its path is another by the time the
+/// read ends. The pass collects finished jobs ([`DirFactsCache::pass`]) and
+/// the projects read since, for the records ([`DirFactsCache::take_read`]).
 pub struct DirFactsCache {
     read: HashMap<DirId, (Instant, DirFacts)>,
-    jobs: HashMap<DirId, tokio::sync::oneshot::Receiver<Option<DirFacts>>>,
+    jobs: HashMap<DirId, Job<Option<DirFacts>>>,
+    budget: JobBudget,
     /// The projects read since the bridge last took them (at most
     /// [`MAX_FACTS`], the oldest dropped).
     fresh: Vec<(DirId, String)>,
@@ -205,56 +393,55 @@ pub struct DirFactsCache {
 }
 
 impl DirFactsCache {
-    /// An empty cache (tests: reading a miss at once, `inline`).
-    pub fn new() -> Self {
+    /// An empty cache whose reads share `budget` (tests: reading a miss at
+    /// once, `inline`).
+    pub fn new(budget: JobBudget) -> Self {
         Self {
+            read: HashMap::new(),
+            jobs: HashMap::new(),
+            budget,
+            fresh: Vec::new(),
             #[cfg(test)]
             inline: true,
-            ..Default::default()
         }
     }
 
-    /// `at`'s facts, read within [`FACTS_TTL`] (with `work`, its Git work
-    /// read too): none while they're being read (a job started for its
-    /// directory if none runs, and there is room for one; a read without
-    /// the Git work, under way when it is asked for, is followed by one
-    /// with it).
-    pub fn get(&mut self, at: &Resolved, repos_dir: &Path, work: bool) -> Option<DirFacts> {
+    /// `at`'s facts, read within [`FACTS_TTL`]: none while they're being
+    /// read (a job started for its directory if none runs, and there is
+    /// room for one).
+    pub fn get(&mut self, at: &Resolved, repos_dir: &Path) -> Option<DirFacts> {
         let id = at.id();
         self.collect(&id);
         if let Some((when, facts)) = self.read.get(&id)
             && when.elapsed() < FACTS_TTL
-            && (!work || facts.work.is_some())
         {
             return Some(facts.clone());
         }
         #[cfg(test)]
         if self.inline {
-            let facts = DirFacts::read(at, repos_dir, work);
+            let facts = DirFacts::read(at, repos_dir);
             self.keep(id, facts.clone());
             return Some(facts);
         }
         if !self.jobs.contains_key(&id) && self.jobs.len() < MAX_FACT_JOBS {
-            let (tx, rx) = tokio::sync::oneshot::channel();
             let (at, repos_dir) = (at.clone(), repos_dir.to_path_buf());
-            let read = move || {
-                let facts = DirFacts::read(&at, &repos_dir, work);
+            let job = self.budget.spawn(move || {
+                let facts = DirFacts::read(&at, &repos_dir);
                 // The directory at its path is still the one asked about.
                 let same = std::fs::symlink_metadata(at.dir())
                     .is_ok_and(|meta| DirId::of(&meta).same(&at.id()));
-                let _ = tx.send(same.then_some(facts));
-            };
-            match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => drop(runtime.spawn_blocking(read)),
-                Err(_) => drop(std::thread::spawn(read)),
+                same.then_some(facts)
+            });
+            if let Some(job) = job {
+                self.jobs.insert(id, job);
             }
-            self.jobs.insert(id, rx);
         }
         None
     }
 
-    /// The finished reads collected and the expired answers dropped (each
-    /// pass), at most [`MAX_FACTS`] kept (the oldest go first).
+    /// The finished reads collected (one past its deadline given up) and
+    /// the expired answers dropped (each pass), at most [`MAX_FACTS`] kept
+    /// (the oldest go first).
     pub fn pass(&mut self) {
         let ids: Vec<DirId> = self.jobs.keys().copied().collect();
         for id in ids {
@@ -290,18 +477,18 @@ impl DirFactsCache {
     }
 
     /// `id`'s read, if it ended: its answer kept (none: the directory
-    /// changed meanwhile, or the job went away).
+    /// changed meanwhile, the job went away or was given up).
     fn collect(&mut self, id: &DirId) {
         let Some(job) = self.jobs.get_mut(id) else {
             return;
         };
-        match job.try_recv() {
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-            Ok(Some(facts)) => {
+        match job.poll() {
+            Polled::Running => {}
+            Polled::Ready(Some(facts)) => {
                 self.jobs.remove(id);
                 self.keep(*id, facts);
             }
-            Ok(None) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            Polled::Ready(None) | Polled::Gone => {
                 self.jobs.remove(id);
             }
         }
@@ -522,7 +709,7 @@ pub fn workspace_in(config: &Config, state: &Path, cwd: &Path) -> Option<Resolve
         .ok()?;
     let at = locate_local(&roots, cwd)?;
     let repos_dir = super::workspaces::repos_dir(state);
-    let facts = DirFacts::read(&at, &repos_dir, false);
+    let facts = DirFacts::read(&at, &repos_dir);
     let db = super::workspaces::WorkspaceDb::open(state)
         .map_err(|error| log_once(&format!("workspace records unavailable ({error:#})")))
         .ok()?;
@@ -719,7 +906,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let top = tmp.path().canonicalize().unwrap();
         let roots = Roots::new(&[top.to_str().unwrap().to_string()]).unwrap();
-        let mut cache = DirFactsCache::new();
+        let mut cache = DirFactsCache::new(JobBudget::default());
         cache.inline = false;
         let dirs: Vec<Resolved> = (0..MAX_FACT_JOBS + 1)
             .map(|i| {
@@ -735,18 +922,114 @@ mod tests {
             .collect();
         let repos = top.join("repos");
         for at in &dirs {
-            assert!(cache.get(at, &repos, false).is_none());
+            assert!(cache.get(at, &repos).is_none());
         }
         let running = dirs.iter().filter(|at| cache.reading(&at.id())).count();
         assert_eq!(running, MAX_FACT_JOBS);
         assert!(!cache.reading(&dirs[MAX_FACT_JOBS].id()), "no room");
         // Once the first ends (asked again), the last starts.
         let deadline = Instant::now() + Duration::from_secs(60);
-        while cache.get(&dirs[0], &repos, false).is_none() {
+        while cache.get(&dirs[0], &repos).is_none() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(cache.get(&dirs[MAX_FACT_JOBS], &repos, false).is_none());
+        assert!(cache.get(&dirs[MAX_FACT_JOBS], &repos).is_none());
         assert!(cache.reading(&dirs[MAX_FACT_JOBS].id()));
+    }
+
+    /// Review M2: a directory with a `.git` on its way whose Git fails (a
+    /// worktree whose gitdir is gone) reads as unknown, never clean; one
+    /// with no `.git` up to its root is outside Git; a clean checkout with
+    /// no commit, clean.
+    #[test]
+    fn a_failing_git_reads_unknown_never_clean() {
+        let (_profile, _scope) = crate::test_profile::temp();
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let roots = Roots::new(&[top.to_str().unwrap().to_string()]).unwrap();
+        let at = |path: &str| {
+            std::fs::create_dir_all(top.join(path)).unwrap();
+            roots
+                .existing(&atem_client::session::workspace::RootPath {
+                    root: top.to_str().unwrap().into(),
+                    path: path.into(),
+                })
+                .unwrap()
+        };
+        let read = |at: &Resolved| {
+            GitWork::read(
+                at,
+                Duration::from_secs(10),
+                Instant::now() + Duration::from_secs(30),
+            )
+        };
+        let gone = at("gone");
+        std::fs::write(
+            top.join("gone/.git"),
+            format!(
+                "gitdir: {}\n",
+                top.join("nowhere/.git/worktrees/gone").display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(read(&gone), GitWork::UNKNOWN);
+        // Under it too: the `.git` is on its way.
+        assert_eq!(read(&at("gone/sub")), GitWork::UNKNOWN);
+        assert_eq!(read(&at("plain")), GitWork::default());
+        let fresh = at("fresh");
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(fresh.dir())
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        assert_eq!(read(&fresh), GitWork::default());
+        // Past its deadline, inside Git: unknown.
+        assert_eq!(
+            GitWork::read(&fresh, Duration::from_secs(10), Instant::now()),
+            GitWork::UNKNOWN
+        );
+    }
+
+    /// Review M4: a background read stuck past its deadline gives up its
+    /// slot (counted as given up while its thread runs); at the bound,
+    /// nothing new starts; once it returns, it no longer counts.
+    #[test]
+    fn a_stuck_read_gives_up_its_slot_and_is_counted_until_it_returns() {
+        let budget = JobBudget::with(Duration::from_millis(20), 1);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let mut stuck = budget
+            .spawn(move || {
+                let _ = held.recv();
+                1
+            })
+            .unwrap();
+        assert!(matches!(stuck.poll(), Polled::Running));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(matches!(stuck.poll(), Polled::Gone));
+        assert_eq!(budget.abandoned(), 1);
+        assert!(budget.spawn(|| 2).is_none(), "at the bound");
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while budget.abandoned() > 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut next = budget.spawn(|| 3).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match next.poll() {
+                Polled::Ready(v) => {
+                    assert_eq!(v, 3);
+                    break;
+                }
+                Polled::Running => {}
+                Polled::Gone => panic!("given up"),
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! What Atem created (content), and the records (bookkeeping), on disk.
 use super::created::clones_on;
-use super::store::{DIRECTORY_GONE, REPOS_DIR, prepare};
+use super::store::{DIRECTORY_GONE, REPOS_DIR, WorkspaceStore, prepare};
 use super::tests::{Fx, atem_clone, checker, git, id_of, rp, uid};
 use super::*;
 use atem_client::session::workspace::{RefName, WorkspaceKind, WorkspaceState, is_workspace_id};

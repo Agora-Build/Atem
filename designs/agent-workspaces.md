@@ -265,8 +265,10 @@ contents exist anywhere else. It goes only by an explicit delete.
   uncommitted files and the unpushed commits).
 - **A created non-Git directory** is removed by an explicit delete. It needs
   `discard: true` when it isn't empty.
-- **The owner can also just delete the directory.** Atem notices, prunes the
-  Git worktree metadata, and marks the record `deleted`.
+- **The owner can also just delete the directory.** Atem notices and marks
+  the record `deleted`. Git's worktree metadata is pruned only by Atem's own
+  delete or expiry of a workspace it created (Stage 2), never because a
+  record was retired.
 
 #### What Atem never removes
 
@@ -283,7 +285,8 @@ contents exist anywhere else. It goes only by an explicit delete.
   record, that reads its old path empty retires the record (`deleted`).
 - **An unmounted mount point under a root** reads as directories gone, so
   its records are retired. Nothing on disk is removed because a record was
-  retired: Stage 2 never prunes Git metadata because a record was retired.
+  retired: Git's worktree metadata is pruned only by Atem's own delete or
+  expiry of a workspace it created (Stage 2).
 
 ### Limits
 

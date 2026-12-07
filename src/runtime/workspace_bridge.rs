@@ -193,12 +193,12 @@ pub(in crate::runtime) enum InScope {
 
 impl HostBridge {
     /// The runtime's state directory (`<config>/runtime`).
-    fn workspace_state(&self) -> PathBuf {
+    pub(in crate::runtime) fn workspace_state(&self) -> PathBuf {
         self.dir.parent().unwrap_or(&self.dir).to_path_buf()
     }
 
     /// Atem's bare clones (`<state>/repos`).
-    fn repos_dir(&self) -> PathBuf {
+    pub(in crate::runtime) fn repos_dir(&self) -> PathBuf {
         repos_dir(&self.workspace_state())
     }
 
@@ -250,21 +250,11 @@ impl HostBridge {
     /// `at`'s facts (its project, the clones on its way down), read off the
     /// pass (ruling R7): none while they're being read.
     fn dir_facts(&self, at: &Resolved) -> Option<DirFacts> {
-        self.facts_of(at, false)
-    }
-
-    /// `at`'s facts with its Git work (`workspace_list`): none while
-    /// they're being read.
-    pub(in crate::runtime) fn dir_facts_work(&self, at: &Resolved) -> Option<DirFacts> {
-        self.facts_of(at, true)
-    }
-
-    fn facts_of(&self, at: &Resolved, work: bool) -> Option<DirFacts> {
         self.work
             .facts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(at, &self.repos_dir(), work)
+            .get(at, &self.repos_dir())
     }
 
     /// The facts' finished reads collected, expired answers dropped, the
@@ -300,7 +290,7 @@ impl HostBridge {
     ///
     /// - `{id}`: its record, `ready` (a deleted or failed one `forbidden`,
     ///   one being prepared `busy`), its directory checked on disk again
-    ///   ([`WorkspaceStore::validated`](crate::runtime::workspaces::WorkspaceStore::validated));
+    ///   (`WorkspaceStore::validated`);
     /// - `{root, path}`: an existing directory under that root
     ///   ([`Roots::existing`]), recorded the first time (the created
     ///   workspace enclosing it, if any);
@@ -405,6 +395,7 @@ impl HostBridge {
         self.workspace_db().ok_or(busy(RECORDS_UNAVAILABLE))?;
         let workspace = self.workspace_at(roots, at, facts)?;
         self.refresh_spot(&workspace.id);
+        self.work.lists.records_changed();
         Ok(workspace)
     }
 
@@ -680,6 +671,7 @@ impl HostBridge {
         if let Some(db) = self.workspace_db() {
             let _ = db.store().touch(id, host_now().wall_ms);
         }
+        self.work.lists.records_changed();
     }
 
     /// Each live session's workspace spot read from its record when not

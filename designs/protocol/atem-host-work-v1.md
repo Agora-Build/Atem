@@ -258,10 +258,17 @@ boundary).
 directory's project key and Git state are read with Git, bounded, never on
 the runtime's own pass. A `host_launch` naming a directory not read in the
 last 60 s answers `busy`, "reading the workspace's project", first, while
-it is read; `workspace_list` answers `busy`, "reading the workspaces'
-projects", and `workspace_browse` `busy`, "reading the directory", the same
-way (a browse's read is kept 10 s). The client asks again shortly (a new
-`id`, the same content); nothing is reserved meanwhile.
+it is read; `workspace_browse` answers `busy`, "reading the directory", the
+same way (a browse's read is kept 10 s). A `workspace_list` ask starts a
+read the host carries to its end on its own (its records checked, their
+directories' projects and the chosen rows' Git state read in the
+background): `busy`, "reading the workspaces' projects" (or "the projects
+are being compared with the caller's scope"), until it is done, whatever
+the client's retry cadence; then the answer, kept 10 s after it is first
+given for the client's retries (5 minutes while never asked again). A later
+ask reads again, and so does one after the host recorded a workspace or a
+session started or ended in one. The client asks again (a new `id`, the
+same content); nothing is reserved meanwhile.
 
 **`workspace_list`.** The host's bounds and the workspaces it knows that
 the caller may use:
@@ -276,25 +283,29 @@ the caller may use:
 ```
 
 - **`roots`:** as configured, in order (the first is a created
-  workspace's default spot). **`repos`:** each `[[repos]]` key with its
-  ref patterns, sorted by `repo`, never its URL.
+  workspace's default spot), to every caller that may launch: they are the
+  host's bounds. **`repos`:** each `[[repos]]` key with its ref patterns,
+  sorted by `repo`, never its URL; to a caller scoped to `projects`, only
+  those whose key (a project key) its scope holds.
 - **`workspaces`:** those Atem has used or made. Each record is checked on
   disk first: one whose directory is gone is retired and left out, one
-  that can't be checked now is left out and kept. A recorded workspace
-  whose path has a hidden component is listed, and launchable by its id
-  only (no request names its path, and a browse never shows it). Its
-  `project` and Git state are read from its directory. `sessions`: the
+  that can't be checked now is left out and kept. Its `project` and Git
+  state are read from its directory. `sessions`: the
   live sessions there the caller may see (`list`'s rule; a scoped caller's
   scope), sorted. `last_used`: when a session last started or ended there.
   `dirty`: tracked changes, or untracked files that aren't ignored;
   `unpushed`: a commit its checkout reaches that is on no remote branch;
-  both `false` outside Git; when Git can't tell, both `true`, with the
-  `reason` "its Git state couldn't be read".
+  both `false` outside Git (no `.git` in its directory or above it up to
+  its root); inside Git, when Git can't tell (a worktree whose gitdir is
+  gone, a damaged repository, a timeout), both `true`, with the `reason`
+  "its Git state couldn't be read", never clean.
 - **Filters:** `root` matches a workspace's `root` and `project` its
   `project`, each exactly, both together when both are named.
 - **Scope:** a caller scoped to `projects` sees only the workspaces whose
   project its scope holds (`busy`, "the projects are being compared with
-  the caller's scope", while pending).
+  the caller's scope", while pending). The scope is applied before the
+  `project` filter, so a pending comparison never tells whether a filtered
+  project exists.
 - **Bounds:** at most 256 workspaces, the most recently used, sorted by
   `id` in the reply; `more` is `true` only with a full 256 (others left
   out). The host reads at most the 1,024 records used most recently.
@@ -320,10 +331,12 @@ root itself, checked as a launch's `{root, path}` is:
 - At most 256, the first by name (by bytes), sorted; `more` is `true` only
   with a full 256. There is no cursor: a directory with more subdirectories
   than that lists its first 256.
-- A caller scoped to `projects` sees only the checkouts whose project its
-  scope holds (a plain directory has no project key, so it is in no
-  scope), compared before the 256 are cut, among the first 1,024 names
-  (`busy` while pending).
+- A caller scoped to `projects` sees only the subdirectories whose project
+  key its scope holds: the key a launch there takes (a checkout's own;
+  else the browsed directory's when that is in a Git work tree; else
+  `local:<name>`), as the list and `host_launch` compare it. Compared
+  before the 256 are cut, among the first 1,024 names (`busy` while
+  pending).
 
 **`workspace_delete`.** `busy`, "deleting workspaces isn't available yet",
 until created workspaces are built (Stage 2). A reader already refuses
@@ -346,8 +359,16 @@ vectors, `fixtures/host-work/requests-v1.json`):
 - A path with a `.` or `..` component, a hidden component or a control
   character is refused (`invalid_request`).
 - `more` is `true` only with a full list (256).
-- A recorded workspace in a hidden directory is launchable by its id only.
 - A browse's cut has no cursor.
+- A caller scoped to `projects` sees only the repos whose key its scope
+  holds; the roots are shown to every caller that may launch (the host's
+  bounds).
+- A `workspace_list` read runs to its end from one ask; its answer is kept
+  10 s after it is first given, and a later ask reads again.
+- A residual for a caller scoped to `projects`: `workspace_browse`, as
+  `host_launch` with `{root, path}`, tells by its refusal (a fixed detail)
+  or its answer (empty when nothing there is in its scope) whether a path
+  exists under a root; the names have to be guessed.
 - `host_routes` for a caller scoped to `projects` lists a route only with
   at least one of its live sessions in the caller's scope (a profile names
   no project to list it by).

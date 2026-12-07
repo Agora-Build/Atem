@@ -93,6 +93,7 @@ mod workspace_bridge;
 mod workspace_requests;
 
 /// The local sender exists only on the broker's internal attachment.
+#[derive(Clone)]
 pub(crate) enum Sender {
     Remote(Box<Authority>),
     Local,
@@ -236,6 +237,8 @@ pub(super) struct State {
     facts: std::sync::Mutex<crate::runtime::workspace_launch::DirFactsCache>,
     /// The directories `workspace_browse` read off the pass.
     browses: workspace_requests::BrowseCache,
+    /// The `workspace_list` reads under way and done, driven by the pass.
+    lists: workspace_requests::ListReads,
     /// The configured roots as `runtime.toml` last loaded them, checked on
     /// disk, with the configured spellings they were checked for
     /// (`work_roots`).
@@ -421,6 +424,9 @@ impl State {
             .and_then(Path::parent)
             .unwrap_or(journal)
             .to_path_buf();
+        // Every background read of the workspaces: one deadline, one bound
+        // on those given up.
+        let budget = crate::runtime::workspace_launch::JobBudget::default();
         Self {
             available,
             dir,
@@ -431,8 +437,11 @@ impl State {
             workspaces: None,
             workspaces_error: None,
             spots: HashMap::new(),
-            facts: std::sync::Mutex::new(crate::runtime::workspace_launch::DirFactsCache::new()),
-            browses: workspace_requests::BrowseCache::new(),
+            facts: std::sync::Mutex::new(crate::runtime::workspace_launch::DirFactsCache::new(
+                budget.clone(),
+            )),
+            browses: workspace_requests::BrowseCache::new(budget.clone()),
+            lists: workspace_requests::ListReads::new(budget),
             roots: std::sync::Mutex::new(None),
             kept_projects: KeptProjects::default(),
             refresh: Instant::now(),
@@ -1397,7 +1406,9 @@ impl HostBridge {
     /// A session `host_routes`' workspace form left out for running in no
     /// workspace (a worker adopted from a build before workspaces): one
     /// runtime.log line per session, at most [`MAX_UNPLACED_LOGGED`]
-    /// remembered.
+    /// remembered. A backstop: a route matches only a session in a
+    /// workspace (`session_in_route`), so no route lists such a session
+    /// today; kept in case matching ever admits one.
     fn session_unplaced(&mut self, sid: &str) {
         let logged = &mut self.work.unplaced_logged;
         if logged.contains(sid) || logged.len() >= MAX_UNPLACED_LOGGED {
@@ -1534,8 +1545,10 @@ impl HostBridge {
 
     pub(super) fn work_pass(&mut self, cx: &mut Cx) {
         self.clock_pass();
-        // The workspaces' facts read off the pass since the last one.
+        // The workspaces' facts read off the pass since the last one, and
+        // the lists under way.
         self.dir_facts_pass();
+        self.list_reads_pass();
         if Instant::now() >= self.work.read_due {
             self.take_reading();
         }
@@ -3473,13 +3486,19 @@ pub(super) const MAX_LISTED_PROJECTS: usize = 1024;
 pub(super) struct KeptProjects {
     kept: VecDeque<String>,
     probes: VecDeque<String>,
+    /// First in, first out (a list compares up to 1,024 a pass: no
+    /// reordering).
     listed: VecDeque<String>,
+    listed_keys: HashSet<String>,
 }
 
 impl KeptProjects {
     /// `project` kept for work (registered with `projects` if it isn't).
     fn keep(&mut self, projects: &mut ProjectScopes, project: &str) {
         let key = Self::register(projects, project);
+        if self.listed_keys.remove(&key) {
+            self.listed.retain(|k| *k != key);
+        }
         self.probes.retain(|k| *k != key);
         self.kept.retain(|k| *k != key);
         self.kept.push_back(key);
@@ -3506,17 +3525,22 @@ impl KeptProjects {
         }
     }
 
-    /// `project` compared for a list or a browse: hashed, unless kept for
-    /// work already.
+    /// `project` compared for a list or a browse: hashed (kept for work
+    /// already, or listed already: as it is).
     pub(super) fn listed(&mut self, projects: &mut ProjectScopes, project: &str) {
+        let key = crate::runtime::project_scope::task_project_key(project);
+        if self.listed_keys.contains(&key) {
+            return;
+        }
         let key = Self::register(projects, project);
         if self.kept.contains(&key) {
             return;
         }
-        self.listed.retain(|k| *k != key);
+        self.listed_keys.insert(key.clone());
         self.listed.push_back(key);
         while self.listed.len() > MAX_LISTED_PROJECTS {
             if let Some(old) = self.listed.pop_front() {
+                self.listed_keys.remove(&old);
                 self.release(projects, &old);
             }
         }
