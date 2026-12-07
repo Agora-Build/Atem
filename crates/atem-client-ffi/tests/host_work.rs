@@ -531,7 +531,7 @@ fn every_workspace_routes_result_reads_as_the_vectors_say() {
             .collect()
     };
     let workspace_routes = of_kind("workspace_routes");
-    assert_eq!(workspace_routes.len(), 19);
+    assert_eq!(workspace_routes.len(), 46);
     for case in &workspace_routes {
         let valid = case["valid"].as_bool().unwrap();
         assert_eq!(
@@ -577,6 +577,33 @@ fn every_workspace_routes_result_reads_as_the_vectors_say() {
         );
     }
     assert!(listed > 0);
+    // One session runs in one workspace: listed under two routes in two
+    // workspaces, the whole list is refused, for every request; in one
+    // workspace, it answers both.
+    let result_named = |name: &str| -> String {
+        workspace_routes
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("{name}"))["result"]
+            .to_string()
+    };
+    for name in [
+        "workspace_routes_one_session_in_two_workspaces",
+        "workspace_routes_named_session_in_two_workspaces",
+    ] {
+        for request in [&opted, &one] {
+            assert!(
+                !host_work_result_answers(request.to_string(), result_named(name)),
+                "{name}"
+            );
+        }
+    }
+    for request in [&opted, &one] {
+        assert!(host_work_result_answers(
+            request.to_string(),
+            result_named("workspace_routes_one_session_in_two_routes_one_workspace")
+        ));
+    }
     let features = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
     assert!(host_work_workspace_routes_allowed(features(&[
         "host.routes",

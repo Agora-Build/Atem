@@ -2386,7 +2386,7 @@ check("host work: workspace routes results read as the core reads them (include_
   eq(m.hostWorkRequestValid(str(one)), true, "list_workspace_routes_of_a_session");
   eq(m.hostWorkRequestValid(str(named("host_routes_include_workspace_false"))), false, "include_workspace false");
   const routes = requests.results.filter((c) => c.result.result.kind === "workspace_routes");
-  eq(routes.length, 19);
+  eq(routes.length, 46);
   let listed = 0;
   for (const c of routes) {
     eq(m.hostWorkResultAnswers(str(opted), str(c.result)), c.valid, c.name);
@@ -2399,6 +2399,15 @@ check("host work: workspace routes results read as the core reads them (include_
     eq(m.hostWorkResultAnswers(str(one), str(c.result)), listsIt, `${c.name}: asked for one session`);
   }
   eq(listed > 0, true, "a result listing the session");
+  // One session runs in one workspace: in two workspaces across routes, the
+  // whole list is refused, for every request; in one, it answers both.
+  const result = (name) => routes.find((c) => c.name === name).result;
+  for (const name of ["workspace_routes_one_session_in_two_workspaces", "workspace_routes_named_session_in_two_workspaces"]) {
+    for (const request of [opted, one]) eq(m.hostWorkResultAnswers(str(request), str(result(name))), false, name);
+  }
+  for (const request of [opted, one]) {
+    eq(m.hostWorkResultAnswers(str(request), str(result("workspace_routes_one_session_in_two_routes_one_workspace"))), true, "one workspace");
+  }
   for (const c of requests.results.filter((r) => r.result.result.kind === "routes" && r.valid)) {
     eq(m.hostWorkResultAnswers(str(opted), str(c.result)), false, `${c.name}: the workspace request`);
   }

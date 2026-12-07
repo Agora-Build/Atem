@@ -789,28 +789,87 @@ pub struct RouteInfo {
     pub sessions: Vec<RouteSession>,
 }
 
+/// A session entry of either form of a `host_routes` reply ([`RouteSession`],
+/// [`WorkspaceRouteSession`]): the one set of checks both forms share.
+trait ListedSession {
+    fn session_id(&self) -> &str;
+    fn process_gen(&self) -> &str;
+    /// Its own fields' forms.
+    fn valid(&self) -> bool;
+}
+
+impl ListedSession for RouteSession {
+    fn session_id(&self) -> &str {
+        &self.session_id
+    }
+    fn process_gen(&self) -> &str {
+        &self.process_gen
+    }
+    fn valid(&self) -> bool {
+        is_session_id(&self.session_id) && is_uuid_v4(&self.process_gen)
+    }
+}
+
+/// A route of either form as a reader takes it: an opaque `id` and
+/// `profile_id`, a revision from 1 (a safe integer), its profile's label
+/// ([`is_label`]), at most [`MAX_ROUTE_SESSIONS`] sessions, each valid,
+/// sorted by `session_id` and each once (one process generation).
+fn route_valid<S: ListedSession>(
+    id: &str,
+    revision: u64,
+    profile_id: &str,
+    label: &str,
+    sessions: &[S],
+) -> bool {
+    is_opaque_id(id)
+        && (1..=MAX_SAFE_INTEGER).contains(&revision)
+        && is_opaque_id(profile_id)
+        && is_label(label)
+        && sessions.len() <= MAX_ROUTE_SESSIONS
+        && sessions.iter().all(S::valid)
+        && sessions
+            .windows(2)
+            .all(|pair| pair[0].session_id() < pair[1].session_id())
+}
+
+/// Whether `sessions` lists `session_id` at `process_gen`.
+fn lists_session<S: ListedSession>(sessions: &[S], session_id: &str, process_gen: &str) -> bool {
+    sessions
+        .iter()
+        .any(|s| s.session_id() == session_id && s.process_gen() == process_gen)
+}
+
+/// Whether a reply's routes (each route's sessions, either form) answer a
+/// `host_routes` as to the session it named: none named, or every route
+/// lists that session at the process generation asked (no route answers
+/// too).
+fn routes_list_asked<'a, S: ListedSession + 'a>(
+    routes: impl IntoIterator<Item = &'a [S]>,
+    session_id: &Option<String>,
+    process_gen: &Option<String>,
+) -> bool {
+    match (session_id, process_gen) {
+        (Some(session_id), Some(process_gen)) => routes
+            .into_iter()
+            .all(|sessions| lists_session(sessions, session_id, process_gen)),
+        _ => true,
+    }
+}
+
 impl RouteInfo {
     pub fn valid(&self) -> bool {
-        is_opaque_id(&self.id)
-            && (1..=MAX_SAFE_INTEGER).contains(&self.revision)
-            && is_opaque_id(&self.profile_id)
-            && is_label(&self.label)
-            && self.sessions.len() <= MAX_ROUTE_SESSIONS
-            && self
-                .sessions
-                .iter()
-                .all(|s| is_session_id(&s.session_id) && is_uuid_v4(&s.process_gen))
-            && self
-                .sessions
-                .windows(2)
-                .all(|pair| pair[0].session_id < pair[1].session_id)
+        route_valid(
+            &self.id,
+            self.revision,
+            &self.profile_id,
+            &self.label,
+            &self.sessions,
+        )
     }
 
     /// Whether it lists `session_id` at `process_gen`.
     pub fn lists(&self, session_id: &str, process_gen: &str) -> bool {
-        self.sessions
-            .iter()
-            .any(|s| s.session_id == session_id && s.process_gen == process_gen)
+        lists_session(&self.sessions, session_id, process_gen)
     }
 }
 
@@ -864,40 +923,56 @@ pub struct WorkspaceRouteInfo {
     pub sessions: Vec<WorkspaceRouteSession>,
 }
 
+impl ListedSession for WorkspaceRouteSession {
+    fn session_id(&self) -> &str {
+        &self.session_id
+    }
+    fn process_gen(&self) -> &str {
+        &self.process_gen
+    }
+    fn valid(&self) -> bool {
+        is_session_id(&self.session_id)
+            && is_uuid_v4(&self.process_gen)
+            && workspace::is_workspace_id(&self.workspace_id)
+    }
+}
+
 impl WorkspaceRouteInfo {
-    /// As [`RouteInfo::valid`], each session's `workspace_id` of its form
-    /// ([`workspace::is_workspace_id`]).
+    /// As [`RouteInfo::valid`] (the same shared checks), each session's
+    /// `workspace_id` of its form ([`workspace::is_workspace_id`]).
     pub fn valid(&self) -> bool {
-        is_opaque_id(&self.id)
-            && (1..=MAX_SAFE_INTEGER).contains(&self.revision)
-            && is_opaque_id(&self.profile_id)
-            && is_label(&self.label)
-            && self.sessions.len() <= MAX_ROUTE_SESSIONS
-            && self.sessions.iter().all(|s| {
-                is_session_id(&s.session_id)
-                    && is_uuid_v4(&s.process_gen)
-                    && workspace::is_workspace_id(&s.workspace_id)
-            })
-            && self
-                .sessions
-                .windows(2)
-                .all(|pair| pair[0].session_id < pair[1].session_id)
+        route_valid(
+            &self.id,
+            self.revision,
+            &self.profile_id,
+            &self.label,
+            &self.sessions,
+        )
     }
 
     /// Whether it lists `session_id` at `process_gen` (in any workspace).
     pub fn lists(&self, session_id: &str, process_gen: &str) -> bool {
-        self.sessions
-            .iter()
-            .any(|s| s.session_id == session_id && s.process_gen == process_gen)
+        lists_session(&self.sessions, session_id, process_gen)
     }
 }
 
 /// A `workspace_routes` result as a reader takes it: at most
-/// [`MAX_ROUTES`] routes, sorted by `id` (by bytes), each once, each valid.
+/// [`MAX_ROUTES`] routes, sorted by `id` (by bytes), each once, each valid;
+/// and one session in one workspace: a session (its `session_id` at its
+/// `process_gen`) listed under several routes names the same `workspace_id`
+/// under each, else the whole list is refused (**Atem's reading, for
+/// Astation**).
 pub fn workspace_routes_valid(routes: &[WorkspaceRouteInfo]) -> bool {
+    let mut workspace_of = std::collections::BTreeMap::new();
     routes.len() <= MAX_ROUTES
         && routes.iter().all(WorkspaceRouteInfo::valid)
         && routes.windows(2).all(|pair| pair[0].id < pair[1].id)
+        && routes.iter().flat_map(|r| &r.sessions).all(|s| {
+            *workspace_of
+                .entry((s.session_id.as_str(), s.process_gen.as_str()))
+                .or_insert(s.workspace_id.as_str())
+                == s.workspace_id
+        })
 }
 
 /// The host's `workspace_routes` result (the answer to a `host_routes`
@@ -1370,12 +1445,11 @@ impl Response {
                     include_workspace: None,
                     ..
                 },
-            ) => match (session_id, process_gen) {
-                (Some(session_id), Some(process_gen)) => {
-                    routes.iter().all(|r| r.lists(session_id, process_gen))
-                }
-                _ => true,
-            },
+            ) => routes_list_asked(
+                routes.iter().map(|r| r.sessions.as_slice()),
+                session_id,
+                process_gen,
+            ),
             (
                 ResultBody::WorkspaceRoutes { routes },
                 Request::HostRoutes {
@@ -1384,12 +1458,11 @@ impl Response {
                     include_workspace: Some(true),
                     ..
                 },
-            ) => match (session_id, process_gen) {
-                (Some(session_id), Some(process_gen)) => {
-                    routes.iter().all(|r| r.lists(session_id, process_gen))
-                }
-                _ => true,
-            },
+            ) => routes_list_asked(
+                routes.iter().map(|r| r.sessions.as_slice()),
+                session_id,
+                process_gen,
+            ),
             (
                 ResultBody::Launch { launch },
                 Request::Launch { request_id, .. } | Request::LaunchQuery { request_id, .. },
@@ -1841,6 +1914,26 @@ mod tests {
             ("workspace_route_session_workspace_id_null", false),
             ("workspace_route_session_workspace_id_form", false),
             ("workspace_route_session_extra_field", false),
+            ("workspace_route_session_listed_twice", false),
+            ("workspace_route_session_twice_in_two_workspaces", false),
+            ("workspace_route_needs_its_sessions", false),
+            ("workspace_route_session_id_form", false),
+            ("workspace_route_process_gen_is_uuid_v4", false),
+            ("workspace_route_id_is_an_opaque_id", false),
+            ("workspace_route_profile_id_is_an_opaque_id", false),
+            ("workspace_route_label_null", false),
+            ("workspace_route_revision_string", false),
+            ("workspace_route_revision_negative", false),
+            ("workspace_route_revision_boolean", false),
+            ("workspace_routes_unknown_result_field", false),
+            ("workspace_routes_null", false),
+            // One session, one workspace, across routes (Atem's reading).
+            (
+                "workspace_routes_one_session_in_two_routes_one_workspace",
+                true,
+            ),
+            ("workspace_routes_one_session_in_two_workspaces", false),
+            ("workspace_routes_named_session_in_two_workspaces", false),
         ] {
             assert!(
                 cases
@@ -3804,7 +3897,7 @@ mod tests {
                 "backend",
                 vec![
                     workspace_session(SES_A, GEN_A, WS_ONE),
-                    workspace_session(SES_B, GEN_B, WS_ONE),
+                    workspace_session(SES_B, GEN_B, WS_TWO),
                 ],
             ),
             workspace_route("frontend", vec![workspace_session(SES_B, GEN_B, WS_TWO)]),
@@ -3817,7 +3910,7 @@ mod tests {
                 {"id": "backend", "revision": 1, "profile_id": "backend",
                  "label": "Backend Claude", "sessions": [
                     {"session_id": SES_A, "process_gen": GEN_A, "workspace_id": WS_ONE},
-                    {"session_id": SES_B, "process_gen": GEN_B, "workspace_id": WS_ONE}]},
+                    {"session_id": SES_B, "process_gen": GEN_B, "workspace_id": WS_TWO}]},
                 {"id": "frontend", "revision": 1, "profile_id": "backend",
                  "label": "Backend Claude", "sessions": [
                     {"session_id": SES_B, "process_gen": GEN_B, "workspace_id": WS_TWO}]}]})
@@ -3856,7 +3949,7 @@ mod tests {
             .is_err()
         );
         type Edit = fn(&mut Vec<WorkspaceRouteInfo>);
-        let cases: [(&str, Edit); 7] = [
+        let cases: [(&str, Edit); 9] = [
             ("routes out of order", |r| r.swap(0, 1)),
             ("a route twice", |r| r[1].id = r[0].id.clone()),
             ("sessions out of order", |r| r[0].sessions.swap(0, 1)),
@@ -3872,6 +3965,15 @@ mod tests {
             }),
             ("an empty workspace id", |r| {
                 r[0].sessions[0].workspace_id = String::new()
+            }),
+            // One session, one workspace, across routes.
+            ("a session in two workspaces across routes", |r| {
+                r[1].sessions[0].workspace_id = WS_ONE.into()
+            }),
+            ("a session twice in a route, in two workspaces", |r| {
+                let mut twin = r[0].sessions[1].clone();
+                twin.workspace_id = WS_ONE.into();
+                r[0].sessions.push(twin);
             }),
         ];
         for (what, edit) in cases {
@@ -3972,6 +4074,28 @@ mod tests {
         let mut cross = workspace_routes_answer(&opted, vec![]).unwrap();
         cross.re = plain.id().into();
         assert!(!cross.answers(&plain));
+        // One session in two workspaces across routes: no result, whatever
+        // was asked.
+        let split = vec![
+            workspace_route("backend", vec![workspace_session(SES_A, GEN_A, WS_ONE)]),
+            workspace_route("frontend", vec![workspace_session(SES_A, GEN_A, WS_TWO)]),
+        ];
+        let named = workspace_host_routes(Some((SES_A, GEN_A)));
+        assert!(workspace_routes_answer(&opted, split.clone()).is_err());
+        assert!(workspace_routes_answer(&named, split.clone()).is_err());
+        // In the same workspace under both: it reads and answers.
+        let mut same = split;
+        same[1].sessions[0].workspace_id = WS_ONE.into();
+        assert!(
+            workspace_routes_answer(&named, same.clone())
+                .unwrap()
+                .answers(&named)
+        );
+        assert!(
+            workspace_routes_answer(&opted, same)
+                .unwrap()
+                .answers(&opted)
+        );
         // One session: listed at the asked process generation, or no answer.
         let one = workspace_host_routes(Some((SES_A, GEN_A)));
         assert!(

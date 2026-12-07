@@ -2799,7 +2799,7 @@ fun main(args: Array<String>) {
         eq(hostWorkRequestValid(Json.write(one)), true, "list_workspace_routes_of_a_session")
         eq(hostWorkRequestValid(Json.write(named("host_routes_include_workspace_false"))), false, "include_workspace false")
         val routes = requests["results"].arr().filter { it["result"]["result"]["kind"] == "workspace_routes" }
-        eq(routes.size, 19)
+        eq(routes.size, 46)
         var listed = 0
         for (c in routes) {
             val valid = c["valid"] as Boolean
@@ -2815,6 +2815,16 @@ fun main(args: Array<String>) {
             eq(hostWorkResultAnswers(Json.write(one), Json.write(c["result"])), listsIt, "${c["name"].s()}: asked for one session")
         }
         eq(listed > 0, true, "a result listing the session")
+        // One session runs in one workspace: in two workspaces across
+        // routes, the whole list is refused, for every request; in one, it
+        // answers both.
+        fun result(name: String) = Json.write(routes.first { it["name"] == name }["result"])
+        for (name in listOf("workspace_routes_one_session_in_two_workspaces", "workspace_routes_named_session_in_two_workspaces")) {
+            for (request in listOf(opted, one)) eq(hostWorkResultAnswers(Json.write(request), result(name)), false, name)
+        }
+        for (request in listOf(opted, one)) {
+            eq(hostWorkResultAnswers(Json.write(request), result("workspace_routes_one_session_in_two_routes_one_workspace")), true, "one workspace")
+        }
         for (c in requests["results"].arr().filter { it["result"]["result"]["kind"] == "routes" && it["valid"] == true }) {
             eq(hostWorkResultAnswers(Json.write(opted), Json.write(c["result"])), false, "${c["name"].s()}: the workspace request")
         }

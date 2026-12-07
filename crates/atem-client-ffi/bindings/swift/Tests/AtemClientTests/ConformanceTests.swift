@@ -3350,7 +3350,7 @@ final class ConformanceTests: XCTestCase {
             try eq(hostWorkRequestValid(messageJson: js(off)), false, "include_workspace false")
             let asked = o(one["data"])
             let routes = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "workspace_routes" }
-            try eq(routes.count, 19)
+            try eq(routes.count, 46)
             var listed = 0
             for c in routes {
                 let valid = c["valid"] as! Bool
@@ -3367,6 +3367,25 @@ final class ConformanceTests: XCTestCase {
                 try eq(hostWorkResultAnswers(requestJson: js(one), resultJson: js(result)), listsIt, "\(s(c["name"])): asked for one session")
             }
             try eq(listed > 0, true, "a result listing the session")
+            // One session runs in one workspace: in two workspaces across
+            // routes, the whole list is refused, for every request; in one,
+            // it answers both.
+            func resultText(_ name: String) throws -> String {
+                guard let c = routes.first(where: { s($0["name"]) == name }) else {
+                    throw Failure(description: "\(name) missing")
+                }
+                return js(o(c["result"]))
+            }
+            for name in ["workspace_routes_one_session_in_two_workspaces", "workspace_routes_named_session_in_two_workspaces"] {
+                let split = try resultText(name)
+                for request in [opted, one] {
+                    try eq(hostWorkResultAnswers(requestJson: js(request), resultJson: split), false, name)
+                }
+            }
+            let same = try resultText("workspace_routes_one_session_in_two_routes_one_workspace")
+            for request in [opted, one] {
+                try eq(hostWorkResultAnswers(requestJson: js(request), resultJson: same), true, "one workspace")
+            }
             for c in a(requests["results"]).map(o) where s(o(o(c["result"])["result"])["kind"]) == "routes" && (c["valid"] as! Bool) {
                 try eq(hostWorkResultAnswers(requestJson: js(opted), resultJson: js(o(c["result"]))), false, "\(s(c["name"])): the workspace request")
             }

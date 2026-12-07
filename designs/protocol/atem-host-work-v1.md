@@ -474,13 +474,22 @@ Only that request gets the other form of the reply:
   refuses it, `host feature not available`. A host's welcome alone never
   makes a client receive the workspace form: only the request that asks for
   it gets it.
-- **Its routes** are the ordinary reply's, with the same fields, scope,
-  bounds (64 routes, 64 sessions a route) and order, and the same
-  correlation with a named session and process generation. Each session
-  is exactly `{session_id, process_gen, workspace_id}`: `workspace_id`
-  (`ws-` and 12 of `[a-z2-7]`) is required, and is the workspace the
-  session runs in. On a host serving workspaces every session a route
-  reaches runs in one.
+- **Which routes and sessions.** The opted-in form lists the routes the
+  ordinary form would list, each with only those of its sessions that run
+  in a workspace. A session adopted from an older build has no workspace,
+  and is left out. Asked for a named session that runs in no workspace, the
+  opted-in reply is an empty list (`"routes": []`).
+- **Each session** is exactly `{session_id, process_gen, workspace_id}`:
+  `workspace_id` (`ws-` and 12 of `[a-z2-7]`) is required, and names the
+  workspace the session runs in. A route's fields are the ordinary form's.
+  Scope, bounds (64 routes, 64 sessions a route), order and the
+  correlation with a named session and process generation are as in the
+  ordinary form.
+- **One session, one workspace (Atem's reading, for Astation).** A session
+  listed under several routes, by its `session_id` at its `process_gen`,
+  names the same `workspace_id` under each, and once in a route; a reply
+  that names two workspaces for one session is refused whole, whether the
+  request named a session or not.
 - **Each form answers only its own request.** The client core takes a
   `routes` result only for a `host_routes` without `include_workspace` and
   a `workspace_routes` result only for one with it; anything else answers

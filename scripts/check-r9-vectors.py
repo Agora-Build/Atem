@@ -6733,7 +6733,9 @@ def workspace_route_ok(r):
 def workspace_routes_result_ok(r):
     """A `workspace_routes` result: at most 64 routes, each a valid
     workspace route, sorted by `id` (by bytes) and each once; nothing
-    beside them."""
+    beside them; and one session in one workspace: a session (its id at its
+    process generation) under several routes names the same `workspace_id`
+    under each (Atem's reading, for Astation)."""
 
     def body_ok(b):
         routes = b.get("routes")
@@ -6742,6 +6744,11 @@ def workspace_routes_result_ok(r):
         if not all(workspace_route_ok(x) for x in routes):
             return False
         ids = [x["id"].encode() for x in routes]
+        workspace_of = {}
+        for x in routes:
+            for s in x["sessions"]:
+                if workspace_of.setdefault((s["session_id"], s["process_gen"]), s["workspace_id"]) != s["workspace_id"]:
+                    return False
         return all(a < b for a, b in zip(ids, ids[1:]))
 
     return host_result_ok(r, "workspace_routes", body_ok)
@@ -6772,6 +6779,86 @@ def routes_answer(request, result):
     )
 
 
+# The workspace form's vectors (#120 comment 7476817767), each required by
+# name with its verdict: deleting or flipping one turns the check red.
+WORKSPACE_ROUTES_CASES = {
+    "list_workspace_routes": True,
+    "list_workspace_routes_of_a_session": True,
+    "host_routes_include_workspace_false": False,
+    "host_routes_include_workspace_false_of_a_session": False,
+    "host_routes_include_workspace_null": False,
+    "host_routes_include_workspace_string": False,
+    "host_routes_include_workspace_number": False,
+    "host_routes_include_workspace_session_id_needs_its_process_gen": False,
+}
+WORKSPACE_ROUTES_RESULTS = {
+    "workspace_routes_empty": True,
+    "workspace_routes_sorted_by_id": True,
+    "workspace_routes_64": True,
+    "workspace_route_sessions_64": True,
+    "workspace_route_sessions_share_a_workspace": True,
+    "workspace_route_label_128_bytes": True,
+    "workspace_route_label_format_character": True,
+    "workspace_routes_one_session_in_two_routes_one_workspace": True,
+    "workspace_routes_at_most_64": False,
+    "workspace_route_sessions_at_most_64": False,
+    "workspace_routes_out_of_order": False,
+    "workspace_routes_each_once": False,
+    "workspace_route_sessions_in_order": False,
+    "workspace_route_session_once_at_one_generation": False,
+    "workspace_route_never_names_principals": False,
+    "workspace_route_revision_from_one": False,
+    "workspace_route_revision_is_a_safe_integer": False,
+    "workspace_route_revision_string": False,
+    "workspace_route_revision_negative": False,
+    "workspace_route_revision_boolean": False,
+    "workspace_route_id_is_an_opaque_id": False,
+    "workspace_route_profile_id_is_an_opaque_id": False,
+    "workspace_route_label_not_empty": False,
+    "workspace_route_label_at_most_128_bytes": False,
+    "workspace_route_label_without_control_characters": False,
+    "workspace_route_label_null": False,
+    "workspace_route_needs_a_label": False,
+    "workspace_route_label_c1_control": False,
+    "workspace_route_label_delete": False,
+    "workspace_route_unknown_field": False,
+    "workspace_route_needs_its_sessions": False,
+    "workspace_route_session_listed_twice": False,
+    "workspace_route_session_twice_in_two_workspaces": False,
+    "workspace_route_session_id_form": False,
+    "workspace_route_process_gen_is_uuid_v4": False,
+    "workspace_route_session_unknown_field": False,
+    "workspace_route_session_needs_its_workspace_id": False,
+    "workspace_route_session_workspace_id_null": False,
+    "workspace_route_session_workspace_id_form": False,
+    "workspace_route_session_workspace_id_upper_case": False,
+    "workspace_route_session_workspace_id_not_a_string": False,
+    "workspace_route_session_extra_field": False,
+    "workspace_routes_unknown_result_field": False,
+    "workspace_routes_null": False,
+    "workspace_routes_one_session_in_two_workspaces": False,
+    "workspace_routes_named_session_in_two_workspaces": False,
+    "routes_with_a_workspace_session": False,
+}
+WORKSPACE_ROUTES_ANSWERS = {
+    "workspace_routes_answer_their_request": True,
+    "no_workspace_route_answers_their_request": True,
+    "workspace_routes_of_a_session_list_it": True,
+    "no_workspace_route_answers_a_session": True,
+    "a_workspace_route_without_the_session_does_not_answer": False,
+    "a_workspace_route_with_the_session_at_another_generation_does_not_answer": False,
+    "workspace_routes_do_not_answer_ordinary_host_routes": False,
+    "empty_workspace_routes_do_not_answer_ordinary_host_routes": False,
+    "workspace_routes_do_not_answer_ordinary_host_routes_of_a_session": False,
+    "ordinary_routes_do_not_answer_a_workspace_request": False,
+    "empty_ordinary_routes_do_not_answer_a_workspace_request": False,
+    "ordinary_routes_do_not_answer_a_workspace_request_of_a_session": False,
+    "workspace_routes_do_not_answer_host_profiles": False,
+    "workspace_routes_with_another_re_do_not_answer": False,
+    "workspace_routes_for_another_host_do_not_answer": False,
+}
+
+
 def check_host_work_routes(file, data, report):
     """host-work/requests-v1's `host_routes` requests, `routes` results and
     the `answers` cases about either: each verdict recomputed from the rules
@@ -6782,6 +6869,28 @@ def check_host_work_routes(file, data, report):
         m = c.get("message")
         return m["data"].get("op") if isinstance(m, dict) and isinstance(m.get("data"), dict) else None
 
+    with report.case(file, "workspace routes coverage") as case:
+        for section, required, verdict in (
+            ("cases", WORKSPACE_ROUTES_CASES, "valid"),
+            ("results", WORKSPACE_ROUTES_RESULTS, "valid"),
+            ("answers", WORKSPACE_ROUTES_ANSWERS, "answers"),
+        ):
+            have = {c["name"]: c[verdict] for c in data[section]}
+            for name, want in required.items():
+                case.check(have.get(name) is want, f"{section}: {name} ({verdict} {want})")
+        # The cases do what their names say.
+        by_name = {c["name"]: c for c in data["cases"]}
+        case.check('"include_workspace":null' in by_name["host_routes_include_workspace_null"].get("raw", "").replace(" ", ""), "include_workspace null, as raw text")
+        case.check(by_name["host_routes_include_workspace_string"]["message"]["data"]["include_workspace"] == "true", "include_workspace a string")
+        case.check(type(by_name["host_routes_include_workspace_number"]["message"]["data"]["include_workspace"]) is int, "include_workspace a number")
+        results = {c["name"]: c["result"]["result"] for c in data["results"]}
+        case.check(len(results["workspace_route_sessions_64"]["routes"][0]["sessions"]) == MAX_ROUTE_SESSIONS, "64 sessions read")
+        case.check(len(results["workspace_route_sessions_at_most_64"]["routes"][0]["sessions"]) == MAX_ROUTE_SESSIONS + 1, "65 sessions refused")
+        answers = {c["name"]: c for c in data["answers"]}
+        for name in ("empty_workspace_routes_do_not_answer_ordinary_host_routes", "empty_ordinary_routes_do_not_answer_a_workspace_request"):
+            case.check(answers[name]["result"]["result"]["routes"] == [], f"{name}: an empty list")
+        for name in ("a_workspace_route_without_the_session_does_not_answer", "a_workspace_route_with_the_session_at_another_generation_does_not_answer", "ordinary_routes_do_not_answer_a_workspace_request_of_a_session", "workspace_routes_do_not_answer_ordinary_host_routes_of_a_session"):
+            case.check("session_id" in answers[name]["request"]["data"], f"{name}: names a session")
     with report.case(file, "routes requests") as case:
         cases = [c for c in data["cases"] if op_of(c) == "host_routes" or "host_routes" in c.get("raw", "")]
         case.check(any(c["valid"] and "session_id" not in c["message"]["data"] for c in cases if "message" in c), "the caller's routes read")
