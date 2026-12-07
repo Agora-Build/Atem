@@ -359,7 +359,7 @@ vectors, `fixtures/host-work/requests-v1.json`):
 
 | Op | Fields | Result `kind` |
 |---|---|---|
-| `host_routes` | `session_id`?, `process_gen`? (both or neither) | `routes` (feature `host.routes`) |
+| `host_routes` | `session_id`?, `process_gen`? (both or neither), `include_workspace`? (`true` only) | `routes`, or `workspace_routes` with `include_workspace` (feature `host.routes`; the workspace form also `host.workspaces`) |
 | `work_enqueue` | `route_id`, `route_revision`, `task` | `work` |
 | `work_query` | `task_id` | `work` |
 | `work_cancel` | `task_id` | `work` |
@@ -446,6 +446,48 @@ by `work_enqueue`'s own checks (§2, "Work"):
   off, or while `runtime.toml` doesn't load, it is `busy` (§1), as
   `host_profiles` is.
 
+**The workspace form (Astation's choice, #120 comment 7476817767).** A
+client that sees both `host.routes` and `host.workspaces` in the welcome
+may ask for each session's workspace with `"include_workspace": true`:
+
+```json
+{"type":"session","data":{"v":1,"op":"host_routes","id":"11111111-1111-4111-8111-111111111111",
+  "host":{"account_id":"account","atem_device_id":"host","host_trust_gen":1},
+  "include_workspace":true}}
+```
+
+Only that request gets the other form of the reply:
+
+```json
+{"kind":"workspace_routes","routes":[{"id":"backend","revision":1,"profile_id":"backend","label":"Backend Claude",
+  "sessions":[{"session_id":"ses-abcdefghijkl","process_gen":"22222222-2222-4222-8222-222222222222",
+    "workspace_id":"ws-abcdefghijkl"}]}]}
+```
+
+- **The opt-in.** `include_workspace` is `true` or absent; `false`, `null`
+  or another type is `invalid_request`, as `workspace_delete`'s `discard:
+  false` is. Absent, the request is the ordinary one, byte for byte, and
+  gets the ordinary `routes` reply above.
+- **The client's check.** The client core seals the opted-in request only
+  when the welcome lists both features (`host_work::workspace_routes_allowed`;
+  the bindings export it as `host_work_workspace_routes_allowed`), else it
+  refuses it, `host feature not available`. A host's welcome alone never
+  makes a client receive the workspace form: only the request that asks for
+  it gets it.
+- **Its routes** are the ordinary reply's, with the same fields, scope,
+  bounds (64 routes, 64 sessions a route) and order, and the same
+  correlation with a named session and process generation. Each session
+  is exactly `{session_id, process_gen, workspace_id}`: `workspace_id`
+  (`ws-` and 12 of `[a-z2-7]`) is required, and is the workspace the
+  session runs in. On a host serving workspaces every session a route
+  reaches runs in one.
+- **Each form answers only its own request.** The client core takes a
+  `routes` result only for a `host_routes` without `include_workspace` and
+  a `workspace_routes` result only for one with it; anything else answers
+  nothing, as any unbound result. An ordinary session entry inside a
+  `workspace_routes` result, or one with a `workspace_id` inside a `routes`
+  result, is no result.
+
 **Read, then enqueue.** The composer reads `host_routes` (for the selected
 session, or all), then sends `work_enqueue` with the `route_id` and
 `route_revision` it read: `work_enqueue` keeps both, so the sender's
@@ -460,7 +502,8 @@ confirmation**: the agreed text names `route changed`, which is the detail
 of a task that failed because its route changed, "Status" below, never of
 an enqueue refusal). A refusal never re-sends the prompt by itself
 (Astation's agreement). Vectors: `fixtures/host-work/requests-v1.json`
-(the request forms, the `routes` results and their correlation).
+(the request forms, the `routes` and `workspace_routes` results and their
+correlation; every ordinary case as #231 published it).
 
 ### Task
 
@@ -1081,11 +1124,13 @@ new `request_id`, `task_id` or `message_id` for the same intent.
 ## 8. Client core
 
 `Attached::send` decodes these requests with the host's rules, checks the host
-triple and the feature against `welcome`, refuses a duplicate exchange `id`
+triple and the feature against `welcome` (for `host_routes` with
+`include_workspace`, `host.workspaces` too), refuses a duplicate exchange `id`
 and keeps at most 64 exchanges outstanding. A `host_work_result` is accepted
 only on the channel's `attachment_gen` and `channel_id`, for an outstanding
 exchange it answers (same host and ids; for a `reply_query` a `reply` result,
-bounded as above; for a `host_routes` a `routes` result, every route
+bounded as above; for a `host_routes` a `routes` result, or a
+`workspace_routes` result for one with `include_workspace`, every route
 listing the session asked for, at its process generation; for a message the digest, sender and
 this host's recipient ids in order; for an upload the descriptor and progress
 past the chunk; for `work_complete` the same result), and is emitted as

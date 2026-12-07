@@ -54,7 +54,8 @@ verdicts of `host-work/requests-v1`'s requests that name a task (the
 owner's ops naming a host sender's selector task among them), of its `work`
 and `reply` results and of its `answers` correlation; and of its
 `host_routes` requests, `routes` results and their correlation (agreed
-with Astation, #120 comment 7370905131); and of agent workspaces'
+with Astation, #120 comment 7370905131), the workspace form's too
+(`include_workspace`, `workspace_routes`; #120 comment 7476817767); and of agent workspaces'
 (`host.workspaces`, designs/agent-workspaces.md §4): `host_launch` with its
 required `workspace`, `workspace_list`, `workspace_browse` and
 `workspace_delete`, their `workspaces`, `browse` and `workspace_deleted`
@@ -6581,7 +6582,8 @@ def routes_request_ok(text):
     """A whole `host_routes` request: strict JSON, `{"type":"session",
     "data":{...}}`, exactly v 1, a UUID v4 id, the host and the op, and
     `session_id` (`ses-` and 12 of `[a-z2-7]`) with `process_gen` (a
-    lowercase UUID v4) both or neither."""
+    lowercase UUID v4) both or neither; `include_workspace`, the workspace
+    form's opt-in (#120 comment 7476817767), only the JSON `true`."""
     try:
         message = json.loads(text, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant)
     except (ValueError, NotStrict):
@@ -6591,6 +6593,10 @@ def routes_request_ok(text):
     d = message["data"]
     if not isinstance(d, dict) or d.get("op") != "host_routes":
         return False
+    if "include_workspace" in d:
+        if d["include_workspace"] is not True:
+            return False
+        d = {k: v for k, v in d.items() if k != "include_workspace"}
     keys = sorted(d)
     plain = sorted(["v", "id", "host", "op"])
     if keys == plain:
@@ -6705,22 +6711,65 @@ def profiles_result_ok(r):
     return host_result_ok(r, "profiles", body_ok)
 
 
+def workspace_route_ok(r):
+    """One route of a `workspace_routes` result (the workspace form,
+    #120 comment 7476817767): a `routes` result's route, its sessions each
+    exactly `session_id`, `process_gen` and `workspace_id` (`ws-` and 12 of
+    `[a-z2-7]`, required), the same order and bounds."""
+    if not isinstance(r, dict) or not isinstance(r.get("sessions"), list):
+        return False
+    sessions = r["sessions"]
+    if not all(
+        isinstance(s, dict) and sorted(s) == ["process_gen", "session_id", "workspace_id"]
+        and isinstance(s["workspace_id"], str) and re.fullmatch(r"ws-[a-z2-7]{12}", s["workspace_id"]) is not None
+        for s in sessions
+    ):
+        return False
+    ordinary = dict(r)
+    ordinary["sessions"] = [{"session_id": s["session_id"], "process_gen": s["process_gen"]} for s in sessions]
+    return route_ok(ordinary)
+
+
+def workspace_routes_result_ok(r):
+    """A `workspace_routes` result: at most 64 routes, each a valid
+    workspace route, sorted by `id` (by bytes) and each once; nothing
+    beside them."""
+
+    def body_ok(b):
+        routes = b.get("routes")
+        if sorted(b) != ["kind", "routes"] or not isinstance(routes, list) or len(routes) > MAX_ROUTES:
+            return False
+        if not all(workspace_route_ok(x) for x in routes):
+            return False
+        ids = [x["id"].encode() for x in routes]
+        return all(a < b for a, b in zip(ids, ids[1:]))
+
+    return host_result_ok(r, "workspace_routes", body_ok)
+
+
 def routes_answer(request, result):
     """Whether a result (its data) answers a request: its `re` and host, a
-    `routes` result to a `host_routes`, and, asked for one session, every
-    route listing that session at the process generation asked."""
+    `routes` result to a `host_routes` without `include_workspace` and a
+    `workspace_routes` result to one with it (each form only to its own
+    request), and, asked for one session, every route listing that session
+    at the process generation asked."""
     d = request["data"]
     if result["re"] != d["id"] or result["host"] != d["host"]:
         return False
     body = result["result"]
     if d["op"] == "host_profiles":
         return body["kind"] == "profiles"
-    if d["op"] != "host_routes" or body["kind"] != "routes":
+    if d["op"] != "host_routes":
+        return False
+    wanted = "workspace_routes" if d.get("include_workspace") is True else "routes"
+    if body["kind"] != wanted:
         return False
     if "session_id" not in d:
         return True
-    asked = {"session_id": d["session_id"], "process_gen": d["process_gen"]}
-    return all(asked in r["sessions"] for r in body["routes"])
+    return all(
+        any(s["session_id"] == d["session_id"] and s["process_gen"] == d["process_gen"] for s in r["sessions"])
+        for r in body["routes"]
+    )
 
 
 def check_host_work_routes(file, data, report):
@@ -6737,6 +6786,8 @@ def check_host_work_routes(file, data, report):
         cases = [c for c in data["cases"] if op_of(c) == "host_routes" or "host_routes" in c.get("raw", "")]
         case.check(any(c["valid"] and "session_id" not in c["message"]["data"] for c in cases if "message" in c), "the caller's routes read")
         case.check(any(c["valid"] and "session_id" in c["message"]["data"] for c in cases if "message" in c), "one session's routes read")
+        case.check(any(c["valid"] and c["message"]["data"].get("include_workspace") is True for c in cases if "message" in c), "the workspace form asked")
+        case.check(any(not c["valid"] and c["message"]["data"].get("include_workspace") is False for c in cases if "message" in c), "include_workspace false refused")
         case.check(
             any(not c["valid"] and ("session_id" in c["message"]["data"]) != ("process_gen" in c["message"]["data"]) for c in cases if "message" in c),
             "one id without the other refused",
@@ -6750,13 +6801,40 @@ def check_host_work_routes(file, data, report):
         case.check(any(not c["valid"] and isinstance(c["result"]["result"].get("routes"), list) and len(c["result"]["result"]["routes"]) == MAX_ROUTES + 1 for c in routes), "65 routes refused")
         for c in routes:
             case.equal(routes_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
+    with report.case(file, "workspace routes results") as case:
+        routes = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "workspace_routes"]
+        case.check(any(c["valid"] and len(c["result"]["result"]["routes"]) == MAX_ROUTES for c in routes), "64 routes read")
+        case.check(any(not c["valid"] and isinstance(c["result"]["result"].get("routes"), list) and len(c["result"]["result"]["routes"]) == MAX_ROUTES + 1 for c in routes), "65 routes refused")
+        def sessions_of(c):
+            body = c["result"]["result"]
+            routes_ = body.get("routes") if isinstance(body.get("routes"), list) else []
+            return [s for r in routes_ if isinstance(r, dict) and isinstance(r.get("sessions"), list) for s in r["sessions"] if isinstance(s, dict)]
+
+        case.check(any(not c["valid"] and any("workspace_id" not in s for s in sessions_of(c)) for c in routes), "an ordinary session entry refused")
+        case.check(
+            any(
+                not c["valid"] and isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "routes"
+                and any("workspace_id" in s for s in sessions_of(c))
+                for c in data["results"]
+            ),
+            "a workspace session in an ordinary result refused",
+        )
+        for c in routes:
+            case.equal(workspace_routes_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
     with report.case(file, "routes answers") as case:
         answers = [c for c in data["answers"] if c["request"]["data"].get("op") in ("host_routes", "host_profiles")]
         case.check(any(c["answers"] and "session_id" in c["request"]["data"] and c["result"]["result"]["routes"] for c in answers), "a session's routes answer it")
+        kinds = lambda c: (c["request"]["data"].get("include_workspace") is True, c["result"]["result"]["kind"])
+        case.check(any(not c["answers"] and kinds(c) == (True, "routes") for c in answers), "an ordinary result to the workspace form answers nothing")
+        case.check(any(not c["answers"] and kinds(c) == (False, "workspace_routes") for c in answers), "a workspace result to the ordinary form answers nothing")
+        case.check(any(c["answers"] and kinds(c) == (True, "workspace_routes") for c in answers), "a workspace result answers the workspace form")
         for c in answers:
             text = json.dumps(c["request"], ensure_ascii=False)
             case.check(routes_request_ok(text) or profiles_request_ok(text), f"{c['name']}: its request reads")
-            case.check(routes_result_ok(c["result"]) or profiles_result_ok(c["result"]), f"{c['name']}: its result reads")
+            case.check(
+                routes_result_ok(c["result"]) or workspace_routes_result_ok(c["result"]) or profiles_result_ok(c["result"]),
+                f"{c['name']}: its result reads",
+            )
             case.equal(routes_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
         case.equal(
             len(answers)

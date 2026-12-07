@@ -104,6 +104,8 @@ fn every_request_case_reads_as_the_vectors_say() {
         "work_resolve_selector_task",
         "list_routes",
         "list_routes_of_a_session",
+        "list_workspace_routes",
+        "list_workspace_routes_of_a_session",
         "approved_profile_launch_workspace_id",
         "approved_profile_launch_workspace_path",
         "approved_profile_launch_workspace_create",
@@ -141,7 +143,7 @@ fn every_answers_case_correlates_as_the_vectors_say() {
     use atem_client_ffi::host_work::host_work_result_answers;
     let file = vectors();
     let cases = file["answers"].as_array().unwrap();
-    assert_eq!(cases.len(), 50);
+    assert_eq!(cases.len(), 65);
     for case in cases {
         assert_eq!(
             host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
@@ -401,7 +403,7 @@ fn every_routes_result_reads_as_the_vectors_say() {
         .iter()
         .filter(|c| c["result"]["result"]["kind"] == "routes")
         .collect();
-    assert_eq!(routes.len(), 35);
+    assert_eq!(routes.len(), 36);
     for case in &routes {
         assert_eq!(
             host_work_result_answers(all.to_string(), case["result"].to_string()),
@@ -479,5 +481,116 @@ fn every_workspace_result_reads_as_the_vectors_say() {
                 case["name"]
             );
         }
+    }
+}
+
+/// `host_routes`' workspace form (Astation's choice, #120 comment
+/// 7476817767) through the exports: every `workspace_routes` result of the
+/// vectors answers `list_workspace_routes` (`include_workspace: true`,
+/// whose `id` and `host` every result names) exactly when it is valid, and
+/// one naming a session only when every route lists it; no valid result of
+/// either form answers the other form's request; and the gate
+/// (`host_work_workspace_routes_allowed`) holds only with both
+/// `host.routes` and `host.workspaces` listed.
+#[test]
+fn every_workspace_routes_result_reads_as_the_vectors_say() {
+    use atem_client_ffi::host_work::{
+        host_work_request_valid, host_work_result_answers, host_work_workspace_routes_allowed,
+    };
+    let file = vectors();
+    let named = |name: &str| -> Value {
+        file["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("{name}"))["message"]
+            .clone()
+    };
+    let opted = named("list_workspace_routes");
+    let plain = named("list_routes");
+    assert!(host_work_request_valid(opted.to_string()));
+    for (name, valid) in [
+        ("host_routes_include_workspace_false", false),
+        ("host_routes_include_workspace_string", false),
+        ("list_workspace_routes_of_a_session", true),
+    ] {
+        assert_eq!(
+            host_work_request_valid(named(name).to_string()),
+            valid,
+            "{name}"
+        );
+    }
+    let of_kind = |kind: &str| -> Vec<Value> {
+        file["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["result"]["result"]["kind"] == kind)
+            .cloned()
+            .collect()
+    };
+    let workspace_routes = of_kind("workspace_routes");
+    assert_eq!(workspace_routes.len(), 19);
+    for case in &workspace_routes {
+        let valid = case["valid"].as_bool().unwrap();
+        assert_eq!(
+            host_work_result_answers(opted.to_string(), case["result"].to_string()),
+            valid,
+            "{}",
+            case["name"]
+        );
+        assert!(
+            !host_work_result_answers(plain.to_string(), case["result"].to_string()),
+            "{}: the ordinary request",
+            case["name"]
+        );
+    }
+    for case in of_kind("routes").iter().filter(|c| c["valid"] == true) {
+        assert!(
+            !host_work_result_answers(opted.to_string(), case["result"].to_string()),
+            "{}: the workspace request",
+            case["name"]
+        );
+    }
+    let one = named("list_workspace_routes_of_a_session");
+    let (session_id, process_gen) = (&one["data"]["session_id"], &one["data"]["process_gen"]);
+    let mut listed = 0;
+    for case in workspace_routes.iter().filter(|c| c["valid"] == true) {
+        let lists_it = case["result"]["result"]["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| {
+                r["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| &s["session_id"] == session_id && &s["process_gen"] == process_gen)
+            });
+        listed += usize::from(lists_it);
+        assert_eq!(
+            host_work_result_answers(one.to_string(), case["result"].to_string()),
+            lists_it,
+            "{}: asked for one session",
+            case["name"]
+        );
+    }
+    assert!(listed > 0);
+    let features = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert!(host_work_workspace_routes_allowed(features(&[
+        "host.routes",
+        "host.workspaces"
+    ])));
+    for names in [
+        &["host.routes"][..],
+        &["host.workspaces"][..],
+        &[][..],
+        &["host.work", "host.launch"][..],
+    ] {
+        assert!(
+            !host_work_workspace_routes_allowed(features(names)),
+            "{names:?}"
+        );
     }
 }

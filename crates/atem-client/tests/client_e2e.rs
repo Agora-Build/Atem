@@ -2962,6 +2962,252 @@ mod host_routes_op {
             );
         }
     }
+
+    // The workspace form (Astation's choice, #120 comment 7476817767):
+    // `include_workspace: true`, answered by `workspace_routes`, each session
+    // with its `workspace_id`; asked only of a host listing `host.routes` and
+    // `host.workspaces`.
+
+    fn opted(attached: &Attached, id: &str, session: Option<(&str, &str)>) -> Value {
+        let mut m = message(attached, id, session);
+        m["data"]["include_workspace"] = json!(true);
+        m
+    }
+
+    fn advertise_workspace_routes(world: &World) {
+        world.core.lock().unwrap().welcome_override = Some(|w| {
+            w.features.push(ROUTES_FEATURE.into());
+            w.features
+                .push(atem_client::session::workspace::WORKSPACES_FEATURE.into());
+        });
+    }
+
+    /// The `workspace_routes` result a family event carries, if it is one.
+    fn workspace_routes_of(
+        events: &[Event],
+    ) -> Option<Vec<atem_client::session::host_work::WorkspaceRouteInfo>> {
+        events.iter().find_map(|e| match e {
+            Event::Family(f) => f
+                .data
+                .as_ref()
+                .filter(|d| {
+                    d["op"] == "host_work_result" && d["result"]["kind"] == "workspace_routes"
+                })
+                .map(|d| serde_json::from_value(d["result"]["routes"].clone()).unwrap()),
+            _ => None,
+        })
+    }
+
+    /// A host that lists `host.routes` but not `host.workspaces` (a v0.12
+    /// host), or the reverse, is never sent the workspace form: it fails
+    /// before anything is sealed, the ordinary form still goes, and its
+    /// reply is the ordinary one.
+    #[test]
+    fn the_workspace_form_is_never_sent_without_both_features() {
+        use atem_client::session::host_work::workspace_routes_allowed;
+        // `host.routes` alone.
+        let world = World::new(&L);
+        advertise_routes(&world);
+        let log = world.log(&L);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", log);
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        assert!(!workspace_routes_allowed(&attached.welcome().features));
+        for session in [None, Some((SES_A, GEN_A))] {
+            assert_eq!(
+                attached.send(&opted(&attached, MINE, session), now()).err(),
+                Some(ConnectError::Request("host feature not available"))
+            );
+        }
+        let frame = attached
+            .send(&message(&attached, MINE, None), now())
+            .unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            routes_of(e).is_some()
+        });
+        assert_eq!(
+            ids(&routes_of(&events).unwrap()[0]),
+            vec![(SES_A, GEN_A), (SES_B, GEN_B)]
+        );
+        assert!(workspace_routes_of(&events).is_none());
+
+        // `host.workspaces` alone.
+        let world = World::new(&L);
+        world.core.lock().unwrap().welcome_override = Some(|w| {
+            w.features
+                .push(atem_client::session::workspace::WORKSPACES_FEATURE.into())
+        });
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        assert!(!workspace_routes_allowed(&attached.welcome().features));
+        assert_eq!(
+            attached
+                .send(&opted(&attached, MINE, None), world.mono())
+                .err(),
+            Some(ConnectError::Request("host feature not available"))
+        );
+    }
+
+    /// Both features listed: the workspace form round-trips (each session
+    /// with its workspace), one session's too, and is tracked as any
+    /// request; `include_workspace: false` is refused before sealing; the
+    /// ordinary form still gets the ordinary reply.
+    #[test]
+    fn the_workspace_form_round_trips_and_correlates() {
+        use atem_client::session::host_work::workspace_routes_allowed;
+        let world = World::new(&L);
+        advertise_workspace_routes(&world);
+        let log = world.log(&L);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", log);
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        assert!(workspace_routes_allowed(&attached.welcome().features));
+        let all = opted(&attached, MINE, None);
+        let frame = attached.send(&all, now()).unwrap();
+        assert_eq!(
+            attached.send(&all, now()).err(),
+            Some(ConnectError::Request("duplicate host work message id"))
+        );
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            workspace_routes_of(e).is_some()
+        });
+        let routes = workspace_routes_of(&events).unwrap();
+        assert!(routes_of(&events).is_none());
+        assert_eq!(routes.len(), 1);
+        assert_eq!(
+            routes[0]
+                .sessions
+                .iter()
+                .map(|s| (
+                    s.session_id.as_str(),
+                    s.process_gen.as_str(),
+                    s.workspace_id.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (SES_A, GEN_A, "ws-aaaaaaaaaaaa"),
+                (SES_B, GEN_B, "ws-bbbbbbbbbbbb")
+            ]
+        );
+        // One session, by both of its ids.
+        let one = opted(
+            &attached,
+            "aaaaaaaa-0000-4000-8000-0000000000e1",
+            Some((SES_B, GEN_B)),
+        );
+        let frame = attached.send(&one, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            workspace_routes_of(e).is_some()
+        });
+        assert!(workspace_routes_of(&events).unwrap()[0].lists(SES_B, GEN_B));
+        // `false` is no form of the request.
+        let mut off = opted(&attached, "aaaaaaaa-0000-4000-8000-0000000000e2", None);
+        off["data"]["include_workspace"] = json!(false);
+        assert_eq!(
+            attached.send(&off, now()).err(),
+            Some(ConnectError::Request("invalid_request"))
+        );
+        // The ordinary form on the same host: the ordinary reply.
+        let plain = message(&attached, "aaaaaaaa-0000-4000-8000-0000000000e3", None);
+        let frame = attached.send(&plain, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            routes_of(e).is_some()
+        });
+        assert_eq!(
+            ids(&routes_of(&events).unwrap()[0]),
+            vec![(SES_A, GEN_A), (SES_B, GEN_B)]
+        );
+        assert!(workspace_routes_of(&events).is_none());
+    }
+
+    /// Each form answers only its own request: the ordinary form to a
+    /// request for the workspace form, or the workspace form to an ordinary
+    /// request, answers nothing (refused as any unbound result); a
+    /// workspace session without its `workspace_id` is no result.
+    #[test]
+    fn a_routes_form_answering_the_other_request_is_refused() {
+        let (unbound, invalid) = ("unbound host work result", "invalid host work result");
+        type Build = fn(&Attached) -> Value;
+        let workspace_request: Build = |a| opted(a, MINE, None);
+        let ordinary_request: Build = |a| message(a, MINE, None);
+        for (what, build, rewrite, refused) in [
+            (
+                "the ordinary form to the workspace request",
+                workspace_request,
+                (|b: &mut Value| {
+                    b["kind"] = json!("routes");
+                    for r in b["routes"].as_array_mut().unwrap() {
+                        for s in r["sessions"].as_array_mut().unwrap() {
+                            s.as_object_mut().unwrap().remove("workspace_id");
+                        }
+                    }
+                }) as fn(&mut Value),
+                unbound,
+            ),
+            (
+                "the workspace form to the ordinary request",
+                ordinary_request,
+                |b| {
+                    b["kind"] = json!("workspace_routes");
+                    for r in b["routes"].as_array_mut().unwrap() {
+                        for s in r["sessions"].as_array_mut().unwrap() {
+                            s["workspace_id"] = json!("ws-aaaaaaaaaaaa");
+                        }
+                    }
+                },
+                unbound,
+            ),
+            (
+                "an empty ordinary form to the workspace request",
+                workspace_request,
+                |b| *b = json!({"kind": "routes", "routes": []}),
+                unbound,
+            ),
+            (
+                "an empty workspace form to the ordinary request",
+                ordinary_request,
+                |b| *b = json!({"kind": "workspace_routes", "routes": []}),
+                unbound,
+            ),
+            (
+                "a workspace session without its workspace",
+                workspace_request,
+                |b| {
+                    b["routes"][0]["sessions"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("workspace_id");
+                },
+                invalid,
+            ),
+            (
+                "a session id as the workspace",
+                workspace_request,
+                |b| b["routes"][0]["sessions"][0]["workspace_id"] = json!(SES_A),
+                invalid,
+            ),
+        ] {
+            let world = World::new(&L);
+            advertise_workspace_routes(&world);
+            world.core.lock().unwrap().host_routes_result_override = Some(rewrite);
+            let log = world.log(&L);
+            let now = || world.mono();
+            let phone = Device::native(&world, "dev-phone", log);
+            let mut wire = world.tcp();
+            let mut attached = phone.connect(&mut wire).unwrap();
+            let frame = attached.send(&build(&attached), now()).unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert_eq!(
+                attached.on_frame(&reply, now()).err(),
+                Some(ConnectError::Malformed(refused)),
+                "{what}"
+            );
+        }
+    }
 }
 
 /// Agent workspaces (feature `host.workspaces`, designs/agent-workspaces.md

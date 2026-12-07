@@ -103,6 +103,9 @@ pub struct HostCore {
     /// a `host_routes` with.
     pub host_routes_override: Option<fn(&mut Vec<atem_client::session::host_work::RouteInfo>)>,
     /// A misbehaving host for client tests: rewrites the result body (its
+    /// JSON) it answers a `host_routes` with, either form.
+    pub host_routes_result_override: Option<fn(&mut Value)>,
+    /// A misbehaving host for client tests: rewrites the result body (its
     /// JSON) it answers a workspace request (`host_launch`,
     /// `workspace_list`, `workspace_browse`, `workspace_delete`) with.
     pub workspace_result_override: Option<fn(&mut Value)>,
@@ -160,6 +163,7 @@ impl HostCore {
             control_records_override: None,
             host_enc_key_override: None,
             host_routes_override: None,
+            host_routes_result_override: None,
             workspace_result_override: None,
             authority_override: None,
             policy: (false, 0),
@@ -844,9 +848,13 @@ impl HostConn {
                     // `runtime.toml`): one route, `backend`, that every
                     // session matches, listing the caller's sessions in its
                     // scope; a session named that isn't one of them at that
-                    // process generation is `forbidden`.
+                    // process generation is `forbidden`. Asked for the
+                    // workspace form (`include_workspace: true`), each
+                    // session with its workspace, `ws-` and the session id's
+                    // own 12 characters.
                     use atem_client::session::host_work::{
-                        self, Request, ResultBody, RouteInfo, RouteSession,
+                        self, Request, ResultBody, RouteInfo, RouteSession, WorkspaceRouteInfo,
+                        WorkspaceRouteSession,
                     };
                     let Ok(request) = Request::decode(plain) else {
                         return vec![error(code::INVALID_REQUEST, None)];
@@ -885,19 +893,46 @@ impl HostConn {
                     if let Some(rewrite) = core.host_routes_override {
                         rewrite(&mut routes);
                     }
+                    let body = if request.asks_workspace_routes() {
+                        ResultBody::WorkspaceRoutes {
+                            routes: routes
+                                .into_iter()
+                                .map(|r| WorkspaceRouteInfo {
+                                    id: r.id,
+                                    revision: r.revision,
+                                    profile_id: r.profile_id,
+                                    label: r.label,
+                                    sessions: r
+                                        .sessions
+                                        .into_iter()
+                                        .map(|s| WorkspaceRouteSession {
+                                            workspace_id: format!(
+                                                "ws-{}",
+                                                s.session_id.trim_start_matches("ses-")
+                                            ),
+                                            session_id: s.session_id,
+                                            process_gen: s.process_gen,
+                                        })
+                                        .collect(),
+                                })
+                                .collect(),
+                        }
+                    } else {
+                        ResultBody::Routes { routes }
+                    };
                     let a = &core.attachments[&self.id];
-                    return vec![
-                        host_work::result(
-                            &uuid(0x9006),
-                            &id,
-                            request.host(),
-                            &a.attachment_gen,
-                            &a.channel_id,
-                            ResultBody::Routes { routes },
-                        )
-                        .to_string()
-                        .into_bytes(),
-                    ];
+                    let mut answer = host_work::result(
+                        &uuid(0x9006),
+                        &id,
+                        request.host(),
+                        &a.attachment_gen,
+                        &a.channel_id,
+                        body,
+                    );
+                    if let Some(rewrite) = core.host_routes_result_override {
+                        rewrite(&mut answer["data"]["result"]);
+                    }
+                    return vec![answer.to_string().into_bytes()];
                 }
                 Some(
                     "host_launch" | "workspace_list" | "workspace_browse" | "workspace_delete",

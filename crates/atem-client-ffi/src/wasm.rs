@@ -992,6 +992,14 @@ pub fn host_work_result_answers(request_json: String, result_json: String) -> bo
     crate::host_work::host_work_result_answers(request_json, result_json)
 }
 
+/// Whether a host listing `features` may be asked for `host_routes`'
+/// workspace form (`include_workspace: true`): both `host.routes` and
+/// `host.workspaces` listed. `sendJson` refuses that request otherwise.
+#[wasm_bindgen(js_name = hostWorkWorkspaceRoutesAllowed)]
+pub fn host_work_workspace_routes_allowed(features: Vec<String>) -> bool {
+    crate::host_work::host_work_workspace_routes_allowed(features)
+}
+
 // ------------------------------------------------------------ framing
 
 #[wasm_bindgen(js_name = framingUnicodeVersion)]
