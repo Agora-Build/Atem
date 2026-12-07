@@ -1211,7 +1211,7 @@ fn a_store_that_cant_be_opened_says_so_in_the_status_not_the_receipt_fault() {
         rig.bridge.work.kept = None;
         rig.bridge.work.error = false;
         let path = root.join("runtime.toml");
-        std::fs::write(&path, "version = 1\nenabled = true\n").unwrap();
+        std::fs::write(&path, rig_toml_head(root)).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         rig.bridge.work.available = true;
         rig.bridge.work.refresh = Instant::now();
@@ -1564,7 +1564,7 @@ fn a_hosting_hosts_fresh_store_keeps_a_control_state_from_its_open() {
         rig.bridge.work.feeds = Feeds::Unloaded;
         rig.bridge.work.kept = None;
         let path = root.join("runtime.toml");
-        std::fs::write(&path, "version = 1\nenabled = true\n").unwrap();
+        std::fs::write(&path, rig_toml_head(root)).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         rig.bridge.work.available = true;
         rig.bridge.work.refresh = Instant::now();
@@ -2295,7 +2295,7 @@ fn a_never_opted_in_profile_refuses_services_only_for_a_store_it_cant_read() {
     use std::os::unix::fs::PermissionsExt;
     local_test(async |root| {
         let toml = root.join("runtime.toml");
-        std::fs::write(&toml, "version = 1\nenabled = true\n").unwrap();
+        std::fs::write(&toml, rig_toml_head(root)).unwrap();
         std::fs::set_permissions(&toml, std::fs::Permissions::from_mode(0o600)).unwrap();
         let state = root.join("runtime");
         crate::runtime::worker::private_dir(&state).unwrap();

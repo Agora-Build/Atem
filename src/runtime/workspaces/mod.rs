@@ -25,8 +25,10 @@
 //! [`project_key`], [`browse`](browse::browse) and every check here read
 //! the disk (and Git): callers run them off the async pass
 //! (`spawn_blocking`).
-// Wired into launches and the workspace requests by the next steps of
-// designs/agent-workspaces.md's Stage 1.
+// Launches use the roots, the records, project keys and the created-clone
+// check; `workspace_browse` and created workspaces (their spots, markers,
+// states and lists) are wired by the next steps of
+// designs/agent-workspaces.md's Stages 1 and 2.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use anyhow::{Result, bail};
@@ -64,8 +66,9 @@ pub use store::{
 /// `st_birthtime` on macOS), whatever path spells it. Not durable: a
 /// device number can change at a reboot or remount, a restore gives new
 /// inodes, and an inode is reused as soon as its directory is removed (the
-/// birth time tells a reused one apart, where there is one).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// birth time tells a reused one apart, where there is one). A worker's
+/// spec carries the one its launch resolved (`WorkerSpec::dir_id`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct DirId {
     pub dev: u64,
     pub ino: u64,

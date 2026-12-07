@@ -1216,6 +1216,7 @@ fn a_record_without_its_worker_is_listed_interrupted_and_stop_removes_it() {
             agent_start_time: None,
             exited: None,
             project_key: None,
+            workspace_id: None,
         };
         super::worker::write_record(&runtime.state(), &record).unwrap();
         let lock = super::worker::lock_path(&runtime.state(), &sid);
@@ -1350,6 +1351,7 @@ impl FakeWorker {
             agent_start_time: None,
             exited: None,
             project_key: None,
+            workspace_id: None,
         };
         super::worker::write_record(&root.join("state"), &record).unwrap();
         let hello = encode_worker(&WorkerMsg::Hello {
@@ -1867,7 +1869,7 @@ fn a_runtime_toml_that_fails_this_builds_check_keeps_the_runtime() {
         let first = runtime_on(dir.clone());
         let client = first.client().await;
         let config = dir.path().join("runtime.toml");
-        std::fs::write(&config, "version = 1\nenabled = true\nprofiles = 3\n").unwrap();
+        std::fs::write(&config, "version = 2\nenabled = true\nprofiles = 3\n").unwrap();
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
         let locator = Locator::in_dir(dir.path());
         let start = || anyhow::bail!("not replaced");

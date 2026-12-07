@@ -190,6 +190,32 @@ pub struct SpawnRequest {
     pub cwd: PathBuf,
     pub rows: u16,
     pub cols: u16,
+    /// The workspace `cwd` is (designs/agent-workspaces.md §5); none for a
+    /// local launch outside every root.
+    pub workspace: Option<SpawnWorkspace>,
+    /// The repo's own agent configuration stays out (§5).
+    pub no_repo_config: bool,
+}
+
+/// What a session's worker is told of its workspace: its record's id, the
+/// directory's project key as the launch read it, and the directory's
+/// identity, which the worker compares with its `cwd` before the agent
+/// starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnWorkspace {
+    pub id: String,
+    pub project: String,
+    pub dir_id: super::workspaces::DirId,
+}
+
+impl SpawnWorkspace {
+    pub fn of(workspace: &super::host_work::ResolvedWorkspace) -> Self {
+        Self {
+            id: workspace.id.clone(),
+            project: workspace.project.clone(),
+            dir_id: workspace.dir_id,
+        }
+    }
 }
 
 /// What `hello` told about a worker.
@@ -557,6 +583,19 @@ pub async fn spawn(
     spawn_guarded(paths, request, env, None, None).await
 }
 
+/// `request`'s launch project: its workspace's, as the launch read it from
+/// the directory; outside every root, its directory's (Git runs here, off
+/// the runtime's pass).
+pub async fn launch_project(request: &SpawnRequest) -> Option<String> {
+    if let Some(workspace) = &request.workspace {
+        return Some(workspace.project.clone());
+    }
+    let cwd = request.cwd.clone();
+    tokio::task::spawn_blocking(move || crate::memory::project::project_key_for(&cwd))
+        .await
+        .ok()
+}
+
 pub type SpawnGuard = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// What a delegated sender's launch's check says at the spawn boundary,
@@ -624,25 +663,14 @@ pub async fn spawn_guarded(
         crate::session::check_env(&env.to_os()).map_err(|e| anyhow!(e))?;
     }
     let sid = request.session_id.as_str();
-    // The launch project (git runs here, off the runtime's pass).
-    let cwd = request.cwd.clone();
-    let project_key =
-        tokio::task::spawn_blocking(move || crate::memory::project::project_key_for(&cwd))
-            .await
-            .ok();
+    let project_key = launch_project(request).await;
     // The spawn boundary: nothing is written or spawned before it.
     before_spawn(guard.as_ref(), check.as_ref())?;
-    let spec = WorkerSpec {
-        session_id: sid.to_string(),
-        process_gen: request.process_gen.clone(),
-        provider: request.provider.as_str().to_string(),
-        args: request.args.clone(),
-        cwd: request.cwd.clone(),
-        rows: request.rows,
-        cols: request.cols,
-        socket: paths.socket_dir.join(format!("{sid}.sock")),
+    let spec = WorkerSpec::of(
+        request,
+        paths.socket_dir.join(format!("{sid}.sock")),
         project_key,
-    };
+    );
     write_spec(&paths.state, &spec)?;
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let state = paths.state.as_os_str();

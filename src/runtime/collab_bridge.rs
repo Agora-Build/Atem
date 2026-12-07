@@ -118,6 +118,7 @@ fn publication_refused(detail: &str) -> bool {
         || detail == super::delegated_send_pass::SENDERS_OFF
         || detail.starts_with("ambiguous vault reference")
         || detail.starts_with("limit:")
+        || super::workspace_bridge::launch_refused(detail)
 }
 
 impl HostBridge {
@@ -142,7 +143,12 @@ impl HostBridge {
                 revision: r.revision,
                 profile_id: p.id.clone(),
                 profile_revision: p.revision,
-                project: p.project.clone(),
+                // Its workspace's, fixed at launch (a candidate's is known).
+                project: self
+                    .projects
+                    .key_of(session.id.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
                 results: r.results,
             }
         });
@@ -178,19 +184,22 @@ impl HostBridge {
             return false;
         }
         origin.route.as_ref().is_none_or(|approved| {
-            self.work.config.route(&approved.id).is_some_and(|r| {
+            let Some(route) = self.work.config.route(&approved.id).filter(|r| {
                 r.revision == approved.revision
                     && r.profile_id == approved.profile_id
                     && r.results == approved.results
                     && r.principals.iter().any(|p| p == "local")
-            }) && self
-                .work
+            }) else {
+                return false;
+            };
+            self.work
                 .config
                 .profile(&approved.profile_id)
                 .is_some_and(|p| {
                     p.revision == approved.profile_revision
-                        && p.project == approved.project
-                        && self.session_matches(session, p)
+                        && self.projects.key_of(session.id.as_str())
+                            == Some(approved.project.as_str())
+                        && self.session_matches(session, route, p)
                 })
         })
     }
@@ -1343,7 +1352,7 @@ impl HostBridge {
             };
             for session in sessions
                 .values()
-                .filter(|s| s.is_live() && self.session_matches(s, profile))
+                .filter(|s| s.is_live() && self.session_matches(s, route, profile))
             {
                 let labels = self
                     .work
@@ -1389,7 +1398,7 @@ impl HostBridge {
                 .ok_or_else(|| anyhow!("missing route profile"))?;
             let matched: Vec<_> = sessions
                 .values()
-                .filter(|s| s.is_live() && self.session_matches(s, profile))
+                .filter(|s| s.is_live() && self.session_matches(s, route, profile))
                 .collect();
             for session in matched
                 .iter()
@@ -1481,6 +1490,19 @@ impl HostBridge {
             &request.memory,
             &request.vault,
         )?;
+        // Where `--launch` starts its agent: only with `--launch`, and of
+        // its form; resolved when the message is accepted.
+        if let Some(workspace) = &request.workspace {
+            if !request.launch {
+                bail!("--workspace, --path and --create go with --launch");
+            }
+            if let Some(problem) = workspace.problem() {
+                bail!("{problem}");
+            }
+            if matches!(workspace, collab::SendWorkspace::Create { .. }) {
+                bail!("{}", super::workspace_bridge::CREATE_NOT_YET);
+            }
+        }
         // Other hosts (host senders, with `host.senders` on): the plan
         // checks `--launch` itself; without one, stage 1's rule.
         let remote = self.remote_plan(atem_id, &request.to, request.launch)?;
@@ -1565,6 +1587,7 @@ impl HostBridge {
                     atem_id: atem_id.into(),
                     origin: source.clone(),
                     launch: request.launch,
+                    workspace: request.workspace,
                     context: specs,
                     remote,
                 },
@@ -1574,7 +1597,7 @@ impl HostBridge {
                 atem_id,
                 &message,
                 &source,
-                request.launch,
+                (request.launch, request.workspace.as_ref()),
                 sessions,
                 remote.as_ref(),
             )?;
@@ -1584,8 +1607,9 @@ impl HostBridge {
 
     /// Accepts `message`: resolves its selectors once, then writes the
     /// message, its tasks, grants and reserved launches in one transaction.
-    /// `launch` is the sender's `--launch`: only then may a route with
-    /// `launch = "on_message"` and no agent start one (spec section 5). A
+    /// `launch` is the sender's `--launch` and the workspace it names: only
+    /// then may a route with `launch = "on_message"` and no agent start one
+    /// (spec section 5), in that workspace or the route's own. A
     /// send whose session ended while its context was published still makes
     /// its tasks, with their return grants ended from the start: their
     /// replies are kept, never delivered. `remote`: its part for other
@@ -1596,7 +1620,7 @@ impl HostBridge {
         atem_id: &str,
         message: &Message,
         origin: &Origin,
-        launch: bool,
+        (launch, workspace): (bool, Option<&collab::SendWorkspace>),
         sessions: &BTreeMap<SessionId, BrokerSession>,
         remote: Option<&RemotePart>,
     ) -> Result<()> {
@@ -1631,10 +1655,11 @@ impl HostBridge {
         }
         let from = message.from_session.as_deref().unwrap();
         let early = self.collab_origin_end(origin, sessions);
-        let plan = self.collab_resolve(atem_id, message, launch, sessions)?;
+        let plan = self.collab_resolve(atem_id, message, launch, workspace, sessions)?;
         let resolved = &plan.tasks;
         let mut work = Vec::new();
         for r in resolved {
+            let project = self.resolved_project(&plan, r)?;
             let route = self.work.config.route(&r.route_id).unwrap();
             let profile = self.work.config.profile(&route.profile_id).unwrap();
             let target = wire::Target {
@@ -1657,7 +1682,7 @@ impl HostBridge {
                 route_revision: route.revision,
                 profile_id: profile.id.clone(),
                 profile_revision: profile.revision,
-                project: profile.project.clone(),
+                project,
                 digest: hw::digest(&serde_json::to_vec(&(&message, &r.task_id))?),
                 task,
                 status: WorkStatus {
@@ -1852,7 +1877,7 @@ impl HostBridge {
                         &publication.atem_id,
                         &message,
                         &publication.origin,
-                        publication.launch,
+                        (publication.launch, publication.workspace.as_ref()),
                         cx.sessions,
                         publication.remote.as_ref(),
                     )

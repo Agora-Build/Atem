@@ -67,15 +67,15 @@ fn state(log: &TestLog) -> ListState {
 fn config(route_revision: u64) -> Config {
     toml::from_str(&format!(
         r#"
-version = 1
+version = 2
 enabled = true
+[workspaces]
+roots = ["/tmp/start-check"]
 [[profiles]]
 id = "p"
 revision = 1
 label = "p"
 provider = "claude"
-cwd = "/tmp/start-check"
-project = "local:project"
 principals = ["{PHONE}", "{BOT}"]
 [[routes]]
 id = "rm"
@@ -85,6 +85,29 @@ principals = ["{PHONE}", "{BOT}"]
 "#
     ))
     .unwrap()
+}
+
+/// The workspace a launch of the tests runs in (`local:project`).
+fn workspace() -> crate::runtime::host_work::ResolvedWorkspace {
+    crate::runtime::host_work::ResolvedWorkspace {
+        id: "ws-aaaaaaaaaaaa".into(),
+        dir: "/tmp/start-check/project".into(),
+        project: "local:project".into(),
+        no_repo_config: false,
+        root: "/tmp/start-check".into(),
+        path: "project".into(),
+        dir_id: crate::runtime::workspaces::DirId {
+            dev: 1,
+            ino: 2,
+            born: None,
+        },
+    }
+}
+
+/// The key a launch's `projects` scope is compared on: its workspace's
+/// project's (`task_project_key`).
+fn launch_key() -> String {
+    crate::runtime::project_scope::task_project_key(&workspace().project)
 }
 
 fn feed() -> FeedRef {
@@ -745,17 +768,18 @@ fn the_start_check_withdraws_without_a_reading() {
 /// `prompt`, the profile for the route and the launch's expiry for the
 /// deadline: what settles a task fails the launch with the event's detail,
 /// what blocks one makes it wait, and an expiry passed is `expired before
-/// the spawn`. A service's `projects` scope is compared on the profile's
-/// scope key: pending, it waits for unlock, never narrowed.
+/// the spawn`. A service's `projects` scope is compared on its workspace's
+/// project's key: pending, it waits for unlock, never narrowed.
 #[test]
 fn the_launch_check_gives_may_starts_events_for_a_launch() {
     use crate::runtime::delegated::details;
     let log = log_of(&["launch", "notify", "prompt", "view"], |_| {});
     let profile = config(1).profile("p").unwrap().clone();
-    let key = profile.scope_key();
+    let key = launch_key();
     let launch = |principal: &str| StartLaunch {
         admission: task(&log, principal, LATER).admission,
         profile: profile.clone(),
+        workspace: workspace(),
         expires_at: 1_000,
     };
     let (phone, bot) = (launch(PHONE), launch(BOT));
@@ -798,6 +822,7 @@ fn the_launch_check_gives_may_starts_events_for_a_launch() {
     let bot_without = StartLaunch {
         admission: task(&no_launch, BOT, LATER).admission,
         profile: profile.clone(),
+        workspace: workspace(),
         expires_at: 1_000,
     };
     assert_eq!(
@@ -878,10 +903,11 @@ fn a_damaged_control_state_holds_a_services_launch_not_a_natives() {
     use crate::runtime::delegated::details;
     let log = log_of(&["launch", "notify", "prompt", "view"], |_| {});
     let profile = config(1).profile("p").unwrap().clone();
-    let key = profile.scope_key();
+    let key = launch_key();
     let launch = |principal: &str| StartLaunch {
         admission: task(&log, principal, LATER).admission,
         profile: profile.clone(),
+        workspace: workspace(),
         expires_at: 1_000,
     };
     let (phone, bot) = (launch(PHONE), launch(BOT));
@@ -921,10 +947,11 @@ fn a_launch_waits_for_the_gates_device_list_part_too() {
     use crate::runtime::delegated::fetch::DeviceListFetch;
     let log = log_of(&["launch", "notify", "prompt", "view"], |_| {});
     let profile = config(1).profile("p").unwrap().clone();
-    let key = profile.scope_key();
+    let key = launch_key();
     let launch = |principal: &str| StartLaunch {
         admission: task(&log, principal, LATER).admission,
         profile: profile.clone(),
+        workspace: workspace(),
         expires_at: 1_000,
     };
     let (phone, bot) = (launch(PHONE), launch(BOT));
@@ -985,6 +1012,7 @@ fn host_task(log: &TestLog, principals: &[&str], deadline: u64) -> StartTask {
         profile_id: "p".into(),
         principals: principals.iter().map(|p| p.to_string()).collect(),
         labels: vec![],
+        paths: vec![],
         launch: Default::default(),
         results: false,
         auto_report: Default::default(),
@@ -1216,6 +1244,7 @@ fn a_host_senders_task_follows_its_route_and_the_own_stations_gate() {
     let launch = StartLaunch {
         admission: task.admission.clone(),
         profile: v.config.profiles[0].clone(),
+        workspace: workspace(),
         expires_at: LATER,
     };
     assert_eq!(
@@ -1284,6 +1313,7 @@ fn a_host_senders_task_waits_for_its_own_undecided_inbox_rows_only() {
     let launch = StartLaunch {
         admission: task.admission.clone(),
         profile: v.config.profiles[0].clone(),
+        workspace: workspace(),
         expires_at: LATER,
     };
     assert!(matches!(

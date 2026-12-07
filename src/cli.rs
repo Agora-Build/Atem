@@ -296,6 +296,24 @@ pub enum MessageCommands {
         launch: bool,
         #[arg(long, default_value = "24h")]
         expires: String,
+        /// With --launch: start the agent in this recorded workspace (ws-…)
+        #[arg(long, requires = "launch", conflicts_with_all = ["path", "create"])]
+        workspace: Option<String>,
+        /// With --launch: start the agent in this directory under a workspace root
+        #[arg(long, requires = "launch", conflicts_with = "create")]
+        path: Option<std::path::PathBuf>,
+        /// With --launch: start the agent in a new workspace (not available yet)
+        #[arg(long, requires = "launch")]
+        create: bool,
+        /// With --create: the repo to clone (its project key)
+        #[arg(long, requires = "create")]
+        repo: Option<String>,
+        /// With --create and --repo: the branch or tag to start from
+        #[arg(long = "ref", requires = "repo")]
+        ref_: Option<String>,
+        /// With --create and --repo: the new branch to work on
+        #[arg(long, requires = "repo")]
+        branch: Option<String>,
         text: String,
     },
     /// Show durable delivery and per-task execution state

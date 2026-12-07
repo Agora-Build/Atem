@@ -1205,7 +1205,7 @@ impl Server {
                 };
                 #[cfg(not(debug_assertions))]
                 let session_id = SessionId::new();
-                let request = SpawnRequest {
+                let mut request = SpawnRequest {
                     session_id,
                     process_gen: uuid::Uuid::new_v4().to_string(),
                     provider,
@@ -1213,11 +1213,28 @@ impl Server {
                     cwd,
                     rows: rows.clamp(2, 200),
                     cols: cols.clamp(2, 400),
+                    workspace: None,
+                    no_repo_config: false,
                 };
                 self.launching += 1;
                 let launcher = self.options.launcher.clone();
                 let (tx, wake) = (self.launches.clone(), self.wake.clone());
+                // The client's directory, and the workspace it is under a
+                // root (designs/agent-workspaces.md §5), if any: only then
+                // may a route reach the session.
+                let config_dir = self.bridge.as_ref().map(|b| b.config_dir().to_path_buf());
                 tokio::spawn(async move {
+                    if let Some(config_dir) = config_dir {
+                        let (state, cwd) = (launcher.state().to_path_buf(), request.cwd.clone());
+                        if let Ok(Some(workspace)) = tokio::task::spawn_blocking(move || {
+                            super::host_work::local_workspace(&config_dir, &state, &cwd)
+                        })
+                        .await
+                        {
+                            request.workspace = Some(super::adopt::SpawnWorkspace::of(&workspace));
+                            request.no_repo_config = workspace.no_repo_config;
+                        }
+                    }
                     let result = launcher.spawn(request.clone(), env).await;
                     let _ = tx.send(LaunchDone {
                         client: id,
@@ -2040,22 +2057,38 @@ impl Server {
                 }
                 continue;
             }
+            // In its workspace's directory (designs/agent-workspaces.md
+            // §5), which its guard and its worker check again.
+            let workspace = super::adopt::SpawnWorkspace::of(&launch.workspace);
             let request = SpawnRequest {
                 session_id: SessionId::parse(&launch.session_id).expect("reserved session id"),
                 process_gen: launch.process_gen.clone(),
                 provider: Provider::from_alias(&launch.profile.provider)
                     .expect("validated provider"),
                 args: launch.profile.args.clone(),
-                cwd: launch.profile.cwd.clone(),
+                cwd: launch.workspace.dir.clone(),
                 rows: 24,
                 cols: 100,
+                workspace: Some(workspace.clone()),
+                no_repo_config: launch.workspace.no_repo_config,
             };
             self.launching += 1;
             let launcher = self.options.launcher.clone();
             let (tx, wake) = (self.launches.clone(), self.wake.clone());
             tokio::spawn(async move {
                 let (result, no_start) = match tokio::task::spawn_blocking(move || {
-                    launch.profile.launch(launch.session_id, launch.process_gen)
+                    launch
+                        .profile
+                        .launch_in(
+                            &launch.workspace.dir,
+                            launch.session_id,
+                            launch.process_gen,
+                            launch.workspace.no_repo_config,
+                        )
+                        .map(|(mut checked, env)| {
+                            checked.workspace = Some(workspace);
+                            (checked, env)
+                        })
                 })
                 .await
                 {

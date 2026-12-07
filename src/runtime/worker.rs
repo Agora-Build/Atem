@@ -600,6 +600,24 @@ async fn first_broker(
     }
 }
 
+/// Whether `spec.cwd` is still the directory its launch resolved
+/// (`spec.dir_id`, compared by identity, not followed through a symlink):
+/// an error says it isn't. Nothing to compare without a workspace.
+fn workspace_dir_unchanged(spec: &WorkerSpec) -> Result<()> {
+    let Some(expected) = spec.dir_id else {
+        return Ok(());
+    };
+    let meta = std::fs::symlink_metadata(&spec.cwd)
+        .map_err(|_| anyhow!("the workspace directory is gone"))?;
+    if meta.file_type().is_symlink()
+        || !meta.is_dir()
+        || !super::workspaces::DirId::of(&meta).same(&expected)
+    {
+        bail!("the workspace directory changed since the launch resolved it");
+    }
+    Ok(())
+}
+
 /// Serves the session in `spec` on `listener` until the agent exited and a
 /// broker heard it (or `linger` passed without one). The worker record is
 /// removed when a broker heard the exit, else it stays with the exit status.
@@ -609,30 +627,36 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
     }
     let (conn, env) = first_broker(&listener, &options).await?;
     let (rows, cols) = (spec.rows.clamp(2, 200), spec.cols.clamp(2, 400));
-    let launched = agent_command(
-        &spec,
-        env.as_deref(),
-        &options.chat_root,
-        options.claude_approvals,
-        options.approval_script.as_deref(),
-    )
-    .and_then(|launch| {
-        let codex_dir = launch
-            .approvals
-            .as_ref()
-            .filter(|(_, agent)| *agent == Agent::Codex)
-            .map(|(dir, _)| dir.as_path());
-        let spawned = crate::pty_session::spawn_spec(SpawnSpec {
-            binary: launch.binary.clone(),
-            args: launch.args.clone(),
-            cwd: spec.cwd.clone(),
-            env: approval_env(env, codex_dir),
-            rows,
-            cols,
+    // A workspace's directory as its launch resolved it (by identity), or
+    // nothing starts: never the agent somewhere else (`portable-pty` would
+    // start it in `$HOME` for a directory that's gone).
+    let launched = workspace_dir_unchanged(&spec)
+        .and_then(|()| {
+            agent_command(
+                &spec,
+                env.as_deref(),
+                &options.chat_root,
+                options.claude_approvals,
+                options.approval_script.as_deref(),
+            )
+        })
+        .and_then(|launch| {
+            let codex_dir = launch
+                .approvals
+                .as_ref()
+                .filter(|(_, agent)| *agent == Agent::Codex)
+                .map(|(dir, _)| dir.as_path());
+            let spawned = crate::pty_session::spawn_spec(SpawnSpec {
+                binary: launch.binary.clone(),
+                args: launch.args.clone(),
+                cwd: spec.cwd.clone(),
+                env: approval_env(env, codex_dir),
+                rows,
+                cols,
+            });
+            // Not started: the adapter's directory goes with it.
+            spawned.map(|pty| (pty, launch))
         });
-        // Not started: the adapter's directory goes with it.
-        spawned.map(|pty| (pty, launch))
-    });
     let (pty, launch) = match launched {
         Ok(launched) => launched,
         Err(error) => {
@@ -666,6 +690,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         agent_start_time: agent_pid.and_then(process_start_time),
         exited: None,
         project_key: spec.project_key.clone(),
+        workspace_id: spec.workspace_id.clone(),
     };
     if let Err(error) = write_record(&options.state, &record) {
         let _ = pty.resize_handle.stop();
@@ -1740,6 +1765,9 @@ mod approval_settings_tests {
             cols: 80,
             socket: PathBuf::from("/nonexistent.sock"),
             project_key: None,
+            workspace_id: None,
+            dir_id: None,
+            no_repo_config: false,
         }
     }
 

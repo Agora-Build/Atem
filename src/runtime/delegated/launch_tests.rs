@@ -18,9 +18,7 @@ const HOUR_MS: u64 = 3_600_000;
 /// may launch too, its routes `r` (`local`) and `rm` (the phone).
 fn phone_toml(root: &Path, revision: u64) -> String {
     format!(
-        r#"
-version = 1
-enabled = true
+        r#"{head}
 [collab]
 send = true
 [[profiles]]
@@ -28,8 +26,6 @@ id = "p"
 revision = {revision}
 label = "p"
 provider = "claude"
-cwd = {cwd:?}
-project = "local:project"
 principals = ["member:owner", "{PHONE}"]
 [[routes]]
 id = "r"
@@ -42,7 +38,7 @@ revision = 1
 profile_id = "p"
 principals = ["{PHONE}"]
 "#,
-        cwd = root.join("project")
+        head = rig_toml_head(root)
     )
 }
 
@@ -126,9 +122,11 @@ fn spawn_request(launch: &RemoteLaunch) -> SpawnRequest {
         process_gen: launch.process_gen.clone(),
         provider: crate::session::Provider::Claude,
         args: vec![],
-        cwd: launch.profile.cwd.clone(),
+        cwd: launch.workspace.dir.clone(),
         rows: 24,
         cols: 80,
+        workspace: Some(crate::runtime::adopt::SpawnWorkspace::of(&launch.workspace)),
+        no_repo_config: launch.workspace.no_repo_config,
     }
 }
 
@@ -575,7 +573,8 @@ fn hosting_off_and_a_halted_journal_alone_still_fence_a_delegated_launch() {
 /// `host.delegated` off the phone's `host_launch` is v1's (no check, no
 /// delegated record), so its sender's absent channel fences it at once
 /// and it is handed out to fail at its guard, `outcome_unknown`, as
-/// before; its stored record has v1's fields only. With the hook on, a
+/// before; its stored record has v1's fields only, and its workspace. With
+/// the hook on, a
 /// `local` launch on message has no check either and its guard decides at
 /// the spawn boundary, as before.
 #[test]
@@ -622,9 +621,13 @@ fn v1_launches_unchanged() {
                 "principal",
                 "profile_id",
                 "profile_revision",
-                "status"
+                "status",
+                "workspace"
             ]
         );
+        // Its workspace (designs/agent-workspaces.md §5): the rig's
+        // project directory, recorded, of its project.
+        assert_eq!(stored["workspace"]["project"], "local:project");
         // The hook on: a local launch on message keeps its guard alone.
         rig.bridge.features =
             crate::runtime::test_hooks::HostFeatures::parse("host.delegated").unwrap();

@@ -866,6 +866,7 @@ mod tests {
             profile_id: "p".into(),
             principals: principals.iter().map(|p| p.to_string()).collect(),
             labels: vec![],
+            paths: vec![],
             launch: Default::default(),
             results: false,
             auto_report: Default::default(),

@@ -137,6 +137,9 @@ pub struct BrokerSession {
     pub process_gen: String,
     pub provider: String,
     pub cwd: PathBuf,
+    /// The workspace it runs in (designs/agent-workspaces.md §5): its
+    /// record's id; none for a local launch outside every root.
+    pub workspace_id: Option<String>,
     pub created_at_ms: u64,
     pub state: SessionState,
     /// The connection to the worker; `None` once it closed.
@@ -229,7 +232,7 @@ impl BrokerSession {
         id: SessionId,
         process_gen: String,
         provider: String,
-        cwd: PathBuf,
+        (cwd, workspace_id): (PathBuf, Option<String>),
         created_at_ms: u64,
         (rows, cols): (u16, u16),
     ) -> Self {
@@ -240,6 +243,7 @@ impl BrokerSession {
             process_gen,
             provider,
             cwd,
+            workspace_id,
             created_at_ms,
             state: SessionState::Running,
             worker: None,
@@ -285,7 +289,10 @@ impl BrokerSession {
             request.session_id.clone(),
             request.process_gen.clone(),
             request.provider.as_str().to_string(),
-            request.cwd.clone(),
+            (
+                request.cwd.clone(),
+                request.workspace.as_ref().map(|w| w.id.clone()),
+            ),
             created_at_ms,
             (request.rows.clamp(2, 200), request.cols.clamp(2, 400)),
         );
@@ -307,7 +314,7 @@ impl BrokerSession {
                 sid.clone(),
                 record.process_gen.clone(),
                 record.provider.clone(),
-                record.cwd.clone(),
+                (record.cwd.clone(), record.workspace_id.clone()),
                 record.created_at_ms,
                 UNKNOWN_SIZE,
             )
@@ -344,7 +351,7 @@ impl BrokerSession {
                         sid.clone(),
                         String::new(),
                         "unknown".into(),
-                        PathBuf::new(),
+                        (PathBuf::new(), None),
                         0,
                         UNKNOWN_SIZE,
                     ),
@@ -1227,17 +1234,12 @@ impl InProcess {
         use super::worker::{self, WorkerOptions};
         crate::session::check_env(&env.to_os()).map_err(|e| anyhow::anyhow!(e))?;
         let sid = request.session_id.to_string();
-        let spec = super::worker_protocol::WorkerSpec {
-            session_id: sid.clone(),
-            process_gen: request.process_gen.clone(),
-            provider: request.provider.as_str().to_string(),
-            args: request.args.clone(),
-            cwd: request.cwd.clone(),
-            rows: request.rows,
-            cols: request.cols,
-            socket: self.socket_dir.join(format!("{sid}.sock")),
-            project_key: Some(crate::memory::project::project_key_for(&request.cwd)),
-        };
+        let project_key = adopt::launch_project(&request).await;
+        let spec = super::worker_protocol::WorkerSpec::of(
+            &request,
+            self.socket_dir.join(format!("{sid}.sock")),
+            project_key,
+        );
         let listener = worker::listen(&spec.socket)?;
         let pid = std::process::id();
         let options = WorkerOptions {

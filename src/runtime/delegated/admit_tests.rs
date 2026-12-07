@@ -533,15 +533,7 @@ async fn ad_second_session(rig: &mut LocalRig, root: &Path) -> SessionId {
         socket_dir: root.join("ws"),
         chat_root: root.join("chat"),
     });
-    let request = SpawnRequest {
-        session_id: SessionId::new(),
-        process_gen: uuid::Uuid::new_v4().to_string(),
-        provider: crate::session::Provider::Claude,
-        args: vec![],
-        cwd: root.join("project"),
-        rows: 24,
-        cols: 80,
-    };
+    let request = rig.request_in(&root.join("project"));
     let fake = root.join("fake-second");
     std::fs::create_dir_all(&fake).unwrap();
     let bin =

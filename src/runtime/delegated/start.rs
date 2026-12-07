@@ -741,15 +741,17 @@ pub enum LaunchVerdict {
 
 /// What the spawn-boundary check needs of a delegated sender's launch
 /// (`host_launch`, §3): its admission record, the profile it was approved
-/// under and its expiry. A launch has no route: the admission's `route_id`
-/// is empty, and the profile stands for the route of condition 4 (its id,
-/// revision, principals, directory and project as approved); its `projects`
-/// entries were matched against the profile's scope key (as the launch
-/// itself was authorized).
+/// under, the workspace it runs in and its expiry. A launch has no route:
+/// the admission's `route_id` is empty, and the profile stands for the
+/// route of condition 4 (its id, revision and principals as approved); its
+/// `projects` entries were matched against its workspace's project (as the
+/// launch itself was authorized: `task_project_key`).
 #[derive(Clone)]
 pub struct StartLaunch {
     pub admission: Admission,
     pub profile: Profile,
+    /// Where it runs (designs/agent-workspaces.md §5).
+    pub workspace: crate::runtime::host_work::ResolvedWorkspace,
     /// `expires_at`, compared with the delegated clock.
     pub expires_at: u64,
 }
@@ -799,12 +801,13 @@ fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result
     if !launch.profile.permits(&authority) {
         return Err(Event::Narrowed);
     }
+    let project = &launch.workspace.project;
     let scope_pending = scope_pending(
         view,
         adm,
         &authority,
-        &launch.profile.scope_key(),
-        &launch.profile.project,
+        &crate::runtime::project_scope::task_project_key(project),
+        project,
     )?;
     if now_d_ms >= launch.expires_at {
         return Err(Event::Expired);

@@ -27,6 +27,45 @@ pub struct SendRequest {
     #[serde(default)]
     pub launch: bool,
     pub expires_ms: u64,
+    /// Where `--launch` starts its agent (`--workspace`, `--path`,
+    /// `--create`); none: the route's one `paths` entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<SendWorkspace>,
+}
+
+/// The workspace a send's `--launch` names (designs/agent-workspaces.md
+/// §6): a recorded one (`--workspace ws-…`), a directory under a root
+/// (`--path <root>/<path>`, absolute, found as a local launch's is), or a
+/// new one (`--create [--repo … --ref … --branch …]`, not built yet).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendWorkspace {
+    Id(String),
+    Path(std::path::PathBuf),
+    Create {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+    },
+}
+
+impl SendWorkspace {
+    /// What is wrong with it as given, if anything (before anything is
+    /// resolved): an id of a workspace id's form, an absolute path.
+    pub fn problem(&self) -> Option<&'static str> {
+        match self {
+            Self::Id(id) if !atem_client::session::workspace::is_workspace_id(id) => {
+                Some("--workspace takes a workspace id (ws- and 12 characters)")
+            }
+            Self::Path(path) if !path.is_absolute() => {
+                Some("--path takes an absolute directory under a workspace root")
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -515,6 +554,9 @@ pub(super) struct Publication {
     pub origin: results::Origin,
     /// The sender's `--launch`, kept until the message is accepted.
     pub launch: bool,
+    /// Where `--launch` starts its agent, as the send named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<SendWorkspace>,
     pub context: Vec<super::collab_context::ContextSpec>,
     /// Its part for other hosts (host senders, with `host.senders` on),
     /// sealed once the context is frozen.

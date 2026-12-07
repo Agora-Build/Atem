@@ -7,7 +7,7 @@ use crate::runtime::delegated::{Admission, NoFeeds, SenderClass, classify, detai
 use crate::runtime::host_clock::HostClock;
 use crate::runtime::host_work::{
     AUTHORIZATION_EXPIRED, Accepted, Config, KEPT_REPLY_BUDGET, LaunchRecord, MessageFrame,
-    Profile, Store, WorkRecord,
+    Profile, ResolvedWorkspace, Store, WorkRecord,
 };
 use crate::session_protocol::r9::{HostWorkError, ProjectScope};
 use atem_client::principal::{Authority, Need, Op};
@@ -86,6 +86,8 @@ mod delegated_requests;
 mod delegated_results_pass;
 #[path = "delegated/send_pass.rs"]
 mod delegated_send_pass;
+#[path = "workspace_bridge.rs"]
+mod workspace_bridge;
 
 /// The local sender exists only on the broker's internal attachment.
 pub(crate) enum Sender {
@@ -130,6 +132,9 @@ impl Sender {
 pub struct RemoteLaunch {
     pub request_id: String,
     pub profile: Profile,
+    /// Where it runs (designs/agent-workspaces.md §5): checked again by its
+    /// guard and by its worker at the spawn boundary.
+    pub workspace: ResolvedWorkspace,
     pub session_id: String,
     pub process_gen: String,
     pub guard: super::super::adopt::SpawnGuard,
@@ -144,6 +149,7 @@ struct PendingLaunch {
     principal: String,
     control_gen: u64,
     profile: Profile,
+    workspace: ResolvedWorkspace,
     expires_at: u64,
     permit: Arc<AtomicBool>,
     local_route: Option<crate::runtime::host_work::Route>,
@@ -173,6 +179,8 @@ struct SessionInput {
     process_gen: String,
     live: bool,
     cwd: PathBuf,
+    /// Its workspace and where that is (`session_in_route`).
+    workspace: Option<(String, Option<(String, String)>)>,
     provider: String,
     project: Option<String>,
     project_unread: bool,
@@ -199,9 +207,13 @@ pub(super) struct State {
     error: bool,
     /// Why `runtime.toml` didn't load: hosting is off until it does.
     config_problem: Option<String>,
-    /// The project scopes (`Profile::scope_key`) of the profiles of the
-    /// last `runtime.toml` that loaded.
-    scoped: HashSet<String>,
+    /// The workspace records (`runtime/workspaces.sqlite`), opened when
+    /// first needed (`workspace_db`).
+    workspaces: Option<crate::runtime::workspaces::WorkspaceDb>,
+    /// Each session's workspace as recorded (by id): its root as
+    /// configured and its path under it, what routes match on
+    /// (`session_in_route`). A record's root and path never change.
+    spots: HashMap<String, (String, String)>,
     refresh: Instant,
     scheduled: Instant,
     recovered: bool,
@@ -383,7 +395,8 @@ impl State {
             store: None,
             error: false,
             config_problem: None,
-            scoped: HashSet::new(),
+            workspaces: None,
+            spots: HashMap::new(),
             refresh: Instant::now(),
             scheduled: Instant::now(),
             recovered: false,
@@ -611,16 +624,6 @@ impl HostBridge {
                         "atem runtime: runtime.toml is valid again; agent hosting follows it"
                     );
                 }
-                // Only a file that loads drops the project scopes of the
-                // profiles it no longer names: their hashes stay through an
-                // invalid file's pause, so what waited out the pause is
-                // compared with them at once when it ends.
-                let retained: HashSet<String> =
-                    config.profiles.iter().map(Profile::scope_key).collect();
-                for key in self.work.scoped.difference(&retained) {
-                    self.projects.forget(key);
-                }
-                self.work.scoped = retained;
                 // What the start check reads, as it loaded (Decision 16).
                 if self.features.controls {
                     self.start_view().config = config.clone();
@@ -676,10 +679,6 @@ impl HostBridge {
                     }
                 }
             }
-        }
-        for p in &self.work.config.profiles {
-            self.projects
-                .session(&p.scope_key(), Some(p.project.clone()));
         }
         self.r9
             .set_delegated_features(self.features.delegated, self.features.alerts);
@@ -1017,12 +1016,17 @@ impl HostBridge {
             .map(|authority| Sender::Remote(Box::new(authority)))
     }
 
+    /// Whether `authority` may see `profile` (with `launch`, launch it):
+    /// the profile's principals and `launch` op, and a scope covering this
+    /// host (a `sessions` scope covers no profile). A profile names no
+    /// project: a `projects` scope bounds the workspaces a launch may use
+    /// (`resolve_workspace`), not the profiles.
     fn profile_allowed(&self, profile: &Profile, authority: &Sender, launch: bool) -> bool {
         (!launch || authority.remote().is_none_or(|a| profile.permits(a)))
             && authority.in_scope(
                 &self.host.context().atem_device_id,
                 &profile.scope_key(),
-                &|entry| self.projects.matches(&profile.scope_key(), entry),
+                &|_| Some(true),
             )
     }
 
@@ -1032,6 +1036,9 @@ impl HostBridge {
         a: &Sender,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> bool {
+        let Some(route) = self.work.config.route(&record.route_id) else {
+            return false;
+        };
         let Some(profile) = self.work.config.profile(&record.profile_id) else {
             return false;
         };
@@ -1042,7 +1049,7 @@ impl HostBridge {
         };
         self.work_route_allowed(record, a)
             && session.process_gen == record.task.target.process_gen
-            && self.session_matches(session, profile)
+            && self.session_matches(session, route, profile)
             && authority_session(
                 a,
                 &record.task.target.atem_device_id,
@@ -1080,49 +1087,68 @@ impl HostBridge {
         let Some(profile) = self.work.config.profile(&route.profile_id) else {
             return false;
         };
+        let session = record.task.target.session_id.as_str();
         route.revision == record.route_revision
             && (record.attachment_owner.is_empty()
                 || record.attachment_owner == attachment_owner(a))
             && route_admits(route, a)
             && profile.id == record.profile_id
             && profile.revision == record.profile_revision
-            && profile.project == record.project
+            // The task's project is its session's workspace's, fixed at
+            // launch (unknown once the session is gone: nothing to compare).
+            && self
+                .projects
+                .key_of(session)
+                .is_none_or(|project| project == record.project)
             && self.host.control_gen(&a.name()) == record.control_gen
             && self.work_host().contains(&record.task.target)
             && self.route_target_in_scope(
                 a,
                 &record.task.target.atem_device_id,
-                &record.task.target.session_id,
-                profile,
+                session,
+                &record.project,
             )
     }
 
-    /// Whether `session` is one `profile` targets: the profile's directory,
-    /// provider and launch project key (host-work-v1 §4, "Enqueue"). The
-    /// matching shared by `work_enqueue` and its later checks,
-    /// `host_routes`, local collaboration's candidates, directory and
-    /// origins, and host senders' admission (`host_target_ok`). The
-    /// delegated start check keeps its own (`delegated_session_blocker`:
-    /// the task's recorded project, a profile that may be gone).
-    fn session_matches(&self, session: &BrokerSession, profile: &Profile) -> bool {
-        session.cwd == profile.cwd
-            && session.provider == profile.provider
-            && self.projects.key_of(session.id.as_str()) == Some(profile.project.as_str())
+    /// Whether `session` is one `route` (of `profile`) targets
+    /// (designs/agent-workspaces.md §6): the profile's provider, in a
+    /// workspace the route covers (under a configured root and, with its
+    /// `paths`, under one of them; `session_in_route`), its launch project
+    /// known (host-work-v1 §4, "Enqueue"). The matching shared by
+    /// `work_enqueue` and its later checks, `host_routes`, local
+    /// collaboration's candidates, directory and origins, and host senders'
+    /// admission (`host_target_ok`). The delegated start check keeps its
+    /// own (`delegated_session_blocker`: the task's recorded project, a
+    /// profile that may be gone).
+    fn session_matches(
+        &self,
+        session: &BrokerSession,
+        route: &crate::runtime::host_work::Route,
+        profile: &Profile,
+    ) -> bool {
+        session.provider == profile.provider
+            && self.projects.key_of(session.id.as_str()).is_some()
+            && self.session_in_route(session, route)
     }
 
     /// Whether `a`'s scope covers `session_id` on `host_id` as the target
-    /// of a route whose profile is `profile`: the host, the session, and
-    /// the profile's project (host-work-v1 §2, "Work"). Beside it,
-    /// `authority_session` checks the session's own launch project.
+    /// of a task of `project` (its session's workspace's): the host, the
+    /// session, and the project (host-work-v1 §2, "Work"): the session's
+    /// own hash, else, once the session is gone, the project's (kept
+    /// hashed for a scoped sender's `work_enqueue` and delegated tasks,
+    /// `keep_project`).
     fn route_target_in_scope(
         &self,
         a: &Sender,
         host_id: &str,
         session_id: &str,
-        profile: &Profile,
+        project: &str,
     ) -> bool {
+        let task = crate::runtime::project_scope::task_project_key(project);
         a.in_scope(host_id, session_id, &|e| {
-            self.projects.matches(&profile.scope_key(), e)
+            self.projects
+                .matches(session_id, e)
+                .or_else(|| self.projects.matches(&task, e))
         })
     }
 
@@ -1137,8 +1163,9 @@ impl HostBridge {
     /// outside `a`'s scope is `forbidden` (`work_enqueue` refuses the
     /// others too, but queues for a registered session that isn't live:
     /// Atem's reading, host-work-v1 §4). A route whose profile `a`'s scope
-    /// doesn't cover (a `projects` scope without its project, a `sessions`
-    /// scope) is listed only with a session `a` may target. A read: it
+    /// doesn't cover (a `sessions` scope; a `projects` scope covers every
+    /// profile, its workspaces only those of its projects) is listed only
+    /// with a session `a` may target. A read: it
     /// reserves, grants and stores nothing (it keeps only when runtime.log
     /// last said why a result was refused), and never names a route's
     /// `principals`.
@@ -1172,8 +1199,10 @@ impl HostBridge {
                 let matched: Vec<hw::RouteSession> = targets
                     .iter()
                     .filter(|s| {
-                        self.session_matches(s, profile)
-                            && self.route_target_in_scope(a, &host_id, s.id.as_str(), profile)
+                        self.session_matches(s, route, profile)
+                            && self.projects.key_of(s.id.as_str()).is_some_and(|project| {
+                                self.route_target_in_scope(a, &host_id, s.id.as_str(), project)
+                            })
                     })
                     .map(|s| hw::RouteSession {
                         session_id: s.id.to_string(),
@@ -1555,8 +1584,9 @@ impl HostBridge {
     /// The inputs of the checks of waiting tasks and return grants
     /// (`WorkInputs`): the session host's control generations, `local`'s
     /// standing, the configuration that loaded, the host identity and the
-    /// sessions (process generation, liveness, directory, provider, launch
-    /// project). Its cost doesn't depend on how many tasks wait.
+    /// sessions (process generation, liveness, directory, workspace,
+    /// provider, launch project). Its cost doesn't depend on how many tasks
+    /// wait.
     fn work_inputs(&self, sessions: &BTreeMap<SessionId, BrokerSession>) -> WorkInputs {
         WorkInputs {
             control: self.host.control_gens(),
@@ -1578,6 +1608,10 @@ impl HostBridge {
                         process_gen: s.process_gen.clone(),
                         live: s.is_live(),
                         cwd: s.cwd.clone(),
+                        workspace: s
+                            .workspace_id
+                            .clone()
+                            .map(|id| (id.clone(), self.work.spots.get(&id).cloned())),
                         provider: s.provider.clone(),
                         project: self.projects.key_of(sid).map(str::to_string),
                         project_unread: self.project_unread.contains_key(sid),
@@ -1869,6 +1903,7 @@ impl HostBridge {
                 profile_id,
                 profile_revision,
                 expires_at,
+                workspace,
                 ..
             } => {
                 let p = self
@@ -1881,9 +1916,15 @@ impl HostBridge {
                     .cloned()
                     .ok_or("forbidden")?;
                 let digest = hw::digest(
-                    serde_json::to_vec(&(req.host(), profile_id, profile_revision, expires_at))
-                        .map_err(|_| "invalid_request")?
-                        .as_slice(),
+                    serde_json::to_vec(&(
+                        req.host(),
+                        profile_id,
+                        profile_revision,
+                        expires_at,
+                        workspace,
+                    ))
+                    .map_err(|_| "invalid_request")?
+                    .as_slice(),
                 );
                 if let Some(old) = store.launch(request_id).map_err(|_| "busy")? {
                     if old.principal != principal || old.digest != digest {
@@ -1899,12 +1940,16 @@ impl HostBridge {
                 {
                     return Err("busy".into());
                 }
+                // Where it runs (designs/agent-workspaces.md §4, §5):
+                // checked on disk, its project in the caller's scope.
+                let ws = self.resolve_workspace(&a, workspace)?;
+                let store = self.work.store.as_ref().ok_or("busy")?;
                 let permit = Arc::new(AtomicBool::new(true));
                 // A delegated sender's: checked at the spawn boundary
                 // (design I.4.3, "Launches"); `busy` for a service whose
                 // class can't be decided now (ruling T32b), before
                 // anything is stored.
-                let delegated = self.delegated_launch(&a, &p, *expires_at, &permit)?;
+                let delegated = self.delegated_launch(&a, &p, &ws, *expires_at, &permit)?;
                 let status = LaunchStatus {
                     request_id: request_id.clone(),
                     session_id: SessionId::new().to_string(),
@@ -1919,25 +1964,30 @@ impl HostBridge {
                         expires_at: *expires_at,
                         digest,
                         status: status.clone(),
+                        workspace: Some(ws.launched()),
                     })
                     .map_err(|_| "busy")?;
                 let (guard, check, delegated) = match delegated {
                     Some((launch, guard, check)) => (guard, Some(check), Some(launch)),
                     None => {
-                        let (flag, approved, dir, deadline) = (
+                        let (flag, approved, at, dir, deadline) = (
                             permit.clone(),
                             p.clone(),
+                            ws.clone(),
                             self.work.dir.clone(),
                             *expires_at,
                         );
+                        // The profile as approved, and its workspace still
+                        // the same directory at the same place, of the
+                        // same project.
                         let guard: super::super::adopt::SpawnGuard = Arc::new(move || {
                             flag.load(Ordering::SeqCst)
                                 && host_now().wall_ms < deadline
                                 && Config::load(&dir).is_ok_and(|c| {
-                                    c.enabled && c.profile(&approved.id) == Some(&approved)
+                                    c.enabled
+                                        && c.profile(&approved.id) == Some(&approved)
+                                        && at.still(&c)
                                 })
-                                && crate::memory::project::project_key_for(&approved.cwd)
-                                    == approved.project
                         });
                         (guard, None, None)
                     }
@@ -1945,6 +1995,7 @@ impl HostBridge {
                 let launch = RemoteLaunch {
                     request_id: request_id.clone(),
                     profile: p.clone(),
+                    workspace: ws.clone(),
                     session_id: status.session_id.clone(),
                     process_gen: status.process_gen.clone(),
                     guard,
@@ -1957,6 +2008,7 @@ impl HostBridge {
                         principal: principal.clone(),
                         control_gen: self.host.control_gen(&principal),
                         profile: p,
+                        workspace: ws,
                         expires_at: *expires_at,
                         permit,
                         local_route: None,
@@ -2010,7 +2062,13 @@ impl HostBridge {
                     route_revision: *route_revision,
                     profile_id: profile.id.clone(),
                     profile_revision: profile.revision,
-                    project: profile.project.clone(),
+                    // Its session's workspace's project, fixed at launch
+                    // (unknown: the session matches no route yet).
+                    project: self
+                        .projects
+                        .key_of(&task.target.session_id)
+                        .unwrap_or_default()
+                        .to_string(),
                     digest,
                     task: task.clone(),
                     status: WorkStatus {
@@ -2070,6 +2128,14 @@ impl HostBridge {
                 store.enqueue(&record).map_err(|_| "busy")?;
                 self.host.keep_principal(&record.principal);
                 self.keep_task_project(&record);
+                // A scoped sender's task stays in its scope by its project
+                // once its session is gone (`route_target_in_scope`).
+                if a.remote()
+                    .and_then(|a| a.scope.as_ref())
+                    .is_some_and(|scope| scope.projects.is_some())
+                {
+                    keep_project(&mut self.projects, &record.project);
+                }
                 Ok(ResultBody::Work {
                     work: record.status,
                 })
@@ -2402,7 +2468,13 @@ impl HostBridge {
                     route_revision: *route_revision,
                     profile_id: profile.id.clone(),
                     profile_revision: profile.revision,
-                    project: profile.project.clone(),
+                    // Its session's workspace's project (unknown: the
+                    // session matches no route yet).
+                    project: self
+                        .projects
+                        .key_of(&task.target.session_id)
+                        .unwrap_or_default()
+                        .to_string(),
                     digest: hw::digest(
                         &serde_json::to_vec(&(&digest, &r.recipient_id))
                             .map_err(|_| "invalid_request")?,
@@ -3279,6 +3351,11 @@ mod local_tests {
         use super::*;
         include!("host_routes_tests.rs");
     }
+    /// Launches into workspaces and routes by workspace, beside the rig.
+    mod workspace_tests {
+        use super::*;
+        include!("workspace_bridge_tests.rs");
+    }
     use crate::runtime::adopt::SpawnRequest;
     use crate::runtime::broker::{InProcess, Launcher};
     use crate::runtime::protocol::LaunchEnv;
@@ -3290,14 +3367,48 @@ mod local_tests {
         sessions: BTreeMap<SessionId, BrokerSession>,
         sid: SessionId,
         fake: PathBuf,
-        /// The rig's root: its profiles' `cwd` is `<root>/project`.
+        /// The rig's root, its one workspace root (canonical): its session
+        /// runs in `<root>/project`.
         root: PathBuf,
     }
 
+    /// The rig's `runtime.toml` header: version 2, hosting on, the rig's
+    /// root as its one workspace root.
+    fn rig_toml_head(root: &Path) -> String {
+        format!("version = 2\nenabled = true\n[workspaces]\nroots = [{root:?}]\n")
+    }
+
+    /// The worker request of a Claude session `session_id` (process
+    /// `process_gen`) in `cwd`, in the workspace `cwd` is under `config`'s
+    /// roots (recorded in `root`'s runtime state), as a local launch there
+    /// resolves it.
+    fn rig_request(
+        config: &Config,
+        root: &Path,
+        session_id: SessionId,
+        process_gen: String,
+        cwd: &Path,
+    ) -> SpawnRequest {
+        let workspace = crate::runtime::host_work::workspace_in(config, &root.join("runtime"), cwd);
+        SpawnRequest {
+            session_id,
+            process_gen,
+            provider: crate::session::Provider::Claude,
+            args: vec![],
+            cwd: cwd.into(),
+            rows: 24,
+            cols: 80,
+            no_repo_config: workspace.as_ref().is_some_and(|w| w.no_repo_config),
+            workspace: workspace
+                .as_ref()
+                .map(crate::runtime::adopt::SpawnWorkspace::of),
+        }
+    }
+
     impl LocalRig {
-        /// The rig's project directory (its profiles' `cwd`) as a
+        /// The rig's project directory (where its session runs) as a
         /// `host_launch` workspace: `{root, path}`, the rig's root and
-        /// `project` (the host ignores it until workspaces are built).
+        /// `project`.
         fn workspace(&self) -> atem_client::session::workspace::WorkspaceSpec {
             atem_client::session::workspace::WorkspaceSpec::Path(
                 atem_client::session::workspace::RootPath {
@@ -3307,7 +3418,20 @@ mod local_tests {
             )
         }
 
+        /// The worker request of a new Claude session in `cwd` (under the
+        /// rig's root: in the workspace a local launch there resolves to).
+        fn request_in(&self, cwd: &Path) -> SpawnRequest {
+            rig_request(
+                &self.bridge.work.config,
+                &self.root,
+                SessionId::new(),
+                uuid::Uuid::new_v4().to_string(),
+                cwd,
+            )
+        }
+
         async fn new(root: &Path) -> Self {
+            let root = &root.canonicalize().unwrap();
             let app = App::new();
             let mut bridge =
                 HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
@@ -3319,9 +3443,7 @@ mod local_tests {
             let fake = root.join("fake");
             std::fs::create_dir_all(&fake).unwrap();
             let config: Config = toml::from_str(&format!(
-                r#"
-version = 1
-enabled = true
+                r#"{head}
 [collab]
 send = true
 [[profiles]]
@@ -3329,35 +3451,33 @@ id = "p"
 revision = 1
 label = "p"
 provider = "claude"
-cwd = {cwd:?}
-project = "local:project"
 principals = ["member:owner"]
 [[routes]]
 id = "r"
 revision = 1
 profile_id = "p"
 principals = ["local"]
-"#
+"#,
+                head = rig_toml_head(root)
             ))
             .unwrap();
             config.validate().unwrap();
-            bridge.work.config = config;
-            bridge.work.store = Some(Store::open(&root.join("runtime")).unwrap());
             let launcher = Launcher::InProcess(InProcess {
                 state: root.join("runtime"),
                 socket_dir: root.join("ws"),
                 chat_root: root.join("chat"),
             });
             let sid = SessionId::new();
-            let request = SpawnRequest {
-                session_id: sid.clone(),
-                process_gen: uuid::Uuid::new_v4().to_string(),
-                provider: crate::session::Provider::Claude,
-                args: vec![],
-                cwd,
-                rows: 24,
-                cols: 80,
-            };
+            let request = rig_request(
+                &config,
+                root,
+                sid.clone(),
+                uuid::Uuid::new_v4().to_string(),
+                &cwd,
+            );
+            assert!(request.workspace.is_some(), "the rig's session's workspace");
+            bridge.work.config = config;
+            bridge.work.store = Some(Store::open(&root.join("runtime")).unwrap());
             let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/fixtures/approvals/fake-agent.py");
             let (handle, created) = launcher
@@ -3524,7 +3644,9 @@ principals = ["local"]
             .enable_all()
             .build()
             .unwrap();
-        tokio::task::LocalSet::new().block_on(&rt, body(dir.path()));
+        // Canonical (macOS's `/tmp` is a symlink): the rig's workspace root.
+        let root = dir.path().canonicalize().unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, body(&root));
     }
 
     fn stored_clock(rig: &LocalRig) -> Option<rusqlite::types::Value> {
@@ -4287,6 +4409,7 @@ principals = ["local"]
                     atem_id: "atem-host".into(),
                     origin,
                     launch: false,
+                    workspace: None,
                     context: vec![ContextSpec::Vault {
                         reference: VaultRef::parse("v-context:1@1").unwrap(),
                     }],
@@ -4370,6 +4493,7 @@ principals = ["local"]
                     atem_id: "atem-host".into(),
                     origin,
                     launch: false,
+                    workspace: None,
                     context: vec![ContextSpec::Vault {
                         reference: VaultRef::parse("v-context:1@1").unwrap(),
                     }],
@@ -4406,6 +4530,7 @@ principals = ["local"]
                     atem_id: "atem-host".into(),
                     origin: origin_of(&rig),
                     launch: false,
+                    workspace: None,
                     context: vec![ContextSpec::Vault {
                         reference: VaultRef::parse("v-context:1@1").unwrap(),
                     }],
@@ -4678,6 +4803,7 @@ principals = ["local"]
                 profile_id: "p".into(),
                 principals: vec!["member:dev-phone".into()],
                 labels: vec![],
+                paths: vec![],
                 launch: Default::default(),
                 results: false,
                 auto_report: Default::default(),
@@ -5122,6 +5248,7 @@ principals = ["local"]
             vault: vec![],
             launch: false,
             expires_ms: 60_000,
+            workspace: None,
         }
     }
 
@@ -5199,7 +5326,14 @@ principals = ["local"]
                 assert!(message.valid_local(), "{problem}");
                 let error = rig
                     .bridge
-                    .collab_accept("atem-host", &message, &origin, false, &rig.sessions, None)
+                    .collab_accept(
+                        "atem-host",
+                        &message,
+                        &origin,
+                        (false, None),
+                        &rig.sessions,
+                        None,
+                    )
                     .unwrap_err();
                 assert_eq!(error.to_string(), problem);
                 assert_eq!(rows(&rig, "counters"), 0, "{problem}");
@@ -5208,7 +5342,14 @@ principals = ["local"]
             // The same message without the problem is accepted, and counts once.
             message.context = vec![snapshot("fits")];
             rig.bridge
-                .collab_accept("atem-host", &message, &origin, false, &rig.sessions, None)
+                .collab_accept(
+                    "atem-host",
+                    &message,
+                    &origin,
+                    (false, None),
+                    &rig.sessions,
+                    None,
+                )
                 .unwrap();
             assert_eq!(counted(&rig, &format!("send:{}", message.workflow_id)), 1);
             assert_eq!(
@@ -5418,19 +5559,16 @@ principals = ["local"]
     }
 
     /// `runtime.toml` text of a launch route `q` (Claude, `tag:q`,
-    /// `launch = "on_message"`) whose directory runs no session.
+    /// `launch = "on_message"`) whose one workspace path, `cwd` (under the
+    /// rig's root, its only root), runs no session.
     fn launch_toml(cwd: &Path, route_revision: u64) -> String {
         format!(
-            r#"
-version = 1
-enabled = true
+            r#"{head}
 [[profiles]]
 id = "q"
 revision = 1
 label = "q"
 provider = "claude"
-cwd = {cwd:?}
-project = "local:launch-project"
 principals = ["member:owner"]
 [[routes]]
 id = "q"
@@ -5438,8 +5576,11 @@ revision = {route_revision}
 profile_id = "q"
 labels = ["tag:q"]
 principals = ["local"]
+paths = [{path:?}]
 launch = "on_message"
-"#
+"#,
+            head = rig_toml_head(cwd.parent().unwrap()),
+            path = cwd.file_name().unwrap().to_str().unwrap()
         )
     }
 
@@ -5486,7 +5627,14 @@ launch = "on_message"
     fn accept(rig: &mut LocalRig, message: &Message, launch: bool) {
         let origin = origin_of(rig);
         rig.bridge
-            .collab_accept("atem-host", message, &origin, launch, &rig.sessions, None)
+            .collab_accept(
+                "atem-host",
+                message,
+                &origin,
+                (launch, None),
+                &rig.sessions,
+                None,
+            )
             .unwrap();
     }
 
@@ -5550,15 +5698,13 @@ launch = "on_message"
             socket_dir: root.join("ws"),
             chat_root: root.join("chat"),
         });
-        let request = SpawnRequest {
-            session_id: SessionId::parse(&record.status.session_id).unwrap(),
-            process_gen: record.status.process_gen.clone(),
-            provider: crate::session::Provider::Claude,
-            args: vec![],
-            cwd: cwd.into(),
-            rows: 24,
-            cols: 80,
-        };
+        let request = rig_request(
+            &rig.bridge.work.config,
+            root,
+            SessionId::parse(&record.status.session_id).unwrap(),
+            record.status.process_gen.clone(),
+            cwd,
+        );
         let fake = root.join("fake-q");
         std::fs::create_dir_all(&fake).unwrap();
         let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -5659,6 +5805,7 @@ launch = "on_message"
                         atem_id: "atem-host".into(),
                         origin: origin_of(&rig),
                         launch,
+                        workspace: None,
                         context: vec![ContextSpec::Vault {
                             reference: VaultRef::parse("v-context:1@1").unwrap(),
                         }],
@@ -5715,15 +5862,7 @@ launch = "on_message"
                 socket_dir: root.join("ws"),
                 chat_root: root.join("chat"),
             });
-            let request = SpawnRequest {
-                session_id: SessionId::new(),
-                process_gen: uuid::Uuid::new_v4().to_string(),
-                provider: crate::session::Provider::Claude,
-                args: vec![],
-                cwd: root.join("project"),
-                rows: 24,
-                cols: 80,
-            };
+            let request = rig.request_in(&root.join("project"));
             let fake = root.join("fake-added");
             std::fs::create_dir_all(&fake).unwrap();
             let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -6459,6 +6598,7 @@ launch = "on_message"
                             process_gen: uuid::Uuid::new_v4().to_string(),
                             state: LaunchState::Failed,
                         },
+                        workspace: None,
                     };
                     tx.execute(
                         "INSERT INTO launches(id,record) VALUES(?1,?2)",
@@ -6475,7 +6615,14 @@ launch = "on_message"
             let origin = origin_of(&rig);
             let refused = rig
                 .bridge
-                .collab_accept("atem-host", &message, &origin, true, &rig.sessions, None)
+                .collab_accept(
+                    "atem-host",
+                    &message,
+                    &origin,
+                    (true, None),
+                    &rig.sessions,
+                    None,
+                )
                 .unwrap_err();
             assert!(
                 refused
@@ -7026,25 +7173,21 @@ launch = "on_message"
                 },
                 &mut cx
             ));
-            let cwd = dir.path().join("project");
             let config: Config = toml::from_str(&format!(
-                r#"
-version = 1
-enabled = true
+                r#"{head}
 [[profiles]]
 id = "p"
 revision = 1
 label = "p"
 provider = "claude"
-cwd = {cwd:?}
-project = "local:project"
 principals = ["browser:b"]
 [[routes]]
 id = "r"
 revision = 1
 profile_id = "p"
 principals = ["browser:b"]
-"#
+"#,
+                head = rig_toml_head(dir.path())
             ))
             .unwrap();
             bridge.work.config = config;

@@ -576,7 +576,9 @@ impl HostBridge {
                     .or_else(|| self.work.refused.get(&id).cloned())
                 {
                     Some(why) => crate::runtime::delegated::admit::launch_not_started(&why),
-                    None => "approved route launch failed; check its cwd and environment".into(),
+                    None => {
+                        "approved route launch failed; check its workspace and environment".into()
+                    }
                 },
             ),
             LaunchState::OutcomeUnknown => {
@@ -586,22 +588,25 @@ impl HostBridge {
     }
 
     /// Condition 6 (design I.4.3): the session is live, with chat, `ready`,
-    /// no draft, no lease held, no approval open, and is the one the task's
-    /// profile launched (its process, directory, provider and launch
-    /// project). What it waits for, if it waits (host-work v1's texts).
+    /// no draft, no lease held, no approval open, and is one the task's
+    /// route reaches (its process, its profile's provider, a workspace the
+    /// route covers, and the launch project the task was admitted with).
+    /// What it waits for, if it waits (host-work v1's texts).
     fn delegated_session_blocker(&self, r: &WorkRecord, cx: &Cx) -> Option<&'static str> {
         let sid = r.task.target.session_id.as_str();
         let Some(s) = SessionId::parse(sid).and_then(|id| cx.sessions.get(&id)) else {
             return Some("target session unavailable");
         };
         // Not `session_matches`: this check compares the project the task
-        // was admitted with (`r.project`), not the profile's, and a profile
-        // `runtime.toml` no longer holds leaves the session unavailable here
-        // (the start check's condition 4 refuses a changed route or profile
-        // on its own, before this).
+        // was admitted with (`r.project`), and a route or profile
+        // `runtime.toml` no longer holds leaves the session unavailable
+        // here (the start check's condition 4 refuses a changed route or
+        // profile on its own, before this).
         let profile = self.work.config.profile(&r.profile_id);
+        let route = self.work.config.route(&r.route_id);
         if s.process_gen != r.task.target.process_gen
-            || profile.is_none_or(|p| s.cwd != p.cwd || s.provider != p.provider)
+            || profile.is_none_or(|p| s.provider != p.provider)
+            || route.is_none_or(|route| !self.session_in_route(s, route))
             || self.projects.key_of(sid) != Some(r.project.as_str())
         {
             return Some("target session unavailable");

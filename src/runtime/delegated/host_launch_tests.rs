@@ -9,17 +9,15 @@
 // `ad_*`); every name here starts with `hl_`.
 
 /// The rig as a receiving host with a launch route: `sp_host`, and profile
-/// `pl` (a directory no agent runs in), route `rl` launching it on message
-/// for `project:pl`, a project listing this host and B with `launch` and a
-/// task's ops.
+/// `pl`, route `rl` launching it on message for `project:pl` in its one
+/// workspace path `launched` (a directory no agent runs in), a project
+/// listing this host and B with `launch` and a task's ops.
 fn hl_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
     let mut host = sp_host(rig, root, os);
     let cwd = root.join("launched");
     std::fs::create_dir_all(&cwd).unwrap();
     let mut profile = rig.bridge.work.config.profile("p").unwrap().clone();
     profile.id = "pl".into();
-    profile.cwd = cwd;
-    profile.project = "local:launched".into();
     rig.bridge.work.config.profiles.push(profile);
     rig.bridge
         .work
@@ -31,6 +29,7 @@ fn hl_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
             profile_id: "pl".into(),
             principals: vec!["project:pl".into()],
             labels: vec![],
+            paths: vec!["launched".into()],
             launch: crate::runtime::host_work::RouteLaunch::OnMessage,
             results: false,
             auto_report: Default::default(),
@@ -207,7 +206,7 @@ fn a_task_whose_launch_failed_fails() {
         for (state, detail) in [
             (
                 LaunchState::Failed,
-                "approved route launch failed; check its cwd and environment",
+                "approved route launch failed; check its workspace and environment",
             ),
             (
                 LaunchState::OutcomeUnknown,
@@ -445,10 +444,16 @@ fn hl_configure(rig: &LocalRig, root: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let p = rig.bridge.work.config.profile("pl").unwrap();
     let mut text = format!(
-        "version = 1\nenabled = true\n[[profiles]]\nid = {:?}\nrevision = {}\nlabel = {:?}\n\
-         provider = {:?}\ncwd = {:?}\nproject = {:?}\nargs = {:?}\nprincipals = {:?}\n\
-         env_names = {:?}\n",
-        p.id, p.revision, p.label, p.provider, p.cwd, p.project, p.args, p.principals, p.env_names
+        "{}[[profiles]]\nid = {:?}\nrevision = {}\nlabel = {:?}\nprovider = {:?}\n\
+         args = {:?}\nprincipals = {:?}\nenv_names = {:?}\n",
+        rig_toml_head(root),
+        p.id,
+        p.revision,
+        p.label,
+        p.provider,
+        p.args,
+        p.principals,
+        p.env_names
     );
     if let Some(env) = &p.env_file {
         text += &format!("env_file = {env:?}\n");

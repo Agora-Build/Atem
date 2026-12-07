@@ -91,6 +91,7 @@ fn route(id: &str, revision: u64, profile_id: &str, principals: &[&str]) -> Rout
         profile_id: profile_id.into(),
         principals: principals.iter().map(|p| p.to_string()).collect(),
         labels: vec![],
+        paths: vec![],
         launch: Default::default(),
         results: false,
         auto_report: Default::default(),
@@ -154,16 +155,16 @@ fn listed(routes: &[hw::RouteInfo]) -> Vec<(&str, Vec<&str>)> {
         .collect()
 }
 
-/// The rig's profile `p` (its session's directory, provider and project),
-/// a profile `q` no live session matches, and four routes: `r` for `local`
-/// only, `rm` for the phone, `rq` (of `q`) for the phone, `svc-in`,
+/// The rig's profile `p` (its session's provider), a profile `q`, and four
+/// routes: `r` for `local` only, `rm` for the phone, `rq` (of `q`, only
+/// under `elsewhere`, where no session runs) for the phone, `svc-in`,
 /// `svc-notify` and the browser, and `rs` (of `p`, revision 3) for every
 /// service, the browser and the viewer. Each caller gets exactly the
 /// routes `work_enqueue` would take from it: its consent (the route names
 /// it, and it holds `notify` and `prompt`), with the live sessions that
-/// match the route's profile in its scope; a route its scope doesn't cover
-/// (a `sessions` scope) only with such a session. Never a route's
-/// principals; a read that stores nothing.
+/// match the route (its profile's provider in a workspace it covers) in its
+/// scope; a route its scope doesn't cover (a `sessions` scope) only with
+/// such a session. Never a route's principals; a read that stores nothing.
 #[test]
 fn host_routes_lists_the_routes_a_callers_work_enqueue_could_name() {
     local_test(async |root| {
@@ -171,13 +172,9 @@ fn host_routes_lists_the_routes_a_callers_work_enqueue_could_name() {
         let c = callers(&rig);
         let sid = rig.sid.to_string();
         let pg = rig.sessions[&rig.sid].process_gen.clone();
-        let elsewhere = root.join("elsewhere");
-        std::fs::create_dir_all(&elsewhere).unwrap();
         let mut q = rig.bridge.work.config.profiles[0].clone();
         q.id = "q".into();
         q.label = "Elsewhere Claude".into();
-        q.cwd = elsewhere;
-        q.project = "local:elsewhere".into();
         rig.bridge.work.config.profiles.push(q);
         let (svc, browser) = ("service:svc-in", format!("browser:{GRANT}"));
         rig.bridge.work.config.routes.extend([
@@ -194,17 +191,20 @@ fn host_routes_lists_the_routes_a_callers_work_enqueue_could_name() {
                 ],
             ),
             route("rm", 1, "p", &["member:dev-phone"]),
-            route(
-                "rq",
-                1,
-                "q",
-                &[
-                    "member:dev-phone",
-                    svc,
-                    "service:svc-notify",
-                    browser.as_str(),
-                ],
-            ),
+            Route {
+                paths: vec!["elsewhere".into()],
+                ..route(
+                    "rq",
+                    1,
+                    "q",
+                    &[
+                        "member:dev-phone",
+                        svc,
+                        "service:svc-notify",
+                        browser.as_str(),
+                    ],
+                )
+            },
         ]);
         rig.bridge.work.config.validate().unwrap();
 
@@ -303,16 +303,12 @@ fn host_routes_lists_the_paired_astations_default_route() {
         std::fs::write(
             &path,
             format!(
-                r#"
-version = 1
-enabled = true
+                r#"{head}
 [[profiles]]
 id = "p"
 revision = 1
 label = "Paired default"
 provider = "claude"
-cwd = {cwd:?}
-project = "local:project"
 [[routes]]
 id = "default"
 revision = 2
@@ -323,7 +319,7 @@ revision = 1
 profile_id = "p"
 principals = ["member:dev-other"]
 "#,
-                cwd = root.join("project")
+                head = rig_toml_head(root)
             ),
         )
         .unwrap();
@@ -409,15 +405,14 @@ fn enqueue(
 }
 
 /// Services scoped to `projects` (R9.6), on the pinned list, with the
-/// launch projects hashed by a test cred agent: both scope checks
-/// `work_enqueue` makes (the session's own launch project, and the route
-/// profile's project). One covering the rig's project (`svc-proj`) gets the
-/// rig's route with the session; one covering only the other profile's
-/// project (`svc-elsewhere`) gets that route with no session, and the
-/// rig's session named is `forbidden`; one covering neither
-/// (`svc-neither`) gets nothing, and the session named is `forbidden`.
-/// Each listed (route, session) is one its `work_enqueue` takes, and each
-/// pair not listed one it refuses.
+/// rig's session's launch project hashed by a test cred agent: the scope
+/// check `work_enqueue` makes is the session's own launch project (its
+/// workspace's; a profile names none, so a `projects` scope hides no
+/// route). One covering the rig's project (`svc-proj`) gets the rig's route
+/// with the session; one covering another project (`svc-elsewhere`) or none
+/// of them (`svc-neither`) gets the routes with no session, and the rig's
+/// session named is `forbidden`. Each listed (route, session) is one its
+/// `work_enqueue` takes, and each pair not listed one it refuses.
 #[test]
 fn host_routes_follows_a_projects_scope() {
     use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, TableAgent};
@@ -433,17 +428,9 @@ fn host_routes_follows_a_projects_scope() {
         let mut rig = LocalRig::new(root).await;
         let sid = rig.sid.to_string();
         let pg = rig.sessions[&rig.sid].process_gen.clone();
-        let elsewhere = root.join("elsewhere");
-        std::fs::create_dir_all(&elsewhere).unwrap();
         let mut q = rig.bridge.work.config.profiles[0].clone();
         q.id = "q".into();
         q.label = "Elsewhere Claude".into();
-        q.cwd = elsewhere;
-        q.project = "local:elsewhere".into();
-        let (p_key, q_key) = (
-            rig.bridge.work.config.profiles[0].scope_key(),
-            q.scope_key(),
-        );
         rig.bridge.work.config.profiles.push(q);
 
         // The list: three services scoped to one project each, pinned.
@@ -504,11 +491,13 @@ fn host_routes_follows_a_projects_scope() {
             "service:svc-elsewhere",
             "service:svc-neither",
         ];
-        rig.bridge
-            .work
-            .config
-            .routes
-            .extend([route("rs", 1, "p", &all), route("rq", 1, "q", &all)]);
+        rig.bridge.work.config.routes.extend([
+            route("rs", 1, "p", &all),
+            Route {
+                paths: vec!["elsewhere".into()],
+                ..route("rq", 1, "q", &all)
+            },
+        ]);
         rig.bridge.work.config.validate().unwrap();
 
         // The launch projects hashed under the services' kid.
@@ -521,37 +510,29 @@ fn host_routes_follows_a_projects_scope() {
             agent: agent.clone(),
             astation_id: "astation-test".into(),
         }));
-        for (key, project) in [
-            (sid.as_str(), "local:project"),
-            (p_key.as_str(), "local:project"),
-            (q_key.as_str(), "local:elsewhere"),
-        ] {
-            rig.bridge.projects.session(key, Some(project.into()));
-        }
-        rig.until(|r| {
-            r.bridge.projects.matches(&sid, PROJECT) == Some(true)
-                && r.bridge.projects.matches(&p_key, PROJECT) == Some(true)
-                && r.bridge.projects.matches(&q_key, ELSEWHERE) == Some(true)
-        })
-        .await;
+        rig.bridge
+            .projects
+            .session(sid.as_str(), Some("local:project".into()));
+        rig.until(|r| r.bridge.projects.matches(&sid, PROJECT) == Some(true))
+            .await;
 
         let named = Some((sid.as_str(), pg.as_str()));
         let forbidden = Err("forbidden".into());
         assert_eq!(
             listed(&host_routes(&mut rig, &proj, None).unwrap()),
-            [("rs", vec![sid.as_str()])]
+            [("rq", vec![]), ("rs", vec![sid.as_str()])]
         );
         assert_eq!(
             listed(&host_routes(&mut rig, &proj, named).unwrap()),
             [("rs", vec![sid.as_str()])]
         );
-        assert_eq!(
-            listed(&host_routes(&mut rig, &elsewhere, None).unwrap()),
-            [("rq", vec![])]
-        );
-        assert_eq!(host_routes(&mut rig, &elsewhere, named), forbidden);
-        assert_eq!(host_routes(&mut rig, &neither, None), Ok(vec![]));
-        assert_eq!(host_routes(&mut rig, &neither, named), forbidden);
+        for other in [&elsewhere, &neither] {
+            assert_eq!(
+                listed(&host_routes(&mut rig, other, None).unwrap()),
+                [("rq", vec![]), ("rs", vec![])]
+            );
+            assert_eq!(host_routes(&mut rig, other, named), forbidden);
+        }
 
         // What `work_enqueue` takes from each: exactly the pairs listed.
         let queued = |reply: Result<ResultBody, HostWorkError>| matches!(reply, Ok(ResultBody::Work { work }) if work.state == WorkState::Queued);
