@@ -1599,6 +1599,8 @@ impl Store {
             CREATE INDEX IF NOT EXISTS intents_pending ON intents(task_id)
                 WHERE done_ms IS NULL;")?;
         db.execute_batch(crate::runtime::delegated::alerts::SCHEMA)?;
+        // Every store: workspaces aren't behind a feature.
+        super::workspaces::prepare(&db)?;
         track_kept_replies(&db)?;
         track_open_records(&db)?;
         track_waits(&db)?;
