@@ -371,6 +371,16 @@ terminal session with an app-server conversation.
    first Astation (genesis, e.g. the Mac) starts as the **only** manager;
    further devices become managers only when the user marks them (confirmed by
    the user, 2026-10-16).
+   **Owner decision 2026-12-07: a native app on any platform can be a manager,
+   exactly as the Mac.** An Astation app on iOS or Android can be the first
+   Astation (genesis), the home Astation that holds the storage-key escrow and
+   approves `atem cred unlock`, and a manager that pairs and verifies hosts
+   (`atem pair`, `atem pair verify`, with its own biometric confirmation),
+   signs device-list entries and makes Station binding proofs. A phone-only
+   account can do everything a Mac-managed one can. Atem's protocol has no Mac
+   dependency: pairing and verification also run over the relay. Only the
+   Mac's local `:8080` link is desktop-specific, and a phone reaches hosts
+   through the relay. Building this in the mobile apps is Astation's.
 2. **Freshness (replaced 2026-10-19):** the 6 h heartbeat, head attestations
    and the 24 h window are dropped. The log suffix travels with every
    connection; a conflict signed by a current manager freezes remote access

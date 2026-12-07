@@ -307,6 +307,16 @@
   .chip.decided { color: var(--owner); border-color: var(--owner); background: var(--owner-dim); }
   .chip.proposed { color: var(--proposed); border-color: var(--proposed); border-style: dashed; background: var(--proposed-dim); }
   .chip.agreed { color: var(--station); border-color: var(--station); background: var(--station-dim); }
+  /* Status chips: what Atem built and released, what is Astation's, what is still planned */
+  .chip.built { color: var(--owner); border-color: var(--owner); background: var(--owner-dim); }
+  .chip.built::before { content: '✓'; font-size: 10px; }
+  .chip.astation { color: var(--station); border-color: var(--station); background: var(--station-dim); }
+  .chip.planned { color: var(--proposed); border-color: var(--proposed); border-style: dashed; background: var(--proposed-dim); }
+  .chip.debug { color: var(--text-dim); border-color: var(--border-bright); background: var(--surface2); }
+  .chip.reading { color: var(--proposed); border-color: var(--proposed); background: var(--surface); }
+  .chip-row { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 10px; align-items: baseline; margin: 6px 0; }
+  .chip-row .chip { justify-self: start; }
+  .chip-row .what { font-size: 13px; line-height: 1.45; color: var(--text-dim); }
 
   /* ============ THEME SWITCH ============ */
   .theme-switch {
@@ -517,6 +527,19 @@
   .data-table tbody tr:last-child td { border-bottom: none; }
   .data-table td:first-child { white-space: nowrap; font-weight: 600; }
   .data-table td code { white-space: normal; }
+  .data-table td .chip { margin: 1px 0; }
+  .data-table.wrap-first td:first-child { white-space: normal; min-width: 150px; }
+  .table-caption {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface2);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 1.2px;
+    text-transform: uppercase;
+    color: var(--text-dim);
+  }
+  .table-caption b { color: var(--text); font-weight: 600; }
   .prot { display: block; padding-left: 26px; position: relative; }
   .prot .ln { position: absolute; left: 0; top: 0.72em; width: 18px; }
 
@@ -577,10 +600,12 @@
     <a href="#top"><span class="n">00</span>Read me first</a>
     <a href="#s1"><span class="n">01</span>Who talks to whom</a>
     <a href="#s2"><span class="n">02</span>Authority layers</a>
-    <a href="#s3"><span class="n">03</span>An integration's task</a>
-    <a href="#s4"><span class="n">04</span>Host-to-host message</a>
-    <a href="#s5"><span class="n">05</span>Host-sender states</a>
-    <a href="#s6"><span class="n">06</span>Disabled account</a>
+    <a href="#s3"><span class="n">03</span>Three host modes</a>
+    <a href="#s4"><span class="n">04</span>A delegated task</a>
+    <a href="#s5"><span class="n">05</span>Host-to-host message</a>
+    <a href="#s6"><span class="n">06</span>Revoke and Readmit</a>
+    <a href="#s7"><span class="n">07</span>Disabled account</a>
+    <a href="#s8"><span class="n">08</span>Status at a glance</a>
     <div class="theme-switch" role="group" aria-label="Theme">
       <button type="button" data-theme-choice="auto" aria-pressed="true">Auto</button>
       <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
@@ -592,37 +617,61 @@
 
     <!-- ================= HEADER ================= -->
     <header id="top" class="sec-head" style="display:block; margin-bottom:0">
-      <div class="eyebrow animate" style="--i:0">Atem · design companion · 2026-11-07</div>
+      <div class="eyebrow animate" style="--i:0">Atem · design companion · as built, 2026-12-07</div>
       <h1 class="animate" style="--i:1">Delegated host work and host senders: <em>how data, commands and authority flow</em></h1>
       <p class="subtitle animate" style="--i:2">
-        Six diagrams of the paths between Auth, the Portal and its admin site, Astation (the native app and its Station
-        server) and Atem hosts. Read them next to <code>delegated-host-work-and-host-senders.md</code>
-        (revision 5), whose Appendix A holds the owner's decisions of 2026-11-07 word for word.
+        The paths between Astation (its native apps and its Station server), Agora.Build (Auth, the Portal, the
+        admin site) and Atem hosts, as Atem has built and released them: delegated host work (Part I of the
+        design) and host-to-host messages between Atem hosts, the host senders (Part II). Read it next to
+        <a href="delegated-host-work.md">delegated-host-work.md</a> (the agreed design),
+        <a href="protocol/atem-host-work-v1.md">atem-host-work-v1.md</a> §11 (the wire) and
+        <a href="agent-hosting.md">agent-hosting.md</a> §2 (the opt-in). Where this page and they differ, they win.
       </p>
     </header>
 
     <div class="hero-grid">
       <div class="ve-card ve-card--hero pop" style="--i:3">
-        <div class="card-label">What this page follows from the owner's decisions</div>
+        <div class="card-label">How to read this page</div>
         <ul class="bullets">
-          <li><strong>Host senders: Revoke + Readmit only.</strong> <span class="dim">No hold or release and no <code>principal_seq</code> for <code>host:</code> senders. Integration Pause / Resume stays as it is.</span></li>
-          <li><strong>Re-verification never restores sending.</strong> <span class="dim">A revoke survives every key change of the same <code>host_id</code>; only an explicit Readmit lifts it.</span></li>
-          <li><strong>Two authorities.</strong> <span class="dim">R9 authorization belongs to native managers. Agora.Build decides only whether it keeps serving its own relay and mailbox, and that is never an R9 revocation.</span></li>
-          <li><strong>Disabled account, option B.</strong> <span class="dim">The built-in Station refuses relay and mailbox service to that account's hosts. Proposed: Auth/Portal and Astation define it jointly.</span></li>
-          <li><strong>Deferred device-list entries, option A.</strong> <span class="dim">During an account recovery every unstarted delegated remote task waits; running and local work go on.</span></li>
+          <li><strong>Top to bottom.</strong> <span class="dim">01 and 02 set the scene: who talks to whom, and which
+            lock decides what. 03 says how a host turns the feature on and off. 04 is the task lifecycle everything
+            else builds on; 05 is a host-to-host message end to end; 06 and 07 are the stops. 08 is the status table.
+            To see one message travel, jump to 05.</span></li>
+          <li><strong>Every section</strong> <span class="dim">has a short lede, one or more diagrams and notes.
+            Diagrams zoom: + and − buttons, ↺ to fit, 1:1 for actual size, the last button for full screen; or
+            ⌘/Ctrl + scroll, and drag to pan.</span></li>
+          <li><strong>Words used here.</strong> <span class="dim"><em>Delegated</em>: a task Atem owns once it
+            accepted it, run while its sender is offline. <em>Host sender</em>: another Atem host of the same account
+            sending work as <code>host:&lt;host_id&gt;</code>. <em>The gate</em>: the revocation gate a host must pass
+            before it starts remote work. <em>D</em>: the delegated clock deadlines are read on.</span></li>
+          <li><strong>Chips</strong> <span class="dim">say the status of each part (legend below). Nothing on this
+            page is a new decision: it draws what the sources say.</span></li>
         </ul>
       </div>
       <div class="ve-card pop" style="--i:4">
-        <div class="card-label agora">Status</div>
-        <p style="font-size:14px">Nothing here is built. The core model is approved in principle, and the choices marked
-          <span class="chip decided">decided</span> are the owner's. Everything still needs review and agreement from
-          Atem, Astation and Auth/Portal before it is implemented, merged or deployed.</p>
-        <p style="font-size:14px; margin-top:8px">Marked <span class="chip proposed">proposed</span>: designs the
-          decisions asked for but nobody has agreed yet, such as the exact R9 form of Revoke and Readmit, and the
-          disabled-account binding. Every owner choice is now decided (choice 19 was withdrawn).</p>
-        <p style="font-size:14px; margin-top:8px">Update, 2026-11-12: step 3's contracts (PRs #145 to #150) are merged
-          and dormant, agreed with Astation and Auth/Portal. Two figures carry their amendments: the Station's
-          refusals in figure 3b and the same-Station note in figure 1.</p>
+        <div class="card-label agora">Where it stands, 2026-12-07</div>
+        <ul class="bullets">
+          <li><strong>v0.11.0</strong> (2026-12-06, the latest release) <span class="chip built">Built</span>
+            <span class="dim">made host senders a release opt-in: <code>[host_senders] enabled = true</code> in the
+            private <code>runtime.toml</code>, on both hosts, turns on <code>host.senders</code> and
+            <code>host.delegated</code>. <code>host.alerts</code> stays debug-only. The opt-out is narrowed to the
+            control-feed enforcement security needs (03).</span></li>
+          <li><strong>v0.10.0</strong> (2026-12-05) <span class="dim">brought the host encryption key into the
+            verification ceremony (with Astation #310) and the <code>host_features</code> announcement. Step 4 and
+            Part II had shipped since v0.8.6 behind a debug-only hook, compiled out of release builds.</span></li>
+          <li><strong>v0.12.0</strong> <span class="chip planned">Pending</span> <span class="dim">adds
+            <code>host_routes</code> (feature <code>host.routes</code>), route discovery for a task composer. It is on
+            main; the release isn't out.</span></li>
+          <li><strong>Physical runs passed</strong> on Astation's station-dev (2026-12-05): <span class="dim">Truck
+            (macOS) → Genie (Linux) → Truck, online
+            (<a href="https://github.com/Agora-Build/Atem/issues/120#issuecomment-7433924199">#120 7433924199</a>) and
+            with each host offline in turn
+            (<a href="https://github.com/Agora-Build/Atem/issues/120#issuecomment-7435480846">#120 7435480846</a>),
+            on debug builds with the hook: the code the opt-in turns on.</span></li>
+          <li><strong>Production</strong> <span class="chip astation">Astation's</span> <span class="dim">availability
+            follows Astation's rollout: its Station's mailbox runs on station-dev, and the signing gate for the new
+            device-list actions is open there only for an enumerated test account.</span></li>
+        </ul>
       </div>
     </div>
 
@@ -630,27 +679,35 @@
       <div class="card-label">Legend (all diagrams)</div>
       <div class="legend-grid">
         <div class="legend-group">
+          <h4>Status</h4>
+          <div class="chip-row"><span class="chip built">Built</span><span class="what">in Atem's main and released
+            (v0.11.0), unless it says pending</span></div>
+          <div class="chip-row"><span class="chip astation">Astation's</span><span class="what">the Station's or the
+            native apps' part: Astation builds and runs it</span></div>
+          <div class="chip-row"><span class="chip planned">Planned</span><span class="what">agreed or proposed, not
+            built</span></div>
+          <div class="chip-row"><span class="chip debug">Debug only</span><span class="what">built, compiled out of
+            release builds</span></div>
+          <div class="chip-row"><span class="chip reading">Awaiting agreement</span><span class="what">built as Atem
+            reads an agreed rule, Astation's confirmation pending</span></div>
+        </div>
+        <div class="legend-group">
           <h4>Who it belongs to</h4>
           <div class="lg"><span class="sw owner"></span><span>Owner devices, R9 native authority</span></div>
           <div class="lg"><span class="sw agora"></span><span>Agora.Build: Auth, Portal, admin site</span></div>
-          <div class="lg"><span class="sw station"></span><span>Station: relay, control feed, mailbox</span></div>
-          <div class="lg"><span class="sw integ"></span><span>Integrations (Station holds their R9 key)</span></div>
-          <div class="lg"><span class="sw host"></span><span>Atem hosts: runtime, queue, agents</span></div>
+          <div class="lg"><span class="sw station"></span><span>Station: relay, control feed, mailbox (Astation's)</span></div>
+          <div class="lg"><span class="sw integ"></span><span>Integrations (the Station holds their R9 key)</span></div>
+          <div class="lg"><span class="sw host"></span><span>Atem hosts: runtime, workers, agents (Atem's)</span></div>
+          <div class="lg"><span class="sw proposed"></span><span>Dashed border: <strong>planned</strong>, not built</span></div>
         </div>
         <div class="legend-group">
-          <h4>How an edge is protected (fig. 1)</h4>
-          <div class="lg"><span class="ln agora"></span><span>Auth: OAuth sign-in, tokens, client credentials (TLS)</span></div>
+          <h4>How an edge is protected</h4>
+          <div class="lg"><span class="ln agora"></span><span>Auth: OAuth sign-in, tokens (TLS)</span></div>
           <div class="lg"><span class="ln ch"></span><span>r9 <code>atem-ch1</code> end-to-end channel</span></div>
           <div class="lg"><span class="ln signed"></span><span>Signed device-list entries, signed control records</span></div>
-          <div class="lg"><span class="ln sealed"></span><span>Sealed + origin-signed envelopes</span></div>
+          <div class="lg"><span class="ln sealed"></span><span>Sealed + origin-signed host objects</span></div>
           <div class="lg"><span class="ln local"></span><span>Same-user local socket</span></div>
-        </div>
-        <div class="legend-group">
-          <h4>Agreement</h4>
-          <div class="lg"><span class="sw owner"></span><span>Solid border: in the design, owner-decided or already agreed</span></div>
-          <div class="lg"><span class="sw proposed"></span><span>Dashed border: <strong>proposed</strong>, not yet agreed</span></div>
-          <div class="lg"><span class="ln dashed"></span><span>Dotted edge: a side relation; in fig. 6, a proposed flow</span></div>
-          <div class="lg"><span class="sw band"></span><span>Tinted band in a sequence: a <strong>proposed</strong> step</span></div>
+          <div class="lg"><span class="ln dashed"></span><span>Dotted: a side relation, or a planned flow</span></div>
           <div class="lg"><span class="x">×</span><span>Never happens, or is refused</span></div>
         </div>
       </div>
@@ -661,12 +718,18 @@
       <div id="s1" class="sec-head" style="--c: var(--station)">
         <span class="sec-num">01</span>
         <h2 id="h-s1">Who talks to whom</h2>
-        <p class="lede">Every remote path goes through a Station, but the Station only routes, stores and relays. What
-          gives a message authority is a key the receiving host already pins, not the path it took.</p>
+        <p class="lede">Every remote path goes through a Station, which routes, stores and relays but can't read a
+          channel or a host's mail. What gives a message authority is a key the receiving host already pins in its
+          signed device list, never the path it took. Hosts never talk to each other directly.</p>
+        <p class="lede">Every Astation app, whether on a Mac, an iPhone or an Android phone, is a native member, and
+          any of them can be a manager. A manager can pair a host, sign device-list entries, be the home Astation
+          that unlocks a host's keys, and bind the account to a Station, the same way on every platform (owner,
+          2026-12-07). Only the Mac's local <code>:8080</code> link is specific to the desktop; a phone reaches hosts
+          through the relay.</p>
       </div>
 
       <figure class="fig">
-        <div class="fig-tab"><span><b>Fig. 1</b> · topology</span><span class="hint">+ / − zoom · ⌘/Ctrl + scroll · drag to pan · last button: full screen</span></div>
+        <div class="fig-tab"><span><b>Fig. 1</b> · actors and links</span><span class="hint">+ / − zoom · ⌘/Ctrl + scroll · drag to pan · last button: full screen</span></div>
         <div class="mermaid-wrap">
           <div class="zoom-controls"></div>
           <div class="mermaid-viewport">
@@ -676,62 +739,67 @@ config:
   layout: elk
 ---
 flowchart TB
-  subgraph OWN["Owner devices · R9 native members"]
-    MAC["<b>Astation app</b> · Mac<br/>native manager<br/>holds a device key"]
-    PHONE["<b>Phone app</b><br/>native member"]
+  subgraph OWN["Astation natives · R9 native members"]
+    MAC["<b>Astation app</b> · Mac<br/>native member or manager<br/>a manager signs device-list entries"]
+    PHONE["<b>Astation app</b> · iOS, Android<br/>native member or manager<br/>a manager exactly as the Mac"]
   end
-  APP["<b>Integration app</b><br/>an Agora.Build integration"]
+  BRW["<b>Browser</b><br/>a native's grant, at most 1 h<br/>never delegated: host work v1"]
+  APP["<b>Integration app</b><br/>a bot or CI, not an Atem host"]
   subgraph AB["Agora.Build"]
     AUTH["<b>Auth</b><br/>tokens · change feed"]
-    PORTAL["<b>Portal</b><br/>integrations: create · approve<br/>pause/resume · revoke + interruptRunning"]
-    ADMIN["<b>Admin site</b><br/>pause · revoke · interrupt<br/>account disable / enable<br/>Release R9 binding"]
+    PORTAL["<b>Portal</b><br/>integrations: approve<br/>pause, resume, revoke"]
+    ADMIN["<b>Admin site</b><br/>pause · revoke · interrupt<br/>account disable, enable"]
   end
-  subgraph ST["Station · built-in, dev or custom"]
-    INTEG["<b>Integrations</b><br/>hosted API · adapters<br/>R9 service keys kept here"]
-    RELAY["<b>Relay</b><br/>routes r9 channels<br/>it can't read"]
-    FEED["<b>Control feed</b><br/>records signed with a service key<br/>or by a native manager"]
-    DL["<b>Device-list copy</b>"]
-    MBOX["<b>Mailbox</b><br/>sealed envelopes · ≤ 24 h<br/>both hosts on this Station"]
+  subgraph ST["Station · Astation's · built-in, dev or custom"]
+    INTEG["<b>Integrations</b><br/>hosted API · adapters<br/>holds their R9 service keys"]
+    RELAY["<b>Relay</b><br/>routes atem-ch1 it can't read<br/>verifies host route proofs"]
+    FEED["<b>Control feed</b><br/>integration stops, signed<br/>with their own service keys"]
+    DL["<b>Device-list copy</b><br/>heads · membership_fetch"]
+    MBOX["<b>Mailboxes</b><br/>one per receiving host<br/>sealed objects, at most 24 h<br/>live on station-dev"]
   end
-  subgraph HOSTS["Atem hosts · one outbound relay link each"]
+  subgraph HOSTS["Atem hosts · one outbound link each, no open port"]
     subgraph HA["Host A"]
-      RTA["<b>atem runtime</b><br/>gate · queue · outbox"]
-      AGA["agent sessions"]
+      RTA["<b>atem runtime</b><br/>host-work store · gate<br/>outbox · mailbox client"]
+      AGA["<b>atem workers</b><br/>agent sessions"]
     end
     subgraph HB["Host B"]
-      RTB["<b>atem runtime</b><br/>gate · queue · outbox"]
-      AGB["agent sessions"]
+      RTB["<b>atem runtime</b><br/>host-work store · gate<br/>outbox · mailbox client"]
+      AGB["<b>atem workers</b><br/>agent sessions"]
     end
   end
 
-  MAC -->|"login · OAuth code + PKCE<br/>loopback or device grant"| AUTH
-  MAC -->|"mirror a native revoke<br/>same token and scope"| PORTAL
-  PORTAL <-->|"management API<br/>change feed · unsigned nudge"| AUTH
-  PORTAL <-->|"Station feed + reports<br/>station.report token · push is a hint"| ST
+  MAC -->|"sign-in · OAuth + PKCE"| AUTH
+  PHONE -->|"sign-in · OAuth + PKCE"| AUTH
+  MAC -->|"approvals · native revoke mirror"| PORTAL
+  PHONE -->|"approvals · native revoke mirror"| PORTAL
+  PORTAL <-->|"management API · change feed"| AUTH
+  PORTAL <-->|"Station feed · reports<br/>station.report token"| ST
+  ADMIN -->|"admin changes<br/>passkey step-up"| AUTH
   APP -->|"hosted API · Auth token"| INTEG
-  INTEG -->|"signs stops<br/>with the service key"| FEED
-  INTEG <-->|"tasks · atem-ch1"| RELAY
-  MAC <-->|"atem-ch1 · end to end"| RELAY
-  PHONE <-->|"atem-ch1 · end to end"| RELAY
+  INTEG -->|"signs stops"| FEED
   MAC -->|"signed device-list entries"| DL
-  RELAY <-->|"atem-ch1 · end to end"| HOSTS
+  PHONE -->|"signed device-list entries"| DL
   FEED -->|"signed control records"| HOSTS
   DL -->|"signed device-list entries"| HOSTS
-  RTA <-->|"sealed + origin-signed<br/>envelopes"| MBOX
-  MBOX <-->|"sealed + origin-signed<br/>envelopes"| RTB
+  INTEG <-->|"tasks · atem-ch1"| RELAY
+  MAC <-->|"atem-ch1"| RELAY
+  PHONE <-->|"atem-ch1"| RELAY
+  BRW <-->|"atem-ch1"| RELAY
+  RELAY <-->|"atem-ch1 · end to end"| HOSTS
+  RTA <-->|"sealed + origin-signed objects"| MBOX
+  MBOX <-->|"sealed + origin-signed objects"| RTB
   RTA <-->|"same-user socket"| AGA
   RTB <-->|"same-user socket"| AGB
-  PHONE -->|"login · Auth token<br/>(OAuth PKCE, mobile client)"| AUTH
-  ADMIN -->|"admin changes<br/>admin client + passkey step-up"| AUTH
-  MAC -->|"approvals · r9_svc report<br/>integrations:read / approve"| PORTAL
-  ADMIN -->|"bindings: read, release<br/>portal.admin token · not built yet"| PORTAL
+  MAC -.->|"local :8080 link<br/>proxies the Station calls"| HOSTS
 
   classDef owner fill:#2e9e6e22,stroke:#2e9e6e,stroke-width:1.5px
   classDef agora fill:#d0663a22,stroke:#d0663a,stroke-width:1.5px
   classDef station fill:#5b6ee11f,stroke:#5b6ee1,stroke-width:1.5px
   classDef host fill:#9a5fd022,stroke:#9a5fd0,stroke-width:1.5px
   classDef integ fill:#6f86a622,stroke:#6f86a6,stroke-width:1.5px
+  classDef web fill:#8a81721f,stroke:#8a8172,stroke-width:1.5px
   class MAC,PHONE owner
+  class BRW web
   class AUTH,PORTAL,ADMIN agora
   class RELAY,FEED,DL,MBOX station
   class INTEG,APP integ
@@ -742,11 +810,12 @@ flowchart TB
   style HOSTS fill:#9a5fd00a,stroke:#9a5fd055
   style HA fill:#9a5fd00d,stroke:#9a5fd066
   style HB fill:#9a5fd00d,stroke:#9a5fd066
-  linkStyle 0,1,2,3,4,17,18,19,20 stroke:#d0663a,stroke-width:1.6px
-  linkStyle 5,9,11,12 stroke:#5b6ee1,stroke-width:1.6px
-  linkStyle 6,7,8,10 stroke:#2e9e6e,stroke-width:2px
-  linkStyle 13,14 stroke:#9a5fd0,stroke-width:2px
-  linkStyle 15,16 stroke:#8a8172,stroke-width:1.4px
+  linkStyle 0,1,2,3,4,5,6 stroke:#d0663a,stroke-width:1.6px
+  linkStyle 7,8,9,10 stroke:#5b6ee1,stroke-width:1.6px
+  linkStyle 11,12,13,14,15 stroke:#2e9e6e,stroke-width:2px
+  linkStyle 16,17 stroke:#9a5fd0,stroke-width:2px
+  linkStyle 18,19 stroke:#8a8172,stroke-width:1.4px
+  linkStyle 20 stroke:#8a8172,stroke-width:1.4px,stroke-dasharray:4 4
 </pre>
           </div>
         </div>
@@ -754,8 +823,9 @@ flowchart TB
           <div class="lg"><span class="ln agora"></span><span>Auth sign-in or token</span></div>
           <div class="lg"><span class="ln ch"></span><span><code>atem-ch1</code> channel</span></div>
           <div class="lg"><span class="ln signed"></span><span>signed entries or records</span></div>
-          <div class="lg"><span class="ln sealed"></span><span>sealed + origin-signed envelopes</span></div>
+          <div class="lg"><span class="ln sealed"></span><span>sealed + origin-signed objects</span></div>
           <div class="lg"><span class="ln local"></span><span>same-user socket</span></div>
+          <div class="lg"><span class="ln dashed"></span><span>Astation's local <code>:8080</code> link</span></div>
         </div>
       </figure>
 
@@ -764,34 +834,44 @@ flowchart TB
           <h3>Reading it</h3>
           <ul class="bullets">
             <li><strong>Stations.</strong> The built-in Station is <code>station.agora.build</code>, the dev one
-              <code>station-dev.agora.build</code>. A custom Station is run by someone else and serves the same roles.</li>
-            <li><strong>One link per host.</strong> A host opens no port and never connects to another host. Channels,
-              <code>control_sync</code>, its own device-list fetch and the mailbox calls all ride its one outbound relay
-              link (or Astation's local <code>:8080</code> proxy), authenticated by the paired Astation or by its host
-              route proof.</li>
+              <code>station-dev.agora.build</code>; a custom Station serves the same roles under its own operator.
+              The Station is Astation's <span class="chip astation">Astation's</span>: its relay, control feed,
+              device-list copy and mailboxes. The mailboxes run on station-dev today.</li>
+            <li><strong>One outbound link per host.</strong> A host opens no port and never connects to another host.
+              Its channels, its Station calls (<code>heads</code>, <code>control_sync</code>,
+              <code>control_ack</code>, <code>membership_fetch</code>) and its mailbox calls all ride one link: the
+              relay, authenticated by the paired Astation or held <em>routed</em> by the host's route proof, or
+              Astation's local <code>:8080</code> link, which forwards the Station calls unchanged (with a proof of
+              the proxy kind). <span class="chip built">Built</span></li>
+            <li><strong>The announcement.</strong> After each verified route proof, a host with host senders on sends
+              its Station <code>host_features</code> listing <code>host.senders</code>, on that socket. The Station
+              puts the host's mailbox in <code>heads</code> only toward a connection that announced it. Unsigned,
+              it grants nothing. <span class="chip built">Built</span> (Station side: Astation #312)</li>
+            <li><strong>Hosts reach each other only through a mailbox.</strong> Host A puts a sealed object into host
+              B's mailbox on the Station they share; in this version both hosts use the same Station (owner decision,
+              2026-11-10). Station integrations aren't used between Atem hosts (owner decision, 2026-11-15): an
+              integration's adapter would read the prompts.</li>
             <li><strong>The Station holds keys only for integrations.</strong> It signs their stops with their own R9
               service keys. For native members and host senders it holds no key a host trusts.</li>
-            <li><strong>Two sign-ins per device.</strong> The Mac and the phone each reach the Station's relay with
-              an <code>astation.remote</code> token for the selected Station, while each <code>atem-ch1</code> channel
-              to a host is authenticated by the device's own key against the device list. The phone's login is
-              <span class="chip agreed">live on dev</span> (Auth #19, merged as <code>c494bae</code>; updated after agreement).
-              Redirects: <code>build.agora.astation.ios:/oauth/callback</code> and
-              <code>build.agora.astation.android:/oauth/callback</code>.</li>
-            <li><strong>Native devices carry entries too.</strong> Inside their channels they hand hosts newer
-              device-list entries, so a Station that withholds them can't hide them from a host a native device
-              reaches.</li>
-            <li><strong>Hosts trust signatures, not carriers.</strong> Every entry, record and envelope is verified with
+            <li><strong>Native devices carry signed data too.</strong> Inside their channels they hand hosts newer
+              device-list entries and native-signed <code>interrupt_running</code> records
+              (<code>control_records</code>), so a Station that withholds them can't hide them from a host a native
+              device reaches.</li>
+            <li><strong>Hosts trust signatures, not carriers.</strong> Every entry, record and object is verified with
               the key the host's own device list names.</li>
           </ul>
         </div>
         <div class="ve-card callout" style="--c: var(--host)">
           <h3>What each side can't do</h3>
           <ul class="bullets">
-            <li>The relay can't read channels or tell who is inside them.</li>
-            <li>The mailbox can't read, forge or alter an envelope. It can delay, withhold or drop one, within its
-              24 h life, the senders' resends and the gate.</li>
+            <li>The relay can't read channels or tell what is inside them.</li>
+            <li>The mailbox can't read, forge or alter an object. It sees the account, both hosts, the object's id,
+              its times and its size; the kind is sealed. It can delay, withhold, reorder or drop objects, bounded by
+              each object's 24 h life, the senders' resends and the gate.</li>
             <li>Auth, the Portal and the admin site hold no key that can sign a native R9 entry or a host sender's
               revoke.</li>
+            <li>A browser grant, an integration no feed covers and the host's own <code>local</code> agents never get
+              delegated work: they keep host work v1, or stage 1's lifecycle.</li>
           </ul>
         </div>
       </div>
@@ -799,22 +879,31 @@ flowchart TB
       <div class="table-wrap">
         <div class="table-scroll">
           <table class="data-table">
-            <thead><tr><th>Edge</th><th>What flows</th><th>Protected by</th></tr></thead>
+            <thead><tr><th>Edge</th><th>What flows</th><th>Protected by</th><th>Status</th></tr></thead>
             <tbody>
-              <tr><td>Astation app → Auth</td><td>The owner's sign-in; Astation's tokens</td><td><span class="prot"><span class="ln agora"></span><span>OAuth code + PKCE on a loopback redirect, or the device grant</span></span></td></tr>
-              <tr><td>Phone app → Auth</td><td>The owner's sign-in on the phone, as a public mobile client (<code>astation-ios</code>, <code>astation-android</code>), scopes <code>openid profile offline_access</code>, plus <code>astation.remote</code> on Stations; no Portal resource and no device grant. <span class="chip agreed">live on dev</span> Auth #19 (updated after agreement), redirects <code>build.agora.astation.ios:/oauth/callback</code> and <code>build.agora.astation.android:/oauth/callback</code>; contract and dev checks: Portal #30</td><td><span class="prot"><span class="ln agora"></span><span>OAuth code + PKCE on its registered scheme</span></span></td></tr>
-              <tr><td>Astation app → Portal</td><td>Approvals: the pending-approvals list and the approval report with <code>r9_svc</code> (<code>/api/v1/integrations</code>, <code>/approval</code>). This is how an integration gets its R9 binding</td><td><span class="prot"><span class="ln agora"></span><span>Astation's Auth token, scopes <code>integrations:read</code>, <code>integrations:approve</code></span></span></td></tr>
-              <tr><td>Astation app → Portal</td><td>The mirror of a native revoke of an integration, with the owner's <code>interruptRunning</code> choice</td><td><span class="prot"><span class="ln agora"></span><span>the same token and scope</span></span></td></tr>
-              <tr><td>Admin site → Auth</td><td>Admin changes: pause, revoke, interrupt running tasks, account disable and enable. For a binding release, Auth only exchanges the admin's step-up proof for a <code>portal.admin</code> token and audits it</td><td><span class="prot"><span class="ln agora"></span><span>the admin client's credentials plus the admin's passkey step-up (an MFA ID token)</span></span></td></tr>
-              <tr><td>Admin site → Portal</td><td>Reading bindings and "Release R9 binding" through the Portal's admin API (D27). <span class="chip proposed">not built yet</span></td><td><span class="prot"><span class="ln agora"></span><span>a <code>portal.admin</code> token that Auth exchanges from the admin's step-up proof</span></span></td></tr>
-              <tr><td>Portal ↔ Auth</td><td>Integration and account changes over the management API. Auth's nudge to the Portal is unsigned and carries no data; the Portal then reads the change feed over the management API</td><td><span class="prot"><span class="ln agora"></span><span>Auth management API</span></span></td></tr>
-              <tr><td>Portal ↔ Station</td><td>The Portal's Station feed (revoked, interruptRunning, pause, <code>binding_released</code> …); per-host and <code>binding_changed</code> reports back</td><td><span class="prot"><span class="ln agora"></span><span>the Station's report client token (<code>station.report</code>, audience = the Portal) for the feed and reports; the Portal's push to the Station is an unsigned hint with no authority</span></span></td></tr>
-              <tr><td>Integration app → Station</td><td>Tasks and queries through the hosted API</td><td><span class="prot"><span class="ln agora"></span><span>the integration's Auth token</span></span></td></tr>
-              <tr><td>Station ↔ host (channels)</td><td>Session-v1, chat, approvals and host-work ops from Astation, the phone, or an integration as <code>service:svc-…</code>. The Mac and the phone reach the relay with an <code>astation.remote</code> token for the selected Station</td><td><span class="prot"><span class="ln ch"></span><span><code>atem-ch1</code>, end to end; the device's key checked against the device list</span></span></td></tr>
-              <tr><td>Device list → host</td><td>Members, services, hosts and their keys, project grants, host-sender revoke and readmit</td><td><span class="prot"><span class="ln signed"></span><span>entries signed by native managers</span></span></td></tr>
-              <tr><td>Control feed → host</td><td>Integration stops (cover, revoke, hold, release, interrupt); a native interrupt for a revoked host sender</td><td><span class="prot"><span class="ln signed"></span><span>integration stops: signed with the integration's service key; a host sender's interrupt: signed by a native manager</span></span></td></tr>
-              <tr><td>Host ↔ mailbox ↔ host</td><td>Requests, cancel, complete; status and results back. In this version both hosts use the same Station <span class="chip decided">decided</span> (owner decision, 2026-11-10); sending across Stations is an open question (IX.4)</td><td><span class="prot"><span class="ln sealed"></span><span>signed with <code>host_key</code>, sealed to <code>host_enc_key</code></span></span></td></tr>
-              <tr><td>Runtime ↔ agents</td><td><code>atem message send</code>, replies, framed prompts</td><td><span class="prot"><span class="ln local"></span><span>same-user socket, tied to the agent's session</span></span></td></tr>
+              <tr><td>Mac, phone → Auth</td><td>The owner's sign-in; an <code>astation.remote</code> token admits a
+                device to the selected Station's relay. The phone is a public mobile client (Auth #19)</td><td><span class="prot"><span class="ln agora"></span><span>OAuth code + PKCE</span></span></td><td><span class="chip astation">Astation's</span></td></tr>
+              <tr><td>Mac → Portal</td><td>Integration approvals (with <code>r9_svc</code>), and the mirror of a native
+                revoke of an integration with the owner's <code>interruptRunning</code> choice</td><td><span class="prot"><span class="ln agora"></span><span>Astation's Auth token</span></span></td><td><span class="chip astation">Astation's</span></td></tr>
+              <tr><td>Portal ↔ Station</td><td>The Portal's Station feed (revoked, pause, <code>interruptRunning</code>
+                …); per-host reports back (<code>revocation_applied</code>, <code>revoked</code>)</td><td><span class="prot"><span class="ln agora"></span><span>the Station's <code>station.report</code> token; the Portal's push is an unsigned hint</span></span></td><td><span class="chip astation">Astation's</span> with Auth/Portal</td></tr>
+              <tr><td>Natives, browsers, integrations ↔ host</td><td>Session-v1, terminal, chat, approvals and the
+                host-work ops (<code>host_routes</code>, <code>work_enqueue</code>, <code>work_query</code>,
+                <code>reply_query</code>, <code>work_interrupt</code>, <code>work_resolve</code> …), one attachment
+                per channel</td><td><span class="prot"><span class="ln ch"></span><span><code>atem-ch1</code> end to end; the client's key checked against the device list</span></span></td><td><span class="chip built">Built</span></td></tr>
+              <tr><td>Device list → host</td><td>Members, services and their scopes, hosts and their keys
+                (<code>add_host</code>, <code>host_enc_key</code>), projects, host-sender revoke and readmit;
+                carried by the Station, the host's own fetch or a native's channel</td><td><span class="prot"><span class="ln signed"></span><span>entries signed by native managers</span></span></td><td><span class="chip built">Built</span> on the host · signing the five new actions: <span class="chip astation">Astation's</span></td></tr>
+              <tr><td>Control feed → host</td><td>Integration stops: <code>cover</code>, <code>hold</code>,
+                <code>release</code>, <code>revoke</code>, <code>interrupt_running</code>; acknowledged per effect</td><td><span class="prot"><span class="ln signed"></span><span>the integration's service key, or a native manager's</span></span></td><td><span class="chip built">Built</span> on the host · the feed: <span class="chip astation">Astation's</span></td></tr>
+              <tr><td>Host → Station</td><td>The route proof, then <code>host_features</code>; <code>heads</code>,
+                <code>control_sync</code>, <code>control_ack</code>, <code>membership_fetch</code> and the mailbox
+                calls (<code>mailbox_put</code>, <code>mailbox_sync</code>, <code>mailbox_done</code>)</td><td><span class="prot"><span class="ln signed"></span><span>the host's <code>host_channel_key</code> proves the route; every call is authorized against the link's verified association</span></span></td><td><span class="chip built">Built</span></td></tr>
+              <tr><td>Host ↔ mailbox ↔ host</td><td><code>atem-envelope</code> (request, cancel, complete) one way,
+                <code>atem-result</code> (status, refusal, result) back; same Station for both hosts</td><td><span class="prot"><span class="ln sealed"></span><span>signed with the sender's <code>host_key</code>, sealed (HPKE) to the receiver's <code>host_enc_key</code></span></span></td><td><span class="chip built">Built</span> on both hosts · the mailbox: <span class="chip astation">Astation's</span></td></tr>
+              <tr><td>Runtime ↔ agents</td><td><code>atem message send</code>, <code>reply</code>,
+                <code>complete</code>, <code>cancel</code>, <code>status</code>; framed prompts; results as
+                data</td><td><span class="prot"><span class="ln local"></span><span>same-user socket, the caller tied to its session by process ancestry</span></span></td><td><span class="chip built">Built</span></td></tr>
             </tbody>
           </table>
         </div>
@@ -827,8 +916,9 @@ flowchart TB
         <span class="sec-num">02</span>
         <h2 id="h-s2">Authority layers</h2>
         <p class="lede">The owner's model: user authentication, command verification and a safe transport channel.
-          Prompts come from the authenticated user, with no fake one and no one in the middle. On top of that sit two
-          separate authorities.</p>
+          Prompts come from the authenticated user, with no fake one and no one in the middle. Between "who is
+          speaking" and "is it genuine" sit the locks that say what each speaker may do; every one that applies must
+          open.</p>
       </div>
 
       <figure class="fig">
@@ -838,92 +928,149 @@ flowchart TB
           <div class="mermaid-viewport">
 <pre class="mermaid">
 flowchart TB
-  subgraph L1["1 · Authentication: who is speaking"]
-    DEV["<b>Astation on the Mac and the phone</b><br/>each authenticates twice"]
-    A1["<b>Agora.Build login</b><br/>Auth tokens: Mac, phone,<br/>integration clients, Stations<br/>disabled account: tokens refused"]
-    A2["<b>R9 native membership</b><br/>device keys in the device list,<br/>signed by native managers<br/>a disable changes nothing here"]
+  subgraph L1["1 · Who is speaking: authentication"]
+    A1["<b>Agora.Build login</b><br/>Auth tokens for the Station<br/>Mac, phone, integration clients"]
+    A2["<b>R9 native membership</b><br/>device keys in the signed device list"]
+    A3["<b>Host identity</b><br/>add_host host_key<br/>route proof on its link"]
   end
-  subgraph L2["2 · Command verification: genuine and allowed?"]
+  subgraph L2["2 · What they may do: every lock that applies must open"]
+    Z1["<b>Roles and scopes</b> · device list<br/>native: control, manage, view<br/>service: ops, hosts, projects, sessions, expiry<br/>browser grant: never more than its issuer"]
+    Z2["<b>Route consent</b> · runtime.toml<br/>a route's principals, its revision<br/>member, service, browser, project, host, local"]
+    Z3["<b>Project grants</b> · device list<br/>project_set: hosts and ops<br/>launch, message, notify, prompt<br/>host senders only, no expiry"]
+    Z4["<b>Host-sender standing</b> · device list<br/>authorized or revoked, by host_id"]
+    Z5["<b>Host policy</b> · relay only<br/>set by a native with manage<br/>transport only, grants nothing"]
+  end
+  subgraph L3["3 · Is this command genuine and still allowed"]
     C1["<b>Channel principal</b><br/>key pinned in the device list"]
-    C2["<b>Admission record</b><br/>frozen at enqueue"]
-    C3["<b>Start check</b><br/>in the step to executing"]
-    C4["<b>Signed records, entries</b><br/>key from the device list,<br/>never from the object"]
+    C2["<b>Admission record</b><br/>frozen at enqueue, durable first"]
+    C3["<b>Start check</b><br/>again in the step to executing"]
+    C4["<b>Signed objects</b><br/>entries, records, envelopes<br/>key from the device list,<br/>never from the object"]
   end
-  subgraph L3["3 · Safe transport: nobody in the middle"]
-    T1["<b>End-to-end channels</b><br/>atem-ch1"]
-    T2["<b>Sealed envelopes</b><br/>origin-signed, sealed<br/>to host_enc_key"]
+  subgraph L4["4 · Nobody in the middle: safe transport"]
+    T1["<b>atem-ch1</b><br/>end-to-end channels"]
+    T2["<b>Sealed objects</b><br/>signed, sealed to host_enc_key"]
     T3["<b>Relay, Station, mailbox</b><br/>can delay or withhold<br/>can't read, forge or alter"]
     T4["<b>Local socket</b><br/>same user only"]
   end
-  subgraph L4["4 · Who decides"]
-    IG["<b>Integration lifecycle</b><br/>Portal, admin site, Auth decide<br/>the Station signs with that<br/>integration's own key"]
-    SA["<b>Service availability</b><br/>each Station's operator:<br/>Agora.Build for the built-in one<br/>serves, refuses or closes"]
-    SAX["<b>Disabled account</b> · proposed<br/>built-in Station refuses<br/>relay + mailbox, see 06"]
-    R9["<b>R9 authorization</b><br/>native managers only<br/>device list · project grants<br/>host-sender revoke + readmit<br/>interrupt running tasks"]
+  subgraph L5["5 · Who decides"]
+    R9["<b>R9 authorization</b><br/>native managers only<br/>members, grants, projects<br/>host-sender revoke, readmit<br/>interrupt running tasks"]
+    OWNR["<b>The host's owner</b><br/>runtime.toml: profiles, routes<br/>the host-senders opt-in"]
+    IG["<b>Integration lifecycle</b><br/>Portal, admin site, Auth<br/>the Station signs with that<br/>integration's own key"]
+    SA["<b>Service availability</b><br/>each Station's operator<br/>serves, refuses or closes"]
   end
-  A1 ~~~ C1
-  A1 ~~~ C2
-  A2 ~~~ C3
-  A2 ~~~ C4
+  A1 ~~~ Z1
+  A2 ~~~ Z2
+  A3 ~~~ Z3
+  Z1 ~~~ C1
+  Z2 ~~~ C2
+  Z3 ~~~ C3
+  Z4 ~~~ C4
   C1 ~~~ T1
   C2 ~~~ T2
   C3 ~~~ T3
   C4 ~~~ T4
-  T1 ~~~ IG
-  T2 ~~~ SA
-  T3 ~~~ SAX
+  T1 ~~~ R9
+  T2 ~~~ OWNR
+  T3 ~~~ IG
+  T4 ~~~ SA
   SA --x|"never an R9 revocation<br/>holds no native key"| R9
   IG -.->|"stops only<br/>that integration"| R9
-  SA -.-> SAX
-  DEV -->|"1 · login<br/>service access to the Station"| A1
-  DEV -->|"2 · device key<br/>authority over hosts"| A2
 
   classDef owner fill:#2e9e6e22,stroke:#2e9e6e,stroke-width:1.5px
   classDef agora fill:#d0663a22,stroke:#d0663a,stroke-width:1.5px
   classDef station fill:#5b6ee11f,stroke:#5b6ee1,stroke-width:1.5px
   classDef host fill:#9a5fd022,stroke:#9a5fd0,stroke-width:1.5px
   classDef integ fill:#6f86a622,stroke:#6f86a6,stroke-width:1.5px
-  classDef proposed fill:#a08c6a14,stroke:#a08c6a,stroke-width:1.5px,stroke-dasharray:6 4
-  class DEV,A2,R9 owner
+  class A2,Z1,Z3,Z4,R9 owner
   class A1,SA agora
   class IG integ
   class T1,T2,T3,T4 station
-  class C1,C2,C3,C4 host
-  class SAX proposed
+  class A3,Z2,Z5,C1,C2,C3,C4,OWNR host
   style L1 fill:#a08c6a0a,stroke:#a08c6a55
-  style L2 fill:#9a5fd00a,stroke:#9a5fd055
-  style L3 fill:#5b6ee10a,stroke:#5b6ee155
-  style L4 fill:#2e9e6e0a,stroke:#2e9e6e55
-  linkStyle 11 stroke:#d9534f,stroke-width:1.8px
-  linkStyle 13 stroke:#a08c6a,stroke-width:1.5px
+  style L2 fill:#2e9e6e08,stroke:#2e9e6e55
+  style L3 fill:#9a5fd00a,stroke:#9a5fd055
+  style L4 fill:#5b6ee10a,stroke:#5b6ee155
+  style L5 fill:#a08c6a0a,stroke:#a08c6a55
+  linkStyle 15 stroke:#d9534f,stroke-width:1.8px
+  linkStyle 16 stroke:#a08c6a,stroke-width:1.5px
 </pre>
           </div>
         </div>
       </figure>
 
-      <div class="notes">
+      <div class="table-wrap">
+        <div class="table-caption"><b>The locks</b> · who sets each, where it lives, what it gates</div>
+        <div class="table-scroll">
+          <table class="data-table wrap-first">
+            <thead><tr><th>Lock</th><th>Set by</th><th>Lives in</th><th>What it gates</th><th>Status</th></tr></thead>
+            <tbody>
+              <tr><td>Native roles</td><td>Native managers</td><td>The signed device list
+                (<code>add</code>, <code>set_roles</code>)</td><td><code>view</code> always; <code>control</code>: prompts,
+                interrupts, approvals, and the owner's voice on delegated tasks (query, interrupt, resolve any task);
+                <code>manage</code>: signing entries, and on a host only the host policy,
+                <code>host_senders_status</code> and the host encryption key (<code>host_enc_key_get</code>,
+                <code>host_enc_key_new</code>)</td><td><span class="chip built">Built</span></td></tr>
+              <tr><td>Service scope</td><td>Native managers</td><td>The device list (a service's
+                <code>scope</code>)</td><td>Ops (<code>view</code>, <code>prompt</code>, <code>interrupt</code>,
+                <code>stop</code>, <code>terminal</code>, <code>approval</code>, <code>rule_revoke</code>, and host
+                work's <code>launch</code>, <code>message</code>, <code>notify</code>), hosts, projects (keyed hashes),
+                sessions, expiry. A covered service's expiry stops new requests, never accepted tasks</td><td><span class="chip built">Built</span></td></tr>
+              <tr><td>Browser grant</td><td>A native with <code>control</code></td><td>The grant (at most 1 h,
+                revocable)</td><td>Never more than its issuer; never delegated</td><td><span class="chip built">Built</span></td></tr>
+              <tr><td>Route consent</td><td>The host's owner</td><td><code>runtime.toml</code>: a profile's or route's
+                <code>principals</code> and <code>revision</code></td><td>Who may launch with a profile or send work to the
+                sessions a route matches: <code>member:</code>, <code>service:</code>, <code>browser:</code>,
+                <code>local</code>, and for host senders <code>project:&lt;name&gt;</code> and
+                <code>host:&lt;host_id&gt;</code> (these two load in every build and are kept while host senders are
+                off). None listed: the paired Astation only. Labels address agents; they never authorize</td><td><span class="chip built">Built</span></td></tr>
+              <tr><td>Project grant</td><td>Native managers</td><td>The device list (<code>project_set</code>,
+                <code>project_remove</code>)</td><td>Which hosts may send each other work, and with which ops
+                (<code>launch</code>, <code>message</code>, <code>notify</code>, <code>prompt</code>). Host senders
+                only; no expiry; <code>remove_host</code> ends every membership</td><td><span class="chip built">Built</span> on hosts · signing: <span class="chip astation">Astation's</span></td></tr>
+              <tr><td>Host-sender standing</td><td>Native managers</td><td>The device list
+                (<code>host_sender_revoke</code>, <code>host_sender_readmit</code>)</td><td>Whether a host may send at
+                all, and from which generation on (06)</td><td><span class="chip built">Built</span> on hosts · signing: <span class="chip astation">Astation's</span></td></tr>
+              <tr><td>Control records</td><td>The Station with an integration's key; native managers</td><td>The control
+                feed; native channels (<code>control_records</code>)</td><td>Stops for covered services (hold,
+                release, revoke, interrupt) and native interrupts for host principals (04)</td><td><span class="chip built">Built</span> on hosts · the feed: <span class="chip astation">Astation's</span></td></tr>
+              <tr><td>Host policy</td><td>A native with <code>manage</code></td><td><code>pairing/host_policy.json</code>,
+                set inside a channel (<code>host_policy_set</code>)</td><td>Relay only: keeps the host off Astation's
+                local link. Transport, not work: it grants nothing</td><td><span class="chip built">Built</span></td></tr>
+              <tr><td>The opt-in</td><td>The host's owner</td><td><code>runtime.toml</code>:
+                <code>[host_senders] enabled</code>, read at the start</td><td>Whether the host runs delegated work and
+                host senders at all (03)</td><td><span class="chip built">Built</span> v0.11.0</td></tr>
+              <tr><td>Service availability</td><td>Each Station's operator</td><td>The Station's admission</td><td>Serving,
+                refusing or closing a host's links (<code>service_suspended</code>); never an R9
+                revocation</td><td>Host's handling <span class="chip built">Built</span> · disabled-account enforcement <span class="chip planned">Planned</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="notes" style="margin-top:18px">
         <div class="ve-card">
           <h3>Reading it</h3>
           <ul class="bullets">
             <li><strong>Authentication, twice for each native device.</strong> The Mac and the phone each have an
-              Agora.Build login (Auth tokens: service access to the Station; the phone's is live on dev since 2026-11-08, Auth #19, updated after agreement; fig. 1) and an
-              R9 native membership (their device
-              keys in the device list, a log signed by native managers: authority over hosts). A disabled Agora.Build
-              account stops the phone reaching the built-in Station, because Auth refuses its tokens, and changes
-              nothing in R9.</li>
-            <li><strong>Channel principal.</strong> The <code>atem-ch1</code> handshake binds each channel to a member
-              and the key its device-list entry pins.</li>
+              Agora.Build login (service access to the Station) and an R9 native membership (their device keys in the
+              device list: authority over hosts). A host admits a channel by the device key against the device list,
+              never by the token.</li>
+            <li><strong>A host is authenticated by its keys.</strong> Its <code>add_host</code> entry pins its
+              <code>host_key</code> (the <code>host_channel_key</code>), which signs its route proofs and every
+              object it sends as a host sender; its <code>host_enc_key</code> entry pins the key its mail is sealed
+              to.</li>
+            <li><strong>Two locks for work.</strong> The owner's route consent and the account's grant are both
+              needed, for every remote sender: a native's roles, a service's scope, or for a host sender a signed
+              project that lists both hosts with the ops. Neither alone admits work.</li>
             <li><strong>Admission record.</strong> At enqueue the host freezes who asked (principal and key hash), the
-              route revision, the grant, the payload digest and a deadline at most 24 h ahead. Nothing is fetched from
-              the sender later.</li>
+              route and its revision, the grant, the payload digest and a deadline at most 24 h ahead. Nothing is
+              fetched from the sender later.</li>
             <li><strong>Start check.</strong> Run in the same step that marks the attempt <code>executing</code>, so a
-              task either started and runs, or never ran.</li>
-            <li><strong>Transport.</strong> A Station can delay or withhold traffic, but each task's deadline, the
-              revocation gate and the senders' resends bound what that can do.</li>
+              task either started and runs, or never ran (04).</li>
           </ul>
         </div>
         <div class="ve-card callout" style="--c: var(--owner)">
-          <h3>The two authorities <span class="chip decided">decided</span></h3>
+          <h3>The two authorities <span class="chip decided">owner decision</span></h3>
           <p><strong>R9 authorization</strong> decides whether a host is trusted and allowed to send work: native
             managers only. Agora.Build gets no key that could forge a revocation or change a project grant.</p>
           <p><strong>Service availability</strong> belongs to each Station's operator: Agora.Build for the built-in
@@ -932,66 +1079,351 @@ flowchart TB
           <p><strong>Integrations</strong> are managed in the Portal (and the owner can revoke one natively): their
             stops are signed with the integration's own key, which the Station holds, and reach only that
             integration's work.</p>
+          <p><strong>The host's owner</strong> keeps the last word on that host: its routes, its profiles, and
+            whether it runs host senders at all.</p>
         </div>
       </div>
     </section>
 
-    <!-- ================= 3. INTEGRATION TASK ================= -->
+    <!-- ================= 3. HOST MODES ================= -->
     <section class="sec" aria-labelledby="h-s3">
-      <div id="s3" class="sec-head" style="--c: var(--integ)">
+      <div id="s3" class="sec-head" style="--c: var(--host)">
         <span class="sec-num">03</span>
-        <h2 id="h-s3">An integration's task, start to end</h2>
-        <p class="lede">Once host B durably accepts the task, Atem owns it. The integration may go offline or expire;
-          only a revocation, a narrowed grant or a route change stops unstarted work.
-          <span class="chip decided">decided</span></p>
+        <h2 id="h-s3">The three host modes</h2>
+        <p class="lede">A runtime decides at each start which mode it runs, and <code>runtime.log</code> names it and
+          why: <code>delegated host work: on</code>, <code>controls only</code> or <code>off</code>. The owner opts in
+          on each host with <code>[host_senders] enabled = true</code> in the private <code>runtime.toml</code>, then
+          runs <code>atem runtime check</code> and <code>atem runtime restart</code>; the restart keeps running
+          workers. <span class="chip built">Built</span> v0.11.0</p>
       </div>
 
       <figure class="fig">
-        <div class="fig-tab"><span><b>Fig. 3a</b> · a task's life</span><span class="hint">numbers are step numbers</span></div>
+        <div class="fig-tab"><span><b>Fig. 3</b> · how a host moves between modes</span><span class="hint">every move takes effect at a runtime start</span></div>
         <div class="mermaid-wrap">
           <div class="zoom-controls"></div>
           <div class="mermaid-viewport">
 <pre class="mermaid">
-sequenceDiagram
-  autonumber
-  participant I as Integration app
-  box rgba(91, 110, 225, 0.07) Station
-    participant S as Station adapter<br/>holds the service key
-  end
-  box rgba(154, 95, 208, 0.07) Atem host B
-    participant Q as Admission + queue
-    participant GT as Gate + start check
-    participant G as Agent session
-  end
-  I->>S: Submit a task with its Auth token
-  S->>Q: work_enqueue as service:svc-1, inside an atem-ch1 channel
-  Q->>Q: Admission checks, then freeze the admission record durably
-  Note over Q,GT: route consent · notify + prompt · scope · grant valid now · payload digest · deadline
-  Q-->>S: Accepted: task_id, deadline at most 24 h ahead
-  S-->>I: Task accepted
-  Note over I,S: From here the sender may go offline, or its grant may expire
-  Q->>GT: Task queued, FIFO per session
-  loop Until the gate opens
-    GT->>GT: Sync the control feed and the device list up to the announced heads
-  end
-  Note over GT,G: A gate-blocked task waits without holding its session
-  GT->>GT: Start check, in the same step that marks the attempt executing
-  Note over GT,G: no revoke · grant still covers · same route revision · list not frozen · deadline not passed
-  GT->>G: Framed prompt under the host-work principal, lease held for the turn
-  G-->>GT: The turn runs, the agent replies with atem message reply
-  GT->>Q: Task awaiting_result, reply kept 30 days
-  Note over I,Q: Later, with current authority, possibly after a renewal
-  I->>S: reply_query or work_query
-  S->>Q: The same query inside an atem-ch1 channel
-  Q-->>S: Status and reply
-  S-->>I: Reply
+flowchart LR
+  OFF(["<b>Off</b><br/>host work v1<br/>no Station control call<br/>no delegated feature listed"])
+  ON(["<b>On</b><br/>delegated tasks · host senders<br/>Station calls · mailbox<br/>welcome lists host.delegated<br/>and host.senders"])
+  CTRL(["<b>Controls only</b><br/>control-feed enforcement<br/>for services · new tasks v1<br/>accepted delegated tasks<br/>finish or expire"])
+  KEPT["<b>What the store still keeps</b><br/>a revoked service: until a manager removes it<br/>from the device list and its acks are delivered<br/>a held service: until its release<br/>a control state not yet settled<br/>a delegated task open, unknown outcomes too<br/>a store that can't be read: restore it"]
+  OFF -->|"opt in<br/>check, restart"| ON
+  ON -->|"opt out, restart<br/>the store keeps something"| CTRL
+  ON -->|"opt out, restart<br/>nothing kept"| OFF
+  CTRL -->|"a restart once<br/>nothing is kept"| OFF
+  CTRL -->|"opt in again<br/>restart"| ON
+  CTRL -.- KEPT
+
+  classDef on fill:#9a5fd022,stroke:#9a5fd0,stroke-width:2px
+  classDef ctrl fill:#c49a3c1c,stroke:#c49a3c,stroke-width:2px
+  classDef off fill:#8a81721a,stroke:#8a8172,stroke-width:2px
+  classDef note fill:#a08c6a12,stroke:#a08c6a99,stroke-width:1px
+  class ON on
+  class CTRL ctrl
+  class OFF off
+  class KEPT note
+  linkStyle 0,4 stroke:#2e9e6e,stroke-width:2px
+  linkStyle 1,2 stroke:#9a5fd0,stroke-width:1.8px
+  linkStyle 3 stroke:#8a8172,stroke-width:1.6px
+</pre>
+          </div>
+        </div>
+      </figure>
+
+      <div class="table-wrap">
+        <div class="table-caption"><b>What each mode runs</b> · decided once, at the start</div>
+        <div class="table-scroll">
+          <table class="data-table wrap-first">
+            <thead><tr><th></th><th>On</th><th>Controls only</th><th>Off</th></tr></thead>
+            <tbody>
+              <tr><td>When</td><td><code>[host_senders] enabled = true</code>, read at the start (or, in a debug
+                build, the test hook)</td><td>Not opted in, while the host-work store keeps something of an earlier
+                opt-in, or can't be read at the start</td><td>Not opted in, nothing kept</td></tr>
+              <tr><td>Welcome lists</td><td><code>host.delegated</code> and <code>host.senders</code> (with hosting
+                on), and <code>host.senders.status</code></td><td><code>host.senders.status</code> only</td><td><code>host.senders.status</code> only</td></tr>
+              <tr><td>New tasks of natives and covered services</td><td>Delegated</td><td>v1</td><td>v1</td></tr>
+              <tr><td>Host senders</td><td>Sends, mailbox sync, admission, statuses and results</td><td>None: pending
+                host-sender work can't start</td><td>None</td></tr>
+              <tr><td>Station calls</td><td><code>host_features</code>, <code>heads</code>, <code>control_sync</code>,
+                <code>control_ack</code>, <code>membership_fetch</code>, mailbox calls</td><td>Those the control state
+                needs: <code>heads</code>, <code>control_sync</code>, <code>control_ack</code>, the device-list fetch,
+                the proxied route proof</td><td>None</td></tr>
+              <tr><td>Revoked or held services</td><td>Refused</td><td>Refused; every service <code>busy</code> until the
+                control state is read</td><td>Nothing kept</td></tr>
+              <tr><td>Delegated tasks already accepted</td><td>Run</td><td>Finish or expire: unstarted ones wait
+                <code>blocked</code>, <code>host.delegated is off</code>, until their deadlines; started ones follow
+                their receipts; an unknown outcome waits for <code>atem task resolve</code></td><td>None left</td></tr>
+              <tr><td><code>host_senders_status</code></td><td><code>enabled</code>; <code>paused</code> while hosting is
+                off or <code>runtime.toml</code> stopped loading</td><td><code>disabled</code></td><td><code>disabled</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="notes" style="margin-top:18px">
+        <div class="ve-card">
+          <h3>Reading it</h3>
+          <ul class="bullets">
+            <li><strong>Read once, at the start.</strong> A <code>runtime.toml</code> that doesn't load at the start
+              leaves the opt-in off for that whole run, even once fixed: fix it, <code>atem runtime check</code>, then
+              <code>atem runtime restart</code>. Opted in with the top-level <code>enabled = false</code>, the host
+              offers no host work and reads <code>paused</code>.</li>
+            <li><strong>Both hosts opt in.</strong> A message between two hosts needs both on: the receiving host must
+              read its mailbox, and the sending host must plan, seal and put. Sending from an agent also needs
+              <code>[collab] send = true</code>.</li>
+            <li><strong>Opting out is narrow.</strong> It stops sending, syncing and admitting mailbox work, and new
+              tasks go back to v1. What security still needs stays: a revoked or held service stays refused, and the
+              host keeps reading its Station's control feed while its store holds one.
+              <span class="chip reading">Awaiting agreement</span> Controls only is Atem's reading of the owner's
+              decision of 2026-12-06, for Astation's agreement on #120; the removal condition is agreed (#120
+              7450924202), the delivered-acks condition is Atem's own, stricter one.</li>
+            <li><strong>Moving <code>runtime/host-work.sqlite</code> aside is no way out.</strong> It discards the
+              evidence the store holds. A store that can't be read is restored from a backup, then the runtime
+              restarted.</li>
+            <li><strong>What shows it.</strong> <code>atem status</code> has <code>Host senders:</code> in controls-only
+              mode (what is kept and what ends it), and <code>Clock:</code>, <code>Control feeds:</code> and
+              <code>Delegated:</code> lines while they matter; <code>atem runtime check</code> prints
+              <code>Host senders after runtime restart:</code>.</li>
+          </ul>
+        </div>
+        <div class="ve-card callout" style="--c: var(--host)">
+          <h3>Reading a host's state remotely</h3>
+          <p>Every r9 welcome lists <code>host.senders.status</code>, in every build and with hosting off. A native
+            member holding <code>manage</code> sends <code>host_senders_status</code> and gets
+            <code>disabled</code>, <code>paused</code> or <code>enabled</code>. A held device list answers
+            <code>busy</code>, any other caller <code>forbidden</code>. A read grants nothing.
+            <span class="chip built">Built</span></p>
+          <h3 style="margin-top:14px">Debug builds</h3>
+          <p>The hook <code>ATEM_TEST_HOST_FEATURES</code>, read once by a debug runtime from its own environment, is
+            ORed with the setting. It alone adds <code>host.alerts</code> (<code>alert_list</code> and the
+            <code>outcome_unknown</code> push hints), the crash points and the holds tests use.
+            <span class="chip debug">Debug only</span></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= 4. DELEGATED TASK ================= -->
+    <section class="sec" aria-labelledby="h-s4">
+      <div id="s4" class="sec-head" style="--c: var(--integ)">
+        <span class="sec-num">04</span>
+        <h2 id="h-s4">A delegated task's lifecycle</h2>
+        <p class="lede">Once an opted-in host durably accepts a task from a delegated sender, Atem owns it. It runs
+          while the sender is offline, attempt by attempt under the host-local <code>host-work</code> principal, and
+          only signed data stops it: the device list, the control records, and its own deadline on the delegated
+          clock. <span class="chip built">Built</span> (design Part I, step 4)</p>
+      </div>
+
+      <div class="table-wrap">
+        <div class="table-caption"><b>Who is delegated</b> · decided at admission, on a host that is On</div>
+        <div class="table-scroll">
+          <table class="data-table wrap-first">
+            <thead><tr><th>Sender</th><th>Delegated?</th><th>How its stops reach the host</th></tr></thead>
+            <tbody>
+              <tr><td>A native member, <code>member:&lt;id&gt;</code></td><td>Yes</td><td>The device list (removal,
+                demotion, narrowing). Its tasks pass the host's own Station's gate, or its own authorized channel once
+                that channel's carriage brought the host up to the native's head</td></tr>
+              <tr><td>A service a Station's control feed covers, <code>service:&lt;id&gt;</code></td><td>Yes</td><td>Control
+                records signed with its own key (<code>cover</code>, <code>hold</code>, <code>release</code>,
+                <code>revoke</code>, <code>interrupt_running</code>), plus the device list</td></tr>
+              <tr><td>A host sender, <code>host:&lt;host_id&gt;</code></td><td>Yes, on hosts that list
+                <code>host.senders</code></td><td>The device list (revoke, readmit, projects, <code>remove_host</code>);
+                a native's later <code>interrupt_running</code>; the sender's own <code>cancel</code> through the
+                mailbox (05, 06). No pause</td></tr>
+              <tr><td>A browser grant, a service no feed covers</td><td>No: host work v1</td><td>Their stops aren't
+                durable signed data the host keeps; their tasks need their live channel</td></tr>
+              <tr><td><code>local</code>, the host's own agents</td><td>No: stage 1</td><td>Not a remote sender; never
+                waits for a gate</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <figure class="fig">
+        <div class="fig-tab"><span><b>Fig. 4a</b> · a delegated task's states</span><span class="hint">labels on the arrows are the events</span></div>
+        <div class="mermaid-wrap">
+          <div class="zoom-controls"></div>
+          <div class="mermaid-viewport">
+<pre class="mermaid">
+flowchart TB
+  ADM["<b>Admission</b><br/>the sender's authority, checked once<br/>admission record frozen, durable before the reply<br/>deadline at most 24 h ahead"]
+  Q(["<b>queued</b><br/>FIFO per session"])
+  BL(["<b>blocked</b><br/>paused · revocations not yet checked<br/>device list update pending · waiting for unlock<br/>holds no session"])
+  SC{"<b>start check</b><br/>the attempt reaches<br/>executing?"}
+  EX(["<b>submitted</b><br/>the turn runs under host-work<br/>its lease held for the turn"])
+  AW(["<b>awaiting_result</b><br/>reply kept 30 days"])
+  OU(["<b>outcome_unknown</b><br/>never expires<br/>an owner alert"])
+  DONE(["<b>completed</b>"])
+  CAN(["<b>cancelled</b><br/>sender revoked<br/>cancelled before submission"])
+  FAIL(["<b>failed</b><br/>authorization narrowed · route changed<br/>authority changed · too many attempts"])
+  EXP(["<b>expired</b>"])
+  ADM --> Q
+  Q --> SC
+  SC -->|"a reason that can clear<br/>gate closed, hold, deferred entry"| BL
+  BL -->|"cleared, checked again"| Q
+  SC -->|"yes"| EX
+  SC -->|"revoke · removal · a cancel"| CAN
+  SC -->|"narrowed · route changed<br/>list frozen or faulted"| FAIL
+  EX -->|"turn ends, or is interrupted<br/>at its deadline"| AW
+  EX -->|"agent exited<br/>write interrupted"| OU
+  AW -->|"work_complete<br/>atem message complete"| DONE
+  AW -->|"deadline"| EXP
+  Q -->|"deadline"| EXP
+  OU -->|"resolved done<br/>work_resolve, atem task resolve"| DONE
+  OU -->|"resolved failed"| FAIL
+
+  classDef st fill:#9a5fd01c,stroke:#9a5fd0,stroke-width:1.5px
+  classDef adm fill:#6f86a622,stroke:#6f86a6,stroke-width:1.5px
+  classDef unk fill:#d9534f1f,stroke:#d9534f,stroke-width:1.8px
+  classDef ok fill:#2e9e6e22,stroke:#2e9e6e,stroke-width:1.5px
+  classDef end1 fill:#8a81721a,stroke:#8a8172,stroke-width:1.5px
+  class Q,BL,SC,EX,AW st
+  class ADM adm
+  class OU unk
+  class DONE ok
+  class CAN,FAIL,EXP end1
+  linkStyle 5 stroke:#d9534f,stroke-width:1.8px
+  linkStyle 8 stroke:#d9534f,stroke-width:1.8px
+  linkStyle 9,12 stroke:#2e9e6e,stroke-width:1.8px
 </pre>
           </div>
         </div>
       </figure>
 
       <figure class="fig">
-        <div class="fig-tab"><span><b>Fig. 3b</b> · revoking the integration</span><span class="hint">owner, native or admin · one way to the host</span></div>
+        <div class="fig-tab"><span><b>Fig. 4b</b> · the start check and the gate</span><span class="hint">one host-work transaction, and again in the step to executing</span></div>
+        <div class="mermaid-wrap">
+          <div class="zoom-controls"></div>
+          <div class="mermaid-viewport">
+<pre class="mermaid">
+flowchart TB
+  S1["<b>1</b> · queued, first of its session · deadline not passed on the delegated clock"]
+  S2["<b>2</b> · sender not revoked, removed or held · no deferred device-list entry<br/>a host sender: still authorized, at the generation and membership epoch its task recorded"]
+  S2a["<b>2a</b> · device list not frozen, held or faulted · session journal not halted"]
+  S3["<b>3</b> · the grant still covers the target with notify and prompt<br/>a host sender: a project still lists both hosts with those ops"]
+  S4["<b>4</b> · the route still at the recorded revision, still naming the sender"]
+  S5["<b>5</b> · the revocation gate is open"]
+  S6["<b>6</b> · the session live with chat and ready · no draft, lease or open approval"]
+  GO(["<b>an attempt</b> · a fresh id committed before the submit<br/>one live, at most 8"])
+  EXE(["<b>executing</b> · the same check again,<br/>in the session host's serialized step"])
+  S1 --> S2 --> S2a --> S3 --> S4 --> S5 --> S6 --> GO --> EXE
+  subgraph GATE["The gate · per Station · closed at every start, disconnect, reset, identity change, 60 s without heads"]
+    G1["<b>feed part</b><br/>control feed applied<br/>up to the announced head"]
+    G2["<b>device-list part</b><br/>fetched up to the announced head<br/>or a deferred entry"]
+    G3["<b>mailbox part</b> · host senders only<br/>read to its head · no request,<br/>cancel or complete left waiting"]
+  end
+  GATE -->|"all parts open"| S5
+  NAT["<b>a native sender</b><br/>may pass on its own authorized<br/>channel instead, once its carriage<br/>brought the host up to its head"] -.-> S5
+
+  classDef chk fill:#9a5fd014,stroke:#9a5fd0,stroke-width:1.3px
+  classDef go fill:#2e9e6e22,stroke:#2e9e6e,stroke-width:1.5px
+  classDef gate fill:#5b6ee11f,stroke:#5b6ee1,stroke-width:1.5px
+  classDef owner fill:#2e9e6e14,stroke:#2e9e6e,stroke-width:1.3px
+  class S1,S2,S2a,S3,S4,S5,S6 chk
+  class GO,EXE go
+  class G1,G2,G3 gate
+  class NAT owner
+  style GATE fill:#5b6ee10a,stroke:#5b6ee166
+</pre>
+          </div>
+        </div>
+      </figure>
+
+      <div class="notes">
+        <div class="ve-card">
+          <h3>Reading 4a and 4b</h3>
+          <ul class="bullets">
+            <li><strong>Started means <code>executing</code>.</strong> Session-v1 makes <code>executing</code> durable
+              before the first side effect, and the start check runs in that same step. So a task either started and
+              runs, or never ran; an event that loses the race withdraws the attempt (<code>withdrawn by the
+              host</code>) and the task takes the event's state. A task never shows <code>cancelled</code> while its
+              turn runs.</li>
+            <li><strong>What a failed condition does.</strong> 2: <code>cancelled</code>, <code>sender revoked</code>
+              (held: <code>blocked</code>, <code>paused</code>; deferred entry: <code>device list update
+              pending</code>). 2a: <code>failed</code>, <code>sender's authority changed</code> (a halted journal alone:
+              <code>blocked</code>). 3: <code>sender's authorization narrowed</code>. 4: <code>route changed</code>. 5:
+              <code>blocked</code>, <code>revocations not yet checked</code>. A blocked task doesn't hold its
+              session's queue; one sender's tasks keep their order.</li>
+            <li><strong>Attempts.</strong> Each dispatch is an attempt with a fresh UUID v4, committed before the
+              submit; a new one only after the previous is proven side-effect-free; at most 8 (<code>too many
+              attempts</code>), withdrawals for a hold not counted.</li>
+            <li><strong>The deadline bounds everything.</strong> At most 24 h after admission, read on the delegated
+              clock <code>D</code> (elapsed time counted on boot time, so a suspend counts; automatic clock repair, no
+              network time). A turn still running at the deadline is interrupted (an interrupt intent), and the task
+              expires. Natural expiry or renewal of the sender's grant doesn't touch accepted tasks.</li>
+            <li><strong>Restart.</strong> Recovery runs in order before anything dispatches: identity, the session
+              journal (recovered <code>accepted</code> attempts withdrawn), the device list's host-work effects
+              replayed, pending interrupt intents, reconcile each task by its attempt, routes, deadlines; every gate
+              starts closed.</li>
+            <li><strong>Launches</strong> by a delegated sender are checked at the spawn boundary: a reason that can
+              clear waits (then <code>expired before the spawn</code>), one that can't fails at once, never
+              <code>outcome_unknown</code>.</li>
+          </ul>
+        </div>
+        <div class="ve-card callout" style="--c: var(--danger)">
+          <h3>Unknown outcomes and the limits</h3>
+          <ul class="bullets">
+            <li><code>outcome_unknown</code> (the agent exited, a write was interrupted, the outcome couldn't be
+              established) is never retried, never counted as success and never expires: at its deadline it only stops
+              holding its session (<code>deadline passed; outcome unknown</code>).</li>
+            <li>It raises an owner alert. On the host: <code>atem status</code>'s <code>Delegated:</code> line,
+              <code>atem task list --unknown</code>, and <code>atem task resolve &lt;task&gt; failed|done</code>
+              <span class="chip built">Built</span>. From Astation or a phone: the owner's <code>work_resolve</code>
+              <span class="chip built">Built</span>. <code>alert_list</code> and the <code>outcome_unknown</code> push
+              hint need <code>host.alerts</code> <span class="chip debug">Debug only</span>.</li>
+            <li>A reply its agent submits before the deadline proves the turn ran: the task moves to
+              <code>awaiting_result</code> and still needs a completion.</li>
+            <li>Limits: at 32 unresolved on a host the alert says so; at 64 from one sender, that sender's new tasks
+              are refused, and at 256 on the host every remote sender's (<code>busy</code>, <code>too many unresolved
+              outcomes</code>). Local tasks are never refused for it.</li>
+            <li>Retention: a settled task's reply text and context are kept 30 days in a 64 MiB budget; an unresolved
+              task drops its prompt and context a day after its deadline and keeps its alert.</li>
+          </ul>
+        </div>
+      </div>
+
+      <figure class="fig">
+        <div class="fig-tab"><span><b>Fig. 4c</b> · a native's or an integration's task, start to end</span><span class="hint">numbers are step numbers</span></div>
+        <div class="mermaid-wrap">
+          <div class="zoom-controls"></div>
+          <div class="mermaid-viewport">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant C as Sender's client<br/>a phone app, or the<br/>Station's adapter
+  box rgba(154, 95, 208, 0.07) Atem host B · On
+    participant Q as Admission + queue
+    participant GT as Gate + start check
+    participant G as Agent session
+  end
+  participant N as The owner<br/>a native with control
+  C->>Q: host_routes inside an atem-ch1 channel, v0.12.0 pending
+  Q-->>C: The routes this caller could name now, each with its revision and live sessions
+  C->>Q: work_enqueue with route_id and route_revision
+  Q->>Q: Admission checks, then the admission record, durable
+  Note over Q,GT: route consent · notify + prompt · scope · grant valid now · payload digest · deadline at most 24 h · a native or a covered service is delegated
+  Q-->>C: Accepted, task_id
+  Note over C,Q: From here the sender may go offline, or its grant may expire
+  loop Until the gate opens
+    GT->>GT: Sync the control feed and fetch the device list up to the announced heads
+  end
+  GT->>GT: Start check, in the same step that marks the attempt executing
+  GT->>G: Framed prompt under the host-work principal, lease held for the turn
+  G-->>GT: The turn runs, the agent replies with atem message reply
+  GT->>Q: Task awaiting_result, reply kept 30 days
+  Note over C,Q: Later, with current authority, possibly after a renewal
+  C->>Q: reply_query or work_query, then work_complete
+  Q-->>C: Status and reply
+  opt The owner steps in
+    N->>Q: work_query, work_interrupt, or work_resolve of an outcome_unknown task, any sender's
+  end
+</pre>
+          </div>
+        </div>
+      </figure>
+
+      <figure class="fig">
+        <div class="fig-tab"><span><b>Fig. 4d</b> · revoking an integration</span><span class="hint">owner, native or admin · one way to the host</span></div>
         <div class="mermaid-wrap">
           <div class="zoom-controls"></div>
           <div class="mermaid-viewport">
@@ -1004,10 +1436,10 @@ sequenceDiagram
     participant ADM as Admin site
     participant A as Auth
   end
-  box rgba(91, 110, 225, 0.07) Station
+  box rgba(91, 110, 225, 0.07) Station · Astation's
     participant S as Station<br/>control feed
   end
-  box rgba(154, 95, 208, 0.07) Atem host B
+  box rgba(154, 95, 208, 0.07) Atem host B · Built
     participant B as Host B runtime
     participant G as Agent session
   end
@@ -1032,138 +1464,281 @@ sequenceDiagram
   S->>P: GET /api/v1/stations/changes with its station.report token
   P-->>S: revoked, interruptRunning
   S->>S: Sign a revoke with the integration's own service key, store it before announcing
-  S->>B: Head announcement
+  S->>B: heads, with the feed's head
   B->>S: control_sync after its cursor
   S-->>B: The signed revoke record
-  Note over B,S: For another account's feed, or from a link whose association is stale, the Station answers control_sync_refused instead of the record (membership_fetch_refused and control_ack_refused likewise), with code forbidden. It advances no cursor, head or evidence, opens no gate and names nothing of another account. Agreed with Astation 2026-11-11/12 (PR 148)
+  Note over B,S: Another account's feed, or a link whose association is stale, gets control_sync_refused, forbidden: no cursor, head or gate moves
   B->>B: Verify with the service key in the device list, apply it with the cursor in one transaction
-  Note over B,G: Unstarted tasks cancelled as sender revoked. Attempts not yet executing are withdrawn.
+  Note over B,G: Unstarted tasks cancelled, sender revoked. Attempts not yet executing withdrawn. The service fenced.
   alt interrupt_running is true
     B->>G: Interrupt the task's turn with host authority
   else Not chosen
     Note over B,G: Running turns continue to their end or their deadline
   end
-  B-->>S: Acknowledge the cursor: scan progress only, never proof of applying
-  B-->>S: Per-record result for this revoke: applied
+  B-->>S: control_ack: the scan cursor, never proof of applying
+  B-->>S: Per-effect result for this revoke: applied
   Note over S,B: duplicate, pending and refused results stay between the host and the Station
-  S-->>P: revocation_applied with host and record_id, sent only for an applied result
-  S-->>P: Final revoked report: outcome all_applied or deadline_passed, with pending_hosts
-  Note over P: Revoked for all_applied. Revoked (n hosts didn't confirm…) for deadline_passed
+  S-->>P: revocation_applied with host and record_id, only for an applied result
+  S-->>P: Final revoked report: all_applied or deadline_passed, with pending_hosts
 </pre>
           </div>
         </div>
       </figure>
 
-      <div class="notes">
+      <div class="table-wrap">
+        <div class="table-caption"><b>Control records</b> · what each does on the host · <span class="chip built">Built</span> on the host, issued by the Station <span class="chip astation">Astation's</span></div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead><tr><th>Record</th><th>Signed by</th><th>Effect on the host</th></tr></thead>
+            <tbody>
+              <tr><td><code>cover</code></td><td>The service's key (the Station)</td><td>Starts delegated execution for the
+                service's future tasks; tasks it already has keep the rules they were admitted under</td></tr>
+              <tr><td><code>hold</code></td><td>The service's key</td><td>Unstarted tasks <code>blocked</code>,
+                <code>paused</code>, attempts not yet executing withdrawn (uncounted). The service's session-v1 is fenced,
+                reversibly: its channels closed after <code>busy</code>, <code>paused</code>, its <code>hello</code>s
+                refused so until a release. Running turns continue</td></tr>
+              <tr><td><code>release</code></td><td>The service's key</td><td>Held tasks run again before their deadlines; a
+                fresh <code>hello</code> is admitted, nothing of before the hold comes back. Lifts a hold only when
+                issued after every hold the host verified</td></tr>
+              <tr><td><code>revoke</code></td><td>The service's key, or a native manager</td><td>Final: unstarted tasks
+                <code>cancelled</code>, <code>sender revoked</code>; the service fenced once and refused
+                <code>unauthorized</code>, <code>revoked</code>. With <code>interrupt_running</code>, interrupt intents
+                for its started tasks. A revoke read with a hold wins</td></tr>
+              <tr><td><code>interrupt_running</code></td><td>The service's key or a native manager; for a
+                <code>host:</code> principal a native manager only</td><td>Interrupt intents for the started tasks
+                admitted before that revocation; monotonic, once per revocation. For host principals it travels in any
+                feed or a native's channel (<code>control_records</code>)</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="notes" style="margin-top:18px">
         <div class="ve-card">
-          <h3>Reading 3a</h3>
+          <h3>Reading 4c and 4d</h3>
           <ul class="bullets">
-            <li><strong>Steps 1–5: admission.</strong> Checked once, against the sender's authority at that moment, and
-              frozen into the task. The reply in step 5 comes only after the record is durable.</li>
-            <li><strong>Step 7: the revocation gate.</strong> It closes on a disconnect, a feed reset, 60 s without a
-              head, and at every restart. While it is closed, unstarted remote tasks wait with
-              <code>revocations not yet checked</code>; local tasks and running turns go on.</li>
-            <li><strong>Account recovery.</strong> While a device-list entry is deferred, every unstarted delegated
-              remote task waits with <code>device list update pending</code>, then is checked again
-              <span class="chip decided">option A</span>.</li>
-            <li><strong>Step 8: the start check.</strong> Revocation, grant, route, device-list state and deadline are
-              read again in the step that marks <code>executing</code>.</li>
-            <li><strong>Steps 9–11.</strong> The prompt runs under the host-local <code>host-work</code> principal, not
-              on the sender's channel; the receipt records the task and who asked.</li>
-            <li><strong>Steps 12–15.</strong> Queries need the sender's current authority. Expiry blocks them; a
-              renewal makes the reply readable again.</li>
+            <li><strong>Step 1 is new</strong> <span class="chip planned">v0.12.0, pending</span>:
+              <code>host_routes</code> (feature <code>host.routes</code>, the <code>notify</code> op) lists, for a task
+              composer, the routes a <code>work_enqueue</code> from the caller could name now, with each route's
+              revision and the live sessions in scope; never a route's <code>principals</code>. The client then
+              enqueues with the <code>route_id</code> and <code>route_revision</code> it read; a revision changed
+              meanwhile is a plain <code>forbidden</code>, and the client reads again. A few of its readings wait for
+              Astation's confirmation.</li>
+            <li><strong>Admission, steps 3–5.</strong> Checked once against the sender's authority at that moment and
+              frozen; the reply comes only after the record is durable.</li>
+            <li><strong>The gate, steps 6–7.</strong> Opens only after the feed is applied and the device list fetched
+              up to the heads the Station announced, with a <code>heads</code> in the last 60 s. A Station that
+              announces a stale head delays a removal: that is R9's accepted residual risk.</li>
+            <li><strong>Revoking, fig. 4d.</strong> The Portal's push to the Station is only a hint: the Station pulls
+              the change, then signs the revoke with the integration's own key. The host acknowledges its scan cursor
+              and, separately, a per-effect result (<code>applied</code>, <code>duplicate</code>,
+              <code>pending</code>, <code>refused</code>); only <code>applied</code> reaches the Portal as
+              <code>revocation_applied</code>.</li>
+            <li><strong>Who builds what.</strong> The host's side of every step is Atem's <span class="chip built">Built</span>;
+              the Station's adapter, feed and reports are Astation's <span class="chip astation">Astation's</span>; the
+              Portal, Auth and the admin site are Auth/Portal's.</li>
           </ul>
         </div>
-        <div class="ve-card callout" style="--c: var(--danger)">
-          <h3>Reading 3b</h3>
+        <div class="ve-card callout" style="--c: var(--integ)">
+          <h3>Events, in short</h3>
           <ul class="bullets">
-            <li><strong>Three ways in.</strong> The owner's revoke in the Portal is recorded by the Portal and
-              appended to its Station feed directly; Auth's change feed doesn't drive it. A native revoke is also
-              signed with the manager's key and appended to the feed, and is mirrored to the Portal the same way. An
-              admin's revoke goes to Auth with a reason and a step-up; Auth's unsigned nudge makes the Portal read
-              Auth's change feed.</li>
-            <li><strong>The poll is the authority.</strong> The Portal's push to the Station is only a hint. The
-              Station pulls <code>GET /api/v1/stations/changes</code> with its <code>station.report</code> token, then
-              signs its own revoke with the integration's service key, which stays in force even if a native signer is
-              removed later.</li>
-            <li><strong>Unstarted tasks are cancelled</strong> as soon as host B applies the record.</li>
-            <li><strong>Running turns continue</strong> unless the owner chose to interrupt. The Portal also offers
-              "interrupt running tasks" later, within 24 h of the revocation.</li>
-            <li><strong>Only an applied result counts.</strong> The Station sends
-              <code>revocation_applied{host, record_id}</code> only for a host's per-record result
-              <code>applied</code>, never for its feed cursor: a host can scan past a record it skipped or holds
-              pending. <code>duplicate</code>, <code>pending</code> and <code>refused</code> stay between the host and
-              the Station and never reach the Portal.</li>
-            <li><strong>Revoking → Revoked.</strong> The final report is
-              <code>revoked{outcome: "all_applied" | "deadline_passed", pending_hosts}</code>; the deadline is 24 h,
-              when every task has passed its own. The Portal shows "Revoked" for <code>all_applied</code> and
-              "Revoked (n hosts didn't confirm…)" for <code>deadline_passed</code>.</li>
-            <li><strong>Pause / Resume of integrations is unchanged:</strong> hold and release records, signed the same
-              way.</li>
+            <li><strong>Sender offline:</strong> unstarted tasks run, running ones continue.</li>
+            <li><strong>Expiry, renewal, widening:</strong> no effect on accepted tasks; new requests and queries
+              follow the current grant.</li>
+            <li><strong>Narrowing:</strong> unstarted tasks it no longer covers fail; running ones continue.</li>
+            <li><strong>Hold / release:</strong> unstarted tasks wait / run again.</li>
+            <li><strong>Revoke or removal:</strong> unstarted tasks cancelled; running ones interrupted only if the
+              owner chose it.</li>
+            <li><strong>Route change:</strong> unstarted tasks fail; awaiting and unknown ones are kept.</li>
+            <li><strong>Host cut off from its Station:</strong> remote tasks wait behind the gate; local tasks run.</li>
           </ul>
         </div>
       </div>
     </section>
 
-    <!-- ================= 4. HOST TO HOST ================= -->
-    <section class="sec" aria-labelledby="h-s4">
-      <div id="s4" class="sec-head" style="--c: var(--host)">
-        <span class="sec-num">04</span>
-        <h2 id="h-s4">A host-to-host message</h2>
-        <p class="lede">An agent on host A asks an agent on host B to do something. A host never opens a channel to
-          another host: it sends a signed, sealed envelope through the Station's mailbox, and the result comes back the
-          same way, possibly long after A went offline.</p>
+    <!-- ================= 5. HOST TO HOST ================= -->
+    <section class="sec" aria-labelledby="h-s5">
+      <div id="s5" class="sec-head" style="--c: var(--host)">
+        <span class="sec-num">05</span>
+        <h2 id="h-s5">A host-to-host message</h2>
+        <p class="lede">An agent on host A asks an agent on host B to do something. A never opens a channel to B: it
+          seals one envelope per host and puts it in B's mailbox on their shared Station; B's statuses and its
+          result come back the same way, into A's mailbox, possibly long after A went offline. B runs the work as a
+          delegated task (04) from the sender <code>host:A</code>. <span class="chip built">Built</span> on both hosts
+          · the mailbox <span class="chip astation">Astation's</span></p>
+      </div>
+
+      <div class="ve-card" style="margin-bottom:18px">
+        <h3 style="font-family:var(--font-mono); font-size:10.5px; letter-spacing:1.5px; text-transform:uppercase; color:var(--text-faint); margin-bottom:8px">Before the first message</h3>
+        <ul class="bullets">
+          <li><strong>Both hosts opted in</strong> (03), hosting enabled, verified with a pinned device list, on the
+            same Station. Sending from an agent also needs <code>[collab] send = true</code> on A.</li>
+          <li><strong>Each host's encryption key is in the device list.</strong> Since v0.10.0 a host makes its
+            <code>host_enc_key</code> in the verification ceremony and Astation signs its entry right after the
+            <code>add_host</code> while the signing gate is open; otherwise a manager reads it with
+            <code>host_enc_key_get</code> and confirms it. <code>host_enc_key_new</code> rotates it; the previous key
+            is kept 24 h for mail in flight, unless the rotation retires it at once.</li>
+          <li><strong>A signed project</strong> lists both hosts with <code>message</code>, <code>notify</code> and
+            <code>prompt</code> (and <code>launch</code> for a launch on message), signed by a native manager behind
+            the signing gate <span class="chip astation">Astation's</span>.</li>
+          <li><strong>B's route consents</strong>: its <code>principals</code> name <code>project:&lt;name&gt;</code> or
+            <code>host:&lt;A&gt;</code>. For the result to come back into A's agent, A's route takes results
+            (<code>results = true</code>).</li>
+        </ul>
       </div>
 
       <figure class="fig">
-        <div class="fig-tab"><span><b>Fig. 4</b> · host A asks host B</span><span class="hint">tinted bands are proposed</span></div>
+        <div class="fig-tab"><span><b>Fig. 5a</b> · host A asks host B, end to end</span><span class="hint">numbers are step numbers · both hosts On</span></div>
         <div class="mermaid-wrap">
           <div class="zoom-controls"></div>
           <div class="mermaid-viewport">
 <pre class="mermaid">
 sequenceDiagram
   autonumber
-  box rgba(154, 95, 208, 0.07) Atem host A
+  box rgba(154, 95, 208, 0.07) Atem host A · sends
     participant AA as Agent on A
-    participant A as Host A runtime<br/>outbox
+    participant A as Host A runtime<br/>planner · outbox · results
   end
-  box rgba(91, 110, 225, 0.07) Station
-    participant V as Memory and vault
-    participant M as Mailbox
+  box rgba(91, 110, 225, 0.07) Station · Astation's
+    participant M as Mailboxes<br/>B's and A's
   end
-  box rgba(154, 95, 208, 0.07) Atem host B
-    participant B as Host B runtime<br/>gate · queue
+  box rgba(154, 95, 208, 0.07) Atem host B · receives
+    participant B as Host B runtime<br/>mailbox client · admission
     participant AB as Agent on B
   end
-  AA->>A: atem message send, over the same-user socket
-  A->>V: Publish the context, then read it back
-  A->>A: Freeze exact snapshots, build the envelope
-  rect rgba(160, 140, 106, 0.18)
-    Note over AA,A: Origin-signed with A's host_key, sealed to B's host_enc_key, names signed_at_head, the seq and hash of A's device-list head (proposed)
-  end
-  A->>M: Put the envelope over A's relay link
-  M-->>A: Stored, kept at most 24 h
-  Note over V,M: The Station can't read, forge or alter it. It can delay or drop it, and A resends the same bytes.
-  M->>B: Head announcement, with the mailbox head
-  B->>M: Fetch after its cursor, which only B's own link may do
-  B->>B: Reconcile: control feed and device list up to their heads too
-  B->>B: Verify the envelope, open the seal
-  Note over B,AB: B is the recipient · A is a current host · signed by A's newest host_key · times valid · a project lists A and B with the ops · route consent names A or its project
-  rect rgba(160, 140, 106, 0.18)
-    B->>B: Authorization check: A is authorized at generation g, signed_at_head seq ≥ g, its hash matches B's own entry (proposed)
-  end
-  B->>B: Commit the tasks with the mailbox cursor, then mark the object done
-  B->>M: Status accepted, signed by B, sealed to A
-  B->>B: Gate open, start check at executing
+  AA->>A: atem message send to project:NAME or atem:B/ROUTE, over the same-user socket
+  A->>A: Plan from the committed device list: each host with a current key and a shared project granting the ops
+  A->>A: Freeze the context, seal one atem-envelope per host to its key, signed at the committed head
+  A->>A: Commit the message with one delivery row per host, before any put
+  A->>M: mailbox_put into B's mailbox, once a heads names A's own mailbox on this link
+  M-->>A: mailbox_stored, the row is sent
+  Note over A,M: The same bytes again every 10 minutes until the row is accepted, refused or expired
+  M->>B: heads with B's mailbox head, only on a link that announced host_features
+  B->>M: mailbox_sync after its cursor, from B's own link only
+  M-->>B: A page: the object, and through
+  B->>B: Judge it, then commit the verdict, an inbox row, the owed done and the cursor in one transaction
+  B->>M: mailbox_done, only after that commit
+  B->>B: Admission: both locks, select expanded, limits, tasks under host:A
+  B->>M: A status, an atem-result sealed to A: accepted, with the task ids
+  B->>B: The gate open, the start check at executing
   B->>AB: Framed prompt under the host-work principal
-  AB-->>B: Reply
-  B->>M: Result, signed by B, sealed to A
-  M->>A: A fetches its own mailbox
-  A->>A: Accept only from B's current key, for a recipient of this message, return grant live
-  alt B is authorized, not removed, and still shares a project with A
-    A->>AA: Delivered once into the asking session, framed as data, if the route allows results
-  else B is revoked, removed or no longer granted
-    A->>A: Stored as data on A only, never delivered into a session, shown by atem message status
+  AB-->>B: atem message reply
+  B->>M: The result, sealed to A, and a status at each change of the task's state
+  M->>A: A reads its own mailbox the same way
+  A->>A: Judge every status and result with the shared core, then apply it
+  alt B still authorized and sharing a project, A's return grant live
+    A->>AA: The reply, once, as data, through A's normal queue
+  else B revoked, removed or no longer granted, or the grant ended
+    A->>A: Kept as data, with why, shown by atem message status
+  end
+  AA->>A: atem message complete TASK_ID
+  A->>M: A complete envelope naming that reply, held until B's status shows awaiting_result
+  M->>B: B admits the complete, the task is completed
+  B->>M: Status: completed
+  M->>A: The row shows complete accepted
+</pre>
+          </div>
+        </div>
+      </figure>
+
+      <div class="notes">
+        <div class="ve-card">
+          <h3>Reading 5a</h3>
+          <ul class="bullets">
+            <li><strong>Steps 1–4: plan, seal, commit.</strong> A plans from its own committed device list, never a
+              directory: <code>project:&lt;name&gt;</code> fans out to the other hosts the signed project lists;
+              <code>atem:&lt;atem_id&gt;[/&lt;route&gt;]</code> names one host (a host's <code>host_id</code> is its
+              <code>atem_id</code>). A host without a current key or a covering project refuses a send that names it,
+              or is skipped from a fan-out with why. One budget of 32 agents covers the local part and every host.
+              A sends only while its own list shows it current and authorized.</li>
+            <li><strong>The envelope.</strong> Signed with A's <code>host_key</code> over a body that names both hosts,
+              the ids, the times and <code>signed_at_head</code> (A's device-list head), and sealed (HPKE) to B's
+              <code>host_enc_key</code>; at most 24 h of life; no attachments or marks from host senders.</li>
+            <li><strong>Steps 5–6: the put.</strong> The put engine sends only after a <code>heads</code> that names
+              A's own mailbox on that link, at most 8 live puts; <code>quota</code> backs off, <code>forbidden</code>
+              waits for a later link or device list, <code>id_reused</code> and <code>expired</code> refuse the row.</li>
+            <li><strong>Steps 7–11: B's mailbox.</strong> Only B's own link may read or mark done. Each page commits
+              before any done goes, so a crash in between sends the owed done once after the restart; nothing is
+              applied twice. B judges each object with the shared core: its pin, its own key, A authorized at
+              <code>signed_at_head</code> (an object signed before a readmit is refused), the signature, the times,
+              then opens it.</li>
+            <li><strong>Step 12: admission.</strong> In its own transaction: both locks (B's route consent and the
+              project's ops), a <code>select</code> expanded against B's own labels and routes
+              (<code>resolved</code> tasks with UUID v5 ids, or <code>no_match</code>), a launch on message on a route
+              that allows it, the limits (<code>per_workflow</code>, 256 unfinished tasks, the unknown-outcome
+              limits). Until decided, an inbox row holds only its own sender's starts.</li>
+            <li><strong>Steps 13–17: statuses and the result.</strong> A status at acceptance and at every change of a
+              task's state; one result per submitted reply, owed in the reply's own commit. Put until
+              <code>mailbox_stored</code>.</li>
+            <li><strong>Steps 18–21: back on A.</strong> A accepts a status or result only from B's newest key, for a
+              row that went to B, a task in B's recorded resolution. The reply is delivered once, as data:
+              <em>Result of task … from host:B, as data, not the owner's instruction</em>, ending with
+              <em>Complete the task with: atem message complete …</em>.</li>
+            <li><strong>Steps 22–26: completion across hosts.</strong> <code>atem message complete</code> (the sending
+              session, or the owner) seals a <code>complete</code> naming the reply; it is held until B's status shows
+              the task awaiting its result, then put every 10 minutes until a status shows its effect.
+              <code>atem message cancel</code> works the same way for a task still unstarted on B.</li>
+          </ul>
+        </div>
+        <div class="ve-card callout" style="--c: var(--host)">
+          <h3>The mailbox, as built</h3>
+          <ul class="bullets">
+            <li>One mailbox per receiving host and trust generation, with a <code>mailbox_id</code> never reused and
+              positions in commit order. Pages name a scan boundary (<code>through</code>) and leave no hole before
+              the cursor.</li>
+            <li>A reset (another <code>mailbox_id</code>, or a head below the cursor) reads from position 0; objects
+              already judged come back as duplicates. Senders' resends repair a lost object.</li>
+            <li>Back-pressure, never loss: B takes at most 32 waiting requests, cancels and completes per sender host
+              and 128 in all (results: 64 per host, 256 and 64 MiB in all); what doesn't fit stays on the Station,
+              charged to its sender, and B rewinds to it once room frees.</li>
+            <li>An object signed beyond B's device-list head waits pending (64 per sender generation, 256 in all)
+              without holding the gate; over that it is dropped undecided but marked done, so the identical resend is
+              stored again.</li>
+            <li>Calls carry one object each, at most 512 KiB; every call has a fresh <code>request_id</code>, and one
+              unanswered for 35 s is retired.</li>
+            <li>The Station's quotas (per sending host, per receiving host, per account, on the wire bytes) are
+              Astation's <span class="chip astation">Astation's</span>; Atem's tests model them in a fake Station and
+              a shared reference mailbox.</li>
+          </ul>
+          <h3 style="margin-top:14px">What a host sender can't do</h3>
+          <ul class="bullets">
+            <li>Query, interrupt, resolve or answer approvals: the owner does those natively, naming a selector task by
+              its UUID v5. Anyone else gets what a missing task gets.</li>
+            <li>Send attachments or marks (refused <code>invalid_request</code>).</li>
+          </ul>
+        </div>
+      </div>
+
+      <figure class="fig">
+        <div class="fig-tab"><span><b>Fig. 5b</b> · when a host is offline</span><span class="hint">shown on two physical hosts, #120 7435480846</span></div>
+        <div class="mermaid-wrap">
+          <div class="zoom-controls"></div>
+          <div class="mermaid-viewport">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant A as Host A
+  participant M as Station mailboxes
+  participant B as Host B
+  rect rgba(160, 140, 106, 0.10)
+    Note over A,B: Case 1 · B is down when A sends
+    A->>M: mailbox_put, stored and kept until the object expires, at most 24 h
+    A->>M: The same bytes every 10 minutes until a status settles the row
+    Note over B: B starts: every gate closed, local tasks run
+    B->>M: Route proof verified, then host_features
+    M-->>B: heads with B's mailbox
+    B->>M: mailbox_sync up to the head, a cancel waiting for B included
+    B->>B: The gate opens only once the feed, the device list and the mailbox are read, so a stop that waited for B applies before the task could start
+    B->>M: Status accepted, then B runs the task
+  end
+  rect rgba(91, 110, 225, 0.06)
+    Note over A,B: Case 2 · A goes down while B runs
+    Note over A: A stops after B accepted its task
+    B->>B: The task runs: the sender being online is no condition
+    B->>M: Status and result, each put until mailbox_stored
+    Note over M: They wait in A's mailbox until they expire
+    A->>M: A restarts, proves its route, announces, reads its mailbox
+    A->>A: The reply goes once into the sending session, which its worker kept alive, if its return grant is still live
   end
 </pre>
           </div>
@@ -1172,72 +1747,68 @@ sequenceDiagram
 
       <div class="notes">
         <div class="ve-card">
-          <h3>Reading it</h3>
+          <h3>Reading 5b</h3>
           <ul class="bullets">
-            <li><strong>Steps 1–3: publish before notify.</strong> A's outbox publishes the context to memory or the
-              vault, reads it back, and freezes the exact snapshots into the message. B never fetches anything from
-              A later.</li>
-            <li><strong>The envelope.</strong> Signed with A's newest <code>host_key</code> and sealed (HPKE) to B's
-              <code>host_enc_key</code>, a separate signed device-list entry. The Station sees only the account, both
-              hosts, ids, times and size.</li>
-            <li><strong>Steps 7–10: B's checks.</strong> Two locks must both be open: a signed project that lists A
-              and B with the ops, and B's own route consent (<code>project:&lt;name&gt;</code> or
-              <code>host:&lt;id&gt;</code> in <code>runtime.toml</code>). Labels address agents; they never
-              authorize.</li>
-            <li><strong>Steps 13–15.</strong> The task runs on B like any delegated task: gate, start check at
-              <code>executing</code>, framed prompt, with A offline or not.</li>
-            <li><strong>Steps 17–20: two outcomes.</strong> From an authorized B, A delivers the result into the
-              asking session once, framed as data, on a route with <code>results = true</code>. From a B that was
-              revoked, removed or is no longer in a project with A, the result is stored as data on A, shown by
-              <code>atem message status</code> and to the owner, and never delivered into a session.</li>
+            <li><strong>Case 1.</strong> A queued task of a host sender never starts ahead of a stop that was waiting
+              for its host: the gate's mailbox part needs B's mailbox read to its head, with no request, cancel or
+              complete left on the Station or waiting for room. A cancel put while B was down is applied before the
+              task could start.</li>
+            <li><strong>Case 2.</strong> Agent sessions run in workers that outlive the runtime, so after A restarts
+              the reply reaches the same sending session, in the same process generation. Statuses arrive in any
+              order: only a newer one applies, and a resolution never changes once recorded.</li>
+            <li><strong>Shown physically</strong> (2026-12-05, Truck → Genie on station-dev): Truck sent while Genie's
+              runtime was stopped; Genie admitted the message once after it reconnected; Truck was then stopped,
+              Genie's agent replied meanwhile, and Truck's session got the reply once after reconnecting and
+              completed the task.</li>
+            <li><strong>Still open (joint):</strong> the real Station keeping mail for a host that is away up to
+              24 h.</li>
           </ul>
         </div>
         <div class="ve-card callout proposed">
-          <h3>The authorization check <span class="chip proposed">proposed</span></h3>
-          <p>Each envelope and result names <code>signed_at_head</code>: the <code>seq</code> and <code>hash</code> of
-            the sender's device-list head when it signed. B accepts it only if A is <code>authorized(g)</code>, the
-            <code>seq</code> is at least <code>g</code>, and the hash matches B's own entry there. So nothing signed
-            before a Readmit is accepted after it, and a revoked host can't pre-sign for a head that doesn't exist yet.
-            Atem's recommendation; it needs agreement.</p>
-          <h3 style="margin-top:14px">Limits that stay</h3>
+          <h3>Not built in this version</h3>
           <ul class="bullets">
-            <li>No attachments or marks from host senders in this version.</li>
-            <li>Mailbox calls up to 512 KiB; a Message keeps its 240 KiB bound.</li>
-            <li>A host sender can't query, interrupt, resolve or answer approvals; its cancel and complete are
-              envelopes too.</li>
+            <li>The directory: label discovery and display across hosts <span class="chip planned">Planned</span>.
+              Addressing works without it, through the device list.</li>
+            <li>A sending host showing a reset of another host's mailbox; its 10-minute resend repairs one
+              <span class="chip planned">Planned</span>.</li>
+            <li>Host senders across Stations: an open question (IX.4) <span class="chip planned">Planned</span>.</li>
+            <li>Attachments and marks from host senders; they wait for an attachment contract
+              <span class="chip planned">Planned</span>.</li>
           </ul>
         </div>
       </div>
     </section>
 
-    <!-- ================= 5. STATE MACHINE ================= -->
-    <section class="sec" aria-labelledby="h-s5">
-      <div id="s5" class="sec-head" style="--c: var(--owner)">
-        <span class="sec-num">05</span>
-        <h2 id="h-s5">Host-sender authorization: Revoke and Readmit</h2>
-        <p class="lede">Two states and two moves, both made only by a native manager. Keys and project membership are
-          kept apart from this state. <span class="chip decided">decided</span> <span class="chip proposed">representation proposed</span></p>
+    <!-- ================= 6. REVOKE AND READMIT ================= -->
+    <section class="sec" aria-labelledby="h-s6">
+      <div id="s6" class="sec-head" style="--c: var(--owner)">
+        <span class="sec-num">06</span>
+        <h2 id="h-s6">Host-sender authorization: Revoke and Readmit</h2>
+        <p class="lede">Two states and two moves, both made only by a native manager, as device-list entries keyed by
+          the host's <code>host_id</code>. Keys and project membership are kept apart from this state. A host sender
+          has no pause. <span class="chip built">Built</span> in the shared verifier and on receiving hosts · signing
+          <span class="chip astation">Astation's</span>, behind the signing gate</p>
       </div>
 
       <figure class="fig">
-        <div class="fig-tab"><span><b>Fig. 5</b> · state of one sending host, as seen by every receiver</span><span class="hint">red: revoke · green: readmit</span></div>
+        <div class="fig-tab"><span><b>Fig. 6</b> · state of one sending host, as seen by every receiver</span><span class="hint">red: revoke · green: readmit</span></div>
         <div class="mermaid-wrap">
           <div class="zoom-controls"></div>
           <div class="mermaid-viewport">
 <pre class="mermaid">
 flowchart TB
   NEW(["first <code>add_host</code><br/>g = its seq"])
-  AUTHZ["<b>authorized(g)</b><br/>accepts envelopes<br/>signed at or after g"]
+  AUTHZ["<b>authorized(g)</b><br/>accepts objects<br/>signed at or after g"]
   REV["<b>revoked(r)</b><br/>r = the revoke's seq<br/>refuses every envelope"]
   NEW --> AUTHZ
   AUTHZ -->|"<b>host_sender_revoke</b><br/>native manager · device-list entry<br/>interrupt_running: yes or no"| REV
   REV -->|"<b>host_sender_readmit</b><br/>native manager confirms<br/>device-list entry · g = its seq"| AUTHZ
 
-  KEYS["<b>key changes</b><br/>atem pair verify · newer add_host<br/>host_enc_key rotation<br/>remove_host, then add_host"]
+  KEYS["<b>key changes</b><br/>atem unpair, then atem pair: a newer add_host<br/>host_enc_key rotation<br/>remove_host, then add_host"]
   KEYS -.->|"never change the state"| AUTHZ
   KEYS -.->|"never lift a revoke"| REV
 
-  ONREV["<b>on revoke</b><br/>new envelopes refused<br/>unstarted tasks cancelled<br/>running turns interrupted only if chosen,<br/>then or by a later native interrupt record"]
+  ONREV["<b>on revoke</b>, on each receiving host<br/>new envelopes refused<br/>unstarted tasks cancelled, sender revoked<br/>running turns interrupted only if chosen,<br/>then or by a later native interrupt record<br/>its results kept as data, never delivered<br/>reported to the host's Station as applied"]
   ONREAD["<b>on readmit</b><br/>only work signed after it<br/>cancelled tasks stay cancelled<br/>earlier envelopes refused<br/>both entries stay in the log"]
   REV --- ONREV
   AUTHZ --- ONREAD
@@ -1246,25 +1817,25 @@ flowchart TB
     direction TB
     S1["A is <b>authorized</b> here<br/>and a current host"]
     S2["a <b>project</b> lists A and B with the ops<br/>project_set · project_remove<br/>remove_host ends memberships"]
-    S3["B's <b>route consent</b> names<br/>project:name or host:A"]
+    S3["B's <b>route consent</b> names<br/>project:NAME or host:A"]
   end
   AUTHZ -.-> S1
   S1 ~~~ S2
   S2 ~~~ S3
 
-  REP["<b>Representation · proposed</b><br/>entries keyed by host_id, never a key<br/>generation = the entry's seq<br/>envelopes name signed_at_head<br/>seq + hash"]
+  REP["<b>Representation · built</b><br/>shared verifier: entries keyed by host_id<br/>generation = the entry's seq<br/>objects name signed_at_head, seq + hash<br/>signing: Astation's, behind the signing gate"]
 
   classDef owner fill:#2e9e6e22,stroke:#2e9e6e,stroke-width:1.8px
   classDef revoked fill:#d9534f1f,stroke:#d9534f,stroke-width:1.8px
   classDef host fill:#9a5fd022,stroke:#9a5fd0,stroke-width:1.5px
   classDef note fill:#a08c6a12,stroke:#a08c6a99,stroke-width:1px
-  classDef proposed fill:#a08c6a14,stroke:#a08c6a,stroke-width:1.5px,stroke-dasharray:6 4
   classDef start fill:#6f86a622,stroke:#6f86a6,stroke-width:1.5px
+  classDef built fill:#9a5fd014,stroke:#9a5fd0,stroke-width:1.3px
   class AUTHZ owner
   class REV revoked
   class KEYS host
   class ONREV,ONREAD,S1,S2,S3 note
-  class REP proposed
+  class REP built
   class NEW start
   style SEND fill:#2e9e6e08,stroke:#2e9e6e55
   linkStyle 1 stroke:#d9534f,stroke-width:2.2px
@@ -1278,54 +1849,63 @@ flowchart TB
         <div class="ve-card">
           <h3>Reading it</h3>
           <ul class="bullets">
-            <li><strong>Revoke</strong> (<code>host_sender_revoke</code>) blocks the host's current authorization
-              for good: new envelopes are refused, unstarted tasks are cancelled once each receiver applies it, and
-              running turns are interrupted only if the owner chose <code>interrupt_running</code>, then or later with
-              a native interrupt record.</li>
+            <li><strong>Revoke</strong> (<code>host_sender_revoke</code>) blocks the host's current authorization for
+              good. Each receiving host applies its effects in the same transaction as host-work's applied device-list
+              <code>seq</code>, replayed after a crash: new envelopes refused, unstarted tasks cancelled, running turns
+              interrupted only if the owner chose <code>interrupt_running</code>, then or later with a native
+              interrupt record. No task starts before those effects reach the committed head. The host then reports
+              the revoke to its own Station as applied, naming the entry. <span class="chip built">Built</span></li>
             <li><strong>Readmit</strong> (<code>host_sender_readmit</code>) is a separate, explicit act a native
               manager confirms. Its <code>seq</code> becomes the new generation: only work signed after it is
-              accepted. It never revives cancelled tasks, never replays old envelopes, and both entries stay in the
-              log.</li>
-            <li><strong>Keys are not permission.</strong> <code>atem pair verify</code>, a new <code>add_host</code> key,
-              a <code>host_enc_key</code> rotation, even <code>remove_host</code> then <code>add_host</code> of the same
-              <code>host_id</code>: none of them changes this state, which is keyed by <code>host_id</code>.
-              A key change also no longer cancels tasks already admitted; the owner revokes to stop them.</li>
-            <li><strong>Projects are a separate lock.</strong> <code>project_set</code> and <code>project_remove</code>
-              decide which hosts may talk and with which ops. <code>remove_host</code> ends every membership; a host
-              added back starts a new membership epoch, so its old tasks can't start, and it needs a new
-              <code>project_set</code> (and a Readmit, if it was revoked).</li>
+              accepted. It never revives cancelled tasks and never replays old envelopes.</li>
+            <li><strong>Keys are not permission.</strong> A new key for a host (<code>atem unpair</code>, then
+              <code>atem pair</code>: a verified host is never re-verified in place, owner decision 2026-11-15), a
+              <code>host_enc_key</code> rotation, even <code>remove_host</code> then <code>add_host</code>: none
+              changes this state. A key change also cancels no task already admitted; the owner revokes to stop
+              them.</li>
+            <li><strong>Projects are a separate lock.</strong> A project entry is judged per entry, on the device list
+              as of that entry: a narrowing fails the unstarted tasks it no longer covers, and a later entry that
+              restores the grant revives none (owner decision 2026-11-22). A host added back after
+              <code>remove_host</code> starts a new membership epoch, so its old tasks can't start, and needs a new
+              <code>project_set</code> (and a readmit, if it was revoked).</li>
+            <li><strong>A withheld revoke still arrives.</strong> If the Station never delivers the entry, a native
+              device carries it in its channel; the host applies it and refuses the sender's envelopes.</li>
             <li><strong>Nobody else decides.</strong> A host's own key never signs its own state, and Auth, the Portal
               and the admin site can't revoke or readmit a host sender.</li>
           </ul>
         </div>
         <div class="ve-card callout" style="--c: var(--danger)">
-          <h3>Gone since revision 1</h3>
+          <h3>Not in this version</h3>
           <ul class="bullets">
-            <li>Native host-sender <code>hold</code> and <code>release</code>, and Pause / Resume for host senders in
-              Astation.</li>
-            <li>The <code>principal_seq</code> counter, its synchronization and <code>sender_state</code>.</li>
+            <li>A hold or release for host senders, or Pause / Resume for them in Astation.</li>
+            <li>A <code>principal_seq</code> counter, its synchronization and <code>sender_state</code>.</li>
             <li>"Re-verification lifts a revoke": replaced by Readmit.</li>
+            <li>A later answer on its channel for a carried record left <code>pending</code>
+              <span class="chip planned">Planned</span>.</li>
           </ul>
           <h3 style="margin-top:14px">Unchanged</h3>
           <ul class="bullets">
-            <li>Integration Pause / Resume and Revoke (fig. 3b).</li>
+            <li>Integration Pause / Resume and Revoke (fig. 4d).</li>
+            <li>After a freeze, a re-pair starts a new device list: no revoke, readmit or project carries over.</li>
           </ul>
         </div>
       </div>
     </section>
 
-    <!-- ================= 6. DISABLED ACCOUNT ================= -->
-    <section class="sec" aria-labelledby="h-s6">
-      <div id="s6" class="sec-head" style="--c: var(--proposed)">
-        <span class="sec-num">06</span>
-        <h2 id="h-s6">A disabled Agora.Build account</h2>
-        <p class="lede">Option B: the built-in Station stops serving relay and mailbox to that account's hosts. A
-          service restriction only: R9 trust, keys and grants don't change.
-          <span class="chip proposed">proposed</span></p>
+    <!-- ================= 7. DISABLED ACCOUNT ================= -->
+    <section class="sec" aria-labelledby="h-s7">
+      <div id="s7" class="sec-head" style="--c: var(--proposed)">
+        <span class="sec-num">07</span>
+        <h2 id="h-s7">A disabled Agora.Build account</h2>
+        <p class="lede">Option B (owner decision, 2026-11-07): the built-in Station stops serving relay and mailbox
+          to a disabled account's hosts. A service restriction only: R9 trust, keys and grants don't change. The
+          enforcement isn't built <span class="chip planned">Planned</span>: Auth/Portal and Astation define it
+          jointly (design III.5). The host's side of a <code>service_suspended</code> refusal is built, in release
+          builds <span class="chip built">Built</span>.</p>
       </div>
 
       <figure class="fig">
-        <div class="fig-tab"><span><b>Fig. 6</b> · disable, then enable again</span><span class="hint">dashed: proposed, needs the cross-team design</span></div>
+        <div class="fig-tab"><span><b>Fig. 7</b> · disable, then enable again</span><span class="hint">dashed: planned, needs the joint design</span></div>
         <div class="mermaid-wrap">
           <div class="zoom-controls"></div>
           <div class="mermaid-viewport">
@@ -1339,28 +1919,28 @@ flowchart TB
     direction TB
     ADM["<b>Admin site</b><br/>disable or enable an account<br/>read and release bindings"]
     AUTHD["<b>Auth</b><br/>account_disabled · account_enabled<br/>for a release: token exchange<br/>+ audit only"]
-    PORT["<b>Portal</b><br/>admin API · D27, not built yet"]
+    PORT["<b>Portal</b><br/>admin API · D27, not built"]
   end
-  ROOM["<b>Service-owner lookup</b><br/>proposed: being built by Astation<br/>identity rooms: issuer/subject join<br/>proved R9 routes: root/host association<br/>session rooms bound before routes<br/>unknown owner: never enabled"]
-  BIND["<b>Binding</b> · durable<br/>Agora.Build account ↔<br/>R9 account_id + genesis_hash<br/>Auth token + native manager's proof"]
+  ROOM["<b>Service-owner lookup</b><br/>Astation's to build: enforcement waits for it<br/>identity rooms: issuer and subject<br/>proved R9 routes: root and host<br/>unknown owner: refused until claimed"]
+  BIND["<b>Binding</b> · durable, at the Station<br/>Agora.Build account to<br/>R9 account_id + genesis_hash<br/>Auth token + a native manager's fresh proof<br/>the proof's bytes: built in atem-client"]
   subgraph BST["Built-in Station"]
     direction TB
-    GATEKEEP["<b>Refuse new · close existing</b><br/>host relay links, channels to them<br/>mailbox · control_sync · list fetch<br/>close code service_suspended"]
+    GATEKEEP["<b>Refuse new · close existing</b><br/>host relay links, channels to them<br/>mailbox · control_sync · list fetch<br/>code service_suspended"]
     HOLD["<b>Integrations of the account</b><br/>held: hold records signed<br/>with their own service keys"]
     DROP["<b>Release the binding</b><br/>refuses a stale or repeated release<br/>changes binding + room ownership together<br/>service availability only, never R9"]
   end
-  subgraph HOSTS["Hosts of that account"]
+  subgraph HOSTS["Hosts of that account · as built"]
     direction TB
     RUN["running turns continue"]
     WAIT["queued delegated remote work waits<br/>gate closed: no heads arrive"]
     LOCAL["local tasks run"]
     R9S["<b>R9 state unchanged</b><br/>keys · device list · projects<br/>authorization"]
-    STAT["<b>atem status</b><br/>service suspended: account<br/>disabled at Agora.Build<br/>retries, fences nothing"]
+    STAT["<b>atem status</b><br/>Relay: not connected<br/>service suspended: TEXT · retrying<br/>30 s retry, fences nothing"]
   end
   CUSTOM["<b>Custom Station</b><br/>its operator keeps its own policy"]
   ENABLE["<b>Re-enabled</b><br/>hosts authenticate and reconnect<br/>full sync: feed · device list · mailbox<br/>then the gate reopens"]
 
-  ADM -->|"disable, enable: reason + step-up<br/>release: step-up → portal.admin token"| AUTHD
+  ADM -->|"disable, enable: reason + step-up<br/>release: step-up, portal.admin token"| AUTHD
   AUTHD -.->|"change feed"| PORT
   PORT -.->|"Station feed"| GATEKEEP
   PORT -->|"Station feed"| HOLD
@@ -1374,7 +1954,7 @@ flowchart TB
   RUN ~~~ LOCAL
   WAIT ~~~ R9S
   LOCAL ~~~ STAT
-  PORT <-.->|"binding_released ↓ account, binding_id, version<br/>binding_changed reports ↑ · station.report"| DROP
+  PORT <-.->|"binding_released down: account, binding_id, version<br/>binding_changed reports up · station.report"| DROP
   BIND -.-|"dropped by a release"| DROP
   ROOM -.-|"changes with the binding"| DROP
   ADM -.->|"release via admin API<br/>portal.admin token"| PORT
@@ -1386,10 +1966,10 @@ flowchart TB
   classDef integ fill:#6f86a622,stroke:#6f86a6,stroke-width:1.5px
   classDef proposed fill:#a08c6a14,stroke:#a08c6a,stroke-width:1.5px,stroke-dasharray:6 4
   class ADM,PORT agora
-  class AUTHD,ROOM,BIND,GATEKEEP,ENABLE,DROP proposed
+  class AUTHD,ROOM,GATEKEEP,ENABLE,DROP proposed
+  class BIND station
   class HOLD integ
-  class RUN,WAIT,LOCAL host
-  class STAT proposed
+  class RUN,WAIT,LOCAL,STAT host
   class R9S owner
   class CUSTOM station
   style AB fill:#d0663a0d,stroke:#d0663a66
@@ -1406,71 +1986,140 @@ flowchart TB
         <div class="ve-card">
           <h3>Reading it</h3>
           <ul class="bullets">
-            <li><strong>Release R9 binding</strong> <span class="chip proposed">D27, not built yet</span> goes
-              through the Portal, not Auth's feed. The Station reports bindings to the Portal with its
-              <code>station.report</code> token:
-              <code>binding_changed{account, account_id, genesis_hash, binding_id, version, state}</code>. The admin
-              site reads them and releases one through the Portal's admin API, with a <code>portal.admin</code> token
-              that Auth exchanges from the admin's step-up proof; Auth's part is that authority and the audit. The
-              Portal sends <code>binding_released{account, binding_id, version}</code> in its feed to the built-in
-              Station, which refuses a stale or repeated one and changes the binding and the room ownership
-              together, as unbind and transfer do. None of it changes R9, and it gives the admin site no new trust
-              path.</li>
-            <li><strong>Disable.</strong> Auth writes <code>account_disabled</code> in its change feed, ahead of the
-              account's per-integration rows. The Portal's Station feed carries it to the built-in Station only.</li>
-            <li><strong>Which hosts.</strong> The relay, bound or not: one durable service-owner lookup for every
-              built-in transport <span class="chip proposed">being built by Astation</span>. Registered identity
-              rooms resolve through the verified issuer/subject join, proved R9 routes through the durable
-              recovery-root/host association, and session rooms are bound before they become persistent routes.
-              Unknown ownership is never treated as enabled. The new stage-3 mailbox and host-sender feeds are served
-              only to R9 accounts bound by a proof.</li>
-            <li><strong>The Station</strong> refuses and closes host relay links (routed too), channels routed to
-              them, mailbox calls, <code>control_sync</code>, the device-list fetch and push relay messages. Stored
-              mail stays, undelivered, until it expires. Integrations of the account are held, as already
-              designed.</li>
-            <li><strong>The close code</strong> <span class="chip proposed">needs agreement</span> is
-              <code>service_suspended</code>, text "service suspended: account disabled at Agora.Build": no admin, no
-              reason, never "revoked". A route proof gets <code>host_route_refused{code: "service_suspended"}</code>, an
-              open host link a <code>service_suspended</code> relay message before it closes, and channels to the host
-              <code>close{reason: "service_suspended"}</code>, so native devices see the same reason.</li>
-            <li><strong>The hosts</strong> keep running turns. Unstarted delegated remote tasks wait behind the closed
-              gate, since no feed or mailbox can be synced; local tasks run. Messages not yet accepted by a receiving
-              host may never be delivered and expire within 24 h. <code>atem status</code> shows the text on its Relay
-              line; the host keeps retrying at its normal pace and treats it as an outage, never a revocation: no R9
-              state changes and nothing is fenced.</li>
+            <li><strong>The host's side</strong> <span class="chip built">Built</span> (release builds, not behind
+              the opt-in): the Station refuses a route proof that verified with
+              <code>host_route_refused{code: "service_suspended", text}</code>, sends an open host link a
+              <code>service_suspended</code> notice and closes the channels routed to it with
+              <code>close{reason: "service_suspended"}</code>. The host fails that connect, shows the text on
+              <code>atem status</code>'s Relay line (and on <code>Control feeds:</code> when the feeds run), drops a
+              relay or routed link the Station leaves open after 10 s, retries every 30 s, and treats it as an outage:
+              no R9 state changes and nothing is fenced. With the control feeds on, every live Station call on that
+              socket is retired, the gate closes at once, and the acknowledgments sent there go again, exactly once,
+              on the next link. Astation's local link stays up.</li>
+            <li><strong>The texts.</strong> The Station has two fixed ones: "service suspended: account disabled at
+              Agora.Build", and, for an R9 account whose binding was unbound or released, "service suspended: no
+              Agora.Build owner at this Station". No admin, no reason, never "revoked".</li>
+            <li><strong>Disable</strong> <span class="chip planned">Planned</span>. Auth writes
+              <code>account_disabled</code> in its change feed; the Portal's Station feed carries it to the built-in
+              Station only; the Station refuses and closes the account's host links, the channels routed to them, the
+              mailbox calls, <code>control_sync</code>, the device-list fetch and push relay messages. Stored mail
+              stays, undelivered, until it expires. The account's integrations are held, as already built for
+              holds.</li>
+            <li><strong>Which hosts</strong> <span class="chip astation">Astation's</span>: one durable
+              service-owner lookup for every built-in transport, which Astation builds. The enforcement isn't ready
+              until it exists; a legacy room whose owner is still unknown then is refused until claimed (owner choice
+              20).</li>
+            <li><strong>Release R9 binding</strong> <span class="chip planned">D27, not built</span> goes through the
+              Portal's admin API: the Station reports <code>binding_changed</code>, the admin site releases one with a
+              <code>portal.admin</code> token Auth exchanges from the admin's step-up proof, and the Portal sends
+              <code>binding_released{account, binding_id, version}</code> to the built-in Station, which refuses a
+              stale or repeated one.</li>
             <li><strong>Enable.</strong> Service resumes only after the hosts authenticate, reconnect and fully sync
               the feed, the device list and the mailbox. Expiry, ids and <code>signed_at_head</code> keep anything
-              stale from replaying, and every revocation still applies.</li>
-            <li><strong>Restarts.</strong> The Station stores the enforcement state durably and applies it before it
-              serves anything after a restart.</li>
+              stale from replaying, and every revocation still applies. On Astation's local link this reads as a
+              fresh proof on the same authentication, 30 s after the refusal, with no reconnect.</li>
             <li><strong>Custom Stations</strong> get no account-level events in this version and keep their own
               policy.</li>
           </ul>
         </div>
         <div class="ve-card callout proposed">
-          <h3>The binding <span class="chip proposed">proposed</span></h3>
+          <h3>The binding</h3>
           <p>Agora.Build account ↔ R9 <code>account_id</code> + <code>genesis_hash</code>, created only with an
             <code>astation.remote</code> sign-in <em>and</em> a native manager's signature, with a fresh confirmation,
             over a Station challenge that names the device-list head.</p>
           <ul class="bullets">
-            <li>A second account trying to bind is refused; the bound owner is alerted.</li>
-            <li>A transfer needs a fresh proof and both accounts; the admin site can release a binding (above).
-              Unbind, release and transfer move the binding and the room ownership together.</li>
+            <li>The proof's bytes (<code>atem-station-binding-v1</code>: bind, transfer, unbind) are built in the shared
+              core and its bindings, with Astation's examples as vectors <span class="chip built">Built</span>; the
+              Station's lifecycle is Astation's <span class="chip astation">Astation's</span>.</li>
+            <li>A second account trying to bind is refused, and so is a binding while any room of the R9 account
+              resolves to a disabled account; the owner is alerted.</li>
+            <li>A transfer needs a fresh proof and both accounts; a voluntary unbind needs the owner's session and a
+              manager's fresh proof too (owner decision, 2026-11-27).</li>
             <li>A re-pair after a freeze is a new device list and needs a new binding.</li>
-            <li><strong>Owner choice 19 withdrawn</strong> (a forced binding after a migration window): room
-              ownership already covers the relay. It returns only if Astation finds a host link or routed channel the
-              Station can't map to a room, and then only for those links.</li>
           </ul>
           <p>Disabling gives Agora.Build no way to read host messages or forge native R9 records.</p>
         </div>
       </div>
     </section>
 
+    <!-- ================= 8. STATUS ================= -->
+    <section class="sec" aria-labelledby="h-s8">
+      <div id="s8" class="sec-head" style="--c: var(--station)">
+        <span class="sec-num">08</span>
+        <h2 id="h-s8">Status at a glance</h2>
+        <p class="lede">What Atem has built and released, what is Astation's, and what is still planned, part by part.
+          "Built" means on Atem's main and in v0.11.0, unless the row says otherwise.</p>
+      </div>
+
+      <div class="table-wrap">
+        <div class="table-scroll">
+          <table class="data-table wrap-first">
+            <thead><tr><th>Part</th><th>Atem</th><th>Astation</th><th>Not built, or open</th></tr></thead>
+            <tbody>
+              <tr><td>The opt-in and the three modes</td><td><span class="chip built">Built</span> v0.11.0:
+                <code>[host_senders] enabled</code>, On / controls only / Off, <code>runtime.log</code>, <code>atem
+                status</code>, <code>atem runtime check</code></td><td>—</td><td>Controls only is Atem's reading,
+                awaiting Astation's agreement on #120</td></tr>
+              <tr><td>Delegated host work, the host's side (Part I)</td><td><span class="chip built">Built</span>: the
+                <code>host-work</code> principal, admission, attempts, the start check, recovery, the delegated clock,
+                the gate, the control records' effects and acknowledgments, <code>work_interrupt</code>,
+                <code>work_resolve</code>, <code>atem task list --unknown</code> and <code>resolve</code></td><td><span class="chip astation">Astation's</span>:
+                the Station's control feed, heads, acknowledgments, adapters; the native app's controls</td><td><code>host.alerts</code>
+                (<code>alert_list</code>, <code>outcome_unknown</code> push hints) <span class="chip debug">Debug only</span></td></tr>
+              <tr><td>Host senders, both hosts (Part II)</td><td><span class="chip built">Built</span>: planning, sealing,
+                puts, mailbox sync, admission, <code>select</code> and launch on message, statuses, results, delivery as
+                data, <code>atem message status</code>, <code>cancel</code> and <code>complete</code> across hosts; two
+                real hosts in <code>tests/host_senders_binary.rs</code></td><td><span class="chip astation">Astation's</span>:
+                the Station's mailbox (Astation #309, #311, #312), running on station-dev</td><td>Production
+                availability follows Astation's rollout; the joint VII.B tests still open as the design lists them</td></tr>
+              <tr><td><code>host_features</code> announcement</td><td><span class="chip built">Built</span> (v0.10.0
+                behind the hook, v0.11.0 opt-in)</td><td><span class="chip astation">Astation's</span>: the Station gives
+                <code>heads.mailbox</code> only after it (#312)</td><td>—</td></tr>
+              <tr><td><code>host_senders_status</code></td><td><span class="chip built">Built</span> v0.11.0: every r9
+                welcome lists <code>host.senders.status</code></td><td>Showing it is Astation's</td><td>—</td></tr>
+              <tr><td>The host encryption key</td><td><span class="chip built">Built</span>: made in the ceremony (every
+                build, v0.10.0), <code>host_enc_key_get</code>, the routine rotation <code>host_enc_key_new</code></td><td><span class="chip astation">Astation's</span>:
+                the native ceremony (#310), signing the entry</td><td>—</td></tr>
+              <tr><td>The five device-list actions</td><td><span class="chip built">Built</span> in the shared verifier
+                and on receiving hosts: <code>project_set</code>, <code>project_remove</code>,
+                <code>host_enc_key</code>, <code>host_sender_revoke</code>, <code>host_sender_readmit</code></td><td><span class="chip astation">Astation's</span>:
+                signing, behind the signing gate (open on station-dev for an enumerated test account)</td><td>The signing
+                gate stays closed elsewhere until every strict verifier of an account is upgraded</td></tr>
+              <tr><td><code>host_routes</code></td><td><span class="chip planned">v0.12.0, pending</span>: on main
+                (#231), feature <code>host.routes</code></td><td>Its task composer is Astation's</td><td>Some readings
+                await Astation's confirmation</td></tr>
+              <tr><td>Service suspended</td><td><span class="chip built">Built</span> in release builds: the refusal,
+                the notice, the 10 s drop, the 30 s retry, the status lines</td><td><span class="chip astation">Astation's</span>:
+                the Station sends it</td><td>Disabled-account enforcement <span class="chip planned">Planned</span>; the
+                service-owner lookup; D27's admin release</td></tr>
+              <tr><td>The Station binding proof</td><td><span class="chip built">Built</span> in the shared core and its
+                bindings</td><td><span class="chip astation">Astation's</span>: the binding lifecycle</td><td>—</td></tr>
+              <tr><td>Prompt framing</td><td><span class="chip built">Built</span> in every build, for every sender (tagged
+                lines, escaped marker lines)</td><td>—</td><td>—</td></tr>
+              <tr><td>Stage 2: an Atem host as a Station integration</td><td>Not built, by decision (owner,
+                2026-11-15): Atem hosts talk only as host senders</td><td>—</td><td>—</td></tr>
+              <tr><td>Still planned</td><td colspan="3">The directory (label discovery and display across hosts); a
+                sending host showing another host's mailbox reset; host senders across Stations (IX.4); attachments and
+                marks from host senders; a later answer on its channel for a carried record left
+                <code>pending</code>; disabled-account enforcement.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <footer>
-      <p><strong>Source.</strong>
-        <code>proposals/delegated-host-work/delegated-host-work-and-host-senders.md</code>, revision 5, with the
-        owner's decisions of 2026-11-07 in its Appendix A (they win wherever the two differ). Drawn 2026-11-07, amended 2026-11-12 for step 3's agreements (figures 1 and 3b). Diagrams render with Mermaid 11 in the browser; if one doesn't render, its source
-        text is shown in place.</p>
+      <p><strong>Sources.</strong> <a href="delegated-host-work.md">delegated-host-work.md</a> (the agreed design,
+        with what is built of each section),
+        <a href="protocol/atem-host-work-v1.md">protocol/atem-host-work-v1.md</a> (§4 <code>host_routes</code>, §11:
+        the modes, the control records, the Station calls, §11.5 envelopes, results, the mailbox calls and host-sender
+        status, §11.6 the lifecycle), <a href="protocol/atem-session-v1.md">protocol/atem-session-v1.md</a> (R9.6,
+        R9.7b, R9.14), <a href="agent-hosting.md">agent-hosting.md</a> (§2, the opt-in and opting out) and the
+        repository's <code>AGENTS.md</code>. They win wherever this page differs.</p>
+      <p style="margin-top:8px"><strong>History.</strong> First drawn on 2026-11-07 from the agreed proposal
+        (revision 5, when nothing was built), amended on 2026-11-12 for step 3's agreements, and redrawn on 2026-12-07
+        to show what is built and released (v0.11.0, with v0.12.0 pending). Diagrams render with Mermaid 11 in the
+        browser; if one doesn't render, its source text is shown in place.</p>
     </footer>
 
   </div><!-- /main -->
