@@ -169,7 +169,8 @@ Every workspace Atem has used or made has:
   until it reads, a `workspace_browse` leaves out a checkout whose key
   can't be read (and, to a caller scoped to `projects`, a plain directory
   whose launch key can't be), a scoped caller's launch there is `busy`, and
-  a native's goes ahead with no project, its session in no `projects`
+  one by a caller not scoped to `projects` (a native, an unscoped service,
+  a host sender) goes ahead with no project, its session in no `projects`
   scope. Such a session matches routes as any other does, for callers not
   scoped to `projects` and for local collaboration; a scoped caller never
   matches it. Roots bound the search for a `.git`: one above a root is out

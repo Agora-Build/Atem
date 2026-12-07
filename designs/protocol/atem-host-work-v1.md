@@ -398,7 +398,7 @@ vectors, `fixtures/host-work/requests-v1.json`):
 - A session adopted from a build before workspaces has no workspace: no
   route reaches it, and it is left out of `host_routes`' `workspace_routes`
   form. The host says so in its log for each, once, as it adopts it.
-- A project key is read, never guessed (ruling R10): when a `.git` is on
+- A project key is read, never guessed: when a `.git` is on
   the way from a directory up to its root and Git fails or runs out of
   time, the directory's project can't be read. Then:
   - a scoped caller's `host_launch` there answers `busy`, "the workspace's
@@ -409,8 +409,10 @@ vectors, `fixtures/host-work/requests-v1.json`):
   - `workspace_browse` leaves out a checkout whose key can't be read, and,
     for a caller scoped to `projects`, a plain directory whose launch key
     can't be read, so `more: false` doesn't mean the listing is complete;
-  - a native member's launch goes ahead with no project: its session is in
-    no `projects` scope. It matches routes as any other session does, for
+  - a launch by a caller not scoped to `projects` (a native member, a
+    service without a `projects` restriction, a host sender) goes ahead with
+    no project: its session is in no `projects` scope (a host sender's task
+    there is recorded with no project). It matches routes as any other session does, for
     callers not scoped to `projects` and for local collaboration (it is
     listed by `host_routes`, `work_enqueue` reaches it); a caller scoped to
     `projects` never matches it, nor does a delegated task admitted under
@@ -1061,6 +1063,10 @@ or `{"state":"refused","code":"forbidden"}` when the sender may not reach it:
   `notify` and `prompt`) and at least one of the route's live sessions is in
   its scope (Atem's reading, for Astation: a profile names no project, its
   workspaces do; the rule `host_routes` keeps for such a caller, §4).
+  A stored notice is read back (`message_query`, a retry of the same
+  message) under the same rule, so it answers `forbidden` while none of the
+  route's live sessions is in that caller's scope, and its receipt again
+  once one is.
 - Agent: the route as above, the target in scope (by its session's own
   launch project), and every work check of §4.
 
@@ -5770,7 +5776,10 @@ exactly as without this section):
     route's workspace: its one `paths` entry, the existing directory it
     names under the first root where it is one
     ([../agent-workspaces.md](../agent-workspaces.md) §6), until a `select`
-    names a workspace. A route with no `paths` entry or several, one that
+    names a workspace. A host sender counts as a caller not scoped to
+    `projects` (§3): a session there whose project can't be read is reached
+    like any other, its task recorded with no project. A route with no
+    `paths` entry or several, one that
     names no directory under a root, or a workspace the route doesn't reach,
     refuses that recipient `forbidden` (why in the host's log); its
     workspace's project still being read keeps the request waiting in the
