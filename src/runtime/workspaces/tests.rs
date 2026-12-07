@@ -1,10 +1,12 @@
 use super::browse::{Limits, browse, browse_limited};
 use super::*;
 use atem_client::session::host_work::browse_result;
-use atem_client::session::workspace::{BrowseEntry, MAX_BROWSE, RefName, is_workspace_id};
+use atem_client::session::workspace::{
+    BrowseEntry, MAX_BROWSE, RefName, WorkspaceKind, WorkspaceState, is_workspace_id,
+};
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
 /// A temp profile and a temp directory whose path has no symlinked
 /// component (canonical: macOS's `/var` is one).
@@ -31,10 +33,15 @@ impl Fx {
         }
     }
 
-    /// `rel` under the base, made with its parents.
+    /// `rel` under the base, made with its parents, 0755 whatever the
+    /// umask.
     fn dir(&self, rel: &str) -> PathBuf {
         let dir = self.base.join(rel);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&dir)
+            .unwrap();
         dir
     }
 
@@ -49,10 +56,10 @@ impl Fx {
         self.dir(rel).to_str().unwrap().to_string()
     }
 
-    /// Roots for `rels`, each made first.
+    /// Roots for `rels`, each made first, checked by [`checker`].
     fn roots(&self, rels: &[&str]) -> Roots {
         let configured: Vec<String> = rels.iter().map(|r| self.root(r)).collect();
-        Roots::new(&configured).unwrap()
+        Roots::checked(&configured, None, checker(&[])).unwrap()
     }
 
     fn mode(&self, rel: &str, mode: u32) {
@@ -80,11 +87,19 @@ fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-/// This user, with `foreign` read as another user's directories.
-fn owner(foreign: &[PathBuf]) -> Owner {
-    Owner {
+fn gid() -> u32 {
+    unsafe { libc::getgid() }
+}
+
+/// This user, whose process group counts as its private group (so the
+/// tests don't depend on the account's groups), with `foreign` read as
+/// another user's directories.
+fn checker(foreign: &[PathBuf]) -> Checker {
+    Checker {
         uid: uid(),
+        private_gid: Some(gid()),
         foreign: foreign.iter().cloned().collect(),
+        renumbered: HashMap::new(),
     }
 }
 
@@ -93,12 +108,28 @@ fn id_of(dir: &Path) -> DirId {
 }
 
 fn ids(n: &[u64]) -> Vec<DirId> {
-    n.iter().map(|&ino| DirId { dev: 1, ino }).collect()
+    n.iter().map(|&ino| dir_id(ino)).collect()
 }
 
 /// Permission checks don't bind uid 0.
 fn root_user() -> bool {
     uid() == 0
+}
+
+// --- identities ---
+
+#[test]
+fn identities_compare_birth_times_when_both_have_one() {
+    let at = |dev, ino, born| DirId { dev, ino, born };
+    assert!(at(1, 2, Some(3)).same(&at(1, 2, Some(3))));
+    assert!(at(1, 2, None).same(&at(1, 2, Some(3))));
+    assert!(at(1, 2, Some(3)).same(&at(1, 2, None)));
+    assert!(!at(1, 2, Some(3)).same(&at(1, 2, Some(4))));
+    assert!(!at(1, 2, None).same(&at(9, 2, None)));
+    assert!(!at(1, 2, None).same(&at(1, 9, None)));
+    let fx = Fx::new();
+    let dir = fx.dir("d");
+    assert!(id_of(&dir).same(&id_of(&dir)));
 }
 
 // --- Roots::new ---
@@ -151,19 +182,19 @@ fn roots_are_absolute_or_under_home() {
     let home = fx.dir("home");
     fx.dir("home/Dev/proj");
     let checked =
-        |root: &str, home: Option<&Path>| Roots::checked(&[root.into()], home, owner(&[]));
+        |root: &str, home: Option<&Path>| Roots::checked(&[root.into()], home, checker(&[]));
     let roots = checked("~/Dev", Some(&home)).unwrap();
     assert_eq!(roots.configured(), vec!["~/Dev".to_string()]);
     assert_eq!(
-        roots.existing(&rp("~/Dev", "proj")).unwrap().dir,
+        roots.existing(&rp("~/Dev", "proj")).unwrap().dir(),
         home.join("Dev/proj")
     );
     let roots = checked("~", Some(&home)).unwrap();
-    assert_eq!(roots.existing(&rp("~", "")).unwrap().dir, home);
+    assert_eq!(roots.existing(&rp("~", "")).unwrap().dir(), home);
     // A trailing slash names the same directory.
     let roots = checked("~/Dev/", Some(&home)).unwrap();
     assert_eq!(
-        roots.existing(&rp("~/Dev/", "proj")).unwrap().dir,
+        roots.existing(&rp("~/Dev/", "proj")).unwrap().dir(),
         home.join("Dev/proj")
     );
 
@@ -197,7 +228,7 @@ fn roots_and_their_ancestors_have_owners_this_user_trusts() {
     let root = fx.root("r");
     let dir = fx.base.join("r");
     // The root itself another user's.
-    let err = Roots::checked(std::slice::from_ref(&root), None, owner(&[dir]))
+    let err = Roots::checked(std::slice::from_ref(&root), None, checker(&[dir]))
         .unwrap_err()
         .to_string();
     assert!(err.contains(&root) && err.contains("owned"), "{err}");
@@ -205,7 +236,7 @@ fn roots_and_their_ancestors_have_owners_this_user_trusts() {
     let err = Roots::checked(
         std::slice::from_ref(&root),
         None,
-        owner(std::slice::from_ref(&fx.base)),
+        checker(std::slice::from_ref(&fx.base)),
     )
     .unwrap_err()
     .to_string();
@@ -214,24 +245,47 @@ fn roots_and_their_ancestors_have_owners_this_user_trusts() {
 }
 
 #[test]
-fn roots_and_their_ancestors_are_not_writable_by_others() {
+fn a_root_is_writable_by_no_one_else_its_ancestors_only_when_sticky() {
     let fx = Fx::new();
     let root = fx.root("p/r");
-    let check = || Roots::new(std::slice::from_ref(&root));
+    let with = |private_gid: Option<u32>| {
+        let mut c = checker(&[]);
+        c.private_gid = private_gid;
+        Roots::checked(std::slice::from_ref(&root), None, c)
+    };
+    // An ancestor: others' write only when sticky (as /tmp); group write
+    // allowed.
     fx.mode("p", 0o777);
-    let err = check().unwrap_err().to_string();
+    let err = with(Some(gid())).unwrap_err().to_string();
     assert!(err.contains("writable by other users"), "{err}");
-    // Sticky (as /tmp is): others can't rename what isn't theirs.
     fx.mode("p", 0o1777);
-    check().unwrap();
-    // Group write is allowed.
+    with(Some(gid())).unwrap();
     fx.mode("p", 0o775);
-    check().unwrap();
-    fx.mode("p/r", 0o777);
-    assert!(check().is_err());
-    fx.mode("p/r", 0o755);
+    with(None).unwrap();
     fx.mode("p", 0o755);
-    check().unwrap();
+    // The root itself: never others', sticky or not; its group only when
+    // that's this user's private group.
+    fx.mode("p/r", 0o777);
+    assert!(with(Some(gid())).is_err());
+    fx.mode("p/r", 0o1777);
+    assert!(with(Some(gid())).is_err());
+    fx.mode("p/r", 0o775);
+    with(Some(gid())).unwrap();
+    assert!(with(None).is_err());
+    assert!(with(Some(gid().wrapping_add(1))).is_err());
+    fx.mode("p/r", 0o755);
+    with(None).unwrap();
+}
+
+#[test]
+fn private_groups_are_named_as_their_user() {
+    // Whatever this account's groups, the answer is its primary group or
+    // none.
+    if let Some(found) = private_gid(uid()) {
+        assert_eq!(found, gid());
+    }
+    // No such user.
+    assert_eq!(private_gid(u32::MAX - 7), None);
 }
 
 #[test]
@@ -271,9 +325,16 @@ fn roots_overlap_by_identity_whatever_their_spelling() {
         overlap(&[ids(&[1, 5]), ids(&[1, 2, 3]), ids(&[1, 2, 3, 7])]),
         Some((1, 2))
     );
+    // Through the identity seam: `b` is `a` under another name.
+    let fx = Fx::new();
+    let a = fx.root("a");
+    let b = fx.root("b");
+    let mut c = checker(&[]);
+    c.renumbered
+        .insert(fx.base.join("b"), id_of(&fx.base.join("a")));
+    assert!(Roots::checked(&[a.clone(), b], None, c).is_err());
 
     // On a filesystem that folds case, `Dev` and `dev` are one directory.
-    let fx = Fx::new();
     let dev = fx.root("Dev");
     if fx.case_insensitive() {
         let other = fx.base.join("dev").to_str().unwrap().to_string();
@@ -291,22 +352,27 @@ fn existing_takes_a_directory_under_a_root() {
     fx.dir("r/a/b/c");
     let roots = fx.roots(&["r"]);
     let at = roots.existing(&rp(&root, "a/b/c")).unwrap();
+    assert_eq!(at.root(), root);
+    assert_eq!(at.path(), "a/b/c");
+    assert_eq!(at.dir(), fx.base.join("r/a/b/c"));
     assert_eq!(
-        at,
-        Resolved {
-            root: root.clone(),
-            path: "a/b/c".to_string(),
-            dir: fx.base.join("r/a/b/c"),
-            chain: ["r", "r/a", "r/a/b", "r/a/b/c"]
-                .iter()
-                .map(|p| id_of(&fx.base.join(p)))
-                .collect(),
-        }
+        at.chain(),
+        ["r", "r/a", "r/a/b", "r/a/b/c"]
+            .iter()
+            .map(|p| id_of(&fx.base.join(p)))
+            .collect::<Vec<_>>()
     );
     assert_eq!(at.id(), id_of(&fx.base.join("r/a/b/c")));
+    let from_slash = at.dirs_from_slash();
+    assert_eq!(from_slash.first().unwrap(), Path::new("/"));
+    assert_eq!(from_slash.last().unwrap(), &fx.base.join("r/a/b/c"));
+    assert_eq!(
+        from_slash.len(),
+        fx.base.join("r/a/b/c").components().count()
+    );
     let at = roots.existing(&rp(&root, "")).unwrap();
-    assert_eq!(at.dir, fx.base.join("r"));
-    assert_eq!(at.chain, vec![id_of(&fx.base.join("r"))]);
+    assert_eq!(at.dir(), fx.base.join("r"));
+    assert_eq!(at.chain(), [id_of(&fx.base.join("r"))]);
 }
 
 #[test]
@@ -372,7 +438,7 @@ fn existing_never_expands_a_tilde_in_the_path() {
     let home = fx.dir("home");
     fx.dir("home/x");
     let root = fx.root("r");
-    let roots = Roots::checked(std::slice::from_ref(&root), Some(&home), owner(&[])).unwrap();
+    let roots = Roots::checked(std::slice::from_ref(&root), Some(&home), checker(&[])).unwrap();
     assert_eq!(
         roots.existing(&rp(&root, "~/x")),
         Err(PathRefusal::NotFound)
@@ -380,7 +446,7 @@ fn existing_never_expands_a_tilde_in_the_path() {
     // A directory named `~` is just a name.
     fx.dir("r/~/x");
     assert_eq!(
-        roots.existing(&rp(&root, "~/x")).unwrap().dir,
+        roots.existing(&rp(&root, "~/x")).unwrap().dir(),
         fx.base.join("r/~/x")
     );
 }
@@ -392,7 +458,7 @@ fn existing_refuses_a_directory_another_user_owns_under_the_root() {
     fx.dir("r/a/b");
     fx.dir("r/c");
     let mut roots = fx.roots(&["r"]);
-    roots.owner.foreign.insert(fx.base.join("r/a"));
+    roots.checker.foreign.insert(fx.base.join("r/a"));
     assert_eq!(roots.existing(&rp(&root, "a")), Err(PathRefusal::NotOwned));
     // Nothing past it is reached.
     assert_eq!(
@@ -401,7 +467,7 @@ fn existing_refuses_a_directory_another_user_owns_under_the_root() {
     );
     assert!(roots.existing(&rp(&root, "c")).is_ok());
     // The last only.
-    roots.owner.foreign = [fx.base.join("r/a/b")].into();
+    roots.checker.foreign = [fx.base.join("r/a/b")].into();
     assert!(roots.existing(&rp(&root, "a")).is_ok());
     assert_eq!(
         roots.existing(&rp(&root, "a/b")),
@@ -418,13 +484,12 @@ fn existing_checks_the_whole_chain_at_each_use() {
     let mut roots = fx.roots(&["p/r"]);
     assert!(roots.existing(&rp(&root, "a")).is_ok());
     // An ancestor another (non-system) user's now.
-    roots.owner.foreign = [fx.base.join("p")].into();
+    roots.checker.foreign = [fx.base.join("p")].into();
     assert_eq!(roots.existing(&rp(&root, "a")), Err(PathRefusal::NotOwned));
-    roots.owner.foreign.clear();
     // The root another user's now.
-    roots.owner.foreign = [fx.base.join("p/r")].into();
+    roots.checker.foreign = [fx.base.join("p/r")].into();
     assert_eq!(roots.existing(&rp(&root, "a")), Err(PathRefusal::NotOwned));
-    roots.owner.foreign.clear();
+    roots.checker.foreign.clear();
     // An ancestor writable by others now.
     fx.mode("p", 0o777);
     assert_eq!(roots.existing(&rp(&root, "a")), Err(PathRefusal::Writable));
@@ -436,24 +501,31 @@ fn existing_checks_the_whole_chain_at_each_use() {
 }
 
 #[test]
-fn existing_refuses_a_component_writable_by_others() {
+fn existing_refuses_a_directory_others_may_write_under_the_root() {
     let fx = Fx::new();
     let root = fx.root("r");
     fx.dir("r/shared/proj");
-    let roots = fx.roots(&["r"]);
-    fx.mode("r/shared", 0o777);
-    assert_eq!(
-        roots.existing(&rp(&root, "shared/proj")),
-        Err(PathRefusal::Writable)
-    );
-    assert_eq!(
-        roots.existing(&rp(&root, "shared")),
-        Err(PathRefusal::Writable)
-    );
-    fx.mode("r/shared", 0o1777);
-    assert!(roots.existing(&rp(&root, "shared/proj")).is_ok());
+    let mut roots = fx.roots(&["r"]);
+    let refused = |roots: &Roots, path: &str| roots.existing(&rp(&root, path)).err();
+    // Others: refused, sticky or not, the directory itself or above it.
+    for mode in [0o777, 0o1777, 0o757] {
+        fx.mode("r/shared", mode);
+        assert_eq!(refused(&roots, "shared"), Some(PathRefusal::Writable));
+        assert_eq!(refused(&roots, "shared/proj"), Some(PathRefusal::Writable));
+    }
+    fx.mode("r/shared", 0o755);
+    fx.mode("r/shared/proj", 0o1777);
+    assert_eq!(refused(&roots, "shared/proj"), Some(PathRefusal::Writable));
+    fx.mode("r/shared/proj", 0o755);
+    // Its group: only this user's private group.
     fx.mode("r/shared", 0o775);
-    assert!(roots.existing(&rp(&root, "shared/proj")).is_ok());
+    assert_eq!(refused(&roots, "shared/proj"), None);
+    roots.checker.private_gid = None;
+    assert_eq!(refused(&roots, "shared/proj"), Some(PathRefusal::Writable));
+    roots.checker.private_gid = Some(gid().wrapping_add(1));
+    assert_eq!(refused(&roots, "shared/proj"), Some(PathRefusal::Writable));
+    fx.mode("r/shared", 0o755);
+    assert_eq!(refused(&roots, "shared/proj"), None);
 }
 
 #[test]
@@ -509,7 +581,7 @@ fn recorded_checks_a_record_on_disk_hidden_components_too() {
     fx.dir("r/a");
     let mut roots = fx.roots(&["r"]);
     let at = roots.recorded(&root, ".scratch/x").unwrap();
-    assert_eq!(at.dir, fx.base.join("r/.scratch/x"));
+    assert_eq!(at.dir(), fx.base.join("r/.scratch/x"));
     assert_eq!(at.id(), id_of(&fx.base.join("r/.scratch/x")));
     assert_eq!(
         roots.recorded(&root, "a").unwrap().id(),
@@ -521,7 +593,7 @@ fn recorded_checks_a_record_on_disk_hidden_components_too() {
         roots.recorded("/elsewhere", "a"),
         Err(PathRefusal::UnknownRoot)
     );
-    roots.owner.foreign = [fx.base.join("r/a")].into();
+    roots.checker.foreign = [fx.base.join("r/a")].into();
     assert_eq!(roots.recorded(&root, "a"), Err(PathRefusal::NotOwned));
 }
 
@@ -586,17 +658,19 @@ fn new_spot_refuses_a_parent_another_user_owns_or_others_can_write() {
     fx.dir("r/theirs");
     fx.dir("r/shared");
     let mut roots = fx.roots(&["r"]);
-    roots.owner.foreign = [fx.base.join("r/theirs")].into();
+    roots.checker.foreign = [fx.base.join("r/theirs")].into();
     let ws = new_workspace_id();
     assert_eq!(
         roots.new_spot(Some(&rp(&root, "theirs/new")), None, None, &ws),
         Err(PathRefusal::NotOwned)
     );
-    fx.mode("r/shared", 0o777);
-    assert_eq!(
-        roots.new_spot(Some(&rp(&root, "shared/new")), None, None, &ws),
-        Err(PathRefusal::Writable)
-    );
+    for mode in [0o777, 0o1777] {
+        fx.mode("r/shared", mode);
+        assert_eq!(
+            roots.new_spot(Some(&rp(&root, "shared/new")), None, None, &ws),
+            Err(PathRefusal::Writable)
+        );
+    }
     if !root_user() {
         // A parent this user can't search: what's in it can't be told.
         fx.mode("r/shared", 0o600);
@@ -703,16 +777,13 @@ fn locate_finds_the_root_and_relative_path() {
     symlink(fx.base.join("first/a"), fx.base.join("first/link")).unwrap();
     let mut roots = fx.roots(&["first", "second"]);
     let at = roots.locate(&fx.base.join("first/a/b")).unwrap();
-    assert_eq!(
-        (at.root.as_str(), at.path.as_str()),
-        (first.as_str(), "a/b")
-    );
+    assert_eq!((at.root(), at.path()), (first.as_str(), "a/b"));
     assert_eq!(at.id(), id_of(&fx.base.join("first/a/b")));
-    assert_eq!(at.chain.len(), 3);
+    assert_eq!(at.chain().len(), 3);
     let at = roots.locate(&fx.base.join("first")).unwrap();
-    assert_eq!((at.root.as_str(), at.path.as_str()), (first.as_str(), ""));
+    assert_eq!((at.root(), at.path()), (first.as_str(), ""));
     let at = roots.locate(&fx.base.join("second/x")).unwrap();
-    assert_eq!((at.root.as_str(), at.path.as_str()), (second.as_str(), "x"));
+    assert_eq!((at.root(), at.path()), (second.as_str(), "x"));
     // A hidden component: a session there belongs to no workspace.
     assert_eq!(roots.locate(&fx.base.join("first/.scratch")), None);
     assert_eq!(roots.locate(&fx.base.join("first/.scratch/x")), None);
@@ -726,7 +797,7 @@ fn locate_finds_the_root_and_relative_path() {
     fx.dir("firstly");
     assert_eq!(roots.locate(&fx.base.join("firstly")), None);
     // Another user's directory on the way.
-    roots.owner.foreign = [fx.base.join("first/a")].into();
+    roots.checker.foreign = [fx.base.join("first/a")].into();
     assert_eq!(roots.locate(&fx.base.join("first/a/b")), None);
 }
 
@@ -735,16 +806,22 @@ fn locate_finds_a_root_through_another_spelling() {
     let fx = Fx::new();
     let root = fx.root("Dev");
     fx.dir("Dev/proj");
-    if !fx.case_insensitive() {
-        return;
-    }
-    let roots = fx.roots(&["Dev"]);
-    let at = roots.locate(&fx.base.join("dev/proj")).unwrap();
-    assert_eq!(
-        (at.root.as_str(), at.path.as_str()),
-        (root.as_str(), "proj")
-    );
+    fx.dir("alias/proj");
+    // The identity seam: `alias` is `Dev` under another name (a bind
+    // mount, another case).
+    let mut roots = fx.roots(&["Dev"]);
+    roots
+        .checker
+        .renumbered
+        .insert(fx.base.join("alias"), id_of(&fx.base.join("Dev")));
+    let at = roots.locate(&fx.base.join("alias/proj")).unwrap();
+    assert_eq!((at.root(), at.path()), (root.as_str(), "proj"));
     assert_eq!(at.id(), id_of(&fx.base.join("Dev/proj")));
+    if fx.case_insensitive() {
+        let roots = fx.roots(&["Dev"]);
+        let at = roots.locate(&fx.base.join("dev/proj")).unwrap();
+        assert_eq!((at.root(), at.path()), (root.as_str(), "proj"));
+    }
 }
 
 // --- ids and project keys ---
@@ -757,15 +834,18 @@ fn workspace_ids_are_ws_and_twelve_base32() {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let ok = std::process::Command::new("git")
+    let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
         .args(args)
         .output()
-        .unwrap()
-        .status
-        .success();
-    assert!(ok, "git {args:?} failed");
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// A checkout Git hangs on: its `HEAD` a FIFO nobody writes.
@@ -774,6 +854,35 @@ fn hanging_checkout(dir: &Path) {
     std::fs::create_dir_all(dir.join(".git/refs")).unwrap();
     let head = std::ffi::CString::new(dir.join(".git/HEAD").to_str().unwrap()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(head.as_ptr(), 0o600) }, 0);
+}
+
+/// A worktree at `wt` of a bare clone `<repos>/<slug>.git`, as Atem makes
+/// one.
+fn atem_clone(fx: &Fx, repos: &Path, slug: &str, wt: &Path) {
+    let src = fx.base.join(format!("src-{slug}"));
+    if !src.exists() {
+        std::fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-q"]);
+        git(&src, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    }
+    std::fs::create_dir_all(repos).unwrap();
+    let bare = repos.join(format!("{slug}.git"));
+    if !bare.exists() {
+        git(
+            repos,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                src.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+    }
+    git(
+        &bare,
+        &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+    );
 }
 
 #[test]
@@ -869,6 +978,170 @@ fn git_runs_bounded() {
     assert_eq!(git::read_bounded(&b"abc"[..], git::MAX_OUTPUT), b"abc");
 }
 
+// --- created: Atem's clones and markers ---
+
+#[test]
+fn an_atem_clone_is_a_worktree_linked_into_the_bare_clones() {
+    let fx = Fx::new();
+    let repos = fx.base.join("state/repos");
+    let ws = fx.base.join("r/ws");
+    fx.dir("r");
+    atem_clone(&fx, &repos, "repo", &ws);
+    let info: CloneInfo = atem_clone_of(&ws, &repos).unwrap();
+    assert_eq!(info.worktree_name, "ws");
+    assert!(info.bare.ends_with("repo.git"), "{info:?}");
+    // Another spelling of the store (canonical or not) works the same.
+    let canonical = std::fs::canonicalize(&repos).unwrap();
+    assert!(atem_clone_of(&ws, &canonical).is_some());
+    // Another store isn't Atem's.
+    assert_eq!(atem_clone_of(&ws, &fx.dir("other-repos")), None);
+
+    // An ordinary clone (`.git` a directory) isn't.
+    let own = fx.dir("r/own");
+    git(&own, &["init", "-q"]);
+    assert_eq!(atem_clone_of(&own, &repos), None);
+    // Nor a directory without `.git`.
+    assert_eq!(atem_clone_of(&fx.dir("r/plain"), &repos), None);
+
+    let gitfile = |name: &str, text: &[u8]| {
+        let dir = fx.dir(&format!("r/{name}"));
+        std::fs::write(dir.join(".git"), text).unwrap();
+        dir
+    };
+    let wt = repos.join("repo.git/worktrees/ws");
+    let line = format!("gitdir: {}\n", wt.display());
+    assert!(atem_clone_of(&gitfile("copy", line.as_bytes()), &repos).is_some());
+    // Its metadata gone: still Atem's (the safe direction for a launch).
+    let gone = format!(
+        "gitdir: {}\n",
+        repos.join("repo.git/worktrees/gone").display()
+    );
+    assert!(atem_clone_of(&gitfile("pruned", gone.as_bytes()), &repos).is_some());
+    // A relative path, as `worktree.useRelativePaths` writes it.
+    let relative = gitfile("rel", b"gitdir: ../../state/repos/repo.git/worktrees/ws\n");
+    assert!(atem_clone_of(&relative, &repos).is_some());
+    for (name, text) in [
+        ("two-lines", format!("{}gitdir: {}\n", line, wt.display())),
+        ("no-prefix", format!("{}\n", wt.display())),
+        (
+            "bare-itself",
+            format!("gitdir: {}\n", repos.join("repo.git").display()),
+        ),
+        (
+            "deeper",
+            format!("gitdir: {}\n", wt.join("extra").display()),
+        ),
+        (
+            "elsewhere",
+            format!("gitdir: {}\n", fx.base.join("x.git/worktrees/ws").display()),
+        ),
+        (
+            "escapes",
+            format!("gitdir: {}/../../x.git/worktrees/ws\n", repos.display()),
+        ),
+        (
+            "not-a-git-dir",
+            format!("gitdir: {}\n", repos.join("x/worktrees/ws").display()),
+        ),
+    ] {
+        assert_eq!(
+            atem_clone_of(&gitfile(name, text.as_bytes()), &repos),
+            None,
+            "{name}"
+        );
+    }
+    // Over 4 KiB.
+    let mut long = line.clone().into_bytes();
+    long.resize(5000, b'\n');
+    assert_eq!(atem_clone_of(&gitfile("long", &long), &repos), None);
+    // `.git` a symlink to a good file.
+    let linked = fx.dir("r/linked");
+    symlink(ws.join(".git"), linked.join(".git")).unwrap();
+    assert_eq!(atem_clone_of(&linked, &repos), None);
+}
+
+/// Inside a created clone, through any spelling or identity, is that
+/// clone: decided by content, so a renumbered identity (a remount, a
+/// restore) changes nothing.
+#[test]
+fn a_created_clone_encloses_its_tree_whatever_its_identity() {
+    let fx = Fx::new();
+    let root = fx.root("r");
+    let repos = fx.base.join("state/repos");
+    let ws = fx.base.join("r/a/ws");
+    fx.dir("r/a");
+    atem_clone(&fx, &repos, "repo", &ws);
+    fx.dir("r/a/ws/sub/deeper");
+    let mut roots = fx.roots(&["r"]);
+    let at = roots.existing(&rp(&root, "a/ws/sub/deeper")).unwrap();
+    let (found, info) = created_clone_enclosing(&at.dirs_from_slash(), &repos).unwrap();
+    assert_eq!(found, ws);
+    assert_eq!(info.worktree_name, "ws");
+    // Renumbered: the same answer.
+    roots.checker.renumbered.insert(
+        ws.clone(),
+        DirId {
+            dev: 4242,
+            ino: 4242,
+            born: None,
+        },
+    );
+    let at = roots.existing(&rp(&root, "a/ws/sub")).unwrap();
+    assert_eq!(at.chain()[2].dev, 4242);
+    assert_eq!(
+        created_clone_enclosing(&at.dirs_from_slash(), &repos).map(|(dir, _)| dir),
+        Some(ws.clone())
+    );
+    // Outside it: none.
+    let outside = roots.existing(&rp(&root, "a")).unwrap();
+    assert_eq!(
+        created_clone_enclosing(&outside.dirs_from_slash(), &repos),
+        None
+    );
+    // The outermost wins.
+    let inner = fx.base.join("r/a/ws/sub/inner");
+    atem_clone(&fx, &repos, "other", &inner);
+    let at = roots.existing(&rp(&root, "a/ws/sub/inner")).unwrap();
+    assert_eq!(
+        created_clone_enclosing(&at.dirs_from_slash(), &repos).map(|(dir, _)| dir),
+        Some(ws)
+    );
+}
+
+#[test]
+fn markers_name_their_workspace_exactly() {
+    let fx = Fx::new();
+    let dir = fx.dir("ws");
+    let id = "ws-abcdefgh2345";
+    assert!(!marker_matches(&dir, id));
+    write_marker(&dir, id).unwrap();
+    let meta = std::fs::symlink_metadata(dir.join(MARKER)).unwrap();
+    assert_eq!(meta.mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read(dir.join(MARKER)).unwrap(), id.as_bytes());
+    assert!(marker_matches(&dir, id));
+    assert!(!marker_matches(&dir, "ws-aaaaaaaaaaaa"));
+    assert!(!marker_matches(&dir, "not-an-id"));
+    // Never over an existing one.
+    assert!(write_marker(&dir, "ws-aaaaaaaaaaaa").is_err());
+    assert!(write_marker(&fx.dir("other"), "not-an-id").is_err());
+    // A changed one.
+    for text in [&b"ws-abcdefgh2345\n"[..], b" ws-abcdefgh2345", b""] {
+        std::fs::write(dir.join(MARKER), text).unwrap();
+        assert!(!marker_matches(&dir, id), "{text:?}");
+    }
+    // A symlink to a good one.
+    let good = fx.dir("good");
+    write_marker(&good, id).unwrap();
+    let linked = fx.dir("linked");
+    symlink(good.join(MARKER), linked.join(MARKER)).unwrap();
+    assert!(!marker_matches(&linked, id));
+    // Never written through a symlink either.
+    let dangling = fx.dir("dangling");
+    symlink(fx.base.join("target"), dangling.join(MARKER)).unwrap();
+    assert!(write_marker(&dangling, id).is_err());
+    assert!(!fx.base.join("target").exists());
+}
+
 // --- the store ---
 
 fn db() -> Connection {
@@ -880,16 +1153,27 @@ fn db() -> Connection {
 }
 
 fn dir_id(ino: u64) -> DirId {
-    DirId { dev: 7, ino }
+    DirId {
+        dev: 7,
+        ino,
+        born: None,
+    }
 }
 
-/// A resolved directory with a crafted chain (`ids` from the root down).
-fn at(root: &str, path: &str, chain: &[u64]) -> Resolved {
+/// No roots: every crafted record's path is `Unusable`, kept as it is.
+fn no_roots() -> Roots {
+    Roots::checked(&[], None, checker(&[])).unwrap()
+}
+
+/// A resolved directory with a crafted chain (`inos` from the root down).
+fn at(root: &str, path: &str, inos: &[u64]) -> Resolved {
+    let chain: Vec<DirId> = inos.iter().map(|&ino| dir_id(ino)).collect();
     Resolved {
         root: root.to_string(),
         path: path.to_string(),
         dir: PathBuf::from("/nowhere").join(path),
-        chain: chain.iter().map(|&ino| dir_id(ino)).collect(),
+        id: *chain.last().unwrap(),
+        chain,
     }
 }
 
@@ -916,9 +1200,11 @@ fn created(id: &str, path: &str, ino: u64) -> WorkspaceRow {
 #[test]
 fn the_store_records_a_directory_once_whatever_spells_it() {
     let db = db();
-    let store = WorkspaceStore::new(&db);
+    let repos = PathBuf::from("/nowhere/repos");
+    let store = WorkspaceStore::new(&db, &repos);
+    let roots = no_roots();
     let row = store
-        .record_existing(&at("~/Dev", "proj", &[1, 2]), "local:proj", 1_000)
+        .record_existing(&roots, &at("~/Dev", "proj", &[1, 2]), "local:proj", 1_000)
         .unwrap();
     assert!(is_workspace_id(&row.id));
     assert_eq!(
@@ -943,25 +1229,21 @@ fn the_store_records_a_directory_once_whatever_spells_it() {
     );
     // Again, and through another spelling: the same record, as first
     // recorded.
-    assert_eq!(
-        store
-            .record_existing(&at("~/Dev", "proj", &[1, 2]), "local:proj", 2_000)
-            .unwrap(),
-        row
-    );
-    assert_eq!(
-        store
-            .record_existing(&at("~/Dev", "PROJ", &[1, 2]), "local:PROJ", 3_000)
-            .unwrap(),
-        row
-    );
+    for path in ["proj", "PROJ"] {
+        assert_eq!(
+            store
+                .record_existing(&roots, &at("~/Dev", path, &[1, 2]), "local:x", 2_000)
+                .unwrap(),
+            row
+        );
+    }
     assert_eq!(store.by_id(&row.id).unwrap(), Some(row.clone()));
     assert_eq!(store.by_dir(dir_id(2)).unwrap(), Some(row.clone()));
     assert_eq!(store.by_dir(dir_id(3)).unwrap(), None);
     assert_eq!(store.by_id("ws-aaaaaaaaaaaa").unwrap(), None);
     // The root itself is a place too.
     let at_root = store
-        .record_existing(&at("~/Dev", "", &[1]), "local:Dev", 3_000)
+        .record_existing(&roots, &at("~/Dev", "", &[1]), "local:Dev", 3_000)
         .unwrap();
     assert_ne!(at_root.id, row.id);
     assert_eq!(store.created_count().unwrap(), 0);
@@ -970,7 +1252,9 @@ fn the_store_records_a_directory_once_whatever_spells_it() {
 #[test]
 fn recording_inside_a_created_workspace_is_that_workspace() {
     let db = db();
-    let store = WorkspaceStore::new(&db);
+    let repos = PathBuf::from("/nowhere/repos");
+    let store = WorkspaceStore::new(&db, &repos);
+    let roots = no_roots();
     let ws = created("ws-aaaaaaaaaaaa", "a/ws", 3);
     store.insert_created(&ws).unwrap();
     // Its own directory, through any spelling, and anything inside it.
@@ -981,7 +1265,7 @@ fn recording_inside_a_created_workspace_is_that_workspace() {
     ] {
         assert_eq!(
             store
-                .record_existing(&at("~/Dev", path, chain), "local:x", 5)
+                .record_existing(&roots, &at("~/Dev", path, chain), "local:x", 5)
                 .unwrap(),
             ws,
             "{path}"
@@ -993,7 +1277,8 @@ fn recording_inside_a_created_workspace_is_that_workspace() {
 #[test]
 fn the_store_keeps_one_live_record_per_directory() {
     let db = db();
-    let store = WorkspaceStore::new(&db);
+    let repos = PathBuf::from("/nowhere/repos");
+    let store = WorkspaceStore::new(&db, &repos);
     let a = created("ws-aaaaaaaaaaaa", "a", 2);
     store.insert_created(&a).unwrap();
     assert_eq!(store.by_id(&a.id).unwrap(), Some(a.clone()));
@@ -1035,7 +1320,8 @@ fn the_store_keeps_one_live_record_per_directory() {
 #[test]
 fn the_store_lists_and_counts_live_records() {
     let db = db();
-    let store = WorkspaceStore::new(&db);
+    let repos = PathBuf::from("/nowhere/repos");
+    let store = WorkspaceStore::new(&db, &repos);
     store
         .insert_created(&created("ws-cccccccccccc", "c", 3))
         .unwrap();
@@ -1046,7 +1332,7 @@ fn the_store_lists_and_counts_live_records() {
         .insert_created(&created("ws-dddddddddddd", "d", 4))
         .unwrap();
     let existing = store
-        .record_existing(&at("~/Dev", "e", &[0, 5]), "local:e", 1)
+        .record_existing(&no_roots(), &at("~/Dev", "e", &[0, 5]), "local:e", 1)
         .unwrap();
     store
         .set_state("ws-dddddddddddd", WorkspaceState::Deleted, None)
@@ -1085,7 +1371,8 @@ fn the_store_lists_and_counts_live_records() {
 #[test]
 fn the_store_leaves_out_a_record_it_cannot_read() {
     let db = db();
-    let store = WorkspaceStore::new(&db);
+    let repos = PathBuf::from("/nowhere/repos");
+    let store = WorkspaceStore::new(&db, &repos);
     let good = created("ws-aaaaaaaaaaaa", "a", 1);
     store.insert_created(&good).unwrap();
     // Rows the schema takes but this build doesn't: an id, a path and a
@@ -1111,9 +1398,10 @@ fn the_store_leaves_out_a_record_it_cannot_read() {
 #[test]
 fn the_store_touches_forward_only() {
     let db = db();
-    let store = WorkspaceStore::new(&db);
+    let repos = PathBuf::from("/nowhere/repos");
+    let store = WorkspaceStore::new(&db, &repos);
     let row = store
-        .record_existing(&at("~/Dev", "p", &[0, 1]), "local:p", 1_000)
+        .record_existing(&no_roots(), &at("~/Dev", "p", &[0, 1]), "local:p", 1_000)
         .unwrap();
     store.touch(&row.id, 5_000).unwrap();
     assert_eq!(store.by_id(&row.id).unwrap().unwrap().last_used, 5_000);
@@ -1125,27 +1413,29 @@ fn the_store_touches_forward_only() {
 #[test]
 fn a_created_workspace_encloses_its_whole_tree() {
     let db = db();
-    let store = WorkspaceStore::new(&db);
+    let repos = PathBuf::from("/nowhere/repos");
+    let store = WorkspaceStore::new(&db, &repos);
+    let roots = no_roots();
     let ws = created("ws-aaaaaaaaaaaa", "a/ws", 3);
     store.insert_created(&ws).unwrap();
     store
-        .record_existing(&at("~/Dev", "b", &[1, 8]), "local:b", 1)
+        .record_existing(&roots, &at("~/Dev", "b", &[1, 8]), "local:b", 1)
         .unwrap();
     let mut gone = created("ws-gggggggggggg", "gone", 9);
     gone.state = WorkspaceState::Deleted;
     store.insert_created(&gone).unwrap();
-    let chain = |inos: &[u64]| inos.iter().map(|&i| dir_id(i)).collect::<Vec<_>>();
+    let chain = |inos: &[u64]| ids(inos);
     assert_eq!(
-        store.enclosing(&chain(&[1, 2, 3])).unwrap(),
+        store.enclosing(&roots, &chain(&[1, 2, 3])).unwrap(),
         Some(ws.clone())
     );
     assert_eq!(
-        store.enclosing(&chain(&[1, 2, 3, 4, 5])).unwrap(),
+        store.enclosing(&roots, &chain(&[1, 2, 3, 4, 5])).unwrap(),
         Some(ws.clone())
     );
     // Another root reaching it (a bind mount, another spelling).
     assert_eq!(
-        store.enclosing(&chain(&[20, 3, 4])).unwrap(),
+        store.enclosing(&roots, &chain(&[20, 3, 4])).unwrap(),
         Some(ws.clone())
     );
     for inos in [
@@ -1156,45 +1446,313 @@ fn a_created_workspace_encloses_its_whole_tree() {
         &[1, 8, 4],
         &[1, 9],
     ] {
-        assert_eq!(store.enclosing(&chain(inos)).unwrap(), None, "{inos:?}");
+        assert_eq!(
+            store.enclosing(&roots, &chain(inos)).unwrap(),
+            None,
+            "{inos:?}"
+        );
     }
     // The outermost first.
     store
         .insert_created(&created("ws-iiiiiiiiiiii", "a/ws/inner", 4))
         .unwrap();
     assert_eq!(
-        store.enclosing(&chain(&[1, 2, 3, 4])).unwrap(),
+        store.enclosing(&roots, &chain(&[1, 2, 3, 4])).unwrap(),
         Some(ws.clone())
     );
     assert_eq!(
-        store.enclosing(&chain(&[1, 4])).unwrap().unwrap().id,
+        store
+            .enclosing(&roots, &chain(&[1, 4]))
+            .unwrap()
+            .unwrap()
+            .id,
         "ws-iiiiiiiiiiii"
     );
+}
+
+/// A record holding a device and inode whose birth time differs is of a
+/// directory that's gone: the inode was reused.
+#[test]
+fn a_reused_inode_never_inherits_a_record() {
+    let db = db();
+    let repos = PathBuf::from("/nowhere/repos");
+    let store = WorkspaceStore::new(&db, &repos);
+    let roots = no_roots();
+    let mut old = created("ws-aaaaaaaaaaaa", "old", 3);
+    old.dir_id.born = Some(100);
+    store.insert_created(&old).unwrap();
+    let mut new = at("~/Dev", "new", &[1, 3]);
+    new.id.born = Some(200);
+    new.chain[1].born = Some(200);
+    let row = store.record_existing(&roots, &new, "local:new", 5).unwrap();
+    assert_ne!(row.id, old.id);
+    assert_eq!(row.kind, WorkspaceKind::Existing);
+    assert_eq!(row.path, "new");
+    let old = store.by_id(&old.id).unwrap().unwrap();
+    assert_eq!(old.state, WorkspaceState::Deleted);
+    assert_eq!(old.reason.as_deref(), Some(DIRECTORY_GONE));
+}
+
+// --- records checked on disk ---
+
+/// A temp root, a workspace store over a fresh database and its repos.
+struct Disk {
+    fx: Fx,
+    root: String,
+    roots: Roots,
+    repos: PathBuf,
+    db: Connection,
+}
+
+impl Disk {
+    fn new(dirs: &[&str]) -> Disk {
+        let fx = Fx::new();
+        let root = fx.root("r");
+        for d in dirs {
+            fx.dir(&format!("r/{d}"));
+        }
+        let roots = fx.roots(&["r"]);
+        let repos = fx.base.join("state/repos");
+        Disk {
+            fx,
+            root,
+            roots,
+            repos,
+            db: db(),
+        }
+    }
+
+    fn store(&self) -> WorkspaceStore<'_> {
+        WorkspaceStore::new(&self.db, &self.repos)
+    }
+
+    fn at(&self, path: &str) -> Resolved {
+        self.roots.existing(&rp(&self.root, path)).unwrap()
+    }
+
+    fn renumber(&mut self, path: &str, ino: u64) -> DirId {
+        let id = DirId {
+            dev: 4242,
+            ino,
+            born: None,
+        };
+        self.roots
+            .checker
+            .renumbered
+            .insert(self.fx.base.join("r").join(path), id);
+        id
+    }
+
+    /// A created record of `path` as it is now.
+    fn created(&self, id: &str, path: &str, repo: bool) -> WorkspaceRow {
+        let mut row = created(id, path, 0);
+        row.root = self.root.clone();
+        row.dir_id = self.at(path).id();
+        if !repo {
+            row.repo = None;
+            row.git_ref = None;
+            row.branch = None;
+        }
+        row
+    }
+}
+
+#[test]
+fn a_record_is_current_while_its_path_leads_to_its_directory() {
+    let disk = Disk::new(&["p"]);
+    let store = disk.store();
+    let row = store
+        .record_existing(&disk.roots, &disk.at("p"), "local:p", 1)
+        .unwrap();
+    match store.validated(&disk.roots, &row).unwrap() {
+        Validity::Current { row: now, at } => {
+            assert_eq!(now, row);
+            assert_eq!(at.dir(), disk.fx.base.join("r/p"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_record_whose_directory_is_gone_is_deleted_at_its_use() {
+    let mut disk = Disk::new(&["p", "q"]);
+    let p = disk
+        .store()
+        .record_existing(&disk.roots, &disk.at("p"), "local:p", 1)
+        .unwrap();
+    let q = disk
+        .store()
+        .record_existing(&disk.roots, &disk.at("q"), "local:q", 1)
+        .unwrap();
+    // `p` removed.
+    std::fs::remove_dir(disk.fx.base.join("r/p")).unwrap();
+    assert_eq!(
+        disk.store().validated(&disk.roots, &p).unwrap(),
+        Validity::Gone
+    );
+    let p = disk.store().by_id(&p.id).unwrap().unwrap();
+    assert_eq!(p.state, WorkspaceState::Deleted);
+    assert_eq!(p.reason.as_deref(), Some(DIRECTORY_GONE));
+    // Another directory at `q` now (removed and made again: same spelling,
+    // another identity).
+    disk.renumber("q", 77);
+    assert_eq!(
+        disk.store().validated(&disk.roots, &q).unwrap(),
+        Validity::Gone
+    );
+    assert_eq!(disk.store().list().unwrap(), Vec::<WorkspaceRow>::new());
+}
+
+#[test]
+fn a_record_whose_path_cannot_be_checked_is_kept() {
+    let mut disk = Disk::new(&["p"]);
+    let row = disk
+        .store()
+        .record_existing(&disk.roots, &disk.at("p"), "local:p", 1)
+        .unwrap();
+    disk.roots.checker.foreign = [disk.fx.base.join("r/p")].into();
+    assert_eq!(
+        disk.store().validated(&disk.roots, &row).unwrap(),
+        Validity::Unusable(PathRefusal::NotOwned)
+    );
+    assert_eq!(disk.store().list().unwrap(), vec![row.clone()]);
+    // A root no longer configured.
+    let roots = no_roots();
+    assert_eq!(
+        disk.store().validated(&roots, &row).unwrap(),
+        Validity::Unusable(PathRefusal::UnknownRoot)
+    );
+    assert_eq!(disk.store().list().unwrap(), vec![row]);
+}
+
+/// Inode reuse: a new directory gets the identity a removed one's record
+/// holds. The stale record is retired, never inherited.
+#[test]
+fn recording_after_an_inode_is_reused_retires_the_stale_record() {
+    let mut disk = Disk::new(&["old", "new"]);
+    let old = disk
+        .store()
+        .record_existing(&disk.roots, &disk.at("old"), "local:old", 1)
+        .unwrap();
+    std::fs::remove_dir(disk.fx.base.join("r/old")).unwrap();
+    disk.roots
+        .checker
+        .renumbered
+        .insert(disk.fx.base.join("r/new"), old.dir_id);
+    let new = disk.at("new");
+    assert!(new.id().same(&old.dir_id));
+    let row = disk
+        .store()
+        .record_existing(&disk.roots, &new, "local:new", 2)
+        .unwrap();
+    assert_ne!(row.id, old.id);
+    assert_eq!(
+        (row.path.as_str(), row.project.as_str()),
+        ("new", "local:new")
+    );
+    let old = disk.store().by_id(&old.id).unwrap().unwrap();
+    assert_eq!(old.state, WorkspaceState::Deleted);
+    assert_eq!(old.reason.as_deref(), Some(DIRECTORY_GONE));
+}
+
+/// A remount or a restore renumbers a created workspace: its content
+/// still proves it, so its record follows it.
+#[test]
+fn a_renumbered_created_workspace_keeps_its_record_by_its_content() {
+    let mut disk = Disk::new(&["plain", "marked", "theirs"]);
+    let ws = disk.fx.base.join("r/clone");
+    atem_clone(&disk.fx, &disk.repos, "repo", &ws);
+    let clone = disk.created("ws-cccccccccccc", "clone", true);
+    let marked = disk.created("ws-mmmmmmmmmmmm", "marked", false);
+    write_marker(&disk.fx.base.join("r/marked"), &marked.id).unwrap();
+    let plain = disk.created("ws-pppppppppppp", "plain", false);
+    let theirs = disk.created("ws-tttttttttttt", "theirs", false);
+    write_marker(&disk.fx.base.join("r/theirs"), "ws-zzzzzzzzzzzz").unwrap();
+    for row in [&clone, &marked, &plain, &theirs] {
+        disk.store().insert_created(row).unwrap();
+    }
+    let new_clone = disk.renumber("clone", 1);
+    let new_marked = disk.renumber("marked", 2);
+    disk.renumber("plain", 3);
+    disk.renumber("theirs", 4);
+
+    // By identity, the clone isn't found any more until its record is
+    // checked; by content it always is.
+    let inside = disk.at("clone");
+    assert_eq!(
+        created_clone_enclosing(&inside.dirs_from_slash(), &disk.repos).map(|(d, _)| d),
+        Some(ws.clone())
+    );
+    // Checked: the clone and the marked directory follow their content.
+    match disk.store().validated(&disk.roots, &clone).unwrap() {
+        Validity::Current { row, .. } => assert_eq!(row.dir_id, new_clone),
+        other => panic!("{other:?}"),
+    }
+    match disk.store().validated(&disk.roots, &marked).unwrap() {
+        Validity::Current { row, .. } => assert_eq!(row.dir_id, new_marked),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        disk.store()
+            .enclosing(&disk.roots, inside.chain())
+            .unwrap()
+            .map(|r| r.id),
+        Some(clone.id.clone())
+    );
+    // No marker, or another workspace's: gone.
+    for row in [&plain, &theirs] {
+        assert_eq!(
+            disk.store().validated(&disk.roots, row).unwrap(),
+            Validity::Gone,
+            "{}",
+            row.id
+        );
+    }
+    let live: Vec<String> = disk
+        .store()
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(live, vec![clone.id, marked.id]);
 }
 
 /// On disk: a created workspace reached through another spelling of its
 /// path is that workspace.
 #[test]
 fn a_created_workspace_is_found_through_another_spelling() {
-    let fx = Fx::new();
-    let root = fx.root("r");
-    let dir = fx.dir("r/a/ws/sub");
-    let roots = fx.roots(&["r"]);
-    let db = db();
-    let store = WorkspaceStore::new(&db);
-    let ws_at = roots.existing(&rp(&root, "a/ws")).unwrap();
-    let mut ws = created("ws-aaaaaaaaaaaa", "a/ws", 0);
-    ws.root = root.clone();
-    ws.dir_id = ws_at.id();
-    store.insert_created(&ws).unwrap();
-    let inside = roots.existing(&rp(&root, "a/ws/sub")).unwrap();
-    assert_eq!(inside.dir, dir);
-    assert_eq!(store.enclosing(&inside.chain).unwrap(), Some(ws.clone()));
-    if fx.case_insensitive() {
-        let alias = roots.existing(&rp(&root, "A/WS")).unwrap();
+    let mut disk = Disk::new(&["a/ws/sub", "alias"]);
+    let ws = disk.created("ws-aaaaaaaaaaaa", "a/ws", false);
+    write_marker(&disk.fx.base.join("r/a/ws"), &ws.id).unwrap();
+    disk.store().insert_created(&ws).unwrap();
+    let inside = disk.at("a/ws/sub");
+    assert_eq!(
+        disk.store().enclosing(&disk.roots, inside.chain()).unwrap(),
+        Some(ws.clone())
+    );
+    // The identity seam: `alias` is `a/ws` under another name.
+    disk.roots
+        .checker
+        .renumbered
+        .insert(disk.fx.base.join("r/alias"), ws.dir_id);
+    let alias = disk.at("alias");
+    assert_eq!(
+        disk.store()
+            .record_existing(&disk.roots, &alias, "local:alias", 1)
+            .unwrap(),
+        ws
+    );
+    if disk.fx.case_insensitive() {
+        let roots = disk.fx.roots(&["r"]);
+        let alias = roots.existing(&rp(&disk.root, "A/WS")).unwrap();
         assert_eq!(alias.id(), ws.dir_id);
-        assert_eq!(store.enclosing(&alias.chain).unwrap(), Some(ws.clone()));
-        assert_eq!(store.record_existing(&alias, "local:WS", 1).unwrap(), ws);
+        assert_eq!(
+            disk.store()
+                .record_existing(&roots, &alias, "local:WS", 1)
+                .unwrap(),
+            ws
+        );
     }
 }
 
@@ -1202,14 +1760,17 @@ fn a_created_workspace_is_found_through_another_spelling() {
 fn the_workspace_db_is_a_private_file_of_its_own() {
     let fx = Fx::new();
     let state = fx.dir("state");
+    let roots = no_roots();
     let wdb = WorkspaceDb::open(&state).unwrap();
     let row = wdb
         .store()
-        .record_existing(&at("~/Dev", "p", &[0, 1]), "local:p", 1)
+        .record_existing(&roots, &at("~/Dev", "p", &[0, 1]), "local:p", 1)
         .unwrap();
     drop(wdb);
     let meta = std::fs::symlink_metadata(state.join(DB_FILE)).unwrap();
     assert_eq!(meta.mode() & 0o777, 0o600);
+    assert_eq!(repos_dir(&state), state.join(REPOS_DIR));
+    assert_eq!(REPOS_DIR, "repos");
     // Kept across an open, and by a second connection.
     let wdb = WorkspaceDb::open(&state).unwrap();
     let other = WorkspaceDb::open(&state).unwrap();
@@ -1217,7 +1778,7 @@ fn the_workspace_db_is_a_private_file_of_its_own() {
     assert_eq!(
         other
             .store()
-            .record_existing(&at("~/Dev", "P", &[0, 1]), "local:P", 2)
+            .record_existing(&roots, &at("~/Dev", "P", &[0, 1]), "local:P", 2)
             .unwrap(),
         row
     );
@@ -1302,18 +1863,24 @@ fn browse_leaves_out_what_a_request_there_would_be_refused() {
     fx.mode("r/sticky", 0o1777);
     fx.mode("r/group", 0o775);
     let mut roots = fx.roots(&["r"]);
-    roots.owner.foreign = [fx.base.join("r/theirs")].into();
+    roots.checker.foreign = [fx.base.join("r/theirs")].into();
     let (known, live) = none();
     let (entries, more) = browse(&roots, &rp(&root, ""), &known, &live).unwrap();
-    assert_eq!(names(&entries), vec!["group", "mine", "sticky"]);
+    assert_eq!(names(&entries), vec!["group", "mine"]);
     assert!(!more);
+    // A shared group's write: left out too.
+    roots.checker.private_gid = None;
+    let (entries, _) = browse(&roots, &rp(&root, ""), &known, &live).unwrap();
+    assert_eq!(names(&entries), vec!["mine"]);
 }
 
 #[test]
 fn browse_lists_at_most_the_first_256() {
     let fx = Fx::new();
     let root = fx.root("r");
-    for i in 0..300 {
+    // Made out of order: the scan keeps the smallest whatever it reads
+    // first.
+    for i in (0..300).rev() {
         fx.dir(&format!("r/d{i:03}"));
     }
     let s = fx.root("s");
@@ -1438,7 +2005,7 @@ fn browse_refuses_what_existing_refuses() {
     fx.dir("r/.hidden");
     fx.dir("r/theirs");
     let mut roots = fx.roots(&["r"]);
-    roots.owner.foreign = [fx.base.join("r/theirs")].into();
+    roots.checker.foreign = [fx.base.join("r/theirs")].into();
     let (known, live) = none();
     let refused = |rp: RootPath| browse(&roots, &rp, &known, &live).unwrap_err();
     assert_eq!(refused(rp("/elsewhere", "")), PathRefusal::UnknownRoot);

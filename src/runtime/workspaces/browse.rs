@@ -2,11 +2,16 @@
 //! workspaces"): one directory's subdirectories under a root, read when
 //! asked, like a file picker's. Blocking (the disk, and Git once per
 //! checkout listed, bounded): callers run it off the async pass, in
-//! `spawn_blocking`.
+//! `spawn_blocking`. Git is bounded, the disk isn't: a directory on a hung
+//! mount (NFS, FUSE) can block a browse in `readdir` or `lstat`, so the
+//! caller bounds how many browses run at once and answers `busy` on its
+//! own timeout.
 use super::{DirId, Own, PathRefusal, Roots, io_refusal, project_key_until};
 use atem_client::session::workspace::{
     BrowseEntry, MAX_BROWSE, RootPath, browse_name_ok, is_workspace_id,
 };
+use std::cmp::Ordering as Order;
+use std::collections::BinaryHeap;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -57,29 +62,44 @@ pub(super) fn browse_limited(
     limits: Limits,
 ) -> Result<(Vec<BrowseEntry>, bool), PathRefusal> {
     let at = roots.existing(rp)?;
-    let read = std::fs::read_dir(&at.dir).map_err(|e| io_refusal(&e))?;
-    let mut eligible: Vec<(String, DirId)> = read
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name().into_string().ok()?;
-            if !browse_name_ok(&name) {
-                return None;
-            }
-            // `DirEntry::metadata` doesn't follow a symlink.
-            let meta = entry.metadata().ok()?;
-            roots
-                .owner
-                .judge(&at.dir.join(&name), &meta, Own::User)
-                .ok()?;
-            Some((name, DirId::of(&meta)))
-        })
+    let dir = at.dir();
+    let read = std::fs::read_dir(dir).map_err(|e| io_refusal(&e))?;
+    // The MAX_BROWSE + 1 smallest names listable, kept while reading (a
+    // directory of any size costs no more): the largest on top.
+    let mut smallest: BinaryHeap<ByName> = BinaryHeap::with_capacity(MAX_BROWSE + 2);
+    for entry in read {
+        let Ok(entry) = entry else { continue };
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !browse_name_ok(&name) {
+            continue;
+        }
+        if smallest.len() > MAX_BROWSE && smallest.peek().is_some_and(|top| name >= top.0) {
+            continue;
+        }
+        // `DirEntry::metadata` doesn't follow a symlink.
+        let Ok(meta) = entry.metadata() else { continue };
+        let child = dir.join(&name);
+        if roots.checker.judge(&child, &meta, Own::User).is_err() {
+            continue;
+        }
+        let id = roots.checker.id_of(&child, &meta);
+        smallest.push(ByName(name, id));
+        if smallest.len() > MAX_BROWSE + 1 {
+            smallest.pop();
+        }
+    }
+    let mut eligible: Vec<(String, DirId)> = smallest
+        .into_sorted_vec()
+        .into_iter()
+        .map(|ByName(name, id)| (name, id))
         .collect();
-    eligible.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let more = eligible.len() > MAX_BROWSE;
     eligible.truncate(MAX_BROWSE);
     let checkouts: Vec<PathBuf> = eligible
         .iter()
-        .map(|(name, _)| at.dir.join(name))
+        .map(|(name, _)| dir.join(name))
         .filter(|dir| is_checkout(dir))
         .collect();
     let mut keys: HashMap<PathBuf, String> = checkouts
@@ -90,7 +110,7 @@ pub(super) fn browse_limited(
     let entries = eligible
         .into_iter()
         .map(|(name, id)| {
-            let project = keys.remove(&at.dir.join(&name));
+            let project = keys.remove(&dir.join(&name));
             BrowseEntry {
                 git: project.is_some(),
                 project,
@@ -101,6 +121,30 @@ pub(super) fn browse_limited(
         })
         .collect();
     Ok((entries, more))
+}
+
+/// A listable subdirectory, ordered by its name alone (one directory's
+/// names are distinct).
+struct ByName(String, DirId);
+
+impl PartialEq for ByName {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for ByName {}
+
+impl PartialOrd for ByName {
+    fn partial_cmp(&self, other: &Self) -> Option<Order> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ByName {
+    fn cmp(&self, other: &Self) -> Order {
+        self.0.cmp(&other.0)
+    }
 }
 
 /// A Git checkout: `.git` in it, a directory (a clone) or a file (a

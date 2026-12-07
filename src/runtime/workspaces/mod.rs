@@ -4,22 +4,26 @@
 //!
 //! - [`Roots`]: the configured roots, and every directory a request or a
 //!   record names under them, checked on disk at each use from `/` down
-//!   ([`Resolved`]: the directory and its identity chain);
+//!   ([`Resolved`]);
+//! - [`created`]: whether Atem created a directory, decided by what's in it,
+//!   never by a record: a worktree linked into Atem's own bare clones
+//!   ([`atem_clone_of`], [`created_clone_enclosing`]) or a directory
+//!   holding its workspace's marker ([`marker_matches`]). That holds across
+//!   reboots, remounts, restores, renames, reused inodes and any spelling;
 //! - [`WorkspaceDb`] and [`WorkspaceStore`]: the workspaces Atem has used or
 //!   made, in `runtime/workspaces.sqlite`, a file of its own (a new host
-//!   identity retires the host-work store, never this), one live record per
-//!   directory by its identity on disk ([`DirId`]), never by its spelling;
+//!   identity retires the host-work store, never this). Bookkeeping, keyed
+//!   by the directory's identity ([`DirId`]) and checked again on disk at
+//!   every use ([`WorkspaceStore::validated`]): an identity isn't durable
+//!   (a device number changes at a remount, a restore changes inodes, an
+//!   inode is reused at once), so no decision about what a directory is
+//!   rests on a record;
 //! - [`browse`](browse::browse): one directory's subdirectories, for a
 //!   picker;
 //! - [`git`]: Git, bounded.
 //!
-//! A directory is known by its identity (`st_dev`, `st_ino`), not by how a
-//! request spells it: on a case-insensitive filesystem (macOS's default),
-//! through another root or a bind mount, `A/WS` is the created workspace at
-//! `a/ws` ([`WorkspaceStore::enclosing`]), never a second, existing one.
-//!
-//! [`project_key`] and [`browse`](browse::browse) run Git and every check
-//! here reads the disk: callers run them off the async pass
+//! [`project_key`], [`browse`](browse::browse) and every check here read
+//! the disk (and Git): callers run them off the async pass
 //! (`spawn_blocking`).
 // Wired into launches and the workspace requests by the next steps of
 // designs/agent-workspaces.md's Stage 1.
@@ -27,30 +31,46 @@
 
 use anyhow::{Result, bail};
 use atem_client::session::workspace::{
-    MAX_NAME_BYTES, MAX_ROOTS, RefName, RootPath, WorkspaceKind, WorkspaceState, create_name_ok,
-    is_project_key, is_repo_key, is_workspace_id, reason_ok, ref_name_ok, rel_path_ok,
-    request_path_ok, root_ok,
+    MAX_NAME_BYTES, MAX_ROOTS, RootPath, create_name_ok, is_project_key, is_repo_key,
+    is_workspace_id, rel_path_ok, request_path_ok, root_ok,
 };
-use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::fs::{Metadata, OpenOptions};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs::Metadata;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::session::{ALPHABET, ID_CHARS};
 
 pub mod browse;
+pub mod created;
 pub mod git;
+mod store;
 #[cfg(test)]
 mod tests;
 
-/// A directory's identity on disk: its device and inode, whatever path
-/// spells it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+// The API launches and the workspace requests use (as `dead_code` above).
+#[cfg_attr(not(test), allow(unused_imports))]
+pub use created::{
+    CloneInfo, MARKER, atem_clone_of, created_clone_enclosing, marker_matches, write_marker,
+};
+#[cfg_attr(not(test), allow(unused_imports))]
+pub use store::{
+    DB_FILE, DIRECTORY_GONE, REPOS_DIR, Validity, WorkspaceDb, WorkspaceRow, WorkspaceStore,
+    prepare, repos_dir,
+};
+
+/// A directory's identity on disk: its device and inode, and its birth
+/// time where the filesystem keeps one (`statx`'s `stx_btime` on Linux,
+/// `st_birthtime` on macOS), whatever path spells it. Not durable: a
+/// device number can change at a reboot or remount, a restore gives new
+/// inodes, and an inode is reused as soon as its directory is removed (the
+/// birth time tells a reused one apart, where there is one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DirId {
     pub dev: u64,
     pub ino: u64,
+    /// Nanoseconds since the Unix epoch.
+    pub born: Option<u64>,
 }
 
 impl DirId {
@@ -58,27 +78,69 @@ impl DirId {
         DirId {
             dev: meta.dev(),
             ino: meta.ino(),
+            born: meta
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .and_then(|d| u64::try_from(d.as_nanos()).ok()),
         }
+    }
+
+    /// The same directory: the same device and inode, and the same birth
+    /// time when both have one.
+    pub fn same(&self, other: &DirId) -> bool {
+        self.dev == other.dev
+            && self.ino == other.ino
+            && match (self.born, other.born) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
     }
 }
 
-/// A directory under a root, checked on disk.
+/// A directory under a root, checked on disk from `/` down: made only by
+/// [`Roots`]' checks (and the module's tests).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolved {
-    /// The root as configured.
-    pub root: String,
-    /// Relative to the root, as named (`""`: the root itself).
-    pub path: String,
-    pub dir: PathBuf,
-    /// The identities of the root and of each component under it, the
-    /// directory's last.
-    pub chain: Vec<DirId>,
+    root: String,
+    path: String,
+    dir: PathBuf,
+    chain: Vec<DirId>,
+    id: DirId,
 }
 
 impl Resolved {
+    /// The root as configured.
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    /// Relative to the root, as named (`""`: the root itself).
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The identities of the root and of each component under it, the
+    /// directory's last.
+    pub fn chain(&self) -> &[DirId] {
+        &self.chain
+    }
+
     /// The directory's own identity.
     pub fn id(&self) -> DirId {
-        *self.chain.last().expect("a chain holds at least the root")
+        self.id
+    }
+
+    /// Every directory from `/` down to this one (for
+    /// [`created_clone_enclosing`]): none of them a symlink, as checked.
+    pub fn dirs_from_slash(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self.dir.ancestors().map(Path::to_path_buf).collect();
+        dirs.reverse();
+        dirs
     }
 }
 
@@ -86,7 +148,7 @@ impl Resolved {
 #[derive(Clone, Debug)]
 pub struct Roots {
     roots: Vec<Root>,
-    owner: Owner,
+    checker: Checker,
 }
 
 #[derive(Clone, Debug)]
@@ -97,37 +159,51 @@ struct Root {
     dir: PathBuf,
 }
 
-/// Who a directory on a workspace's path must belong to, and the check of
-/// each one.
+/// What a directory on a workspace's path must be, and its identity.
 #[derive(Clone, Debug)]
-struct Owner {
+struct Checker {
     /// This user.
     uid: u32,
+    /// This user's private group (its primary group, named as the user),
+    /// whose members may write a directory under a root; none when the
+    /// primary group is shared.
+    private_gid: Option<u32>,
     /// Tests: directories read as another user's (the ownership seam).
     #[cfg(test)]
     foreign: std::collections::HashSet<PathBuf>,
+    /// Tests: directories read with another identity (a remount, a
+    /// restore, a reused inode).
+    #[cfg(test)]
+    renumbered: std::collections::HashMap<PathBuf, DirId>,
 }
 
-/// Whose a directory may be.
+/// Where a directory is on a workspace's path.
 #[derive(Clone, Copy)]
 enum Own {
-    /// This user's: a root, and everything under it.
+    /// A root, or under it: this user's; never writable by others (sticky
+    /// or not); writable by its group only when that's this user's private
+    /// group.
     User,
-    /// This user's or the system's (uid 0): a root's ancestors.
+    /// A root's ancestor: this user's or the system's (uid 0); writable by
+    /// others only when sticky (as `/tmp`).
     UserOrSystem,
 }
 
-impl Owner {
-    fn this_user() -> Owner {
-        Owner {
-            uid: unsafe { libc::getuid() },
+impl Checker {
+    fn this_user() -> Checker {
+        let uid = unsafe { libc::getuid() };
+        Checker {
+            uid,
+            private_gid: private_gid(uid),
             #[cfg(test)]
             foreign: Default::default(),
+            #[cfg(test)]
+            renumbered: Default::default(),
         }
     }
 
     /// Who owns `at` (`meta` its `lstat`).
-    fn of(&self, at: &Path, meta: &Metadata) -> u32 {
+    fn owner_of(&self, at: &Path, meta: &Metadata) -> u32 {
         #[cfg(test)]
         if self.foreign.contains(at) {
             // Neither this user nor the system.
@@ -137,16 +213,26 @@ impl Owner {
         meta.uid()
     }
 
-    /// `at`, `lstat`ed and [`Owner::judge`]d.
-    fn check(&self, at: &Path, own: Own) -> Result<Metadata, PathRefusal> {
-        let meta = std::fs::symlink_metadata(at).map_err(|e| io_refusal(&e))?;
-        self.judge(at, &meta, own)?;
-        Ok(meta)
+    /// `at`'s identity (`meta` its `lstat`).
+    fn id_of(&self, at: &Path, meta: &Metadata) -> DirId {
+        #[cfg(test)]
+        if let Some(id) = self.renumbered.get(at) {
+            return *id;
+        }
+        let _ = at;
+        DirId::of(meta)
     }
 
-    /// `at` (`meta` its `lstat`): not a symlink, a directory, owned as
-    /// `own` says, and not writable by others unless sticky (another user
-    /// could rename what's in it; group write is allowed).
+    /// `at`, `lstat`ed and [`Checker::judge`]d; its identity.
+    fn check(&self, at: &Path, own: Own) -> Result<DirId, PathRefusal> {
+        let meta = std::fs::symlink_metadata(at).map_err(|e| io_refusal(&e))?;
+        self.judge(at, &meta, own)?;
+        Ok(self.id_of(at, &meta))
+    }
+
+    /// `at` (`meta` its `lstat`): not a symlink, a directory, owned and
+    /// writable only as `own` says (another user who can write a directory
+    /// can rename what's in it, or put files there).
     fn judge(&self, at: &Path, meta: &Metadata, own: Own) -> Result<(), PathRefusal> {
         if meta.file_type().is_symlink() {
             return Err(PathRefusal::Symlink);
@@ -154,24 +240,30 @@ impl Owner {
         if !meta.is_dir() {
             return Err(PathRefusal::NotDirectory);
         }
-        let owner = self.of(at, meta);
-        let owned = match own {
-            Own::User => owner == self.uid,
-            Own::UserOrSystem => owner == self.uid || owner == 0,
+        let owner = self.owner_of(at, meta);
+        let mode = meta.mode();
+        let (owned, writable) = match own {
+            Own::User => (
+                owner == self.uid,
+                mode & 0o002 != 0 || (mode & 0o020 != 0 && Some(meta.gid()) != self.private_gid),
+            ),
+            Own::UserOrSystem => (
+                owner == self.uid || owner == 0,
+                mode & 0o002 != 0 && mode & 0o1000 == 0,
+            ),
         };
         if !owned {
-            return Err(PathRefusal::NotOwned);
+            Err(PathRefusal::NotOwned)
+        } else if writable {
+            Err(PathRefusal::Writable)
+        } else {
+            Ok(())
         }
-        if meta.mode() & 0o002 != 0 && meta.mode() & 0o1000 == 0 {
-            return Err(PathRefusal::Writable);
-        }
-        Ok(())
     }
 
     /// `dir` (absolute, no `.` or `..`) from `/` down: each component
-    /// [`judge`](Owner::judge)d, `dir` itself this user's, its ancestors
-    /// this user's or the system's. Its chain from `/`, or the refusal and
-    /// where.
+    /// [`judge`](Checker::judge)d, `dir` itself as a root, its ancestors as
+    /// a root's. Its chain from `/`, or the refusal and where.
     fn root_chain(&self, dir: &Path) -> Result<Vec<DirId>, (PathRefusal, PathBuf)> {
         let count = dir.components().count();
         let mut at = PathBuf::new();
@@ -187,25 +279,69 @@ impl Owner {
             } else {
                 Own::UserOrSystem
             };
-            let meta = self.check(&at, own).map_err(|r| (r, at.clone()))?;
-            chain.push(DirId::of(&meta));
+            chain.push(self.check(&at, own).map_err(|r| (r, at.clone()))?);
         }
         Ok(chain)
     }
 }
 
+/// `uid`'s private group: its primary group when that group is named as
+/// the user (a user private group, as `useradd` makes by default); else
+/// none.
+fn private_gid(uid: u32) -> Option<u32> {
+    use std::ffi::CStr;
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut found) };
+    if rc != 0 || found.is_null() || pwd.pw_name.is_null() {
+        return None;
+    }
+    let user = unsafe { CStr::from_ptr(pwd.pw_name) }.to_bytes().to_vec();
+    let gid = pwd.pw_gid;
+    // A group's entry lists its members: grow the buffer while it's short.
+    let mut size = 16 * 1024;
+    loop {
+        let mut buf = vec![0 as libc::c_char; size];
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::group = std::ptr::null_mut();
+        let rc =
+            unsafe { libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr(), buf.len(), &mut found) };
+        if rc == libc::ERANGE && size < 1024 * 1024 {
+            size *= 2;
+            continue;
+        }
+        if rc != 0 || found.is_null() || grp.gr_name.is_null() {
+            return None;
+        }
+        let name = unsafe { CStr::from_ptr(grp.gr_name) }.to_bytes();
+        return (name == user.as_slice()).then_some(gid);
+    }
+}
+
 impl Roots {
     /// Each configured root: `~` (alone or as `~/…`) expanded to this
-    /// user's home; then an absolute path, no `.` or `..` component, whose
-    /// every component from `/` is a directory (no symlink) not writable by
-    /// others unless sticky, the root owned by this uid and its ancestors
-    /// by this uid or the system. No root may be another, or be inside
-    /// another, by identity (whatever their spellings). Err names the root.
+    /// user's home; then an absolute path, no `.` or `..` component, every
+    /// component from `/` a directory (no symlink); the root this user's,
+    /// writable by no other user (sticky or not) and by its group only when
+    /// that's this user's private group; its ancestors this user's or the
+    /// system's, writable by others only when sticky (as `/tmp`). No root
+    /// may be another, or be inside another, by identity (whatever their
+    /// spellings). Err names the root.
+    ///
+    /// What remains: an agent reads instructions from every ancestor of
+    /// its directory (Claude Code reads each `CLAUDE.md` up to `/`), so a
+    /// root under a sticky directory others write (`/tmp`) lets them put
+    /// one above it.
     pub fn new(configured: &[String]) -> Result<Roots> {
-        Self::checked(configured, dirs::home_dir().as_deref(), Owner::this_user())
+        Self::checked(
+            configured,
+            dirs::home_dir().as_deref(),
+            Checker::this_user(),
+        )
     }
 
-    fn checked(configured: &[String], home: Option<&Path>, owner: Owner) -> Result<Roots> {
+    fn checked(configured: &[String], home: Option<&Path>, checker: Checker) -> Result<Roots> {
         if configured.len() > MAX_ROOTS {
             bail!("at most {MAX_ROOTS} workspace roots");
         }
@@ -214,7 +350,7 @@ impl Roots {
         for root in configured {
             let dir = expand(root, home)
                 .map_err(|why| anyhow::anyhow!("workspace root {root:?}: {why}"))?;
-            let chain = owner.root_chain(&dir).map_err(|(refusal, at)| {
+            let chain = checker.root_chain(&dir).map_err(|(refusal, at)| {
                 anyhow::anyhow!(
                     "workspace root {root:?}: {} ({})",
                     refusal.detail(),
@@ -234,7 +370,7 @@ impl Roots {
                 roots[b].configured
             );
         }
-        Ok(Roots { roots, owner })
+        Ok(Roots { roots, checker })
     }
 
     /// The roots as configured, in order (the first is the default spot).
@@ -245,11 +381,12 @@ impl Roots {
     /// `{root, path}` a request names → the existing directory: the root
     /// exactly as configured, the path one a request may name
     /// ([`request_path_ok`]; `""` the root itself, never `~`-expanded),
-    /// every directory from `/` checked as [`Roots::new`] checks a root's,
-    /// and each under the root this user's. These checks narrow a swap of a
-    /// component between this check and its use; they don't close it: a
-    /// use compares the directory's identity with this one's
-    /// ([`Resolved::id`]) when it gets there.
+    /// the root's chain from `/` checked again as [`Roots::new`] checks it,
+    /// and each directory under the root this user's and writable by no
+    /// one else (its group only when that's this user's private group).
+    /// These checks narrow a swap of a component between this check and
+    /// its use; they don't close it: a use compares the directory's
+    /// identity with this one's ([`Resolved::id`]) when it gets there.
     pub fn existing(&self, rp: &RootPath) -> Result<Resolved, PathRefusal> {
         let root = self.root(&rp.root)?;
         if !request_path_ok(&rp.path, true) {
@@ -260,8 +397,9 @@ impl Roots {
 
     /// A recorded workspace (its root as configured and its path as first
     /// recorded) checked on disk again as [`Roots::existing`] checks a
-    /// request's, except that a hidden component is taken ([`rel_path_ok`]):
-    /// a caller compares [`Resolved::id`] with the record's identity.
+    /// request's, except that a hidden component is taken ([`rel_path_ok`]).
+    /// [`WorkspaceStore::validated`] compares its identity with the
+    /// record's.
     pub fn recorded(&self, root: &str, path: &str) -> Result<Resolved, PathRefusal> {
         let root = self.root(root)?;
         if !rel_path_ok(path, true) {
@@ -344,25 +482,18 @@ impl Roots {
                 _ => None,
             })
             .collect::<Option<_>>()?;
-        let roots: Vec<Option<DirId>> = self
-            .roots
-            .iter()
-            .map(|r| {
-                let meta = std::fs::symlink_metadata(&r.dir).ok()?;
-                meta.is_dir().then(|| DirId::of(&meta))
-            })
-            .collect();
+        let identity = |at: &Path| {
+            let meta = std::fs::symlink_metadata(at).ok()?;
+            (meta.is_dir() && !meta.file_type().is_symlink()).then(|| self.checker.id_of(at, &meta))
+        };
+        let roots: Vec<Option<DirId>> = self.roots.iter().map(|r| identity(&r.dir)).collect();
         let mut at = PathBuf::from("/");
         for i in 0..=names.len() {
             if i > 0 {
                 at.push(names[i - 1]);
             }
-            let meta = std::fs::symlink_metadata(&at).ok()?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return None;
-            }
-            let id = DirId::of(&meta);
-            if let Some(k) = roots.iter().position(|r| *r == Some(id)) {
+            let id = identity(&at)?;
+            if let Some(k) = roots.iter().position(|r| r.is_some_and(|r| r.same(&id))) {
                 let rel = names[i..].join("/");
                 if !request_path_ok(&rel, true) {
                     return None;
@@ -382,22 +513,23 @@ impl Roots {
     }
 
     /// `rel` (`/`-separated, already checked) under `root`: the root's
-    /// chain from `/` checked again, then each component under it, this
-    /// user's.
+    /// chain from `/` checked again, then each component under it.
     fn resolve(&self, root: &Root, rel: &str) -> Result<Resolved, PathRefusal> {
-        let from_slash = self.owner.root_chain(&root.dir).map_err(|(r, _)| r)?;
-        let mut chain = vec![*from_slash.last().expect("a root has components")];
+        let from_slash = self.checker.root_chain(&root.dir).map_err(|(r, _)| r)?;
+        let mut id = *from_slash.last().ok_or(PathRefusal::BadPath)?;
+        let mut chain = vec![id];
         let mut dir = root.dir.clone();
         for component in rel.split('/').filter(|c| !c.is_empty()) {
             dir.push(component);
-            let meta = self.owner.check(&dir, Own::User)?;
-            chain.push(DirId::of(&meta));
+            id = self.checker.check(&dir, Own::User)?;
+            chain.push(id);
         }
         Ok(Resolved {
             root: root.configured.clone(),
             path: rel.to_string(),
             dir,
             chain,
+            id,
         })
     }
 }
@@ -406,12 +538,13 @@ impl Roots {
 /// other: one's own identity (its chain's last) in the other's chain from
 /// `/`.
 fn overlap(chains: &[Vec<DirId>]) -> Option<(usize, usize)> {
+    let within = |chain: &[DirId], id: &DirId| chain.iter().any(|c| c.same(id));
     for (a, chain_a) in chains.iter().enumerate() {
         for (b, chain_b) in chains.iter().enumerate().skip(a + 1) {
             let (Some(id_a), Some(id_b)) = (chain_a.last(), chain_b.last()) else {
                 continue;
             };
-            if chain_b.contains(id_a) || chain_a.contains(id_b) {
+            if within(chain_b, id_a) || within(chain_a, id_b) {
                 return Some((a, b));
             }
         }
@@ -485,7 +618,7 @@ pub enum PathRefusal {
     NotOwned,
     /// A symlinked component.
     Symlink,
-    /// A directory on the path writable by others, not sticky.
+    /// A directory on the path others may write ([`Roots::new`]).
     Writable,
     /// A directory on the path this user can't search.
     Permission,
@@ -539,7 +672,8 @@ pub const PROJECT_KEY_TIMEOUT: Duration = Duration::from_secs(10);
 /// repository's `origin` ([`atem_client::project::project_key_of_remote`]),
 /// else `local:<the repository root's folder name>`, else `local:<its own
 /// folder name>`; Git bounded ([`project_key_bounded`] with
-/// [`PROJECT_KEY_TIMEOUT`]). Blocking: off the async pass.
+/// [`PROJECT_KEY_TIMEOUT`]). Read from the directory at each use, never
+/// from a record. Blocking: off the async pass.
 pub fn project_key(dir: &Path) -> String {
     project_key_bounded(dir, PROJECT_KEY_TIMEOUT)
 }
@@ -615,487 +749,5 @@ pub fn repo_slug(repo: &str) -> String {
         "repo".to_string()
     } else {
         slug.to_string()
-    }
-}
-
-/// A workspace Atem has used or made, as recorded.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkspaceRow {
-    pub id: String,
-    /// The root as configured, as first recorded.
-    pub root: String,
-    /// Relative to the root, as first recorded; `""` for the root itself.
-    pub path: String,
-    /// The directory's identity: what the record is of.
-    pub dir_id: DirId,
-    pub kind: WorkspaceKind,
-    pub project: String,
-    pub state: WorkspaceState,
-    /// The ref a created Git workspace started from.
-    pub git_ref: Option<RefName>,
-    /// The branch it was created on, if the request named one.
-    pub branch: Option<String>,
-    /// The repo a created Git workspace is a worktree of.
-    pub repo: Option<String>,
-    /// The principal that created it.
-    pub created_by: Option<String>,
-    /// Unix ms on the host's wall clock.
-    pub created_at: u64,
-    /// When a session last ran in it, Unix ms on the host's wall clock.
-    pub last_used: u64,
-    /// Why it failed, why it was deleted, or why it isn't safe to remove.
-    pub reason: Option<String>,
-    /// The repo's own agent configuration is loaded: false only for clones
-    /// of repos with `agent_config = false`.
-    pub agent_config: bool,
-}
-
-/// The workspaces' file in the runtime's state directory.
-pub const DB_FILE: &str = "workspaces.sqlite";
-
-/// The `workspaces` table: one live record (not `deleted`) per directory
-/// identity; deleted ones kept, so an id is never reused. `dev` and `ino`
-/// are stored as their 64 bits (SQLite's integers are signed).
-const TABLES: &str = "
-CREATE TABLE IF NOT EXISTS workspaces (
-    id TEXT PRIMARY KEY,
-    root TEXT NOT NULL,
-    path TEXT NOT NULL,
-    dev INTEGER NOT NULL,
-    ino INTEGER NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('existing','created')),
-    project TEXT NOT NULL,
-    state TEXT NOT NULL CHECK (state IN ('preparing','ready','failed','deleted')),
-    ref_kind TEXT CHECK (ref_kind IN ('branch','tag')),
-    ref_name TEXT,
-    branch TEXT,
-    repo TEXT,
-    created_by TEXT,
-    created_at INTEGER NOT NULL,
-    last_used INTEGER NOT NULL,
-    reason TEXT,
-    agent_config INTEGER NOT NULL CHECK (agent_config IN (0,1)),
-    CHECK ((ref_kind IS NULL) = (ref_name IS NULL)),
-    CHECK (branch IS NULL OR ref_kind IS NOT NULL),
-    CHECK (kind = 'created' OR (ref_kind IS NULL AND repo IS NULL
-        AND created_by IS NULL AND agent_config = 1))
-);
-CREATE UNIQUE INDEX IF NOT EXISTS workspaces_live_dir
-    ON workspaces(dev, ino) WHERE state != 'deleted';
-";
-
-/// The workspaces table in `db`, made if missing.
-pub fn prepare(db: &Connection) -> rusqlite::Result<()> {
-    let tx = db.unchecked_transaction()?;
-    tx.execute_batch(TABLES)?;
-    tx.commit()
-}
-
-/// `runtime/workspaces.sqlite`: its own file, kept whatever happens to
-/// the host-work store (a new host identity retires that one, never this).
-pub struct WorkspaceDb {
-    db: Connection,
-}
-
-impl WorkspaceDb {
-    /// `<state>/workspaces.sqlite`, made if missing, private as the
-    /// host-work store is (the state directory 0700; the file 0600, this
-    /// user's, never through a symlink), with its table.
-    pub fn open(state: &Path) -> Result<WorkspaceDb> {
-        super::worker::private_dir(state)?;
-        let path = state.join(DB_FILE);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
-            bail!("workspace database is not private");
-        }
-        let db = Connection::open(&path)?;
-        db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")?;
-        db.busy_timeout(Duration::from_secs(5))?;
-        prepare(&db)?;
-        std::fs::File::open(state)?.sync_all()?;
-        Ok(WorkspaceDb { db })
-    }
-
-    pub fn store(&self) -> WorkspaceStore<'_> {
-        WorkspaceStore::new(&self.db)
-    }
-}
-
-const COLUMNS: &str = "id, root, path, dev, ino, kind, project, state, ref_kind, ref_name,
-    branch, repo, created_by, created_at, last_used, reason, agent_config";
-
-fn kind_text(kind: WorkspaceKind) -> &'static str {
-    match kind {
-        WorkspaceKind::Existing => "existing",
-        WorkspaceKind::Created => "created",
-    }
-}
-
-fn state_text(state: WorkspaceState) -> &'static str {
-    match state {
-        WorkspaceState::Preparing => "preparing",
-        WorkspaceState::Ready => "ready",
-        WorkspaceState::Failed => "failed",
-        WorkspaceState::Deleted => "deleted",
-    }
-}
-
-/// A row of [`COLUMNS`] as stored, whatever its types.
-fn raw_row(r: &rusqlite::Row) -> rusqlite::Result<Vec<Value>> {
-    (0..17).map(|i| r.get::<_, Value>(i)).collect()
-}
-
-/// A stored row read strictly: each field of its form (Task 1's
-/// validators), the kind's fields consistent; `None` when it isn't.
-fn parse_row(v: &[Value]) -> Option<WorkspaceRow> {
-    let text = |i: usize| match &v[i] {
-        Value::Text(s) => Some(s.clone()),
-        _ => None,
-    };
-    let opt_text = |i: usize| match &v[i] {
-        Value::Null => Some(None),
-        Value::Text(s) => Some(Some(s.clone())),
-        _ => None,
-    };
-    let int = |i: usize| match v[i] {
-        Value::Integer(n) => Some(n),
-        _ => None,
-    };
-    let id = text(0).filter(|id| is_workspace_id(id))?;
-    let root = text(1).filter(|root| root_ok(root))?;
-    let path = text(2).filter(|path| rel_path_ok(path, true))?;
-    let dir_id = DirId {
-        dev: int(3)? as u64,
-        ino: int(4)? as u64,
-    };
-    let kind = match text(5)?.as_str() {
-        "existing" => WorkspaceKind::Existing,
-        "created" => WorkspaceKind::Created,
-        _ => return None,
-    };
-    let project = text(6).filter(|p| is_project_key(p))?;
-    let state = match text(7)?.as_str() {
-        "preparing" => WorkspaceState::Preparing,
-        "ready" => WorkspaceState::Ready,
-        "failed" => WorkspaceState::Failed,
-        "deleted" => WorkspaceState::Deleted,
-        _ => return None,
-    };
-    let git_ref = match (opt_text(8)?, opt_text(9)?) {
-        (None, None) => None,
-        (Some(kind), Some(name)) => Some(match kind.as_str() {
-            "branch" => RefName::Branch(name),
-            "tag" => RefName::Tag(name),
-            _ => return None,
-        }),
-        _ => return None,
-    };
-    let branch = opt_text(10)?;
-    let repo = opt_text(11)?;
-    let created_by = opt_text(12)?;
-    let reason = opt_text(15)?;
-    let agent_config = match int(16)? {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    let created_at = u64::try_from(int(13)?).ok()?;
-    let last_used = u64::try_from(int(14)?).ok()?;
-    let fields_ok = git_ref.as_ref().is_none_or(RefName::valid)
-        && branch.as_deref().is_none_or(ref_name_ok)
-        && (branch.is_none() || git_ref.is_some())
-        && repo.as_deref().is_none_or(is_repo_key)
-        && created_by
-            .as_deref()
-            .is_none_or(|p| !p.is_empty() && !p.chars().any(char::is_control))
-        && reason.as_deref().is_none_or(reason_ok)
-        && (kind == WorkspaceKind::Created
-            || (git_ref.is_none() && repo.is_none() && created_by.is_none() && agent_config));
-    if !fields_ok {
-        return None;
-    }
-    Some(WorkspaceRow {
-        id,
-        root,
-        path,
-        dir_id,
-        kind,
-        project,
-        state,
-        git_ref,
-        branch,
-        repo,
-        created_by,
-        created_at,
-        last_used,
-        reason,
-        agent_config,
-    })
-}
-
-/// The error a lookup returns for a record this build can't read.
-fn unreadable(id: &str) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
-        0,
-        rusqlite::types::Type::Text,
-        format!("workspace record {id:?} unreadable").into(),
-    )
-}
-
-/// One `runtime.log` line per unreadable record id, in this process.
-fn log_unreadable(id: &str) {
-    use std::sync::{Mutex, OnceLock};
-    static LOGGED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
-    let first = LOGGED
-        .get_or_init(Default::default)
-        .lock()
-        .map(|mut logged| logged.insert(id.to_string()))
-        .unwrap_or(false);
-    if first {
-        eprintln!("atem runtime: workspaces: record {id:?} unreadable; left out");
-    }
-}
-
-/// The workspace records in a connection ([`WorkspaceDb::store`]).
-pub struct WorkspaceStore<'a> {
-    db: &'a Connection,
-}
-
-impl<'a> WorkspaceStore<'a> {
-    pub fn new(db: &'a Connection) -> Self {
-        Self { db }
-    }
-
-    /// The record `id`, whatever its state (an error when it can't be read).
-    pub fn by_id(&self, id: &str) -> rusqlite::Result<Option<WorkspaceRow>> {
-        self.one(
-            &format!("SELECT {COLUMNS} FROM workspaces WHERE id=?1"),
-            [Value::Text(id.to_string())],
-        )
-    }
-
-    /// The live (not deleted) record of the directory `dir`.
-    pub fn by_dir(&self, dir: DirId) -> rusqlite::Result<Option<WorkspaceRow>> {
-        self.one(
-            &format!(
-                "SELECT {COLUMNS} FROM workspaces
-                WHERE dev=?1 AND ino=?2 AND state!='deleted'"
-            ),
-            [
-                Value::Integer(dir.dev as i64),
-                Value::Integer(dir.ino as i64),
-            ],
-        )
-    }
-
-    /// The live created workspace that is any directory of `chain` (a
-    /// [`Resolved::chain`]: the root's, then each component's), the
-    /// outermost first: a directory that is a created workspace, or is
-    /// inside one, is that workspace, never an existing directory of its
-    /// own, whatever spells it.
-    pub fn enclosing(&self, chain: &[DirId]) -> rusqlite::Result<Option<WorkspaceRow>> {
-        for dir in chain {
-            if let Some(row) = self.by_dir(*dir)?
-                && row.kind == WorkspaceKind::Created
-            {
-                return Ok(Some(row));
-            }
-        }
-        Ok(None)
-    }
-
-    /// The workspace `at` is, recorded in one transaction: the created one
-    /// enclosing it ([`WorkspaceStore::enclosing`]); else the live record
-    /// of its directory (whatever spelled it first); else a new `existing`,
-    /// `ready` record with a fresh id, used `now`, spelled as `at` names
-    /// it.
-    pub fn record_existing(
-        &self,
-        at: &Resolved,
-        project: &str,
-        now: u64,
-    ) -> rusqlite::Result<WorkspaceRow> {
-        let tx = self
-            .db
-            .is_autocommit()
-            .then(|| Transaction::new_unchecked(self.db, TransactionBehavior::Immediate))
-            .transpose()?;
-        if let Some(created) = self.enclosing(&at.chain)? {
-            return Ok(created);
-        }
-        let dir = at.id();
-        let row = WorkspaceRow {
-            id: self.fresh_id()?,
-            root: at.root.clone(),
-            path: at.path.clone(),
-            dir_id: dir,
-            kind: WorkspaceKind::Existing,
-            project: project.to_string(),
-            state: WorkspaceState::Ready,
-            git_ref: None,
-            branch: None,
-            repo: None,
-            created_by: None,
-            created_at: now,
-            last_used: now,
-            reason: None,
-            agent_config: true,
-        };
-        self.insert(
-            &row,
-            " ON CONFLICT(dev, ino) WHERE state != 'deleted' DO NOTHING",
-        )?;
-        let row = self
-            .by_dir(dir)?
-            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        if let Some(tx) = tx {
-            tx.commit()?;
-        }
-        Ok(row)
-    }
-
-    /// Records a workspace Atem creates, as given (an error when its id is
-    /// taken or a live record holds its directory).
-    pub fn insert_created(&self, row: &WorkspaceRow) -> rusqlite::Result<()> {
-        self.insert(row, "")
-    }
-
-    /// Sets `id`'s state and reason (an error when there's no such record).
-    pub fn set_state(
-        &self,
-        id: &str,
-        state: WorkspaceState,
-        reason: Option<&str>,
-    ) -> rusqlite::Result<()> {
-        let n = self.db.execute(
-            "UPDATE workspaces SET state=?2, reason=?3 WHERE id=?1",
-            params![id, state_text(state), reason],
-        )?;
-        if n == 0 {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
-        Ok(())
-    }
-
-    /// A session ran in `id` at `now`: its last use, never moved back (an
-    /// error when there's no such record).
-    pub fn touch(&self, id: &str, now: u64) -> rusqlite::Result<()> {
-        let n = self.db.execute(
-            "UPDATE workspaces SET last_used=max(last_used, ?2) WHERE id=?1",
-            params![id, now],
-        )?;
-        if n == 0 {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
-        Ok(())
-    }
-
-    /// Every live record, sorted by id; a record this build can't read is
-    /// left out (a `runtime.log` line, once per id).
-    pub fn list(&self) -> rusqlite::Result<Vec<WorkspaceRow>> {
-        let mut q = self.db.prepare(&format!(
-            "SELECT {COLUMNS} FROM workspaces WHERE state!='deleted' ORDER BY id"
-        ))?;
-        let raws = q.query_map([], raw_row)?;
-        let mut rows = Vec::new();
-        for raw in raws {
-            let raw = raw?;
-            match parse_row(&raw) {
-                Some(row) => rows.push(row),
-                None => log_unreadable(&id_text(&raw)),
-            }
-        }
-        Ok(rows)
-    }
-
-    /// The created workspaces not deleted (`[workspaces] max` counts them).
-    pub fn created_count(&self) -> rusqlite::Result<usize> {
-        self.db.query_row(
-            "SELECT count(*) FROM workspaces WHERE kind='created' AND state!='deleted'",
-            [],
-            |r| r.get(0),
-        )
-    }
-
-    /// The one row `sql` selects, read strictly.
-    fn one<const N: usize>(
-        &self,
-        sql: &str,
-        args: [Value; N],
-    ) -> rusqlite::Result<Option<WorkspaceRow>> {
-        let Some(raw) = self
-            .db
-            .query_row(sql, rusqlite::params_from_iter(args), raw_row)
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        parse_row(&raw)
-            .map(Some)
-            .ok_or_else(|| unreadable(&id_text(&raw)))
-    }
-
-    fn insert(&self, row: &WorkspaceRow, on_conflict: &str) -> rusqlite::Result<()> {
-        let (ref_kind, ref_name) = match &row.git_ref {
-            None => (None, None),
-            Some(RefName::Branch(name)) => (Some("branch"), Some(name.as_str())),
-            Some(RefName::Tag(name)) => (Some("tag"), Some(name.as_str())),
-        };
-        self.db.execute(
-            &format!(
-                "INSERT INTO workspaces({COLUMNS})
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17){on_conflict}"
-            ),
-            params![
-                row.id,
-                row.root,
-                row.path,
-                row.dir_id.dev as i64,
-                row.dir_id.ino as i64,
-                kind_text(row.kind),
-                row.project,
-                state_text(row.state),
-                ref_kind,
-                ref_name,
-                row.branch,
-                row.repo,
-                row.created_by,
-                row.created_at,
-                row.last_used,
-                row.reason,
-                row.agent_config,
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// A workspace id no record has had.
-    fn fresh_id(&self) -> rusqlite::Result<String> {
-        loop {
-            let id = new_workspace_id();
-            let taken: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id=?1)",
-                [&id],
-                |r| r.get(0),
-            )?;
-            if !taken {
-                return Ok(id);
-            }
-        }
-    }
-}
-
-/// A raw row's id, for a log line.
-fn id_text(raw: &[Value]) -> String {
-    match raw.first() {
-        Some(Value::Text(id)) => id.clone(),
-        other => format!("{other:?}"),
     }
 }
