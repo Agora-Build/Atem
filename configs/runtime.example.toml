@@ -169,4 +169,7 @@ enabled = false
 #   atem message send --to tag:mobile "Review the mobile API contract"
 #   atem message reply --task TASK_ID "Contract verified"
 # Read progress with `atem message status MESSAGE_ID`.
-# See ../designs/agent-collaboration.md in the source tree for a full example.
+# Full examples: https://github.com/Agora-Build/Atem/blob/main/designs/agent-workspaces.md
+# (section 2, this file's version 2) and
+# https://github.com/Agora-Build/Atem/blob/main/designs/agent-collaboration.md
+# (section 13, collaboration).

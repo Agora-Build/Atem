@@ -132,10 +132,14 @@ clone: `repo` is the project key of its `origin`, `url` how to clone it
 once; `main` exact, `release/*` any name under it, `*` every name; default
 `["*"]`), and `agent_config` whether a clone's own agent configuration
 loads (default `false`). A directory inside one of Atem's clones (its `.git`
-naming a worktree of Atem's bare clones, `runtime/repos/`) loads that
+naming a worktree of Atem's bare clones, `runtime/repos/`) is to load that
 configuration only when every such clone on its way is of a repo listed
 with `agent_config = true`; the owner's own directories load theirs as
-usual.
+usual. Stage 1 makes that decision at a launch and checks it again at the
+spawn boundary; applying it to the agent (Claude Code's and Codex's flags)
+comes with created workspaces (Stage 2), since Stage 1 clones nothing. A
+root itself is never a workspace: a session in a root itself belongs to no
+workspace, as one outside every root.
 
 A route (`id`, `revision`, `profile_id`, `principals`) names a profile and who
 may send work to sessions that match it; its `revision` follows the profile's
@@ -158,7 +162,7 @@ while the file is version 1 (the file fails this build's check, so the
 older one is kept, saying why). An older build refuses a version 2 file, so
 downgrading turns hosting off until the file is put back. Workers adopted from an older build have no
 workspace: no route reaches them (their queued tasks don't run) until
-they're launched again.
+they're launched again, and `runtime.log` says so for each as it is adopted.
 
 **Principals.** Entries are `member:<device_id>`, `service:<device_id>` or
 `browser:<grant_id>`: enrolled identities, not hostnames or logins. A profile
@@ -502,7 +506,7 @@ host and destination:
 | Destination | Effect |
 |---|---|
 | `host` | A durable notice for this host; no agent input |
-| `project` | A durable notice for a route's project; no agent input |
+| `project` | A durable notice for a route; no agent input |
 | `agent` | A task for one live session through the route (section 7) |
 
 The envelope, every local recipient decision and every task commit in one
@@ -513,6 +517,13 @@ command and no separate mailbox.
 
 The receiver takes the sender from the authenticated channel and pins its key.
 A forwarding service can't speak for a member: it publishes as itself.
+
+A service scoped to `projects` reaches an `agent` recipient whose session's
+launch project its scope holds, and a `project` notice's route only when
+`host_routes` would list that route to it: the route consents to it and at
+least one of its live sessions is in the service's scope (a profile names
+no project, its workspaces do; Atem's reading, for Astation, host-work-v1
+§5, "Publish").
 
 The client helper `Message::publications()` builds one request per host from
 one envelope. It is an in-memory builder, not an outbox: the client keeps the
@@ -530,8 +541,11 @@ A task comes from `work_enqueue` or from an `agent` message recipient. It names
 a route and an exact target: a live session (launched locally or remotely)
 of its process generation, whose provider is the route's profile's and whose
 workspace the route covers (under a root configured now and, with `paths`,
-at or under one of them). A session outside every root has no workspace, and
-no route reaches it. The runtime renders the prompt with the task and workflow ids and each
+at or under one of them). A session outside every root, or in a root
+itself, has no workspace, and no route reaches it. A session whose
+workspace's project couldn't be read (a native's launch there; host-work-v1
+§3, "Workspaces") is in no `projects` scope but matches routes as any
+other for callers not scoped to `projects`. The runtime renders the prompt with the task and workflow ids and each
 context snapshot (version and digest), and adds verified screenshot paths.
 
 **Which route (a task composer).** A client that composes a task for a

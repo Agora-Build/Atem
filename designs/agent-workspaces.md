@@ -2,8 +2,9 @@
 
 **Status: Stage 1 built** (§8, "Stages"): `runtime.toml` version 2,
 launches into existing workspaces (`{id}` or `{root, path}`), routes that
-cover any workspace, local launches inside a root, `workspace_list` and
-`workspace_browse` (feature `host.workspaces`). The Stage 1 wire was agreed
+cover any workspace, local launches inside a root, launch on message into
+an existing workspace, `workspace_list` and `workspace_browse` (feature
+`host.workspaces`). The Stage 1 wire was agreed
 with Astation on #120 comment 7476817767, with `host_routes` gaining the
 opt-in form `include_workspace: true`. Stage 2 (created workspaces) isn't
 built: `{create}` and `workspace_delete` answer `busy`. The owner's
@@ -22,10 +23,10 @@ Related designs:
 
 ## 1. Why
 
-Today a profile names one fixed directory (`cwd`) and its project. A route
-finds its agents by exact `cwd`, provider and project equality. So every
-project an agent may work in has to be set up on the host in advance, one
-profile per directory.
+Before version 2, a profile named one fixed directory (`cwd`) and its
+project. A route found its agents by exact `cwd`, provider and project
+equality. So every project an agent might work in had to be set up on the
+host in advance, one profile per directory.
 
 The owner wants Atem to be a general host-side agent execution runtime
 **(owner)**:
@@ -38,7 +39,7 @@ The owner wants Atem to be a general host-side agent execution runtime
 
 Three concepts, kept apart **(owner)**:
 
-| Concept | Meaning | Today |
+| Concept | Meaning | Before version 2 |
 |---|---|---|
 | **Profile** | how to launch an agent: provider, arguments, environment | a profile, minus its `cwd` and `project` |
 | **Workspace** | where the agent works: a directory under one of the owner's roots, a Git checkout or not | a profile's `cwd` |
@@ -144,7 +145,10 @@ or not **(owner)**.
 
 - **Existing.** Any directory under a root: the owner's own projects, Git or
   not. A request names it by its path relative to a root (§4). Atem records it
-  the first time it's used, giving it an id.
+  the first time it's used, giving it an id. A root itself is never a
+  workspace (**Atem's reading, for Astation**): a session in a root itself
+  belongs to no workspace, as one outside every root, and no list names a
+  root.
 - **Created.** One Atem makes on request, anywhere under a root **(owner)**. It's either:
   - an **empty directory**, or
   - a **fresh worktree of an allowed repo** at an allowed ref. A fresh
@@ -166,9 +170,11 @@ Every workspace Atem has used or made has:
   can't be read (and, to a caller scoped to `projects`, a plain directory
   whose launch key can't be), a scoped caller's launch there is `busy`, and
   a native's goes ahead with no project, its session in no `projects`
-  scope. Roots bound the search for a `.git`: one above a root is out of
-  view. An answer nobody asked for meanwhile may be up to five minutes old,
-  its keys too; a launch reads fresh and checks again at the spawn;
+  scope. Such a session matches routes as any other does, for callers not
+  scoped to `projects` and for local collaboration; a scoped caller never
+  matches it. Roots bound the search for a `.git`: one above a root is out
+  of view. An answer nobody asked for meanwhile may be up to five minutes
+  old, its keys too; a launch reads fresh and checks again at the spawn;
 - for a created one, the repo and ref it started from (if any), and who
   created it;
 - its state: `preparing`, `ready`, `failed` or `deleted`;
@@ -381,12 +387,15 @@ The ordinary reply is unchanged (§8).
 
   `CLAUDE.md` and `AGENTS.md` instructions are still read, as from any repo,
   and the agent's own tool approvals apply. The exact flags are verified
-  against Claude Code and Codex when this is built.
+  against Claude Code and Codex when this is built. Stage 1 makes the
+  decision at the launch and checks it again at the spawn; applying it to
+  the agent (the flags) comes with created workspaces in Stage 2, the
+  first clones Atem makes.
 - **Existing directories load their configuration as usual.** They're the
   owner's own, as today.
 - **Local launches.** `atem agent launch` from a directory keeps working. A
   session in a directory under a root belongs to that workspace. One outside
-  every root runs as before, but no route reaches it.
+  every root, or in a root itself, runs as before, but no route reaches it.
 
 ## 6. Routes (approach A, chosen by the owner)
 
@@ -403,8 +412,14 @@ A route stays what the owner writes: consent (`principals`) and addressing
   existing features; Astation, #120 comment 7476817767). The ordinary reply
   is unchanged.
 - **Launch on message** (`launch = "on_message"`) needs a workspace. The send
-  names it with `--workspace ws-…` or `--path <root>/<path>`, or asks for a
-  new one with `--create [--repo … --ref …]`.
+  names it with `--workspace ws-…` or `--path <root>/<path>` (Stage 1), or
+  asks for a new one with `--create [--repo … --ref …]` (Stage 2). A send
+  that names none falls back to the route's own: its one `paths` entry,
+  the existing directory it names under the first root where it is one. A
+  route with no `paths` entry or several refuses such a send (`--launch
+  needs --workspace, --path or --create`), and a host sender's `select`,
+  which names no workspace, is refused `forbidden` for that recipient. The
+  workspace must be one the route reaches.
 
 ## 7. Security
 
@@ -446,14 +461,16 @@ A route stays what the owner writes: consent (`principals`) and addressing
    - `workspace_list` and `workspace_browse`;
    - `host_launch` with `{"id"}` or `{"root","path"}`;
    - routes covering any workspace;
-   - local launches inside a root.
+   - local launches inside a root;
+   - launch on message with an existing workspace: `--workspace` or
+     `--path`, else the route's one `paths` entry (a host sender's too).
 2. **Created workspaces:**
-   - `host_launch` with `{"create"}`;
+   - `host_launch` with `{"create"}`, and `--create` for launch on message;
    - `workspace_delete`;
    - empty directories, bare clones and worktrees;
+   - the agent flags that keep a clone's own configuration out (§5);
    - idle expiry and limits;
-   - the `Workspaces:` line in `atem status`;
-   - launch on message with a workspace.
+   - the `Workspaces:` line in `atem status`.
 3. **Astation's side:** the composer and launcher pick the agent, path or
    repo, ref and workspace. Astation builds it; Atem provides the SDK pin.
 4. **Later:** a sandbox per workspace (§9).

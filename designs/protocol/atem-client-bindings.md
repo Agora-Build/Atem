@@ -61,11 +61,12 @@ request) through them. Apps still inspect errors and each result state.
 
 | Feature | Operations | Contract |
 |---|---|---|
-| `host.launch` | `host_profiles`, `host_launch`, `host_launch_query` | [Host work](atem-host-work-v1.md) |
+| `host.launch` | `host_profiles`, `host_launch_query`; `host_launch` is gated on `host.workspaces` (below), its `workspace` being required | [Host work](atem-host-work-v1.md) |
 | `host.work` | `work_enqueue`, `work_query`, `work_cancel`, `work_complete` | [Host work](atem-host-work-v1.md) |
 | `host.reply` | `reply_query` (the owner's also names a host sender's selector task, its UUID v5, as below) | [Host work](atem-host-work-v1.md#reply) |
 | `host.routes` (listed with hosting on; agreed with Astation, #120 comment 7370905131) | `host_routes` (the task routes a caller may name in `work_enqueue` now, under the `notify` op: each route's `id`, current `revision`, `profile_id`, its profile's `label` (a route has no display label of its own: its `labels` are selectors, never sent) and the live sessions it matches in the caller's scope; `session_id` with `process_gen`, both or neither, for one session's routes; a read that reserves nothing). With `host.workspaces` listed too, `"include_workspace": true` asks for the `workspace_routes` form, each session with its `workspace_id` (Astation's choice, #120 comment 7476817767; `false` refused) | [Host work](atem-host-work-v1.md#routes-for-a-task-composer-host_routes) |
 | `host.messages` | `message_publish`, `message_query` | [Host work](atem-host-work-v1.md#5-messages) |
+| `host.workspaces` (listed with hosting on; the Stage 1 wire agreed with Astation, #120 comment 7476817767) | `workspace_list`, `workspace_browse`, `workspace_delete`, and `host_launch` (its required `workspace`: the core sends it only with this feature listed) | [Host work §3](atem-host-work-v1.md#workspaces-hostworkspaces) |
 | `host.attachments` | `attachment_put` | [Host work](atem-host-work-v1.md#6-attachments-and-mark) |
 | `host.delegated` (listed by a host that opted in, `[host_senders] enabled = true`, or a debug build's runtime started with its debug-only hook; step 4) | `work_interrupt`, `work_resolve` (the owner's ops also name a host sender's selector task, its UUID v5: `work_query` under `host.work`, `reply_query` under `host.reply`, these two here; such tasks exist only on a host running host senders) | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve) |
 | `host.alerts` (advertised by no release build: only a debug build's runtime started with its debug-only hook lists it) | `alert_list` | [Host work §11.3](atem-host-work-v1.md#113-alert_list-hostalerts) |
