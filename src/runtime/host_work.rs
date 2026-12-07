@@ -127,8 +127,7 @@ fn every_ref() -> Vec<String> {
 /// Whether a branch or tag named `name` is one `patterns` allow
 /// (`[[repos]].refs`): an exact name; `prefix/*`, any name under the
 /// prefix at any depth (not the prefix itself); `*`, every name.
-// Created workspaces (designs/agent-workspaces.md Stage 2) check a
-// request's ref with it.
+// Task 5 (created workspaces): a `{create}`'s ref is checked with it.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn ref_allowed(patterns: &[String], name: &str) -> bool {
     patterns.iter().any(|pattern| {
@@ -581,6 +580,12 @@ fn private_read(path: &Path, limit: u64) -> Result<Vec<u8>> {
 impl Config {
     /// The private configuration at `dir`.
     pub fn load(dir: &Path) -> Result<Self> {
+        Self::load_checked(dir).map(|(config, _)| config)
+    }
+
+    /// [`Config::load`], with the roots it checked on disk (an enabled
+    /// host's), so a caller needn't check them again.
+    pub fn load_checked(dir: &Path) -> Result<(Self, Option<super::workspaces::Roots>)> {
         let path = dir.join(CONFIG_FILE);
         let bytes = match private_read(&path, 256 * 1024) {
             Ok(bytes) => bytes,
@@ -588,7 +593,7 @@ impl Config {
                 if e.downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
             {
-                return Ok(Self::default());
+                return Ok((Self::default(), None));
             }
             Err(e) => return Err(e).context("reading host configuration"),
         };
@@ -602,10 +607,12 @@ impl Config {
         config.validate()?;
         // An enabled host's roots are checked on disk (they must exist,
         // be this user's, have no symlinked component and not overlap).
-        if config.enabled {
-            config.roots()?;
-        }
-        Ok(config)
+        let roots = if config.enabled {
+            Some(config.roots()?)
+        } else {
+            None
+        };
+        Ok((config, roots))
     }
 
     /// The roots as [`Roots`], checked on disk ([`Roots::new`]): an error

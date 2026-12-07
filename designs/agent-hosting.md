@@ -5,6 +5,11 @@ Status: implemented and released (Atem v0.8.2; principals default to the paired 
 native member's or a covered service's task while its sender is offline) is also used by the
 ordinary host-sender opt-in described in section 2. The debug hook in section 14 remains available
 for isolated development.
+**Agent workspaces, Stage 1** ([agent-workspaces.md](agent-workspaces.md)):
+`runtime.toml` version 2 (profiles name no directory), launches into
+workspaces under the owner's roots, routes that cover any workspace, and
+`workspace_list` and `workspace_browse`. Created workspaces (Stage 2) aren't
+built.
 **Not implemented:** OS service installation and boot startup, automatic
 remote launch when work arrives, and durable delivery through the Station (outbox,
 replay, offline senders); section 12 lists the rest.
@@ -26,8 +31,10 @@ here otherwise retains its existing admission rules.
 ## 1. What it does
 
 - **Remote launch.** A client picks a launch profile the owner approved in
-  `runtime.toml`. The runtime starts the original `claude` or `codex` CLI in a
-  new worker, as `atem agent launch` does. No agent needs to run beforehand.
+  `runtime.toml` and a workspace: a directory under one of the owner's
+  roots, which it can find with `workspace_list` and `workspace_browse`. The
+  runtime starts the original `claude` or `codex` CLI there in a new worker,
+  as `atem agent launch` does. No agent needs to run beforehand.
 - **Messages.** Text, exact memory/vault snapshots, or both, to one or many
   recipients: a host notice, a project notice or a task for one agent.
 - **Directed work.** A task is queued per session and delivered as a normal
@@ -59,16 +66,23 @@ other bits), at most 256 KiB, UTF-8, and not a symlink. A missing file means
 hosting is off. Unknown keys are errors.
 
 ```toml
-version = 1
+version = 2
 enabled = true
+
+[workspaces]
+roots = ["~/Dev"]                               # every workspace lives under one of these
+
+# [[repos]]                                     # what Atem may clone (created workspaces, Stage 2)
+# repo = "github.com/your-org/backend"
+# url = "git@github.com:your-org/backend.git"
+# refs = ["main", "release/*"]                  # default ["*"]
+# agent_config = false                          # a clone's own agent configuration loads?
 
 [[profiles]]
 id = "backend-codex"
 revision = 1
 label = "Backend Codex"
 provider = "codex"
-cwd = "/home/me/src/backend"
-project = "github.com/your-org/backend"
 args = ["--profile", "oss"]
 env_names = ["OSS_API_KEY"]
 # principals = ["member:<id>", "service:<id>"]  # default: the paired Astation
@@ -79,7 +93,12 @@ id = "backend"
 revision = 1
 profile_id = "backend-codex"
 # principals = [...]                            # default: the paired Astation
+# paths = ["src/backend"]                       # default: any workspace under the roots
 ```
+
+`version = 2` is required ([agent-workspaces.md](agent-workspaces.md) §2): a
+profile says how to launch an agent, a workspace where it works, a route
+who may give it work.
 
 | Profile field | Rule |
 |---|---|
@@ -87,18 +106,59 @@ profile_id = "backend-codex"
 | `revision` | 1 to 2^53 − 1 (what every client reads); raise it when the profile's approvals or launch settings change |
 | `label` | 1–128 bytes, no control character (C0, DEL or C1); the label clients show (`host_profiles`, `host_routes`) |
 | `provider` | `claude` or `codex` |
-| `cwd` | Absolute and canonical (symlinks resolved); must exist at launch |
-| `project` | The cwd's project key: its normalized Git remote (no scheme, user or `.git`), else `local:<folder>` |
 | `args` | Extra CLI arguments (≤ 256, ≤ 64 KiB, no NUL) |
-| `principals` | Who may launch with it (below); ≤ 64 |
+| `principals` | Who may launch with it, and list and browse workspaces (below); ≤ 64 |
 | `env_names` | Variable names the agent may receive (≤ 128) |
 | `env_file` | Optional absolute path to a private JSON object of names to string values |
 
+A profile names no directory and no project: a launch names its workspace,
+and the session's project key is the workspace directory's (its normalized
+Git `origin`, else `local:<the checkout's folder>`, else `local:<its
+name>`), read from the directory at each use.
+
+**Workspaces.** `[workspaces] roots` (required, 1 to 64) are the
+directories every workspace lives under: each absolute or `~/…`, listed
+once, no `.` or `..` component. With `enabled = true` they are checked on
+disk at each load: each an existing directory of this user's with no
+symlinked component, writable by no other user (its group only when it's
+this user's private group), its ancestors this user's or the system's, and
+no root inside another. A workspace is any directory under a root (not
+hidden, every directory on its way this user's and writable by no one
+else); Atem records one the first time an agent runs in it, in
+`runtime/workspaces.sqlite`. `idle_days`, `max` and `min_free_gb` bound
+created workspaces (Stage 2). `[[repos]]` (at most 64) bounds what Atem may
+clone: `repo` is the project key of its `origin`, `url` how to clone it
+(never sent to a client), `refs` its branch and tag patterns (1 to 64, each
+once; `main` exact, `release/*` any name under it, `*` every name; default
+`["*"]`), and `agent_config` whether a clone's own agent configuration
+loads (default `false`). A directory inside one of Atem's clones (its `.git`
+naming a worktree of Atem's bare clones, `runtime/repos/`) loads that
+configuration only when every such clone on its way is of a repo listed
+with `agent_config = true`; the owner's own directories load theirs as
+usual.
+
 A route (`id`, `revision`, `profile_id`, `principals`) names a profile and who
 may send work to sessions that match it; its `revision` follows the profile's
-rule. At most 64 profiles and 64 routes. A route has no display label of its
+rule. It covers its profile's sessions in any workspace under the roots;
+with `paths` (root-relative prefixes, matched by component: `a` covers
+`a/b`, not `ab`; no hidden component), only those in a workspace at or
+under one of them. A route with `launch = "on_message"` launches into the
+workspace the send names (`--workspace`, `--path`), else its one `paths`
+entry. At most 64 profiles and 64 routes. A route has no display label of its
 own (its `labels` are selectors that address agents in local collaboration,
 never sent to clients): clients show its profile's `label`.
+
+**Upgrading from version 1.** There is no shim and no migration tool
+(owner): a version 1 file, a missing `version`, or a profile with `cwd` or
+`project` doesn't load. Hosting stays off, and `runtime.log`, `atem runtime
+check` and `atem status` (`Agent hosting:`) name the field and point to
+[agent-workspaces.md](agent-workspaces.md) §2; rewrite the file (Atem never
+does). A client of this build never replaces an older running runtime
+while the file is version 1 (the file fails this build's check, so the
+older one is kept, saying why). An older build refuses a version 2 file, so
+downgrading turns hosting off until the file is put back. Workers adopted from an older build have no
+workspace: no route reaches them (their queued tasks don't run) until
+they're launched again.
 
 **Principals.** Entries are `member:<device_id>`, `service:<device_id>` or
 `browser:<grant_id>`: enrolled identities, not hostnames or logins. A profile
@@ -214,8 +274,8 @@ approvals change: requests name the revision they were made under, a mismatch
 is `forbidden`, and work queued under an older revision, or under a route that
 no longer lists its sender, fails at once for every sender (`route changed`;
 [agent collaboration](agent-collaboration.md) section 10, "Lifecycle"). A
-profile edit that keeps its id, revision and project (a changed `cwd` or
-`provider`) is no change of approval: its queued work stays blocked until it
+profile edit that keeps its id and revision (a changed `provider` or
+`args`) is no change of approval: its queued work stays blocked until it
 expires. A file that fails to load turns hosting off while it fails: launches
 that haven't started wait, requests are `busy`, queued work waits (nothing
 dispatches, fails or expires), and `runtime.log` names the problem once (the
@@ -231,7 +291,7 @@ that haven't started.
 | Command | Effect |
 |---|---|
 | `atem runtime start` | Create the disabled `runtime.toml` if missing, then start the runtime detached or reuse the running one (another build is kept; it says so and points to `atem runtime restart`) |
-| `atem runtime check` | Validate `runtime.toml` and each profile's directory, project and env file; list who may launch; start nothing |
+| `atem runtime check` | Validate `runtime.toml`, its roots on disk (with `enabled = true`) and each profile's env file; list who may launch; start nothing |
 | `atem runtime restart` | Run the check first, then replace the runtime with this build; workers are adopted |
 | `atem runtime` | The runtime in the foreground (e.g. in tmux); exits if another one serves the profile |
 
@@ -246,8 +306,11 @@ nothing is stopped, the runtime is kept, and the message names the problem
 there is nothing to check; starting a runtime when none runs is never
 refused for it.
 
-`atem runtime check` prints whether hosting is enabled, each profile (provider,
-directory, revision, who may launch), each route (profile, who may send), then
+`atem runtime check` prints whether hosting is enabled, the workspace roots
+and limits (and, with hosting off, why the roots wouldn't do), each repo
+with its ref patterns and `agent_config` (never its URL), each profile
+(provider, revision, who may launch), each route (profile, who may send,
+the workspaces it covers), then
 the device list's members and services with their principal ids and whether
 each may launch (natives with the `control` role; services with `launch`, no
 session restriction and an unexpired grant). The paired Astation is marked.
@@ -267,6 +330,7 @@ owner's local consent in `runtime.toml`.
 | Action | Native member | Service | Browser grant |
 |---|---|---|---|
 | List and use profiles, launch | `control` role | `launch` op, no `sessions` restriction | `launch` op, no session in the grant |
+| List and browse workspaces | as launching, with a profile it may launch | same | same |
 | List routes (`host_routes`) | `control` role | `notify` op (routes listed only with `prompt` too) | `notify` op (routes listed only with `prompt` too) |
 | Enqueue and manage work | `control` role | `notify` and `prompt` ops | `notify` and `prompt` ops |
 | Host or project notices, uploads | any member | `message` op | refused |
@@ -278,8 +342,10 @@ owner's local consent in `runtime.toml`.
   permission and the work permission with route consent.
 - `launch` and `notify` are control ops: a service holding one has `control`.
   `message` is not and grants no agent input.
-- A service restricted to `projects` sees and uses only profiles whose project
-  is in its scope; one restricted to `sessions` can't launch at all.
+- A service restricted to `projects` launches only into workspaces whose
+  project key is in its scope, and lists and browses only those (a plain
+  directory in a browse has no project key: it is in no scope); one
+  restricted to `sessions` can't launch at all.
 - Before launch and before each dispatch the runtime checks again: membership
   not held, frozen or faulted, journal healthy, channel not expired, the
   caller's key unchanged, its `control_gen` unchanged, scope and local consent
@@ -369,14 +435,27 @@ owner's local consent in `runtime.toml`.
 
 ## 5. Remote launch
 
-1. The client checks `host.launch` in `welcome`, asks `host_profiles` (only
-   profiles it may use are listed) and sends `host_launch` with a new request
-   id, the profile id and revision, and an expiry ≤ 24 h ahead.
-2. The runtime reserves the request id, a new session id and a process
-   generation in its database, then replies `starting`.
-3. It prepares the profile: canonical directory unchanged, current Git project
-   equal to `project`, environment built. It checks authorization again just
-   before spawning the worker and before telling it to start the agent.
+1. The client checks `host.launch` and `host.workspaces` in `welcome`, asks
+   `host_profiles` (only profiles it may use are listed), finds a workspace
+   (`workspace_list`, `workspace_browse`) and sends `host_launch` with a new
+   request id, the profile id and revision, an expiry ≤ 24 h ahead and the
+   workspace: a recorded one (`{"id"}`) or an existing directory
+   (`{"root", "path"}`, the root as `runtime.toml` spells it). `{"create"}`
+   is `busy` until created workspaces are built.
+2. The runtime checks the workspace on disk (protocol host-work-v1 §3,
+   "Workspaces": a fixed detail for each refusal, naming no path) and reads
+   its project off its pass: a directory not read in the last minute answers
+   `busy`, "reading the workspace's project", first, and the client asks
+   again. A scoped caller's `projects` must hold that project. It records
+   the directory as a workspace the first time, reserves the request id, a
+   new session id and a process generation in its database, then replies
+   `starting`.
+3. It prepares the launch: the workspace's directory still there (the same
+   identity) and of the same project, environment built. It checks
+   authorization and the workspace again just before spawning the worker and
+   before telling it to start the agent (the same directory at the same
+   place, of the same project, with the same decision on a clone's own
+   agent configuration; the worker refuses another directory).
 4. The worker runs the CLI in a PTY (24×100 until a frontend resizes it) with
    the profile's arguments, Claude's chat and approval hooks, and Codex's hooks
    when `[codex] hooks = true`.
@@ -390,9 +469,9 @@ reports nothing before its first prompt typed in its terminal (and only with
 Atem's hooks on and trusted); until then work for it stays blocked.
 
 The live-session limit (16) is checked when the request arrives (`busy`) and
-again at spawn. A failed preparation (directory or project changed, bad env
-file), a runtime that is restarting, or a full session table at spawn gives
-`failed`. Any failure after preparation, including a refusal at the spawn
+again at spawn. A failed preparation (the workspace's directory gone or
+changed, its project changed, a bad env file), a runtime that is restarting,
+or a full session table at spawn gives `failed`. Any failure after preparation, including a refusal at the spawn
 boundary, is `outcome_unknown`. Nothing is retried. Retrying with the same
 request id returns the recorded status; the same id with other content or from
 another principal is `request_id_reused`. After a runtime restart a `starting`
@@ -448,8 +527,10 @@ it queues their exact snapshots.
 
 A task comes from `work_enqueue` or from an `agent` message recipient. It names
 a route and an exact target: a live session (launched locally or remotely)
-whose process generation, directory, provider and project match the route's
-profile. The runtime renders the prompt with the task and workflow ids and each
+of its process generation, whose provider is the route's profile's and whose
+workspace the route covers (under a root configured now and, with `paths`,
+at or under one of them). A session outside every root has no workspace, and
+no route reaches it. The runtime renders the prompt with the task and workflow ids and each
 context snapshot (version and digest), and adds verified screenshot paths.
 
 **Which route (a task composer).** A client that composes a task for a

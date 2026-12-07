@@ -251,6 +251,56 @@ fn hl_a_launch_waits_for_its_workspace_or_is_refused_without_one() {
     });
 }
 
+/// Review carry 3: a launch route's workspace that can't be read now (its
+/// one `paths` entry under a directory this user can't search) is no
+/// facts read under way: the admission fails this try, counted toward
+/// settling it `busy`, the request kept in the inbox; readable again, it
+/// is admitted and the count goes.
+#[test]
+fn hl_a_launch_whose_workspace_cannot_be_read_now_counts_as_a_failure() {
+    local_test(async |root| {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let _host = hl_host(&mut rig, root, &os);
+        std::fs::create_dir_all(root.join("locked/sub")).unwrap();
+        rig.bridge
+            .work
+            .config
+            .routes
+            .iter_mut()
+            .find(|r| r.id == "rl")
+            .unwrap()
+            .paths = vec!["locked/sub".into()];
+        let message = hl_message(&rig, &["atem:host/rl"], true);
+        ad_inbox_request(&rig, &message);
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        ad_admit(&mut rig);
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert_eq!(ad_inbox_rows(&rig), 1, "tried again");
+        assert!(ad_tasks(&rig, &message).is_empty());
+        assert_eq!(
+            rig.bridge
+                .work
+                .admit_failures
+                .values()
+                .map(|(tries, _)| *tries)
+                .collect::<Vec<_>>(),
+            [1],
+            "counted"
+        );
+        ad_admit(&mut rig);
+        assert_eq!(ad_inbox_rows(&rig), 0);
+        assert_eq!(ad_tasks(&rig, &message).len(), 1);
+        assert!(rig.bridge.work.admit_failures.is_empty());
+    });
+}
+
 /// The tasks wait for their launch: one that failed (refused at its
 /// spawn, or of unknown outcome after a restart) fails them, never runs
 /// them, and never makes them `outcome_unknown`.

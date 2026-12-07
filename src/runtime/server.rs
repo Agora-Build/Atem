@@ -883,7 +883,11 @@ impl Server {
 
     fn remove_session(&mut self, sid: &SessionId) {
         if let Some(bridge) = self.bridge.as_mut() {
-            bridge.session_removed(sid);
+            let workspace = self
+                .sessions
+                .get(sid)
+                .and_then(|s| s.workspace_id.as_deref());
+            bridge.session_removed(sid, workspace);
         }
         self.sessions.remove(sid);
         self.order.retain(|id| id != sid);
@@ -1227,18 +1231,26 @@ impl Server {
                     let state = launcher.state().to_path_buf();
                     let config_dir = state.parent().unwrap_or(&state).to_path_buf();
                     let cwd = request.cwd.clone();
-                    if let Ok(local) = tokio::task::spawn_blocking(move || {
-                        super::workspace_launch::local_launch(&config_dir, &state, &cwd)
-                    })
-                    .await
-                    {
-                        request.workspace = local
-                            .workspace
-                            .as_ref()
-                            .map(super::adopt::SpawnWorkspace::of);
-                        request.no_repo_config = local.no_repo_config;
-                    }
-                    let result = launcher.spawn(request.clone(), env).await;
+                    let local = super::workspace_launch::local_launch_checked(
+                        tokio::task::spawn_blocking(move || {
+                            super::workspace_launch::local_launch(&config_dir, &state, &cwd)
+                        })
+                        .await,
+                    );
+                    // A check that didn't end (it panicked) starts nothing: a
+                    // clone's own configuration never loads for a check that
+                    // failed.
+                    let result = match local {
+                        Ok(local) => {
+                            request.workspace = local
+                                .workspace
+                                .as_ref()
+                                .map(super::adopt::SpawnWorkspace::of);
+                            request.no_repo_config = local.no_repo_config;
+                            launcher.spawn(request.clone(), env).await
+                        }
+                        Err(error) => Err(error),
+                    };
                     let _ = tx.send(LaunchDone {
                         client: id,
                         remote: None,

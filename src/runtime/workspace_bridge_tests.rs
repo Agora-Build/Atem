@@ -1214,7 +1214,7 @@ fn ws_kept_projects_are_bounded() {
     for i in 0..MAX_PROBED_PROJECTS + 6 {
         kept.probe(&mut projects, &format!("local:probe-{i}"));
     }
-    assert_eq!(kept.counts(), (0, MAX_PROBED_PROJECTS));
+    assert_eq!(kept.counts(), (0, MAX_PROBED_PROJECTS, 0));
     assert!(
         !registered(&projects, "local:probe-0"),
         "the oldest probe forgotten"
@@ -1222,7 +1222,7 @@ fn ws_kept_projects_are_bounded() {
     let newest = format!("local:probe-{}", MAX_PROBED_PROJECTS + 5);
     assert!(registered(&projects, &newest));
     kept.keep(&mut projects, &newest);
-    assert_eq!(kept.counts(), (1, MAX_PROBED_PROJECTS - 1));
+    assert_eq!(kept.counts(), (1, MAX_PROBED_PROJECTS - 1, 0));
     for i in 0..MAX_KEPT_PROJECTS + 3 {
         kept.keep(&mut projects, &format!("local:task-{i}"));
     }

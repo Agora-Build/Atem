@@ -1,8 +1,15 @@
 # Agent workspaces: profile, workspace and route
 
-**Status: proposed (2026-12-07), for the owner's review, then Astation's.**
-Nothing here is built. The owner's decisions of 2026-12-06 and 2026-12-07 are
-marked **(owner)**. The rest is Atem's proposal.
+**Status: Stage 1 built** (§8, "Stages"): `runtime.toml` version 2,
+launches into existing workspaces (`{id}` or `{root, path}`), routes that
+cover any workspace, local launches inside a root, `workspace_list` and
+`workspace_browse` (feature `host.workspaces`). The Stage 1 wire was agreed
+with Astation on #120 comment 7476817767, with `host_routes` gaining the
+opt-in form `include_workspace: true`. Stage 2 (created workspaces) isn't
+built: `{create}` and `workspace_delete` answer `busy`. The owner's
+decisions of 2026-12-06 and 2026-12-07 are marked **(owner)**; the wire is
+[protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §3,
+"Workspaces", which marks Atem's readings for Astation.
 
 Related designs:
 
@@ -157,8 +164,11 @@ Every workspace Atem has used or made has:
 - its state: `preparing`, `ready`, `failed` or `deleted`;
 - when it was last used.
 
-The records live in `runtime/host-work.sqlite` and survive restarts, as
-sessions and tasks do.
+The records live in `runtime/workspaces.sqlite`, a file of their own (a new
+host identity retires `runtime/host-work.sqlite`, never this), and survive
+restarts, as sessions and tasks do. A record is bookkeeping: what a directory
+is (its project, whether Atem created it) is read from the directory at each
+use, never from the record.
 
 ### Finding workspaces
 
@@ -265,6 +275,16 @@ contents exist anywhere else. It goes only by an explicit delete.
 - **A repo's bare clone** is removed only once it has had no worktree for
   `idle_days`; the next workspace of that repo clones again.
 
+#### Limits of the records
+
+- **A moved created workspace.** A created workspace moved within its root
+  keeps its record only if a launch (or a lookup by its content) reaches it
+  at its new place first. A `workspace_list`, or any other check of its
+  record, that reads its old path empty retires the record (`deleted`).
+- **An unmounted mount point under a root** reads as directories gone, so
+  its records are retired. Nothing on disk is removed because a record was
+  retired: Stage 2 never prunes Git metadata because a record was retired.
+
 ### Limits
 
 - **Count:** at most `max` created workspaces.
@@ -329,7 +349,8 @@ the launch fails with the reason (a clone error, a ref the patterns refuse, a
 limit), and the half-made workspace is removed.
 
 `host_profiles` and `work_enqueue` are unchanged. `host_routes` gains each
-session's `workspace_id`; §8 covers how that reaches the strict readers.
+session's `workspace_id` in an opt-in form; §8 covers how that reaches the
+strict readers.
 
 ## 5. Launching
 
@@ -376,7 +397,7 @@ A route stays what the owner writes: consent (`principals`) and addressing
 | Credentials | Clones use the host's own git credentials. No credential or clone URL ever comes from a request. |
 | Ref injection | Ref names are validated (`check-ref-format`, no leading `-`) and matched against the patterns before any git command sees them, and git gets them after `--`. |
 | Exhausting the host | A limit on created workspaces, a free-disk floor, one git job per repo, and clone and fetch timeouts. |
-| Losing work | Atem never deletes an existing directory, nor a created one that has a live session, uncommitted changes or unpushed commits. It never expires a non-Git one. |
+| Losing work | Atem never deletes an existing directory, nor a created one that has a live session. It removes uncommitted changes or unpushed commits only on `workspace_delete` with `discard: true`. It never expires a non-Git one. |
 | Who did what | `runtime.log` gets a line per workspace created, failed, deleted or expired, naming the workspace, path, repo, ref and principal. |
 
 ## 8. Rollout
@@ -393,9 +414,10 @@ A route stays what the owner writes: consent (`principals`) and addressing
 - **The wire needs Astation's agreement before release:** `host_launch`'s
   required `workspace` field, paths on the wire and the new requests.
 - **`host_routes` and the strict reader.** The SDK's strict reader refuses
-  an unknown field, so adding `workspace_id` to its sessions must be agreed.
-  Either it's added before Astation adopts `host_routes`, or it ships as a new
-  reply form under a new feature.
+  an unknown field, so `workspace_id` ships as the opt-in form
+  `include_workspace: true`, answered `{kind: "workspace_routes"}` with each
+  session's `workspace_id` (agreed with Astation, #120 comment 7476817767).
+  The ordinary reply is unchanged.
 
 ### Stages
 

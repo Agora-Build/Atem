@@ -17,8 +17,10 @@ principals and scopes are the r9 appendix of
 [atem-session-v1.md](atem-session-v1.md); the protocol overview is
 [README.md](README.md).
 
-Types: `atem_client::session::{host_work, messages, attachments, mark}`. Host:
-`src/runtime/host_work.rs`, `host_work_bridge.rs`, `host_attachments.rs`.
+Types: `atem_client::session::{host_work, workspace, messages, attachments,
+mark}`. Host: `src/runtime/host_work.rs`, `host_work_bridge.rs`,
+`workspace_bridge.rs`, `workspace_launch.rs`, `workspace_requests.rs`,
+`workspaces/`, `host_attachments.rs`.
 Shared request vectors: `fixtures/host-work/requests-v1.json`, run by the
 client core's tests and listed in every SDK's checksum manifest.
 
@@ -45,8 +47,9 @@ hosts, so it comes with host senders (§11.5, agreed with Astation
 | `host.routes` | `host_routes` (§4, "Routes for a task composer") |
 | `host.messages` | `message_publish`, `message_query` |
 | `host.attachments` | `attachment_put` |
+| `host.workspaces` | `workspace_list`, `workspace_browse`, `workspace_delete`, and `host_launch`'s required `workspace` (§3, "Workspaces") |
 
-A host lists all six in r9 `welcome.features` when hosting is enabled and
+A host lists all seven in r9 `welcome.features` when hosting is enabled and
 healthy and its work database is open, else none; a host without a pinned list serves no remote client at all.
 `host.routes` is listed with the others, in release builds too, never tied
 to `host.delegated` or `host.senders`.
@@ -83,12 +86,14 @@ R9.6 gains three ops for service `scope.ops` and browser grant `ops`:
 
 | Op | Requests | Control op |
 |---|---|---|
-| `launch` | `host_profiles`, `host_launch`, `host_launch_query` | yes |
+| `launch` | `host_profiles`, `host_launch`, `host_launch_query`, `workspace_list`, `workspace_browse` | yes |
 | `notify` | `host_routes`, `work_enqueue`, `work_query`, `reply_query`, `work_cancel`, `work_complete`, `work_interrupt`, `work_resolve` (the last two: `host.delegated`, §11.2) | yes |
 | `message` | `message_publish`, `message_query`, `attachment_put` | no |
 
 A native member needs the `control` role for the `launch` and `notify`
-requests; the `message` requests are open to every native member. The channel
+requests; the `message` requests are open to every native member.
+`workspace_delete` is under the existing `view` op (an owner decision,
+[../agent-workspaces.md](../agent-workspaces.md) §4). The channel
 checks the op before decoding (`forbidden`). Existing grants don't gain these
 ops. `alert_list` (§11.3) is no op: it answers native members holding
 `control` and nobody else. Membership verifiers older than these ops reject signed entries that
@@ -103,7 +108,8 @@ channel, a browser quarantine, or a key that differs from the channel's is
 
 - **Launch.** The profile's `principals` name the caller (none listed: the
   paired Astation's `member:<id>`). The caller's scope has no `sessions`
-  restriction, and a `projects` restriction covers the profile's project.
+  restriction, and a `projects` restriction covers the workspace's project
+  (a profile names no project: §3, "Workspaces").
 - **Work.** The route's `principals` name the caller (same default). The caller
   holds `notify` and `prompt`, its `control_gen` equals the one recorded at
   enqueue, its scope covers the target session, and the target still matches
@@ -125,14 +131,15 @@ sender is `forbidden`.
 | Op | Fields | Result `kind` |
 |---|---|---|
 | `host_profiles` | — | `profiles` |
-| `host_launch` | `request_id`, `profile_id`, `profile_revision`, `expires_at` | `launch` |
+| `host_launch` | `request_id`, `profile_id`, `profile_revision`, `expires_at`, `workspace` | `launch` |
 | `host_launch_query` | `request_id` | `launch` |
 
 ```json
 {"type":"session","data":{"v":1,"op":"host_launch","id":"11111111-1111-4111-8111-111111111111",
   "host":{"account_id":"account","atem_device_id":"host","host_trust_gen":1},
   "request_id":"22222222-2222-4222-8222-222222222222",
-  "profile_id":"backend","profile_revision":1,"expires_at":1793620800000}}
+  "profile_id":"backend","profile_revision":1,"expires_at":1793620800000,
+  "workspace":{"root":"~/Dev","path":"backend"}}}
 ```
 
 - `request_id`: UUID v4 chosen by the client and kept across retries.
@@ -140,14 +147,20 @@ sender is `forbidden`.
   profile's current revision (else `forbidden`).
 - `expires_at`: later than now and at most 24 h ahead (else
   `invalid_request`). The host refuses to spawn after it.
-- Commands, arguments, paths and environment values are never accepted.
+- `workspace` (required, `host.workspaces`): where the agent runs, a
+  recorded workspace or an existing directory under a root ("Workspaces"
+  below). A launch without it is `invalid_request` before anything is read.
+- Commands, arguments and environment values are never accepted; a path
+  only as a workspace's root-relative path.
 
 The host checks, in order: the profile and the caller's permission
 (`forbidden`); an existing `request_id` (the same principal and the same
-digest over host, profile id, revision and expiry return the recorded status,
-even after expiry; anything else is `request_id_reused`); the expiry
-(`invalid_request`); the live-session limit (`busy`); the durable reservation
-(`busy` when full or on a storage failure).
+digest over host, profile id, revision, expiry and workspace return the
+recorded status, even after expiry; anything else is `request_id_reused`);
+the expiry (`invalid_request`); the live-session limit (`busy`); the
+workspace ("Workspaces" below: `forbidden` or `busy` with its fixed detail,
+nothing reserved); the durable reservation (`busy` when full or on a storage
+failure).
 
 `host_profiles` lists only the profiles the caller may launch; `host_launch`
 and `host_launch_query` return the launch's status:
@@ -174,6 +187,173 @@ loads again ([Observable behaviour](#observable-behaviour)).
 A started session appears in the registry (`list`, `session_changed`) under
 the returned `session_id` and `process_gen`. Send prompts through the normal
 receipts once its activity is `ready`.
+
+### Workspaces (`host.workspaces`)
+
+Where a launched agent works: a directory under one of the owner's
+`[workspaces] roots` ([../agent-workspaces.md](../agent-workspaces.md) §3
+and §4; the Stage 1 wire agreed with Astation, #120 comment 7476817767).
+The host lists `host.workspaces` while hosting is on; with it off, the
+requests below are `busy`, as `host_profiles` is (§1). Built now (Stage 1):
+launches into existing workspaces, `workspace_list` and `workspace_browse`.
+`{create}` and `workspace_delete` answer `busy` until created workspaces are
+built (Stage 2).
+
+| Op | Fields | Result `kind` | Op (§2) |
+|---|---|---|---|
+| `workspace_list` | `root`?, `project`? | `workspaces` | `launch` |
+| `workspace_browse` | `root`, `path` | `browse` | `launch` |
+| `workspace_delete` | `request_id`, `workspace_id`, `discard`? | `workspace_deleted` | `view` |
+
+`workspace_list` and `workspace_browse` also need the caller to be allowed
+to launch some profile (its `principals` and the caller's scope, as
+`host_profiles` lists them): else `forbidden`, "the caller may launch no
+profile". Both are reads: nothing is reserved or granted.
+
+**A launch's `workspace`.** One of:
+
+- `{"id": "ws-…"}`: a recorded workspace (`ws-` and 12 characters of
+  `a`–`z`, `2`–`7`). Only a `ready` one: `deleted` and `failed` are
+  `forbidden` ("the workspace was deleted", "the workspace failed to be
+  prepared"), `preparing` is `busy`. Its directory is checked on disk again:
+  one gone is `forbidden`, "no such workspace" (its record retired); one
+  that can't be checked now (a permission or I/O error, a directory others
+  may write) is `busy`, "the workspace can't be checked now".
+- `{"root": "…", "path": "…"}`: an existing directory. `root` exactly as
+  `runtime.toml` spells it (`~/Dev` and `/home/me/Dev` are different roots
+  on the wire); `path` relative to it, not `""` (a launch names a directory
+  under a root, not the root). The directory is recorded as a workspace the
+  first time it is used; one inside a workspace Atem created is that
+  workspace.
+- `{"create": {…}}`: `busy`, "creating workspaces isn't available yet"
+  (Stage 2).
+
+A request's path is at most 1024 bytes of `/`-separated components, none
+empty, `.` or `..`, none beginning with `.` (hidden), and no control
+character; a reader refuses any other form `invalid_request`. The host
+resolves it under the root: every directory from `/` down must be this
+user's (a root's ancestors may be the system's), none a symlink, none
+writable by another user (its group only when that is this user's private
+group; a root's ancestors when sticky). A refusal is `forbidden` with a
+fixed detail that names no path: "not a workspace root", "no such
+directory", "not a directory", "the path has a symlinked component", "a
+directory on the path isn't owned by this user", "a directory on the path
+is writable by other users", "permission denied on the path", "a directory
+on the path can't be read".
+
+The session's project key is its workspace directory's (its `origin`'s
+normalized form, else `local:<the checkout's folder>`, else `local:<the
+directory's name>`), read from the directory, never from a record. A
+caller scoped to `projects` launches only into a workspace whose project
+its scope holds: `busy` while that comparison is pending ("the
+workspace's project is being compared with the caller's scope"), then
+`forbidden` ("the workspace's project isn't in the caller's scope"). The
+workspace is checked again at the spawn boundary: the same directory (its
+identity on disk) at the same place, of the same project, with the same
+decision on the repo's own agent configuration; a launch whose workspace
+changed is not started (`failed`, or `outcome_unknown` past the spawn
+boundary).
+
+**Read off the host's pass (Atem's reading, for Astation).** A
+directory's project key and Git state are read with Git, bounded, never on
+the runtime's own pass. A `host_launch` naming a directory not read in the
+last 60 s answers `busy`, "reading the workspace's project", first, while
+it is read; `workspace_list` answers `busy`, "reading the workspaces'
+projects", and `workspace_browse` `busy`, "reading the directory", the same
+way (a browse's read is kept 10 s). The client asks again shortly (a new
+`id`, the same content); nothing is reserved meanwhile.
+
+**`workspace_list`.** The host's bounds and the workspaces it knows that
+the caller may use:
+
+```json
+{"kind":"workspaces","roots":["~/Dev"],
+ "repos":[{"repo":"github.com/agora-build/atem","refs":["main","release/*"]}],
+ "workspaces":[{"id":"ws-abcdefgh2345","root":"~/Dev","path":"atem","kind":"existing",
+   "project":"github.com/agora-build/atem","state":"ready","sessions":["ses-abcdefghijkl"],
+   "last_used":1793620800000,"dirty":false,"unpushed":false}],
+ "more":false}
+```
+
+- **`roots`:** as configured, in order (the first is a created
+  workspace's default spot). **`repos`:** each `[[repos]]` key with its
+  ref patterns, sorted by `repo`, never its URL.
+- **`workspaces`:** those Atem has used or made. Each record is checked on
+  disk first: one whose directory is gone is retired and left out, one
+  that can't be checked now is left out and kept. A recorded workspace
+  whose path has a hidden component is listed, and launchable by its id
+  only (no request names its path, and a browse never shows it). Its
+  `project` and Git state are read from its directory. `sessions`: the
+  live sessions there the caller may see (`list`'s rule; a scoped caller's
+  scope), sorted. `last_used`: when a session last started or ended there.
+  `dirty`: tracked changes, or untracked files that aren't ignored;
+  `unpushed`: a commit its checkout reaches that is on no remote branch;
+  both `false` outside Git; when Git can't tell, both `true`, with the
+  `reason` "its Git state couldn't be read".
+- **Filters:** `root` matches a workspace's `root` and `project` its
+  `project`, each exactly, both together when both are named.
+- **Scope:** a caller scoped to `projects` sees only the workspaces whose
+  project its scope holds (`busy`, "the projects are being compared with
+  the caller's scope", while pending).
+- **Bounds:** at most 256 workspaces, the most recently used, sorted by
+  `id` in the reply; `more` is `true` only with a full 256 (others left
+  out). The host reads at most the 1,024 records used most recently.
+
+**`workspace_browse`.** One directory's subdirectories, `path` `""` for the
+root itself, checked as a launch's `{root, path}` is:
+
+```json
+{"kind":"browse","root":"~/Dev","path":"",
+ "entries":[{"name":"atem","git":true,"project":"github.com/agora-build/atem",
+   "workspace_id":"ws-abcdefgh2345","in_use":true},
+  {"name":"notes","git":false,"in_use":false}],
+ "more":false}
+```
+
+- Each entry is a directory a launch there would take: not a symlink,
+  this user's, writable by no other user, its name not hidden, no control
+  character, UTF-8. Files are left out.
+- `git`: a Git checkout (a `.git` directory or file in it), with its
+  `project` exactly then. `workspace_id`: the workspace it is, by its
+  record's directory identity. `in_use`: a live session the caller may see
+  runs there.
+- At most 256, the first by name (by bytes), sorted; `more` is `true` only
+  with a full 256. There is no cursor: a directory with more subdirectories
+  than that lists its first 256.
+- A caller scoped to `projects` sees only the checkouts whose project its
+  scope holds (a plain directory has no project key, so it is in no
+  scope), compared before the 256 are cut, among the first 1,024 names
+  (`busy` while pending).
+
+**`workspace_delete`.** `busy`, "deleting workspaces isn't available yet",
+until created workspaces are built (Stage 2). A reader already refuses
+`discard: false` (`discard` is `true` or absent).
+
+**Atem's readings, for Astation** (each in the shared core and its
+vectors, `fixtures/host-work/requests-v1.json`):
+
+- `workspace_list`'s filters are exact and ANDed; a result answers a
+  request only when every workspace listed matches each filter named.
+- Bounds of 64: roots, repos, ref patterns per repo, and sessions per
+  workspace (a `runtime.toml` keeps within the first three).
+- A repo key is a project key's form: `<host>/<path>`, printable ASCII
+  other than space and uppercase, the host without `:` or `@`, the path
+  non-empty and not ending in `/`.
+- `create.name` is 1 to 64 bytes of `[A-Za-z0-9._-]`, not beginning with
+  `.`, and goes only with the default spot (never beside `root` and
+  `path`); `branch` only with a repo.
+- `discard: false` is refused (`invalid_request`).
+- A path with a `.` or `..` component, a hidden component or a control
+  character is refused (`invalid_request`).
+- `more` is `true` only with a full list (256).
+- A recorded workspace in a hidden directory is launchable by its id only.
+- A browse's cut has no cursor.
+- `host_routes` for a caller scoped to `projects` lists a route only with
+  at least one of its live sessions in the caller's scope (a profile names
+  no project to list it by).
+- A session adopted from a build before workspaces has no workspace: no
+  route reaches it, and it is left out of `host_routes`' `workspace_routes`
+  form.
 
 ## 4. Directed work
 
@@ -233,14 +413,15 @@ by `work_enqueue`'s own checks (§2, "Work"):
   its own: its `labels` are selectors for agents (local collaboration) and
   are never sent.
 - **Its sessions** are the live sessions that match its profile (the
-  directory, provider and project key `work_enqueue` matches, "Enqueue"
-  below) and that the caller's scope covers (the session, its launch
-  project and the profile's project), each with its `process_gen`. A route
-  with none of them is listed with `"sessions": []` when the caller's scope
-  covers its profile (no `sessions` restriction, and a `projects`
-  restriction covering its project), else not at all (**Atem's reading, for
-  Astation's confirmation**: a route the caller could never target isn't
-  shown to it).
+  provider and a workspace the route covers, as `work_enqueue` matches,
+  "Enqueue" below) and that the caller's scope covers (the session and its
+  launch project), each with its `process_gen`. A route with none of them
+  is listed with `"sessions": []` when the caller's scope covers its
+  profile (no `sessions` restriction, and no `projects` restriction), else
+  not at all (**Atem's reading, for Astation's confirmation**: a route the
+  caller could never target isn't shown to it; a caller scoped to
+  `projects` sees a route only with a live session of its projects, since
+  a profile names no project).
 - **With `session_id` and `process_gen`:** only the routes that session
   matches at that process generation, each listing it. `host_routes` lists
   and accepts only live sessions: a session the host doesn't have, one that
@@ -418,8 +599,11 @@ UTF-8) fails the task ("the prompt could not be rendered: …").
 ### Enqueue
 
 The route names a profile. The target must be a session on this host with the
-same `process_gen` and the profile's directory, provider and project key; it
-may have been launched locally or remotely.
+same `process_gen` and the profile's provider, in a workspace the route
+covers: a workspace under a root configured now and, with the route's
+`paths`, at or under one of them (by component: `a` covers `a/b`, not
+`ab`). A session outside every root has no workspace, and no route reaches
+it. It may have been launched locally or remotely.
 
 The host checks, in order: the route (`forbidden` when unknown); an existing
 `task_id` (the same principal and the same digest over host, route id,
@@ -600,9 +784,9 @@ exact. The lifecycle of local tasks is in
   turn ends.
 - `failed`, `route changed`: the route or profile approval the task was
   accepted under changed (the route removed, at another revision or no longer
-  listing the sender, or its profile with another id, revision or project),
-  for a task in the same states and for every sender. An edit that keeps those
-  (a profile's `cwd` or `provider`) is no change: the task stays `blocked`
+  listing the sender, or its profile with another id or revision), for a
+  task in the same states and for every sender. An edit that keeps those (a
+  profile's `provider` or `args`) is no change: the task stays `blocked`
   until it expires.
 - A rejected prompt receipt's own detail reaches the task (for example
   `control revoked`, `host trust changed`, `session closed`) in place of "agent

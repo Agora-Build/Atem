@@ -2335,6 +2335,9 @@ impl R9Host {
                         | "message_publish"
                         | "message_query"
                         | "attachment_put"
+                        | "workspace_list"
+                        | "workspace_browse"
+                        | "workspace_delete"
                 )
             ) {
                 // A host-work op of a feature this host doesn't advertise

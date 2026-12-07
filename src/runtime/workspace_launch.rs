@@ -10,8 +10,9 @@
 //!   facts, checked again at the spawn boundary from fresh content
 //!   ([`ResolvedWorkspace::still`]: the same directory, project and agent
 //!   configuration decision);
-//! - [`local_workspace`]: the workspace a local launch's directory is in
-//!   (blocking, off the pass).
+//! - [`local_launch`]: the workspace a local launch's directory is in, and
+//!   whether a clone's own agent configuration loads there (blocking, off
+//!   the pass).
 //!
 //! Which of these a request or a send names, and what it may do, is the
 //! bridge's (`workspace_bridge.rs`).
@@ -23,24 +24,29 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// What a directory's content says, read off the async pass
-/// ([`DirFacts::read`]): its project key, and each of Atem's clones from
-/// `/` down to it (the bare clone's `<slug>.git`; none for a `.git` file
-/// another user owns, whose repo can't be told).
+/// ([`DirFacts::read`]): its project key, each of Atem's clones from `/`
+/// down to it (the bare clone's `<slug>.git`; none for a `.git` file
+/// another user owns, whose repo can't be told), and, when a list asked
+/// for it, its Git work ([`GitWork`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirFacts {
     pub project: String,
     clones: Vec<Option<String>>,
+    /// Read only for `workspace_list` (launches don't need it).
+    pub work: Option<GitWork>,
 }
 
 impl DirFacts {
     /// `at`'s, read now: its project key ([`project_key`]: Git, bounded)
     /// and the clones on its way down
     /// ([`created_clones_on`](super::workspaces::created_clones_on), Atem's
-    /// in `repos_dir`). Blocking (Git and the disk).
-    pub fn read(at: &Resolved, repos_dir: &Path) -> DirFacts {
+    /// in `repos_dir`); with `work`, its Git work too. Blocking (Git and
+    /// the disk).
+    pub fn read(at: &Resolved, repos_dir: &Path, work: bool) -> DirFacts {
         DirFacts {
             project: project_key(at.dir()),
             clones: clones_of(at, repos_dir),
+            work: work.then(|| GitWork::read(at.dir())),
         }
     }
 
@@ -57,6 +63,73 @@ impl DirFacts {
         DirFacts {
             project: project.into(),
             clones: clones.iter().map(|c| c.map(str::to_string)).collect(),
+            work: None,
+        }
+    }
+}
+
+/// A directory's Git work, as `workspace_list` shows it
+/// (designs/agent-workspaces.md §4): uncommitted work (tracked changes, or
+/// untracked files that aren't ignored) and commits its checkout reaches
+/// that are on no remote branch; none outside Git.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GitWork {
+    pub dirty: bool,
+    pub unpushed: bool,
+    /// Git couldn't tell (a timeout, an error): both read as there, never
+    /// as safe.
+    pub unknown: bool,
+}
+
+impl GitWork {
+    /// What Git couldn't tell: both there.
+    pub const UNKNOWN: GitWork = GitWork {
+        dirty: true,
+        unpushed: true,
+        unknown: true,
+    };
+
+    /// `dir`'s, read now (Git, each call bounded; `core.fsmonitor` off, so
+    /// no command a repository's own configuration names runs): none
+    /// outside a work tree; a repository with no commit has none unpushed.
+    /// Blocking.
+    pub fn read(dir: &Path) -> GitWork {
+        use super::workspaces::PROJECT_KEY_TIMEOUT as LIMIT;
+        use super::workspaces::git::{GitError, run};
+        match run(dir, &["rev-parse", "--is-inside-work-tree"], LIMIT) {
+            Ok(inside) if inside.trim() == "true" => {}
+            Ok(_) | Err(GitError::Failed { .. }) => return GitWork::default(),
+            Err(_) => return GitWork::UNKNOWN,
+        }
+        let status = [
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ];
+        let dirty = match run(dir, &status, LIMIT) {
+            Ok(changes) => !changes.trim().is_empty(),
+            Err(_) => return GitWork::UNKNOWN,
+        };
+        let unpushed = match run(dir, &["rev-parse", "--verify", "--quiet", "HEAD"], LIMIT) {
+            // No commit yet.
+            Err(GitError::Failed { .. }) => false,
+            Err(_) => return GitWork::UNKNOWN,
+            Ok(_) => match run(
+                dir,
+                &["rev-list", "-n", "1", "HEAD", "--not", "--remotes"],
+                LIMIT,
+            ) {
+                Ok(commits) => !commits.trim().is_empty(),
+                Err(_) => return GitWork::UNKNOWN,
+            },
+        };
+        GitWork {
+            dirty,
+            unpushed,
+            unknown: false,
         }
     }
 }
@@ -104,19 +177,27 @@ pub fn repo_config_off(config: &Config, at: &Resolved, repos_dir: &Path) -> bool
 
 /// How long a directory's facts are taken as read (ruling R7).
 pub const FACTS_TTL: Duration = Duration::from_secs(60);
-/// The most directories whose facts are kept, and whose reads run, at once.
+/// The most directories whose facts are kept.
 const MAX_FACTS: usize = 1024;
+/// The most reads that run at once (each runs Git): a directory beyond
+/// them waits, as a read under way does.
+pub const MAX_FACT_JOBS: usize = 16;
 
-/// The facts of the directories launches name, read off the async pass
-/// (ruling R7: no Git on the bridge's pass): one background job per
-/// directory at a time (`spawn_blocking`), its answer kept [`FACTS_TTL`]
-/// under the directory's identity ([`DirId`], its birth time included), and
-/// dropped when the directory at its path is another by the time the read
-/// ends. The pass collects finished jobs ([`DirFactsCache::pass`]).
+/// The facts of the directories launches and lists name, read off the
+/// async pass (ruling R7: no Git on the bridge's pass): one background job
+/// per directory at a time (`spawn_blocking`), at most [`MAX_FACT_JOBS`]
+/// at once, its answer kept [`FACTS_TTL`] under the directory's identity
+/// ([`DirId`], its birth time included), and dropped when the directory
+/// at its path is another by the time the read ends. The pass collects
+/// finished jobs ([`DirFactsCache::pass`]) and the projects read since,
+/// for the records ([`DirFactsCache::take_read`]).
 #[derive(Default)]
 pub struct DirFactsCache {
     read: HashMap<DirId, (Instant, DirFacts)>,
     jobs: HashMap<DirId, tokio::sync::oneshot::Receiver<Option<DirFacts>>>,
+    /// The projects read since the bridge last took them (at most
+    /// [`MAX_FACTS`], the oldest dropped).
+    fresh: Vec<(DirId, String)>,
     /// Tests: a miss is read at once, on the caller's thread (the bridge's
     /// tests that aren't about the miss).
     #[cfg(test)]
@@ -133,28 +214,31 @@ impl DirFactsCache {
         }
     }
 
-    /// `at`'s facts, read within [`FACTS_TTL`]: none while they're being
-    /// read (a job started for its directory if none runs, or there is no
-    /// room for one now).
-    pub fn get(&mut self, at: &Resolved, repos_dir: &Path) -> Option<DirFacts> {
+    /// `at`'s facts, read within [`FACTS_TTL`] (with `work`, its Git work
+    /// read too): none while they're being read (a job started for its
+    /// directory if none runs, and there is room for one; a read without
+    /// the Git work, under way when it is asked for, is followed by one
+    /// with it).
+    pub fn get(&mut self, at: &Resolved, repos_dir: &Path, work: bool) -> Option<DirFacts> {
         let id = at.id();
         self.collect(&id);
         if let Some((when, facts)) = self.read.get(&id)
             && when.elapsed() < FACTS_TTL
+            && (!work || facts.work.is_some())
         {
             return Some(facts.clone());
         }
         #[cfg(test)]
         if self.inline {
-            let facts = DirFacts::read(at, repos_dir);
-            self.read.insert(id, (Instant::now(), facts.clone()));
+            let facts = DirFacts::read(at, repos_dir, work);
+            self.keep(id, facts.clone());
             return Some(facts);
         }
-        if !self.jobs.contains_key(&id) && self.jobs.len() < MAX_FACTS {
+        if !self.jobs.contains_key(&id) && self.jobs.len() < MAX_FACT_JOBS {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let (at, repos_dir) = (at.clone(), repos_dir.to_path_buf());
             let read = move || {
-                let facts = DirFacts::read(&at, &repos_dir);
+                let facts = DirFacts::read(&at, &repos_dir, work);
                 // The directory at its path is still the one asked about.
                 let same = std::fs::symlink_metadata(at.dir())
                     .is_ok_and(|meta| DirId::of(&meta).same(&at.id()));
@@ -190,6 +274,21 @@ impl DirFactsCache {
         }
     }
 
+    /// The projects read since the last call, by directory: what the
+    /// records of those directories take (`WorkspaceStore::set_project`).
+    pub fn take_read(&mut self) -> Vec<(DirId, String)> {
+        std::mem::take(&mut self.fresh)
+    }
+
+    /// `facts`, just read for `id`, kept.
+    fn keep(&mut self, id: DirId, facts: DirFacts) {
+        if self.fresh.len() >= MAX_FACTS {
+            self.fresh.remove(0);
+        }
+        self.fresh.push((id, facts.project.clone()));
+        self.read.insert(id, (Instant::now(), facts));
+    }
+
     /// `id`'s read, if it ended: its answer kept (none: the directory
     /// changed meanwhile, or the job went away).
     fn collect(&mut self, id: &DirId) {
@@ -200,7 +299,7 @@ impl DirFactsCache {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
             Ok(Some(facts)) => {
                 self.jobs.remove(id);
-                self.read.insert(*id, (Instant::now(), facts));
+                self.keep(*id, facts);
             }
             Ok(None) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                 self.jobs.remove(id);
@@ -375,6 +474,16 @@ pub fn local_launch(config_dir: &Path, state: &Path, cwd: &Path) -> LocalLaunch 
     }
 }
 
+/// [`local_launch`] as its job ended off the pass: one that didn't end (it
+/// panicked, or was cancelled) is an error, so the launch fails and starts
+/// nothing (never with the repo's own configuration loaded for want of a
+/// decision).
+pub fn local_launch_checked(
+    joined: Result<LocalLaunch, tokio::task::JoinError>,
+) -> anyhow::Result<LocalLaunch> {
+    joined.map_err(|error| anyhow::anyhow!("the launch's directory couldn't be checked ({error})"))
+}
+
 /// The workspace a local launch in `cwd` (`atem agent launch`, absolute)
 /// belongs to (designs/agent-workspaces.md §5, "Local launches"): the
 /// directory [`locate_local`] finds under the roots of `runtime.toml` in
@@ -413,7 +522,7 @@ pub fn workspace_in(config: &Config, state: &Path, cwd: &Path) -> Option<Resolve
         .ok()?;
     let at = locate_local(&roots, cwd)?;
     let repos_dir = super::workspaces::repos_dir(state);
-    let facts = DirFacts::read(&at, &repos_dir);
+    let facts = DirFacts::read(&at, &repos_dir, false);
     let db = super::workspaces::WorkspaceDb::open(state)
         .map_err(|error| log_once(&format!("workspace records unavailable ({error:#})")))
         .ok()?;
@@ -570,5 +679,74 @@ mod tests {
         let theirs = names(&owner);
         assert_eq!(theirs, vec![None]);
         assert!(off(&theirs));
+    }
+
+    /// Review carry 1: a local launch's check that didn't end (it
+    /// panicked) fails the launch; one that ended is taken as it is.
+    #[test]
+    fn a_local_launch_whose_check_failed_starts_nothing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let panicked = rt.block_on(async {
+            tokio::task::spawn_blocking(|| -> LocalLaunch {
+                panic!("the check failed");
+            })
+            .await
+        });
+        let error = local_launch_checked(panicked).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("the launch's directory couldn't be checked"),
+            "{error}"
+        );
+        let ended = LocalLaunch {
+            workspace: None,
+            no_repo_config: true,
+        };
+        let checked = local_launch_checked(Ok(ended.clone())).unwrap();
+        assert_eq!(checked, ended);
+    }
+
+    /// Review carry 2: at most [`MAX_FACT_JOBS`] reads run at once; a
+    /// directory beyond them gets none (asked again once one ends), apart
+    /// from the answers kept.
+    #[test]
+    fn at_most_sixteen_reads_run_at_once() {
+        let (_profile, _scope) = crate::test_profile::temp();
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let roots = Roots::new(&[top.to_str().unwrap().to_string()]).unwrap();
+        let mut cache = DirFactsCache::new();
+        cache.inline = false;
+        let dirs: Vec<Resolved> = (0..MAX_FACT_JOBS + 1)
+            .map(|i| {
+                let name = format!("d{i}");
+                std::fs::create_dir(top.join(&name)).unwrap();
+                roots
+                    .existing(&atem_client::session::workspace::RootPath {
+                        root: top.to_str().unwrap().into(),
+                        path: name,
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let repos = top.join("repos");
+        for at in &dirs {
+            assert!(cache.get(at, &repos, false).is_none());
+        }
+        let running = dirs.iter().filter(|at| cache.reading(&at.id())).count();
+        assert_eq!(running, MAX_FACT_JOBS);
+        assert!(!cache.reading(&dirs[MAX_FACT_JOBS].id()), "no room");
+        // Once the first ends (asked again), the last starts.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while cache.get(&dirs[0], &repos, false).is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cache.get(&dirs[MAX_FACT_JOBS], &repos, false).is_none());
+        assert!(cache.reading(&dirs[MAX_FACT_JOBS].id()));
     }
 }

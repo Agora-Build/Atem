@@ -3668,6 +3668,143 @@ fn a_composer_reads_its_routes_and_reads_again_after_a_revision_change() {
     assert_eq!(current["result"]["work"]["state"], "queued", "{current}");
 }
 
+/// `ask()` again while its answer is `busy` with `detail` (what the
+/// runtime reads off its pass first: a directory's project, a directory's
+/// subdirectories): the first other answer.
+fn read_answer(detail: &str, mut ask: impl FnMut() -> Value) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let reply = ask();
+        if !(reply["code"] == "busy" && reply["detail"] == detail) {
+            return reply;
+        }
+        assert!(Instant::now() < deadline, "never read: {reply}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Agent workspaces over a real r9 channel (designs/agent-workspaces.md
+/// §4, `host.workspaces`): the welcome lists the feature; a native holding
+/// `control` browses a root (the directory read off the runtime's pass,
+/// `busy` first), launches its profile in a subdirectory with `{root,
+/// path}`, finds that workspace with its session in `workspace_list` (each
+/// directory's project read off the pass too) and marked in a browse
+/// again, and `host_routes` still lists the route with the session; a
+/// native with `view` only is `forbidden`.
+#[test]
+fn a_native_browses_launches_into_a_workspace_and_finds_its_session() {
+    let rig = Rig::new("claude");
+    let mut r = Router::new(&rig.astation);
+    let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
+    assert!(
+        owner
+            .a
+            .welcome()
+            .features
+            .iter()
+            .any(|f| f == "host.workspaces"),
+        "{:?}",
+        owner.a.welcome().features
+    );
+    let root = support::workspace_root(&rig.sandbox.home);
+    let browse = |dev: &mut Dev, r: &mut Router| {
+        let request = json!({"op":"workspace_browse","host":host(),"root":root,"path":""});
+        read_answer("reading the directory", || dev.request(r, request.clone()))
+    };
+    let first = browse(&mut owner, &mut r);
+    assert_eq!(first["result"]["kind"], "browse", "{first}");
+    let home = |reply: &Value| {
+        reply["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "home")
+            .cloned()
+            .unwrap_or_else(|| panic!("home not browsed: {reply}"))
+    };
+    assert_eq!(
+        home(&first),
+        json!({"name":"home","git":false,"in_use":false})
+    );
+    let rid = uuid();
+    let started = owner.launch(&mut r, &rid, &rig.sandbox.home);
+    assert_eq!(
+        started["result"]["launch"]["state"], "starting",
+        "{started}"
+    );
+    let launch = owner.launched(&mut r, &rid);
+    // Listed with its session.
+    let list = json!({"op":"workspace_list","host":host()});
+    let deadline = Instant::now() + WAIT;
+    let workspace = loop {
+        let reply = read_answer("reading the workspaces' projects", || {
+            owner.request(&mut r, list.clone())
+        });
+        let listed = reply["result"]["workspaces"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(w) = listed.iter().find(|w| w["path"] == "home")
+            && w["sessions"] == json!([launch["session_id"]])
+        {
+            assert_eq!(reply["result"]["roots"], json!([root]), "{reply}");
+            assert_eq!(reply["result"]["more"], false);
+            break w.clone();
+        }
+        assert!(Instant::now() < deadline, "never listed: {reply}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(workspace["root"], root.as_str());
+    assert_eq!(
+        (
+            &workspace["kind"],
+            &workspace["state"],
+            &workspace["project"]
+        ),
+        (&json!("existing"), &json!("ready"), &json!("local:home"))
+    );
+    assert_eq!(
+        (&workspace["dirty"], &workspace["unpushed"]),
+        (&json!(false), &json!(false))
+    );
+    // Filtered by its root and its project, together.
+    let filtered = read_answer("reading the workspaces' projects", || {
+        owner.request(
+            &mut r,
+            json!({"op":"workspace_list","host":host(),"root":root,"project":"local:home"}),
+        )
+    });
+    assert_eq!(
+        filtered["result"]["workspaces"],
+        json!([workspace]),
+        "{filtered}"
+    );
+    // A browse marks it now: its workspace, an agent running there.
+    let again = browse(&mut owner, &mut r);
+    assert_eq!(
+        home(&again),
+        json!({"name":"home","git":false,"workspace_id":workspace["id"],"in_use":true})
+    );
+    // `host_routes` still lists the route with the session.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let read = host_routes(&mut owner, &mut r, None);
+        let sessions = &read["result"]["routes"][0]["sessions"];
+        if sessions
+            == &json!([{"session_id":launch["session_id"],"process_gen":launch["process_gen"]}])
+        {
+            assert_eq!(read["result"]["routes"][0]["id"], "backend");
+            break;
+        }
+        assert!(Instant::now() < deadline, "never routed: {read}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // `view` alone is no `launch`.
+    let mut viewer = Dev::new(&mut r, &rig.log, "messenger", false);
+    let refused = viewer.request(&mut r, json!({"op":"workspace_list","host":host()}));
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+}
+
 /// A rig whose runtime lets agents send (`[collab] send = true`) to `peer`,
 /// a route of the same profile that lists `local` (`tag:peer`).
 fn collab_rig() -> Rig {

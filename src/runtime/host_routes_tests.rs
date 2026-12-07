@@ -572,7 +572,7 @@ fn a_routes_result_a_reader_would_refuse_is_busy_and_said_once() {
         let logged: Vec<&String> = rig.bridge.work.routes_unlisted.keys().collect();
         assert_eq!(
             logged,
-            ["route `huge`: its revision is not one a reader takes"]
+            ["host_routes: route `huge`: its revision is not one a reader takes"]
         );
     });
 }

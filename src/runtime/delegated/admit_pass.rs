@@ -74,10 +74,13 @@ struct RouteAt<'a> {
     revision: u64,
 }
 
-/// A request that can't be decided yet for what can clear (a launch on
-/// message's workspace still being read, its records or roots unavailable
-/// for now): nothing written, it waits in the inbox and is decided on a
-/// later pass, never counted as a failure.
+/// A request that can't be decided yet because a launch on message's
+/// workspace is still being read off the pass (ruling R7): nothing
+/// written, it waits in the inbox and is decided on a later pass, never
+/// counted as a failure. What else can clear (the workspace's records or
+/// roots unavailable, its path unreadable now, a workspace being
+/// prepared) is an admission that failed: tried again, counted toward
+/// [`MAX_ADMIT_FAILURES`] and settled `busy` if it goes on.
 #[derive(Debug)]
 struct AdmissionWaits;
 
@@ -1328,11 +1331,19 @@ impl HostBridge {
                 continue;
             };
             // Where it runs: the route's own workspace, until a `select`
-            // names one (designs/agent-workspaces.md §6). What can clear
-            // keeps the request waiting in the inbox (review I5).
+            // names one (designs/agent-workspaces.md §6). Its project
+            // being read keeps the request waiting in the inbox (review
+            // I5); what else can clear fails this try, counted (a
+            // rate-limited runtime.log line, `admit_with`).
             let workspace = match self.host_route_workspace(route) {
                 HostLaunchWorkspace::Ready(workspace) => workspace,
                 HostLaunchWorkspace::Wait => return Err(AdmissionWaits.into()),
+                HostLaunchWorkspace::Unavailable(why) => {
+                    anyhow::bail!(
+                        "route `{}`'s workspace for a launch is unavailable now: {why}",
+                        route.id
+                    );
+                }
                 HostLaunchWorkspace::Refused(why) => {
                     super::delegated_mail_pass::log_limited(&NO_LAUNCH_WORKSPACE, || {
                         format!(

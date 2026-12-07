@@ -18,11 +18,11 @@
 //!   (a device number changes at a remount, a restore changes inodes, an
 //!   inode is reused at once), so no decision about what a directory is
 //!   rests on a record;
-//! - [`browse`](browse::browse): one directory's subdirectories, for a
-//!   picker;
+//! - [`scan`](browse::scan): one directory's subdirectories, for a
+//!   picker (`workspace_browse`);
 //! - [`git`]: Git, bounded.
 //!
-//! [`project_key`], [`browse`](browse::browse) and every check here read
+//! [`project_key`], [`scan`](browse::scan) and every check here read
 //! the disk (and Git): callers run them off the async pass
 //! (`spawn_blocking`).
 //!
@@ -40,11 +40,6 @@
 //!   gone under the root (not found, or another directory there), so the
 //!   records under it are retired; nothing on disk is removed because a
 //!   record was retired (Git's worktree metadata included).
-// Launches use the roots, the records, project keys and the created-clone
-// check; `workspace_browse` and created workspaces (their spots, markers,
-// states and lists) are wired by the next steps of
-// designs/agent-workspaces.md's Stages 1 and 2.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use anyhow::{Result, bail};
 use atem_client::session::workspace::{
@@ -69,16 +64,19 @@ mod store_tests;
 #[cfg(test)]
 mod tests;
 
-// The API launches and the workspace requests use (as `dead_code` above).
+pub use created::{atem_clone_of, created_clones_on, marker_id, marker_matches};
+// Task 5 (created workspaces): what makes a created non-Git workspace Atem's.
 #[cfg_attr(not(test), allow(unused_imports))]
-pub use created::{
-    CloneInfo, MARKER, atem_clone_of, created_clones_on, marker_id, marker_matches, write_marker,
-};
+pub use created::{CloneInfo, MARKER, write_marker};
+pub use store::{StoreError, Validity, WorkspaceDb, WorkspaceRow, repos_dir};
+// The bridge's documentation names it (`WorkspaceStore::validated`).
+#[allow(unused_imports)]
+pub use store::WorkspaceStore;
+// Task 5 (created workspaces): a created Git workspace's clone, recorded.
 #[cfg_attr(not(test), allow(unused_imports))]
-pub use store::{
-    CloneName, DB_FILE, DIRECTORY_GONE, REPOS_DIR, StoreError, Validity, WorkspaceDb, WorkspaceRow,
-    WorkspaceStore, prepare, repos_dir,
-};
+pub use store::CloneName;
+#[cfg(test)]
+pub use store::DB_FILE;
 
 /// A directory's identity on disk: its device and inode, and on Linux its
 /// birth time where the filesystem keeps one (`statx`'s `stx_btime`),
@@ -493,6 +491,8 @@ impl Roots {
     /// spot). With none: the first root, at `name` ([`create_name_ok`]), or
     /// `<repo-slug>-<ws_id>` with a repo, or `<ws_id>` with neither.
     /// Nothing is made; the caller creates it with one `mkdir`.
+    // Task 5 (created workspaces): where `{create}` puts a new one.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new_spot(
         &self,
         root_path: Option<&RootPath>,
@@ -700,13 +700,18 @@ pub enum PathRefusal {
     UnknownRoot,
     /// Not a relative path a request may name.
     BadPath,
+    // Task 5 (created workspaces): `new_spot`'s refusals, to `ParentMissing`.
     /// Not a name for a new workspace.
+    #[cfg_attr(not(test), allow(dead_code))]
     BadName,
     /// A name beside a `{root, path}` (a name only names the default spot).
+    #[cfg_attr(not(test), allow(dead_code))]
     NameWithPath,
     /// Not a repo key.
+    #[cfg_attr(not(test), allow(dead_code))]
     BadRepo,
     /// Not a workspace id.
+    #[cfg_attr(not(test), allow(dead_code))]
     BadId,
     NotFound,
     NotDirectory,
@@ -721,8 +726,10 @@ pub enum PathRefusal {
     /// Another I/O error.
     Unreadable,
     /// A created workspace's path is taken.
+    #[cfg_attr(not(test), allow(dead_code))]
     Exists,
     /// A created workspace's parent doesn't exist.
+    #[cfg_attr(not(test), allow(dead_code))]
     ParentMissing,
 }
 

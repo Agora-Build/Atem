@@ -663,6 +663,8 @@ impl<'a> WorkspaceStore<'a> {
     /// content, an existing one is retired; `Busy` when it can't be checked
     /// now); an error when its id is taken, or a live record holds its
     /// directory or its clone.
+    // Task 5 (created workspaces): a workspace Atem creates, recorded.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn insert_created(&self, roots: &Roots, row: &WorkspaceRow) -> Result<(), StoreError> {
         let tx = self.begin()?;
         if let Some(holder) = self.by_dir(row.dir_id)?
@@ -679,6 +681,8 @@ impl<'a> WorkspaceStore<'a> {
     }
 
     /// Sets `id`'s state and reason (an error when there's no such record).
+    // Task 5 and Task 6: a created workspace prepared, failed or deleted.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_state(
         &self,
         id: &str,
@@ -708,6 +712,29 @@ impl<'a> WorkspaceStore<'a> {
         Ok(())
     }
 
+    /// The live record holding `dir` (its device and inode, and its birth
+    /// time where both have one) takes `project`, its directory's project
+    /// key as read now: a record's key is bookkeeping, never shown or
+    /// compared (a lookup reads the directory's own); none when no record
+    /// holds it, or `project` isn't a project key.
+    pub fn set_project(&self, dir: DirId, project: &str) -> rusqlite::Result<()> {
+        if !is_project_key(project) {
+            return Ok(());
+        }
+        self.db.execute(
+            "UPDATE workspaces SET project=?3
+            WHERE dev=?1 AND ino=?2 AND state!='deleted' AND project!=?3
+                AND (born IS NULL OR ?4 IS NULL OR born=?4)",
+            params![
+                dir.dev as i64,
+                dir.ino as i64,
+                project,
+                dir.born.map(|born| born as i64)
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Every live record, sorted by id, as stored (unchecked); a record
     /// this build can't read is left out (a `runtime.log` line, once per
     /// id).
@@ -728,6 +755,8 @@ impl<'a> WorkspaceStore<'a> {
     }
 
     /// The created workspaces not deleted (`[workspaces] max` counts them).
+    // Task 5 (created workspaces): `[workspaces] max`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn created_count(&self) -> rusqlite::Result<usize> {
         self.db.query_row(
             "SELECT count(*) FROM workspaces WHERE kind='created' AND state!='deleted'",

@@ -652,8 +652,39 @@ fn every_request(rig: &LocalRig, task: &str) -> Vec<(&'static str, hw::Request)>
             hw::Request::LaunchQuery {
                 v: 1,
                 id: id(),
+                host: host.clone(),
+                request_id: id(),
+            },
+        ),
+        (
+            "workspace_list",
+            hw::Request::WorkspaceList {
+                v: 1,
+                id: id(),
+                host: host.clone(),
+                root: None,
+                project: None,
+            },
+        ),
+        (
+            "workspace_browse",
+            hw::Request::WorkspaceBrowse {
+                v: 1,
+                id: id(),
+                host: host.clone(),
+                root: rig.root.to_str().unwrap().into(),
+                path: String::new(),
+            },
+        ),
+        (
+            "workspace_delete",
+            hw::Request::WorkspaceDelete {
+                v: 1,
+                id: id(),
                 host,
                 request_id: id(),
+                workspace_id: "ws-abcdefgh2345".into(),
+                discard: None,
             },
         ),
     ]

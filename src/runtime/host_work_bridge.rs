@@ -89,6 +89,8 @@ mod delegated_results_pass;
 mod delegated_send_pass;
 #[path = "workspace_bridge.rs"]
 mod workspace_bridge;
+#[path = "workspace_requests.rs"]
+mod workspace_requests;
 
 /// The local sender exists only on the broker's internal attachment.
 pub(crate) enum Sender {
@@ -228,11 +230,18 @@ pub(super) struct State {
     /// again from the row each lookup returns (`refresh_spot`), and all are
     /// read again when the configured roots change.
     spots: HashMap<String, workspace_bridge::Spot>,
-    /// What the directories launches name contain (their project, the
-    /// clones on their way down), read off the pass (ruling R7).
+    /// What the directories launches and lists name contain (their
+    /// project, the clones on their way down, their Git work), read off the
+    /// pass (ruling R7).
     facts: std::sync::Mutex<crate::runtime::workspace_launch::DirFactsCache>,
-    /// The task and launch projects kept hashed, and the launches' probes,
-    /// bounded (`KeptProjects`).
+    /// The directories `workspace_browse` read off the pass.
+    browses: workspace_requests::BrowseCache,
+    /// The configured roots as `runtime.toml` last loaded them, checked on
+    /// disk, with the configured spellings they were checked for
+    /// (`work_roots`).
+    roots: std::sync::Mutex<Option<(Vec<String>, crate::runtime::workspaces::Roots)>>,
+    /// The task and launch projects kept hashed, and the launches' and
+    /// lists' probes, bounded (`KeptProjects`).
     kept_projects: KeptProjects,
     refresh: Instant,
     scheduled: Instant,
@@ -349,8 +358,9 @@ pub(super) struct State {
     /// then at powers of two).
     ack_failures: u64,
     ack_unbuilt: u64,
-    /// Why a `routes` result was refused (`host_routes` answered `busy`),
-    /// by reason, and when runtime.log last said so (`routes_unlisted`).
+    /// Why a result a reader would refuse wasn't sent (`host_routes`,
+    /// `workspace_list` or `workspace_browse` answered `busy`), by op and
+    /// reason, and when runtime.log last said so (`answer_unsent`).
     routes_unlisted: HashMap<String, Instant>,
     /// Whether this host keeps a control state (ruling T35d, A), read once
     /// when the store opens (`read_kept`; none: not read yet).
@@ -419,6 +429,8 @@ impl State {
             workspaces_error: None,
             spots: HashMap::new(),
             facts: std::sync::Mutex::new(crate::runtime::workspace_launch::DirFactsCache::new()),
+            browses: workspace_requests::BrowseCache::new(),
+            roots: std::sync::Mutex::new(None),
             kept_projects: KeptProjects::default(),
             refresh: Instant::now(),
             scheduled: Instant::now(),
@@ -640,8 +652,16 @@ impl HostBridge {
         // An invalid file turns hosting off only while it lasts: launches
         // not started wait, requests are `busy` and queued local tasks wait
         // as `paused` (`work_pass`); nothing is fenced.
-        let config = match Config::load(&self.work.dir) {
-            Ok(config) => {
+        let config = match Config::load_checked(&self.work.dir) {
+            Ok((config, roots)) => {
+                // The roots this load checked on disk (hosting on), for
+                // this pass's lookups (`work_roots`).
+                *self
+                    .work
+                    .roots
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    roots.map(|roots| (config.workspaces.roots.clone(), roots));
                 if self.work.config_problem.take().is_some() {
                     eprintln!(
                         "atem runtime: runtime.toml is valid again; agent hosting follows it"
@@ -1252,7 +1272,13 @@ impl HostBridge {
             ],
             None => sessions.values().filter(|s| target(s)).collect(),
         };
-        let routes: Vec<hw::RouteInfo> = self
+        // Each route listed, with the sessions it matches (each session's
+        // workspace is at hand for a form that names it: `workspace_id`).
+        let listed: Vec<(
+            &crate::runtime::host_work::Route,
+            &Profile,
+            Vec<&BrokerSession>,
+        )> = self
             .work
             .config
             .routes
@@ -1260,34 +1286,41 @@ impl HostBridge {
             .filter(|route| route_admits(route, a))
             .filter_map(|route| {
                 let profile = self.work.config.profile(&route.profile_id)?;
-                let matched: Vec<hw::RouteSession> = targets
+                let matched: Vec<&BrokerSession> = targets
                     .iter()
+                    .copied()
                     .filter(|s| {
                         self.session_matches(s, route, profile)
                             && self.projects.key_of(s.id.as_str()).is_some_and(|project| {
                                 self.route_target_in_scope(a, &host_id, s.id.as_str(), project)
                             })
                     })
-                    .map(|s| hw::RouteSession {
-                        session_id: s.id.to_string(),
-                        process_gen: s.process_gen.clone(),
-                    })
                     .collect();
                 // Atem's reading (ruling R8): a caller scoped to `projects`
                 // sees a route only with a live session of its projects
                 // (a profile names no project to show it by).
-                let listed = if named.is_some() || projects_scoped(a) {
+                let shown = if named.is_some() || projects_scoped(a) {
                     !matched.is_empty()
                 } else {
                     !matched.is_empty() || self.profile_allowed(profile, a, false)
                 };
-                listed.then(|| hw::RouteInfo {
-                    id: route.id.clone(),
-                    revision: route.revision,
-                    profile_id: profile.id.clone(),
-                    label: profile.label.clone(),
-                    sessions: matched,
-                })
+                shown.then_some((route, profile, matched))
+            })
+            .collect();
+        let routes: Vec<hw::RouteInfo> = listed
+            .into_iter()
+            .map(|(route, profile, matched)| hw::RouteInfo {
+                id: route.id.clone(),
+                revision: route.revision,
+                profile_id: profile.id.clone(),
+                label: profile.label.clone(),
+                sessions: matched
+                    .into_iter()
+                    .map(|s| hw::RouteSession {
+                        session_id: s.id.to_string(),
+                        process_gen: s.process_gen.clone(),
+                    })
+                    .collect(),
             })
             .collect();
         // `runtime.toml` holds only what a reader takes (`Config::validate`:
@@ -1306,15 +1339,7 @@ impl HostBridge {
     /// `busy`): why, in runtime.log once per distinct reason an hour, at
     /// most 32 reasons at a time (no route's principals, no session's).
     fn routes_unlisted(&mut self, routes: &[hw::RouteInfo]) {
-        let reason = routes_unlisted_reason(routes);
-        let now = Instant::now();
-        let logged = &mut self.work.routes_unlisted;
-        logged.retain(|_, at| now.duration_since(*at) < Duration::from_secs(3600));
-        if logged.contains_key(&reason) || logged.len() >= 32 {
-            return;
-        }
-        eprintln!("atem runtime: host_routes answered busy: {reason}");
-        logged.insert(reason, now);
+        self.answer_unsent("host_routes", routes_unlisted_reason(routes));
     }
 
     /// The delegated clock (host-work-v1 §11.6), when there is one: once a
@@ -2372,13 +2397,18 @@ impl HostBridge {
                 ..
             } => self.work_resolve(&a, req, task_id, resolution),
             Request::WorkInterrupt { task_id, .. } => self.work_interrupt(&a, req, task_id, cx),
-            // Agent workspaces (designs/agent-workspaces.md §4): the welcome
-            // lists `host.workspaces` for `host_launch`'s `workspace`, but
-            // these requests aren't served yet (the channel queues none of
-            // them); answered as an op this host doesn't take.
-            Request::WorkspaceList { .. }
-            | Request::WorkspaceBrowse { .. }
-            | Request::WorkspaceDelete { .. } => Err("unsupported_version".into()),
+            // Agent workspaces (designs/agent-workspaces.md §4, `host.workspaces`):
+            // reads under the `launch` op, nothing reserved or granted.
+            Request::WorkspaceList { root, project, .. } => {
+                self.workspace_list(&a, root.as_deref(), project.as_deref(), cx.sessions)
+            }
+            Request::WorkspaceBrowse { root, path, .. } => {
+                self.workspace_browse(&a, root, path, cx.sessions)
+            }
+            // Created workspaces aren't built yet (Stage 2).
+            Request::WorkspaceDelete { .. } => {
+                Err(workspace_bridge::busy(workspace_requests::DELETE_NOT_YET))
+            }
             Request::Publish { .. }
             | Request::MessageQuery { .. }
             | Request::AttachmentPut { .. } => unreachable!(),
@@ -3350,34 +3380,39 @@ fn keep_project(projects: &mut ProjectScopes, kept: &mut KeptProjects, project: 
 const MAX_KEPT_PROJECTS: usize = 1024;
 /// The most projects hashed for launches not (yet) accepted.
 const MAX_PROBED_PROJECTS: usize = 64;
+/// The most projects hashed for lists and browses (a scoped caller's view
+/// of the workspaces and directories): a browse compares at most this many
+/// subdirectories (`workspace_requests::MAX_SCOPED_SCAN`).
+pub(super) const MAX_LISTED_PROJECTS: usize = 1024;
 
 /// The projects hashed for a `projects` scope beside the sessions' own
 /// (ruling T20c's keys, `task_project_key`), each most recently used last:
 /// those of the work it may still compare (a scoped sender's tasks,
 /// delegated tasks, accepted launches), at most [`MAX_KEPT_PROJECTS`], the
 /// oldest beyond it forgotten (asked for again, it is hashed again: `busy`
-/// meanwhile); and the probes of launches not accepted (a scoped caller's
+/// meanwhile); the probes of launches not accepted (a scoped caller's
 /// workspace, compared before anything is reserved), at most
-/// [`MAX_PROBED_PROJECTS`], so a refused launch keeps nothing for good.
+/// [`MAX_PROBED_PROJECTS`], so a refused launch keeps nothing for good;
+/// and those a scoped caller's `workspace_list` or `workspace_browse`
+/// compared, at most [`MAX_LISTED_PROJECTS`]. A key is forgotten only once
+/// no class holds it.
 #[derive(Default)]
 pub(super) struct KeptProjects {
     kept: VecDeque<String>,
     probes: VecDeque<String>,
+    listed: VecDeque<String>,
 }
 
 impl KeptProjects {
     /// `project` kept for work (registered with `projects` if it isn't).
     fn keep(&mut self, projects: &mut ProjectScopes, project: &str) {
-        let key = crate::runtime::project_scope::task_project_key(project);
-        if projects.key_of(&key).is_none() {
-            projects.session(&key, Some(project.to_string()));
-        }
+        let key = Self::register(projects, project);
         self.probes.retain(|k| *k != key);
         self.kept.retain(|k| *k != key);
         self.kept.push_back(key);
         while self.kept.len() > MAX_KEPT_PROJECTS {
             if let Some(old) = self.kept.pop_front() {
-                projects.forget(&old);
+                self.release(projects, &old);
             }
         }
     }
@@ -3385,10 +3420,7 @@ impl KeptProjects {
     /// `project` compared for a launch not accepted yet: hashed, unless kept
     /// for work already.
     fn probe(&mut self, projects: &mut ProjectScopes, project: &str) {
-        let key = crate::runtime::project_scope::task_project_key(project);
-        if projects.key_of(&key).is_none() {
-            projects.session(&key, Some(project.to_string()));
-        }
+        let key = Self::register(projects, project);
         if self.kept.contains(&key) {
             return;
         }
@@ -3396,15 +3428,48 @@ impl KeptProjects {
         self.probes.push_back(key);
         while self.probes.len() > MAX_PROBED_PROJECTS {
             if let Some(old) = self.probes.pop_front() {
-                projects.forget(&old);
+                self.release(projects, &old);
             }
         }
     }
 
-    /// How many are kept, and probed (tests).
+    /// `project` compared for a list or a browse: hashed, unless kept for
+    /// work already.
+    pub(super) fn listed(&mut self, projects: &mut ProjectScopes, project: &str) {
+        let key = Self::register(projects, project);
+        if self.kept.contains(&key) {
+            return;
+        }
+        self.listed.retain(|k| *k != key);
+        self.listed.push_back(key);
+        while self.listed.len() > MAX_LISTED_PROJECTS {
+            if let Some(old) = self.listed.pop_front() {
+                self.release(projects, &old);
+            }
+        }
+    }
+
+    /// `project`'s key, registered with `projects` if it isn't.
+    fn register(projects: &mut ProjectScopes, project: &str) -> String {
+        let key = crate::runtime::project_scope::task_project_key(project);
+        if projects.key_of(&key).is_none() {
+            projects.session(&key, Some(project.to_string()));
+        }
+        key
+    }
+
+    /// `key`, dropped from a class, forgotten once no class holds it.
+    fn release(&self, projects: &mut ProjectScopes, key: &str) {
+        let held = |class: &VecDeque<String>| class.iter().any(|k| k == key);
+        if !held(&self.kept) && !held(&self.probes) && !held(&self.listed) {
+            projects.forget(key);
+        }
+    }
+
+    /// How many are kept, probed and listed (tests).
     #[cfg(test)]
-    fn counts(&self) -> (usize, usize) {
-        (self.kept.len(), self.probes.len())
+    fn counts(&self) -> (usize, usize, usize) {
+        (self.kept.len(), self.probes.len(), self.listed.len())
     }
 }
 
@@ -3539,10 +3604,12 @@ mod local_tests {
         use super::*;
         include!("host_routes_tests.rs");
     }
-    /// Launches into workspaces and routes by workspace, beside the rig.
+    /// Launches into workspaces, routes by workspace, and listing and
+    /// browsing workspaces, beside the rig.
     mod workspace_tests {
         use super::*;
         include!("workspace_bridge_tests.rs");
+        include!("workspace_requests_tests.rs");
     }
     use crate::runtime::adopt::SpawnRequest;
     use crate::runtime::broker::{InProcess, Launcher};
@@ -6090,7 +6157,7 @@ launch = "on_message"
                 Some("local:project")
             );
             assert!(found(&rig), "a session the runtime added is no candidate");
-            rig.bridge.session_removed(&sid);
+            rig.bridge.session_removed(&sid, None);
             assert!(rig.bridge.projects.key_of(sid.as_str()).is_none());
         });
     }

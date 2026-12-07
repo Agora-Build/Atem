@@ -1388,9 +1388,12 @@ impl HostBridge {
     }
 
     /// A session the runtime removed: its launch project goes with it, also
-    /// when no pass registered it.
-    pub fn session_removed(&mut self, sid: &SessionId) {
+    /// when no pass registered it; its workspace, if any, was used until now.
+    pub fn session_removed(&mut self, sid: &SessionId, workspace: Option<&str>) {
         self.projects.forget(sid.as_str());
+        if let Some(id) = workspace {
+            self.workspace_used(id);
+        }
     }
 
     /// The keyed hashes of the sessions' launch projects (never waiting
