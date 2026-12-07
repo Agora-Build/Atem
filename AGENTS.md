@@ -299,6 +299,7 @@ designs/                      # Design only: current design and planned work (RE
 ├── agent-chat-host.md        # Agent chat (chat-v1): adapters, Claude hooks + transcript, Codex, approvals, status
 ├── agent-chat-api.md         # Developer guide for chat clients
 ├── agent-hosting.md          # Remote launch (runtime.toml profiles/routes), messages, notices, directed work, Chisel/mark; §14: a dev host for delegated work and host senders; planned: OS service, durable Station delivery
+├── agent-workspaces.md       # Proposed: profile (how to launch), workspace (where; any directory under the owner's roots, Git or not) and route (addressing, consent) apart; runtime.toml v2, workspace_list/browse/delete, host_launch with a workspace
 ├── astation-connection.md    # How Atem reaches Astation: local then relay, authentication, token-free pairing, relay only, routed links, Stations
 ├── account-trust.md          # r9 account trust: the signed device list, recovery, the Recovery Kit
 ├── e2e-encryption.md         # E2E encryption: memory, skills, vault (atem side built) + credentials (`atem cred get`, planned)

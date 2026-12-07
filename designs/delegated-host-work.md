@@ -218,10 +218,10 @@ and V.2's steps 3 and 9 (each starting "Built" or "Not built"), V.1's note on `h
 physical hosts" and "Covered by Atem's tests (fake Station)", which say what the physical run of 2026-12-05 and Atem's
 tests show of each joint test and change none; and VII.B's tests
 37m and 37n, marked "Added on Astation's request (2026-11-17, #120 comment 6938206284)". The diagram is
-`delegated-host-work-flows.html` (frozen `flows.html`, SHA-256
-`587a4c74ca9c2645dd3a2c79908813da573451479c0a0a846896fd3ff909cf6a`), changed only in the phone's login in figures 1
-and 2, marked the same way, and, after step 3's agreements, in figure 1 (both hosts use the same Station) and
-figure 3b (the Station's refusals), marked in the figure. Citations of [agent-collaboration.md](agent-collaboration.md) and its section numbers
+`delegated-host-work-flows.html`. It began as the agreed `flows.html` (SHA-256
+`587a4c74ca9c2645dd3a2c79908813da573451479c0a0a846896fd3ff909cf6a`) and was redrawn on 2026-12-07 to show what is
+built and released (v0.10.0, v0.11.0's opt-in, the physical runs), each part marked Built, Astation's or Planned;
+where it and this text differ, this text wins. Citations of [agent-collaboration.md](agent-collaboration.md) and its section numbers
 (`collaboration §n`) refer to that file at `3e60fcc`, PR #124's head when the text was agreed. That file, the stage-1
 collaboration design, is in this repository (merged in #124): it has been edited since `3e60fcc` but its section
 numbers are the same, and its stage 2 and 3 passages are now pointers to this file. Appendix B quotes the cited
