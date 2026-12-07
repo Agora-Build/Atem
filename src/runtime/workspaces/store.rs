@@ -6,7 +6,10 @@
 //! change (a remount, a restore) or pass to another directory (a reused
 //! inode), so what a directory is (created by Atem or not, its project) is
 //! read from the directory ([`super::created`], [`super::project_key`]),
-//! never from its record.
+//! never from its record. A created workspace's record keeps what its
+//! content proves (a clone's names in Atem's store, or its marker's id,
+//! the record's own), and that content leads to its record first
+//! ([`WorkspaceStore::enclosing`]), before any identity.
 use anyhow::{Result, bail};
 use atem_client::session::workspace::{
     RefName, WorkspaceKind, WorkspaceState, is_project_key, is_repo_key, is_workspace_id,
@@ -19,15 +22,25 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{DirId, PathRefusal, Resolved, Roots, atem_clone_of, marker_matches};
+use super::{DirId, PathRefusal, Resolved, Roots, Where, atem_clone_of, marker_id, marker_matches};
+
+/// A created Git workspace's clone, as its content names it: the bare
+/// clone's name in Atem's store (`<slug>.git`) and the worktree's name in
+/// it ([`super::CloneInfo`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloneName {
+    pub bare: String,
+    pub worktree: String,
+}
 
 /// A workspace Atem has used or made, as recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceRow {
     pub id: String,
-    /// The root as configured, as first recorded.
+    /// The root as configured, as first recorded (or where its content
+    /// was found last).
     pub root: String,
-    /// Relative to the root, as first recorded; `""` for the root itself.
+    /// Relative to the root, likewise; `""` for the root itself.
     pub path: String,
     /// The directory's identity when last checked.
     pub dir_id: DirId,
@@ -42,6 +55,10 @@ pub struct WorkspaceRow {
     pub branch: Option<String>,
     /// The repo a created Git workspace is a worktree of.
     pub repo: Option<String>,
+    /// A created Git workspace's clone, once its worktree is made: what
+    /// its content proves. (A created non-Git workspace's proof is its
+    /// marker, naming this record's id.)
+    pub clone: Option<CloneName>,
     /// The principal that created it.
     pub created_by: Option<String>,
     /// Unix ms on the host's wall clock.
@@ -65,11 +82,39 @@ pub enum Validity {
     Current { row: WorkspaceRow, at: Resolved },
     /// Its directory is gone (the record is `deleted` now).
     Gone,
-    /// Its path can't be checked now (an unconfigured root, a directory
-    /// another user owns or others may write, a permission or I/O error):
-    /// not usable, kept as it is.
+    /// Its path can't be checked now (at or above its root: an
+    /// unconfigured root, a root that's missing or refused; under it: a
+    /// directory another user owns or others may write, a permission or
+    /// an I/O error): not usable, kept as it is.
     Unusable(PathRefusal),
 }
+
+/// Why a record couldn't be taken.
+#[derive(Debug)]
+pub enum StoreError {
+    /// The database failed.
+    Db(rusqlite::Error),
+    /// A record that decides the answer can't be checked on disk now
+    /// ([`Validity::Unusable`]): nothing was recorded; ask again later.
+    Busy,
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        StoreError::Db(e)
+    }
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Db(e) => write!(f, "workspace records: {e}"),
+            Self::Busy => f.write_str("the workspace's record can't be checked"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
 
 /// The workspaces' file in the runtime's state directory.
 pub const DB_FILE: &str = "workspaces.sqlite";
@@ -82,9 +127,9 @@ pub fn repos_dir(state: &Path) -> PathBuf {
 }
 
 /// The `workspaces` table: one live record (not `deleted`) per directory
-/// (device and inode); deleted ones kept, so an id is never reused. `dev`,
-/// `ino` and `born` (ns since the epoch) are stored as their 64 bits
-/// (SQLite's integers are signed).
+/// (device and inode) and per clone; deleted ones kept, so an id is never
+/// reused. `dev`, `ino` and `born` (ns since the epoch) are stored as their
+/// 64 bits (SQLite's integers are signed).
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,
@@ -100,6 +145,8 @@ CREATE TABLE IF NOT EXISTS workspaces (
     ref_name TEXT,
     branch TEXT,
     repo TEXT,
+    clone_bare TEXT,
+    clone_worktree TEXT,
     created_by TEXT,
     created_at INTEGER NOT NULL,
     last_used INTEGER NOT NULL,
@@ -107,11 +154,16 @@ CREATE TABLE IF NOT EXISTS workspaces (
     agent_config INTEGER NOT NULL CHECK (agent_config IN (0,1)),
     CHECK ((ref_kind IS NULL) = (ref_name IS NULL)),
     CHECK (branch IS NULL OR ref_kind IS NOT NULL),
+    CHECK ((clone_bare IS NULL) = (clone_worktree IS NULL)),
+    CHECK (clone_bare IS NULL OR repo IS NOT NULL),
     CHECK (kind = 'created' OR (ref_kind IS NULL AND repo IS NULL
         AND created_by IS NULL AND agent_config = 1))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS workspaces_live_dir
     ON workspaces(dev, ino) WHERE state != 'deleted';
+CREATE UNIQUE INDEX IF NOT EXISTS workspaces_live_clone
+    ON workspaces(clone_bare, clone_worktree)
+    WHERE state != 'deleted' AND clone_bare IS NOT NULL;
 ";
 
 /// The workspaces table in `db`, made if missing.
@@ -164,8 +216,9 @@ impl WorkspaceDb {
 }
 
 const COLUMNS: &str = "id, root, path, dev, ino, born, kind, project, state, ref_kind,
-    ref_name, branch, repo, created_by, created_at, last_used, reason, agent_config";
-const COLUMN_COUNT: usize = 18;
+    ref_name, branch, repo, clone_bare, clone_worktree, created_by, created_at, last_used,
+    reason, agent_config";
+const COLUMN_COUNT: usize = 20;
 
 fn kind_text(kind: WorkspaceKind) -> &'static str {
     match kind {
@@ -186,6 +239,15 @@ fn state_text(state: WorkspaceState) -> &'static str {
 /// A row of [`COLUMNS`] as stored, whatever its types.
 fn raw_row(r: &rusqlite::Row) -> rusqlite::Result<Vec<Value>> {
     (0..COLUMN_COUNT).map(|i| r.get::<_, Value>(i)).collect()
+}
+
+/// A name in Atem's store: one component, no control character.
+fn store_name_ok(name: &str) -> bool {
+    (1..=255).contains(&name.len())
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.chars().any(char::is_control)
 }
 
 /// A stored row read strictly: each field of its form (the wire's
@@ -240,11 +302,18 @@ fn parse_row(v: &[Value]) -> Option<WorkspaceRow> {
     };
     let branch = opt_text(11)?;
     let repo = opt_text(12)?;
-    let created_by = opt_text(13)?;
-    let created_at = u64::try_from(int(14)?).ok()?;
-    let last_used = u64::try_from(int(15)?).ok()?;
-    let reason = opt_text(16)?;
-    let agent_config = match int(17)? {
+    let clone = match (opt_text(13)?, opt_text(14)?) {
+        (None, None) => None,
+        (Some(bare), Some(worktree)) if store_name_ok(&bare) && store_name_ok(&worktree) => {
+            Some(CloneName { bare, worktree })
+        }
+        _ => return None,
+    };
+    let created_by = opt_text(15)?;
+    let created_at = u64::try_from(int(16)?).ok()?;
+    let last_used = u64::try_from(int(17)?).ok()?;
+    let reason = opt_text(18)?;
+    let agent_config = match int(19)? {
         0 => false,
         1 => true,
         _ => return None,
@@ -253,6 +322,7 @@ fn parse_row(v: &[Value]) -> Option<WorkspaceRow> {
         && branch.as_deref().is_none_or(ref_name_ok)
         && (branch.is_none() || git_ref.is_some())
         && repo.as_deref().is_none_or(is_repo_key)
+        && (clone.is_none() || repo.is_some())
         && created_by
             .as_deref()
             .is_none_or(|p| !p.is_empty() && !p.chars().any(char::is_control))
@@ -273,6 +343,7 @@ fn parse_row(v: &[Value]) -> Option<WorkspaceRow> {
         git_ref,
         branch,
         repo,
+        clone,
         created_by,
         created_at,
         last_used,
@@ -314,6 +385,24 @@ fn id_text(raw: &[Value]) -> String {
 
 /// Why a record became `deleted` when its directory was found gone.
 pub const DIRECTORY_GONE: &str = "directory gone";
+
+/// Whether `new` is `old`'s directory renumbered by a remount (Linux): the
+/// same inode and birth time (both known), only the device changed.
+fn remounted(old: &DirId, new: &DirId) -> bool {
+    cfg!(target_os = "linux")
+        && old.dev != new.dev
+        && old.ino == new.ino
+        && old.born.is_some()
+        && old.born == new.born
+}
+
+/// The live record holding a directory, checked ([`WorkspaceStore::holder`]).
+enum Held {
+    No,
+    Row(WorkspaceRow),
+    /// Its path can't be checked now.
+    Unusable(WorkspaceRow),
+}
 
 /// The workspace records in a connection ([`WorkspaceDb::store`]), and
 /// where Atem's bare clones are (`repos`, to tell its created Git
@@ -360,25 +449,71 @@ impl<'a> WorkspaceStore<'a> {
     ///
     /// - The same directory: `Current`.
     /// - Another identity at its path, and the record a created workspace
-    ///   whose directory still proves it by its content (a worktree of one
-    ///   of Atem's clones for one with a repo, its marker for one without),
-    ///   no other live record holding that identity: its identity is
-    ///   updated (a remount or a restore renumbered it), `Current`.
-    /// - Its path gone (not found, not a directory, a symlink now), or
-    ///   another directory there: the record becomes `deleted` ("directory
-    ///   gone"), `Gone`, so no other directory ever inherits it.
-    /// - Its path can't be checked now: `Unusable`, kept.
+    ///   whose directory still proves it by its content (its clone's names
+    ///   for one with a repo, its marker naming it for one without), or an
+    ///   existing one renumbered by a remount (Linux: only the device
+    ///   changed, the inode and birth time the same): its identity is
+    ///   updated, `Current`. Another live record holding the new identity
+    ///   is retired when its birth time differs (its directory is gone),
+    ///   or, for a proven created workspace, whatever it is (the content
+    ///   decides).
+    /// - Not found, not a directory or a symlink under its root, or another
+    ///   directory there: the record becomes `deleted` ("directory gone"),
+    ///   `Gone`, so no other directory ever inherits it.
+    /// - Its root no longer configured (the owner spelled it another way
+    ///   in `runtime.toml`, `~/Dev` as `/home/u/Dev`): the record moves to
+    ///   a configured root under which its path leads to its directory (the
+    ///   same identity), `Current`; under none, `Unusable`, kept.
+    /// - Any other refusal at or above its root (the root missing,
+    ///   unmounted or refused), or another refusal under it: `Unusable`,
+    ///   kept, never `Gone`.
     pub fn validated(&self, roots: &Roots, row: &WorkspaceRow) -> rusqlite::Result<Validity> {
+        self.check(roots, row, None)
+    }
+
+    /// [`WorkspaceStore::validated`]; with `fresh`, a directory the caller
+    /// has just resolved under a configured root, which takes in a record
+    /// of the same directory whose root is no longer configured.
+    fn check(
+        &self,
+        roots: &Roots,
+        row: &WorkspaceRow,
+        fresh: Option<&Resolved>,
+    ) -> rusqlite::Result<Validity> {
         if row.state == WorkspaceState::Deleted {
             return Ok(Validity::Gone);
         }
-        let at = match roots.recorded(&row.root, &row.path) {
+        let at = match roots.recorded_where(&row.root, &row.path) {
             Ok(at) => at,
-            Err(PathRefusal::NotFound | PathRefusal::NotDirectory | PathRefusal::Symlink) => {
+            Err((
+                PathRefusal::NotFound | PathRefusal::NotDirectory | PathRefusal::Symlink,
+                Where::Under,
+            )) => {
                 self.retire(&row.id)?;
                 return Ok(Validity::Gone);
             }
-            Err(refusal) => return Ok(Validity::Unusable(refusal)),
+            Err((PathRefusal::UnknownRoot, _)) => {
+                let here = fresh
+                    .filter(|at| at.id().same(&row.dir_id))
+                    .cloned()
+                    .or_else(|| {
+                        roots.configured().iter().find_map(|root| {
+                            roots
+                                .recorded(root, &row.path)
+                                .ok()
+                                .filter(|at| at.id().same(&row.dir_id))
+                        })
+                    });
+                let Some(at) = here else {
+                    return Ok(Validity::Unusable(PathRefusal::UnknownRoot));
+                };
+                self.relocate(&row.id, &at)?;
+                let row = self
+                    .by_id(&row.id)?
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                return Ok(Validity::Current { row, at });
+            }
+            Err((refusal, _)) => return Ok(Validity::Unusable(refusal)),
         };
         if at.id().same(&row.dir_id) {
             return Ok(Validity::Current {
@@ -386,16 +521,11 @@ impl<'a> WorkspaceStore<'a> {
                 at,
             });
         }
-        let proven = row.kind == WorkspaceKind::Created
-            && match row.repo {
-                Some(_) => atem_clone_of(at.dir(), self.repos).is_some(),
-                None => marker_matches(at.dir(), &row.id),
-            };
-        if proven
-            && self
-                .by_dir(at.id())?
-                .is_none_or(|holder| holder.id == row.id)
-        {
+        let follows = match row.kind {
+            WorkspaceKind::Created => self.proves(row, at.dir()),
+            WorkspaceKind::Existing => remounted(&row.dir_id, &at.id()),
+        };
+        if follows && self.free_for(row, at.id())? {
             self.restamp(&row.id, at.id())?;
             let row = self
                 .by_id(&row.id)?
@@ -406,40 +536,40 @@ impl<'a> WorkspaceStore<'a> {
         Ok(Validity::Gone)
     }
 
-    /// The live record of the directory `id` is, checked
-    /// ([`WorkspaceStore::validated`]): one holding its device and inode
-    /// with another birth time is of a directory that's gone (retired); one
-    /// whose own path no longer leads to `id` isn't it.
-    fn holder(&self, roots: &Roots, id: DirId) -> rusqlite::Result<Option<WorkspaceRow>> {
-        let Some(row) = self.by_dir(id)? else {
-            return Ok(None);
-        };
-        if !row.dir_id.same(&id) {
-            self.retire(&row.id)?;
-            return Ok(None);
-        }
-        Ok(match self.validated(roots, &row)? {
-            Validity::Current { row, at } if at.id().same(&id) => Some(row),
-            Validity::Unusable(_) => Some(row),
-            Validity::Current { .. } | Validity::Gone => None,
-        })
-    }
-
-    /// The live created workspace whose record holds any directory of
-    /// `chain` (a [`Resolved::chain`]), the outermost first, each checked
-    /// ([`WorkspaceStore::validated`]). Bookkeeping: whether a directory
-    /// is inside a created clone is [`super::created_clone_enclosing`]'s to
-    /// say.
+    /// The live created workspace `at` is, or is inside (`at`'s directory,
+    /// or one of its chain from the root), outermost first:
+    ///
+    /// 1. by content: a directory that is one of Atem's clones leads to the
+    ///    record with that clone's names, one holding a marker to the
+    ///    record it names; the record is taken when its own path leads to
+    ///    that directory (its identity updated if it changed) or no longer
+    ///    holds it (it moved: the record follows it here, and any other
+    ///    record of this directory is retired); not when its own path still
+    ///    holds its content elsewhere (this is a copy);
+    /// 2. then by identity, each record checked
+    ///    ([`WorkspaceStore::validated`]).
+    ///
+    /// `Busy` when a record that decides the answer can't be checked now.
     pub fn enclosing(
         &self,
         roots: &Roots,
-        chain: &[DirId],
-    ) -> rusqlite::Result<Option<WorkspaceRow>> {
-        for id in chain {
-            if let Some(row) = self.holder(roots, *id)?
-                && row.kind == WorkspaceKind::Created
+        at: &Resolved,
+    ) -> Result<Option<WorkspaceRow>, StoreError> {
+        for k in 0..at.chain().len() {
+            let spot = at.upto(k);
+            if let Some(row) = self.content_row(spot.dir())?
+                && let Some(row) = self.claim(roots, row, &spot)?
             {
                 return Ok(Some(row));
+            }
+        }
+        for k in 0..at.chain().len() {
+            match self.holder(roots, &at.upto(k))? {
+                Held::Row(row) if row.kind == WorkspaceKind::Created => return Ok(Some(row)),
+                Held::Unusable(row) if row.kind == WorkspaceKind::Created => {
+                    return Err(StoreError::Busy);
+                }
+                _ => {}
             }
         }
         Ok(None)
@@ -449,24 +579,27 @@ impl<'a> WorkspaceStore<'a> {
     /// enclosing it ([`WorkspaceStore::enclosing`]); else the live record
     /// of its directory, checked (a stale one, whose directory is gone,
     /// retired first); else a new `existing`, `ready` record with a fresh
-    /// id, used `now`, spelled as `at` names it.
+    /// id, used `now`, spelled as `at` names it. `Busy` (nothing recorded)
+    /// when the record of its directory, or of a created workspace that
+    /// may enclose it, can't be checked now.
     pub fn record_existing(
         &self,
         roots: &Roots,
         at: &Resolved,
         project: &str,
         now: u64,
-    ) -> rusqlite::Result<WorkspaceRow> {
+    ) -> Result<WorkspaceRow, StoreError> {
         let tx = self
             .db
             .is_autocommit()
             .then(|| Transaction::new_unchecked(self.db, TransactionBehavior::Immediate))
             .transpose()?;
-        let row = match self.enclosing(roots, at.chain())? {
+        let row = match self.enclosing(roots, at)? {
             Some(created) => created,
-            None => match self.holder(roots, at.id())? {
-                Some(row) => row,
-                None => {
+            None => match self.holder(roots, at)? {
+                Held::Row(row) => row,
+                Held::Unusable(_) => return Err(StoreError::Busy),
+                Held::No => {
                     let row = WorkspaceRow {
                         id: self.fresh_id()?,
                         root: at.root().to_string(),
@@ -478,6 +611,7 @@ impl<'a> WorkspaceStore<'a> {
                         git_ref: None,
                         branch: None,
                         repo: None,
+                        clone: None,
                         created_by: None,
                         created_at: now,
                         last_used: now,
@@ -499,9 +633,16 @@ impl<'a> WorkspaceStore<'a> {
         Ok(row)
     }
 
-    /// Records a workspace Atem creates, as given (an error when its id is
-    /// taken or a live record holds its directory).
+    /// Records a workspace Atem creates, as given: a live record holding
+    /// its device and inode with another birth time is retired first (its
+    /// directory is gone); an error when its id is taken, or a live record
+    /// holds its directory or its clone.
     pub fn insert_created(&self, row: &WorkspaceRow) -> rusqlite::Result<()> {
+        if let Some(holder) = self.by_dir(row.dir_id)?
+            && !holder.dir_id.same(&row.dir_id)
+        {
+            self.retire(&holder.id)?;
+        }
         self.insert(row, "")
     }
 
@@ -563,6 +704,119 @@ impl<'a> WorkspaceStore<'a> {
         )
     }
 
+    /// Whether `dir`'s content proves it is created workspace `row`: its
+    /// clone's names (one with a repo), or its marker naming the record
+    /// (one without).
+    fn proves(&self, row: &WorkspaceRow, dir: &Path) -> bool {
+        if row.kind != WorkspaceKind::Created {
+            return false;
+        }
+        match &row.repo {
+            Some(_) => match (atem_clone_of(dir, self.repos), &row.clone) {
+                (Some(info), Some(clone)) => {
+                    info.bare_name == clone.bare && info.worktree_name == clone.worktree
+                }
+                _ => false,
+            },
+            None => marker_matches(dir, &row.id),
+        }
+    }
+
+    /// The live created record `dir`'s content names: one of Atem's clones
+    /// by its names, else its marker by the record's id.
+    fn content_row(&self, dir: &Path) -> rusqlite::Result<Option<WorkspaceRow>> {
+        if let Some(info) = atem_clone_of(dir, self.repos) {
+            return self.one(
+                &format!(
+                    "SELECT {COLUMNS} FROM workspaces
+                    WHERE clone_bare=?1 AND clone_worktree=?2 AND state!='deleted'
+                        AND kind='created'"
+                ),
+                [Value::Text(info.bare_name), Value::Text(info.worktree_name)],
+            );
+        }
+        let Some(id) = marker_id(dir) else {
+            return Ok(None);
+        };
+        Ok(self.by_id(&id)?.filter(|row| {
+            row.state != WorkspaceState::Deleted
+                && row.kind == WorkspaceKind::Created
+                && row.repo.is_none()
+        }))
+    }
+
+    /// `row` (the record `spot`'s content names) taken for `spot`: its own
+    /// path still proving it there (its identity updated if renumbered),
+    /// or not any more, or its root no longer configured (it moved, or its
+    /// root was re-spelled: the record follows to `spot`); none when its
+    /// own path still holds its content elsewhere (`spot` is a copy).
+    fn claim(
+        &self,
+        roots: &Roots,
+        row: WorkspaceRow,
+        spot: &Resolved,
+    ) -> Result<Option<WorkspaceRow>, StoreError> {
+        match roots.recorded_where(&row.root, &row.path) {
+            Ok(own) if self.proves(&row, own.dir()) => {
+                if !own.id().same(&spot.id()) {
+                    return Ok(None);
+                }
+                match self.check(roots, &row, Some(spot))? {
+                    Validity::Current { row, .. } => Ok(Some(row)),
+                    _ => Err(StoreError::Busy),
+                }
+            }
+            Ok(_)
+            | Err((PathRefusal::UnknownRoot, _))
+            | Err((
+                PathRefusal::NotFound | PathRefusal::NotDirectory | PathRefusal::Symlink,
+                Where::Under,
+            )) => {
+                self.relocate(&row.id, spot)?;
+                Ok(self.by_id(&row.id)?)
+            }
+            Err(_) => Err(StoreError::Busy),
+        }
+    }
+
+    /// The live record holding `spot`'s device and inode, checked (`spot`
+    /// taking in one whose root is no longer configured): one with another
+    /// birth time is of a directory that's gone (retired); one whose own
+    /// path no longer leads to `spot` isn't it.
+    fn holder(&self, roots: &Roots, spot: &Resolved) -> rusqlite::Result<Held> {
+        let id = spot.id();
+        let Some(row) = self.by_dir(id)? else {
+            return Ok(Held::No);
+        };
+        if !row.dir_id.same(&id) {
+            self.retire(&row.id)?;
+            return Ok(Held::No);
+        }
+        Ok(match self.check(roots, &row, Some(spot))? {
+            Validity::Current { row, at } if at.id().same(&id) => Held::Row(row),
+            Validity::Unusable(_) => Held::Unusable(row),
+            Validity::Current { .. } | Validity::Gone => Held::No,
+        })
+    }
+
+    /// Whether `row` may take `dir`'s identity ([`WorkspaceStore::validated`]):
+    /// another live record holding its device and inode is retired when its
+    /// birth time differs or when `row` is a created workspace its content
+    /// proves; else `row` can't.
+    fn free_for(&self, row: &WorkspaceRow, dir: DirId) -> rusqlite::Result<bool> {
+        match self.by_dir(dir)? {
+            Some(holder)
+                if holder.id != row.id
+                    && (!holder.dir_id.same(&dir) || row.kind == WorkspaceKind::Created) =>
+            {
+                self.retire(&holder.id)?;
+                Ok(true)
+            }
+            Some(holder) => Ok(holder.id == row.id),
+            None => Ok(true),
+        }
+    }
+
     /// `id`'s record becomes `deleted`: its directory is gone.
     fn retire(&self, id: &str) -> rusqlite::Result<()> {
         self.db.execute(
@@ -578,6 +832,29 @@ impl<'a> WorkspaceStore<'a> {
             "UPDATE workspaces SET dev=?2, ino=?3, born=?4 WHERE id=?1",
             params![
                 id,
+                dir.dev as i64,
+                dir.ino as i64,
+                dir.born.map(|b| b as i64)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// `id`'s record follows its directory to `spot` (its root, path and
+    /// identity), any other live record of that directory retired.
+    fn relocate(&self, id: &str, spot: &Resolved) -> rusqlite::Result<()> {
+        if let Some(holder) = self.by_dir(spot.id())?
+            && holder.id != id
+        {
+            self.retire(&holder.id)?;
+        }
+        let dir = spot.id();
+        self.db.execute(
+            "UPDATE workspaces SET root=?2, path=?3, dev=?4, ino=?5, born=?6 WHERE id=?1",
+            params![
+                id,
+                spot.root(),
+                spot.path(),
                 dir.dev as i64,
                 dir.ino as i64,
                 dir.born.map(|b| b as i64)
@@ -613,7 +890,7 @@ impl<'a> WorkspaceStore<'a> {
         self.db.execute(
             &format!(
                 "INSERT INTO workspaces({COLUMNS})
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)\
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)\
                 {on_conflict}"
             ),
             params![
@@ -630,6 +907,8 @@ impl<'a> WorkspaceStore<'a> {
                 ref_name,
                 row.branch,
                 row.repo,
+                row.clone.as_ref().map(|c| c.bare.as_str()),
+                row.clone.as_ref().map(|c| c.worktree.as_str()),
                 row.created_by,
                 row.created_at,
                 row.last_used,

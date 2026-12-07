@@ -1,30 +1,29 @@
 use super::browse::{Limits, browse, browse_limited};
 use super::*;
 use atem_client::session::host_work::browse_result;
-use atem_client::session::workspace::{
-    BrowseEntry, MAX_BROWSE, RefName, WorkspaceKind, WorkspaceState, is_workspace_id,
-};
-use rusqlite::Connection;
+use atem_client::session::workspace::{BrowseEntry, MAX_BROWSE, is_workspace_id};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
 /// A temp profile and a temp directory whose path has no symlinked
 /// component (canonical: macOS's `/var` is one).
-struct Fx {
-    base: PathBuf,
+pub(super) struct Fx {
+    pub(super) base: PathBuf,
     _tmp: tempfile::TempDir,
     _scope: crate::test_profile::Scope,
     _profile: tempfile::TempDir,
 }
 
 impl Fx {
-    fn new() -> Fx {
+    pub(super) fn new() -> Fx {
         let (profile, scope) = crate::test_profile::temp();
         let tmp = tempfile::Builder::new()
             .prefix("atem-ws")
             .tempdir()
             .unwrap();
         let base = std::fs::canonicalize(tmp.path()).unwrap();
+        // Whatever the umask (002 makes it group-writable).
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
         Fx {
             base,
             _tmp: tmp,
@@ -35,7 +34,7 @@ impl Fx {
 
     /// `rel` under the base, made with its parents, 0755 whatever the
     /// umask.
-    fn dir(&self, rel: &str) -> PathBuf {
+    pub(super) fn dir(&self, rel: &str) -> PathBuf {
         let dir = self.base.join(rel);
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -45,30 +44,30 @@ impl Fx {
         dir
     }
 
-    fn file(&self, rel: &str) -> PathBuf {
+    pub(super) fn file(&self, rel: &str) -> PathBuf {
         let file = self.base.join(rel);
         std::fs::write(&file, b"x").unwrap();
         file
     }
 
     /// The configured form of `rel`'s directory (absolute), made first.
-    fn root(&self, rel: &str) -> String {
+    pub(super) fn root(&self, rel: &str) -> String {
         self.dir(rel).to_str().unwrap().to_string()
     }
 
     /// Roots for `rels`, each made first, checked by [`checker`].
-    fn roots(&self, rels: &[&str]) -> Roots {
+    pub(super) fn roots(&self, rels: &[&str]) -> Roots {
         let configured: Vec<String> = rels.iter().map(|r| self.root(r)).collect();
         Roots::checked(&configured, None, checker(&[])).unwrap()
     }
 
-    fn mode(&self, rel: &str, mode: u32) {
+    pub(super) fn mode(&self, rel: &str, mode: u32) {
         std::fs::set_permissions(self.base.join(rel), std::fs::Permissions::from_mode(mode))
             .unwrap();
     }
 
     /// Whether the base's filesystem folds case (macOS's default).
-    fn case_insensitive(&self) -> bool {
+    pub(super) fn case_insensitive(&self) -> bool {
         let probe = self.dir("case-probe");
         let folded = std::fs::symlink_metadata(self.base.join("CASE-PROBE")).is_ok();
         std::fs::remove_dir(probe).unwrap();
@@ -76,25 +75,25 @@ impl Fx {
     }
 }
 
-fn rp(root: &str, path: &str) -> RootPath {
+pub(super) fn rp(root: &str, path: &str) -> RootPath {
     RootPath {
         root: root.to_string(),
         path: path.to_string(),
     }
 }
 
-fn uid() -> u32 {
+pub(super) fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-fn gid() -> u32 {
+pub(super) fn gid() -> u32 {
     unsafe { libc::getgid() }
 }
 
 /// This user, whose process group counts as its private group (so the
 /// tests don't depend on the account's groups), with `foreign` read as
 /// another user's directories.
-fn checker(foreign: &[PathBuf]) -> Checker {
+pub(super) fn checker(foreign: &[PathBuf]) -> Checker {
     Checker {
         uid: uid(),
         private_gid: Some(gid()),
@@ -103,8 +102,17 @@ fn checker(foreign: &[PathBuf]) -> Checker {
     }
 }
 
-fn id_of(dir: &Path) -> DirId {
+pub(super) fn id_of(dir: &Path) -> DirId {
     DirId::of(&std::fs::symlink_metadata(dir).unwrap())
+}
+
+/// A crafted identity (no birth time).
+pub(super) fn dir_id(ino: u64) -> DirId {
+    DirId {
+        dev: 7,
+        ino,
+        born: None,
+    }
 }
 
 fn ids(n: &[u64]) -> Vec<DirId> {
@@ -112,7 +120,7 @@ fn ids(n: &[u64]) -> Vec<DirId> {
 }
 
 /// Permission checks don't bind uid 0.
-fn root_user() -> bool {
+pub(super) fn root_user() -> bool {
     uid() == 0
 }
 
@@ -130,6 +138,11 @@ fn identities_compare_birth_times_when_both_have_one() {
     let fx = Fx::new();
     let dir = fx.dir("d");
     assert!(id_of(&dir).same(&id_of(&dir)));
+    // Birth times only on Linux (APFS never reuses an inode; copies set
+    // birth times back).
+    if !cfg!(target_os = "linux") {
+        assert_eq!(id_of(&dir).born, None);
+    }
 }
 
 // --- Roots::new ---
@@ -253,14 +266,18 @@ fn a_root_is_writable_by_no_one_else_its_ancestors_only_when_sticky() {
         c.private_gid = private_gid;
         Roots::checked(std::slice::from_ref(&root), None, c)
     };
-    // An ancestor: others' write only when sticky (as /tmp); group write
-    // allowed.
+    // An ancestor: others' write, or a group's other than this user's
+    // private group, only when sticky (as /tmp).
     fx.mode("p", 0o777);
     let err = with(Some(gid())).unwrap_err().to_string();
     assert!(err.contains("writable by other users"), "{err}");
     fx.mode("p", 0o1777);
-    with(Some(gid())).unwrap();
+    with(None).unwrap();
     fx.mode("p", 0o775);
+    assert!(with(None).is_err());
+    assert!(with(Some(gid().wrapping_add(1))).is_err());
+    with(Some(gid())).unwrap();
+    fx.mode("p", 0o1775);
     with(None).unwrap();
     fx.mode("p", 0o755);
     // The root itself: never others', sticky or not; its group only when
@@ -275,6 +292,15 @@ fn a_root_is_writable_by_no_one_else_its_ancestors_only_when_sticky() {
     assert!(with(Some(gid().wrapping_add(1))).is_err());
     fx.mode("p/r", 0o755);
     with(None).unwrap();
+}
+
+#[test]
+fn a_private_group_is_named_as_its_user_with_no_other_member() {
+    assert!(is_private(b"ann", &[], b"ann"));
+    assert!(is_private(b"ann", &[b"ann"], b"ann"));
+    assert!(!is_private(b"ann", &[b"ann", b"bob"], b"ann"));
+    assert!(!is_private(b"ann", &[b"bob"], b"ann"));
+    assert!(!is_private(b"staff", &[], b"ann"));
 }
 
 #[test]
@@ -833,7 +859,7 @@ fn workspace_ids_are_ws_and_twelve_base32() {
     assert!(ids.iter().all(|id| is_workspace_id(id)), "{ids:?}");
 }
 
-fn git(dir: &Path, args: &[&str]) {
+pub(super) fn git(dir: &Path, args: &[&str]) {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -849,7 +875,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 /// A checkout Git hangs on: its `HEAD` a FIFO nobody writes.
-fn hanging_checkout(dir: &Path) {
+pub(super) fn hanging_checkout(dir: &Path) {
     std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
     std::fs::create_dir_all(dir.join(".git/refs")).unwrap();
     let head = std::ffi::CString::new(dir.join(".git/HEAD").to_str().unwrap()).unwrap();
@@ -858,7 +884,7 @@ fn hanging_checkout(dir: &Path) {
 
 /// A worktree at `wt` of a bare clone `<repos>/<slug>.git`, as Atem makes
 /// one.
-fn atem_clone(fx: &Fx, repos: &Path, slug: &str, wt: &Path) {
+pub(super) fn atem_clone(fx: &Fx, repos: &Path, slug: &str, wt: &Path) {
     let src = fx.base.join(format!("src-{slug}"));
     if !src.exists() {
         std::fs::create_dir_all(&src).unwrap();
@@ -976,838 +1002,6 @@ fn git_runs_bounded() {
         git::MAX_OUTPUT
     );
     assert_eq!(git::read_bounded(&b"abc"[..], git::MAX_OUTPUT), b"abc");
-}
-
-// --- created: Atem's clones and markers ---
-
-#[test]
-fn an_atem_clone_is_a_worktree_linked_into_the_bare_clones() {
-    let fx = Fx::new();
-    let repos = fx.base.join("state/repos");
-    let ws = fx.base.join("r/ws");
-    fx.dir("r");
-    atem_clone(&fx, &repos, "repo", &ws);
-    let info: CloneInfo = atem_clone_of(&ws, &repos).unwrap();
-    assert_eq!(info.worktree_name, "ws");
-    assert!(info.bare.ends_with("repo.git"), "{info:?}");
-    // Another spelling of the store (canonical or not) works the same.
-    let canonical = std::fs::canonicalize(&repos).unwrap();
-    assert!(atem_clone_of(&ws, &canonical).is_some());
-    // Another store isn't Atem's.
-    assert_eq!(atem_clone_of(&ws, &fx.dir("other-repos")), None);
-
-    // An ordinary clone (`.git` a directory) isn't.
-    let own = fx.dir("r/own");
-    git(&own, &["init", "-q"]);
-    assert_eq!(atem_clone_of(&own, &repos), None);
-    // Nor a directory without `.git`.
-    assert_eq!(atem_clone_of(&fx.dir("r/plain"), &repos), None);
-
-    let gitfile = |name: &str, text: &[u8]| {
-        let dir = fx.dir(&format!("r/{name}"));
-        std::fs::write(dir.join(".git"), text).unwrap();
-        dir
-    };
-    let wt = repos.join("repo.git/worktrees/ws");
-    let line = format!("gitdir: {}\n", wt.display());
-    assert!(atem_clone_of(&gitfile("copy", line.as_bytes()), &repos).is_some());
-    // Its metadata gone: still Atem's (the safe direction for a launch).
-    let gone = format!(
-        "gitdir: {}\n",
-        repos.join("repo.git/worktrees/gone").display()
-    );
-    assert!(atem_clone_of(&gitfile("pruned", gone.as_bytes()), &repos).is_some());
-    // A relative path, as `worktree.useRelativePaths` writes it.
-    let relative = gitfile("rel", b"gitdir: ../../state/repos/repo.git/worktrees/ws\n");
-    assert!(atem_clone_of(&relative, &repos).is_some());
-    for (name, text) in [
-        ("two-lines", format!("{}gitdir: {}\n", line, wt.display())),
-        ("no-prefix", format!("{}\n", wt.display())),
-        (
-            "bare-itself",
-            format!("gitdir: {}\n", repos.join("repo.git").display()),
-        ),
-        (
-            "deeper",
-            format!("gitdir: {}\n", wt.join("extra").display()),
-        ),
-        (
-            "elsewhere",
-            format!("gitdir: {}\n", fx.base.join("x.git/worktrees/ws").display()),
-        ),
-        (
-            "escapes",
-            format!("gitdir: {}/../../x.git/worktrees/ws\n", repos.display()),
-        ),
-        (
-            "not-a-git-dir",
-            format!("gitdir: {}\n", repos.join("x/worktrees/ws").display()),
-        ),
-    ] {
-        assert_eq!(
-            atem_clone_of(&gitfile(name, text.as_bytes()), &repos),
-            None,
-            "{name}"
-        );
-    }
-    // Over 4 KiB.
-    let mut long = line.clone().into_bytes();
-    long.resize(5000, b'\n');
-    assert_eq!(atem_clone_of(&gitfile("long", &long), &repos), None);
-    // `.git` a symlink to a good file.
-    let linked = fx.dir("r/linked");
-    symlink(ws.join(".git"), linked.join(".git")).unwrap();
-    assert_eq!(atem_clone_of(&linked, &repos), None);
-}
-
-/// Inside a created clone, through any spelling or identity, is that
-/// clone: decided by content, so a renumbered identity (a remount, a
-/// restore) changes nothing.
-#[test]
-fn a_created_clone_encloses_its_tree_whatever_its_identity() {
-    let fx = Fx::new();
-    let root = fx.root("r");
-    let repos = fx.base.join("state/repos");
-    let ws = fx.base.join("r/a/ws");
-    fx.dir("r/a");
-    atem_clone(&fx, &repos, "repo", &ws);
-    fx.dir("r/a/ws/sub/deeper");
-    let mut roots = fx.roots(&["r"]);
-    let at = roots.existing(&rp(&root, "a/ws/sub/deeper")).unwrap();
-    let (found, info) = created_clone_enclosing(&at.dirs_from_slash(), &repos).unwrap();
-    assert_eq!(found, ws);
-    assert_eq!(info.worktree_name, "ws");
-    // Renumbered: the same answer.
-    roots.checker.renumbered.insert(
-        ws.clone(),
-        DirId {
-            dev: 4242,
-            ino: 4242,
-            born: None,
-        },
-    );
-    let at = roots.existing(&rp(&root, "a/ws/sub")).unwrap();
-    assert_eq!(at.chain()[2].dev, 4242);
-    assert_eq!(
-        created_clone_enclosing(&at.dirs_from_slash(), &repos).map(|(dir, _)| dir),
-        Some(ws.clone())
-    );
-    // Outside it: none.
-    let outside = roots.existing(&rp(&root, "a")).unwrap();
-    assert_eq!(
-        created_clone_enclosing(&outside.dirs_from_slash(), &repos),
-        None
-    );
-    // The outermost wins.
-    let inner = fx.base.join("r/a/ws/sub/inner");
-    atem_clone(&fx, &repos, "other", &inner);
-    let at = roots.existing(&rp(&root, "a/ws/sub/inner")).unwrap();
-    assert_eq!(
-        created_clone_enclosing(&at.dirs_from_slash(), &repos).map(|(dir, _)| dir),
-        Some(ws)
-    );
-}
-
-#[test]
-fn markers_name_their_workspace_exactly() {
-    let fx = Fx::new();
-    let dir = fx.dir("ws");
-    let id = "ws-abcdefgh2345";
-    assert!(!marker_matches(&dir, id));
-    write_marker(&dir, id).unwrap();
-    let meta = std::fs::symlink_metadata(dir.join(MARKER)).unwrap();
-    assert_eq!(meta.mode() & 0o777, 0o600);
-    assert_eq!(std::fs::read(dir.join(MARKER)).unwrap(), id.as_bytes());
-    assert!(marker_matches(&dir, id));
-    assert!(!marker_matches(&dir, "ws-aaaaaaaaaaaa"));
-    assert!(!marker_matches(&dir, "not-an-id"));
-    // Never over an existing one.
-    assert!(write_marker(&dir, "ws-aaaaaaaaaaaa").is_err());
-    assert!(write_marker(&fx.dir("other"), "not-an-id").is_err());
-    // A changed one.
-    for text in [&b"ws-abcdefgh2345\n"[..], b" ws-abcdefgh2345", b""] {
-        std::fs::write(dir.join(MARKER), text).unwrap();
-        assert!(!marker_matches(&dir, id), "{text:?}");
-    }
-    // A symlink to a good one.
-    let good = fx.dir("good");
-    write_marker(&good, id).unwrap();
-    let linked = fx.dir("linked");
-    symlink(good.join(MARKER), linked.join(MARKER)).unwrap();
-    assert!(!marker_matches(&linked, id));
-    // Never written through a symlink either.
-    let dangling = fx.dir("dangling");
-    symlink(fx.base.join("target"), dangling.join(MARKER)).unwrap();
-    assert!(write_marker(&dangling, id).is_err());
-    assert!(!fx.base.join("target").exists());
-}
-
-// --- the store ---
-
-fn db() -> Connection {
-    let db = Connection::open_in_memory().unwrap();
-    prepare(&db).unwrap();
-    // Twice: made if missing.
-    prepare(&db).unwrap();
-    db
-}
-
-fn dir_id(ino: u64) -> DirId {
-    DirId {
-        dev: 7,
-        ino,
-        born: None,
-    }
-}
-
-/// No roots: every crafted record's path is `Unusable`, kept as it is.
-fn no_roots() -> Roots {
-    Roots::checked(&[], None, checker(&[])).unwrap()
-}
-
-/// A resolved directory with a crafted chain (`inos` from the root down).
-fn at(root: &str, path: &str, inos: &[u64]) -> Resolved {
-    let chain: Vec<DirId> = inos.iter().map(|&ino| dir_id(ino)).collect();
-    Resolved {
-        root: root.to_string(),
-        path: path.to_string(),
-        dir: PathBuf::from("/nowhere").join(path),
-        id: *chain.last().unwrap(),
-        chain,
-    }
-}
-
-fn created(id: &str, path: &str, ino: u64) -> WorkspaceRow {
-    WorkspaceRow {
-        id: id.to_string(),
-        root: "~/Dev".to_string(),
-        path: path.to_string(),
-        dir_id: dir_id(ino),
-        kind: WorkspaceKind::Created,
-        project: "github.com/example/repo".to_string(),
-        state: WorkspaceState::Preparing,
-        git_ref: Some(RefName::Branch("main".to_string())),
-        branch: Some("feature/x".to_string()),
-        repo: Some("github.com/example/repo".to_string()),
-        created_by: Some("member:abc".to_string()),
-        created_at: 10,
-        last_used: 10,
-        reason: None,
-        agent_config: false,
-    }
-}
-
-#[test]
-fn the_store_records_a_directory_once_whatever_spells_it() {
-    let db = db();
-    let repos = PathBuf::from("/nowhere/repos");
-    let store = WorkspaceStore::new(&db, &repos);
-    let roots = no_roots();
-    let row = store
-        .record_existing(&roots, &at("~/Dev", "proj", &[1, 2]), "local:proj", 1_000)
-        .unwrap();
-    assert!(is_workspace_id(&row.id));
-    assert_eq!(
-        row,
-        WorkspaceRow {
-            id: row.id.clone(),
-            root: "~/Dev".to_string(),
-            path: "proj".to_string(),
-            dir_id: dir_id(2),
-            kind: WorkspaceKind::Existing,
-            project: "local:proj".to_string(),
-            state: WorkspaceState::Ready,
-            git_ref: None,
-            branch: None,
-            repo: None,
-            created_by: None,
-            created_at: 1_000,
-            last_used: 1_000,
-            reason: None,
-            agent_config: true,
-        }
-    );
-    // Again, and through another spelling: the same record, as first
-    // recorded.
-    for path in ["proj", "PROJ"] {
-        assert_eq!(
-            store
-                .record_existing(&roots, &at("~/Dev", path, &[1, 2]), "local:x", 2_000)
-                .unwrap(),
-            row
-        );
-    }
-    assert_eq!(store.by_id(&row.id).unwrap(), Some(row.clone()));
-    assert_eq!(store.by_dir(dir_id(2)).unwrap(), Some(row.clone()));
-    assert_eq!(store.by_dir(dir_id(3)).unwrap(), None);
-    assert_eq!(store.by_id("ws-aaaaaaaaaaaa").unwrap(), None);
-    // The root itself is a place too.
-    let at_root = store
-        .record_existing(&roots, &at("~/Dev", "", &[1]), "local:Dev", 3_000)
-        .unwrap();
-    assert_ne!(at_root.id, row.id);
-    assert_eq!(store.created_count().unwrap(), 0);
-}
-
-#[test]
-fn recording_inside_a_created_workspace_is_that_workspace() {
-    let db = db();
-    let repos = PathBuf::from("/nowhere/repos");
-    let store = WorkspaceStore::new(&db, &repos);
-    let roots = no_roots();
-    let ws = created("ws-aaaaaaaaaaaa", "a/ws", 3);
-    store.insert_created(&ws).unwrap();
-    // Its own directory, through any spelling, and anything inside it.
-    for (path, chain) in [
-        ("a/ws", &[1u64, 2, 3][..]),
-        ("A/WS", &[1, 2, 3]),
-        ("a/ws/sub/x", &[1, 2, 3, 4, 5]),
-    ] {
-        assert_eq!(
-            store
-                .record_existing(&roots, &at("~/Dev", path, chain), "local:x", 5)
-                .unwrap(),
-            ws,
-            "{path}"
-        );
-    }
-    assert_eq!(store.list().unwrap(), vec![ws]);
-}
-
-#[test]
-fn the_store_keeps_one_live_record_per_directory() {
-    let db = db();
-    let repos = PathBuf::from("/nowhere/repos");
-    let store = WorkspaceStore::new(&db, &repos);
-    let a = created("ws-aaaaaaaaaaaa", "a", 2);
-    store.insert_created(&a).unwrap();
-    assert_eq!(store.by_id(&a.id).unwrap(), Some(a.clone()));
-    assert_eq!(store.by_dir(dir_id(2)).unwrap(), Some(a.clone()));
-    // Another live record of the same directory is refused, however it's
-    // spelled.
-    assert!(
-        store
-            .insert_created(&created("ws-bbbbbbbbbbbb", "A", 2))
-            .is_err()
-    );
-    // Deleted, the directory is free again.
-    store
-        .set_state(&a.id, WorkspaceState::Deleted, Some("expired"))
-        .unwrap();
-    assert_eq!(store.by_dir(dir_id(2)).unwrap(), None);
-    let deleted = store.by_id(&a.id).unwrap().unwrap();
-    assert_eq!(deleted.state, WorkspaceState::Deleted);
-    assert_eq!(deleted.reason.as_deref(), Some("expired"));
-    store
-        .insert_created(&created("ws-bbbbbbbbbbbb", "a", 2))
-        .unwrap();
-    assert_eq!(
-        store.by_dir(dir_id(2)).unwrap().unwrap().id,
-        "ws-bbbbbbbbbbbb"
-    );
-    // An id is never taken twice.
-    assert!(
-        store
-            .insert_created(&created("ws-bbbbbbbbbbbb", "b", 9))
-            .is_err()
-    );
-    // An existing workspace has no repo, ref or creator.
-    let mut bad = created("ws-cccccccccccc", "c", 10);
-    bad.kind = WorkspaceKind::Existing;
-    assert!(store.insert_created(&bad).is_err());
-}
-
-#[test]
-fn the_store_lists_and_counts_live_records() {
-    let db = db();
-    let repos = PathBuf::from("/nowhere/repos");
-    let store = WorkspaceStore::new(&db, &repos);
-    store
-        .insert_created(&created("ws-cccccccccccc", "c", 3))
-        .unwrap();
-    store
-        .insert_created(&created("ws-aaaaaaaaaaaa", "a", 1))
-        .unwrap();
-    store
-        .insert_created(&created("ws-dddddddddddd", "d", 4))
-        .unwrap();
-    let existing = store
-        .record_existing(&no_roots(), &at("~/Dev", "e", &[0, 5]), "local:e", 1)
-        .unwrap();
-    store
-        .set_state("ws-dddddddddddd", WorkspaceState::Deleted, None)
-        .unwrap();
-    store
-        .set_state(
-            "ws-cccccccccccc",
-            WorkspaceState::Failed,
-            Some("clone failed"),
-        )
-        .unwrap();
-    let mut ids = vec![
-        "ws-aaaaaaaaaaaa".to_string(),
-        "ws-cccccccccccc".to_string(),
-        existing.id.clone(),
-    ];
-    ids.sort();
-    assert_eq!(
-        store
-            .list()
-            .unwrap()
-            .into_iter()
-            .map(|r| r.id)
-            .collect::<Vec<_>>(),
-        ids
-    );
-    // Created and not deleted (a failed one still counts).
-    assert_eq!(store.created_count().unwrap(), 2);
-    assert!(
-        store
-            .set_state("ws-zzzzzzzzzzzz", WorkspaceState::Ready, None)
-            .is_err()
-    );
-}
-
-#[test]
-fn the_store_leaves_out_a_record_it_cannot_read() {
-    let db = db();
-    let repos = PathBuf::from("/nowhere/repos");
-    let store = WorkspaceStore::new(&db, &repos);
-    let good = created("ws-aaaaaaaaaaaa", "a", 1);
-    store.insert_created(&good).unwrap();
-    // Rows the schema takes but this build doesn't: an id, a path and a
-    // project of no form.
-    for (id, path, project, ino) in [
-        ("ws-NOTANID0000", "b", "local:b", 2),
-        ("ws-bbbbbbbbbbbb", "../b", "local:b", 3),
-        ("ws-cccccccccccc", "c", "local:\nc", 4),
-    ] {
-        db.execute(
-            "INSERT INTO workspaces(id, root, path, dev, ino, kind, project, state,
-                created_at, last_used, agent_config)
-            VALUES(?1, '~/Dev', ?2, 7, ?3, 'existing', ?4, 'ready', 1, 1, 1)",
-            rusqlite::params![id, path, ino, project],
-        )
-        .unwrap();
-    }
-    assert_eq!(store.list().unwrap(), vec![good]);
-    assert!(store.by_id("ws-bbbbbbbbbbbb").is_err());
-    assert!(store.by_dir(dir_id(4)).is_err());
-}
-
-#[test]
-fn the_store_touches_forward_only() {
-    let db = db();
-    let repos = PathBuf::from("/nowhere/repos");
-    let store = WorkspaceStore::new(&db, &repos);
-    let row = store
-        .record_existing(&no_roots(), &at("~/Dev", "p", &[0, 1]), "local:p", 1_000)
-        .unwrap();
-    store.touch(&row.id, 5_000).unwrap();
-    assert_eq!(store.by_id(&row.id).unwrap().unwrap().last_used, 5_000);
-    store.touch(&row.id, 3_000).unwrap();
-    assert_eq!(store.by_id(&row.id).unwrap().unwrap().last_used, 5_000);
-    assert!(store.touch("ws-zzzzzzzzzzzz", 1).is_err());
-}
-
-#[test]
-fn a_created_workspace_encloses_its_whole_tree() {
-    let db = db();
-    let repos = PathBuf::from("/nowhere/repos");
-    let store = WorkspaceStore::new(&db, &repos);
-    let roots = no_roots();
-    let ws = created("ws-aaaaaaaaaaaa", "a/ws", 3);
-    store.insert_created(&ws).unwrap();
-    store
-        .record_existing(&roots, &at("~/Dev", "b", &[1, 8]), "local:b", 1)
-        .unwrap();
-    let mut gone = created("ws-gggggggggggg", "gone", 9);
-    gone.state = WorkspaceState::Deleted;
-    store.insert_created(&gone).unwrap();
-    let chain = |inos: &[u64]| ids(inos);
-    assert_eq!(
-        store.enclosing(&roots, &chain(&[1, 2, 3])).unwrap(),
-        Some(ws.clone())
-    );
-    assert_eq!(
-        store.enclosing(&roots, &chain(&[1, 2, 3, 4, 5])).unwrap(),
-        Some(ws.clone())
-    );
-    // Another root reaching it (a bind mount, another spelling).
-    assert_eq!(
-        store.enclosing(&roots, &chain(&[20, 3, 4])).unwrap(),
-        Some(ws.clone())
-    );
-    for inos in [
-        &[1u64, 2][..],
-        &[1],
-        &[1, 2, 6],
-        &[1, 8],
-        &[1, 8, 4],
-        &[1, 9],
-    ] {
-        assert_eq!(
-            store.enclosing(&roots, &chain(inos)).unwrap(),
-            None,
-            "{inos:?}"
-        );
-    }
-    // The outermost first.
-    store
-        .insert_created(&created("ws-iiiiiiiiiiii", "a/ws/inner", 4))
-        .unwrap();
-    assert_eq!(
-        store.enclosing(&roots, &chain(&[1, 2, 3, 4])).unwrap(),
-        Some(ws.clone())
-    );
-    assert_eq!(
-        store
-            .enclosing(&roots, &chain(&[1, 4]))
-            .unwrap()
-            .unwrap()
-            .id,
-        "ws-iiiiiiiiiiii"
-    );
-}
-
-/// A record holding a device and inode whose birth time differs is of a
-/// directory that's gone: the inode was reused.
-#[test]
-fn a_reused_inode_never_inherits_a_record() {
-    let db = db();
-    let repos = PathBuf::from("/nowhere/repos");
-    let store = WorkspaceStore::new(&db, &repos);
-    let roots = no_roots();
-    let mut old = created("ws-aaaaaaaaaaaa", "old", 3);
-    old.dir_id.born = Some(100);
-    store.insert_created(&old).unwrap();
-    let mut new = at("~/Dev", "new", &[1, 3]);
-    new.id.born = Some(200);
-    new.chain[1].born = Some(200);
-    let row = store.record_existing(&roots, &new, "local:new", 5).unwrap();
-    assert_ne!(row.id, old.id);
-    assert_eq!(row.kind, WorkspaceKind::Existing);
-    assert_eq!(row.path, "new");
-    let old = store.by_id(&old.id).unwrap().unwrap();
-    assert_eq!(old.state, WorkspaceState::Deleted);
-    assert_eq!(old.reason.as_deref(), Some(DIRECTORY_GONE));
-}
-
-// --- records checked on disk ---
-
-/// A temp root, a workspace store over a fresh database and its repos.
-struct Disk {
-    fx: Fx,
-    root: String,
-    roots: Roots,
-    repos: PathBuf,
-    db: Connection,
-}
-
-impl Disk {
-    fn new(dirs: &[&str]) -> Disk {
-        let fx = Fx::new();
-        let root = fx.root("r");
-        for d in dirs {
-            fx.dir(&format!("r/{d}"));
-        }
-        let roots = fx.roots(&["r"]);
-        let repos = fx.base.join("state/repos");
-        Disk {
-            fx,
-            root,
-            roots,
-            repos,
-            db: db(),
-        }
-    }
-
-    fn store(&self) -> WorkspaceStore<'_> {
-        WorkspaceStore::new(&self.db, &self.repos)
-    }
-
-    fn at(&self, path: &str) -> Resolved {
-        self.roots.existing(&rp(&self.root, path)).unwrap()
-    }
-
-    fn renumber(&mut self, path: &str, ino: u64) -> DirId {
-        let id = DirId {
-            dev: 4242,
-            ino,
-            born: None,
-        };
-        self.roots
-            .checker
-            .renumbered
-            .insert(self.fx.base.join("r").join(path), id);
-        id
-    }
-
-    /// A created record of `path` as it is now.
-    fn created(&self, id: &str, path: &str, repo: bool) -> WorkspaceRow {
-        let mut row = created(id, path, 0);
-        row.root = self.root.clone();
-        row.dir_id = self.at(path).id();
-        if !repo {
-            row.repo = None;
-            row.git_ref = None;
-            row.branch = None;
-        }
-        row
-    }
-}
-
-#[test]
-fn a_record_is_current_while_its_path_leads_to_its_directory() {
-    let disk = Disk::new(&["p"]);
-    let store = disk.store();
-    let row = store
-        .record_existing(&disk.roots, &disk.at("p"), "local:p", 1)
-        .unwrap();
-    match store.validated(&disk.roots, &row).unwrap() {
-        Validity::Current { row: now, at } => {
-            assert_eq!(now, row);
-            assert_eq!(at.dir(), disk.fx.base.join("r/p"));
-        }
-        other => panic!("{other:?}"),
-    }
-}
-
-#[test]
-fn a_record_whose_directory_is_gone_is_deleted_at_its_use() {
-    let mut disk = Disk::new(&["p", "q"]);
-    let p = disk
-        .store()
-        .record_existing(&disk.roots, &disk.at("p"), "local:p", 1)
-        .unwrap();
-    let q = disk
-        .store()
-        .record_existing(&disk.roots, &disk.at("q"), "local:q", 1)
-        .unwrap();
-    // `p` removed.
-    std::fs::remove_dir(disk.fx.base.join("r/p")).unwrap();
-    assert_eq!(
-        disk.store().validated(&disk.roots, &p).unwrap(),
-        Validity::Gone
-    );
-    let p = disk.store().by_id(&p.id).unwrap().unwrap();
-    assert_eq!(p.state, WorkspaceState::Deleted);
-    assert_eq!(p.reason.as_deref(), Some(DIRECTORY_GONE));
-    // Another directory at `q` now (removed and made again: same spelling,
-    // another identity).
-    disk.renumber("q", 77);
-    assert_eq!(
-        disk.store().validated(&disk.roots, &q).unwrap(),
-        Validity::Gone
-    );
-    assert_eq!(disk.store().list().unwrap(), Vec::<WorkspaceRow>::new());
-}
-
-#[test]
-fn a_record_whose_path_cannot_be_checked_is_kept() {
-    let mut disk = Disk::new(&["p"]);
-    let row = disk
-        .store()
-        .record_existing(&disk.roots, &disk.at("p"), "local:p", 1)
-        .unwrap();
-    disk.roots.checker.foreign = [disk.fx.base.join("r/p")].into();
-    assert_eq!(
-        disk.store().validated(&disk.roots, &row).unwrap(),
-        Validity::Unusable(PathRefusal::NotOwned)
-    );
-    assert_eq!(disk.store().list().unwrap(), vec![row.clone()]);
-    // A root no longer configured.
-    let roots = no_roots();
-    assert_eq!(
-        disk.store().validated(&roots, &row).unwrap(),
-        Validity::Unusable(PathRefusal::UnknownRoot)
-    );
-    assert_eq!(disk.store().list().unwrap(), vec![row]);
-}
-
-/// Inode reuse: a new directory gets the identity a removed one's record
-/// holds. The stale record is retired, never inherited.
-#[test]
-fn recording_after_an_inode_is_reused_retires_the_stale_record() {
-    let mut disk = Disk::new(&["old", "new"]);
-    let old = disk
-        .store()
-        .record_existing(&disk.roots, &disk.at("old"), "local:old", 1)
-        .unwrap();
-    std::fs::remove_dir(disk.fx.base.join("r/old")).unwrap();
-    disk.roots
-        .checker
-        .renumbered
-        .insert(disk.fx.base.join("r/new"), old.dir_id);
-    let new = disk.at("new");
-    assert!(new.id().same(&old.dir_id));
-    let row = disk
-        .store()
-        .record_existing(&disk.roots, &new, "local:new", 2)
-        .unwrap();
-    assert_ne!(row.id, old.id);
-    assert_eq!(
-        (row.path.as_str(), row.project.as_str()),
-        ("new", "local:new")
-    );
-    let old = disk.store().by_id(&old.id).unwrap().unwrap();
-    assert_eq!(old.state, WorkspaceState::Deleted);
-    assert_eq!(old.reason.as_deref(), Some(DIRECTORY_GONE));
-}
-
-/// A remount or a restore renumbers a created workspace: its content
-/// still proves it, so its record follows it.
-#[test]
-fn a_renumbered_created_workspace_keeps_its_record_by_its_content() {
-    let mut disk = Disk::new(&["plain", "marked", "theirs"]);
-    let ws = disk.fx.base.join("r/clone");
-    atem_clone(&disk.fx, &disk.repos, "repo", &ws);
-    let clone = disk.created("ws-cccccccccccc", "clone", true);
-    let marked = disk.created("ws-mmmmmmmmmmmm", "marked", false);
-    write_marker(&disk.fx.base.join("r/marked"), &marked.id).unwrap();
-    let plain = disk.created("ws-pppppppppppp", "plain", false);
-    let theirs = disk.created("ws-tttttttttttt", "theirs", false);
-    write_marker(&disk.fx.base.join("r/theirs"), "ws-zzzzzzzzzzzz").unwrap();
-    for row in [&clone, &marked, &plain, &theirs] {
-        disk.store().insert_created(row).unwrap();
-    }
-    let new_clone = disk.renumber("clone", 1);
-    let new_marked = disk.renumber("marked", 2);
-    disk.renumber("plain", 3);
-    disk.renumber("theirs", 4);
-
-    // By identity, the clone isn't found any more until its record is
-    // checked; by content it always is.
-    let inside = disk.at("clone");
-    assert_eq!(
-        created_clone_enclosing(&inside.dirs_from_slash(), &disk.repos).map(|(d, _)| d),
-        Some(ws.clone())
-    );
-    // Checked: the clone and the marked directory follow their content.
-    match disk.store().validated(&disk.roots, &clone).unwrap() {
-        Validity::Current { row, .. } => assert_eq!(row.dir_id, new_clone),
-        other => panic!("{other:?}"),
-    }
-    match disk.store().validated(&disk.roots, &marked).unwrap() {
-        Validity::Current { row, .. } => assert_eq!(row.dir_id, new_marked),
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(
-        disk.store()
-            .enclosing(&disk.roots, inside.chain())
-            .unwrap()
-            .map(|r| r.id),
-        Some(clone.id.clone())
-    );
-    // No marker, or another workspace's: gone.
-    for row in [&plain, &theirs] {
-        assert_eq!(
-            disk.store().validated(&disk.roots, row).unwrap(),
-            Validity::Gone,
-            "{}",
-            row.id
-        );
-    }
-    let live: Vec<String> = disk
-        .store()
-        .list()
-        .unwrap()
-        .into_iter()
-        .map(|r| r.id)
-        .collect();
-    assert_eq!(live, vec![clone.id, marked.id]);
-}
-
-/// On disk: a created workspace reached through another spelling of its
-/// path is that workspace.
-#[test]
-fn a_created_workspace_is_found_through_another_spelling() {
-    let mut disk = Disk::new(&["a/ws/sub", "alias"]);
-    let ws = disk.created("ws-aaaaaaaaaaaa", "a/ws", false);
-    write_marker(&disk.fx.base.join("r/a/ws"), &ws.id).unwrap();
-    disk.store().insert_created(&ws).unwrap();
-    let inside = disk.at("a/ws/sub");
-    assert_eq!(
-        disk.store().enclosing(&disk.roots, inside.chain()).unwrap(),
-        Some(ws.clone())
-    );
-    // The identity seam: `alias` is `a/ws` under another name.
-    disk.roots
-        .checker
-        .renumbered
-        .insert(disk.fx.base.join("r/alias"), ws.dir_id);
-    let alias = disk.at("alias");
-    assert_eq!(
-        disk.store()
-            .record_existing(&disk.roots, &alias, "local:alias", 1)
-            .unwrap(),
-        ws
-    );
-    if disk.fx.case_insensitive() {
-        let roots = disk.fx.roots(&["r"]);
-        let alias = roots.existing(&rp(&disk.root, "A/WS")).unwrap();
-        assert_eq!(alias.id(), ws.dir_id);
-        assert_eq!(
-            disk.store()
-                .record_existing(&roots, &alias, "local:WS", 1)
-                .unwrap(),
-            ws
-        );
-    }
-}
-
-#[test]
-fn the_workspace_db_is_a_private_file_of_its_own() {
-    let fx = Fx::new();
-    let state = fx.dir("state");
-    let roots = no_roots();
-    let wdb = WorkspaceDb::open(&state).unwrap();
-    let row = wdb
-        .store()
-        .record_existing(&roots, &at("~/Dev", "p", &[0, 1]), "local:p", 1)
-        .unwrap();
-    drop(wdb);
-    let meta = std::fs::symlink_metadata(state.join(DB_FILE)).unwrap();
-    assert_eq!(meta.mode() & 0o777, 0o600);
-    assert_eq!(repos_dir(&state), state.join(REPOS_DIR));
-    assert_eq!(REPOS_DIR, "repos");
-    // Kept across an open, and by a second connection.
-    let wdb = WorkspaceDb::open(&state).unwrap();
-    let other = WorkspaceDb::open(&state).unwrap();
-    assert_eq!(wdb.store().by_id(&row.id).unwrap(), Some(row.clone()));
-    assert_eq!(
-        other
-            .store()
-            .record_existing(&roots, &at("~/Dev", "P", &[0, 1]), "local:P", 2)
-            .unwrap(),
-        row
-    );
-
-    // The host-work store has no workspaces, and retiring it (a new host
-    // identity) leaves this file alone.
-    let store = crate::runtime::host_work::Store::open(&state).unwrap();
-    let has_table: bool = store
-        .db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='workspaces')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(!has_table);
-    store.retire(7).unwrap();
-    drop((wdb, other));
-    let wdb = WorkspaceDb::open(&state).unwrap();
-    assert_eq!(wdb.store().by_id(&row.id).unwrap(), Some(row));
-}
-
-#[test]
-fn the_workspace_db_is_never_opened_through_a_symlink() {
-    let fx = Fx::new();
-    let state = fx.dir("state");
-    fx.file("elsewhere.sqlite");
-    symlink(fx.base.join("elsewhere.sqlite"), state.join(DB_FILE)).unwrap();
-    assert!(WorkspaceDb::open(&state).is_err());
 }
 
 // --- browse ---

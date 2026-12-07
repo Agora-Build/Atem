@@ -963,31 +963,33 @@ pub fn locate_local(
 
 /// Whether a launch in `at` leaves the repo's own agent configuration out
 /// (designs/agent-workspaces.md §5; ruling R6): decided by content, never by
-/// a record. `at` is, or is inside, a worktree of one of Atem's bare clones
-/// (`repos_dir`) whose repo `config` doesn't list with `agent_config =
-/// true` (a clone of no listed repo, or one whose `<slug>.git` several
-/// repos share, at least one of them without it: off).
+/// a record. Every directory from `/` down to `at` is looked at
+/// ([`created_clones_on`](super::workspaces::created_clones_on)): the
+/// configuration loads only if each of Atem's clones found there is of a
+/// repo `config` lists with `agent_config = true`. Off for a clone of no
+/// listed repo, one whose `<slug>.git` several repos share with at least
+/// one of them without it, and a `.git` file another user owns (its repo
+/// can't be told).
 pub fn repo_config_off(
     config: &Config,
     at: &super::workspaces::Resolved,
     repos_dir: &Path,
 ) -> bool {
-    let Some((_, clone)) =
-        super::workspaces::created_clone_enclosing(&at.dirs_from_slash(), repos_dir)
-    else {
-        return false;
-    };
-    let name = clone
-        .bare
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let mut repos = config
-        .repos
+    super::workspaces::created_clones_on(&at.dirs_from_slash(), repos_dir)
         .iter()
-        .filter(|r| format!("{}.git", super::workspaces::repo_slug(&r.repo)) == name)
-        .peekable();
-    repos.peek().is_none() || repos.any(|r| !r.agent_config)
+        .any(|(_, clone)| {
+            let Some(clone) = clone else {
+                return true;
+            };
+            let mut repos = config
+                .repos
+                .iter()
+                .filter(|r| {
+                    format!("{}.git", super::workspaces::repo_slug(&r.repo)) == clone.bare_name
+                })
+                .peekable();
+            repos.peek().is_none() || repos.any(|r| !r.agent_config)
+        })
 }
 
 /// The workspace a launch runs in, as its record keeps it: the workspace's

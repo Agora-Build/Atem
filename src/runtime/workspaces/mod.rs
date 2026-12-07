@@ -7,9 +7,9 @@
 //!   ([`Resolved`]);
 //! - [`created`]: whether Atem created a directory, decided by what's in it,
 //!   never by a record: a worktree linked into Atem's own bare clones
-//!   ([`atem_clone_of`], [`created_clone_enclosing`]) or a directory
-//!   holding its workspace's marker ([`marker_matches`]). That holds across
-//!   reboots, remounts, restores, renames, reused inodes and any spelling;
+//!   ([`atem_clone_of`], [`created_clones_on`]) or a directory holding its
+//!   workspace's marker ([`marker_matches`]). That holds across reboots,
+//!   remounts, restores, renames, reused inodes and any spelling;
 //! - [`WorkspaceDb`] and [`WorkspaceStore`]: the workspaces Atem has used or
 //!   made, in `runtime/workspaces.sqlite`, a file of its own (a new host
 //!   identity retires the host-work store, never this). Bookkeeping, keyed
@@ -25,6 +25,11 @@
 //! [`project_key`], [`browse`](browse::browse) and every check here read
 //! the disk (and Git): callers run them off the async pass
 //! (`spawn_blocking`).
+//!
+//! One runtime per set of roots: Atem's clones are known by their store,
+//! `<state>/repos` of this runtime's profile, so a store moved elsewhere,
+//! or another profile's, isn't recognized (its worktrees read as the
+//! owner's own).
 // Launches use the roots, the records, project keys and the created-clone
 // check; `workspace_browse` and created workspaces (their spots, markers,
 // states and lists) are wired by the next steps of
@@ -39,7 +44,9 @@ use atem_client::session::workspace::{
 use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+#[cfg(target_os = "linux")]
+use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant};
 
 use crate::session::{ALPHABET, ID_CHARS};
 
@@ -48,26 +55,29 @@ pub mod created;
 pub mod git;
 mod store;
 #[cfg(test)]
+mod store_tests;
+#[cfg(test)]
 mod tests;
 
 // The API launches and the workspace requests use (as `dead_code` above).
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use created::{
-    CloneInfo, MARKER, atem_clone_of, created_clone_enclosing, marker_matches, write_marker,
+    CloneInfo, MARKER, atem_clone_of, created_clones_on, marker_id, marker_matches, write_marker,
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use store::{
-    DB_FILE, DIRECTORY_GONE, REPOS_DIR, Validity, WorkspaceDb, WorkspaceRow, WorkspaceStore,
-    prepare, repos_dir,
+    CloneName, DB_FILE, DIRECTORY_GONE, REPOS_DIR, StoreError, Validity, WorkspaceDb, WorkspaceRow,
+    WorkspaceStore, prepare, repos_dir,
 };
 
-/// A directory's identity on disk: its device and inode, and its birth
-/// time where the filesystem keeps one (`statx`'s `stx_btime` on Linux,
-/// `st_birthtime` on macOS), whatever path spells it. Not durable: a
-/// device number can change at a reboot or remount, a restore gives new
-/// inodes, and an inode is reused as soon as its directory is removed (the
-/// birth time tells a reused one apart, where there is one). A worker's
-/// spec carries the one its launch resolved (`WorkerSpec::dir_id`).
+/// A directory's identity on disk: its device and inode, and on Linux its
+/// birth time where the filesystem keeps one (`statx`'s `stx_btime`),
+/// whatever path spells it. Not durable: a device number can change at a
+/// reboot or remount, a restore gives new inodes, and an inode is reused
+/// as soon as its directory is removed (the birth time tells a reused one
+/// apart, where there is one). Not on macOS: APFS never reuses an inode
+/// number, and copying tools set birth times back. A worker's spec carries
+/// the one its launch resolved (`WorkerSpec::dir_id`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct DirId {
     pub dev: u64,
@@ -78,14 +88,18 @@ pub struct DirId {
 
 impl DirId {
     pub fn of(meta: &Metadata) -> DirId {
+        #[cfg(target_os = "linux")]
+        let born = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| u64::try_from(d.as_nanos()).ok());
+        #[cfg(not(target_os = "linux"))]
+        let born = None;
         DirId {
             dev: meta.dev(),
             ino: meta.ino(),
-            born: meta
-                .created()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .and_then(|d| u64::try_from(d.as_nanos()).ok()),
+            born,
         }
     }
 
@@ -138,8 +152,27 @@ impl Resolved {
         self.id
     }
 
+    /// The directory of its chain's `k`th entry (`0`: the root), as
+    /// checked with it.
+    pub(super) fn upto(&self, k: usize) -> Resolved {
+        let k = k.min(self.chain.len() - 1);
+        let path: Vec<&str> = self.path.split('/').filter(|c| !c.is_empty()).collect();
+        let below = self.chain.len() - 1 - k;
+        let mut dir = self.dir.clone();
+        for _ in 0..below {
+            dir.pop();
+        }
+        Resolved {
+            root: self.root.clone(),
+            path: path[..path.len() - below].join("/"),
+            dir,
+            chain: self.chain[..=k].to_vec(),
+            id: self.chain[k],
+        }
+    }
+
     /// Every directory from `/` down to this one (for
-    /// [`created_clone_enclosing`]): none of them a symlink, as checked.
+    /// [`created_clones_on`]): none of them a symlink, as checked.
     pub fn dirs_from_slash(&self) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = self.dir.ancestors().map(Path::to_path_buf).collect();
         dirs.reverse();
@@ -188,7 +221,8 @@ enum Own {
     /// group.
     User,
     /// A root's ancestor: this user's or the system's (uid 0); writable by
-    /// others only when sticky (as `/tmp`).
+    /// others, or by a group other than this user's private group, only
+    /// when sticky (as `/tmp`: no one renames what isn't theirs there).
     UserOrSystem,
 }
 
@@ -252,7 +286,9 @@ impl Checker {
             ),
             Own::UserOrSystem => (
                 owner == self.uid || owner == 0,
-                mode & 0o002 != 0 && mode & 0o1000 == 0,
+                mode & 0o1000 == 0
+                    && (mode & 0o002 != 0
+                        || (mode & 0o020 != 0 && Some(meta.gid()) != self.private_gid)),
             ),
         };
         if !owned {
@@ -289,8 +325,10 @@ impl Checker {
 }
 
 /// `uid`'s private group: its primary group when that group is named as
-/// the user (a user private group, as `useradd` makes by default); else
-/// none.
+/// the user and lists no other member (a user private group, as `useradd`
+/// makes by default); else none. What remains: an ACL (POSIX or macOS)
+/// can let others write a directory whose mode bits don't say so, and no
+/// check here reads ACLs.
 fn private_gid(uid: u32) -> Option<u32> {
     use std::ffi::CStr;
     let mut buf = vec![0 as libc::c_char; 16 * 1024];
@@ -318,8 +356,20 @@ fn private_gid(uid: u32) -> Option<u32> {
             return None;
         }
         let name = unsafe { CStr::from_ptr(grp.gr_name) }.to_bytes();
-        return (name == user.as_slice()).then_some(gid);
+        let mut members = Vec::new();
+        let mut member = grp.gr_mem;
+        while !member.is_null() && !unsafe { *member }.is_null() {
+            members.push(unsafe { CStr::from_ptr(*member) }.to_bytes());
+            member = unsafe { member.add(1) };
+        }
+        return is_private(name, &members, &user).then_some(gid);
     }
+}
+
+/// A group named `name` with `members` is `user`'s private group: named as
+/// the user, and no member but the user.
+fn is_private(name: &[u8], members: &[&[u8]], user: &[u8]) -> bool {
+    name == user && members.iter().all(|m| *m == user)
 }
 
 impl Roots {
@@ -328,9 +378,10 @@ impl Roots {
     /// component from `/` a directory (no symlink); the root this user's,
     /// writable by no other user (sticky or not) and by its group only when
     /// that's this user's private group; its ancestors this user's or the
-    /// system's, writable by others only when sticky (as `/tmp`). No root
-    /// may be another, or be inside another, by identity (whatever their
-    /// spellings). Err names the root.
+    /// system's, writable by others or by a group other than this user's
+    /// private group only when sticky (as `/tmp`). No root may be another,
+    /// or be inside another, by identity (whatever their spellings). Err
+    /// names the root.
     ///
     /// What remains: an agent reads instructions from every ancestor of
     /// its directory (Claude Code reads each `CLAUDE.md` up to `/`), so a
@@ -395,7 +446,7 @@ impl Roots {
         if !request_path_ok(&rp.path, true) {
             return Err(PathRefusal::BadPath);
         }
-        self.resolve(root, &rp.path)
+        self.resolve(root, &rp.path).map_err(|(r, _)| r)
     }
 
     /// A recorded workspace (its root as configured and its path as first
@@ -404,9 +455,20 @@ impl Roots {
     /// [`WorkspaceStore::validated`] compares its identity with the
     /// record's.
     pub fn recorded(&self, root: &str, path: &str) -> Result<Resolved, PathRefusal> {
-        let root = self.root(root)?;
+        self.recorded_where(root, path).map_err(|(r, _)| r)
+    }
+
+    /// [`Roots::recorded`], and where a refusal came from: the root and
+    /// what's above it ([`Where::Root`], an unconfigured root and a bad
+    /// path included), or under it.
+    pub(super) fn recorded_where(
+        &self,
+        root: &str,
+        path: &str,
+    ) -> Result<Resolved, (PathRefusal, Where)> {
+        let root = self.root(root).map_err(|r| (r, Where::Root))?;
         if !rel_path_ok(path, true) {
-            return Err(PathRefusal::BadPath);
+            return Err((PathRefusal::BadPath, Where::Root));
         }
         self.resolve(root, path)
     }
@@ -454,8 +516,8 @@ impl Roots {
         let parent = self
             .resolve(root, parent)
             .map_err(|refusal| match refusal {
-                PathRefusal::NotFound => PathRefusal::ParentMissing,
-                other => other,
+                (PathRefusal::NotFound, _) => PathRefusal::ParentMissing,
+                (other, _) => other,
             })?;
         let dir = root.dir.join(&path);
         debug_assert!(dir.starts_with(&parent.dir));
@@ -516,15 +578,24 @@ impl Roots {
     }
 
     /// `rel` (`/`-separated, already checked) under `root`: the root's
-    /// chain from `/` checked again, then each component under it.
-    fn resolve(&self, root: &Root, rel: &str) -> Result<Resolved, PathRefusal> {
-        let from_slash = self.checker.root_chain(&root.dir).map_err(|(r, _)| r)?;
-        let mut id = *from_slash.last().ok_or(PathRefusal::BadPath)?;
+    /// chain from `/` checked again, then each component under it; a
+    /// refusal with where it came from.
+    fn resolve(&self, root: &Root, rel: &str) -> Result<Resolved, (PathRefusal, Where)> {
+        let from_slash = self
+            .checker
+            .root_chain(&root.dir)
+            .map_err(|(r, _)| (r, Where::Root))?;
+        let mut id = *from_slash
+            .last()
+            .ok_or((PathRefusal::BadPath, Where::Root))?;
         let mut chain = vec![id];
         let mut dir = root.dir.clone();
         for component in rel.split('/').filter(|c| !c.is_empty()) {
             dir.push(component);
-            id = self.checker.check(&dir, Own::User)?;
+            id = self
+                .checker
+                .check(&dir, Own::User)
+                .map_err(|r| (r, Where::Under))?;
             chain.push(id);
         }
         Ok(Resolved {
@@ -535,6 +606,16 @@ impl Roots {
             id,
         })
     }
+}
+
+/// Where a refusal of a recorded path came from ([`Roots::recorded_where`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Where {
+    /// The root itself or a directory above it (or the root unknown): the
+    /// record's directory may well be there still.
+    Root,
+    /// A directory under the root.
+    Under,
 }
 
 /// The first two roots (by index) of which one is, or is inside, the

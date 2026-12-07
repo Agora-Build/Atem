@@ -20,7 +20,7 @@
 use super::*;
 use crate::runtime::host_work::Route;
 use crate::runtime::workspaces::{
-    Resolved, Roots, Validity, WorkspaceDb, WorkspaceRow, project_key, repos_dir,
+    Resolved, Roots, StoreError, Validity, WorkspaceDb, WorkspaceRow, project_key, repos_dir,
 };
 use atem_client::session::workspace::{RootPath, WorkspaceSpec, WorkspaceState};
 
@@ -36,6 +36,9 @@ const WORKSPACE_FAILED: &str = "the workspace failed to be prepared";
 const WORKSPACE_PREPARING: &str = "the workspace is being prepared";
 /// The workspace records can't be read or written now.
 const RECORDS_UNAVAILABLE: &str = "workspace records unavailable";
+/// A record that decides which workspace a directory is can't be checked
+/// on disk now (`StoreError::Busy`).
+const RECORD_UNCHECKED: &str = "the workspace's record can't be checked";
 /// The configured roots don't check on disk now.
 const ROOTS_UNAVAILABLE: &str = "workspace roots unavailable";
 /// A scoped caller's `projects` don't hold the workspace's project.
@@ -215,7 +218,10 @@ impl HostBridge {
         let row = db
             .store()
             .record_existing(roots, at, &project, host_now().wall_ms)
-            .map_err(|_| busy(RECORDS_UNAVAILABLE))?;
+            .map_err(|error| match error {
+                StoreError::Busy => busy(RECORD_UNCHECKED),
+                StoreError::Db(_) => busy(RECORDS_UNAVAILABLE),
+            })?;
         launchable(&row)?;
         Ok(ResolvedWorkspace::of(
             at,
