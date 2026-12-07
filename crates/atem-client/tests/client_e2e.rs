@@ -3113,6 +3113,7 @@ mod workspace_ops {
         });
         let listed = result_of(&events, "workspaces").unwrap();
         assert_eq!(listed["roots"], json!(["~/Dev", "~/atem-workspaces"]));
+        assert_eq!(listed["more"], false);
         assert_eq!(
             listed["repos"],
             json!([{"repo": "github.com/agora-build/atem", "refs": ["main", "release/*"]}])
@@ -3221,12 +3222,41 @@ mod workspace_ops {
                 ),
             ),
             (
+                "the root by another name",
+                launch(&attached, id, json!({"root": "~/Dev", "path": "."})),
+            ),
+            (
+                "a hidden directory",
+                launch(&attached, id, json!({"root": "~", "path": ".ssh"})),
+            ),
+            (
+                "a control character",
+                launch(&attached, id, json!({"root": "~/Dev", "path": "a\nb"})),
+            ),
+            (
+                "a name with a path",
+                launch(
+                    &attached,
+                    id,
+                    json!({"create": {"root": "~/Dev", "path": "a", "name": "a"}}),
+                ),
+            ),
+            (
                 "a browse out of its root",
                 message(
                     &attached,
                     id,
                     "workspace_browse",
                     json!({"root": "~/Dev", "path": ".."}),
+                ),
+            ),
+            (
+                "a hidden directory to browse",
+                message(
+                    &attached,
+                    id,
+                    "workspace_browse",
+                    json!({"root": "~/Dev", "path": "atem/.git"}),
                 ),
             ),
             (
@@ -3440,6 +3470,26 @@ mod workspace_ops {
                 "a repo's url",
                 list_all,
                 |b| b["repos"][0]["url"] = json!("git@github.com:Agora-Build/Atem.git"),
+                invalid,
+            ),
+            (
+                "more without a full list",
+                list_all,
+                |b| b["more"] = json!(true),
+                invalid,
+            ),
+            (
+                "a browse without more",
+                browse,
+                |b| {
+                    b.as_object_mut().unwrap().remove("more");
+                },
+                invalid,
+            ),
+            (
+                "an entry with a control character",
+                browse,
+                |b| b["entries"][0]["name"] = json!("atem\u{1b}[2J"),
                 invalid,
             ),
             (

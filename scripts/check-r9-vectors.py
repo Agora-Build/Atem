@@ -74,6 +74,7 @@ import hmac
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
@@ -6783,8 +6784,6 @@ MAX_WORKSPACE_SESSIONS = 64
 
 
 def is_cc(c):
-    import unicodedata
-
     return unicodedata.category(c) == "Cc"
 
 
@@ -6798,14 +6797,25 @@ def ws_root_ok(v):
 
 
 def ws_rel_path_ok(v, allow_empty):
-    """A path relative to a root: at most 1024 bytes, no NUL, `/`-separated
-    components none empty and none `..`; "" (the root itself) only where
-    allowed."""
+    """A path relative to a root, in its one form: at most 1024 bytes, no
+    control character (C0 with NUL, DEL, C1), `/`-separated components none
+    empty, `.` or `..`; "" (the root itself) only where allowed."""
     if not isinstance(v, str):
         return False
     if v == "":
         return allow_empty
-    return len(v.encode()) <= MAX_ROOT_PATH_BYTES and "\0" not in v and all(c not in ("", "..") for c in v.split("/"))
+    return (
+        len(v.encode()) <= MAX_ROOT_PATH_BYTES
+        and not any(is_cc(c) for c in v)
+        and all(c not in ("", ".", "..") for c in v.split("/"))
+    )
+
+
+def ws_request_path_ok(v, allow_empty):
+    """A path a request names (and the browse result that echoes it): a
+    relative path with no hidden component, none starting with `.` (Atem's
+    reading)."""
+    return ws_rel_path_ok(v, allow_empty) and not any(c.startswith(".") for c in v.split("/"))
 
 
 def ref_name_ok(v):
@@ -6860,16 +6870,17 @@ def git_ref_ok(r):
 
 def create_ok(c):
     """`create`: its fields from root, path, name, repo, ref and branch,
-    none null; root and path together (a non-empty path) or neither; repo
-    and ref together or neither; branch only with them; name 1-64 bytes of
-    [A-Za-z0-9._-] not starting with `.`."""
+    none null; root and path together (a non-empty request path) or
+    neither; name only without them; repo and ref together or neither;
+    branch only with them; name 1-64 bytes of [A-Za-z0-9._-] not starting
+    with `.`."""
     if not isinstance(c, dict) or not set(c) <= {"root", "path", "name", "repo", "ref", "branch"}:
         return False
     if ("root" in c) != ("path" in c) or ("repo" in c) != ("ref" in c):
         return False
-    if "branch" in c and "repo" not in c:
+    if "branch" in c and "repo" not in c or "name" in c and "root" in c:
         return False
-    if "root" in c and not (ws_root_ok(c["root"]) and ws_rel_path_ok(c["path"], False)):
+    if "root" in c and not (ws_root_ok(c["root"]) and ws_request_path_ok(c["path"], False)):
         return False
     if "repo" in c and not (repo_key_ok(c["repo"]) and git_ref_ok(c["ref"])):
         return False
@@ -6890,7 +6901,7 @@ def workspace_spec_ok(w):
     if keys == ["id"]:
         return ws_id_ok(w["id"])
     if keys == ["path", "root"]:
-        return ws_root_ok(w["root"]) and ws_rel_path_ok(w["path"], False)
+        return ws_root_ok(w["root"]) and ws_request_path_ok(w["path"], False)
     if keys == ["create"]:
         return create_ok(w["create"])
     return False
@@ -6933,7 +6944,7 @@ def workspace_request_ok(text):
             and ("project" not in d or project_key_ok(d["project"]))
         )
     if op == "workspace_browse":
-        return keys == base | {"root", "path"} and ws_root_ok(d["root"]) and ws_rel_path_ok(d["path"], True)
+        return keys == base | {"root", "path"} and ws_root_ok(d["root"]) and ws_request_path_ok(d["path"], True)
     return (
         base | {"request_id", "workspace_id"} <= keys <= base | {"request_id", "workspace_id", "discard"}
         and is_uuid(d["request_id"], 4)
@@ -6984,10 +6995,10 @@ def workspaces_result_ok(r):
     """A `workspaces` result: at most 64 roots, each once; at most 64
     repos (exactly repo and 1-64 ref patterns, each once; never a url),
     sorted by repo, each once; at most 256 workspaces sorted by id, each
-    once."""
+    once; `more`, a boolean, true only with 256 workspaces."""
 
     def body_ok(b):
-        if sorted(b) != ["kind", "repos", "roots", "workspaces"]:
+        if sorted(b) != ["kind", "more", "repos", "roots", "workspaces"] or type(b["more"]) is not bool:
             return False
         roots, repos, listed = b["roots"], b["repos"], b["workspaces"]
         if not (isinstance(roots, list) and isinstance(repos, list) and isinstance(listed, list)):
@@ -7008,6 +7019,7 @@ def workspaces_result_ok(r):
             len(repos) <= MAX_REPOS
             and all(a < b for a, b in zip(names, names[1:]))
             and len(listed) <= MAX_LIST
+            and (not b["more"] or len(listed) == MAX_LIST)
             and all(workspace_info_ok(x) for x in listed)
             and all(a < b for a, b in zip(ids, ids[1:]))
         )
@@ -7025,7 +7037,7 @@ def browse_entry_ok(e):
     name = e["name"]
     return (
         isinstance(name, str) and 1 <= len(name.encode()) <= 255
-        and not name.startswith(".") and "/" not in name and "\0" not in name
+        and not name.startswith(".") and "/" not in name and not any(is_cc(c) for c in name)
         and type(e["git"]) is bool and type(e["in_use"]) is bool
         and ("project" in e) == e["git"]
         and ("project" not in e or project_key_ok(e["project"]))
@@ -7034,17 +7046,20 @@ def browse_entry_ok(e):
 
 
 def browse_result_ok(r):
-    """A `browse` result: the root and path browsed, at most 256 entries
-    sorted by name (by bytes), each once."""
+    """A `browse` result: the root and path browsed (a request's path), at
+    most 256 entries sorted by name (by bytes), each once; `more`, a
+    boolean, true only with 256 entries."""
 
     def body_ok(b):
-        if sorted(b) != ["entries", "kind", "path", "root"] or not isinstance(b["entries"], list):
+        if sorted(b) != ["entries", "kind", "more", "path", "root"] or not isinstance(b["entries"], list):
             return False
         entries = b["entries"]
+        if type(b["more"]) is not bool or b["more"] and len(entries) != MAX_BROWSE:
+            return False
         if len(entries) > MAX_BROWSE or not all(browse_entry_ok(e) for e in entries):
             return False
         names = [e["name"].encode() for e in entries]
-        return ws_root_ok(b["root"]) and ws_rel_path_ok(b["path"], True) and all(a < b for a, b in zip(names, names[1:]))
+        return ws_root_ok(b["root"]) and ws_request_path_ok(b["path"], True) and all(a < b for a, b in zip(names, names[1:]))
 
     return host_result_ok(r, "browse", body_ok)
 
@@ -7129,6 +7144,13 @@ def check_host_work_workspaces(file, data, report):
         for op in sorted(WORKSPACE_OPS - {"host_launch"}):
             case.check(any(op_of(c) == op and c["valid"] for c in cases), f"{op}: read")
             case.check(any(op_of(c) == op and not c["valid"] for c in cases), f"{op}: refused")
+        paths = [c["message"]["data"]["workspace"].get("path") for c in launches if isinstance(c["message"]["data"].get("workspace"), dict)]
+        for component, what in ((".", "a `.` component"), (".ssh", "a hidden component")):
+            case.check(
+                any(isinstance(p, str) and component in p.split("/") for p in paths)
+                and all(not c["valid"] for c in launches if isinstance(c["message"]["data"].get("workspace"), dict) and isinstance(c["message"]["data"]["workspace"].get("path"), str) and component in c["message"]["data"]["workspace"]["path"].split("/")),
+                f"a launch path with {what} refused",
+            )
         for c in cases:
             case.equal(workspace_request_ok(text_of(c)), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
     with report.case(file, "workspace results") as case:
@@ -7138,6 +7160,9 @@ def check_host_work_workspaces(file, data, report):
         case.check(any(not c["valid"] and isinstance(c["result"]["result"].get("workspaces"), list) and len(c["result"]["result"]["workspaces"]) == MAX_LIST + 1 for c in results), "257 workspaces refused")
         case.check(any(c["valid"] and len(c["result"]["result"]["entries"]) == MAX_BROWSE for c in results if c["result"]["result"]["kind"] == "browse"), "256 entries read")
         case.check(any(not c["valid"] and isinstance(c["result"]["result"].get("entries"), list) and len(c["result"]["result"]["entries"]) == MAX_BROWSE + 1 for c in results), "257 entries refused")
+        for kind in ("workspaces", "browse"):
+            case.check(any(c["valid"] and c["result"]["result"]["kind"] == kind and c["result"]["result"]["more"] is True for c in results), f"a cut {kind} result read")
+            case.check(any(not c["valid"] and c["result"]["result"]["kind"] == kind and "more" not in c["result"]["result"] for c in results), f"a {kind} result without more refused")
         for c in results:
             reader = readers[c["result"]["result"]["kind"]]
             case.equal(reader(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")

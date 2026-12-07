@@ -56,8 +56,10 @@ pub const MAX_ENTRY_NAME_BYTES: usize = 255;
 pub const MAX_REASON_BYTES: usize = 1024;
 
 /// An existing directory under one of the host's roots: `root` exactly as
-/// configured, `path` relative to it. `""` names the root itself, which
-/// only `workspace_browse` takes.
+/// configured, `path` relative to it ([`request_path_ok`] in a request).
+/// `""` names the root itself, which a request takes only in
+/// `workspace_browse`; a recorded workspace (`WorkspaceInfo.path`) may be
+/// the root itself too.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RootPath {
@@ -202,17 +204,33 @@ pub fn root_ok(root: &str) -> bool {
     (1..=MAX_ROOT_PATH_BYTES).contains(&root.len()) && !root.chars().any(char::is_control)
 }
 
-/// A path relative to a root: at most [`MAX_ROOT_PATH_BYTES`] bytes,
-/// components separated by `/`, none empty (no leading or trailing `/`, no
-/// `//`) and none `..`, and no NUL. `""` (the root itself) only with
-/// `allow_empty`.
+/// A path relative to a root, in its one canonical form: at most
+/// [`MAX_ROOT_PATH_BYTES`] bytes, components separated by `/`, none empty
+/// (no leading or trailing `/`, no `//`), none `.` or `..` (one directory
+/// has one name), and no control character (C0, NUL included, DEL, C1).
+/// `""` (the root itself) only with `allow_empty`. A recorded workspace's
+/// path ([`WorkspaceInfo`]) is read so; a request's is also
+/// [`request_path_ok`].
 pub fn rel_path_ok(path: &str, allow_empty: bool) -> bool {
     if path.is_empty() {
         return allow_empty;
     }
     path.len() <= MAX_ROOT_PATH_BYTES
-        && !path.contains('\0')
-        && path.split('/').all(|c| !c.is_empty() && c != "..")
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+/// A path a request names (`host_launch`'s `{root, path}` and `create`,
+/// `workspace_browse`, and the `browse` result that echoes it): a
+/// [`rel_path_ok`] path with no hidden component (none beginning with `.`),
+/// as a `browse` result never lists a hidden directory and `create.name`
+/// never makes one (**Atem's reading**). A workspace the owner's own agent
+/// ran in a hidden directory is still read in `workspace_list`, and named
+/// by its id.
+pub fn request_path_ok(path: &str, allow_empty: bool) -> bool {
+    rel_path_ok(path, allow_empty) && path.split('/').all(|c| !c.starts_with('.'))
 }
 
 /// A branch or tag name as `git check-ref-format --allow-onelevel` takes
@@ -283,13 +301,17 @@ pub fn create_name_ok(name: &str) -> bool {
 }
 
 /// A [`CreateSpec`] as a reader takes it: `root` and `path` together (a
-/// valid root, a non-empty relative path) or neither; `repo` and `ref`
-/// together (a valid repo and ref) or neither; `branch` (a valid name)
-/// only with a repo; `name` [`create_name_ok`].
+/// valid root, a non-empty [`request_path_ok`] path) or neither; `name`
+/// ([`create_name_ok`]) only without them, since it names the directory
+/// only at the host's default spot (**Atem's reading**, as `branch` only
+/// with a repo); `repo` and `ref` together (a valid repo and ref) or
+/// neither; `branch` (a valid name) only with a repo.
 pub fn create_valid(c: &CreateSpec) -> bool {
     let place = match (&c.root, &c.path) {
-        (None, None) => true,
-        (Some(root), Some(path)) => root_ok(root) && rel_path_ok(path, false),
+        (None, None) => c.name.as_deref().is_none_or(create_name_ok),
+        (Some(root), Some(path)) => {
+            c.name.is_none() && root_ok(root) && request_path_ok(path, false)
+        }
         _ => false,
     };
     let source = match (&c.repo, &c.git_ref) {
@@ -299,16 +321,18 @@ pub fn create_valid(c: &CreateSpec) -> bool {
         }
         _ => false,
     };
-    place && source && c.name.as_deref().is_none_or(create_name_ok)
+    place && source
 }
 
 /// A [`WorkspaceSpec`] as a reader takes it: an id of its form; a root and
-/// a non-empty relative path (a launch names a directory under a root, not
-/// the root itself); or a valid [`CreateSpec`].
+/// a non-empty [`request_path_ok`] path (a launch names a directory under a
+/// root, not the root itself); or a valid [`CreateSpec`].
 pub fn spec_valid(w: &WorkspaceSpec) -> bool {
     match w {
         WorkspaceSpec::Id { id } => is_workspace_id(id),
-        WorkspaceSpec::Path(RootPath { root, path }) => root_ok(root) && rel_path_ok(path, false),
+        WorkspaceSpec::Path(RootPath { root, path }) => {
+            root_ok(root) && request_path_ok(path, false)
+        }
         WorkspaceSpec::Create { create } => create_valid(create),
     }
 }
@@ -436,11 +460,15 @@ impl RepoBound {
 /// A `workspaces` result as a reader takes it: at most [`MAX_ROOTS`] roots,
 /// each once (in the host's order: its first is the default spot); at most
 /// [`MAX_REPOS`] repos sorted by `repo` (by bytes), each once; at most
-/// [`MAX_LIST`] workspaces sorted by `id`, each once; each valid.
+/// [`MAX_LIST`] workspaces sorted by `id`, each once; each valid. `more`
+/// says the host left workspaces out at the bound: the host lists the
+/// [`MAX_LIST`] it used most recently (sorted by `id` in the reply), so
+/// `more` comes only with a full list (**Atem's reading**).
 pub fn workspaces_valid(
     roots: &[String],
     repos: &[RepoBound],
     workspaces: &[WorkspaceInfo],
+    more: bool,
 ) -> bool {
     roots.len() <= MAX_ROOTS
         && roots.iter().all(|r| root_ok(r))
@@ -453,6 +481,7 @@ pub fn workspaces_valid(
         && repos.iter().all(RepoBound::valid)
         && repos.windows(2).all(|pair| pair[0].repo < pair[1].repo)
         && workspaces.len() <= MAX_LIST
+        && (!more || workspaces.len() == MAX_LIST)
         && workspaces.iter().all(WorkspaceInfo::valid)
         && workspaces.windows(2).all(|pair| pair[0].id < pair[1].id)
 }
@@ -483,13 +512,15 @@ pub struct BrowseEntry {
 }
 
 /// A subdirectory's name in a `browse` result: 1 to
-/// [`MAX_ENTRY_NAME_BYTES`] bytes, no `/` or NUL, not beginning with `.`
-/// (hidden directories are left out, and so are `.` and `..`). One
-/// component of a [`rel_path_ok`] path.
+/// [`MAX_ENTRY_NAME_BYTES`] bytes, no `/` and no control character (C0, NUL
+/// included, DEL, C1), not beginning with `.` (hidden directories are left
+/// out, and so are `.` and `..`). One component of a [`request_path_ok`]
+/// path: a host leaves out a directory whose name isn't one.
 pub fn browse_name_ok(name: &str) -> bool {
     (1..=MAX_ENTRY_NAME_BYTES).contains(&name.len())
         && !name.starts_with('.')
-        && !name.contains(['/', '\0'])
+        && !name.contains('/')
+        && !name.chars().any(char::is_control)
 }
 
 impl BrowseEntry {
@@ -504,9 +535,13 @@ impl BrowseEntry {
 }
 
 /// A `browse` result's entries as a reader takes them: at most
-/// [`MAX_BROWSE`], sorted by name (by bytes), each once, each valid.
-pub fn browse_valid(entries: &[BrowseEntry]) -> bool {
+/// [`MAX_BROWSE`], sorted by name (by bytes), each once, each valid. `more`
+/// says the host left subdirectories out at the bound: the host lists the
+/// first [`MAX_BROWSE`] by name, so `more` comes only with a full list
+/// (**Atem's reading**).
+pub fn browse_valid(entries: &[BrowseEntry], more: bool) -> bool {
     entries.len() <= MAX_BROWSE
+        && (!more || entries.len() == MAX_BROWSE)
         && entries.iter().all(BrowseEntry::valid)
         && entries.windows(2).all(|pair| pair[0].name < pair[1].name)
 }
@@ -520,19 +555,75 @@ mod tests {
 
     #[test]
     fn rel_path_ok_takes_relative_paths_only() {
-        for path in ["a", "a/b", "a.b/c-d", "a..b", ".hidden/x"] {
+        for path in [
+            "a",
+            "a/b",
+            "a.b/c-d",
+            "a..b",
+            ".hidden/x",
+            "\u{fc}ber/projekt",
+        ] {
             assert!(rel_path_ok(path, false), "{path}");
             assert!(rel_path_ok(path, true), "{path}");
         }
         assert!(rel_path_ok("", true));
         assert!(!rel_path_ok("", false));
         for path in [
-            "../a", "a/../b", "..", "a/..", "/a", "a//b", "a/", "a\0b", "/",
+            "../a",
+            "a/../b",
+            "..",
+            "a/..",
+            "/a",
+            "a//b",
+            "a/",
+            "a\0b",
+            "/",
+            // One directory, one name: no `.` component.
+            ".",
+            "./a",
+            "a/./b",
+            "a/.",
+            // No control character: C0, DEL, C1.
+            "a\nb",
+            "a\tb",
+            "a\x1b[2Jb",
+            "a\x7fb",
+            "a\u{85}b",
+            "a\u{9b}b",
         ] {
             assert!(!rel_path_ok(path, true), "{path:?}");
         }
         assert!(rel_path_ok(&"a".repeat(MAX_ROOT_PATH_BYTES), false));
         assert!(!rel_path_ok(&"a".repeat(MAX_ROOT_PATH_BYTES + 1), true));
+    }
+
+    /// A request's path also has no hidden component; a recorded
+    /// workspace's may.
+    #[test]
+    fn request_paths_have_no_hidden_component() {
+        for path in ["a", "a/b", "a..b/c.d", "a.b."] {
+            assert!(request_path_ok(path, false), "{path}");
+        }
+        assert!(request_path_ok("", true));
+        assert!(!request_path_ok("", false));
+        for path in [
+            ".ssh",
+            ".config/atem",
+            "a/.git",
+            "a/b/.hidden",
+            ".",
+            "./a",
+            "a/.",
+            "..",
+        ] {
+            assert!(!request_path_ok(path, true), "{path:?}");
+        }
+        for path in [".ssh", ".config/atem", "a/.git"] {
+            assert!(rel_path_ok(path, false), "{path}");
+        }
+        for path in ["a\nb", "a/../b", "a//b"] {
+            assert!(!request_path_ok(path, true), "{path:?}");
+        }
     }
 
     #[test]
@@ -671,6 +762,22 @@ mod tests {
                     c.branch = Some("fix/login".into());
                 }),
             ),
+            (
+                "{root,path,repo,ref,branch}",
+                create(|c| {
+                    repo(c);
+                    c.root = Some("~/Dev".into());
+                    c.path = Some("atem-fix".into());
+                    c.branch = Some("fix/login".into());
+                }),
+            ),
+            (
+                "{name,repo,ref}",
+                create(|c| {
+                    repo(c);
+                    c.name = Some("atem-fix".into());
+                }),
+            ),
         ] {
             assert!(create_valid(&c), "{what}");
         }
@@ -722,6 +829,37 @@ mod tests {
                 create(|c| {
                     c.root = Some("~/Dev".into());
                     c.path = Some("../x".into());
+                }),
+            ),
+            (
+                "{name} with {root,path}",
+                create(|c| {
+                    c.root = Some("~/Dev".into());
+                    c.path = Some("scratch".into());
+                    c.name = Some("scratch".into());
+                }),
+            ),
+            (
+                "{name} with {root,path,repo,ref}",
+                create(|c| {
+                    repo(c);
+                    c.root = Some("~/Dev".into());
+                    c.path = Some("atem-fix".into());
+                    c.name = Some("atem-fix".into());
+                }),
+            ),
+            (
+                "a hidden path",
+                create(|c| {
+                    c.root = Some("~/Dev".into());
+                    c.path = Some("a/.scratch".into());
+                }),
+            ),
+            (
+                "a . path",
+                create(|c| {
+                    c.root = Some("~/Dev".into());
+                    c.path = Some(".".into());
                 }),
             ),
             ("an empty name", create(|c| c.name = Some(String::new()))),
@@ -823,6 +961,13 @@ mod tests {
         assert!(!spec_valid(&path("", "atem")));
         assert!(!spec_valid(&path("~/Dev\n", "atem")));
         assert!(!spec_valid(&path("~/Dev", "../atem")));
+        assert!(
+            !spec_valid(&path("~/Dev", ".")),
+            "the root itself, by another name"
+        );
+        assert!(!spec_valid(&path("~/Dev", "atem/.")));
+        assert!(!spec_valid(&path("~", ".ssh")), "a hidden directory");
+        assert!(!spec_valid(&path("~/Dev", "atem\nx")));
         assert!(spec_valid(&WorkspaceSpec::Create {
             create: CreateSpec::default()
         }));
@@ -867,6 +1012,14 @@ mod tests {
             ..info()
         };
         assert!(existing.valid());
+        // A hidden directory the owner's agent ran in is still listed.
+        assert!(
+            WorkspaceInfo {
+                path: ".config/atem".into(),
+                ..existing.clone()
+            }
+            .valid()
+        );
         assert!(
             !serde_json::to_value(&existing)
                 .unwrap()
@@ -875,10 +1028,12 @@ mod tests {
                 .contains_key("ref")
         );
         type Edit = fn(&mut WorkspaceInfo);
-        let cases: [(&str, Edit); 14] = [
+        let cases: [(&str, Edit); 16] = [
             ("an id", |w| w.id = "ws-1".into()),
             ("a root", |w| w.root = String::new()),
             ("a path", |w| w.path = "../x".into()),
+            ("a . component", |w| w.path = "a/.".into()),
+            ("a control character", |w| w.path = "a\nb".into()),
             ("a project", |w| w.project = String::new()),
             ("a ref on an existing one", |w| {
                 w.kind = WorkspaceKind::Existing
@@ -970,34 +1125,53 @@ mod tests {
             ..info()
         };
         let list = vec![ws("ws-aaaaaaaaaaaa"), ws("ws-bbbbbbbbbbbb")];
-        assert!(workspaces_valid(&roots, &repos, &list));
-        assert!(workspaces_valid(&[], &[], &[]));
-        assert!(!workspaces_valid(
-            &[roots[0].clone(), roots[0].clone()],
-            &repos,
-            &list
-        ));
-        assert!(!workspaces_valid(&[String::new()], &repos, &list));
-        assert!(!workspaces_valid(
-            &roots,
-            &[repos[1].clone(), repos[0].clone()],
-            &list
-        ));
-        assert!(!workspaces_valid(
-            &roots,
-            &[repos[0].clone(), repos[0].clone()],
-            &list
-        ));
-        assert!(!workspaces_valid(
-            &roots,
-            &repos,
-            &[list[1].clone(), list[0].clone()]
-        ));
-        assert!(!workspaces_valid(
-            &roots,
-            &repos,
-            &[list[0].clone(), list[0].clone()]
-        ));
+        assert!(workspaces_valid(&roots, &repos, &list, false));
+        assert!(workspaces_valid(&[], &[], &[], false));
+        let bad = [
+            (
+                vec![roots[0].clone(), roots[0].clone()],
+                repos.clone(),
+                list.clone(),
+            ),
+            (vec![String::new()], repos.clone(), list.clone()),
+            (
+                roots.clone(),
+                vec![repos[1].clone(), repos[0].clone()],
+                list.clone(),
+            ),
+            (
+                roots.clone(),
+                vec![repos[0].clone(), repos[0].clone()],
+                list.clone(),
+            ),
+            (
+                roots.clone(),
+                repos.clone(),
+                vec![list[1].clone(), list[0].clone()],
+            ),
+            (
+                roots.clone(),
+                repos.clone(),
+                vec![list[0].clone(), list[0].clone()],
+            ),
+        ];
+        for (roots, repos, list) in bad {
+            assert!(!workspaces_valid(&roots, &repos, &list, false));
+        }
+        // `more` only with a full list.
+        let full: Vec<WorkspaceInfo> = (0..MAX_LIST)
+            .map(|i| {
+                ws(&format!(
+                    "ws-aaaaaaaaaa{}{}",
+                    (b'a' + (i / 26) as u8) as char,
+                    (b'a' + (i % 26) as u8) as char
+                ))
+            })
+            .collect();
+        assert!(workspaces_valid(&roots, &repos, &full, true));
+        assert!(workspaces_valid(&roots, &repos, &full, false));
+        assert!(!workspaces_valid(&roots, &repos, &full[1..], true));
+        assert!(!workspaces_valid(&roots, &repos, &[], true));
         for refs in [
             vec![],
             vec!["main".to_string(), "main".to_string()],
@@ -1038,11 +1212,24 @@ mod tests {
             ..entry("atem")
         };
         assert!(git.valid());
-        assert!(browse_valid(&[entry("Notes"), git.clone(), entry("b..c")]));
-        assert!(browse_valid(&[]));
-        assert!(!browse_valid(&[entry("b"), entry("a")]), "out of order");
-        assert!(!browse_valid(&[entry("a"), entry("a")]), "twice");
-        for name in ["", ".", "..", ".git", "a/b", "a\0b"] {
+        assert!(browse_valid(
+            &[
+                entry("Notes"),
+                git.clone(),
+                entry("b..c"),
+                entry("\u{fc}ber")
+            ],
+            false
+        ));
+        assert!(browse_valid(&[], false));
+        assert!(
+            !browse_valid(&[entry("b"), entry("a")], false),
+            "out of order"
+        );
+        assert!(!browse_valid(&[entry("a"), entry("a")], false), "twice");
+        for name in [
+            "", ".", "..", ".git", "a/b", "a\0b", "a\nb", "a\x1bb", "a\x7fb", "a\u{85}b",
+        ] {
             assert!(!entry(name).valid(), "{name:?}");
         }
         assert!(entry(&"a".repeat(255)).valid());
@@ -1072,8 +1259,12 @@ mod tests {
         );
         let names =
             |n: usize| -> Vec<BrowseEntry> { (0..n).map(|i| entry(&format!("d{i:03}"))).collect() };
-        assert!(browse_valid(&names(MAX_BROWSE)));
-        assert!(!browse_valid(&names(MAX_BROWSE + 1)));
+        assert!(browse_valid(&names(MAX_BROWSE), false));
+        assert!(!browse_valid(&names(MAX_BROWSE + 1), false));
+        // `more` only with a full list.
+        assert!(browse_valid(&names(MAX_BROWSE), true));
+        assert!(!browse_valid(&names(MAX_BROWSE - 1), true));
+        assert!(!browse_valid(&[], true));
         // Never `null`.
         let mut v = serde_json::to_value(&git).unwrap();
         v["project"] = Value::Null;

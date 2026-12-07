@@ -141,7 +141,7 @@ fn every_answers_case_correlates_as_the_vectors_say() {
     use atem_client_ffi::host_work::host_work_result_answers;
     let file = vectors();
     let cases = file["answers"].as_array().unwrap();
-    assert_eq!(cases.len(), 48);
+    assert_eq!(cases.len(), 50);
     for case in cases {
         assert_eq!(
             host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
@@ -457,8 +457,8 @@ fn every_workspace_result_reads_as_the_vectors_say() {
             .clone()
     };
     for (kind, request, count) in [
-        ("workspaces", "workspace_list", 62),
-        ("browse", "workspace_browse_subdirectory", 31),
+        ("workspaces", "workspace_list", 73),
+        ("browse", "workspace_browse_subdirectory", 44),
         ("workspace_deleted", "workspace_delete", 6),
     ] {
         let request = named(request);

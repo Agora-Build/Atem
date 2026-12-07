@@ -2640,7 +2640,7 @@ fun main(args: Array<String>) {
         }
         eq(hostWorkRequestValid("not json"), false)
         val answers = requests["answers"].arr()
-        eq(answers.size, 48)
+        eq(answers.size, 50)
         for (c in answers) {
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), c["answers"] as Boolean, c["name"].s())
         }
@@ -2767,8 +2767,8 @@ fun main(args: Array<String>) {
     // of that kind names): it answers exactly when it is valid.
     check("host work: workspace results read as the core reads them (host.workspaces)") {
         for ((kind, name, count) in listOf(
-            Triple("workspaces", "workspace_list", 62),
-            Triple("browse", "workspace_browse_subdirectory", 31),
+            Triple("workspaces", "workspace_list", 73),
+            Triple("browse", "workspace_browse_subdirectory", 44),
             Triple("workspace_deleted", "workspace_delete", 6),
         )) {
             val request = requests["cases"].arr().first { it["name"] == name }["message"]

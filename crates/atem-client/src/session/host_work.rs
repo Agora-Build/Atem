@@ -306,9 +306,11 @@ pub enum Request {
         workspace: WorkspaceSpec,
     },
     /// The host's bounds (its roots, the repos it may clone with their ref
-    /// patterns) and the workspaces it knows that the caller may use,
-    /// those under `root` or of `project` only when named
-    /// (`host.workspaces`). A read under the `launch` op.
+    /// patterns) and the workspaces it knows that the caller may use
+    /// (`host.workspaces`). A read under the `launch` op. Each filter named
+    /// applies, both together when both are named (AND), and matches the
+    /// workspace's `root` or `project` as an exact string (**Atem's
+    /// reading**; [`Response::answers`] holds a result to it).
     #[serde(rename = "workspace_list")]
     WorkspaceList {
         v: u8,
@@ -626,7 +628,7 @@ impl Request {
                         && project.as_deref().is_none_or(workspace::is_project_key)
                 }
                 Self::WorkspaceBrowse { root, path, .. } => {
-                    workspace::root_ok(root) && workspace::rel_path_ok(path, true)
+                    workspace::root_ok(root) && workspace::request_path_ok(path, true)
                 }
                 Self::WorkspaceDelete {
                     request_id,
@@ -792,25 +794,29 @@ pub fn routes_result(mut routes: Vec<RouteInfo>) -> Result<ResultBody, &'static 
 }
 
 /// The host's `workspaces` result from its bounds and the workspaces it
-/// found: the roots in its own order (its first is the default spot), the
-/// repos sorted by `repo`, the workspaces by `id`, each workspace's
-/// sessions sorted. `Err` when a reader would refuse it
-/// ([`workspace::workspaces_valid`]), so a host never sends one.
+/// chose: at most [`workspace::MAX_LIST`], the ones it used most recently,
+/// with `more` when it left others out. The roots in its own order (its
+/// first is the default spot), the repos sorted by `repo`, the workspaces
+/// by `id`, each workspace's sessions sorted. `Err` when a reader would
+/// refuse it ([`workspace::workspaces_valid`]: `more` with fewer than
+/// [`workspace::MAX_LIST`] included), so a host never sends one.
 pub fn workspaces_result(
     roots: Vec<String>,
     mut repos: Vec<RepoBound>,
     mut workspaces: Vec<WorkspaceInfo>,
+    more: bool,
 ) -> Result<ResultBody, &'static str> {
     repos.sort_by(|a, b| a.repo.cmp(&b.repo));
     workspaces.sort_by(|a, b| a.id.cmp(&b.id));
     for w in &mut workspaces {
         w.sessions.sort();
     }
-    if workspace::workspaces_valid(&roots, &repos, &workspaces) {
+    if workspace::workspaces_valid(&roots, &repos, &workspaces, more) {
         Ok(ResultBody::Workspaces {
             roots,
             repos,
             workspaces,
+            more,
         })
     } else {
         Err("invalid host work result")
@@ -818,24 +824,28 @@ pub fn workspaces_result(
 }
 
 /// The host's `browse` result for `root` and `path` from the
-/// subdirectories it found, sorted by name. `Err` when a reader would
-/// refuse it (more than [`workspace::MAX_BROWSE`], a name twice or out of
-/// its form): a host leaves out what [`workspace::browse_name_ok`] refuses
-/// before it builds one.
+/// subdirectories it chose: the first [`workspace::MAX_BROWSE`] by name,
+/// with `more` when it left others out; sorted by name. `Err` when a reader
+/// would refuse it (more than [`workspace::MAX_BROWSE`], `more` with fewer,
+/// a name twice or out of its form): a host leaves out what
+/// [`workspace::browse_name_ok`] refuses (hidden names, control
+/// characters) before it builds one.
 pub fn browse_result(
     root: String,
     path: String,
     mut entries: Vec<BrowseEntry>,
+    more: bool,
 ) -> Result<ResultBody, &'static str> {
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     if workspace::root_ok(&root)
-        && workspace::rel_path_ok(&path, true)
-        && workspace::browse_valid(&entries)
+        && workspace::request_path_ok(&path, true)
+        && workspace::browse_valid(&entries, more)
     {
         Ok(ResultBody::Browse {
             root,
             path,
             entries,
+            more,
         })
     } else {
         Err("invalid host work result")
@@ -1058,18 +1068,23 @@ pub enum ResultBody {
         routes: Vec<RouteInfo>,
     },
     /// `workspace_list`: the host's bounds and the workspaces it knows
-    /// that the caller may use ([`workspaces_result`]).
+    /// that the caller may use ([`workspaces_result`]): at most
+    /// [`workspace::MAX_LIST`], the ones it used most recently, sorted by
+    /// `id`; `more` when it left others out (then the list is full).
     Workspaces {
         roots: Vec<String>,
         repos: Vec<RepoBound>,
         workspaces: Vec<WorkspaceInfo>,
+        more: bool,
     },
     /// `workspace_browse`: one directory's subdirectories
-    /// ([`browse_result`]).
+    /// ([`browse_result`]): the first [`workspace::MAX_BROWSE`] by name;
+    /// `more` when it left others out (then the list is full).
     Browse {
         root: String,
         path: String,
         entries: Vec<BrowseEntry>,
+        more: bool,
     },
     /// `workspace_delete`: the workspace is deleted (now, or by an earlier
     /// request with this `request_id`).
@@ -1143,15 +1158,17 @@ impl Response {
                 roots,
                 repos,
                 workspaces,
-            } => workspace::workspaces_valid(roots, repos, workspaces),
+                more,
+            } => workspace::workspaces_valid(roots, repos, workspaces, *more),
             ResultBody::Browse {
                 root,
                 path,
                 entries,
+                more,
             } => {
                 workspace::root_ok(root)
-                    && workspace::rel_path_ok(path, true)
-                    && workspace::browse_valid(entries)
+                    && workspace::request_path_ok(path, true)
+                    && workspace::browse_valid(entries, *more)
             }
             ResultBody::WorkspaceDeleted {
                 request_id,
@@ -1468,6 +1485,27 @@ mod tests {
             ("workspace_delete_discarding", true),
             ("workspace_delete_discard_false", false),
             ("workspace_delete_discard_null", false),
+            // One directory, one name: no `.` component; no hidden
+            // component in a request; no control character.
+            ("launch_workspace_path_dot", false),
+            ("launch_workspace_path_dot_first", false),
+            ("launch_workspace_path_dot_inside", false),
+            ("launch_workspace_path_dot_last", false),
+            ("launch_create_path_dot", false),
+            ("workspace_browse_path_dot", false),
+            ("launch_workspace_path_hidden", false),
+            ("launch_create_path_hidden", false),
+            ("workspace_browse_path_hidden_inside", false),
+            ("launch_path_with_dots_in_a_name", true),
+            ("launch_path_non_ascii", true),
+            ("launch_workspace_path_escape", false),
+            ("launch_workspace_path_c1", false),
+            ("workspace_browse_path_control_character", false),
+            // `create.name` only at the default spot.
+            ("launch_creating_a_worktree_at_a_path", true),
+            ("launch_creating_a_worktree_named", true),
+            ("launch_create_name_with_a_path", false),
+            ("launch_create_name_with_a_path_and_a_repo", false),
         ] {
             assert!(
                 cases
@@ -1666,6 +1704,24 @@ mod tests {
             ("browse_git_needs_its_project", false),
             ("workspace_deleted", true),
             ("workspace_deleted_workspace_null", false),
+            // `more`, required, only with a full list.
+            ("workspaces_256_and_more", true),
+            ("workspaces_more_needs_a_full_list", false),
+            ("workspaces_need_more", false),
+            ("workspaces_more_null", false),
+            ("browse_256_and_more", true),
+            ("browse_more_needs_a_full_list", false),
+            ("browse_needs_more", false),
+            ("browse_more_null", false),
+            // Paths and names: no `.` component, no control character; a
+            // recorded workspace may be hidden, a browsed directory not.
+            ("workspace_path_dot", false),
+            ("workspace_path_control_character", false),
+            ("workspace_path_hidden", true),
+            ("browse_path_dot", false),
+            ("browse_path_hidden", false),
+            ("browse_entry_escape", false),
+            ("browse_entry_c1", false),
         ] {
             assert!(
                 cases
@@ -1753,6 +1809,8 @@ mod tests {
             // request and workspace; a launch into a workspace by its
             // `request_id`.
             ("workspaces_answer_workspace_list", true),
+            ("a_cut_list_answers_workspace_list", true),
+            ("a_cut_browse_answers_its_directory", true),
             ("workspaces_of_a_root_answer_it", true),
             ("a_workspace_under_another_root_does_not_answer", false),
             ("workspaces_of_a_project_answer_it", true),
@@ -3586,6 +3644,22 @@ mod tests {
             ("an absolute path", |d| {
                 d["workspace"] = json!({"root": "~/Dev", "path": "/etc"})
             }),
+            ("the root itself, by another name", |d| {
+                d["workspace"] = json!({"root": "~/Dev", "path": "."})
+            }),
+            ("a . component", |d| {
+                d["workspace"] = json!({"root": "~/Dev", "path": "atem/."})
+            }),
+            ("a hidden directory", |d| {
+                d["workspace"] = json!({"root": "~", "path": ".ssh"})
+            }),
+            ("a control character", |d| {
+                d["workspace"] = json!({"root": "~/Dev", "path": "a\u{1b}[2J"})
+            }),
+            (
+                "a name with a path",
+                |d| d["workspace"] = json!({"create": {"root": "~/Dev", "path": "a", "name": "a"}}),
+            ),
             ("a ref without a repo", |d| {
                 d["workspace"] = json!({"create": {"ref": {"branch": "main"}}})
             }),
@@ -3626,6 +3700,17 @@ mod tests {
             ("an empty root", workspace_browse("~/Dev", ""), |d| {
                 d["root"] = json!("")
             }),
+            (
+                "the root by another name",
+                workspace_browse("~/Dev", ""),
+                |d| d["path"] = json!("."),
+            ),
+            ("a hidden directory", workspace_browse("~/Dev", ""), |d| {
+                d["path"] = json!("projects/.git")
+            }),
+            ("a control character", workspace_browse("~/Dev", ""), |d| {
+                d["path"] = json!("a\nb")
+            }),
             ("discard false", workspace_delete(WS_B, None), |d| {
                 d["discard"] = json!(false)
             }),
@@ -3663,6 +3748,7 @@ mod tests {
             roots: roots.clone(),
             repos: repos.clone(),
             workspaces: listed,
+            more: false,
         };
         let all = workspace_list(None, None);
         let wire = serde_json::to_value(body(vec![a.clone(), b.clone()])).unwrap();
@@ -3706,6 +3792,33 @@ mod tests {
         // Out of order or twice: no result.
         assert!(answer(&all, body(vec![b.clone(), a.clone()])).is_err());
         assert!(answer(&all, body(vec![a.clone(), a.clone()])).is_err());
+        // `more` (required, never `null`) only with a full list.
+        assert_eq!(wire["more"], false);
+        let short_with_more = ResultBody::Workspaces {
+            roots: roots.clone(),
+            repos: repos.clone(),
+            workspaces: vec![a.clone()],
+            more: true,
+        };
+        assert!(answer(&all, short_with_more).is_err());
+        for edit in [
+            (|r: &mut Value| {
+                r.as_object_mut().unwrap().remove("more");
+            }) as fn(&mut Value),
+            |r| r["more"] = Value::Null,
+            |r| r["more"] = json!("false"),
+        ] {
+            let mut wire = result(
+                &super::super::new_id(),
+                all.id(),
+                all.host(),
+                &super::super::new_id(),
+                "channel",
+                body(vec![a.clone()]),
+            );
+            edit(&mut wire["data"]["result"]);
+            assert!(Response::from_data(&wire["data"]).is_err());
+        }
 
         let browse = workspace_browse("~/Dev", "projects");
         let entries = vec![browse_entry("Notes"), browse_entry("atem")];
@@ -3713,14 +3826,32 @@ mod tests {
             root: root.into(),
             path: path.into(),
             entries: entries.clone(),
+            more: false,
         };
         let wire = serde_json::to_value(listing("~/Dev", "projects")).unwrap();
         assert_eq!(
             wire,
             json!({"kind": "browse", "root": "~/Dev", "path": "projects", "entries": [
                 {"name": "Notes", "git": false, "in_use": false},
-                {"name": "atem", "git": false, "in_use": false}]})
+                {"name": "atem", "git": false, "in_use": false}], "more": false})
         );
+        assert!(
+            answer(
+                &browse,
+                ResultBody::Browse {
+                    root: "~/Dev".into(),
+                    path: "projects".into(),
+                    entries: entries.clone(),
+                    more: true,
+                }
+            )
+            .is_err(),
+            "more without a full list"
+        );
+        // The browse result echoes a request's path: no hidden or `.`
+        // component.
+        assert!(answer(&browse, listing("~/Dev", "projects/.git")).is_err());
+        assert!(answer(&browse, listing("~/Dev", ".")).is_err());
         assert!(
             answer(&browse, listing("~/Dev", "projects"))
                 .unwrap()
@@ -3815,12 +3946,14 @@ mod tests {
             roots.clone(),
             vec![repo("h/z"), repo("h/a")],
             vec![b, info(WS_A, "~/Dev", REPO)],
+            false,
         )
         .unwrap();
         let ResultBody::Workspaces {
             roots: kept,
             repos,
             workspaces,
+            more,
         } = &built
         else {
             panic!("workspaces")
@@ -3829,8 +3962,28 @@ mod tests {
         assert_eq!(repos[0].repo, "h/a");
         assert_eq!(workspaces[0].id, WS_A);
         assert_eq!(workspaces[1].sessions, [SES_A, SES_B]);
+        assert!(!more);
         let all = workspace_list(None, None);
         assert!(answer(&all, built).unwrap().answers(&all));
+        let full = |n: usize| -> Vec<WorkspaceInfo> {
+            (0..n)
+                .map(|i| {
+                    let id = format!(
+                        "ws-aaaaaaaaaa{}{}",
+                        (b'a' + (i / 26) as u8) as char,
+                        (b'a' + (i % 26) as u8) as char
+                    );
+                    info(&id, "~/Dev", REPO)
+                })
+                .collect()
+        };
+        let cut = workspaces_result(vec![], vec![], full(workspace::MAX_LIST), true).unwrap();
+        assert!(answer(&all, cut).unwrap().answers(&all));
+        assert_eq!(
+            workspaces_result(vec![], vec![], full(workspace::MAX_LIST - 1), true),
+            Err("invalid host work result"),
+            "more without a full list"
+        );
         for (roots, repos, listed) in [
             (
                 vec!["~/Dev".to_string(), "~/Dev".to_string()],
@@ -3867,7 +4020,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                workspaces_result(roots, repos, listed),
+                workspaces_result(roots, repos, listed, false),
                 Err("invalid host work result")
             );
         }
@@ -3875,6 +4028,7 @@ mod tests {
             "~/Dev".into(),
             String::new(),
             vec![browse_entry("b"), browse_entry("B"), browse_entry("a")],
+            false,
         )
         .unwrap();
         let ResultBody::Browse { entries, .. } = &built else {
@@ -3886,10 +4040,28 @@ mod tests {
         );
         let browse = workspace_browse("~/Dev", "");
         assert!(answer(&browse, built).unwrap().answers(&browse));
+        let names = |n: usize| -> Vec<BrowseEntry> {
+            (0..n).map(|i| browse_entry(&format!("d{i:03}"))).collect()
+        };
+        let cut = browse_result(
+            "~/Dev".into(),
+            String::new(),
+            names(workspace::MAX_BROWSE),
+            true,
+        )
+        .unwrap();
+        assert!(answer(&browse, cut).unwrap().answers(&browse));
+        assert_eq!(
+            browse_result("~/Dev".into(), String::new(), names(3), true),
+            Err("invalid host work result"),
+            "more without a full list"
+        );
         for (root, path, entries) in [
             ("~/Dev", "", vec![browse_entry("a"), browse_entry("a")]),
             ("~/Dev", "", vec![browse_entry(".git")]),
+            ("~/Dev", "", vec![browse_entry("a\x1bb")]),
             ("~/Dev", "../x", vec![]),
+            ("~/Dev", ".hidden", vec![]),
             ("", "", vec![]),
             (
                 "~/Dev",
@@ -3900,7 +4072,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                browse_result(root.into(), path.into(), entries),
+                browse_result(root.into(), path.into(), entries, false),
                 Err("invalid host work result")
             );
         }

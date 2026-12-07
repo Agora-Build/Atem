@@ -976,6 +976,7 @@ impl HostConn {
                                             && project.as_ref().is_none_or(|p| &w.project == p)
                                     })
                                     .collect(),
+                                false,
                             )
                             .unwrap()
                         }
@@ -1003,7 +1004,8 @@ impl HostConn {
                             } else {
                                 vec![]
                             };
-                            host_work::browse_result(root.clone(), path.clone(), entries).unwrap()
+                            host_work::browse_result(root.clone(), path.clone(), entries, false)
+                                .unwrap()
                         }
                         Request::WorkspaceDelete {
                             request_id,

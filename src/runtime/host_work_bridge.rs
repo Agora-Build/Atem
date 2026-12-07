@@ -3290,6 +3290,8 @@ mod local_tests {
         sessions: BTreeMap<SessionId, BrokerSession>,
         sid: SessionId,
         fake: PathBuf,
+        /// The rig's root: its profiles' `cwd` is `<root>/project`.
+        root: PathBuf,
     }
 
     impl LocalRig {
@@ -3299,7 +3301,7 @@ mod local_tests {
         fn workspace(&self) -> atem_client::session::workspace::WorkspaceSpec {
             atem_client::session::workspace::WorkspaceSpec::Path(
                 atem_client::session::workspace::RootPath {
-                    root: self.fake.parent().unwrap().to_str().unwrap().into(),
+                    root: self.root.to_str().unwrap().into(),
                     path: "project".into(),
                 },
             )
@@ -3392,6 +3394,7 @@ principals = ["local"]
                 sessions,
                 sid,
                 fake,
+                root: root.to_path_buf(),
             };
             // The first agent on a cold machine (CI's x86_64 macOS job under
             // Rosetta) can take minutes to start; this only bounds a failure.
