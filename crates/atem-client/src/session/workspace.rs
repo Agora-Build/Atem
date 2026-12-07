@@ -58,8 +58,9 @@ pub const MAX_REASON_BYTES: usize = 1024;
 /// An existing directory under one of the host's roots: `root` exactly as
 /// configured, `path` relative to it ([`request_path_ok`] in a request).
 /// `""` names the root itself, which a request takes only in
-/// `workspace_browse`; a recorded workspace (`WorkspaceInfo.path`) may be
-/// the root itself too.
+/// `workspace_browse`: a root is never a workspace (**Atem's reading**), so
+/// neither a launch nor a recorded workspace (`WorkspaceInfo.path`) names
+/// it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RootPath {
@@ -361,7 +362,7 @@ pub enum WorkspaceState {
 pub struct WorkspaceInfo {
     pub id: String,
     pub root: String,
-    /// Relative to `root`; `""` for the root itself.
+    /// Relative to `root`, never `""`: a root is never a workspace.
     pub path: String,
     pub kind: WorkspaceKind,
     pub project: String,
@@ -407,14 +408,15 @@ pub fn reason_ok(reason: &str) -> bool {
 }
 
 impl WorkspaceInfo {
-    /// Each field of its form: a ref only on a created workspace and a
-    /// branch only with a ref (**Atem's reading**), at most
-    /// [`MAX_SESSIONS`] sessions sorted by id and each once, a safe
-    /// `last_used`, and a reason whenever it `failed`.
+    /// Each field of its form: a path under its root, never the root
+    /// itself, a ref only on a created workspace and a branch only with a
+    /// ref (**Atem's reading**), at most [`MAX_SESSIONS`] sessions sorted
+    /// by id and each once, a safe `last_used`, and a reason whenever it
+    /// `failed`.
     pub fn valid(&self) -> bool {
         is_workspace_id(&self.id)
             && root_ok(&self.root)
-            && rel_path_ok(&self.path, true)
+            && rel_path_ok(&self.path, false)
             && is_project_key(&self.project)
             && self
                 .git_ref
@@ -1008,10 +1010,18 @@ mod tests {
             branch: None,
             sessions: vec![],
             reason: None,
-            path: String::new(),
+            path: "notes".into(),
             ..info()
         };
         assert!(existing.valid());
+        // A root is never a workspace: none is listed at its root itself.
+        assert!(
+            !WorkspaceInfo {
+                path: String::new(),
+                ..existing.clone()
+            }
+            .valid()
+        );
         // A hidden directory the owner's agent ran in is still listed.
         assert!(
             WorkspaceInfo {

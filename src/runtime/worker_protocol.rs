@@ -77,7 +77,12 @@ pub struct WorkerSpec {
     /// workspace, nothing compared).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir_id: Option<super::workspaces::DirId>,
-    /// The repo's own agent configuration stays out (§5).
+    /// The repo's own agent configuration stays out (§5): decided at the
+    /// launch and checked again at its spawn boundary
+    /// (`ResolvedWorkspace::still`), but not applied to the agent yet: no
+    /// Claude Code or Codex flag follows from it (`agent_command`). The
+    /// flags come with created workspaces (Stage 2,
+    /// designs/agent-workspaces.md §8): Stage 1 clones nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_repo_config: bool,
 }

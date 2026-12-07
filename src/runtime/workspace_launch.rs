@@ -94,8 +94,12 @@ impl GitWork {
 
     /// `at`'s, read now (Git, each call within `per_call` and none past
     /// `deadline`, and with `slots` only in one of them, waited for until
-    /// `deadline`; `core.fsmonitor` off, so no command a repository's own
-    /// configuration names runs). Only a directory with no `.git` from it
+    /// `deadline`). `core.fsmonitor=false` stops the fsmonitor hook only:
+    /// the repository's own local configuration (`.git/config`, which a
+    /// clone never takes from its remote) still applies, so `git status`
+    /// may run the clean and process filters it names, and with
+    /// `--ignore-submodules=none` it reads each submodule too. Only a
+    /// directory with no `.git` from it
     /// up to its root is outside Git (none; roots bound the search: one
     /// above the root isn't looked at, and no Git runs). Inside Git,
     /// whatever Git can't tell (a failure, a timeout, the deadline, no

@@ -1523,3 +1523,439 @@ fn ws_a_pinned_list_keeps_its_keys_past_the_bound() {
     assert!(!held(&projects, &names[0]));
     assert!(held(&projects, &"local:after".to_string()));
 }
+
+/// `a` sends `req` over its channel (`att-ws`), as the bridge answers it.
+fn ws_ask(
+    rig: &mut LocalRig,
+    a: &Authority,
+    req: &hw::Request,
+) -> Result<ResultBody, HostWorkError> {
+    rig.bridge.work_request_as(
+        "att-ws",
+        req,
+        Sender::Remote(Box::new(a.clone())),
+        &mut Cx {
+            client: &rig.app.astation_client,
+            sessions: &mut rig.sessions,
+        },
+    )
+}
+
+/// The rig's host as a target of session `sid`.
+fn ws_target(rig: &LocalRig, sid: &SessionId) -> wire::Target {
+    let host = rig.bridge.work_host();
+    wire::Target {
+        account_id: host.account_id,
+        atem_device_id: host.atem_device_id,
+        host_trust_gen: host.host_trust_gen,
+        session_id: sid.to_string(),
+        process_gen: rig.sessions[sid].process_gen.clone(),
+    }
+}
+
+/// A `work_enqueue` of a task for `sid` through route `route`.
+fn ws_enqueue(rig: &LocalRig, route: &str, sid: &SessionId, prompt: &str) -> hw::Request {
+    hw::Request::Enqueue {
+        v: 1,
+        id: uuid::Uuid::new_v4().to_string(),
+        host: rig.bridge.work_host(),
+        route_id: route.into(),
+        route_revision: 1,
+        task: hw::WorkTask {
+            task_id: uuid::Uuid::new_v4().to_string(),
+            workflow_id: uuid::Uuid::new_v4().to_string(),
+            target: ws_target(rig, sid),
+            expires_at: host_now().wall_ms + 60_000,
+            prompt: prompt.into(),
+            context: vec![],
+            attachments: vec![],
+        },
+    }
+}
+
+/// `sender`'s `message_publish` to `destinations` on the rig's host.
+fn ws_publish(
+    rig: &LocalRig,
+    sender: &str,
+    destinations: Vec<atem_client::session::messages::Destination>,
+) -> hw::Request {
+    use atem_client::session::messages::{Message, Recipient};
+    let host = rig.bridge.work_host();
+    hw::Request::Publish {
+        v: 1,
+        id: uuid::Uuid::new_v4().to_string(),
+        host: host.clone(),
+        message: Message {
+            message_id: uuid::Uuid::new_v4().to_string(),
+            workflow_id: uuid::Uuid::new_v4().to_string(),
+            sender: sender.into(),
+            kind: Default::default(),
+            reply_to: None,
+            from_session: None,
+            created_at: host_now().wall_ms,
+            expires_at: host_now().wall_ms + 60_000,
+            recipients: destinations
+                .into_iter()
+                .map(|destination| Recipient {
+                    recipient_id: uuid::Uuid::new_v4().to_string(),
+                    host: host.clone(),
+                    destination,
+                })
+                .collect(),
+            text: "WS_MESSAGE".into(),
+            context: vec![],
+            mark: None,
+        },
+    }
+}
+
+/// The `message_query` of `publish`'s message.
+fn ws_message_query(rig: &LocalRig, publish: &hw::Request) -> hw::Request {
+    let hw::Request::Publish { message, .. } = publish else {
+        unreachable!()
+    };
+    hw::Request::MessageQuery {
+        v: 1,
+        id: uuid::Uuid::new_v4().to_string(),
+        host: rig.bridge.work_host(),
+        message_id: message.message_id.clone(),
+    }
+}
+
+/// Each recipient's delivery, by its state and code (`work`, `stored`,
+/// `refused:<code>`), in envelope order.
+fn ws_deliveries(body: &ResultBody) -> Vec<String> {
+    use atem_client::session::messages::Delivery;
+    let ResultBody::Message { message } = body else {
+        panic!("a message result: {body:?}");
+    };
+    message
+        .recipients
+        .iter()
+        .map(|r| match &r.delivery {
+            Delivery::Work { .. } => "work".to_string(),
+            Delivery::Stored {} => "stored".to_string(),
+            Delivery::Refused { code } => format!("refused:{code}"),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+/// Review I1: a service scoped to `projects` publishes by its sessions' own
+/// launch projects (a profile names none, and no profile's key is hashed):
+/// an agent recipient in a session of its projects is a queued task, one in
+/// another project's session is refused `forbidden`; a route's notice is
+/// stored only while `host_routes` would list that route to it (a live
+/// session of its projects, ruling R8's reading), else refused. Its
+/// `message_query` returns the stored receipt, also once the agent's
+/// session is gone (its task's project kept hashed: `busy` only until
+/// compared).
+#[test]
+fn ws_a_scoped_services_messages_follow_its_sessions_projects() {
+    use atem_client::session::messages::Destination;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(
+            &mut rig,
+            &["service:svc-proj"],
+            "[[routes]]\nid = \"rs\"\nrevision = 1\nprofile_id = \"p\"\n\
+             principals = [\"service:svc-proj\"]\n\
+             [[routes]]\nid = \"rb\"\nrevision = 1\nprofile_id = \"p\"\n\
+             principals = [\"service:svc-proj\"]\npaths = [\"proj-b\"]\n",
+        );
+        let service = ws_scoped_service(&mut rig, &["message", "notify", "prompt", "view"]);
+        let a = ws_session(&mut rig, &root.join("proj-a")).await;
+        let b = ws_session(&mut rig, &root.join("proj-b")).await;
+        rig.until(|r| {
+            r.sessions[&a].is_live()
+                && r.sessions[&b].is_live()
+                && r.bridge.projects.matches(a.as_str(), WS_PROJECT) == Some(true)
+                && r.bridge.projects.matches(b.as_str(), WS_PROJECT) == Some(false)
+        })
+        .await;
+        let agent = |rig: &LocalRig, route: &str, sid: &SessionId| Destination::Agent {
+            route_id: route.into(),
+            route_revision: 1,
+            target: ws_target(rig, sid),
+        };
+        let notice = |route: &str| Destination::Project {
+            route_id: route.into(),
+            route_revision: 1,
+        };
+        // Agents: in a session of its projects, and in another's.
+        let tasks = ws_publish(
+            &rig,
+            "service:svc-proj",
+            vec![agent(&rig, "rs", &a), agent(&rig, "rs", &b)],
+        );
+        let published = ws_ask(&mut rig, &service, &tasks).unwrap();
+        assert_eq!(ws_deliveries(&published), ["work", "refused:forbidden"]);
+        // Route notices: `rs` has a live session of its projects, `rb`
+        // (under `proj-b`) none.
+        let notices = ws_publish(&rig, "service:svc-proj", vec![notice("rs"), notice("rb")]);
+        let stored = ws_ask(&mut rig, &service, &notices).unwrap();
+        assert_eq!(ws_deliveries(&stored), ["stored", "refused:forbidden"]);
+        // The query returns the stored receipt.
+        let query = ws_message_query(&rig, &tasks);
+        assert_eq!(ws_ask(&mut rig, &service, &query).unwrap(), published);
+        let query_notices = ws_message_query(&rig, &notices);
+        assert_eq!(ws_ask(&mut rig, &service, &query_notices).unwrap(), stored);
+
+        // `a`'s session stops: `rs` has no live session of its projects
+        // now, so a new notice to it is refused.
+        let session = rig.sessions.remove(&a).unwrap();
+        let _ = session.stop();
+        rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+        assert_eq!(rig.bridge.projects.matches(a.as_str(), WS_PROJECT), None);
+        let late = ws_publish(&rig, "service:svc-proj", vec![notice("rs")]);
+        let refused = ws_ask(&mut rig, &service, &late).unwrap();
+        assert_eq!(ws_deliveries(&refused), ["refused:forbidden"]);
+        // Its first message is still its to read: by its task's project,
+        // `busy` until that is compared.
+        let query = ws_message_query(&rig, &tasks);
+        assert_eq!(
+            ws_ask(&mut rig, &service, &query).unwrap_err(),
+            "busy".into()
+        );
+        let key = crate::runtime::project_scope::task_project_key("local:proj-a");
+        rig.until(|r| r.bridge.projects.matches(&key, WS_PROJECT) == Some(true))
+            .await;
+        let query = ws_message_query(&rig, &tasks);
+        assert_eq!(ws_ask(&mut rig, &service, &query).unwrap(), published);
+    });
+}
+
+/// The ruling on review I2: a session whose workspace's project couldn't be
+/// read (a native's launch there, ruling R10) is in no `projects` scope,
+/// and otherwise matches routes as any other session does. A native lists
+/// it with `host_routes` and reaches it with `work_enqueue` (its task's
+/// project `""`), and local collaboration reaches it; a service scoped to
+/// `projects` never sees or reaches it. A delegated task of project `""`
+/// is that session's only when it was admitted under no `projects` scope.
+#[test]
+fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
+    use crate::runtime::delegated::{Admission, DelegatedSender};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(
+            &mut rig,
+            &["service:svc-proj"],
+            "[[routes]]\nid = \"rp\"\nrevision = 1\nprofile_id = \"p\"\n\
+             principals = [\"member:dev-phone\", \"service:svc-proj\"]\n",
+        );
+        std::fs::create_dir_all(root.join("broken")).unwrap();
+        std::fs::write(root.join("broken/.git"), "gitdir: /nowhere/at/all\n").unwrap();
+        let service = ws_scoped_service(&mut rig, &["notify", "prompt", "view"]);
+        let phone = ws_phone();
+        // Launched as the runtime's own attachment (a remote sender's is
+        // fenced here: no channel).
+        let (_, out) = ws_launch_as(&mut rig, None, ws_at(root, "broken"));
+        assert!(matches!(out, Ok(ResultBody::Launch { .. })), "{out:?}");
+        let launch = rig.bridge.take_remote_launches().remove(0);
+        assert_eq!(launch.workspace.project, None);
+        let sid = ws_spawn(&mut rig, &launch).await.unwrap();
+        rig.until(|r| r.sessions[&sid].is_live()).await;
+        assert_eq!(rig.bridge.projects.project_of(sid.as_str()), Some(None));
+
+        // `host_routes`: the native sees it on `rp`; the scoped service
+        // doesn't (and so isn't shown `rp` at all: ruling R8).
+        let routes_of = |rig: &mut LocalRig, a: &Authority| -> Vec<(String, Vec<String>)> {
+            let req = hw::Request::HostRoutes {
+                v: 1,
+                id: uuid::Uuid::new_v4().to_string(),
+                host: rig.bridge.work_host(),
+                session_id: None,
+                process_gen: None,
+                include_workspace: None,
+            };
+            match ws_ask(rig, a, &req).unwrap() {
+                ResultBody::Routes { routes } => routes
+                    .into_iter()
+                    .map(|r| (r.id, r.sessions.into_iter().map(|s| s.session_id).collect()))
+                    .collect(),
+                other => panic!("a routes result: {other:?}"),
+            }
+        };
+        assert!(
+            routes_of(&mut rig, &phone)
+                .iter()
+                .any(|(id, sessions)| id == "rp" && sessions.contains(&sid.to_string())),
+            "the native lists it"
+        );
+        assert!(
+            routes_of(&mut rig, &service)
+                .iter()
+                .all(|(_, sessions)| !sessions.contains(&sid.to_string())),
+            "the scoped service never sees it"
+        );
+        // `work_enqueue`: the native's task is queued, with no project; the
+        // scoped service's is refused.
+        let enqueue = ws_enqueue(&rig, "rp", &sid, "WS_NO_PROJECT");
+        assert!(
+            matches!(
+                ws_ask(&mut rig, &phone, &enqueue),
+                Ok(ResultBody::Work { .. })
+            ),
+            "the native reaches it"
+        );
+        let hw::Request::Enqueue { task, .. } = &enqueue else {
+            unreachable!()
+        };
+        let mut record = rig
+            .bridge
+            .work
+            .store
+            .as_ref()
+            .unwrap()
+            .work(&task.task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.project, "");
+        let theirs = ws_enqueue(&rig, "rp", &sid, "WS_NO_PROJECT_SCOPED");
+        assert_eq!(
+            ws_ask(&mut rig, &service, &theirs).unwrap_err(),
+            "forbidden".into()
+        );
+        // Local collaboration's candidates (route `r`, `local`'s).
+        assert!(
+            rig.bridge
+                .collab_candidates(&rig.sessions)
+                .iter()
+                .any(|c| c.route_id == "r" && c.session_id == sid.as_str()),
+            "local collaboration reaches it"
+        );
+        // The delegated start check: a task of project `""` is the
+        // session's only when admitted under no `projects` scope.
+        let blocker = |rig: &mut LocalRig, record: &WorkRecord| {
+            rig.bridge.delegated_session_blocker(
+                record,
+                &Cx {
+                    client: &rig.app.astation_client,
+                    sessions: &mut rig.sessions,
+                },
+            )
+        };
+        let unavailable = Some("target session unavailable");
+        assert_ne!(blocker(&mut rig, &record), unavailable);
+        let admission = |scope: serde_json::Value| Admission {
+            principal: "member:dev-phone".into(),
+            principal_key: String::new(),
+            sender: DelegatedSender::Native {
+                device_id: "dev-phone".into(),
+            },
+            feed: None,
+            route_id: "rp".into(),
+            route_revision: 1,
+            ops_at_admission: vec![],
+            scope_at_admission: scope,
+            grant_expires_at: None,
+            device_list_seq: 1,
+            projects_matched: vec![],
+            host: None,
+        };
+        record.delegated = Some(admission(serde_json::Value::Null));
+        assert_ne!(blocker(&mut rig, &record), unavailable);
+        record.delegated = Some(admission(
+            serde_json::json!({"ops": ["notify", "prompt"], "projects": [WS_PROJECT]}),
+        ));
+        assert_eq!(blocker(&mut rig, &record), unavailable);
+    });
+}
+
+/// Review M5: a root itself is never a workspace. A local launch in a root
+/// runs as one outside every root does: no workspace (nothing recorded),
+/// and no route reaches it; `--path <root>` is refused for a launch on
+/// message, saying so.
+#[test]
+fn ws_a_root_itself_is_never_a_workspace() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let root = &rig.root.clone();
+        ws_configure(
+            &mut rig,
+            &[],
+            "[[routes]]\nid = \"q\"\nrevision = 1\nprofile_id = \"p\"\n\
+             principals = [\"local\"]\nlaunch = \"on_message\"\n",
+        );
+        let state = root.join("runtime");
+        assert!(crate::runtime::workspace_launch::local_workspace(root, &state, root).is_none());
+        let launch = crate::runtime::workspace_launch::local_launch(root, &state, root);
+        assert_eq!(launch.workspace, None);
+        // A session there: no workspace, no route.
+        let sid = ws_session(&mut rig, root).await;
+        rig.until(|r| r.sessions[&sid].is_live()).await;
+        assert_eq!(rig.sessions[&sid].workspace_id, None);
+        let config = rig.bridge.work.config.clone();
+        let p = config.profile("p").unwrap();
+        for route in ["r", "q"] {
+            assert!(
+                !rig.bridge
+                    .session_matches(&rig.sessions[&sid], config.route(route).unwrap(), p),
+                "{route}"
+            );
+        }
+        let rows = rig.bridge.workspace_db().unwrap().store().list().unwrap();
+        assert!(
+            rows.iter().all(|row| !row.path.is_empty()),
+            "nothing recorded at the root"
+        );
+        // `--path <root>`: refused, saying why.
+        let route = config.route("q").unwrap().clone();
+        let error = rig
+            .bridge
+            .local_launch_workspace(Some(&SendWorkspace::Path(root.to_path_buf())), &route)
+            .unwrap_err();
+        assert!(
+            matches!(error, workspace_bridge::LaunchWorkspaceError::Refused(_)),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("is a workspace root itself, which is no workspace"),
+            "{error}"
+        );
+    });
+}
+
+/// Review M7: a live session in a workspace whose spot isn't noted yet (the
+/// records weren't open at its adoption, or the roots changed and the next
+/// pass notes the spots again) has a route that can't be checked: its
+/// origin waits (`origin_unchecked`), never read as gone (which ends a
+/// return grant); once the spot is noted, the origin is live again.
+#[test]
+fn ws_an_origin_whose_spot_isnt_noted_waits() {
+    use crate::runtime::collab::results::{Origin, OriginRoute};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let sid = ws_session(&mut rig, &root.join("proj-a")).await;
+        rig.until(|r| {
+            r.sessions[&sid].is_live() && r.bridge.projects.project_of(sid.as_str()).is_some()
+        })
+        .await;
+        let origin = Origin {
+            target: ws_target(&rig, &sid),
+            control_gen: rig.bridge.host.control_gen("local"),
+            route: Some(OriginRoute {
+                id: "r".into(),
+                revision: 1,
+                profile_id: "p".into(),
+                profile_revision: 1,
+                project: "local:proj-a".into(),
+                results: false,
+            }),
+        };
+        assert!(rig.bridge.collab_origin_live(&origin, &rig.sessions));
+        assert!(!rig.bridge.origin_unchecked(&origin, &rig.sessions));
+        rig.bridge.work.spots.clear();
+        assert!(!rig.bridge.collab_origin_live(&origin, &rig.sessions));
+        assert!(
+            rig.bridge.origin_unchecked(&origin, &rig.sessions),
+            "its route can't be told yet: it waits"
+        );
+        rig.bridge.note_workspaces(&rig.sessions);
+        assert!(!rig.bridge.origin_unchecked(&origin, &rig.sessions));
+        assert!(rig.bridge.collab_origin_live(&origin, &rig.sessions));
+    });
+}

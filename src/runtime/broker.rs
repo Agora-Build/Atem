@@ -313,6 +313,19 @@ impl BrokerSession {
         session
     }
 
+    /// What `runtime.log` says once of a live worker adopted at start that
+    /// runs in no workspace (one a build before workspaces started, or a
+    /// local launch outside every root): no route reaches it
+    /// (designs/agent-workspaces.md §5, §6) until it is launched again in
+    /// one.
+    pub fn unplaced_adoption_line(sid: &str) -> String {
+        format!(
+            "atem runtime: adopted worker {sid} runs in no workspace (started by a build before \
+             workspaces, or outside every workspace root): no route reaches it until it is \
+             launched again in a workspace"
+        )
+    }
+
     /// A session found at start: an adopted worker, or a record without one.
     /// `None` for an adoption whose session id isn't valid.
     pub fn from_adoption(adoption: Adoption) -> Option<Self> {

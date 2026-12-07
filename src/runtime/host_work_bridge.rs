@@ -186,7 +186,8 @@ struct SessionInput {
     /// Its workspace and where that is (`session_in_route`).
     workspace: Option<SessionWorkspace>,
     provider: String,
-    project: Option<String>,
+    /// Its launch project as recorded (`Some(None)`: none), once known.
+    project: Option<Option<String>>,
     project_unread: bool,
 }
 
@@ -1086,16 +1087,23 @@ impl HostBridge {
 
     /// Whether `authority` may see `profile` (with `launch`, launch it):
     /// the profile's principals and `launch` op, and a scope covering this
-    /// host (a `sessions` scope covers no profile). A profile names no
-    /// project: a `projects` scope bounds the workspaces a launch may use
-    /// (`resolve_workspace`), not the profiles.
+    /// host (a `sessions` scope covers no profile, nor an empty `projects`
+    /// one). A profile names no project: a `projects` scope bounds the
+    /// workspaces a launch may use (`resolve_workspace`), not the profiles.
     fn profile_allowed(&self, profile: &Profile, authority: &Sender, launch: bool) -> bool {
+        let host = &self.host.context().atem_device_id;
         (!launch || authority.remote().is_none_or(|a| profile.permits(a)))
-            && authority.in_scope(
-                &self.host.context().atem_device_id,
-                &profile.scope_key(),
-                &|_| Some(true),
-            )
+            && authority
+                .remote()
+                .and_then(|a| a.scope.as_ref())
+                .is_none_or(|scope| {
+                    scope.sessions.is_none()
+                        && scope.projects.as_ref().is_none_or(|p| !p.is_empty())
+                        && scope
+                            .hosts
+                            .as_ref()
+                            .is_none_or(|hosts| hosts.contains(host))
+                })
     }
 
     fn work_allowed(
@@ -1175,11 +1183,12 @@ impl HostBridge {
             && profile.id == record.profile_id
             && profile.revision == record.profile_revision
             // The task's project is its session's workspace's, fixed at
-            // launch (unknown once the session is gone: nothing to compare).
+            // launch (`""` for one recorded with none; unknown once the
+            // session is gone: nothing to compare).
             && self
                 .projects
-                .key_of(session)
-                .is_none_or(|project| project == record.project)
+                .project_of(session)
+                .is_none_or(|project| project.unwrap_or_default() == record.project)
             && self.host.control_gen(&a.name()) == record.control_gen
             && self.work_host().contains(&record.task.target)
             && self.route_target_scope(
@@ -1195,8 +1204,12 @@ impl HostBridge {
     /// (designs/agent-workspaces.md §6): the profile's provider, in a
     /// workspace the route covers (under a configured root and, with its
     /// `paths`, under one of them; `session_in_route`), its launch project
-    /// known (host-work-v1 §4, "Enqueue"). The matching shared by
-    /// `work_enqueue` and its later checks, `host_routes`, local
+    /// known from its record (host-work-v1 §4, "Enqueue"): a key, or none
+    /// when its workspace's project couldn't be read (ruling R10). A
+    /// session with none matches as any other (Atem's reading, for
+    /// Astation): it is in no `projects` scope, so a scoped caller's own
+    /// scope check never takes it (`route_target_scope`). The matching
+    /// shared by `work_enqueue` and its later checks, `host_routes`, local
     /// collaboration's candidates, directory and origins, and host senders'
     /// admission (`host_target_ok`). The delegated start check keeps its
     /// own (`delegated_session_blocker`: the task's recorded project, a
@@ -1208,8 +1221,24 @@ impl HostBridge {
         profile: &Profile,
     ) -> bool {
         session.provider == profile.provider
-            && self.projects.key_of(session.id.as_str()).is_some()
+            && self.projects.project_of(session.id.as_str()).is_some()
             && self.session_in_route(session, route)
+    }
+
+    /// The launch project a task to `sid` is recorded with: its session's
+    /// (`""` when it has none, ruling R10, or isn't known: such a session
+    /// matches no route yet).
+    fn session_task_project(&self, sid: &str) -> String {
+        self.projects.key_of(sid).unwrap_or_default().to_string()
+    }
+
+    /// Whether `project`, a task's recorded launch project, is still its
+    /// session's `sid`: the same key, or `""` for a session recorded with
+    /// none; false while the session's project isn't known.
+    fn session_project_is(&self, sid: &str, project: &str) -> bool {
+        self.projects
+            .project_of(sid)
+            .is_some_and(|key| key.unwrap_or_default() == project)
     }
 
     /// Whether `a`'s scope covers `session_id` on `host_id` as the target
@@ -1238,12 +1267,15 @@ impl HostBridge {
         project: &str,
         pending: bool,
     ) -> bool {
-        let task = crate::runtime::project_scope::task_project_key(project);
+        // `""`, a project that couldn't be read, is never hashed: in no
+        // `projects` scope.
+        let task =
+            (!project.is_empty()).then(|| crate::runtime::project_scope::task_project_key(project));
         a.in_scope(host_id, session_id, &|e| {
             let matched = self
                 .projects
                 .matches(session_id, e)
-                .or_else(|| self.projects.matches(&task, e));
+                .or_else(|| self.projects.matches(task.as_deref()?, e));
             if pending {
                 matched.or(Some(true))
             } else {
@@ -1313,16 +1345,13 @@ impl HostBridge {
             .filter(|route| route_admits(route, a))
             .filter_map(|route| {
                 let profile = self.work.config.profile(&route.profile_id)?;
-                let matched: Vec<&BrokerSession> = targets
-                    .iter()
-                    .copied()
-                    .filter(|s| {
-                        self.session_matches(s, route, profile)
-                            && self.projects.key_of(s.id.as_str()).is_some_and(|project| {
-                                self.route_target_in_scope(a, &host_id, s.id.as_str(), project)
-                            })
-                    })
-                    .collect();
+                let matched = self.route_listed_sessions(
+                    a,
+                    &host_id,
+                    route,
+                    profile,
+                    targets.iter().copied(),
+                );
                 // Atem's reading (ruling R8): a caller scoped to `projects`
                 // sees a route only with a live session of its projects
                 // (a profile names no project to show it by).
@@ -1398,6 +1427,34 @@ impl HostBridge {
             self.routes_unlisted(&listed);
             "busy".into()
         })
+    }
+
+    /// The sessions among `candidates` that `host_routes` lists under
+    /// `route` (of `profile`) to `a`: none when the route's consent doesn't
+    /// admit `a` (`route_admits`); else each live one `a` may target
+    /// (`authority_session`) that the route matches (`session_matches`)
+    /// and whose project `a`'s scope covers (`route_target_in_scope`).
+    fn route_listed_sessions<'s>(
+        &self,
+        a: &Sender,
+        host_id: &str,
+        route: &crate::runtime::host_work::Route,
+        profile: &Profile,
+        candidates: impl IntoIterator<Item = &'s BrokerSession>,
+    ) -> Vec<&'s BrokerSession> {
+        if !route_admits(route, a) {
+            return Vec::new();
+        }
+        candidates
+            .into_iter()
+            .filter(|s| {
+                let sid = s.id.as_str();
+                s.is_live()
+                    && authority_session(a, host_id, sid, &self.projects)
+                    && self.session_matches(s, route, profile)
+                    && self.route_target_in_scope(a, host_id, sid, &self.session_task_project(sid))
+            })
+            .collect()
     }
 
     /// A `routes` result a reader would refuse (`host_routes` answered
@@ -1791,7 +1848,10 @@ impl HostBridge {
                             id,
                         }),
                         provider: s.provider.clone(),
-                        project: self.projects.key_of(sid).map(str::to_string),
+                        project: self
+                            .projects
+                            .project_of(sid)
+                            .map(|key| key.map(str::to_string)),
                         project_unread: self.project_unread.contains_key(sid),
                     }
                 })
@@ -2251,12 +2311,9 @@ impl HostBridge {
                     profile_id: profile.id.clone(),
                     profile_revision: profile.revision,
                     // Its session's workspace's project, fixed at launch
-                    // (unknown: the session matches no route yet).
-                    project: self
-                        .projects
-                        .key_of(&task.target.session_id)
-                        .unwrap_or_default()
-                        .to_string(),
+                    // (`""`: none, or unknown and the session matches no
+                    // route yet).
+                    project: self.session_task_project(&task.target.session_id),
                     digest,
                     task: task.clone(),
                     status: WorkStatus {
@@ -2499,12 +2556,34 @@ impl HostBridge {
         }
     }
 
+    /// Whether `a` may reach `recipient` (host-work-v1 §5, "Publish"),
+    /// among `sessions`:
+    ///
+    /// - a host notice: an unscoped sender, or one scoped to hosts only that
+    ///   lists the recipient's host;
+    /// - a project notice: the route at that revision, and a sender with no
+    ///   `sessions` restriction whose `hosts` cover the recipient's host; one
+    ///   scoped to `projects` only when `host_routes` would list that route
+    ///   to it (ruling R8: a profile names no project, its workspaces do, so
+    ///   the route has a live session of its projects; Atem's reading, for
+    ///   Astation);
+    /// - an agent: the route at that revision, and the target session in
+    ///   scope by its own launch project (as `work_enqueue` compares it);
+    ///   for a recipient accepted earlier (`kept`: its task's recorded
+    ///   project, kept hashed), the task's project once the session is
+    ///   gone (`route_target_scope`, as `work_query` reads a scoped
+    ///   sender's task); with `pending`, a comparison not made yet taken as
+    ///   a match.
     fn message_scope(
         &self,
         recipient: &atem_client::session::messages::Recipient,
         a: &Sender,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+        kept: Option<&str>,
+        pending: bool,
     ) -> bool {
         use atem_client::session::messages::Destination;
+        let host_id = recipient.host.atem_device_id.as_str();
         match &recipient.destination {
             // A channel Message with a `select` recipient doesn't decode
             // (`Message::valid`, host-work-v1 §11.5: `select` is the `local`
@@ -2519,7 +2598,7 @@ impl HostBridge {
                         && scope
                             .hosts
                             .as_ref()
-                            .is_none_or(|hosts| hosts.contains(&recipient.host.atem_device_id))
+                            .is_none_or(|hosts| hosts.iter().any(|h| h == host_id))
                 }),
             Destination::Project {
                 route_id,
@@ -2530,30 +2609,40 @@ impl HostBridge {
                 route_revision,
                 ..
             } => {
-                let Some(route) = self.work.config.route(route_id) else {
+                let Some(route) = self
+                    .work
+                    .config
+                    .route(route_id)
+                    .filter(|route| route.revision == *route_revision)
+                else {
                     return false;
                 };
                 let Some(profile) = self.work.config.profile(&route.profile_id) else {
                     return false;
                 };
-                if route.revision != *route_revision {
-                    return false;
-                }
-                let sid = match &recipient.destination {
-                    Destination::Agent { target, .. } => target.session_id.as_str(),
-                    _ => {
-                        if a.remote()
-                            .and_then(|a| a.scope.as_ref())
-                            .is_some_and(|s| s.sessions.is_some())
-                        {
-                            return false;
+                match &recipient.destination {
+                    Destination::Agent { target, .. } => {
+                        let sid = target.session_id.as_str();
+                        match kept {
+                            Some(project) => {
+                                self.route_target_scope(a, host_id, sid, project, pending)
+                            }
+                            None => a.in_scope(host_id, sid, &|e| self.projects.matches(sid, e)),
                         }
-                        &profile.scope_key()
                     }
-                };
-                a.in_scope(&recipient.host.atem_device_id, sid, &|entry| {
-                    self.projects.matches(&profile.scope_key(), entry)
-                })
+                    _ if a
+                        .remote()
+                        .and_then(|a| a.scope.as_ref())
+                        .is_some_and(|s| s.sessions.is_some()) =>
+                    {
+                        false
+                    }
+                    _ if projects_scoped(a) => !self
+                        .route_listed_sessions(a, host_id, route, profile, sessions.values())
+                        .is_empty(),
+                    // The host alone (no `projects` to compare).
+                    _ => a.in_scope(host_id, "", &|_| None),
+                }
             }
         }
     }
@@ -2640,21 +2729,52 @@ impl HostBridge {
             }
             // A delegated sender's message is judged wholly by its tasks'
             // rule (above), its notices too: a route change hides nothing
-            // from its sender (design I.4.5). A v1 message: v1's scope rule.
+            // from its sender (design I.4.5). A v1 message: v1's scope rule,
+            // each accepted agent recipient by its task's recorded project
+            // too (its session may be gone), kept hashed for a sender
+            // scoped to `projects` and `busy` only until it is hashed (as
+            // `work_query` reads a scoped sender's task).
+            let mut accepted = Vec::new();
             for r in old
                 .message
                 .recipients
                 .iter()
                 .filter(|r| delegated.is_empty() && &r.host == req.host())
             {
-                let accepted = old.receipt.recipients.iter().any(|p| {
-                    p.recipient_id == r.recipient_id
-                        && !matches!(p.delivery, Delivery::Refused { .. })
-                });
-                if accepted && !self.message_scope(r, a) {
-                    return Err("forbidden".into());
+                let Some(delivery) = old
+                    .receipt
+                    .recipients
+                    .iter()
+                    .find(|p| p.recipient_id == r.recipient_id)
+                    .map(|p| &p.delivery)
+                    .filter(|d| !matches!(d, Delivery::Refused { .. }))
+                else {
+                    continue;
+                };
+                let kept = match delivery {
+                    Delivery::Work { .. } => store
+                        .work(&r.recipient_id)
+                        .map_err(|_| "busy")?
+                        .map(|task| task.project),
+                    _ => None,
+                };
+                accepted.push((r, kept));
+            }
+            let scoped = projects_scoped(a);
+            for project in accepted.iter().filter_map(|(_, kept)| kept.as_deref()) {
+                if scoped && !project.is_empty() {
+                    keep_project(&mut self.projects, &mut self.work.kept_projects, project);
                 }
             }
+            for (r, kept) in &accepted {
+                if !self.message_scope(r, a, cx.sessions, kept.as_deref(), false) {
+                    let waits = scoped
+                        && kept.is_some()
+                        && self.message_scope(r, a, cx.sessions, kept.as_deref(), true);
+                    return Err(if waits { "busy" } else { "forbidden" }.into());
+                }
+            }
+            let store = self.work.store.as_ref().ok_or("busy")?;
             return Ok(ResultBody::Message {
                 message: store.message_receipt(&old).map_err(|_| "busy")?,
             });
@@ -2670,7 +2790,7 @@ impl HostBridge {
         let mut tasks = Vec::new();
         let mut recipients = Vec::new();
         for r in message.recipients.iter().filter(|r| &r.host == req.host()) {
-            let delivery = if !self.message_scope(r, a) {
+            let delivery = if !self.message_scope(r, a, cx.sessions, None, false) {
                 Delivery::Refused {
                     code: "forbidden".into(),
                 }
@@ -2704,13 +2824,9 @@ impl HostBridge {
                     route_revision: *route_revision,
                     profile_id: profile.id.clone(),
                     profile_revision: profile.revision,
-                    // Its session's workspace's project (unknown: the
-                    // session matches no route yet).
-                    project: self
-                        .projects
-                        .key_of(&task.target.session_id)
-                        .unwrap_or_default()
-                        .to_string(),
+                    // Its session's workspace's project (`""`: none, or
+                    // unknown and the session matches no route yet).
+                    project: self.session_task_project(&task.target.session_id),
                     digest: hw::digest(
                         &serde_json::to_vec(&(&digest, &r.recipient_id))
                             .map_err(|_| "invalid_request")?,

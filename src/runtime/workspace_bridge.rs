@@ -51,6 +51,10 @@ pub(in crate::runtime) const READING_PROJECT: &str = "reading the workspace's pr
 pub(in crate::runtime) const PROJECT_UNREAD: &str = "the workspace's project couldn't be read";
 /// A workspace id no live record has (or whose directory is gone).
 const NO_SUCH_WORKSPACE: &str = "no such workspace";
+/// A root itself, which is never a workspace (Atem's reading; the wire's
+/// `{root, path}` never names it, and a record of one, left by an earlier
+/// build, isn't launched).
+const ROOT_ITSELF: &str = "a workspace root itself is no workspace";
 /// A recorded workspace that was deleted.
 const WORKSPACE_DELETED: &str = "the workspace was deleted";
 /// A created workspace whose preparation failed.
@@ -144,12 +148,12 @@ impl std::error::Error for LaunchWorkspaceError {}
 
 impl From<HostWorkError> for LaunchWorkspaceError {
     /// A remote caller's refusal, for the local sender: `forbidden` stands,
-    /// the read of the project waits, the rest may clear.
+    /// the rest may clear. (The read of the project, which waits, is told
+    /// apart where it is asked for: `local_launch_workspace`.)
     fn from(error: HostWorkError) -> Self {
         let detail = error.detail.unwrap_or(error.code);
         match error.code {
             "forbidden" => Self::Refused(format!("the launch's workspace: {detail}")),
-            _ if detail == READING_PROJECT || detail == PROJECT_UNREAD => Self::Reading,
             _ => Self::Unavailable(detail),
         }
     }
@@ -288,27 +292,34 @@ impl HostBridge {
     }
 
     /// The workspace `spec` names for a launch by `a`, resolved now
-    /// (designs/agent-workspaces.md §4, §5): the disk now, its project off
-    /// the pass (ruling R7: `busy`, "reading the workspace's project",
-    /// until read).
-    ///
-    /// - `{id}`: its record, `ready` (a deleted or failed one `forbidden`,
-    ///   one being prepared `busy`), its directory checked on disk again
-    ///   (`WorkspaceStore::validated`);
-    /// - `{root, path}`: an existing directory under that root
-    ///   ([`Roots::existing`]), recorded the first time (the created
-    ///   workspace enclosing it, if any);
-    /// - `{create}`: `busy` until created workspaces are built.
-    ///
-    /// A scoped caller's `projects` must hold its project
-    /// ([`HostBridge::workspace_in_scope`]), checked before anything is
-    /// recorded (a record of an existing directory is bookkeeping: it is
-    /// written before the launch itself is reserved or refused).
+    /// (designs/agent-workspaces.md §4, §5): the disk now
+    /// ([`HostBridge::locate_workspace`]), its project off the pass (ruling
+    /// R7: `busy`, "reading the workspace's project", until read), then
+    /// `a`'s scope and its record ([`HostBridge::workspace_with_facts`]).
     pub(in crate::runtime) fn resolve_workspace(
         &mut self,
         a: &Sender,
         spec: &WorkspaceSpec,
     ) -> Result<ResolvedWorkspace, HostWorkError> {
+        let (roots, at, recorded) = self.locate_workspace(spec)?;
+        let facts = self.dir_facts(&at).ok_or(busy(READING_PROJECT))?;
+        self.workspace_with_facts(a, &roots, &at, recorded, &facts)
+    }
+
+    /// The directory `spec` names for a launch, checked on disk now, with
+    /// the roots and its record's id when it names a record:
+    ///
+    /// - `{id}`: its record, `ready` (a deleted or failed one `forbidden`,
+    ///   one being prepared `busy`; a root itself, recorded by an earlier
+    ///   build, `forbidden`), its directory checked on disk again
+    ///   (`WorkspaceStore::validated`), its spot noted;
+    /// - `{root, path}`: an existing directory under that root
+    ///   ([`Roots::existing`]);
+    /// - `{create}`: `busy` until created workspaces are built.
+    fn locate_workspace(
+        &mut self,
+        spec: &WorkspaceSpec,
+    ) -> Result<(Roots, Resolved, Option<String>), HostWorkError> {
         let roots = self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
         let (at, recorded) = match spec {
             WorkspaceSpec::Create { .. } => return Err(busy(CREATE_NOT_YET)),
@@ -320,6 +331,9 @@ impl HostBridge {
                         .by_id(id)
                         .map_err(|_| busy(RECORDS_UNAVAILABLE))?
                         .ok_or(forbidden(NO_SUCH_WORKSPACE))?;
+                    if row.path.is_empty() {
+                        return Err(forbidden(ROOT_ITSELF));
+                    }
                     launchable(&row)?;
                     store
                         .validated(&roots, &row)
@@ -341,17 +355,34 @@ impl HostBridge {
                 None,
             ),
         };
-        let facts = self.dir_facts(&at).ok_or(busy(READING_PROJECT))?;
+        Ok((roots, at, recorded))
+    }
+
+    /// `at` (its content's `facts`, its record's id if `recorded`) as `a`'s
+    /// launch's workspace: a scoped caller's `projects` must hold its
+    /// project ([`HostBridge::workspace_in_scope`]), checked before
+    /// anything is recorded (a record of an existing directory is
+    /// bookkeeping: it is written before the launch itself is reserved or
+    /// refused); a directory with no record yet is recorded the first time
+    /// (the created workspace enclosing it, if any).
+    fn workspace_with_facts(
+        &mut self,
+        a: &Sender,
+        roots: &Roots,
+        at: &Resolved,
+        recorded: Option<String>,
+        facts: &DirFacts,
+    ) -> Result<ResolvedWorkspace, HostWorkError> {
         self.workspace_in_scope(a, facts.project.as_deref())?;
         match recorded {
             Some(id) => Ok(ResolvedWorkspace::of(
-                &at,
+                at,
                 id,
-                &facts,
+                facts,
                 &self.work.config,
                 &self.repos_dir(),
             )),
-            None => self.record_workspace(&roots, &at, &facts),
+            None => self.record_workspace(roots, at, facts),
         }
     }
 
@@ -377,6 +408,7 @@ impl HostBridge {
             .map_err(|error| match error {
                 StoreError::Busy => busy(RECORD_UNCHECKED),
                 StoreError::Db(_) => busy(RECORDS_UNAVAILABLE),
+                StoreError::Root => forbidden(ROOT_ITSELF),
             })?;
         launchable(&row)?;
         Ok(ResolvedWorkspace::of(
@@ -427,11 +459,15 @@ impl HostBridge {
                 return Some(row);
             }
             // Only a record whose root isn't configured is checked, with
-            // the roots as last loaded.
-            match self.work_roots().map(|roots| store.validated(&roots, &row)) {
-                Ok(Ok(Validity::Current { row, .. })) => Some(row),
-                _ => Some(row),
-            }
+            // the roots as last loaded: where it is now, else as it was.
+            let moved =
+                self.work_roots()
+                    .ok()
+                    .and_then(|roots| match store.validated(&roots, &row) {
+                        Ok(Validity::Current { row, .. }) => Some(row),
+                        _ => None,
+                    });
+            Some(moved.unwrap_or(row))
         });
         if let Some(row) = row {
             self.work.spots.insert(row.id.clone(), Spot::from(&row));
@@ -525,14 +561,21 @@ impl HostBridge {
         };
         let (roots, at) = match send {
             Some(SendWorkspace::Id(id)) => {
-                let workspace =
-                    self.resolve_workspace(&Sender::Local, &WorkspaceSpec::Id { id: id.clone() });
+                let located = self.locate_workspace(&WorkspaceSpec::Id { id: id.clone() });
                 // Its record's spot is known before its project is: a
                 // workspace the route doesn't reach is refused at once.
                 if self.work.spots.contains_key(id) && !self.route_covers(route, id) {
                     return Err(not_reached());
                 }
-                return Ok(workspace?);
+                let (roots, at, recorded) = located?;
+                let facts = self.dir_facts(&at).ok_or(Reading)?;
+                return Ok(self.workspace_with_facts(
+                    &Sender::Local,
+                    &roots,
+                    &at,
+                    recorded,
+                    &facts,
+                )?);
             }
             Some(SendWorkspace::Create { .. }) => return Err(Refused(CREATE_NOT_YET.into())),
             Some(SendWorkspace::Path(path)) => {
@@ -540,10 +583,17 @@ impl HostBridge {
                     .work_roots()
                     .map_err(|_| Unavailable(ROOTS_UNAVAILABLE))?;
                 let at = locate_local(&roots, path).ok_or_else(|| {
-                    Refused(format!(
-                        "--path {} names no directory under a workspace root (`atem runtime check` lists them)",
-                        path.display()
-                    ))
+                    Refused(if roots.is_root(path) {
+                        format!(
+                            "--path {} is a workspace root itself, which is no workspace: name a directory under it",
+                            path.display()
+                        )
+                    } else {
+                        format!(
+                            "--path {} names no directory under a workspace root (`atem runtime check` lists them)",
+                            path.display()
+                        )
+                    })
                 })?;
                 (roots, at)
             }
@@ -571,10 +621,13 @@ impl HostBridge {
     }
 
     /// Whether `route` reaches a session in workspace `id` (its spot, as
-    /// recorded: `session_in_route`'s rule).
+    /// recorded: `session_in_route`'s rule; never a root itself, which is
+    /// no workspace).
     fn route_covers(&self, route: &Route, id: &str) -> bool {
         self.work.spots.get(id).is_some_and(|spot| {
-            self.work.config.workspaces.roots.contains(&spot.root) && route.covers_path(&spot.path)
+            !spot.path.is_empty()
+                && self.work.config.workspaces.roots.contains(&spot.root)
+                && route.covers_path(&spot.path)
         })
     }
 

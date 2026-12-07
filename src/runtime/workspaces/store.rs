@@ -108,6 +108,8 @@ pub enum StoreError {
     /// A record that decides the answer can't be checked on disk now
     /// ([`Validity::Unusable`]): nothing was recorded; ask again later.
     Busy,
+    /// A root itself, which is never a workspace: nothing was recorded.
+    Root,
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -121,6 +123,7 @@ impl std::fmt::Display for StoreError {
         match self {
             Self::Db(e) => write!(f, "workspace records: {e}"),
             Self::Busy => f.write_str("the workspace's record can't be checked"),
+            Self::Root => f.write_str("a workspace root itself is no workspace"),
         }
     }
 }
@@ -816,7 +819,7 @@ impl<'a> WorkspaceStore<'a> {
     ///    ([`WorkspaceStore::holder`]).
     ///
     /// `Busy` when a record that decides the answer can't be checked now.
-    // Task 5 (created workspaces): no workspace created inside another.
+    // Created workspaces (Stage 2, agent-workspaces.md §8): no workspace created inside another.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn enclosing(
         &self,
@@ -866,7 +869,8 @@ impl<'a> WorkspaceStore<'a> {
     /// retired first); else a new `existing`, `ready` record with a fresh
     /// id, used `now`, spelled as `at` names it. `Busy` (nothing recorded)
     /// when the record of its directory, or of a created workspace that
-    /// may enclose it, can't be checked now.
+    /// may enclose it, can't be checked now; `Root` for a root itself,
+    /// which is never a workspace.
     pub fn record_existing(
         &self,
         roots: &Roots,
@@ -874,6 +878,9 @@ impl<'a> WorkspaceStore<'a> {
         project: Option<&str>,
         now: u64,
     ) -> Result<WorkspaceRow, StoreError> {
+        if at.path().is_empty() {
+            return Err(StoreError::Root);
+        }
         let _scope = self.probing();
         self.prefetch_spot(roots, at)?;
         self.probed();
@@ -922,7 +929,7 @@ impl<'a> WorkspaceStore<'a> {
     /// ([`WorkspaceStore::displace`]: re-stamped where its own path proves
     /// it, else retired); an error when its id is taken, or a live record
     /// holds its directory or its clone.
-    // Task 5 (created workspaces): a workspace Atem creates, recorded.
+    // Created workspaces (Stage 2, agent-workspaces.md §8): a workspace Atem creates, recorded.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn insert_created(&self, roots: &Roots, row: &WorkspaceRow) -> Result<(), StoreError> {
         let _scope = self.probing();
@@ -944,7 +951,7 @@ impl<'a> WorkspaceStore<'a> {
     }
 
     /// Sets `id`'s state and reason (an error when there's no such record).
-    // Task 5 and Task 6: a created workspace prepared, failed or deleted.
+    // Created workspaces (Stage 2, agent-workspaces.md §8): one prepared, failed or deleted.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_state(
         &self,
@@ -1018,7 +1025,7 @@ impl<'a> WorkspaceStore<'a> {
     }
 
     /// The created workspaces not deleted (`[workspaces] max` counts them).
-    // Task 5 (created workspaces): `[workspaces] max`.
+    // Created workspaces (Stage 2, agent-workspaces.md §8): `[workspaces] max`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn created_count(&self) -> rusqlite::Result<usize> {
         self.db.query_row(

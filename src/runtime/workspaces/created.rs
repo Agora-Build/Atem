@@ -233,7 +233,7 @@ pub const MARKER: &str = ".atem-workspace";
 
 /// Writes `dir`'s marker (0600, exactly `ws_id`), made new (never over an
 /// existing file or through a symlink), synced with its directory entry.
-// Task 5 (created workspaces): a created non-Git workspace's marker.
+// Created workspaces (Stage 2, agent-workspaces.md §8): a created non-Git workspace's marker.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn write_marker(dir: &Path, ws_id: &str) -> std::io::Result<()> {
     if !is_workspace_id(ws_id) {

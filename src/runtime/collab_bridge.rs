@@ -150,12 +150,9 @@ impl HostBridge {
                 revision: r.revision,
                 profile_id: p.id.clone(),
                 profile_revision: p.revision,
-                // Its workspace's, fixed at launch (a candidate's is known).
-                project: self
-                    .projects
-                    .key_of(session.id.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
+                // Its workspace's, fixed at launch (a candidate's is known;
+                // `""`: none).
+                project: self.session_task_project(session.id.as_str()),
                 results: r.results,
             }
         });
@@ -204,11 +201,35 @@ impl HostBridge {
                 .profile(&approved.profile_id)
                 .is_some_and(|p| {
                     p.revision == approved.profile_revision
-                        && self.projects.key_of(session.id.as_str())
-                            == Some(approved.project.as_str())
+                        && self.session_project_is(session.id.as_str(), &approved.project)
                         && self.session_matches(session, route, p)
                 })
         })
+    }
+
+    /// Whether `origin`'s route can't be checked yet, which is no change:
+    /// its session's launch record isn't read yet (a broker that just
+    /// started reads each session's on its first passes), or it runs, live,
+    /// in a workspace whose spot isn't noted yet (the records weren't open
+    /// when it was adopted, or the configured roots changed and the next
+    /// pass notes the spots again, `note_workspaces`). Its return grant
+    /// waits meanwhile, never ends for it.
+    pub(super) fn origin_unchecked(
+        &self,
+        origin: &Origin,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+    ) -> bool {
+        let sid = origin.target.session_id.as_str();
+        origin.route.is_some()
+            && (self.project_unread.contains_key(sid)
+                || SessionId::parse(sid)
+                    .and_then(|id| sessions.get(&id))
+                    .is_some_and(|s| {
+                        s.is_live()
+                            && s.workspace_id
+                                .as_ref()
+                                .is_some_and(|id| !self.work.spots.contains_key(id))
+                    }))
     }
 
     /// The provider turn `task`'s prompt became (spec section 10): stored
@@ -967,15 +988,11 @@ impl HostBridge {
             }
             return Ok(None);
         }
-        // A broker that just started reads each session's launch record
-        // (its project) on its first passes: until the sender's is read,
-        // its route can't be checked, which is no change.
-        if grant.origin.route.is_some()
-            && self
-                .project_unread
-                .contains_key(&grant.origin.target.session_id)
-        {
-            return Ok(Some(now.saturating_add(1_000)));
+        // Until the sender's route can be checked (its launch record read,
+        // its workspace's spot noted), which is no change: looked at again
+        // in a second, by its deadline at the latest.
+        if now < grant.expires_at && self.origin_unchecked(&grant.origin, sessions) {
+            return Ok(Some(now.saturating_add(1_000).min(grant.expires_at)));
         }
         let route_valid = self.work_route_allowed(&task, &Sender::Local);
         let live = self.collab_origin_live(&grant.origin, sessions)

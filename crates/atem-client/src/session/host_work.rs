@@ -1983,6 +1983,9 @@ mod tests {
             ("workspace_path_dot", false),
             ("workspace_path_control_character", false),
             ("workspace_path_hidden", true),
+            // A root is never a workspace (Atem's reading): none is listed
+            // at a root itself; a browse of the root itself still reads.
+            ("workspace_at_the_root_itself", false),
             ("browse_path_dot", false),
             ("browse_path_hidden", false),
             ("browse_entry_escape", false),

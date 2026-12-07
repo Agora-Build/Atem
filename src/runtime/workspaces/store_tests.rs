@@ -441,9 +441,13 @@ fn a_directory_is_recorded_once_whatever_spells_it() {
     assert_eq!(disk.store().by_id(&row.id).unwrap(), Some(row.clone()));
     assert_eq!(disk.store().by_dir(row.dir_id).unwrap(), Some(row.clone()));
     assert_eq!(disk.store().by_id("ws-aaaaaaaaaaaa").unwrap(), None);
-    // The root itself is a place too.
-    let at_root = disk.record("");
-    assert_ne!(at_root.id, row.id);
+    // A root itself is never a workspace: refused, nothing recorded.
+    assert!(matches!(
+        disk.store()
+            .record_existing(&disk.roots, &disk.at(""), Some("local:r"), 1),
+        Err(StoreError::Root)
+    ));
+    assert_eq!(disk.store().by_dir(disk.at("").id()).unwrap(), None);
     assert_eq!(disk.store().created_count().unwrap(), 0);
 }
 
@@ -1155,8 +1159,8 @@ fn content_moves_a_record_only_onto_its_own_directory() {
 
 /// A created record never moves onto a root itself (deleting the
 /// workspace would take the root): its own directory configured as a
-/// root (its old root no longer is), the record is retired and the root
-/// recorded as any other directory.
+/// root (its old root no longer is), the root is no workspace to record
+/// (refused, review M5), and the record stays where it was.
 #[test]
 fn a_created_record_never_moves_onto_a_root() {
     let disk = Disk::new(&["a/ws"]);
@@ -1164,20 +1168,12 @@ fn a_created_record_never_moves_onto_a_root() {
     let new_root = disk.path("a/ws").to_str().unwrap().to_string();
     let roots = Roots::checked(std::slice::from_ref(&new_root), None, checker(&[])).unwrap();
     let at = roots.existing(&rp(&new_root, "")).unwrap();
-    let row = disk
-        .store()
-        .record_existing(&roots, &at, Some("local:ws"), 2)
-        .unwrap();
-    assert_ne!(row.id, ws.id);
-    assert_eq!(
-        (row.kind, row.root.as_str(), row.path.as_str()),
-        (WorkspaceKind::Existing, new_root.as_str(), "")
-    );
-    let ws = disk.store().by_id(&ws.id).unwrap().unwrap();
-    assert_eq!(
-        (ws.state, ws.reason.as_deref()),
-        (WorkspaceState::Deleted, Some(DIRECTORY_GONE))
-    );
+    assert!(matches!(
+        disk.store()
+            .record_existing(&roots, &at, Some("local:ws"), 2),
+        Err(StoreError::Root)
+    ));
+    assert_eq!(disk.store().by_id(&ws.id).unwrap(), Some(ws.clone()));
     // Launchable under it from now on.
     disk.fx.dir("r/a/ws/sub");
     let at = roots.existing(&rp(&new_root, "sub")).unwrap();
@@ -1598,8 +1594,9 @@ fn a_record_whose_root_is_refused_follows_its_proven_directory() {
 
 /// On the identity path too (its own path refused, its birth time proving
 /// the caller's directory is its own; Linux), a created record never moves
-/// onto a directory holding another live created record nor onto a root:
-/// it is retired, and the directory recorded as an existing workspace.
+/// onto a directory holding another live created record (it is retired,
+/// and the directory recorded as an existing workspace) nor onto a root (a
+/// root itself is never recorded: review M5).
 #[cfg(target_os = "linux")]
 #[test]
 fn a_created_record_following_by_identity_never_moves_onto_a_root_or_another() {
@@ -1643,23 +1640,18 @@ fn a_created_record_following_by_identity_never_moves_onto_a_root_or_another() {
     checker.renumbered.insert(disk.fx.base.join("r2"), c_id);
     let both = [disk.root.clone(), r2.clone()];
     let roots = Roots::checked(&both, None, checker).unwrap();
-    let row = disk
-        .store()
-        .record_existing(
+    // A root itself is no workspace to record (review M5): nothing
+    // follows `c`'s identity onto it.
+    assert!(matches!(
+        disk.store().record_existing(
             &roots,
             &roots.existing(&rp(&r2, "")).unwrap(),
             Some("local:c"),
             2,
-        )
-        .unwrap();
-    assert_eq!(
-        (row.kind, row.root.as_str(), row.path.as_str()),
-        (WorkspaceKind::Existing, r2.as_str(), "")
-    );
-    assert_eq!(
-        disk.store().by_id(&c.id).unwrap().unwrap().state,
-        WorkspaceState::Deleted
-    );
+        ),
+        Err(StoreError::Root)
+    ));
+    assert_eq!(disk.store().by_id(&c.id).unwrap(), Some(c));
 }
 
 /// A holder whose own path leads to the very directory being freed (made

@@ -2506,7 +2506,7 @@ pub(crate) mod tests {
         assert_eq!(line.value, crate::runtime::host_work::refused_text(&error));
         assert!(
             line.value
-                .starts_with("runtime.toml: runtime.toml version 1 isn't supported"),
+                .starts_with("runtime.toml version 1 isn't supported"),
             "{}",
             line.value
         );
@@ -2516,7 +2516,7 @@ pub(crate) mod tests {
         );
         let mut rendered = gather_with(&Sources::in_dir(dir.path()), None);
         rendered.notes.clear();
-        assert!(render(&rendered).contains("\nAgent hosting:  runtime.toml: "));
+        assert!(render(&rendered).contains("\nAgent hosting:  runtime.toml version 1 "));
         std::fs::write(
             &file,
             format!(

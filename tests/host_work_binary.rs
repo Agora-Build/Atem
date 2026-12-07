@@ -2307,7 +2307,12 @@ fn runtime_restart_refuses_a_runtime_toml_that_fails_its_check() {
     rig.sandbox.track();
     assert!(!ok, "{out}{err}");
     assert!(err.contains(BROKEN), "{err}");
-    assert!(err.contains("designs/agent-workspaces.md §2"), "{err}");
+    assert!(
+        err.contains(
+            "https://github.com/Agora-Build/Atem/blob/main/designs/agent-workspaces.md (§2)"
+        ),
+        "{err}"
+    );
     assert!(err.contains("atem runtime restart"), "{err}");
     assert_eq!(rig.sandbox.runtime_pid(), Some(pid), "nothing was stopped");
 }
@@ -3824,6 +3829,256 @@ fn a_native_browses_launches_into_a_workspace_and_finds_its_session() {
     let mut viewer = Dev::new(&mut r, &rig.log, "messenger", false);
     let refused = viewer.request(&mut r, json!({"op":"workspace_list","host":host()}));
     assert_eq!(refused["code"], "forbidden", "{refused}");
+}
+
+/// `ask()` again while its answer is `busy` with the detail of a read in
+/// progress (a directory's project or Git state, the comparison with the
+/// caller's scope): the first other answer.
+fn settled(mut ask: impl FnMut() -> Value) -> Value {
+    const READING: [&str; 5] = [
+        "reading the workspace's project",
+        "reading the directory",
+        "reading the workspaces' projects",
+        "the workspace's project is being compared with the caller's scope",
+        "the projects are being compared with the caller's scope",
+    ];
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let reply = ask();
+        if !(reply["code"] == "busy" && READING.iter().any(|d| reply["detail"] == *d)) {
+            return reply;
+        }
+        assert!(Instant::now() < deadline, "never read: {reply}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `dev`'s `host_launch` of profile `backend` into `workspace`, once its
+/// directory is read: the reply.
+fn launch_into(dev: &mut Dev, r: &mut Router, workspace: Value) -> Value {
+    let request = json!({"op":"host_launch","host":host(),"request_id":uuid(),
+        "profile_id":"backend","profile_revision":1,
+        "expires_at":r9log::host_now().wall_ms+60_000,"workspace":workspace});
+    settled(|| dev.request(r, request.clone()))
+}
+
+/// Agent workspaces for a service scoped to `projects`, over a real r9
+/// channel (designs/agent-workspaces.md §2, "An integration"; its projects'
+/// keyed hashes from the debug table): under a root of its own, it browses
+/// and sees only the directory of its project, launches there with
+/// `{root, path}` and is refused under another project's, and lists only
+/// the workspace of its project. The owner launches into the other
+/// directory with `{root, path}`, then again by the `{id}` that launch
+/// recorded; the service's `{id}` of it is refused.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_PROJECT_HASHES hook"
+)]
+fn a_projects_scoped_service_browses_lists_and_launches_only_its_projects() {
+    let mine = atem_client::project::project_hash_from_mac("aaaa0001", &[7; 32]).unwrap();
+    let theirs = atem_client::project::project_hash_from_mac("aaaa0001", &[8; 32]).unwrap();
+    let scope = ServiceScope::new([HOST])
+        .ops(["launch", "view"])
+        .projects(Some([mine.clone()]));
+    let mut rig = Rig::prepared("claude", |log| {
+        log.enroll_service(
+            "svc-restricted",
+            &scope,
+            r9log::host_now().wall_ms + 3_600_000,
+        );
+    });
+    // A root of its own: every directory under it is in the table.
+    let dir = rig.sandbox.home.join("roots");
+    for name in ["mine", "theirs"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let root = std::fs::canonicalize(&dir)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let path = rig.sandbox.config().join("runtime.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let workspaces = support::workspaces_toml(&rig.sandbox.home);
+    assert!(text.contains(&workspaces));
+    private(
+        &path,
+        &text.replace(&workspaces, &format!("[workspaces]\nroots = [{root:?}]\n")),
+    );
+    let table = rig.sandbox.dir.path().join("projects.json");
+    private(
+        &table,
+        &json!({"local:mine": {"aaaa0001": mine}, "local:theirs": {"aaaa0001": theirs}})
+            .to_string(),
+    );
+    rig.projects = Some(table);
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    let mut service = Dev::new(&mut r, &rig.log, "svc-restricted", true);
+    let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
+    // Browse: only its project's directory.
+    let browse = json!({"op":"workspace_browse","host":host(),"root":root,"path":""});
+    let browsed = settled(|| service.request(&mut r, browse.clone()));
+    assert_eq!(
+        browsed["result"]["entries"],
+        json!([{"name":"mine","git":false,"in_use":false}]),
+        "{browsed}"
+    );
+    // Launch: refused under another project's directory, started under
+    // its own.
+    let refused = launch_into(&mut service, &mut r, json!({"root":root,"path":"theirs"}));
+    assert_eq!(
+        (&refused["code"], &refused["detail"]),
+        (
+            &json!("forbidden"),
+            &json!("the workspace's project isn't in the caller's scope")
+        ),
+        "{refused}"
+    );
+    let started = launch_into(&mut service, &mut r, json!({"root":root,"path":"mine"}));
+    assert_eq!(
+        started["result"]["launch"]["state"], "starting",
+        "{started}"
+    );
+    // The owner launches into the other directory, then by the id that
+    // launch recorded.
+    let first = launch_into(&mut owner, &mut r, json!({"root":root,"path":"theirs"}));
+    assert_eq!(first["result"]["launch"]["state"], "starting", "{first}");
+    let list = json!({"op":"workspace_list","host":host()});
+    let deadline = Instant::now() + WAIT;
+    let theirs_id = loop {
+        let listed = settled(|| owner.request(&mut r, list.clone()));
+        if let Some(w) = listed["result"]["workspaces"]
+            .as_array()
+            .and_then(|ws| ws.iter().find(|w| w["path"] == "theirs"))
+        {
+            break w["id"].as_str().unwrap().to_string();
+        }
+        assert!(Instant::now() < deadline, "never listed: {listed}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let by_id = launch_into(&mut owner, &mut r, json!({"id": theirs_id}));
+    assert_eq!(by_id["result"]["launch"]["state"], "starting", "{by_id}");
+    let rid = by_id["result"]["launch"]["request_id"].as_str().unwrap();
+    let launched = owner.launched(&mut r, rid);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let listed = settled(|| owner.request(&mut r, list.clone()));
+        let theirs = listed["result"]["workspaces"]
+            .as_array()
+            .and_then(|ws| ws.iter().find(|w| w["id"] == theirs_id.as_str()).cloned());
+        if theirs.is_some_and(|w| {
+            w["sessions"]
+                .as_array()
+                .is_some_and(|s| s.contains(&launched["session_id"]))
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "its session never there: {listed}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The service lists only its project's workspace, and can't launch by
+    // the other's id.
+    let listed = settled(|| service.request(&mut r, list.clone()));
+    let paths: Vec<&Value> = listed["result"]["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| &w["path"])
+        .collect();
+    assert_eq!(paths, [&json!("mine")], "{listed}");
+    let refused = launch_into(&mut service, &mut r, json!({"id": theirs_id}));
+    assert_eq!(
+        (&refused["code"], &refused["detail"]),
+        (
+            &json!("forbidden"),
+            &json!("the workspace's project isn't in the caller's scope")
+        ),
+        "{refused}"
+    );
+}
+
+/// Reviews M5 and M8 in the real runtime: a local session in a workspace
+/// root itself, and one outside every root, run in no workspace, and no
+/// route lists either (one in a workspace under the root is listed). A
+/// runtime that adopts them says so, once each, in runtime.log: they run
+/// in no workspace, and no route reaches them until launched again in one.
+#[test]
+fn sessions_in_no_workspace_are_in_no_route_and_said_so_at_adoption() {
+    let mut rig = Rig::new("claude");
+    let root = PathBuf::from(support::workspace_root(&rig.sandbox.home));
+    let outside = tempfile::Builder::new()
+        .prefix("atem-out")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let in_root = local_session_in(&rig, "in-root", &root);
+    let elsewhere = local_session_in(&rig, "elsewhere", outside.path());
+    let inside = local_session_in(&rig, "inside", &rig.sandbox.home);
+    let mut r = Router::new(&rig.astation);
+    let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
+    let deadline = Instant::now() + WAIT;
+    let listed = loop {
+        let read = host_routes(&mut owner, &mut r, None);
+        let sessions: Vec<String> = read["result"]["routes"][0]["sessions"]
+            .as_array()
+            .map(|s| {
+                s.iter()
+                    .map(|s| s["session_id"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if sessions.contains(&inside) {
+            break sessions;
+        }
+        assert!(Instant::now() < deadline, "never routed: {read}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(!listed.contains(&in_root), "{listed:?}");
+    assert!(!listed.contains(&elsewhere), "{listed:?}");
+    drop((r, owner));
+    rig.restart();
+    within("the adoptions said", || {
+        let log = runtime_log(&rig);
+        log.contains(&format!("adopted worker {in_root} runs in no workspace"))
+            && log.contains(&format!("adopted worker {elsewhere} runs in no workspace"))
+    });
+    let log = runtime_log(&rig);
+    for sid in [&in_root, &elsewhere] {
+        assert_eq!(
+            log.matches(&format!("adopted worker {sid} runs in no workspace"))
+                .count(),
+            1,
+            "{log}"
+        );
+    }
+    assert!(
+        !log.contains(&format!("adopted worker {inside} runs in no workspace")),
+        "{log}"
+    );
+    assert!(
+        log.contains("no route reaches it until it is launched again in a workspace"),
+        "{log}"
+    );
+}
+
+/// A local session launched in `cwd` from this host's terminal, its agent
+/// the fake of `name`: its session id, once the agent runs.
+fn local_session_in(rig: &Rig, name: &str, cwd: &Path) -> String {
+    let fake = rig.sandbox.dir.path().join(name);
+    std::fs::create_dir_all(&fake).unwrap();
+    let launched = local_request(
+        rig,
+        json!({"op":"launch","provider":"claude","cwd":cwd,
+            "env":agent_env(rig, &fake),"rows":24,"cols":80}),
+        "launched",
+    );
+    assert_eq!(launched["op"], "launched", "{launched}");
+    within("the local agent", || fake.join("events").exists());
+    launched["session"]["id"].as_str().unwrap().to_string()
 }
 
 /// A rig whose runtime lets agents send (`[collab] send = true`) to `peer`,

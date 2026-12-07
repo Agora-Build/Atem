@@ -590,9 +590,16 @@ impl HostBridge {
     /// Condition 6 (design I.4.3): the session is live, with chat, `ready`,
     /// no draft, no lease held, no approval open, and is one the task's
     /// route reaches (its process, its profile's provider, a workspace the
-    /// route covers, and the launch project the task was admitted with).
-    /// What it waits for, if it waits (host-work v1's texts).
-    fn delegated_session_blocker(&self, r: &WorkRecord, cx: &Cx) -> Option<&'static str> {
+    /// route covers, and the launch project the task was admitted with:
+    /// `""` matches a session recorded with none, ruling R10, only for a
+    /// task admitted under no `projects` scope; a scoped sender's task
+    /// never reaches such a session). What it waits for, if it waits
+    /// (host-work v1's texts).
+    pub(super) fn delegated_session_blocker(
+        &self,
+        r: &WorkRecord,
+        cx: &Cx,
+    ) -> Option<&'static str> {
         let sid = r.task.target.session_id.as_str();
         let Some(s) = SessionId::parse(sid).and_then(|id| cx.sessions.get(&id)) else {
             return Some("target session unavailable");
@@ -604,10 +611,15 @@ impl HostBridge {
         // profile on its own, before this).
         let profile = self.work.config.profile(&r.profile_id);
         let route = self.work.config.route(&r.route_id);
+        let scoped = r
+            .delegated
+            .as_ref()
+            .is_some_and(|a| a.scope_at_admission.get("projects").is_some());
         if s.process_gen != r.task.target.process_gen
             || profile.is_none_or(|p| s.provider != p.provider)
             || route.is_none_or(|route| !self.session_in_route(s, route))
-            || self.projects.key_of(sid) != Some(r.project.as_str())
+            || !self.session_project_is(sid, &r.project)
+            || scoped && r.project.is_empty()
         {
             return Some("target session unavailable");
         }

@@ -78,11 +78,12 @@ mod tests;
 #[cfg(test)]
 pub use created::marker_matches;
 pub use created::{atem_clone_of, created_clones_on, marker_id};
-// Task 5 (created workspaces): what makes a created non-Git workspace Atem's.
+// Created workspaces (Stage 2, agent-workspaces.md §8): what makes a created
+// non-Git workspace Atem's.
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use created::{CloneInfo, MARKER, write_marker};
 pub use store::{StoreError, Validity, WorkspaceDb, WorkspaceRow, repos_dir};
-// Task 5 (created workspaces): a created Git workspace's clone, recorded.
+// Created workspaces (Stage 2, agent-workspaces.md §8): a created Git workspace's clone, recorded.
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use store::CloneName;
 #[cfg(test)]
@@ -501,7 +502,7 @@ impl Roots {
     /// spot). With none: the first root, at `name` ([`create_name_ok`]), or
     /// `<repo-slug>-<ws_id>` with a repo, or `<ws_id>` with neither.
     /// Nothing is made; the caller creates it with one `mkdir`.
-    // Task 5 (created workspaces): where `{create}` puts a new one.
+    // Created workspaces (Stage 2, agent-workspaces.md §8): where `{create}` puts a new one.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new_spot(
         &self,
@@ -555,9 +556,9 @@ impl Roots {
     /// Which root a directory (absolute, as `getcwd` gives it: a local
     /// launch's) is under, found by identity (whatever spells the root),
     /// and the directory checked under it as [`Roots::existing`] checks a
-    /// request's: none when it is under no root, has a symlinked or
-    /// hidden component under it (a local session there belongs to no
-    /// workspace), or fails a check.
+    /// request's: none when it is under no root, is a root itself (a root
+    /// is never a workspace), has a symlinked or hidden component under it
+    /// (a local session there belongs to no workspace), or fails a check.
     pub fn locate(&self, dir: &Path) -> Option<Resolved> {
         let mut components = dir.components();
         if components.next() != Some(Component::RootDir) {
@@ -582,13 +583,26 @@ impl Roots {
             let id = identity(&at)?;
             if let Some(k) = roots.iter().position(|r| r.is_some_and(|r| r.same(&id))) {
                 let rel = names[i..].join("/");
-                if !request_path_ok(&rel, true) {
+                if !request_path_ok(&rel, false) {
                     return None;
                 }
                 return self.resolve(&self.roots[k], &rel).ok();
             }
         }
         None
+    }
+
+    /// Whether `dir` is one of the roots itself, by identity (whatever
+    /// spells it, a symlink to it included): no workspace.
+    pub fn is_root(&self, dir: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(dir) else {
+            return false;
+        };
+        let id = self.checker.id_of(dir, &meta);
+        self.roots.iter().any(|r| {
+            std::fs::symlink_metadata(&r.dir)
+                .is_ok_and(|m| self.checker.id_of(&r.dir, &m).same(&id))
+        })
     }
 
     /// The root configured exactly as `root`.
@@ -710,7 +724,8 @@ pub enum PathRefusal {
     UnknownRoot,
     /// Not a relative path a request may name.
     BadPath,
-    // Task 5 (created workspaces): `new_spot`'s refusals, to `ParentMissing`.
+    // Created workspaces (Stage 2, agent-workspaces.md §8): `new_spot`'s
+    // refusals, to `ParentMissing`.
     /// Not a name for a new workspace.
     #[cfg_attr(not(test), allow(dead_code))]
     BadName,

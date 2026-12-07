@@ -806,8 +806,10 @@ fn locate_finds_the_root_and_relative_path() {
     assert_eq!((at.root(), at.path()), (first.as_str(), "a/b"));
     assert_eq!(at.id(), id_of(&fx.base.join("first/a/b")));
     assert_eq!(at.chain().len(), 3);
-    let at = roots.locate(&fx.base.join("first")).unwrap();
-    assert_eq!((at.root(), at.path()), (first.as_str(), ""));
+    // A root itself is never a workspace (review M5).
+    assert_eq!(roots.locate(&fx.base.join("first")), None);
+    assert!(roots.is_root(&fx.base.join("first")));
+    assert!(!roots.is_root(&fx.base.join("first/a")));
     let at = roots.locate(&fx.base.join("second/x")).unwrap();
     assert_eq!((at.root(), at.path()), (second.as_str(), "x"));
     // A hidden component: a session there belongs to no workspace.
@@ -1319,7 +1321,7 @@ fn only_a_missing_git_is_no_git() {
     // Not stat-able (EACCES): not known absent.
     if unsafe { libc::getuid() } != 0 {
         let sealed = fx.dir("g/sealed");
-        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o0)).unwrap();
         let seen = git_entry(&sealed);
         std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(seen, None);

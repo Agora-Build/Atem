@@ -7142,9 +7142,11 @@ def workspace_request_ok(text):
 
 def workspace_info_ok(w):
     """One workspace of a `workspaces` result: exactly its fields (ref,
-    branch and reason omitted when absent, never null); a ref only on a
-    created one, a branch only with a ref; at most 64 sessions sorted by
-    id, each once; a reason whenever it failed."""
+    branch and reason omitted when absent, never null); a path under its
+    root, never the root itself ("": a root is never a workspace, Atem's
+    reading); a ref only on a created one, a branch only with a ref; at
+    most 64 sessions sorted by id, each once; a reason whenever it
+    failed."""
     required = {"id", "root", "path", "kind", "project", "state", "sessions", "last_used", "dirty", "unpushed"}
     if not isinstance(w, dict) or not required <= set(w) <= required | {"ref", "branch", "reason"}:
         return False
@@ -7157,7 +7159,7 @@ def workspace_info_ok(w):
     return (
         ws_id_ok(w["id"])
         and ws_root_ok(w["root"])
-        and ws_rel_path_ok(w["path"], True)
+        and ws_rel_path_ok(w["path"], False)
         and w["kind"] in ("existing", "created")
         and project_key_ok(w["project"])
         and w["state"] in ("preparing", "ready", "failed", "deleted")
@@ -7347,6 +7349,18 @@ def check_host_work_workspaces(file, data, report):
         case.check(any(not c["valid"] and isinstance(c["result"]["result"].get("workspaces"), list) and len(c["result"]["result"]["workspaces"]) == MAX_LIST + 1 for c in results), "257 workspaces refused")
         case.check(any(c["valid"] and len(c["result"]["result"]["entries"]) == MAX_BROWSE for c in results if c["result"]["result"]["kind"] == "browse"), "256 entries read")
         case.check(any(not c["valid"] and isinstance(c["result"]["result"].get("entries"), list) and len(c["result"]["result"]["entries"]) == MAX_BROWSE + 1 for c in results), "257 entries refused")
+        # A root is never a workspace (Atem's reading): a workspace listed
+        # at a root itself ("") is refused; a browse of the root itself
+        # still reads (its answer, below).
+        case.check(
+            any(
+                not c["valid"]
+                and c["result"]["result"]["kind"] == "workspaces"
+                and any(isinstance(w, dict) and w.get("path") == "" for w in c["result"]["result"].get("workspaces", []))
+                for c in results
+            ),
+            "a workspace at a root itself refused",
+        )
         for kind in ("workspaces", "browse"):
             case.check(any(c["valid"] and c["result"]["result"]["kind"] == kind and c["result"]["result"]["more"] is True for c in results), f"a cut {kind} result read")
             case.check(any(not c["valid"] and c["result"]["result"]["kind"] == kind and "more" not in c["result"]["result"] for c in results), f"a {kind} result without more refused")
@@ -7355,6 +7369,10 @@ def check_host_work_workspaces(file, data, report):
             case.equal(reader(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
     with report.case(file, "workspace answers") as case:
         answers = [c for c in data["answers"] if c["request"]["data"].get("op") in WORKSPACE_OPS]
+        case.check(
+            any(c["answers"] and c["result"]["result"]["kind"] == "browse" and c["result"]["result"]["path"] == "" for c in answers),
+            "a browse of a root itself answers",
+        )
         for kind in ("workspaces", "browse", "workspace_deleted"):
             case.check(any(c["answers"] and c["result"]["result"]["kind"] == kind for c in answers), f"a {kind} result answers")
             case.check(any(not c["answers"] and c["result"]["result"]["kind"] == kind for c in answers), f"a {kind} result that doesn't answer")

@@ -944,10 +944,17 @@ impl Server {
     fn adopted(&mut self, adoption: Adoption) {
         let sid = adoption.session_id().to_string();
         match &adoption {
-            Adoption::Adopted(handle, _) => eprintln!(
-                "atem runtime: adopted worker {sid} (process_gen {}, pid {})",
-                handle.info.process_gen, handle.info.pid
-            ),
+            Adoption::Adopted(handle, record) => {
+                eprintln!(
+                    "atem runtime: adopted worker {sid} (process_gen {}, pid {})",
+                    handle.info.process_gen, handle.info.pid
+                );
+                // Routes reach sessions by workspace: say so once for one
+                // that has none (review M8).
+                if record.workspace_id.is_none() {
+                    eprintln!("{}", BrokerSession::unplaced_adoption_line(&sid));
+                }
+            }
             Adoption::RecoveryRequired { reason, .. } => {
                 eprintln!("atem runtime: {sid}: recovery_required ({reason})")
             }

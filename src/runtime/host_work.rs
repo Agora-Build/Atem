@@ -48,8 +48,10 @@ pub const RECORD_UNREADABLE: &str = "record unreadable";
 /// go into workspaces under `[workspaces] roots`.
 pub const CONFIG_VERSION: u8 = 2;
 
-/// Where an unsupported `runtime.toml` is explained.
-const CONFIG_DESIGN: &str = "see designs/agent-workspaces.md §2";
+/// Where an unsupported `runtime.toml` is explained (the design's §2, at
+/// the repository: a user's install has no source tree).
+const CONFIG_DESIGN: &str =
+    "see https://github.com/Agora-Build/Atem/blob/main/designs/agent-workspaces.md (§2)";
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,7 +129,7 @@ fn every_ref() -> Vec<String> {
 /// Whether a branch or tag named `name` is one `patterns` allow
 /// (`[[repos]].refs`): an exact name; `prefix/*`, any name under the
 /// prefix at any depth (not the prefix itself); `*`, every name.
-// Task 5 (created workspaces): a `{create}`'s ref is checked with it.
+// Created workspaces (Stage 2, agent-workspaces.md §8): a `{create}`'s ref is checked with it.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn ref_allowed(patterns: &[String], name: &str) -> bool {
     patterns.iter().any(|pattern| {
@@ -176,11 +178,16 @@ impl Default for Collab {
 
 /// What the runtime says (`runtime.log`) and `atem status` shows when
 /// `runtime.toml` doesn't load (`error`, from [`Config::load`]): hosting is
-/// off until it is fixed.
+/// off until it is fixed. The file is named once: an error that names it
+/// already isn't prefixed again.
 pub fn refused_text(error: &anyhow::Error) -> String {
-    format!(
-        "runtime.toml: {error:#}; agent hosting is off until it is fixed (`atem runtime check`)"
-    )
+    let why = format!("{error:#}");
+    let why = if why.contains(CONFIG_FILE) {
+        why
+    } else {
+        format!("{CONFIG_FILE}: {why}")
+    };
+    format!("{why}; agent hosting is off until it is fixed (`atem runtime check`)")
 }
 
 /// Configuration and CLI durations have the same bounded seconds/minutes/hours syntax.
@@ -758,12 +765,6 @@ impl Config {
 }
 
 impl Profile {
-    /// The profile's key, `profile:<id>:<revision>`: a profile names no
-    /// project (a launch's scope is its workspace's project key).
-    pub fn scope_key(&self) -> String {
-        format!("profile:{}:{}", self.id, self.revision)
-    }
-
     pub fn permits(&self, authority: &Authority) -> bool {
         authority.allows(Need::Op(Op::Launch))
             && authority
@@ -3450,22 +3451,26 @@ fn route_lines(route: &Route, named: &dyn Fn(&[String]) -> String) -> Vec<String
 
 /// What `atem runtime check` prints of the owner's bounds: the workspace
 /// roots (and, while hosting is off, why they wouldn't do once it is on),
-/// the limits, and the repos Atem may clone with their ref patterns.
+/// the limits, and the repos Atem may clone with their ref patterns; the
+/// limits and the repos marked as not used before created workspaces
+/// (Stage 2, designs/agent-workspaces.md §8).
 fn bounds_lines(config: &Config) -> Vec<String> {
     let w = &config.workspaces;
-    let mut lines = vec![format!(
-        "Workspace roots: {}; idle_days = {}; max = {}; min_free_gb = {}",
-        w.roots.join(", "),
-        w.idle_days,
-        w.max,
-        w.min_free_gb
-    )];
+    let mut lines = vec![format!("Workspace roots: {}", w.roots.join(", "))];
     if !config.enabled
         && let Err(error) = config.roots()
     {
         lines.push(format!("  not usable once hosting is on: {error:#}"));
     }
-    lines.push(format!("{} repo(s) Atem may clone.", config.repos.len()));
+    lines.push(format!(
+        "Created workspaces' limits (not used before created workspaces, Stage 2): \
+         idle_days = {}; max = {}; min_free_gb = {}",
+        w.idle_days, w.max, w.min_free_gb
+    ));
+    lines.push(format!(
+        "{} repo(s) Atem may clone (not used before created workspaces, Stage 2).",
+        config.repos.len()
+    ));
     for r in &config.repos {
         lines.push(format!(
             "  {}: refs {}; agent_config = {}",
@@ -6362,10 +6367,7 @@ profile_id = "backend-codex"
             error.starts_with("runtime.toml version 1 isn't supported: "),
             "{error}"
         );
-        assert!(
-            error.ends_with("see designs/agent-workspaces.md §2"),
-            "{error}"
-        );
+        assert!(error.ends_with(CONFIG_DESIGN), "{error}");
         write_config(dir.path(), "enabled = false\n");
         let error = load_error(dir.path());
         assert!(
@@ -6390,7 +6392,7 @@ profile_id = "backend-codex"
                 )),
                 "{error}"
             );
-            assert!(error.contains("designs/agent-workspaces.md §2"), "{error}");
+            assert!(error.contains(CONFIG_DESIGN), "{error}");
         }
         // The same version check without the file (a configuration built in
         // memory).
@@ -6449,10 +6451,7 @@ profile_id = "backend-codex"
         ] {
             let error = v2_error(&text).unwrap();
             assert!(error.contains(problem), "{text}: {error}");
-            assert!(
-                error.ends_with("see designs/agent-workspaces.md §2"),
-                "{error}"
-            );
+            assert!(error.ends_with(CONFIG_DESIGN), "{error}");
         }
         let too_many: Vec<String> = (0..65).map(|i| format!("\"/srv/r{i}\"")).collect();
         let error = v2_error(&with_roots(&format!(
@@ -6595,10 +6594,7 @@ profile_id = "backend-codex"
             "{error}"
         );
         assert!(error.contains(missing.to_str().unwrap()), "{error}");
-        assert!(
-            error.ends_with("see designs/agent-workspaces.md §2"),
-            "{error}"
-        );
+        assert!(error.ends_with(CONFIG_DESIGN), "{error}");
         write_config(&base, &with_roots(&[&a, &inner]));
         let error = load_error(&base);
         assert!(error.contains("overlap"), "{error}");
@@ -6621,6 +6617,19 @@ profile_id = "backend-codex"
             "{:?}",
             bounds_lines(&config)
         );
+        // The limits and the repos act only once created workspaces are
+        // built (Stage 2): said so.
+        let lines = bounds_lines(&config);
+        for what in [
+            "idle_days = 14; max = 64; min_free_gb = 10",
+            "repo(s) Atem may clone",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(what)
+                    && line.contains("not used before created workspaces, Stage 2")),
+                "{lines:?}"
+            );
+        }
     }
 
     /// The installed example (`atem runtime start` writes it) loads, as

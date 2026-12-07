@@ -299,7 +299,9 @@ fn launch_codex_home(env: Option<&[(OsString, OsString)]>) -> PathBuf {
 /// Codex session gets the Codex chat adapter and its session directory
 /// (`approvals/` for the PermissionRequest hook, `events/` for the other
 /// events) for the hooks in `~/.codex/hooks.json` (`chat::codex`), whose
-/// stable script `script` is refreshed here.
+/// stable script `script` is refreshed here. The spec's `no_repo_config`
+/// adds no flag yet: that comes with created workspaces (Stage 2,
+/// designs/agent-workspaces.md §8).
 fn agent_command(
     spec: &WorkerSpec,
     env: Option<&[(OsString, OsString)]>,

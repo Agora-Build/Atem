@@ -89,7 +89,7 @@ impl HostBridge {
         let store = self.work.store.as_ref().unwrap();
         for session in sessions
             .values()
-            .filter(|s| s.is_live() && self.projects.key_of(s.id.as_str()).is_none())
+            .filter(|s| s.is_live() && self.projects.project_of(s.id.as_str()).is_none())
         {
             let Some(reserved) = collab::launched_by(store, session.id.as_str())? else {
                 continue;
@@ -323,7 +323,8 @@ impl HostBridge {
     /// The project of the task `plan` resolved to `r`'s session: its
     /// launch's workspace's (reserved by `plan`, under way, or started with
     /// its session's project not read yet), else the session's own launch
-    /// project ("" when unknown or unread: no route matches it).
+    /// project ("" when it has none, or when its record isn't read yet: no
+    /// route matches it then).
     pub(super) fn resolved_project(&self, plan: &Resolution, r: &ResolvedTask) -> Result<String> {
         if let Some(id) = &r.launch_request_id {
             if let Some(launch) = plan
@@ -347,11 +348,7 @@ impl HostBridge {
                 return Ok(workspace.project.unwrap_or_default());
             }
         }
-        Ok(self
-            .projects
-            .key_of(&r.session_id)
-            .unwrap_or_default()
-            .to_string())
+        Ok(self.session_task_project(&r.session_id))
     }
 
     pub(super) fn collab_wait_for_launch(&self, task: &mut WorkRecord) -> Result<bool> {
