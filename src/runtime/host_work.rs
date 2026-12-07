@@ -43,6 +43,16 @@ pub const AUTHORIZATION_EXPIRED: &str = "sender's authorization expired";
 /// (`Store::fail_unreadable`).
 pub const RECORD_UNREADABLE: &str = "record unreadable";
 
+/// The only `runtime.toml` version this build reads
+/// (designs/agent-workspaces.md §2): profiles name no directory, launches
+/// go into workspaces under `[workspaces] roots`.
+pub const CONFIG_VERSION: u8 = 2;
+
+/// Where an unsupported `runtime.toml` is explained (the design's §2, at
+/// the repository: a user's install has no source tree).
+const CONFIG_DESIGN: &str =
+    "see https://github.com/Agora-Build/Atem/blob/main/designs/agent-workspaces.md (§2)";
+
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -55,10 +65,82 @@ pub struct Config {
     pub instance: Instance,
     #[serde(default)]
     pub collab: Collab,
+    /// The owner's bounds on workspaces (required: `roots`).
+    #[serde(default)]
+    pub workspaces: WorkspacesConfig,
+    /// What Atem may clone into a new workspace.
+    #[serde(default)]
+    pub repos: Vec<RepoConfig>,
     #[serde(default)]
     pub profiles: Vec<Profile>,
     #[serde(default)]
     pub routes: Vec<Route>,
+}
+
+/// `[workspaces]` (designs/agent-workspaces.md §2): every workspace lives
+/// under one of `roots`, new ones too.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspacesConfig {
+    /// As configured: absolute, or `~`/`~/…` (this user's home). Required,
+    /// at least one; checked on disk while hosting is on
+    /// ([`Config::roots`]).
+    pub roots: Vec<String>,
+    /// Idle days before an Atem-made Git workspace expires; 0: never.
+    pub idle_days: u32,
+    /// The most workspaces Atem makes.
+    pub max: u32,
+    /// No new workspace below this much free disk, in GB.
+    pub min_free_gb: u32,
+}
+
+impl Default for WorkspacesConfig {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            idle_days: 14,
+            max: 64,
+            min_free_gb: 10,
+        }
+    }
+}
+
+/// `[[repos]]` (designs/agent-workspaces.md §2): a repo Atem may clone
+/// into a new workspace, from `url`, at the refs `refs` allows.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoConfig {
+    /// Its project key (the normalized `origin`, `github.com/org/repo`).
+    pub repo: String,
+    /// How to clone it, with the host's own Git credentials.
+    pub url: String,
+    /// Branch and tag name patterns ([`ref_allowed`]).
+    #[serde(default = "every_ref")]
+    pub refs: Vec<String>,
+    /// Whether a clone's own agent configuration is loaded.
+    #[serde(default)]
+    pub agent_config: bool,
+}
+
+fn every_ref() -> Vec<String> {
+    vec!["*".into()]
+}
+
+/// Whether a branch or tag named `name` is one `patterns` allow
+/// (`[[repos]].refs`): an exact name; `prefix/*`, any name under the
+/// prefix at any depth (not the prefix itself); `*`, every name.
+// Created workspaces (Stage 2, agent-workspaces.md §8): a `{create}`'s ref is checked with it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn ref_allowed(patterns: &[String], name: &str) -> bool {
+    patterns.iter().any(|pattern| {
+        pattern == "*"
+            || match pattern.strip_suffix("/*") {
+                Some(prefix) => name
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/')),
+                None => pattern == name,
+            }
+    })
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
@@ -92,6 +174,20 @@ impl Default for Collab {
             result_timeout: "30m".into(),
         }
     }
+}
+
+/// What the runtime says (`runtime.log`) and `atem status` shows when
+/// `runtime.toml` doesn't load (`error`, from [`Config::load`]): hosting is
+/// off until it is fixed. The file is named once: an error that names it
+/// already isn't prefixed again.
+pub fn refused_text(error: &anyhow::Error) -> String {
+    let why = format!("{error:#}");
+    let why = if why.contains(CONFIG_FILE) {
+        why
+    } else {
+        format!("{CONFIG_FILE}: {why}")
+    };
+    format!("{why}; agent hosting is off until it is fixed (`atem runtime check`)")
 }
 
 /// Configuration and CLI durations have the same bounded seconds/minutes/hours syntax.
@@ -175,6 +271,32 @@ fn labels_problem(labels: &[String]) -> Option<String> {
         .find_map(|label| label_problem(label, true).map(|p| format!("label {label:?}: {p}")))
 }
 
+/// What is wrong with a route's `paths`, if anything: at most 64, each a
+/// path relative to a root that a request could name (no leading `/`, no
+/// `.` or `..`, no empty or hidden component: a workspace under a hidden
+/// directory is never a session's or a launch's,
+/// [`Roots::locate`](super::workspaces::Roots::locate)), listed once.
+fn paths_problem(paths: &[String]) -> Option<String> {
+    if paths.len() > 64 {
+        return Some("at most 64 paths".into());
+    }
+    let mut seen = BTreeSet::new();
+    paths.iter().find_map(|path| {
+        if !atem_client::session::workspace::request_path_ok(path, false) {
+            Some(format!(
+                "paths: {path:?} must be a path relative to a workspace root (no leading `/`, no \
+                 `.` or `..`, no empty or hidden component); {CONFIG_DESIGN}"
+            ))
+        } else if !seen.insert(path.as_str()) {
+            Some(format!("paths: {path:?} is listed twice"))
+        } else {
+            None
+        }
+    })
+}
+
+/// How to launch an agent (designs/agent-workspaces.md §2): its provider,
+/// arguments and environment. Where it works is its launch's workspace.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -182,9 +304,6 @@ pub struct Profile {
     pub revision: u64,
     pub label: String,
     pub provider: String,
-    pub cwd: PathBuf,
-    /// Normalized Git project key pinned when this profile is approved.
-    pub project: String,
     #[serde(default)]
     pub args: Vec<String>,
     /// Explicitly approved principals, including the kind prefix; none: the
@@ -208,12 +327,42 @@ pub struct Route {
     pub principals: Vec<String>,
     #[serde(default)]
     pub labels: Vec<String>,
+    /// Root-relative path prefixes its sessions' workspaces must be under;
+    /// none: any workspace (designs/agent-workspaces.md §6).
+    #[serde(default)]
+    pub paths: Vec<String>,
     #[serde(default)]
     pub launch: RouteLaunch,
     #[serde(default)]
     pub results: bool,
     #[serde(default)]
     pub auto_report: AutoReport,
+}
+
+impl Route {
+    /// Whether a workspace at `path` (relative to its root) is one this
+    /// route covers: any, without `paths`; else one at or under one of
+    /// them, by component (`proj-a` covers `proj-a/x`, not `proj-ab`).
+    pub fn covers_path(&self, path: &str) -> bool {
+        self.paths.is_empty()
+            || self.paths.iter().any(|prefix| {
+                path == prefix
+                    || path
+                        .strip_prefix(prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+    }
+
+    /// The directory a launch on message uses when the send names none:
+    /// the route's one `paths` entry, under the first root where it is an
+    /// existing directory (designs/agent-workspaces.md §6); none with no
+    /// entry or several.
+    pub fn launch_path(&self) -> Option<&str> {
+        match self.paths.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
 }
 
 fn principal_ok(principal: &str) -> bool {
@@ -290,6 +439,126 @@ fn schema_error(text: &str, error: &toml::de::Error) -> anyhow::Error {
     }
 }
 
+/// Why this build doesn't support `runtime.toml` as read (`table`, any
+/// TOML), naming the field: another `version` than
+/// [`CONFIG_VERSION`] (no shim, no migration: the owner rewrites the file),
+/// or a profile's `cwd` or `project`, which version 2 moved to workspaces.
+fn version_problem(version: Option<&toml::Value>) -> Option<String> {
+    let version = match version {
+        None => return Some(format!("runtime.toml needs `version = {CONFIG_VERSION}`")),
+        Some(toml::Value::Integer(v)) => *v,
+        Some(_) => return Some("runtime.toml's `version` must be an integer".into()),
+    };
+    (version != i64::from(CONFIG_VERSION)).then(|| {
+        format!(
+            "runtime.toml version {version} isn't supported: this build reads version \
+             {CONFIG_VERSION}, where profiles name no directory and launches go into workspaces \
+             under `[workspaces] roots`; rewrite the file (Atem never does)"
+        )
+    })
+}
+
+fn unsupported(table: &toml::Table) -> Result<()> {
+    if let Some(problem) = version_problem(table.get("version")) {
+        bail!("{problem}; {CONFIG_DESIGN}");
+    }
+    let profiles = table
+        .get("profiles")
+        .and_then(toml::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for profile in profiles.iter().filter_map(toml::Value::as_table) {
+        for field in ["cwd", "project"] {
+            if profile.contains_key(field) {
+                let id = profile
+                    .get("id")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or("?");
+                bail!(
+                    "profile `{id}`: `{field}` isn't supported in version {CONFIG_VERSION}: a \
+                     profile names no directory; a launch names its workspace under \
+                     `[workspaces] roots`; {CONFIG_DESIGN}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What is wrong with `[workspaces]` and `[[repos]]`, if anything: the
+/// roots' form (their place on disk is [`Config::roots`]'), the repos'
+/// keys, URLs and ref patterns, within the bounds the wire carries.
+fn bounds_problem(workspaces: &WorkspacesConfig, repos: &[RepoConfig]) -> Option<String> {
+    use atem_client::session::workspace::{
+        MAX_REF_PATTERNS, MAX_REPOS, MAX_ROOTS, is_repo_key, ref_pattern_ok, root_ok,
+    };
+    let roots = &workspaces.roots;
+    if roots.is_empty() {
+        return Some(
+            "[workspaces]: roots must list at least one directory every workspace lives under"
+                .into(),
+        );
+    }
+    if roots.len() > MAX_ROOTS {
+        return Some(format!("[workspaces]: at most {MAX_ROOTS} roots"));
+    }
+    let mut seen = BTreeSet::new();
+    for root in roots {
+        let form = root_ok(root)
+            && (root.starts_with('/') || root == "~" || root.starts_with("~/"))
+            && !root.split('/').any(|c| c == "." || c == "..");
+        if !form {
+            return Some(format!(
+                "[workspaces]: root {root:?} must be an absolute path or `~/…`, with no `.` or \
+                 `..` component"
+            ));
+        }
+        if !seen.insert(root.as_str()) {
+            return Some(format!("[workspaces]: root {root:?} is listed twice"));
+        }
+    }
+    if repos.len() > MAX_REPOS {
+        return Some(format!("at most {MAX_REPOS} repos"));
+    }
+    let mut keys = BTreeSet::new();
+    for r in repos {
+        let problem = if !is_repo_key(&r.repo) {
+            Some(
+                "repo must be a project key, `<host>/<path>` in lowercase with no scheme or \
+                 user (as `github.com/your-org/repo`)"
+                    .to_string(),
+            )
+        } else if !keys.insert(r.repo.as_str()) {
+            Some("repo is listed twice".into())
+        } else if r.url.trim().is_empty() || r.url.chars().any(char::is_control) {
+            Some("url must name where to clone it from".into())
+        } else if r.refs.is_empty() || r.refs.len() > MAX_REF_PATTERNS {
+            Some(format!(
+                "refs must list 1 to {MAX_REF_PATTERNS} patterns (`*` allows every branch and tag)"
+            ))
+        } else {
+            // Each of the wire's form, each once (`RepoBound::valid`).
+            let mut patterns = BTreeSet::new();
+            r.refs.iter().find_map(|p| {
+                if !ref_pattern_ok(p) {
+                    Some(format!(
+                        "ref pattern {p:?} must be a branch or tag name, `<prefix>/*` or `*` (no \
+                         leading `-`, no `..`, no other `*`)"
+                    ))
+                } else if !patterns.insert(p.as_str()) {
+                    Some(format!("ref pattern {p:?} is listed twice"))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(problem) = problem {
+            return Some(format!("repo `{}`: {problem}", r.repo));
+        }
+    }
+    None
+}
+
 fn private_read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut file = OpenOptions::new()
@@ -318,6 +587,12 @@ fn private_read(path: &Path, limit: u64) -> Result<Vec<u8>> {
 impl Config {
     /// The private configuration at `dir`.
     pub fn load(dir: &Path) -> Result<Self> {
+        Self::load_checked(dir).map(|(config, _)| config)
+    }
+
+    /// [`Config::load`], with the roots it checked on disk (an enabled
+    /// host's), so a caller needn't check them again.
+    pub fn load_checked(dir: &Path) -> Result<(Self, Option<super::workspaces::Roots>)> {
         let path = dir.join(CONFIG_FILE);
         let bytes = match private_read(&path, 256 * 1024) {
             Ok(bytes) => bytes,
@@ -325,15 +600,33 @@ impl Config {
                 if e.downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
             {
-                return Ok(Self::default());
+                return Ok((Self::default(), None));
             }
             Err(e) => return Err(e).context("reading host configuration"),
         };
         let text = std::str::from_utf8(&bytes).context("runtime.toml is not UTF-8")?;
+        // What this build doesn't support is named first, before the
+        // strict reader's own reason (an unknown field) hides it.
+        let table: toml::Table = toml::from_str(text).map_err(|e| schema_error(text, &e))?;
+        unsupported(&table)?;
         let mut config: Self = toml::from_str(text).map_err(|e| schema_error(text, &e))?;
         config.inherit(paired_member(dir));
         config.validate()?;
-        Ok(config)
+        // An enabled host's roots are checked on disk (they must exist,
+        // be this user's, have no symlinked component and not overlap).
+        let roots = if config.enabled {
+            Some(config.roots()?)
+        } else {
+            None
+        };
+        Ok((config, roots))
+    }
+
+    /// The roots as [`Roots`], checked on disk ([`Roots::new`]): an error
+    /// names the root and points to the design.
+    pub fn roots(&self) -> Result<super::workspaces::Roots> {
+        super::workspaces::Roots::new(&self.workspaces.roots)
+            .map_err(|e| anyhow!("[workspaces]: {e:#}; {CONFIG_DESIGN}"))
     }
 
     /// Profiles and routes that name no principals are open to `paired`,
@@ -351,8 +644,15 @@ impl Config {
     /// Check the file's syntax and approvals independently of runtime features.
     pub fn validate(&self) -> Result<()> {
         use atem_client::session::wire::is_opaque_id;
-        if self.version != 1 || self.profiles.len() > 64 || self.routes.len() > 64 {
-            bail!("host config needs version = 1 and at most 64 profiles/routes");
+        if let Some(problem) = version_problem(Some(&toml::Value::Integer(i64::from(self.version))))
+        {
+            bail!("{problem}; {CONFIG_DESIGN}");
+        }
+        if self.profiles.len() > 64 || self.routes.len() > 64 {
+            bail!("runtime.toml holds at most 64 profiles and 64 routes");
+        }
+        if let Some(problem) = bounds_problem(&self.workspaces, &self.repos) {
+            bail!("{problem}; {CONFIG_DESIGN}");
         }
         if let Some(problem) = labels_problem(&self.instance.labels) {
             bail!("[instance]: {problem}");
@@ -375,13 +675,6 @@ impl Config {
                 Some("label must be 1-128 bytes with no control character".into())
             } else if !matches!(p.provider.as_str(), "claude" | "codex") {
                 Some("provider must be `claude` or `codex`".into())
-            } else if !p.cwd.is_absolute() {
-                Some("cwd must be an absolute path".into())
-            } else if p.project.is_empty() {
-                Some(
-                    "project must name the cwd's project (its Git remote, else `local:<folder>`)"
-                        .into(),
-                )
             } else if let Some(problem) = principals_problem(&p.principals, false) {
                 Some(problem)
             } else if p.args.len() > super::protocol::MAX_ARGS
@@ -424,6 +717,8 @@ impl Config {
                 Some("launch on message supports Claude Code profiles only for now".into())
             } else if let Some(problem) = labels_problem(&r.labels) {
                 Some(problem)
+            } else if let Some(problem) = paths_problem(&r.paths) {
+                Some(problem)
             } else {
                 principals_problem(&r.principals, true)
             };
@@ -444,8 +739,9 @@ impl Config {
     /// The route or profile approval a task was accepted under (`a`) is no
     /// longer this one: the route is gone or has another revision or
     /// profile, no longer names the task's principal, or its profile has
-    /// another revision or project (host-work v1, and the delegated start
-    /// check's condition 4).
+    /// another revision (host-work v1, and the delegated start check's
+    /// condition 4). A profile names no project: a task's is its session's
+    /// workspace's, fixed at launch.
     pub fn route_changed(&self, a: &Accepted) -> bool {
         self.route_changed_as(a, &a.principal)
     }
@@ -465,20 +761,10 @@ impl Config {
             || !route.principals.iter().any(|p| p == consent)
             || profile.id != a.profile_id
             || profile.revision != a.profile_revision
-            || profile.project != a.project
     }
 }
 
 impl Profile {
-    pub fn scope_key(&self) -> String {
-        format!(
-            "profile:{}:{}:{}",
-            self.id,
-            self.revision,
-            atem_client::session::host_work::digest(self.project.as_bytes())
-        )
-    }
-
     pub fn permits(&self, authority: &Authority) -> bool {
         authority.allows(Need::Op(Op::Launch))
             && authority
@@ -497,21 +783,10 @@ impl Profile {
         }
     }
 
-    pub fn launch(
-        &self,
-        session_id: String,
-        process_gen: String,
-    ) -> Result<(SpawnRequest, LaunchEnv)> {
-        let cwd = self
-            .cwd
-            .canonicalize()
-            .context("approved project directory is unavailable")?;
-        if cwd != self.cwd || !cwd.is_dir() {
-            bail!("approved project directory changed; reapprove its canonical path");
-        }
-        if crate::memory::project::project_key_for(&cwd) != self.project {
-            bail!("approved Git project changed");
-        }
+    /// The launch environment this profile approves: the runtime's basic
+    /// variables, then its `env_names` from the runtime's own environment,
+    /// then its `env_file`'s values (only names it approves).
+    pub fn env(&self) -> Result<LaunchEnv> {
         let mut env = BTreeMap::new();
         for name in [
             "HOME",
@@ -550,6 +825,22 @@ impl Profile {
         let env = LaunchEnv(env.into_iter().collect());
         crate::session::check_env(&env.to_os())
             .map_err(|_| anyhow!("profile environment is invalid or too large"))?;
+        Ok(env)
+    }
+
+    /// This profile launched in `dir` (its workspace's directory, resolved
+    /// and checked by the launch, and again by its guard and its worker at
+    /// the spawn boundary) as `session_id`: the worker request and the
+    /// launch environment. `no_repo_config`: the repo's own agent
+    /// configuration stays out (designs/agent-workspaces.md §5).
+    pub fn launch_in(
+        &self,
+        dir: &Path,
+        session_id: String,
+        process_gen: String,
+        no_repo_config: bool,
+    ) -> Result<(SpawnRequest, LaunchEnv)> {
+        let env = self.env()?;
         Ok((
             SpawnRequest {
                 session_id: crate::session::SessionId::parse(&session_id)
@@ -558,9 +849,11 @@ impl Profile {
                 provider: crate::session::Provider::from_alias(&self.provider)
                     .ok_or_else(|| anyhow!("unknown provider"))?,
                 args: self.args.clone(),
-                cwd,
+                cwd: dir.to_path_buf(),
                 rows: 24,
                 cols: 100,
+                workspace: None,
+                no_repo_config,
             },
             env,
         ))
@@ -575,6 +868,9 @@ pub struct LaunchRecord {
     pub expires_at: u64,
     pub digest: String,
     pub status: LaunchStatus,
+    /// The workspace it launches in, as resolved when it was reserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<super::workspace_launch::LaunchedWorkspace>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3077,17 +3373,15 @@ fn senders_after_restart(dir: &Path, config: &Config) -> String {
     }
 }
 
-/// What `atem runtime check` checks, as this build reads it: the file, then
-/// each profile's directory, project and environment file. Prints nothing;
-/// `atem runtime restart` and a replacement by another build run it first.
+/// What `atem runtime check` checks, as this build reads it: the file (an
+/// enabled host's roots on disk too), then each profile's environment.
+/// Prints nothing; `atem runtime restart` and a replacement by another
+/// build run it first.
 pub fn validate(dir: &Path) -> Result<Config> {
     let config = Config::load(dir)?;
     for profile in &config.profiles {
         profile
-            .launch(
-                crate::session::SessionId::new().to_string(),
-                uuid::Uuid::new_v4().to_string(),
-            )
+            .env()
             .with_context(|| format!("checking profile `{}`", profile.id))?;
     }
     Ok(config)
@@ -3124,6 +3418,14 @@ fn route_lines(route: &Route, named: &dyn Fn(&[String]) -> String) -> Vec<String
             named(&principals)
         ),
         format!(
+            "    workspaces: {}",
+            if route.paths.is_empty() {
+                "any".to_string()
+            } else {
+                format!("under {}", route.paths.join(", "))
+            }
+        ),
+        format!(
             "    labels: {}; launch: {}; results: {}; auto_report: {}",
             route.labels.join(", "),
             match route.launch {
@@ -3143,6 +3445,39 @@ fn route_lines(route: &Route, named: &dyn Fn(&[String]) -> String) -> Vec<String
              hosts of that signed project (both may name the same project)"
                 .into(),
         );
+    }
+    lines
+}
+
+/// What `atem runtime check` prints of the owner's bounds: the workspace
+/// roots (and, while hosting is off, why they wouldn't do once it is on),
+/// the limits, and the repos Atem may clone with their ref patterns; the
+/// limits and the repos marked as not used before created workspaces
+/// (Stage 2, designs/agent-workspaces.md §8).
+fn bounds_lines(config: &Config) -> Vec<String> {
+    let w = &config.workspaces;
+    let mut lines = vec![format!("Workspace roots: {}", w.roots.join(", "))];
+    if !config.enabled
+        && let Err(error) = config.roots()
+    {
+        lines.push(format!("  not usable once hosting is on: {error:#}"));
+    }
+    lines.push(format!(
+        "Created workspaces' limits (not used before created workspaces, Stage 2): \
+         idle_days = {}; max = {}; min_free_gb = {}",
+        w.idle_days, w.max, w.min_free_gb
+    ));
+    lines.push(format!(
+        "{} repo(s) Atem may clone (not used before created workspaces, Stage 2).",
+        config.repos.len()
+    ));
+    for r in &config.repos {
+        lines.push(format!(
+            "  {}: refs {}; agent_config = {}",
+            r.repo,
+            r.refs.join(", "),
+            r.agent_config
+        ));
     }
     lines
 }
@@ -3188,12 +3523,15 @@ pub fn check(dir: &Path) -> Result<()> {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    for line in bounds_lines(&config) {
+        println!("{line}");
+    }
+    println!("{} launch profile(s).", config.profiles.len());
     for profile in &config.profiles {
         println!(
-            "  {}: {} in {} (revision {}); may launch: {}",
+            "  {}: {} (revision {}); may launch: {}",
             profile.id,
             profile.provider,
-            profile.cwd.display(),
             profile.revision,
             named(&profile.principals)
         );
@@ -3256,6 +3594,7 @@ mod tests {
                 process_gen: uuid::Uuid::new_v4().to_string(),
                 state: LaunchState::Starting,
             },
+            workspace: None,
         }
     }
     fn task() -> WorkRecord {
@@ -4954,6 +5293,7 @@ mod tests {
                     route: None,
                 },
                 launch: false,
+                workspace: None,
                 context: vec![ContextSpec::Memory {
                     memory: Box::new(memory()),
                 }],
@@ -5191,6 +5531,7 @@ mod tests {
                 route: None,
             },
             launch: false,
+            workspace: None,
             context: vec![crate::runtime::collab_context::ContextSpec::Memory {
                 memory: Box::new(memory()),
             }],
@@ -5785,42 +6126,32 @@ mod tests {
             revision: 1,
             label: "Backend".into(),
             provider: "codex".into(),
-            project: crate::memory::project::project_key_for(&cwd),
-            cwd: cwd.clone(),
             args: vec!["--profile".into(), "oss".into()],
             principals: vec!["member:phone".into()],
             env_names: vec!["CUSTOM_BASE_URL".into()],
             env_file: Some(env_file.clone()),
         };
-        let (request, env) = p
-            .launch(
+        let launch = |p: &Profile| {
+            p.launch_in(
+                &cwd,
                 crate::session::SessionId::new().to_string(),
                 uuid::Uuid::new_v4().to_string(),
+                true,
             )
-            .unwrap();
+        };
+        let (request, env) = launch(&p).unwrap();
         assert_eq!(request.args, vec!["--profile", "oss"]);
+        // The workspace's directory, and what the launch decided of it.
+        assert_eq!(request.cwd, cwd);
+        assert!(request.no_repo_config && request.workspace.is_none());
         assert!(
             env.0
                 .iter()
                 .any(|(k, v)| k == "CUSTOM_BASE_URL" && v == "http://127.0.0.1:9000")
         );
-        std::fs::write(env_file, r#"{"UNAPPROVED":"value"}"#).unwrap();
-        assert!(
-            p.launch(
-                crate::session::SessionId::new().to_string(),
-                uuid::Uuid::new_v4().to_string()
-            )
-            .is_err()
-        );
-        let mut p = p;
-        p.project = "different/project".into();
-        assert!(
-            p.launch(
-                crate::session::SessionId::new().to_string(),
-                uuid::Uuid::new_v4().to_string()
-            )
-            .is_err()
-        );
+        std::fs::write(&env_file, r#"{"UNAPPROVED":"value"}"#).unwrap();
+        assert!(launch(&p).is_err());
+        assert!(p.env().is_err());
     }
 
     fn load_error(dir: &Path) -> String {
@@ -5836,17 +6167,26 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    /// A version 2 file with only the `[host_senders]` opt-in (hosting
+    /// off).
+    const SENDERS_ON: &str =
+        "version = 2\n[workspaces]\nroots = [\"~\"]\n[host_senders]\nenabled = true\n";
+
+    /// A version 2 file: hosting on, this user's home as the one
+    /// workspace root (it exists wherever the tests run), a Codex profile
+    /// and its route.
     const PROFILE: &str = r#"
-version = 1
+version = 2
 enabled = true
+
+[workspaces]
+roots = ["~"]
 
 [[profiles]]
 id = "backend-codex"
 revision = 1
 label = "Backend Codex"
 provider = "codex"
-cwd = "/tmp/backend"
-project = "local:backend"
 
 [[routes]]
 id = "backend"
@@ -5874,8 +6214,8 @@ profile_id = "backend-codex"
         write_config(
             dir.path(),
             &PROFILE.replace(
-                "project = \"local:backend\"\n",
-                "project = \"local:backend\"\nprincipals = [\"service:svc-1\"]\n",
+                "provider = \"codex\"\n",
+                "provider = \"codex\"\nprincipals = [\"service:svc-1\"]\n",
             ),
         );
         let config = Config::load(dir.path()).unwrap();
@@ -5891,16 +6231,16 @@ profile_id = "backend-codex"
         crate::pairing::tests::write_bound(dir.path(), "astation-X1", 2, "binding-1", ("s", "t"));
         write_config(
             dir.path(),
-            &PROFILE.replace("project = \"local:backend\"\n", ""),
+            &PROFILE.replace("label = \"Backend Codex\"\n", ""),
         );
         let error = load_error(dir.path());
         assert!(error.starts_with("invalid runtime.toml (line "), "{error}");
-        assert!(error.contains("missing field `project`"), "{error}");
+        assert!(error.contains("missing field `label`"), "{error}");
         write_config(
             dir.path(),
             &PROFILE.replace(
-                "project = \"local:backend\"\n",
-                "project = \"local:backend\"\nprincipals = [\"member:YOUR ASTATION\"]\n",
+                "provider = \"codex\"\n",
+                "provider = \"codex\"\nprincipals = [\"member:YOUR ASTATION\"]\n",
             ),
         );
         let error = load_error(dir.path());
@@ -5996,6 +6336,313 @@ profile_id = "backend-codex"
                 }
             }
         }
+    }
+
+    /// [`PROFILE`] with `extra` after its route, loaded through `inherit`
+    /// and `validate` (no disk): its error, if any.
+    fn v2_error(text: &str) -> Option<String> {
+        let mut config: Config = match toml::from_str(text) {
+            Ok(config) => config,
+            Err(error) => return Some(error.to_string()),
+        };
+        config.inherit(Some("member:owner".into()));
+        config.validate().err().map(|e| e.to_string())
+    }
+
+    /// designs/agent-workspaces.md §2, §8: this build reads version 2 only.
+    /// A version 1 file (or none, or another) is refused saying so and
+    /// where to read why, before the strict reader's own reason; so is a
+    /// profile with `cwd` or `project`, naming the field. Hosting stays off;
+    /// Atem never rewrites the file.
+    #[test]
+    fn an_unsupported_runtime_toml_is_refused_naming_why() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::pairing::tests::write_bound(dir.path(), "astation-X1", 2, "binding-1", ("s", "t"));
+        let v1 = "version = 1\nenabled = true\n[[profiles]]\nid = \"backend\"\nrevision = 1\n\
+                  label = \"Backend\"\nprovider = \"codex\"\ncwd = \"/tmp/backend\"\n\
+                  project = \"local:backend\"\n";
+        write_config(dir.path(), v1);
+        let error = load_error(dir.path());
+        assert!(
+            error.starts_with("runtime.toml version 1 isn't supported: "),
+            "{error}"
+        );
+        assert!(error.ends_with(CONFIG_DESIGN), "{error}");
+        write_config(dir.path(), "enabled = false\n");
+        let error = load_error(dir.path());
+        assert!(
+            error.starts_with("runtime.toml needs `version = 2`"),
+            "{error}"
+        );
+        write_config(dir.path(), "version = 3\n");
+        assert!(load_error(dir.path()).starts_with("runtime.toml version 3 isn't supported"));
+        for field in ["cwd = \"/tmp/backend\"", "project = \"local:backend\""] {
+            write_config(
+                dir.path(),
+                &PROFILE.replace(
+                    "provider = \"codex\"\n",
+                    &format!("provider = \"codex\"\n{field}\n"),
+                ),
+            );
+            let error = load_error(dir.path());
+            let name = field.split(' ').next().unwrap();
+            assert!(
+                error.starts_with(&format!(
+                    "profile `backend-codex`: `{name}` isn't supported in version 2"
+                )),
+                "{error}"
+            );
+            assert!(error.contains(CONFIG_DESIGN), "{error}");
+        }
+        // The same version check without the file (a configuration built in
+        // memory).
+        let mut config: Config = toml::from_str(PROFILE).unwrap();
+        config.inherit(Some("member:owner".into()));
+        config.version = 1;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .starts_with("runtime.toml version 1 isn't supported")
+        );
+    }
+
+    /// `[workspaces]`: `roots` required (at least one, at most 64, each
+    /// absolute or `~/…`, no `.` or `..`, listed once); the defaults.
+    /// `[[repos]]`: a project key, a URL, ref patterns of the wire's form.
+    /// A route's `paths`: relative to a root.
+    #[test]
+    fn workspaces_repos_and_route_paths_are_checked() {
+        let config: Config = toml::from_str(PROFILE).unwrap();
+        assert_eq!(
+            (
+                config.workspaces.idle_days,
+                config.workspaces.max,
+                config.workspaces.min_free_gb
+            ),
+            (14, 64, 10)
+        );
+        assert!(config.repos.is_empty() && config.routes[0].paths.is_empty());
+        let roots = "[workspaces]\nroots = [\"~\"]\n";
+        let with_roots = |replacement: &str| PROFILE.replace(roots, replacement);
+        for (text, problem) in [
+            (with_roots(""), "[workspaces]: roots must list at least one"),
+            (
+                with_roots("[workspaces]\nroots = []\n"),
+                "[workspaces]: roots must list at least one",
+            ),
+            (
+                with_roots("[workspaces]\nroots = [\"relative/dir\"]\n"),
+                "must be an absolute path or `~/…`",
+            ),
+            (
+                with_roots("[workspaces]\nroots = [\"/srv/../etc\"]\n"),
+                "must be an absolute path or `~/…`",
+            ),
+            (
+                with_roots("[workspaces]\nroots = [\"~user\"]\n"),
+                "must be an absolute path or `~/…`",
+            ),
+            (
+                with_roots("[workspaces]\nroots = [\"/srv\", \"/srv\"]\n"),
+                "root \"/srv\" is listed twice",
+            ),
+        ] {
+            let error = v2_error(&text).unwrap();
+            assert!(error.contains(problem), "{text}: {error}");
+            assert!(error.ends_with(CONFIG_DESIGN), "{error}");
+        }
+        let too_many: Vec<String> = (0..65).map(|i| format!("\"/srv/r{i}\"")).collect();
+        let error = v2_error(&with_roots(&format!(
+            "[workspaces]\nroots = [{}]\n",
+            too_many.join(",")
+        )))
+        .unwrap();
+        assert!(error.contains("at most 64 roots"), "{error}");
+        // Repos.
+        let repo = |fields: &str| format!("{PROFILE}\n[[repos]]\n{fields}\n");
+        let ok = repo(
+            "repo = \"github.com/agora-build/atem\"\nurl = \"git@github.com:Agora-Build/Atem.git\"",
+        );
+        let mut config: Config = toml::from_str(&ok).unwrap();
+        config.inherit(Some("member:owner".into()));
+        config.validate().unwrap();
+        assert_eq!(config.repos[0].refs, ["*"]);
+        assert!(!config.repos[0].agent_config);
+        let url = "url = \"git@github.com:Agora-Build/Atem.git\"";
+        for (fields, problem) in [
+            (
+                format!("repo = \"github.com/Agora-Build/Atem\"\n{url}"),
+                "repo must be a project key",
+            ),
+            (
+                format!("repo = \"https://github.com/agora-build/atem\"\n{url}"),
+                "repo must be a project key",
+            ),
+            (
+                "repo = \"github.com/agora-build/atem\"\nurl = \"\"".to_string(),
+                "url must name where to clone it from",
+            ),
+            (
+                format!("repo = \"github.com/agora-build/atem\"\n{url}\nrefs = []"),
+                "refs must list 1 to 64 patterns",
+            ),
+        ] {
+            let error = v2_error(&repo(&fields)).unwrap();
+            assert!(error.contains(problem), "{fields}: {error}");
+        }
+        for pattern in ["**", "a*b", "-x", "release/**", "a..b", "*/x"] {
+            let error = v2_error(&repo(&format!(
+                "repo = \"github.com/agora-build/atem\"\n{url}\nrefs = [\"main\", {pattern:?}]"
+            )))
+            .unwrap();
+            assert!(
+                error.starts_with("repo `github.com/agora-build/atem`: ref pattern"),
+                "{pattern}: {error}"
+            );
+        }
+        let error = v2_error(&format!(
+            "{}{}",
+            repo(&format!("repo = \"github.com/a/b\"\n{url}")),
+            format_args!("[[repos]]\nrepo = \"github.com/a/b\"\n{url}\n")
+        ))
+        .unwrap();
+        assert!(error.contains("repo is listed twice"), "{error}");
+        // A pattern listed twice: the wire's bounds refuse it (review I2).
+        let error = v2_error(&repo(&format!(
+            "repo = \"github.com/agora-build/atem\"\n{url}\nrefs = [\"main\", \"release/*\", \"main\"]"
+        )))
+        .unwrap();
+        assert!(
+            error.starts_with(
+                "repo `github.com/agora-build/atem`: ref pattern \"main\" is listed twice"
+            ),
+            "{error}"
+        );
+        // A route's paths.
+        for path in [
+            "/abs", "a/../b", "..", "a//b", "a/", ".", ".hidden", "a/.cache",
+        ] {
+            let error = v2_error(&format!("{PROFILE}paths = [{path:?}]")).unwrap();
+            assert!(
+                error.starts_with(&format!("route `backend`: paths: {path:?} must be")),
+                "{path}: {error}"
+            );
+        }
+        assert!(v2_error(&format!("{PROFILE}paths = [\"proj-a\", \"team/b\"]")).is_none());
+    }
+
+    /// A ref pattern: an exact name, `prefix/*` (any depth under it, not
+    /// the prefix itself), `*` (every name).
+    #[test]
+    fn ref_patterns_match_as_documented() {
+        let patterns = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(ref_allowed(&patterns(&["main"]), "main"));
+        assert!(!ref_allowed(&patterns(&["main"]), "main2"));
+        let release = patterns(&["release/*"]);
+        assert!(ref_allowed(&release, "release/1"));
+        assert!(ref_allowed(&release, "release/a/b"));
+        assert!(!ref_allowed(&release, "release"));
+        assert!(!ref_allowed(&release, "release/"));
+        assert!(!ref_allowed(&release, "releases/1"));
+        let all = patterns(&["*"]);
+        assert!(ref_allowed(&all, "main") && ref_allowed(&all, "v2/x/y"));
+        assert!(ref_allowed(&patterns(&["main", "v2/*"]), "v2/x"));
+        assert!(!ref_allowed(&[], "main"));
+    }
+
+    /// A route covers a workspace's path by component; with no `paths`,
+    /// every one.
+    #[test]
+    fn a_route_covers_paths_by_component() {
+        let mut config: Config = toml::from_str(PROFILE).unwrap();
+        let route = &mut config.routes[0];
+        assert!(route.covers_path("anything/at/all") && route.covers_path(""));
+        assert_eq!(route.launch_path(), None);
+        route.paths = vec!["proj-a".into()];
+        assert!(route.covers_path("proj-a") && route.covers_path("proj-a/sub"));
+        assert!(!route.covers_path("proj-ab") && !route.covers_path("x/proj-a"));
+        assert_eq!(route.launch_path(), Some("proj-a"));
+        route.paths.push("team/b".into());
+        assert!(route.covers_path("team/b/c") && !route.covers_path("team"));
+        assert_eq!(route.launch_path(), None);
+    }
+
+    /// An enabled host's roots are checked on disk at load: each must be an
+    /// existing directory of this user's with no symlinked component, and
+    /// none may be inside another; the error names the root and points to
+    /// the design. A disabled file loads whatever its roots.
+    #[test]
+    fn an_enabled_hosts_roots_are_checked_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        crate::pairing::tests::write_bound(&base, "astation-X1", 2, "binding-1", ("s", "t"));
+        let with_roots = |roots: &[&Path]| {
+            let list: Vec<String> = roots.iter().map(|r| format!("{r:?}")).collect();
+            PROFILE.replace("roots = [\"~\"]", &format!("roots = [{}]", list.join(", ")))
+        };
+        let (a, inner, missing) = (base.join("a"), base.join("a/inner"), base.join("missing"));
+        std::fs::create_dir_all(&inner).unwrap();
+        write_config(&base, &with_roots(&[&a]));
+        let config = Config::load(&base).unwrap();
+        assert_eq!(config.roots().unwrap().configured(), [a.to_str().unwrap()]);
+        write_config(&base, &with_roots(&[&missing]));
+        let error = load_error(&base);
+        assert!(
+            error.starts_with("[workspaces]: workspace root "),
+            "{error}"
+        );
+        assert!(error.contains(missing.to_str().unwrap()), "{error}");
+        assert!(error.ends_with(CONFIG_DESIGN), "{error}");
+        write_config(&base, &with_roots(&[&a, &inner]));
+        let error = load_error(&base);
+        assert!(error.contains("overlap"), "{error}");
+        assert!(
+            error.contains(a.to_str().unwrap()) && error.contains(inner.to_str().unwrap()),
+            "{error}"
+        );
+        // Hosting off: loads, and `atem runtime check` says why the roots
+        // wouldn't do.
+        write_config(
+            &base,
+            &with_roots(&[&missing]).replace("enabled = true", "enabled = false"),
+        );
+        let config = Config::load(&base).unwrap();
+        assert!(config.roots().is_err());
+        assert!(
+            bounds_lines(&config)
+                .iter()
+                .any(|line| line.starts_with("  not usable once hosting is on: ")),
+            "{:?}",
+            bounds_lines(&config)
+        );
+        // The limits and the repos act only once created workspaces are
+        // built (Stage 2): said so.
+        let lines = bounds_lines(&config);
+        for what in [
+            "idle_days = 14; max = 64; min_free_gb = 10",
+            "repo(s) Atem may clone",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(what)
+                    && line.contains("not used before created workspaces, Stage 2")),
+                "{lines:?}"
+            );
+        }
+    }
+
+    /// The installed example (`atem runtime start` writes it) loads, as
+    /// version 2 with its roots, and with hosting off.
+    #[test]
+    fn the_example_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), EXAMPLE);
+        let config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.version, CONFIG_VERSION);
+        assert!(!config.enabled);
+        assert_eq!(config.workspaces.roots, ["~/Dev"]);
+        assert!(config.profiles.is_empty() && config.routes.is_empty());
     }
 
     #[test]
@@ -6198,8 +6845,8 @@ profile_id = "backend-codex"
             senders_after_restart(dir.path(), &Config::load(dir.path()).unwrap())
         };
         let base = PROFILE.replace(
-            "project = \"local:backend\"\n",
-            "project = \"local:backend\"\nprincipals = [\"member:owner\"]\n",
+            "provider = \"codex\"\n",
+            "provider = \"codex\"\nprincipals = [\"member:owner\"]\n",
         );
         let base = format!("{base}principals = [\"member:owner\"]\n");
         let on = format!("{base}\n[host_senders]\nenabled = true\n");
@@ -6224,7 +6871,7 @@ profile_id = "backend-codex"
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
-            "version = 1\nnot_a_key = 1\n[host_senders]\nenabled = true\n",
+            "version = 2\nnot_a_key = 1\n[host_senders]\nenabled = true\n",
         );
         let (features, mode, line) = startup_logged(dir.path());
         assert_eq!((features, &mode), (HostFeatures::default(), &HostMode::Off));
@@ -6238,7 +6885,7 @@ profile_id = "backend-codex"
             ),
             "{line}"
         );
-        write_config(dir.path(), "version = 1\n[host_senders]\nenabled = true\n");
+        write_config(dir.path(), SENDERS_ON);
         let (features, mode, line) = startup_logged(dir.path());
         assert!(features.senders);
         assert_eq!(line, mode.log_line());
@@ -6248,8 +6895,8 @@ profile_id = "backend-codex"
     fn a_file_with_host_sender_routes_loads_after_opt_out() {
         let dir = tempfile::tempdir().unwrap();
         let text = PROFILE.replace(
-            "project = \"local:backend\"\n",
-            "project = \"local:backend\"\nprincipals = [\"member:owner\"]\n",
+            "provider = \"codex\"\n",
+            "provider = \"codex\"\nprincipals = [\"member:owner\"]\n",
         );
         let text = format!(
             r#"{text}principals = ["project:astation", "host:host-b"]
@@ -6870,7 +7517,7 @@ enabled = true
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(startup(dir.path()).0, HostFeatures::default());
         // An opt-in, whatever the store.
-        write_config(dir.path(), "version = 1\n[host_senders]\nenabled = true\n");
+        write_config(dir.path(), SENDERS_ON);
         let (features, mode) = startup(dir.path());
         assert!(features.delegated && features.senders && features.controls);
         assert_eq!(
@@ -6906,8 +7553,10 @@ enabled = true
     /// The dev-host artifact's two profiles (`scripts/dev-host/profiles`,
     /// packaged by `scripts/package-dev-host.sh`), installed under a ROOT as
     /// `env.sh setup` installs them: their routes consent to the signed
-    /// project, and each profile passes the launch check `atem
-    /// runtime check` runs (its directory, project and env file).
+    /// project and reach their profile's sessions in `$ROOT/work/<name>`,
+    /// the file loads with its root checked on disk, and each profile's
+    /// environment passes the check `atem runtime check` runs (its env
+    /// file).
     #[test]
     fn dev_host_profiles_load_with_host_senders() {
         let dir = tempfile::tempdir().unwrap();
@@ -6934,17 +7583,12 @@ enabled = true
             config.inherit(Some("member:owner".into()));
             config.validate().unwrap();
             assert!(config.enabled);
+            let roots = config.roots().unwrap();
+            assert_eq!(roots.configured(), [root.join("work").to_str().unwrap()]);
             let profile = config.profile(name).unwrap();
             assert_eq!(profile.provider, "claude");
-            assert_eq!(profile.project, format!("local:{name}"));
             assert_eq!(profile.principals, ["member:owner"]);
-            let (spawn, launch_env) = profile
-                .launch(
-                    crate::session::SessionId::new().to_string(),
-                    uuid::Uuid::new_v4().to_string(),
-                )
-                .unwrap();
-            assert_eq!(spawn.cwd, root.join("work").join(name));
+            let launch_env = profile.env().unwrap();
             let fake_dir = root.join("fake").join(name);
             assert!(launch_env.0.contains(&(
                 "FAKE_DIR".to_string(),
@@ -6952,6 +7596,8 @@ enabled = true
             )));
             let route = config.route(name).unwrap();
             assert_eq!(route.profile_id, name);
+            // The workspace `env.sh agent launch` runs it in, and no other.
+            assert!(route.covers_path(name) && !route.covers_path("elsewhere"));
             if name == "p2-genie" {
                 assert_eq!(route.principals, ["project:atem-p2-dev"]);
                 assert!(!config.collab.send && !route.results);
@@ -6967,7 +7613,8 @@ enabled = true
     /// their own, as before; a host-sender principal says what it accepts,
     /// and a route that has one says that a `project:` label addresses
     /// agents while a `project:` principal grants consent. Without one the
-    /// lines are main's.
+    /// lines are main's. The workspaces it reaches on a line of their own:
+    /// any, or those under its `paths`.
     #[test]
     fn check_prints_route_labels_and_principals_apart() {
         let plain = |list: &[String]| list.join(", ");
@@ -6978,17 +7625,20 @@ enabled = true
             [
                 "  backend -> backend-codex; may send: local, project:astation (the hosts of \
                  that signed project), host:host-b (that host)",
+                "    workspaces: any",
                 "    labels: project:astation, tag:auth; launch: off; results: false; \
                  auto_report: status",
                 "    a `project:` label addresses agents; a `project:` principal grants consent \
                  to the hosts of that signed project (both may name the same project)",
             ]
         );
-        let config = route_principals(r#"["local"]"#);
+        let mut config = route_principals(r#"["local"]"#);
+        config.routes[0].paths = vec!["proj-a".into(), "team/b".into()];
         assert_eq!(
             route_lines(&config.routes[0], &plain),
             [
                 "  backend -> backend-codex; may send: local",
+                "    workspaces: under proj-a, team/b",
                 "    labels: ; launch: off; results: false; auto_report: status",
             ]
         );

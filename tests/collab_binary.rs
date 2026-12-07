@@ -27,6 +27,17 @@ struct Rig {
     runtime: Option<Child>,
     config: String,
     context_hook: bool,
+    /// `ATEM_TEST_PTY_FAULTS` for the runtime (debug builds' hooks).
+    faults: Option<PathBuf>,
+}
+
+/// `runtime.toml`'s `[workspaces]` with the sandbox's home (canonical) as
+/// its root.
+fn home_root(sandbox: &Sandbox) -> String {
+    format!(
+        "[workspaces]\nroots = [{:?}]\n",
+        std::fs::canonicalize(&sandbox.home).unwrap()
+    )
 }
 
 impl Rig {
@@ -56,7 +67,12 @@ impl Rig {
             log.add_host(HOST, 1, &seed);
             write_pin(&sandbox.config(), &log, HOST, 1, &seed);
         }
-        let mut config = "version = 1\nenabled = true\n[instance]\nlabels = [\"project:collab\"]\n[collab]\nsend = true\n".to_string();
+        // The agents run in `home/<route>`: the workspaces under the root
+        // `home`, each route reaching its own (`paths`).
+        let mut config = format!(
+            "version = 2\nenabled = true\n{}[instance]\nlabels = [\"project:collab\"]\n[collab]\nsend = true\n",
+            home_root(&sandbox)
+        );
         for route in ["a", "b", "c"] {
             let cwd = sandbox.home.join(route);
             std::fs::create_dir_all(&cwd).unwrap();
@@ -67,8 +83,6 @@ id = {route:?}
 revision = 1
 label = {route:?}
 provider = "claude"
-cwd = {cwd:?}
-project = "local:{route}"
 principals = ["member:astation"]
 [[routes]]
 id = {route:?}
@@ -76,6 +90,7 @@ revision = 1
 profile_id = {route:?}
 labels = ["tag:{route}"]
 principals = ["local"]
+paths = ["{route}"]
 "#
             ));
         }
@@ -85,6 +100,7 @@ principals = ["local"]
             runtime: None,
             config,
             context_hook: false,
+            faults: None,
         }
     }
 
@@ -97,6 +113,9 @@ principals = ["local"]
         command.env_clear();
         if self.context_hook {
             command.env("ATEM_TEST_CONTEXT_DIR", context);
+        }
+        if let Some(faults) = &self.faults {
+            command.env("ATEM_TEST_PTY_FAULTS", faults);
         }
         self.runtime = Some(
             command
@@ -2468,7 +2487,7 @@ fn a_reply_during_a_pause_is_kept_and_delivered_after_it() {
     let (_, b) = rig.launch("b", "recipient");
     let id = rig.send(&a, 1, "tag:b", "answer while paused");
     let task = await_task(&rig, &id, &b);
-    rig.write_config("version = 1\nenabled = true\n[collab\n");
+    rig.write_config("version = 2\nenabled = true\n[collab\n");
     // A probe that reaches nobody: refused once the runtime saw the pause.
     let mut n = 10;
     within("the pause", || {
@@ -2865,6 +2884,86 @@ fn a_route_that_allows_launch_still_needs_the_flag() {
     assert!(!fake.join("events").exists(), "nothing was started");
 }
 
+/// designs/agent-workspaces.md §6: a launch on message runs in a
+/// workspace. A route with one `paths` entry launches there (above); one
+/// with several needs the send to name it: without `--workspace`, `--path`
+/// or `--create` the send is refused; with `--path <root>/<path>` (a
+/// workspace the route reaches) the agent starts there; one the route
+/// doesn't reach is refused; `--create` isn't built yet.
+#[test]
+fn a_launch_on_message_runs_in_the_workspace_the_send_names() {
+    let mut rig = Rig::new();
+    rig.config = rig
+        .config
+        .replace("paths = [\"c\"]", "paths = [\"c\", \"e\"]");
+    let fake = configure_launch(&mut rig);
+    let e = rig.sandbox.home.join("e");
+    std::fs::create_dir_all(&e).unwrap();
+    // As the root is configured (canonical: no symlinked component).
+    let e = std::fs::canonicalize(&e).unwrap();
+    let (_, a) = rig.launch("a", "sender");
+    let address = rig.address("c");
+    let send = |n: u32, extra: &[&str], text: &str| {
+        let mut args = vec!["message", "send", "--to", &address, "--launch"];
+        args.extend_from_slice(extra);
+        args.push(text);
+        rig.agent(&a, n, &args)
+    };
+    let refused = send(1, &[], "no workspace named");
+    assert_ne!(refused["code"], 0, "{refused}");
+    assert!(
+        refused["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("--launch needs --workspace, --path or --create"),
+        "{refused}"
+    );
+    let b = std::fs::canonicalize(rig.sandbox.home.join("b")).unwrap();
+    let elsewhere = send(
+        2,
+        &["--path", b.to_str().unwrap()],
+        "a workspace c doesn't reach",
+    );
+    assert_ne!(elsewhere["code"], 0, "{elsewhere}");
+    assert!(
+        elsewhere["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("not a workspace route `c` reaches"),
+        "{elsewhere}"
+    );
+    let create = send(3, &["--create"], "a new workspace");
+    assert_ne!(create["code"], 0, "{create}");
+    assert!(
+        create["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("creating workspaces isn't available yet"),
+        "{create}"
+    );
+    assert_eq!(rig.sessions(), 1, "nothing launched");
+    let named = send(
+        4,
+        &["--path", e.to_str().unwrap()],
+        "in the named workspace",
+    );
+    assert_eq!(named["code"], 0, "{named}");
+    within("the launched agent's prompt", || {
+        std::fs::read_to_string(fake.join("input"))
+            .unwrap_or_default()
+            .contains("in the named workspace")
+    });
+    let sessions = rig.request(json!({"op":"list"}), "sessions")["sessions"].clone();
+    assert!(
+        sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["cwd"].as_str() == e.to_str()),
+        "{sessions}"
+    );
+}
+
 /// Two senders ask for the same empty route at the same moment: one
 /// session starts and both tasks go to it.
 #[test]
@@ -2930,15 +3029,13 @@ fn a_ready_codex_session_still_receives_local_tasks() {
     );
     let cwd = rig.sandbox.home.join("d");
     std::fs::create_dir_all(&cwd).unwrap();
-    rig.config.push_str(&format!(
+    rig.config.push_str(
         r#"
 [[profiles]]
 id = "d"
 revision = 1
 label = "d"
 provider = "codex"
-cwd = {cwd:?}
-project = "local:d"
 principals = ["member:astation"]
 [[routes]]
 id = "d"
@@ -2946,8 +3043,9 @@ revision = 1
 profile_id = "d"
 labels = ["tag:d"]
 principals = ["local"]
-"#
-    ));
+paths = ["d"]
+"#,
+    );
     rig.start();
     let (_, a) = rig.launch("a", "sender");
     let fake = rig.sandbox.dir.path().join("codex-agent");
@@ -3044,13 +3142,18 @@ fn launch_stays_off_by_default() {
     );
 }
 
+/// A launch that can't start (here its profile's environment file names a
+/// variable the profile doesn't approve) fails its task; nothing starts.
 #[test]
 fn a_failed_launch_fails_its_task() {
     let mut rig = Rig::new();
     let _ = configure_launch(&mut rig);
-    std::fs::remove_dir(rig.sandbox.home.join("c")).unwrap();
+    private(
+        &rig.sandbox.dir.path().join("approved-environment.json"),
+        &json!({"UNAPPROVED": "value"}).to_string(),
+    );
     let (_, a) = rig.launch("a", "sender");
-    let id = rig.send_launch(&a, 1, "c", "missing approved cwd");
+    let id = rig.send_launch(&a, 1, "c", "an unapproved environment");
     within("failed launch task", || {
         rig.status(&id)["tasks"][0]["state"] == "failed"
     });
@@ -3067,6 +3170,37 @@ fn a_failed_launch_fails_its_task() {
             .len(),
         1
     );
+}
+
+/// A launch whose workspace goes while it waits for its spawn (held there,
+/// `hold_launches`): the spawn's check finds the directory gone, the
+/// launch fails and so does its task; nothing starts.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS hook"
+)]
+fn a_launch_whose_workspace_went_before_its_spawn_fails_its_task() {
+    let mut rig = Rig::unstarted();
+    let faults = rig.sandbox.dir.path().join("faults");
+    std::fs::create_dir_all(&faults).unwrap();
+    rig.faults = Some(faults.clone());
+    rig.start();
+    let _ = configure_launch(&mut rig);
+    std::fs::write(faults.join("hold_launches"), "").unwrap();
+    let (_, a) = rig.launch("a", "sender");
+    let id = rig.send_launch(&a, 1, "c", "a workspace that goes");
+    within("the task waiting for its launch", || {
+        rig.status(&id)["tasks"][0]["state"] == "blocked"
+    });
+    std::fs::remove_dir_all(rig.sandbox.home.join("c")).unwrap();
+    std::fs::remove_file(faults.join("hold_launches")).unwrap();
+    within("failed launch task", || {
+        rig.status(&id)["tasks"][0]["state"] == "failed"
+    });
+    let detail = rig.status(&id)["tasks"][0]["detail"].clone();
+    assert!(detail.as_str().unwrap().contains("launch"), "{detail}");
+    assert_eq!(rig.sessions(), 1, "only the sender");
 }
 
 /// A local task queued behind a busy agent, then `runtime.toml` changed by
@@ -3189,7 +3323,7 @@ fn a_pause_waits_and_never_fences(pause: impl FnOnce(&str) -> String, reason: &s
 #[test]
 fn a_runtime_toml_that_stops_loading_pauses_local_work() {
     a_pause_waits_and_never_fences(
-        |_| "version = 1\nenabled = true\n[collab\n".to_string(),
+        |_| "version = 2\nenabled = true\n[collab\n".to_string(),
         "runtime.toml is not valid",
     );
 }

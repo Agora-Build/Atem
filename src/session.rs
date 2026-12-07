@@ -6,8 +6,11 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 const ID_PREFIX: &str = "ses-";
-const ID_CHARS: usize = 12;
-const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+/// How many random characters follow an id's prefix (sessions, and
+/// workspaces: `runtime::workspaces::new_workspace_id`).
+pub(crate) const ID_CHARS: usize = 12;
+/// The ids' alphabet: lowercase base32.
+pub(crate) const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
 /// `ses-` and 12 lowercase base32 characters (`[a-z2-7]`), random.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

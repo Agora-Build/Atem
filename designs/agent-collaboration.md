@@ -211,9 +211,19 @@ is refused when `runtime.toml` loads. Stage 1 launches no Codex session, since
 Codex reports nothing until a first prompt is typed in its terminal and a
 launched one would never become ready (that is fixed and tested separately
 before Codex launches are enabled). Codex sessions that are already running
-take queued tasks as usual once they are ready. Stage 1 reserves the launch
-request id, session id and process generation with the task before starting a
-worker, and waits until that session is ready. A send without `--launch` never
+take queued tasks as usual once they are ready. The launch runs in a
+workspace ([agent-workspaces.md](agent-workspaces.md) §6): the one the send
+names with `--workspace ws-…` (a recorded workspace) or `--path <dir>` (an
+existing directory under a root, not a root itself), else the route's one
+`paths` entry (the directory it names under the first root where it is one);
+a route with no `paths` entry or several refuses a send that names none
+(`--launch needs --workspace, --path or --create`), and the workspace must be
+one the route reaches. `--create` waits for created workspaces (the
+workspaces design's Stage 2). A host sender's `select` names no workspace,
+so its launch takes the route's one `paths` entry, else that recipient is
+refused `forbidden`. Stage 1 reserves the launch request id, session id and
+process generation with the task before starting a worker, and waits until
+that session is ready. A send without `--launch` never
 starts a session, but it can share a pending launch, including one that just
 started and whose project isn't known yet: that session is the route's agent. A
 failed launch fails the task (with the reason when the runtime refused to start
@@ -963,8 +973,11 @@ instances: the owner decided (2026-11-15) that they use only host senders.
 ## 13. Commands and configuration
 
 ```toml
-version = 1
+version = 2
 enabled = true              # explicit opt-in; installed sample is disabled
+
+[workspaces]
+roots = ["~/Dev"]           # where agents work: any directory under these (agent-workspaces.md §2)
 
 [instance]
 labels = ["project:astation", "tag:mac-mini"]
@@ -980,10 +993,10 @@ id = "auth"
 revision = 1
 label = "Auth Claude"
 provider = "claude"
-cwd = "/absolute/canonical/path/to/Auth"
-project = "github.com/agora-build/auth"  # normalized Git remote of cwd
 args = ["--model", "sonnet"]
 env_names = ["ANTHROPIC_AUTH_TOKEN"]    # names only; private env_file is optional
+# No directory and no project: a launch names its workspace under the roots,
+# and its project is that directory's.
 # No profile principals: remote launch defaults to the paired Astation.
 
 [[routes]]
@@ -992,6 +1005,7 @@ revision = 1
 profile_id = "auth"
 labels = ["tag:auth"]
 principals = ["local"]      # local agents; project:<name> and host:<host_id> for host senders, with [host_senders] enabled = true (delegated-host-work.md II.2.3)
+paths = ["auth"]            # optional: only workspaces at or under <root>/auth; one entry is also where a launch on message runs when the send names none
 launch = "on_message"       # optional; the profile must be Claude Code in stage 1
 results = true              # off by default: results of tasks this route's agents sent reach them
 auto_report = "status"      # or "final_message" (opt-in)
@@ -999,7 +1013,7 @@ auto_report = "status"      # or "final_message" (opt-in)
 
 | Command | Effect |
 |---|---|
-| `atem message send --to <selector>… [--memory <id>]… [--vault <id>[:<entry>]@<version>]… [--launch] [--expires <duration>] <text>` | Queue one request; prints its id. `--launch` (with an `atem:<atem_id>/<route_id>` selector) lets it start a Claude session on a route with `launch = "on_message"` when none matches |
+| `atem message send --to <selector>… [--memory <id>]… [--vault <id>[:<entry>]@<version>]… [--launch [--workspace <ws-id> \| --path <dir>]] [--expires <duration>] <text>` | Queue one request; prints its id. `--launch` (with an `atem:<atem_id>/<route_id>` selector) lets it start a Claude session on a route with `launch = "on_message"` when none matches, in the workspace `--workspace` (a recorded one) or `--path` (a directory under a root) names, else the route's one `paths` entry; a route with none or several refuses a send that names no workspace. `--create` waits for created workspaces |
 | `atem message reply [--task <id>] [--memory <id>]… [--vault <id>:<entry>@<version>]… <text>` | From inside a task's session, for a task from any sender: its result, bound to that task, session, process and turn. A vault reference names its entry |
 | `atem message complete <task id>` | The local sending agent (or the owner, outside any session) completes its task with the submitted reply, if any; also stops a queued delivery. A task on another host (host senders on): a `complete` naming the reply it sent back |
 | `atem message status [<id>]` | Delivery per instance and execution per task; inside a session, only its own messages and the local tasks sent to it |

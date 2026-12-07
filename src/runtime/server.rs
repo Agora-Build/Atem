@@ -883,7 +883,11 @@ impl Server {
 
     fn remove_session(&mut self, sid: &SessionId) {
         if let Some(bridge) = self.bridge.as_mut() {
-            bridge.session_removed(sid);
+            let workspace = self
+                .sessions
+                .get(sid)
+                .and_then(|s| s.workspace_id.as_deref());
+            bridge.session_removed(sid, workspace);
         }
         self.sessions.remove(sid);
         self.order.retain(|id| id != sid);
@@ -940,10 +944,17 @@ impl Server {
     fn adopted(&mut self, adoption: Adoption) {
         let sid = adoption.session_id().to_string();
         match &adoption {
-            Adoption::Adopted(handle, _) => eprintln!(
-                "atem runtime: adopted worker {sid} (process_gen {}, pid {})",
-                handle.info.process_gen, handle.info.pid
-            ),
+            Adoption::Adopted(handle, record) => {
+                eprintln!(
+                    "atem runtime: adopted worker {sid} (process_gen {}, pid {})",
+                    handle.info.process_gen, handle.info.pid
+                );
+                // Routes reach sessions by workspace: say so once for one
+                // that has none (review M8).
+                if record.workspace_id.is_none() {
+                    eprintln!("{}", BrokerSession::unplaced_adoption_line(&sid));
+                }
+            }
             Adoption::RecoveryRequired { reason, .. } => {
                 eprintln!("atem runtime: {sid}: recovery_required ({reason})")
             }
@@ -1205,7 +1216,7 @@ impl Server {
                 };
                 #[cfg(not(debug_assertions))]
                 let session_id = SessionId::new();
-                let request = SpawnRequest {
+                let mut request = SpawnRequest {
                     session_id,
                     process_gen: uuid::Uuid::new_v4().to_string(),
                     provider,
@@ -1213,12 +1224,40 @@ impl Server {
                     cwd,
                     rows: rows.clamp(2, 200),
                     cols: cols.clamp(2, 400),
+                    workspace: None,
+                    no_repo_config: false,
                 };
                 self.launching += 1;
                 let launcher = self.options.launcher.clone();
                 let (tx, wake) = (self.launches.clone(), self.wake.clone());
+                // The client's directory, the workspace it is under a root
+                // (designs/agent-workspaces.md §5), if any (only then may a
+                // route reach the session), and, recorded or not, whether
+                // an Atem clone's own agent configuration stays out there.
                 tokio::spawn(async move {
-                    let result = launcher.spawn(request.clone(), env).await;
+                    let state = launcher.state().to_path_buf();
+                    let config_dir = state.parent().unwrap_or(&state).to_path_buf();
+                    let cwd = request.cwd.clone();
+                    let local = super::workspace_launch::local_launch_checked(
+                        tokio::task::spawn_blocking(move || {
+                            super::workspace_launch::local_launch(&config_dir, &state, &cwd)
+                        })
+                        .await,
+                    );
+                    // A check that didn't end (it panicked) starts nothing: a
+                    // clone's own configuration never loads for a check that
+                    // failed.
+                    let result = match local {
+                        Ok(local) => {
+                            request.workspace = local
+                                .workspace
+                                .as_ref()
+                                .map(super::adopt::SpawnWorkspace::of);
+                            request.no_repo_config = local.no_repo_config;
+                            launcher.spawn(request.clone(), env).await
+                        }
+                        Err(error) => Err(error),
+                    };
                     let _ = tx.send(LaunchDone {
                         client: id,
                         remote: None,
@@ -2040,22 +2079,43 @@ impl Server {
                 }
                 continue;
             }
+            // In its workspace's directory (designs/agent-workspaces.md
+            // §5), which its guard and its worker check again.
+            let workspace = super::adopt::SpawnWorkspace::of(&launch.workspace);
             let request = SpawnRequest {
                 session_id: SessionId::parse(&launch.session_id).expect("reserved session id"),
                 process_gen: launch.process_gen.clone(),
                 provider: Provider::from_alias(&launch.profile.provider)
                     .expect("validated provider"),
                 args: launch.profile.args.clone(),
-                cwd: launch.profile.cwd.clone(),
+                cwd: launch.workspace.dir.clone(),
                 rows: 24,
                 cols: 100,
+                workspace: Some(workspace.clone()),
+                no_repo_config: launch.workspace.no_repo_config,
             };
             self.launching += 1;
             let launcher = self.options.launcher.clone();
             let (tx, wake) = (self.launches.clone(), self.wake.clone());
             tokio::spawn(async move {
                 let (result, no_start) = match tokio::task::spawn_blocking(move || {
-                    launch.profile.launch(launch.session_id, launch.process_gen)
+                    // Its directory gone or replaced meanwhile: nothing
+                    // starts, the launch fails.
+                    launch
+                        .workspace
+                        .present()
+                        .and_then(|()| {
+                            launch.profile.launch_in(
+                                &launch.workspace.dir,
+                                launch.session_id,
+                                launch.process_gen,
+                                launch.workspace.no_repo_config,
+                            )
+                        })
+                        .map(|(mut checked, env)| {
+                            checked.workspace = Some(workspace);
+                            (checked, env)
+                        })
                 })
                 .await
                 {

@@ -18,9 +18,7 @@ const HOUR_MS: u64 = 3_600_000;
 /// may launch too, its routes `r` (`local`) and `rm` (the phone).
 fn phone_toml(root: &Path, revision: u64) -> String {
     format!(
-        r#"
-version = 1
-enabled = true
+        r#"{head}
 [collab]
 send = true
 [[profiles]]
@@ -28,8 +26,6 @@ id = "p"
 revision = {revision}
 label = "p"
 provider = "claude"
-cwd = {cwd:?}
-project = "local:project"
 principals = ["member:owner", "{PHONE}"]
 [[routes]]
 id = "r"
@@ -42,7 +38,7 @@ revision = 1
 profile_id = "p"
 principals = ["{PHONE}"]
 "#,
-        cwd = root.join("project")
+        head = rig_toml_head(root)
     )
 }
 
@@ -78,6 +74,7 @@ fn phone_launch(rig: &mut LocalRig, phone: &Authority, ms: u64) -> String {
         profile_id: "p".into(),
         profile_revision: 1,
         expires_at: host_now().wall_ms + ms,
+        workspace: rig.workspace(),
     };
     let ResultBody::Launch { launch } = as_phone(rig, phone, &req).unwrap() else {
         panic!("a launch result");
@@ -125,9 +122,11 @@ fn spawn_request(launch: &RemoteLaunch) -> SpawnRequest {
         process_gen: launch.process_gen.clone(),
         provider: crate::session::Provider::Claude,
         args: vec![],
-        cwd: launch.profile.cwd.clone(),
+        cwd: launch.workspace.dir.clone(),
         rows: 24,
         cols: 80,
+        workspace: Some(crate::runtime::adopt::SpawnWorkspace::of(&launch.workspace)),
+        no_repo_config: launch.workspace.no_repo_config,
     }
 }
 
@@ -429,6 +428,22 @@ fn an_unclearable_reason_fails_at_once_never_outcome_unknown() {
         );
         assert!(spawn(&mut rig, root, &launches[0]).await.is_some());
         failed_with(&rig, &id, details::ROUTE_CHANGED);
+        // So does its workspace, changed before its spawn (review M4):
+        // another directory in its place.
+        configure(&mut rig, root, &phone_toml(root, 1));
+        let id = phone_launch(&mut rig, &phone, 60_000);
+        let launches = handed(&mut rig);
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].check.as_ref().unwrap()(), PreSpawn::Go);
+        std::fs::rename(root.join("project"), root.join("project-moved")).unwrap();
+        std::fs::create_dir(root.join("project")).unwrap();
+        assert_eq!(
+            launches[0].check.as_ref().unwrap()(),
+            PreSpawn::Fail(details::ROUTE_CHANGED)
+        );
+        assert!(!(launches[0].guard)());
+        assert!(spawn(&mut rig, root, &launches[0]).await.is_some());
+        failed_with(&rig, &id, details::ROUTE_CHANGED);
         assert_eq!(rig.sessions.len(), 1, "nothing spawned");
     });
 }
@@ -574,7 +589,8 @@ fn hosting_off_and_a_halted_journal_alone_still_fence_a_delegated_launch() {
 /// `host.delegated` off the phone's `host_launch` is v1's (no check, no
 /// delegated record), so its sender's absent channel fences it at once
 /// and it is handed out to fail at its guard, `outcome_unknown`, as
-/// before; its stored record has v1's fields only. With the hook on, a
+/// before; its stored record has v1's fields only, and its workspace. With
+/// the hook on, a
 /// `local` launch on message has no check either and its guard decides at
 /// the spawn boundary, as before.
 #[test]
@@ -621,9 +637,13 @@ fn v1_launches_unchanged() {
                 "principal",
                 "profile_id",
                 "profile_revision",
-                "status"
+                "status",
+                "workspace"
             ]
         );
+        // Its workspace (designs/agent-workspaces.md §5): the rig's
+        // project directory, recorded, of its project.
+        assert_eq!(stored["workspace"]["project"], "local:project");
         // The hook on: a local launch on message keeps its guard alone.
         rig.bridge.features =
             crate::runtime::test_hooks::HostFeatures::parse("host.delegated").unwrap();
@@ -811,6 +831,7 @@ fn a_damaged_control_state_makes_a_services_launch_busy_storing_nothing() {
                 profile_id: "p".into(),
                 profile_revision: 1,
                 expires_at: host_now().wall_ms + HOUR_MS,
+                workspace: rig.workspace(),
             };
             (request_id, req)
         };

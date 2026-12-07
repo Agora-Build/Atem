@@ -779,6 +779,10 @@ impl R9Host {
                 atem_client::session::host_work::ROUTES_FEATURE.to_owned(),
                 atem_client::session::messages::FEATURE.to_owned(),
                 atem_client::session::attachments::FEATURE.to_owned(),
+                // `host_launch`'s required `workspace`
+                // (designs/agent-workspaces.md §4): a client sends a launch
+                // only to a host that lists it.
+                atem_client::session::workspace::WORKSPACES_FEATURE.to_owned(),
             ]);
             if self.delegated {
                 features.push(atem_client::session::host_work::DELEGATED_FEATURE.to_owned());
@@ -2331,6 +2335,9 @@ impl R9Host {
                         | "message_publish"
                         | "message_query"
                         | "attachment_put"
+                        | "workspace_list"
+                        | "workspace_browse"
+                        | "workspace_delete"
                 )
             ) {
                 // A host-work op of a feature this host doesn't advertise

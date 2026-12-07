@@ -13,7 +13,7 @@ use support::astation::{ASTATION, FakeAstation, write_encryption_mode, write_ver
 use support::host_clock::{Delegated, HostClock};
 use support::r9::{Out, Router, client_ms, write_pin};
 use support::r9log::{self, MAC, TestLog, auth, secret};
-use support::{Sandbox, within};
+use support::{Sandbox, home_workspace, launch_answer, within};
 
 /// The longest a "wait until" helper waits. A passing run never gets near it;
 /// a slow runner (the Intel macOS CI one takes ~340 s for ~45 s of tests) needs
@@ -119,15 +119,14 @@ impl Rig {
             &sandbox.config().join("runtime.toml"),
             &format!(
                 r#"
-version = 1
+version = 2
 enabled = true
+{workspaces}
 [[profiles]]
 id = "backend"
 revision = 1
 label = "Backend"
 provider = {provider:?}
-cwd = {cwd:?}
-project = "local:home"
 args = ["--profile", "oss"]
 principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
 env_names = [{env_name:?}, "FAKE_DIR", "PROVIDER_TEST_KEY"]
@@ -138,7 +137,7 @@ revision = 1
 profile_id = "backend"
 principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
 "#,
-                cwd = sandbox.home.to_str().unwrap(),
+                workspaces = support::workspaces_toml(&sandbox.home),
                 env_file = env_file.to_str().unwrap()
             ),
         );
@@ -349,7 +348,10 @@ impl Dev {
         let deadline = Instant::now() + WAIT;
         loop {
             let id = uuid();
-            self.send_raw(r, json!({"type":"session","data":{"v":1,"op":"list","id":id}}));
+            self.send_raw(
+                r,
+                json!({"type":"session","data":{"v":1,"op":"list","id":id}}),
+            );
             let sessions = self.wait(r, |v| v["op"] == "sessions");
             if sessions["sessions"]
                 .as_array()
@@ -416,9 +418,13 @@ impl Dev {
             );
         }
     }
-    fn launch(&mut self, r: &mut Router, rid: &str) -> Value {
-        self.request(r, json!({"op":"host_launch","host":host(),"request_id":rid,
-            "profile_id":"backend","profile_revision":1,"expires_at":r9log::host_now().wall_ms+60_000}))
+    /// Its `host_launch` of profile `backend` in `home` (the rig's
+    /// sandbox home, the profile's `cwd`).
+    fn launch(&mut self, r: &mut Router, rid: &str, home: &Path) -> Value {
+        let request = json!({"op":"host_launch","host":host(),"request_id":rid,
+            "profile_id":"backend","profile_revision":1,"expires_at":r9log::host_now().wall_ms+60_000,
+            "workspace":home_workspace(home)});
+        launch_answer(|| self.request(r, request.clone()))
     }
     fn launched(&mut self, r: &mut Router, rid: &str) -> Value {
         let deadline = Instant::now() + WAIT;
@@ -634,7 +640,7 @@ fn a_service_task_takes_a_reply_from_its_target_session_only() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let first = task(&launch, "Answer with atem message reply");
     enqueue(&mut dev, &mut r, &first);
@@ -795,14 +801,29 @@ impl Watch {
             .unwrap_or_default()
     }
 
-    fn until(&mut self, r: &mut Router, what: &str, done: impl Fn(&Watch) -> bool) -> (Vec<Value>, Vec<Value>) {
+    fn until(
+        &mut self,
+        r: &mut Router,
+        what: &str,
+        done: impl Fn(&Watch) -> bool,
+    ) -> (Vec<Value>, Vec<Value>) {
         let (c0, v0) = (self.control_seen.len(), self.viewer_seen.len());
         let deadline = Instant::now() + WAIT;
         while !done(self) {
-            assert!(Instant::now() < deadline, "{what}: {:?}", self.control_seen[c0..].iter().filter(|v| v["__type"] != "terminal").collect::<Vec<_>>());
+            assert!(
+                Instant::now() < deadline,
+                "{what}: {:?}",
+                self.control_seen[c0..]
+                    .iter()
+                    .filter(|v| v["__type"] != "terminal")
+                    .collect::<Vec<_>>()
+            );
             self.step(r);
         }
-        (self.control_seen[c0..].to_vec(), self.viewer_seen[v0..].to_vec())
+        (
+            self.control_seen[c0..].to_vec(),
+            self.viewer_seen[v0..].to_vec(),
+        )
     }
 }
 
@@ -819,7 +840,7 @@ fn view_only_attachments_never_see_a_live_tag() {
     let mut r = Router::new(&rig.astation);
     let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    sender.launch(&mut r, &rid);
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = sender.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let pg = launch["process_gen"].as_str().unwrap().to_string();
@@ -847,10 +868,14 @@ fn view_only_attachments_never_see_a_live_tag() {
     // terminal; the viewer gets the placeholder and no frame in the turn.
     let first = long_task(&launch, "First framed task");
     enqueue(&mut sender, &mut r, &first);
-    let (c, v) = w.until(&mut r, "the first prompt on the control holder's terminal", |w| {
-        let text = user_texts(&w.control_seen).concat();
-        tag_in(&text).is_some_and(|tag| w.control_screen().contains(&tag))
-    });
+    let (c, v) = w.until(
+        &mut r,
+        "the first prompt on the control holder's terminal",
+        |w| {
+            let text = user_texts(&w.control_seen).concat();
+            tag_in(&text).is_some_and(|tag| w.control_screen().contains(&tag))
+        },
+    );
     let tag1 = tag_in(&user_texts(&w.control_seen).concat()).unwrap();
     let (c2, v2) = w.until(&mut r, "the viewer's user message", |w| {
         user_texts(&w.viewer_seen)
@@ -858,7 +883,10 @@ fn view_only_attachments_never_see_a_live_tag() {
             .any(|t| t.contains("First framed task"))
     });
     let during: Vec<Value> = [v, v2].concat();
-    assert!(frames_in(&during).is_empty(), "frames during the turn: {during:?}");
+    assert!(
+        frames_in(&during).is_empty(),
+        "frames during the turn: {during:?}"
+    );
     let control_text = user_texts(&[c, c2].concat())
         .into_iter()
         .find(|t| t.contains("First framed task"))
@@ -893,13 +921,19 @@ fn view_only_attachments_never_see_a_live_tag() {
     // Two framed prompts back to back: each pauses the viewer's frames, and
     // neither tag reaches its chat.
     wait_state(&mut sender, &mut r, &first["task_id"], "awaiting_result");
-    let (second, third) = (long_task(&launch, "Second framed task"), long_task(&launch, "Third framed task"));
+    let (second, third) = (
+        long_task(&launch, "Second framed task"),
+        long_task(&launch, "Third framed task"),
+    );
     enqueue(&mut sender, &mut r, &second);
     enqueue(&mut sender, &mut r, &third);
     let mut tags = vec![tag1.clone()];
-    for (n, (t, name)) in [(&second, "Second framed task"), (&third, "Third framed task")]
-        .into_iter()
-        .enumerate()
+    for (n, (t, name)) in [
+        (&second, "Second framed task"),
+        (&third, "Third framed task"),
+    ]
+    .into_iter()
+    .enumerate()
     {
         w.until(&mut r, name, |w| {
             user_texts(&w.control_seen).iter().any(|x| x.contains(name))
@@ -966,7 +1000,7 @@ fn a_pause_outlives_a_broker_restart_but_never_its_turn() {
     let mut viewer = Dev::new(&mut r, &rig.log, "svc-view", true);
     let start = |sender: &mut Dev, r: &mut Router| {
         let rid = uuid();
-        sender.launch(r, &rid);
+        sender.launch(r, &rid, &rig.sandbox.home);
         let launch = sender.launched(r, &rid);
         let sid = launch["session_id"].as_str().unwrap().to_string();
         let pg = launch["process_gen"].as_str().unwrap().to_string();
@@ -1009,13 +1043,16 @@ fn a_pause_outlives_a_broker_restart_but_never_its_turn() {
     unsafe {
         libc::kill(worker as i32, libc::SIGKILL);
     }
-    let after = frames_until(&mut viewer, &mut r, &sid, &pg, "the pause outlived the worker");
+    let after = frames_until(
+        &mut viewer,
+        &mut r,
+        &sid,
+        &pg,
+        "the pause outlived the worker",
+    );
     assert!(frames_in(&after)[0]["reset"] == true, "{after:?}");
     let both = [quiet, after].concat();
-    let chat: Vec<&Value> = both
-        .iter()
-        .filter(|v| v["__type"] == "agentChat")
-        .collect();
+    let chat: Vec<&Value> = both.iter().filter(|v| v["__type"] == "agentChat").collect();
     assert!(!serde_json::to_string(&chat).unwrap().contains(&tag));
 
     // A broker restart mid-turn: the adopted worker's turn goes on, and so
@@ -1053,12 +1090,20 @@ fn a_pause_outlives_a_broker_restart_but_never_its_turn() {
     );
     // The history replayed to the view-only attachment hides the tag.
     assert!(
-        user_texts(&held).iter().any(|x| x.contains("Framed task across a restart")
-            && x.contains("[atem ****-****-****] ")),
+        user_texts(&held)
+            .iter()
+            .any(|x| x.contains("Framed task across a restart")
+                && x.contains("[atem ****-****-****] ")),
         "{held:?}"
     );
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    let after = frames_until(&mut viewer, &mut r, &sid, &pg, "no frame after the turn ended");
+    let after = frames_until(
+        &mut viewer,
+        &mut r,
+        &sid,
+        &pg,
+        "no frame after the turn ended",
+    );
     assert!(frames_in(&after)[0]["reset"] == true, "{after:?}");
     let seen = [held, after].concat();
     assert!(!serde_json::to_string(&seen).unwrap().contains(&tag));
@@ -1074,7 +1119,7 @@ fn a_dispatch_that_cannot_record_its_pause_waits_and_leaves_nothing() {
     let mut r = Router::new(&rig.astation);
     let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    sender.launch(&mut r, &rid);
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = sender.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let workers = rig.sandbox.config().join("runtime/workers");
@@ -1113,7 +1158,7 @@ fn a_dispatch_that_cannot_record_its_tag_waits_and_leaves_nothing() {
     let mut r = Router::new(&rig.astation);
     let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    sender.launch(&mut r, &rid);
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = sender.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let workers = rig.sandbox.config().join("runtime/workers");
@@ -1203,7 +1248,7 @@ fn a_turn_that_outlasts_its_tasks_deadline_stays_paused() {
     let mut r = Router::new(&rig.astation);
     let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    sender.launch(&mut r, &rid);
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = sender.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let pg = launch["process_gen"].as_str().unwrap().to_string();
@@ -1327,7 +1372,7 @@ fn a_refused_chat_request_never_names_a_file() {
     let mut r = Router::new(&rig.astation);
     let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    sender.launch(&mut r, &rid);
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = sender.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let mut viewer = Dev::new(&mut r, &rig.log, "svc-view", true);
@@ -1393,7 +1438,7 @@ fn a_pause_ends_a_day_after_its_dispatch_on_both_clocks() {
     let mut r = Router::new(&rig.astation);
     let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    sender.launch(&mut r, &rid);
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = sender.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let pg = launch["process_gen"].as_str().unwrap().to_string();
@@ -1452,7 +1497,7 @@ fn sender_text_cannot_pass_for_atems_own_lines() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let fakes = [
         format!("[Atem task {} / workflow {}]", uuid(), uuid()),
@@ -1474,7 +1519,10 @@ fn sender_text_cannot_pass_for_atems_own_lines() {
         fakes.join("\n")
     );
     let t = task(&launch, &text);
-    assert_eq!(enqueue(&mut dev, &mut r, &t)["result"]["work"]["state"], "queued");
+    assert_eq!(
+        enqueue(&mut dev, &mut r, &t)["result"]["work"]["state"],
+        "queued"
+    );
     within("the service's prompt", || {
         last_paste(&rig).contains("after a line separator")
     });
@@ -1523,7 +1571,7 @@ fn a_service_task_awaiting_its_result_expires_at_its_deadline() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let mut short = task(&launch, "Short-lived work");
     short["expires_at"] = json!(r9log::host_now().wall_ms + 4_000);
@@ -1547,7 +1595,7 @@ fn reply_query(dev: &mut Dev, r: &mut Router, tid: &Value) -> Value {
 /// waiting for the reply. Returns the task.
 fn task_in_its_turn(rig: &Rig, r: &mut Router, dev: &mut Dev, text: &str) -> Value {
     let rid = uuid();
-    dev.launch(r, &rid);
+    dev.launch(r, &rid, &rig.sandbox.home);
     let launch = dev.launched(r, &rid);
     let t = task(&launch, text);
     enqueue(dev, r, &t);
@@ -1692,7 +1740,7 @@ fn a_settled_task_keeps_its_records_when_its_payloads_go() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let target = task(&launch, "unused")["target"].clone();
     let message = notice(
@@ -1937,7 +1985,7 @@ fn a_message_sender_reads_the_reply_to_its_message_by_recipient_id() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let target = task(&launch, "unused")["target"].clone();
     let message = notice(
@@ -1988,7 +2036,7 @@ fn mark_screenshots_and_messages_share_the_durable_session_queue() {
             .any(|f| f == "host.attachments")
     );
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let destination = json!({"kind":"agent","route_id":"backend","route_revision":1,
         "target":task(&launch, "unused")["target"]});
@@ -2145,7 +2193,7 @@ fn a_missing_screenshot_holds_only_its_target_sessions_queue() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let first_id = uuid();
-    dev.launch(&mut r, &first_id);
+    dev.launch(&mut r, &first_id, &rig.sandbox.home);
     let first = dev.launched(&mut r, &first_id);
     let mut t = task(&first, "must wait for image");
     let bytes = screenshot();
@@ -2154,7 +2202,7 @@ fn a_missing_screenshot_holds_only_its_target_sessions_queue() {
     enqueue(&mut dev, &mut r, &t);
     wait_detail(&mut dev, &mut r, &t["task_id"], "screenshot");
     let second_id = uuid();
-    dev.launch(&mut r, &second_id);
+    dev.launch(&mut r, &second_id, &rig.sandbox.home);
     let second = dev.launched(&mut r, &second_id);
     let other = task(&second, "independent session can run");
     enqueue(&mut dev, &mut r, &other);
@@ -2203,15 +2251,23 @@ fn hosting_binds_no_records_before_the_host_is_verified() {
     assert_eq!(bound_identity(&rig), None);
 }
 
-/// `runtime.toml` without the profile's required `project`.
+/// `runtime.toml` with a version 1 profile's `cwd`, which version 2
+/// doesn't support (designs/agent-workspaces.md §8): refused naming it.
 fn break_config(rig: &Rig) -> String {
     let path = rig.sandbox.config().join("runtime.toml");
     let good = std::fs::read_to_string(&path).unwrap();
-    let broken = good.replace("project = \"local:home\"\n", "");
+    let broken = good.replace(
+        "label = \"Backend\"\n",
+        "label = \"Backend\"\ncwd = \"/tmp\"\n",
+    );
     assert_ne!(broken, good);
     private(&path, &broken);
     good
 }
+
+/// What runtime.log, `atem runtime check` and `restart` say of
+/// [`break_config`]'s file.
+const BROKEN: &str = "profile `backend`: `cwd` isn't supported in version 2";
 
 fn runtime_log(rig: &Rig) -> String {
     std::fs::read_to_string(rig.sandbox.dir.path().join("runtime.log")).unwrap_or_default()
@@ -2225,16 +2281,19 @@ fn a_broken_runtime_toml_pauses_hosting_until_it_is_fixed() {
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let good = break_config(&rig);
     within("the problem in runtime.log", || {
-        runtime_log(&rig).contains("missing field `project`")
+        runtime_log(&rig).contains(BROKEN)
     });
-    assert_eq!(dev.launch(&mut r, &uuid())["code"], "busy");
+    assert_eq!(
+        dev.launch(&mut r, &uuid(), &rig.sandbox.home)["code"],
+        "busy"
+    );
 
     private(&rig.sandbox.config().join("runtime.toml"), &good);
     within("hosting resumes", || {
         runtime_log(&rig).contains("runtime.toml is valid again")
     });
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     assert_eq!(dev.launched(&mut r, &rid)["state"], "started");
     assert_eq!(rig.sandbox.runtime_pid(), Some(pid), "no restart needed");
 }
@@ -2247,7 +2306,13 @@ fn runtime_restart_refuses_a_runtime_toml_that_fails_its_check() {
     let (out, err, ok) = rig.sandbox.atem(&["runtime", "restart"]);
     rig.sandbox.track();
     assert!(!ok, "{out}{err}");
-    assert!(err.contains("missing field `project`"), "{err}");
+    assert!(err.contains(BROKEN), "{err}");
+    assert!(
+        err.contains(
+            "https://github.com/Agora-Build/Atem/blob/main/designs/agent-workspaces.md (§2)"
+        ),
+        "{err}"
+    );
     assert!(err.contains("atem runtime restart"), "{err}");
     assert_eq!(rig.sandbox.runtime_pid(), Some(pid), "nothing was stopped");
 }
@@ -2279,7 +2344,7 @@ fn records_left_by_another_host_identity_are_moved_aside() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     assert_eq!(dev.launched(&mut r, &rid)["state"], "started");
     assert_eq!(bound_identity(&rig), Some(host()));
     let retired = retired_databases(&rig);
@@ -2344,7 +2409,7 @@ fn runtime_start_initializes_once_and_check_does_not_start_a_runtime() {
 
     private(
         &path,
-        "version = 1\nenabled = false\ninvalid_setting = true\n",
+        "version = 2\nenabled = false\ninvalid_setting = true\n",
     );
     for command in ["start", "check"] {
         let (out, err, ok) = sandbox.atem(&["runtime", command]);
@@ -2489,7 +2554,7 @@ fn runtime_start_supports_remote_launch_and_notifications_with_approved_exports(
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     rig.sandbox.track();
     let record = &rig.sandbox.records()[0];
@@ -2523,8 +2588,9 @@ fn remote_launch_deduplicates_and_adopts_original_worker_after_restart() {
         assert!(dev.a.welcome().features.iter().any(|f| f == "host.launch"));
         let rid = uuid();
         let expiry = r9log::host_now().wall_ms + 60_000;
-        let launch = json!({"op":"host_launch","host":host(),"request_id":rid,"profile_id":"backend","profile_revision":1,"expires_at":expiry});
-        dev.request(&mut r, launch.clone());
+        let launch = json!({"op":"host_launch","host":host(),"request_id":rid,"profile_id":"backend","profile_revision":1,"expires_at":expiry,
+            "workspace":home_workspace(&rig.sandbox.home)});
+        launch_answer(|| dev.request(&mut r, launch.clone()));
         let result = dev.launched(&mut r, &rid);
         assert_eq!(
             dev.request(&mut r, launch.clone())["result"]["launch"],
@@ -2565,7 +2631,7 @@ fn notification_waits_for_readiness_dispatches_once_and_needs_explicit_result() 
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let first = task(&launch, "Implement backend contract");
     assert_eq!(
@@ -2616,7 +2682,10 @@ fn launch_requires_both_scoped_permission_and_local_consent() {
     let mut r = Router::new(&rig.astation);
     for (id, service) in [("svc-view", true), ("unapproved", false)] {
         let mut dev = Dev::new(&mut r, &rig.log, id, service);
-        assert_eq!(dev.launch(&mut r, &uuid())["code"], "forbidden");
+        assert_eq!(
+            dev.launch(&mut r, &uuid(), &rig.sandbox.home)["code"],
+            "forbidden"
+        );
     }
     assert!(rig.sandbox.records().is_empty());
     // Explicit hosting survives the ordinary idle timeout with no sessions.
@@ -2630,7 +2699,7 @@ fn notifications_preserve_terminal_drafts_and_can_be_cancelled_or_expire() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap();
     let mut frontend = rig
@@ -2667,7 +2736,7 @@ fn notification_does_not_take_over_a_lease_and_dispatches_after_release() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let mut target = host();
     target["session_id"] = launch["session_id"].clone();
@@ -2696,7 +2765,7 @@ fn notification_waits_for_approval_without_answering_or_typing_into_it() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     // A client with control that listed the sessions gets each approval
     // the broker opens: only then does the broker hold this one (the fake
@@ -2735,7 +2804,10 @@ fn narrower_service_scopes_cannot_create_sessions_outside_their_scope() {
     let mut dev = Dev::new(&mut r, &rig.log, "svc-restricted", true);
     let profiles = dev.request(&mut r, json!({"op":"host_profiles","host":host()}));
     assert_eq!(profiles["result"]["profiles"], json!([]));
-    assert_eq!(dev.launch(&mut r, &uuid())["code"], "forbidden");
+    assert_eq!(
+        dev.launch(&mut r, &uuid(), &rig.sandbox.home)["code"],
+        "forbidden"
+    );
     assert!(rig.sandbox.records().is_empty());
 }
 
@@ -2748,7 +2820,7 @@ fn pending_work_fails_once_a_service_is_narrowed_and_stays_failed_after_a_regran
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    owner.launch(&mut r, &rid);
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap();
     let mut frontend = rig
@@ -2798,7 +2870,7 @@ fn interrupted_notification_is_reconciled_without_a_second_prompt() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let t = task(&launch, "one prompt across runtime restart");
     enqueue(&mut dev, &mut r, &t);
@@ -2837,10 +2909,14 @@ fn a_reused_launch_or_task_identity_with_different_content_is_refused() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
-    let conflicting = dev.request(&mut r, json!({"op":"host_launch","host":host(),"request_id":rid,
-        "profile_id":"backend","profile_revision":1,"expires_at":r9log::host_now().wall_ms+120_000}));
+    let conflicting = dev.request(
+        &mut r,
+        json!({"op":"host_launch","host":host(),"request_id":rid,
+        "profile_id":"backend","profile_revision":1,"expires_at":r9log::host_now().wall_ms+120_000,
+        "workspace":home_workspace(&rig.sandbox.home)}),
+    );
     assert_eq!(conflicting["code"], "request_id_reused");
     let mut t = task(&launch, "original work");
     enqueue(&mut dev, &mut r, &t);
@@ -2855,7 +2931,7 @@ fn ordinary_messages_use_account_membership_without_agent_execution_permission()
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    owner.launch(&mut r, &rid);
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let target = task(&launch, "unused")["target"].clone();
     let mut messenger = Dev::new(&mut r, &rig.log, "messenger", false);
@@ -2891,7 +2967,7 @@ fn inline_message_fanout_dispatches_once_and_retains_independent_recipient_resul
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let target = task(&launch, "unused")["target"].clone();
     let mut stale = target.clone();
@@ -3056,7 +3132,7 @@ fn message_work_waits_for_drafts_and_fails_once_its_senders_authority_changes() 
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    owner.launch(&mut r, &rid);
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap();
     let mut frontend = rig
@@ -3119,7 +3195,7 @@ fn a_service_narrowed_while_its_task_is_queued_frees_the_session() {
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    owner.launch(&mut r, &rid);
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let first = task(&launch, "the owner's turn");
     enqueue(&mut owner, &mut r, &first);
@@ -3160,7 +3236,7 @@ fn a_task_whose_senders_grant_expired_offline_stays_failed_after_a_renewal() {
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    owner.launch(&mut r, &rid);
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let first = task(&launch, "the owner's long turn");
     enqueue(&mut owner, &mut r, &first);
@@ -3227,7 +3303,7 @@ fn a_remote_task_whose_route_changed_fails_and_frees_its_session() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let first = task(&launch, "keeps the agent busy");
     enqueue(&mut dev, &mut r, &first);
@@ -3279,7 +3355,6 @@ fn launch_through_a_pause(
     let held = rig.faults().join("hold_launches");
     private(&held, "");
     let mut dev = Dev::new(r, &rig.log, sender, true);
-    // In scope (a `projects` scope once its hashes are known).
     within("the profile in scope", || {
         dev.request(r, json!({"op":"host_profiles","host":host()}))["result"]["profiles"]
             .as_array()
@@ -3287,7 +3362,18 @@ fn launch_through_a_pause(
     });
     let started = rig.sandbox.records().len();
     let rid = uuid();
-    assert_eq!(dev.launch(r, &rid)["result"]["launch"]["state"], "starting");
+    // In scope (a `projects` scope once its workspace's project is hashed:
+    // `busy` until then, nothing stored).
+    within("the launch in scope", || {
+        let reply = dev.launch(r, &rid, &rig.sandbox.home);
+        match reply["result"]["launch"]["state"].as_str() {
+            Some(state) => state == "starting",
+            None => {
+                assert_eq!(reply["code"], "busy", "{reply}");
+                false
+            }
+        }
+    });
     private(&rig.sandbox.config().join("runtime.toml"), paused);
     within("the pause", || {
         dev.request(r, json!({"op":"host_profiles","host":host()}))["code"] == "busy"
@@ -3339,7 +3425,10 @@ fn a_remote_launch_waits_out_an_invalid_file_but_not_hosting_off() {
     let (mut rig, good) = hooked_rig(|_| {});
     rig.start();
     let mut r = Router::new(&rig.astation);
-    let invalid = good.replace("project = \"local:home\"\n", "");
+    let invalid = good.replace(
+        "label = \"Backend\"\n",
+        "label = \"Backend\"\ncwd = \"/tmp\"\n",
+    );
     let state = launch_through_a_pause(&rig, &mut r, "svc-work", &invalid, &good);
     assert_eq!(state, "started");
     let started = rig.sandbox.records().len();
@@ -3359,7 +3448,10 @@ fn a_remote_launch_waits_out_an_invalid_file_but_not_hosting_off() {
 fn a_remote_launch_whose_profile_changed_in_a_pause_never_starts() {
     let (mut rig, good) = hooked_rig(|_| {});
     rig.start();
-    let invalid = good.replace("project = \"local:home\"\n", "");
+    let invalid = good.replace(
+        "label = \"Backend\"\n",
+        "label = \"Backend\"\ncwd = \"/tmp\"\n",
+    );
     let profile = "[[profiles]]\nid = \"backend\"\nrevision = 1";
     assert!(good.contains(profile));
     let changed = good.replace(profile, "[[profiles]]\nid = \"backend\"\nrevision = 2");
@@ -3396,7 +3488,10 @@ fn a_project_scoped_launch_waits_out_an_invalid_runtime_toml() {
     );
     rig.projects = Some(table);
     rig.start();
-    let invalid = good.replace("project = \"local:home\"\n", "");
+    let invalid = good.replace(
+        "label = \"Backend\"\n",
+        "label = \"Backend\"\ncwd = \"/tmp\"\n",
+    );
     let mut r = Router::new(&rig.astation);
     let state = launch_through_a_pause(&rig, &mut r, "svc-restricted", &invalid, &good);
     assert_eq!(state, "started");
@@ -3411,7 +3506,7 @@ fn a_remote_task_whose_route_dropped_its_sender_fails_and_frees_its_session() {
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
-    owner.launch(&mut r, &rid);
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let first = task(&launch, "the owner's turn");
     enqueue(&mut owner, &mut r, &first);
@@ -3454,7 +3549,7 @@ fn a_remote_task_awaiting_its_result_fails_when_its_route_changes() {
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    dev.launch(&mut r, &rid);
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
     let t = task(&launch, "awaits its result");
     enqueue(&mut dev, &mut r, &t);
@@ -3509,7 +3604,7 @@ fn a_composer_reads_its_routes_and_reads_again_after_a_revision_change() {
         owner.a.welcome().features
     );
     let rid = uuid();
-    owner.launch(&mut r, &rid);
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let session = json!([{"session_id":launch["session_id"],"process_gen":launch["process_gen"]}]);
     let route = |revision: u64| {
@@ -3576,6 +3671,414 @@ fn a_composer_reads_its_routes_and_reads_again_after_a_revision_change() {
             "task":task(&launch, "under revision two")}),
     );
     assert_eq!(current["result"]["work"]["state"], "queued", "{current}");
+}
+
+/// `ask()` again while its answer is `busy` with `detail` (what the
+/// runtime reads off its pass first: a directory's project, a directory's
+/// subdirectories): the first other answer.
+fn read_answer(detail: &str, mut ask: impl FnMut() -> Value) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let reply = ask();
+        if !(reply["code"] == "busy" && reply["detail"] == detail) {
+            return reply;
+        }
+        assert!(Instant::now() < deadline, "never read: {reply}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Agent workspaces over a real r9 channel (designs/agent-workspaces.md
+/// §4, `host.workspaces`): the welcome lists the feature; a native holding
+/// `control` browses a root (the directory read off the runtime's pass,
+/// `busy` first), launches its profile in a subdirectory with `{root,
+/// path}`, finds that workspace with its session in `workspace_list` (each
+/// directory's project read off the pass too) and marked in a browse
+/// again, and `host_routes` still lists the route with the session (the
+/// ordinary reply as before; with `include_workspace: true`, the
+/// `workspace_routes` form naming the session's workspace); a native with
+/// `view` only is `forbidden`.
+#[test]
+fn a_native_browses_launches_into_a_workspace_and_finds_its_session() {
+    let rig = Rig::new("claude");
+    let mut r = Router::new(&rig.astation);
+    let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
+    assert!(
+        owner
+            .a
+            .welcome()
+            .features
+            .iter()
+            .any(|f| f == "host.workspaces"),
+        "{:?}",
+        owner.a.welcome().features
+    );
+    let root = support::workspace_root(&rig.sandbox.home);
+    let browse = |dev: &mut Dev, r: &mut Router| {
+        let request = json!({"op":"workspace_browse","host":host(),"root":root,"path":""});
+        read_answer("reading the directory", || dev.request(r, request.clone()))
+    };
+    let first = browse(&mut owner, &mut r);
+    assert_eq!(first["result"]["kind"], "browse", "{first}");
+    let home = |reply: &Value| {
+        reply["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "home")
+            .cloned()
+            .unwrap_or_else(|| panic!("home not browsed: {reply}"))
+    };
+    assert_eq!(
+        home(&first),
+        json!({"name":"home","git":false,"in_use":false})
+    );
+    let rid = uuid();
+    let started = owner.launch(&mut r, &rid, &rig.sandbox.home);
+    assert_eq!(
+        started["result"]["launch"]["state"], "starting",
+        "{started}"
+    );
+    let launch = owner.launched(&mut r, &rid);
+    // Listed with its session.
+    let list = json!({"op":"workspace_list","host":host()});
+    let deadline = Instant::now() + WAIT;
+    let workspace = loop {
+        let reply = read_answer("reading the workspaces' projects", || {
+            owner.request(&mut r, list.clone())
+        });
+        let listed = reply["result"]["workspaces"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(w) = listed.iter().find(|w| w["path"] == "home")
+            && w["sessions"] == json!([launch["session_id"]])
+        {
+            assert_eq!(reply["result"]["roots"], json!([root]), "{reply}");
+            assert_eq!(reply["result"]["more"], false);
+            break w.clone();
+        }
+        assert!(Instant::now() < deadline, "never listed: {reply}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(workspace["root"], root.as_str());
+    assert_eq!(
+        (
+            &workspace["kind"],
+            &workspace["state"],
+            &workspace["project"]
+        ),
+        (&json!("existing"), &json!("ready"), &json!("local:home"))
+    );
+    assert_eq!(
+        (&workspace["dirty"], &workspace["unpushed"]),
+        (&json!(false), &json!(false))
+    );
+    // Filtered by its root and its project, together.
+    let filtered = read_answer("reading the workspaces' projects", || {
+        owner.request(
+            &mut r,
+            json!({"op":"workspace_list","host":host(),"root":root,"project":"local:home"}),
+        )
+    });
+    assert_eq!(
+        filtered["result"]["workspaces"],
+        json!([workspace]),
+        "{filtered}"
+    );
+    // A browse marks it now: its workspace, an agent running there.
+    let again = browse(&mut owner, &mut r);
+    assert_eq!(
+        home(&again),
+        json!({"name":"home","git":false,"workspace_id":workspace["id"],"in_use":true})
+    );
+    // `host_routes` still lists the route with the session, the ordinary
+    // reply exactly as before; asked for the workspace form (the welcome
+    // lists both features), each session names its workspace.
+    let session = json!({"session_id":launch["session_id"],"process_gen":launch["process_gen"]});
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let read = host_routes(&mut owner, &mut r, None);
+        if read["result"]["routes"][0]["sessions"] == json!([session]) {
+            assert_eq!(
+                read["result"],
+                json!({"kind":"routes","routes":[{"id":"backend","revision":1,
+                    "profile_id":"backend","label":"Backend","sessions":[session]}]})
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "never routed: {read}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut placed = session.clone();
+    placed["workspace_id"] = workspace["id"].clone();
+    let expected = json!({"kind":"workspace_routes","routes":[{"id":"backend","revision":1,
+        "profile_id":"backend","label":"Backend","sessions":[placed]}]});
+    let opted = owner.request(
+        &mut r,
+        json!({"op":"host_routes","host":host(),"include_workspace":true}),
+    );
+    assert_eq!(opted["result"], expected, "{opted}");
+    let named = owner.request(
+        &mut r,
+        json!({"op":"host_routes","host":host(),"include_workspace":true,
+            "session_id":launch["session_id"],"process_gen":launch["process_gen"]}),
+    );
+    assert_eq!(named["result"], expected, "{named}");
+    // `view` alone is no `launch`.
+    let mut viewer = Dev::new(&mut r, &rig.log, "messenger", false);
+    let refused = viewer.request(&mut r, json!({"op":"workspace_list","host":host()}));
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+}
+
+/// `ask()` again while its answer is `busy` with the detail of a read in
+/// progress (a directory's project or Git state, the comparison with the
+/// caller's scope): the first other answer.
+fn settled(mut ask: impl FnMut() -> Value) -> Value {
+    const READING: [&str; 5] = [
+        "reading the workspace's project",
+        "reading the directory",
+        "reading the workspaces' projects",
+        "the workspace's project is being compared with the caller's scope",
+        "the projects are being compared with the caller's scope",
+    ];
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let reply = ask();
+        if !(reply["code"] == "busy" && READING.iter().any(|d| reply["detail"] == *d)) {
+            return reply;
+        }
+        assert!(Instant::now() < deadline, "never read: {reply}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `dev`'s `host_launch` of profile `backend` into `workspace`, once its
+/// directory is read: the reply.
+fn launch_into(dev: &mut Dev, r: &mut Router, workspace: Value) -> Value {
+    let request = json!({"op":"host_launch","host":host(),"request_id":uuid(),
+        "profile_id":"backend","profile_revision":1,
+        "expires_at":r9log::host_now().wall_ms+60_000,"workspace":workspace});
+    settled(|| dev.request(r, request.clone()))
+}
+
+/// Agent workspaces for a service scoped to `projects`, over a real r9
+/// channel (designs/agent-workspaces.md §2, "An integration"; its projects'
+/// keyed hashes from the debug table): under a root of its own, it browses
+/// and sees only the directory of its project, launches there with
+/// `{root, path}` and is refused under another project's, and lists only
+/// the workspace of its project. The owner launches into the other
+/// directory with `{root, path}`, then again by the `{id}` that launch
+/// recorded; the service's `{id}` of it is refused.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_PROJECT_HASHES hook"
+)]
+fn a_projects_scoped_service_browses_lists_and_launches_only_its_projects() {
+    let mine = atem_client::project::project_hash_from_mac("aaaa0001", &[7; 32]).unwrap();
+    let theirs = atem_client::project::project_hash_from_mac("aaaa0001", &[8; 32]).unwrap();
+    let scope = ServiceScope::new([HOST])
+        .ops(["launch", "view"])
+        .projects(Some([mine.clone()]));
+    let mut rig = Rig::prepared("claude", |log| {
+        log.enroll_service(
+            "svc-restricted",
+            &scope,
+            r9log::host_now().wall_ms + 3_600_000,
+        );
+    });
+    // A root of its own: every directory under it is in the table.
+    let dir = rig.sandbox.home.join("roots");
+    for name in ["mine", "theirs"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let root = std::fs::canonicalize(&dir)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let path = rig.sandbox.config().join("runtime.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let workspaces = support::workspaces_toml(&rig.sandbox.home);
+    assert!(text.contains(&workspaces));
+    private(
+        &path,
+        &text.replace(&workspaces, &format!("[workspaces]\nroots = [{root:?}]\n")),
+    );
+    let table = rig.sandbox.dir.path().join("projects.json");
+    private(
+        &table,
+        &json!({"local:mine": {"aaaa0001": mine}, "local:theirs": {"aaaa0001": theirs}})
+            .to_string(),
+    );
+    rig.projects = Some(table);
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    let mut service = Dev::new(&mut r, &rig.log, "svc-restricted", true);
+    let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
+    // Browse: only its project's directory.
+    let browse = json!({"op":"workspace_browse","host":host(),"root":root,"path":""});
+    let browsed = settled(|| service.request(&mut r, browse.clone()));
+    assert_eq!(
+        browsed["result"]["entries"],
+        json!([{"name":"mine","git":false,"in_use":false}]),
+        "{browsed}"
+    );
+    // Launch: refused under another project's directory, started under
+    // its own.
+    let refused = launch_into(&mut service, &mut r, json!({"root":root,"path":"theirs"}));
+    assert_eq!(
+        (&refused["code"], &refused["detail"]),
+        (
+            &json!("forbidden"),
+            &json!("the workspace's project isn't in the caller's scope")
+        ),
+        "{refused}"
+    );
+    let started = launch_into(&mut service, &mut r, json!({"root":root,"path":"mine"}));
+    assert_eq!(
+        started["result"]["launch"]["state"], "starting",
+        "{started}"
+    );
+    // The owner launches into the other directory, then by the id that
+    // launch recorded.
+    let first = launch_into(&mut owner, &mut r, json!({"root":root,"path":"theirs"}));
+    assert_eq!(first["result"]["launch"]["state"], "starting", "{first}");
+    let list = json!({"op":"workspace_list","host":host()});
+    let deadline = Instant::now() + WAIT;
+    let theirs_id = loop {
+        let listed = settled(|| owner.request(&mut r, list.clone()));
+        if let Some(w) = listed["result"]["workspaces"]
+            .as_array()
+            .and_then(|ws| ws.iter().find(|w| w["path"] == "theirs"))
+        {
+            break w["id"].as_str().unwrap().to_string();
+        }
+        assert!(Instant::now() < deadline, "never listed: {listed}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let by_id = launch_into(&mut owner, &mut r, json!({"id": theirs_id}));
+    assert_eq!(by_id["result"]["launch"]["state"], "starting", "{by_id}");
+    let rid = by_id["result"]["launch"]["request_id"].as_str().unwrap();
+    let launched = owner.launched(&mut r, rid);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let listed = settled(|| owner.request(&mut r, list.clone()));
+        let theirs = listed["result"]["workspaces"]
+            .as_array()
+            .and_then(|ws| ws.iter().find(|w| w["id"] == theirs_id.as_str()).cloned());
+        if theirs.is_some_and(|w| {
+            w["sessions"]
+                .as_array()
+                .is_some_and(|s| s.contains(&launched["session_id"]))
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "its session never there: {listed}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The service lists only its project's workspace, and can't launch by
+    // the other's id.
+    let listed = settled(|| service.request(&mut r, list.clone()));
+    let paths: Vec<&Value> = listed["result"]["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| &w["path"])
+        .collect();
+    assert_eq!(paths, [&json!("mine")], "{listed}");
+    let refused = launch_into(&mut service, &mut r, json!({"id": theirs_id}));
+    assert_eq!(
+        (&refused["code"], &refused["detail"]),
+        (
+            &json!("forbidden"),
+            &json!("the workspace's project isn't in the caller's scope")
+        ),
+        "{refused}"
+    );
+}
+
+/// Reviews M5 and M8 in the real runtime: a local session in a workspace
+/// root itself, and one outside every root, run in no workspace, and no
+/// route lists either (one in a workspace under the root is listed). A
+/// runtime that adopts them says so, once each, in runtime.log: they run
+/// in no workspace, and no route reaches them until launched again in one.
+#[test]
+fn sessions_in_no_workspace_are_in_no_route_and_said_so_at_adoption() {
+    let mut rig = Rig::new("claude");
+    let root = PathBuf::from(support::workspace_root(&rig.sandbox.home));
+    let outside = tempfile::Builder::new()
+        .prefix("atem-out")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let in_root = local_session_in(&rig, "in-root", &root);
+    let elsewhere = local_session_in(&rig, "elsewhere", outside.path());
+    let inside = local_session_in(&rig, "inside", &rig.sandbox.home);
+    let mut r = Router::new(&rig.astation);
+    let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
+    let deadline = Instant::now() + WAIT;
+    let listed = loop {
+        let read = host_routes(&mut owner, &mut r, None);
+        let sessions: Vec<String> = read["result"]["routes"][0]["sessions"]
+            .as_array()
+            .map(|s| {
+                s.iter()
+                    .map(|s| s["session_id"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if sessions.contains(&inside) {
+            break sessions;
+        }
+        assert!(Instant::now() < deadline, "never routed: {read}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(!listed.contains(&in_root), "{listed:?}");
+    assert!(!listed.contains(&elsewhere), "{listed:?}");
+    drop((r, owner));
+    rig.restart();
+    within("the adoptions said", || {
+        let log = runtime_log(&rig);
+        log.contains(&format!("adopted worker {in_root} runs in no workspace"))
+            && log.contains(&format!("adopted worker {elsewhere} runs in no workspace"))
+    });
+    let log = runtime_log(&rig);
+    for sid in [&in_root, &elsewhere] {
+        assert_eq!(
+            log.matches(&format!("adopted worker {sid} runs in no workspace"))
+                .count(),
+            1,
+            "{log}"
+        );
+    }
+    assert!(
+        !log.contains(&format!("adopted worker {inside} runs in no workspace")),
+        "{log}"
+    );
+    assert!(
+        log.contains("no route reaches it until it is launched again in a workspace"),
+        "{log}"
+    );
+}
+
+/// A local session launched in `cwd` from this host's terminal, its agent
+/// the fake of `name`: its session id, once the agent runs.
+fn local_session_in(rig: &Rig, name: &str, cwd: &Path) -> String {
+    let fake = rig.sandbox.dir.path().join(name);
+    std::fs::create_dir_all(&fake).unwrap();
+    let launched = local_request(
+        rig,
+        json!({"op":"launch","provider":"claude","cwd":cwd,
+            "env":agent_env(rig, &fake),"rows":24,"cols":80}),
+        "launched",
+    );
+    assert_eq!(launched["op"], "launched", "{launched}");
+    within("the local agent", || fake.join("events").exists());
+    launched["session"]["id"].as_str().unwrap().to_string()
 }
 
 /// A rig whose runtime lets agents send (`[collab] send = true`) to `peer`,

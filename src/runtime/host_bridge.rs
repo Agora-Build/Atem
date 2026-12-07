@@ -1369,23 +1369,31 @@ impl HostBridge {
     }
 
     /// A session the runtime just added (launched or adopted), before any
-    /// pass registered it: its launch project is read now from its worker's
-    /// record, written before the worker's `hello`, so a message sent right
-    /// after a launch resolves to it (local routes match on the project); a
-    /// pass would learn it only after requests handled in between.
+    /// pass registered it: its launch project and its workspace are read
+    /// now from its worker's record, written before the worker's `hello`,
+    /// so a message sent right after a launch resolves to it (routes match
+    /// on them); a pass would learn them only after requests handled in
+    /// between.
     pub fn session_added(&mut self, sid: &SessionId) {
         if let Some(state) = self.dir.parent()
             && let Ok(record) =
                 super::worker::read_record(&super::worker::record_path(state, sid.as_str()))
         {
             self.projects.session(sid.as_str(), record.project_key);
+            // And where its workspace is: routes match on it.
+            if let Some(id) = record.workspace_id {
+                self.note_workspace(&id);
+            }
         }
     }
 
     /// A session the runtime removed: its launch project goes with it, also
-    /// when no pass registered it.
-    pub fn session_removed(&mut self, sid: &SessionId) {
+    /// when no pass registered it; its workspace, if any, was used until now.
+    pub fn session_removed(&mut self, sid: &SessionId, workspace: Option<&str>) {
         self.projects.forget(sid.as_str());
+        if let Some(id) = workspace {
+            self.workspace_used(id);
+        }
     }
 
     /// The keyed hashes of the sessions' launch projects (never waiting
@@ -3447,6 +3455,9 @@ impl HostBridge {
             }
             self.sync_state(&id, cx);
         }
+        // Where each session's workspace is, as recorded (routes match on
+        // it).
+        self.note_workspaces(cx.sessions);
     }
 
     fn register(&mut self, id: &SessionId, cx: &mut Cx) {

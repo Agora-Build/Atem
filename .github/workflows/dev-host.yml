@@ -107,7 +107,8 @@ jobs:
             /bin/bash "$ROOT/env.sh" --version
             /bin/bash "$ROOT/env.sh" status
             test "$(cat "$ROOT/profile")" = "$profile"
-            grep -qF "cwd = \"$ROOT/work/$profile\"" "$ROOT/home/.config/atem/runtime.toml"
+            grep -qF "roots = [\"$ROOT/work\"]" "$ROOT/home/.config/atem/runtime.toml"
+            grep -qF "paths = [\"$profile\"]" "$ROOT/home/.config/atem/runtime.toml"
             # Refused: each would start a runtime without the hook.
             if /bin/bash "$ROOT/env.sh" pair; then exit 1; fi
             if /bin/bash "$ROOT/env.sh" runtime restart; then exit 1; fi

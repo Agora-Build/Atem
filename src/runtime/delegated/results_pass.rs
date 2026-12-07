@@ -405,7 +405,7 @@ impl HostBridge {
         {
             return Check::Keep(results_back::TASK_ENDED);
         }
-        if origin.route.is_some() && self.project_unread.contains_key(&origin.target.session_id) {
+        if self.origin_unchecked(&origin, sessions) {
             return Check::Wait;
         }
         if !self.collab_origin_live(&origin, sessions) {

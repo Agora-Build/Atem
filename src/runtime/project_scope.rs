@@ -220,6 +220,9 @@ type Done = (String, bool, Result<Vec<(Pair, String)>, String>);
 pub struct ProjectScopes {
     hasher: Arc<dyn ProjectHasher>,
     keys: BTreeMap<String, String>,
+    /// Sessions recorded with no launch project (their workspace's project
+    /// couldn't be read, ruling R10): known, in no `projects` scope.
+    keyless: BTreeSet<String>,
     hashes: HashMap<Pair, String>,
     /// The kid of the job that is out (one at a time, one kid per job:
     /// a kid the agent can't hash never holds another back).
@@ -259,11 +262,23 @@ impl ProjectScopes {
     pub fn key_of(&self, sid: &str) -> Option<&str> {
         self.keys.get(sid).map(String::as_str)
     }
+
+    /// A session's launch project as its record says: `Some(Some(key))`;
+    /// `Some(None)` for one recorded with none (in no `projects` scope);
+    /// `None` while it isn't known (its record not read yet).
+    pub fn project_of(&self, sid: &str) -> Option<Option<&str>> {
+        match self.key_of(sid) {
+            Some(key) => Some(Some(key)),
+            None => self.keyless.contains(sid).then_some(None),
+        }
+    }
+
     pub fn new(hasher: Arc<dyn ProjectHasher>) -> Self {
         let (tx, rx) = mpsc::channel();
         ProjectScopes {
             hasher,
             keys: BTreeMap::new(),
+            keyless: BTreeSet::new(),
             hashes: HashMap::new(),
             pending: None,
             retry_at: HashMap::new(),
@@ -275,21 +290,26 @@ impl ProjectScopes {
     }
 
     /// A session and its recorded launch project key (none: never in a
-    /// `projects` scope).
+    /// `projects` scope, and known so: [`ProjectScopes::project_of`]).
     pub fn session(&mut self, sid: &str, key: Option<String>) {
         match key {
             Some(key) => {
+                self.keyless.remove(sid);
                 if self.keys.insert(sid.to_string(), key).is_none() {
                     // A new session is hashed at once.
                     self.retry_at.clear();
                 }
             }
-            None => self.forget(sid),
+            None => {
+                self.forget(sid);
+                self.keyless.insert(sid.to_string());
+            }
         }
     }
 
     pub fn forget(&mut self, sid: &str) {
         self.keys.remove(sid);
+        self.keyless.remove(sid);
         self.hashes.retain(|(s, _), _| s != sid);
     }
 

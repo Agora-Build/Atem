@@ -219,7 +219,15 @@ For opt-in remote agent launch and notifications, `atem runtime start` creates
 a private `~/.config/atem/runtime.toml` if missing, initially disabled, and
 starts or reuses the background runtime. Existing configuration, agents and
 the running runtime's build are preserved. Configure approved launch profiles
-and notification routes, then use `atem runtime check` to validate them. A
+and notification routes, then use `atem runtime check` to validate them.
+`runtime.toml` is version 2 (`version = 2`): profiles name no directory;
+agents work in workspaces, directories under the roots you list in
+`[workspaces] roots = ["~/Dev"]`, and a launch names its workspace. A version
+1 file, or a profile with a `cwd` or `project`, is refused (hosting stays off,
+and `atem runtime check`, `atem status` and `runtime.log` name the field) until
+you rewrite it; see [agent workspaces](designs/agent-workspaces.md) §2. A
+session outside every root, or in a root itself, belongs to no workspace and
+no route reaches it. A
 profile or route without `principals` is open to the Astation this Atem is
 paired with; list principals only to allow other devices or services.
 `atem runtime check` names any problem (the field and line, or the profile and
@@ -352,10 +360,13 @@ set `hooks = false` under `[codex]` in `~/.config/atem/config.toml` — the next
 ### Agents asking agents
 
 Local collaboration lets an Atem-launched agent ask other agents in the same
-runtime to work, then receive a correlated reply. In private `runtime.toml`,
-enable hosting and `[collab] send = true`, configure approved profiles, and
-give receiving routes `principals = ["local"]` and labels such as
-`labels = ["tag:backend"]`. A route's own `principals` replaces the default
+runtime to work, then receive a correlated reply. In private `runtime.toml`
+(version 2, with `[workspaces] roots`), enable hosting and `[collab] send =
+true`, configure approved profiles, and give receiving routes `principals =
+["local"]` and labels such as `labels = ["tag:backend"]`. A route reaches its
+profile's agents in any workspace under the roots (with `paths`, only those
+under its prefixes); agents outside every root aren't reached. A route's own
+`principals` replaces the default
 (the paired Astation), so list your Astation's `member:<id>` beside `"local"`
 if that route should keep serving it (`atem runtime check` shows the ID).
 From inside an agent:

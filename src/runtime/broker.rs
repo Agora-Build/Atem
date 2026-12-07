@@ -137,6 +137,9 @@ pub struct BrokerSession {
     pub process_gen: String,
     pub provider: String,
     pub cwd: PathBuf,
+    /// The workspace it runs in (designs/agent-workspaces.md §5): its
+    /// record's id; none for a local launch outside every root.
+    pub workspace_id: Option<String>,
     pub created_at_ms: u64,
     pub state: SessionState,
     /// The connection to the worker; `None` once it closed.
@@ -209,6 +212,13 @@ pub struct BrokerSession {
     pending_gap: Option<(Option<String>, Option<String>)>,
 }
 
+/// Where a session runs: its directory, and the workspace that is (none
+/// for a local launch outside every root).
+struct Place {
+    cwd: PathBuf,
+    workspace_id: Option<String>,
+}
+
 /// What one pass over a worker's messages changed.
 #[derive(Debug, Default)]
 pub struct Pumped {
@@ -229,10 +239,11 @@ impl BrokerSession {
         id: SessionId,
         process_gen: String,
         provider: String,
-        cwd: PathBuf,
+        place: Place,
         created_at_ms: u64,
         (rows, cols): (u16, u16),
     ) -> Self {
+        let Place { cwd, workspace_id } = place;
         let chat = ChatSession::new(process_gen.clone(), now_ms());
         Self {
             self_tags: Default::default(),
@@ -240,6 +251,7 @@ impl BrokerSession {
             process_gen,
             provider,
             cwd,
+            workspace_id,
             created_at_ms,
             state: SessionState::Running,
             worker: None,
@@ -285,7 +297,10 @@ impl BrokerSession {
             request.session_id.clone(),
             request.process_gen.clone(),
             request.provider.as_str().to_string(),
-            request.cwd.clone(),
+            Place {
+                cwd: request.cwd.clone(),
+                workspace_id: request.workspace.as_ref().map(|w| w.id.clone()),
+            },
             created_at_ms,
             (request.rows.clamp(2, 200), request.cols.clamp(2, 400)),
         );
@@ -298,6 +313,19 @@ impl BrokerSession {
         session
     }
 
+    /// What `runtime.log` says once of a live worker adopted at start that
+    /// runs in no workspace (one a build before workspaces started, or a
+    /// local launch outside every root): no route reaches it
+    /// (designs/agent-workspaces.md §5, §6) until it is launched again in
+    /// one.
+    pub fn unplaced_adoption_line(sid: &str) -> String {
+        format!(
+            "atem runtime: adopted worker {sid} runs in no workspace (started by a build before \
+             workspaces, or outside every workspace root): no route reaches it until it is \
+             launched again in a workspace"
+        )
+    }
+
     /// A session found at start: an adopted worker, or a record without one.
     /// `None` for an adoption whose session id isn't valid.
     pub fn from_adoption(adoption: Adoption) -> Option<Self> {
@@ -307,7 +335,10 @@ impl BrokerSession {
                 sid.clone(),
                 record.process_gen.clone(),
                 record.provider.clone(),
-                record.cwd.clone(),
+                Place {
+                    cwd: record.cwd.clone(),
+                    workspace_id: record.workspace_id.clone(),
+                },
                 record.created_at_ms,
                 UNKNOWN_SIZE,
             )
@@ -344,7 +375,10 @@ impl BrokerSession {
                         sid.clone(),
                         String::new(),
                         "unknown".into(),
-                        PathBuf::new(),
+                        Place {
+                            cwd: PathBuf::new(),
+                            workspace_id: None,
+                        },
                         0,
                         UNKNOWN_SIZE,
                     ),
@@ -1227,17 +1261,12 @@ impl InProcess {
         use super::worker::{self, WorkerOptions};
         crate::session::check_env(&env.to_os()).map_err(|e| anyhow::anyhow!(e))?;
         let sid = request.session_id.to_string();
-        let spec = super::worker_protocol::WorkerSpec {
-            session_id: sid.clone(),
-            process_gen: request.process_gen.clone(),
-            provider: request.provider.as_str().to_string(),
-            args: request.args.clone(),
-            cwd: request.cwd.clone(),
-            rows: request.rows,
-            cols: request.cols,
-            socket: self.socket_dir.join(format!("{sid}.sock")),
-            project_key: Some(crate::memory::project::project_key_for(&request.cwd)),
-        };
+        let project_key = adopt::launch_project(&request).await;
+        let spec = super::worker_protocol::WorkerSpec::of(
+            &request,
+            self.socket_dir.join(format!("{sid}.sock")),
+            project_key,
+        );
         let listener = worker::listen(&spec.socket)?;
         let pid = std::process::id();
         let options = WorkerOptions {

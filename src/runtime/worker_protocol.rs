@@ -61,11 +61,55 @@ pub struct WorkerSpec {
     pub cols: u16,
     /// The worker's socket.
     pub socket: PathBuf,
-    /// The launch project key of `cwd` (`memory::project::project_key_for`),
-    /// recorded at launch: service `projects` scopes compare its keyed hash
-    /// (atem-session-v1.md §R9.6); a later `cd` never changes it.
+    /// The launch project key of `cwd` (its workspace's,
+    /// `workspaces::project_key`; outside every root
+    /// `memory::project::project_key_for`), recorded at launch: service
+    /// `projects` scopes compare its keyed hash (atem-session-v1.md §R9.6);
+    /// a later `cd` never changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_key: Option<String>,
+    /// The workspace `cwd` is (designs/agent-workspaces.md §5): its
+    /// record's id; none for a local launch outside every root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// The workspace directory's identity as the launch resolved it: the
+    /// worker starts the agent only in that directory (none: no
+    /// workspace, nothing compared).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir_id: Option<super::workspaces::DirId>,
+    /// The repo's own agent configuration stays out (§5): decided at the
+    /// launch and checked again at its spawn boundary
+    /// (`ResolvedWorkspace::still`), but not applied to the agent yet: no
+    /// Claude Code or Codex flag follows from it (`agent_command`). The
+    /// flags come with created workspaces (Stage 2,
+    /// designs/agent-workspaces.md §8): Stage 1 clones nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_repo_config: bool,
+}
+
+impl WorkerSpec {
+    /// The spec of `request`'s worker, listening on `socket`, its launch
+    /// project `project_key`.
+    pub fn of(
+        request: &super::adopt::SpawnRequest,
+        socket: PathBuf,
+        project_key: Option<String>,
+    ) -> Self {
+        Self {
+            session_id: request.session_id.to_string(),
+            process_gen: request.process_gen.clone(),
+            provider: request.provider.as_str().to_string(),
+            args: request.args.clone(),
+            cwd: request.cwd.clone(),
+            rows: request.rows,
+            cols: request.cols,
+            socket,
+            project_key,
+            workspace_id: request.workspace.as_ref().map(|w| w.id.clone()),
+            dir_id: request.workspace.as_ref().map(|w| w.dir_id),
+            no_repo_config: request.no_repo_config,
+        }
+    }
 }
 
 /// The worker record, `<state>/workers/<session_id>.json` (0600, replaced
@@ -91,6 +135,10 @@ pub struct WorkerRecord {
     /// spec is removed once the worker read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_key: Option<String>,
+    /// The session's workspace from the spec (designs/agent-workspaces.md
+    /// §5): what the runtime's session registry knows it by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
 
 /// Broker → worker.

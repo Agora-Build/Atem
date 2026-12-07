@@ -92,8 +92,8 @@ fn with_bot_ops(
 
 /// [`with_bot`], the bot's grant scoped to `projects` entries instead, and
 /// the rig's project hashed by `agent` (a test cred agent that makes
-/// [`PROJECT`] under [`KID`]); once both the session's and the profile's
-/// hashes are known (what an enqueue compares).
+/// [`PROJECT`] under [`KID`]); once the session's hash is known (what an
+/// enqueue compares).
 async fn with_project_bot(
     rig: &mut LocalRig,
     root: &Path,
@@ -111,13 +111,9 @@ async fn with_project_bot(
         agent: agent.clone(),
         astation_id: "astation-test".into(),
     }));
-    let profile = rig.bridge.work.config.profile("p").unwrap().scope_key();
     rig.bridge
         .projects
         .session(rig.sid.as_str(), Some(RIG_PROJECT.into()));
-    rig.bridge
-        .projects
-        .session(&profile, Some(RIG_PROJECT.into()));
     let s = delegated_host(
         rig,
         root,
@@ -126,11 +122,8 @@ async fn with_project_bot(
         BotScope::Projects(projects),
         &BOT_OPS,
     );
-    rig.until(|r| {
-        r.bridge.projects.matches(r.sid.as_str(), PROJECT) == Some(true)
-            && r.bridge.projects.matches(&profile, PROJECT) == Some(true)
-    })
-    .await;
+    rig.until(|r| r.bridge.projects.matches(r.sid.as_str(), PROJECT) == Some(true))
+        .await;
     s
 }
 
@@ -197,6 +190,7 @@ fn delegated_host(
                 profile_id: "p".into(),
                 principals: vec![principal.into()],
                 labels: vec![],
+                paths: vec![],
                 launch: Default::default(),
                 results: false,
                 auto_report: Default::default(),

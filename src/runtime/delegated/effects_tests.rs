@@ -632,6 +632,7 @@ fn every_request(rig: &LocalRig, task: &str) -> Vec<(&'static str, hw::Request)>
                 host: host.clone(),
                 session_id: None,
                 process_gen: None,
+                include_workspace: None,
             },
         ),
         (
@@ -644,6 +645,7 @@ fn every_request(rig: &LocalRig, task: &str) -> Vec<(&'static str, hw::Request)>
                 profile_id: "p".into(),
                 profile_revision: 1,
                 expires_at: host_now().wall_ms + HOUR,
+                workspace: rig.workspace(),
             },
         ),
         (
@@ -651,8 +653,39 @@ fn every_request(rig: &LocalRig, task: &str) -> Vec<(&'static str, hw::Request)>
             hw::Request::LaunchQuery {
                 v: 1,
                 id: id(),
+                host: host.clone(),
+                request_id: id(),
+            },
+        ),
+        (
+            "workspace_list",
+            hw::Request::WorkspaceList {
+                v: 1,
+                id: id(),
+                host: host.clone(),
+                root: None,
+                project: None,
+            },
+        ),
+        (
+            "workspace_browse",
+            hw::Request::WorkspaceBrowse {
+                v: 1,
+                id: id(),
+                host: host.clone(),
+                root: rig.root.to_str().unwrap().into(),
+                path: String::new(),
+            },
+        ),
+        (
+            "workspace_delete",
+            hw::Request::WorkspaceDelete {
+                v: 1,
+                id: id(),
                 host,
                 request_id: id(),
+                workspace_id: "ws-abcdefgh2345".into(),
+                discard: None,
             },
         ),
     ]
@@ -1210,7 +1243,7 @@ fn a_store_that_cant_be_opened_says_so_in_the_status_not_the_receipt_fault() {
         rig.bridge.work.kept = None;
         rig.bridge.work.error = false;
         let path = root.join("runtime.toml");
-        std::fs::write(&path, "version = 1\nenabled = true\n").unwrap();
+        std::fs::write(&path, rig_toml_head(root)).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         rig.bridge.work.available = true;
         rig.bridge.work.refresh = Instant::now();
@@ -1563,7 +1596,7 @@ fn a_hosting_hosts_fresh_store_keeps_a_control_state_from_its_open() {
         rig.bridge.work.feeds = Feeds::Unloaded;
         rig.bridge.work.kept = None;
         let path = root.join("runtime.toml");
-        std::fs::write(&path, "version = 1\nenabled = true\n").unwrap();
+        std::fs::write(&path, rig_toml_head(root)).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         rig.bridge.work.available = true;
         rig.bridge.work.refresh = Instant::now();
@@ -2294,7 +2327,7 @@ fn a_never_opted_in_profile_refuses_services_only_for_a_store_it_cant_read() {
     use std::os::unix::fs::PermissionsExt;
     local_test(async |root| {
         let toml = root.join("runtime.toml");
-        std::fs::write(&toml, "version = 1\nenabled = true\n").unwrap();
+        std::fs::write(&toml, rig_toml_head(root)).unwrap();
         std::fs::set_permissions(&toml, std::fs::Permissions::from_mode(0o600)).unwrap();
         let state = root.join("runtime");
         crate::runtime::worker::private_dir(&state).unwrap();

@@ -443,6 +443,24 @@ fn one_authority_check_per_request() {
         need("session", json!({"op": "host_routes"})),
         Need::Op(Op::Notify)
     );
+    // Agent workspaces (`host.workspaces`, designs/agent-workspaces.md §4):
+    // listing, browsing and launching into one need what launching needs (a
+    // native member `control`, a service or browser `launch`); deleting one
+    // Atem created only `view`, whoever the host admits.
+    for op in ["host_launch", "workspace_list", "workspace_browse"] {
+        assert_eq!(
+            need("session", json!({ "op": op })),
+            need("session", json!({"op": "host_profiles"})),
+            "{op}"
+        );
+        assert_eq!(need("session", json!({ "op": op })), Need::Op(Op::Launch));
+    }
+    assert_eq!(
+        need("session", json!({"op": "workspace_delete"})),
+        Need::Op(Op::View)
+    );
+    assert!(Op::Launch.is_control());
+    assert!(!Op::View.is_control());
     // The delegated ops are directed-work requests: the channel checks
     // `notify` before decoding them (the host then checks `interrupt` for
     // `work_interrupt`), and a native member needs `control`.

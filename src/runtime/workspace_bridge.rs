@@ -1,0 +1,783 @@
+//! Workspaces in the host-work bridge (designs/agent-workspaces.md §5, §6):
+//! where a launch runs, and which sessions a route reaches.
+//!
+//! - a launch names its workspace ([`WorkspaceSpec`]): a recorded one by
+//!   its id, or an existing directory under a root as `{root, path}`
+//!   (recorded the first time it is used); `{create}` waits for created
+//!   workspaces. It is checked on disk now, its project read from the
+//!   directory off the pass (ruling R7:
+//!   [`DirFactsCache`](crate::runtime::workspace_launch::DirFactsCache);
+//!   `busy` while
+//!   it's being read), and a scoped caller's `projects` scope must hold
+//!   that project; its guard and its worker check it again at the spawn
+//!   boundary from fresh content ([`ResolvedWorkspace::still`], the
+//!   worker's identity check);
+//! - a session's workspace is its record's id (`BrokerSession::workspace_id`,
+//!   from its worker's spec and record); a route reaches a session of its
+//!   profile's provider whose workspace is under a configured root, and,
+//!   with `paths`, under one of them ([`HostBridge::session_in_route`]).
+//!
+//! Who resolves what:
+//!
+//! | Caller | Function | When the facts are still being read |
+//! |---|---|---|
+//! | `host_launch` (a remote sender) | [`HostBridge::resolve_workspace`] | `busy`, "reading the workspace's project" |
+//! | local launch on message (`atem message send --launch`) | [`HostBridge::local_launch_workspace`] | the send waits, tried again ([`LaunchWorkspaceError::Reading`]) |
+//! | a host sender's launch on message (admission) | [`HostBridge::host_route_workspace`] | the request waits in the inbox ([`HostLaunchWorkspace::Wait`]) |
+//! | a local `atem agent launch` | `workspace_launch::local_launch` | off the pass already |
+//!
+//! `workspace_list` and `workspace_browse` are `workspace_requests.rs`'.
+//!
+//! Refusals sent to a remote caller name no path: only fixed details
+//! ([`crate::runtime::workspaces::PathRefusal::detail`]'s and this
+//! module's).
+use super::*;
+use crate::runtime::collab::SendWorkspace;
+use crate::runtime::host_work::Route;
+use crate::runtime::workspace_launch::{DirFacts, locate_local};
+use crate::runtime::workspaces::{
+    Resolved, Roots, StoreError, Validity, WorkspaceDb, WorkspaceRow, repos_dir,
+};
+use atem_client::session::workspace::{RootPath, WorkspaceSpec, WorkspaceState};
+
+/// `{create}`, until created workspaces are built.
+pub(in crate::runtime) const CREATE_NOT_YET: &str = "creating workspaces isn't available yet";
+/// A workspace whose directory's project is being read off the pass
+/// (ruling R7): asked again shortly, it answers.
+pub(in crate::runtime) const READING_PROJECT: &str = "reading the workspace's project";
+/// A scoped caller's launch whose directory's project couldn't be read
+/// (Git failed or ran out of time: ruling R10, never a guessed key): asked
+/// again shortly, it reads again.
+pub(in crate::runtime) const PROJECT_UNREAD: &str = "the workspace's project couldn't be read";
+/// A workspace id no live record has (or whose directory is gone).
+const NO_SUCH_WORKSPACE: &str = "no such workspace";
+/// A root itself, which is never a workspace (Atem's reading; the wire's
+/// `{root, path}` never names it, and a record of one, left by an earlier
+/// build, isn't launched).
+const ROOT_ITSELF: &str = "a workspace root itself is no workspace";
+/// A recorded workspace that was deleted.
+const WORKSPACE_DELETED: &str = "the workspace was deleted";
+/// A created workspace whose preparation failed.
+const WORKSPACE_FAILED: &str = "the workspace failed to be prepared";
+/// A created workspace still being prepared.
+const WORKSPACE_PREPARING: &str = "the workspace is being prepared";
+/// The workspace records can't be read or written now.
+pub(in crate::runtime) const RECORDS_UNAVAILABLE: &str = "workspace records unavailable";
+/// A record that decides which workspace a directory is can't be checked
+/// on disk now (`StoreError::Busy`).
+const RECORD_UNCHECKED: &str = "the workspace's record can't be checked";
+/// A recorded workspace whose directory can't be checked on disk now
+/// (`Validity::Unusable`): asked again later, it may be.
+const WORKSPACE_UNCHECKED: &str = "the workspace can't be checked now";
+/// The configured roots don't check on disk now.
+pub(in crate::runtime) const ROOTS_UNAVAILABLE: &str = "workspace roots unavailable";
+/// A scoped caller's `projects` don't hold the workspace's project.
+const OUT_OF_SCOPE: &str = "the workspace's project isn't in the caller's scope";
+/// A scoped caller's comparison with the workspace's project is pending.
+const SCOPE_PENDING: &str = "the workspace's project is being compared with the caller's scope";
+/// A send with `--launch` whose route needs a workspace it doesn't name.
+pub(in crate::runtime) const LAUNCH_NEEDS_WORKSPACE: &str =
+    "--launch needs --workspace, --path or --create";
+
+pub(in crate::runtime) fn forbidden(detail: &'static str) -> HostWorkError {
+    HostWorkError {
+        code: "forbidden",
+        detail: Some(detail),
+    }
+}
+
+pub(in crate::runtime) fn busy(detail: &'static str) -> HostWorkError {
+    HostWorkError {
+        code: "busy",
+        detail: Some(detail),
+    }
+}
+
+/// Launches go only into a `ready` workspace: a deleted or failed one is
+/// `forbidden`, one still being prepared `busy`.
+fn launchable(row: &WorkspaceRow) -> Result<(), HostWorkError> {
+    match row.state {
+        WorkspaceState::Ready => Ok(()),
+        WorkspaceState::Preparing => Err(busy(WORKSPACE_PREPARING)),
+        WorkspaceState::Failed => Err(forbidden(WORKSPACE_FAILED)),
+        WorkspaceState::Deleted => Err(forbidden(WORKSPACE_DELETED)),
+    }
+}
+
+/// Where a session's workspace is, as its record says: its root as
+/// configured and its path under it (what routes match on).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct Spot {
+    pub root: String,
+    pub path: String,
+}
+
+impl From<&WorkspaceRow> for Spot {
+    fn from(row: &WorkspaceRow) -> Self {
+        Spot {
+            root: row.root.clone(),
+            path: row.path.clone(),
+        }
+    }
+}
+
+/// Why a local launch on message has no workspace now, by kind (never by
+/// its text): what becomes of the send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::runtime) enum LaunchWorkspaceError {
+    /// For good: the send is refused with it.
+    Refused(String),
+    /// The workspace's project is being read off the pass (ruling R7): the
+    /// send waits and is tried again shortly.
+    Reading,
+    /// Something that may clear (the records, the roots): tried again.
+    Unavailable(&'static str),
+}
+
+impl std::fmt::Display for LaunchWorkspaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(why) => f.write_str(why),
+            Self::Reading => f.write_str("reading the launch's workspace"),
+            Self::Unavailable(why) => write!(f, "the launch's workspace is unavailable now: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for LaunchWorkspaceError {}
+
+impl From<HostWorkError> for LaunchWorkspaceError {
+    /// A remote caller's refusal, for the local sender: `forbidden` stands,
+    /// the rest may clear. (The read of the project, which waits, is told
+    /// apart where it is asked for: `local_launch_workspace`.)
+    fn from(error: HostWorkError) -> Self {
+        let detail = error.detail.unwrap_or(error.code);
+        match error.code {
+            "forbidden" => Self::Refused(format!("the launch's workspace: {detail}")),
+            _ => Self::Unavailable(detail),
+        }
+    }
+}
+
+/// What a host sender's launch on message has for a workspace (design II.6;
+/// until a `select` names one, the route's own).
+pub(in crate::runtime) enum HostLaunchWorkspace {
+    Ready(ResolvedWorkspace),
+    /// Its project is being read off the pass (ruling R7): the request
+    /// waits in the inbox, uncounted, and is admitted on a later pass.
+    Wait,
+    /// Not now, for what may clear (the records or roots unavailable, a
+    /// path that can't be read now, a workspace still being prepared): the
+    /// request is tried again, counted as an admission that failed, and
+    /// settled `busy` if it goes on (`MAX_ADMIT_FAILURES`).
+    Unavailable(&'static str),
+    /// Never on this route as it stands (no one `paths` entry, a path under
+    /// no root, a workspace the route doesn't reach, one deleted or failed):
+    /// the recipient is refused `forbidden`, why in `runtime.log`.
+    Refused(String),
+}
+
+/// Why a route has no directory for a launch ([`HostBridge::route_spot`]).
+enum NoSpot {
+    /// Not one `paths` entry.
+    NoPath,
+    /// The roots don't check on disk now.
+    RootsUnavailable,
+    /// Its one entry can't be read under a root now (a permission or an
+    /// I/O error), and is no directory under the others.
+    Unreadable,
+    /// Its one entry is no existing directory under any root.
+    Missing(String),
+}
+
+/// Whether a caller's scope holds a project ([`HostBridge::project_scope`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum InScope {
+    Yes,
+    No,
+    /// Its keyed hash isn't made yet.
+    Pending,
+}
+
+impl HostBridge {
+    /// The runtime's state directory (`<config>/runtime`).
+    pub(in crate::runtime) fn workspace_state(&self) -> PathBuf {
+        self.dir.parent().unwrap_or(&self.dir).to_path_buf()
+    }
+
+    /// Atem's bare clones (`<state>/repos`).
+    pub(in crate::runtime) fn repos_dir(&self) -> PathBuf {
+        repos_dir(&self.workspace_state())
+    }
+
+    /// The workspace records, opened once; each time they can't be, why in
+    /// `runtime.log` when that changed.
+    pub(in crate::runtime) fn workspace_db(&mut self) -> Option<&WorkspaceDb> {
+        if self.work.workspaces.is_none() {
+            match WorkspaceDb::open(&self.workspace_state()) {
+                Ok(db) => {
+                    self.work.workspaces = Some(db);
+                    self.work.workspaces_error = None;
+                }
+                Err(error) => {
+                    let why = format!("{error:#}");
+                    if self.work.workspaces_error.as_deref() != Some(why.as_str()) {
+                        eprintln!("atem runtime: workspace records unavailable: {why}");
+                        self.work.workspaces_error = Some(why);
+                    }
+                    return None;
+                }
+            }
+        }
+        self.work.workspaces.as_ref()
+    }
+
+    /// The configured roots, checked on disk ([`Roots::new`]) as the
+    /// configuration last loaded them (`work_config`, which checks them
+    /// each time it loads `runtime.toml`), else once for the roots
+    /// configured now: no check of the roots again at every lookup on the
+    /// pass. A use re-checks the root's chain anyway
+    /// ([`Roots::existing`], [`Roots::recorded`]).
+    pub(in crate::runtime) fn work_roots(&self) -> Result<Roots, ()> {
+        let configured = &self.work.config.workspaces.roots;
+        let mut cached = self
+            .work
+            .roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((key, roots)) = cached.as_ref()
+            && key == configured
+        {
+            return Ok(roots.clone());
+        }
+        let roots = self.work.config.roots().map_err(|_| ())?;
+        *cached = Some((configured.clone(), roots.clone()));
+        Ok(roots)
+    }
+
+    /// `at`'s facts (its project, the clones on its way down), read off the
+    /// pass (ruling R7): none while they're being read.
+    fn dir_facts(&self, at: &Resolved) -> Option<DirFacts> {
+        self.work
+            .facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(at, &self.repos_dir())
+    }
+
+    /// The facts' finished reads collected, expired answers dropped, the
+    /// directories browsed likewise (each pass); each project read since
+    /// written to its directory's record, if any (a record's key is never
+    /// shown: a list reads the directory's own).
+    pub(in crate::runtime) fn dir_facts_pass(&mut self) {
+        let read = {
+            let facts = self
+                .work
+                .facts
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            facts.pass();
+            facts.take_read()
+        };
+        self.work.browses.pass();
+        if read.is_empty() || self.workspace_db().is_none() {
+            return;
+        }
+        if let Some(db) = self.work.workspaces.as_ref() {
+            let store = db.store();
+            for (dir, project) in read {
+                let _ = store.set_project(dir, &project);
+            }
+        }
+    }
+
+    /// The workspace `spec` names for a launch by `a`, resolved now
+    /// (designs/agent-workspaces.md §4, §5): the disk now
+    /// ([`HostBridge::locate_workspace`]), its project off the pass (ruling
+    /// R7: `busy`, "reading the workspace's project", until read), then
+    /// `a`'s scope and its record ([`HostBridge::workspace_with_facts`]).
+    pub(in crate::runtime) fn resolve_workspace(
+        &mut self,
+        a: &Sender,
+        spec: &WorkspaceSpec,
+    ) -> Result<ResolvedWorkspace, HostWorkError> {
+        let (roots, at, recorded) = self.locate_workspace(spec)?;
+        let facts = self.dir_facts(&at).ok_or(busy(READING_PROJECT))?;
+        self.workspace_with_facts(a, &roots, &at, recorded, &facts)
+    }
+
+    /// The directory `spec` names for a launch, checked on disk now, with
+    /// the roots and its record's id when it names a record:
+    ///
+    /// - `{id}`: its record, `ready` (a deleted or failed one `forbidden`,
+    ///   one being prepared `busy`; a root itself, recorded by an earlier
+    ///   build, `forbidden`), its directory checked on disk again
+    ///   (`WorkspaceStore::validated`), its spot noted;
+    /// - `{root, path}`: an existing directory under that root
+    ///   ([`Roots::existing`]);
+    /// - `{create}`: `busy` until created workspaces are built.
+    fn locate_workspace(
+        &mut self,
+        spec: &WorkspaceSpec,
+    ) -> Result<(Roots, Resolved, Option<String>), HostWorkError> {
+        let roots = self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
+        let (at, recorded) = match spec {
+            WorkspaceSpec::Create { .. } => return Err(busy(CREATE_NOT_YET)),
+            WorkspaceSpec::Id { id } => {
+                let validity = {
+                    let db = self.workspace_db().ok_or(busy(RECORDS_UNAVAILABLE))?;
+                    let store = db.store();
+                    let row = store
+                        .by_id(id)
+                        .map_err(|_| busy(RECORDS_UNAVAILABLE))?
+                        .ok_or(forbidden(NO_SUCH_WORKSPACE))?;
+                    if row.path.is_empty() {
+                        return Err(forbidden(ROOT_ITSELF));
+                    }
+                    launchable(&row)?;
+                    store
+                        .validated(&roots, &row)
+                        .map_err(|_| busy(RECORDS_UNAVAILABLE))?
+                };
+                match validity {
+                    Validity::Current { row, at } => {
+                        self.work.spots.insert(row.id.clone(), Spot::from(&row));
+                        (at, Some(row.id))
+                    }
+                    Validity::Gone => return Err(forbidden(NO_SUCH_WORKSPACE)),
+                    Validity::Unusable(_) => return Err(busy(WORKSPACE_UNCHECKED)),
+                }
+            }
+            WorkspaceSpec::Path(rp) => (
+                roots
+                    .existing(rp)
+                    .map_err(|refusal| forbidden(refusal.detail()))?,
+                None,
+            ),
+        };
+        Ok((roots, at, recorded))
+    }
+
+    /// `at` (its content's `facts`, its record's id if `recorded`) as `a`'s
+    /// launch's workspace: a scoped caller's `projects` must hold its
+    /// project ([`HostBridge::workspace_in_scope`]), checked before
+    /// anything is recorded (a record of an existing directory is
+    /// bookkeeping: it is written before the launch itself is reserved or
+    /// refused); a directory with no record yet is recorded the first time
+    /// (the created workspace enclosing it, if any).
+    fn workspace_with_facts(
+        &mut self,
+        a: &Sender,
+        roots: &Roots,
+        at: &Resolved,
+        recorded: Option<String>,
+        facts: &DirFacts,
+    ) -> Result<ResolvedWorkspace, HostWorkError> {
+        self.workspace_in_scope(a, facts.project.as_deref())?;
+        match recorded {
+            Some(id) => Ok(ResolvedWorkspace::of(
+                at,
+                id,
+                facts,
+                &self.work.config,
+                &self.repos_dir(),
+            )),
+            None => self.record_workspace(roots, at, facts),
+        }
+    }
+
+    /// `at` (its content's `facts`) as a launch's workspace: recorded as an
+    /// existing workspace, or the one whose record it already is (the
+    /// created one enclosing it, if any), launchable. Needs the records
+    /// open ([`HostBridge::workspace_db`]); writes no state of the bridge's
+    /// (the admission pass reads it so).
+    fn workspace_at(
+        &self,
+        roots: &Roots,
+        at: &Resolved,
+        facts: &DirFacts,
+    ) -> Result<ResolvedWorkspace, HostWorkError> {
+        let db = self
+            .work
+            .workspaces
+            .as_ref()
+            .ok_or(busy(RECORDS_UNAVAILABLE))?;
+        let row = db
+            .store()
+            .record_existing(roots, at, facts.project.as_deref(), host_now().wall_ms)
+            .map_err(|error| match error {
+                StoreError::Busy => busy(RECORD_UNCHECKED),
+                StoreError::Db(_) => busy(RECORDS_UNAVAILABLE),
+                StoreError::Root => forbidden(ROOT_ITSELF),
+            })?;
+        launchable(&row)?;
+        Ok(ResolvedWorkspace::of(
+            at,
+            row.id,
+            facts,
+            &self.work.config,
+            &self.repos_dir(),
+        ))
+    }
+
+    /// [`HostBridge::workspace_at`], the records opened first and the
+    /// workspace's spot taken from its record as it is now (`spots`).
+    fn record_workspace(
+        &mut self,
+        roots: &Roots,
+        at: &Resolved,
+        facts: &DirFacts,
+    ) -> Result<ResolvedWorkspace, HostWorkError> {
+        self.workspace_db().ok_or(busy(RECORDS_UNAVAILABLE))?;
+        let workspace = self.workspace_at(roots, at, facts)?;
+        self.refresh_spot(&workspace.id);
+        self.work.lists.records_changed();
+        Ok(workspace)
+    }
+
+    /// Workspace `id`'s spot noted from its record, if not yet
+    /// ([`HostBridge::refresh_spot`]).
+    fn note_spot(&mut self, id: &str) {
+        if !self.work.spots.contains_key(id) {
+            self.refresh_spot(id);
+        }
+    }
+
+    /// Workspace `id`'s spot taken from its record as it is now (a record
+    /// moves: its root re-spelled, a created workspace moved and found
+    /// again by its content), overwriting what was noted: a record whose
+    /// root is no longer configured is checked again first, so it follows
+    /// to the root that holds its directory now. Called whenever a lookup
+    /// may have moved it (`record_existing`, `validated`), and for each
+    /// session added.
+    pub(in crate::runtime) fn refresh_spot(&mut self, id: &str) {
+        let configured = &self.work.config.workspaces.roots;
+        let row = self.work.workspaces.as_ref().and_then(|db| {
+            let store = db.store();
+            let row = store.by_id(id).ok().flatten()?;
+            if configured.contains(&row.root) {
+                return Some(row);
+            }
+            // Only a record whose root isn't configured is checked, with
+            // the roots as last loaded: where it is now, else as it was.
+            let moved =
+                self.work_roots()
+                    .ok()
+                    .and_then(|roots| match store.validated(&roots, &row) {
+                        Ok(Validity::Current { row, .. }) => Some(row),
+                        _ => None,
+                    });
+            Some(moved.unwrap_or(row))
+        });
+        if let Some(row) = row {
+            self.work.spots.insert(row.id.clone(), Spot::from(&row));
+        }
+    }
+
+    /// Whether `a`'s scope covers a launch into a workspace of `project`
+    /// (designs/agent-workspaces.md §2, "An integration"): its `projects`
+    /// scope holds the project's keyed hash, `busy` while that comparison
+    /// is pending; `local`, natives and unscoped callers always. The
+    /// project is hashed as a probe (bounded: a refused launch keeps
+    /// nothing for good); an accepted launch keeps it (`keep_project`).
+    ///
+    /// A project that couldn't be read (`None`, ruling R10: never guessed)
+    /// is out of every `projects` scope: `busy` for a scoped caller (the
+    /// read is tried again), a launch with no project for the others.
+    fn workspace_in_scope(
+        &mut self,
+        a: &Sender,
+        project: Option<&str>,
+    ) -> Result<(), HostWorkError> {
+        let Some(project) = project else {
+            return match projects_scoped(a) {
+                true => Err(busy(PROJECT_UNREAD)),
+                false => Ok(()),
+            };
+        };
+        match self.project_scope(a, project, false) {
+            InScope::Yes => Ok(()),
+            InScope::Pending => Err(busy(SCOPE_PENDING)),
+            InScope::No => Err(forbidden(OUT_OF_SCOPE)),
+        }
+    }
+
+    /// Whether `a`'s scope holds `project` (designs/agent-workspaces.md
+    /// §2, "An integration"): always for `local`, natives and unscoped
+    /// callers; for one scoped to `projects`, when it lists the project's
+    /// keyed hash, `Pending` until that hash is made. The project is hashed
+    /// as a probe: a launch's (`listing` false) or a list's or a browse's
+    /// (`listing`), each bounded ([`KeptProjects`]).
+    pub(in crate::runtime) fn project_scope(
+        &mut self,
+        a: &Sender,
+        project: &str,
+        listing: bool,
+    ) -> InScope {
+        let Some(authority) = a.remote() else {
+            return InScope::Yes;
+        };
+        let key = crate::runtime::project_scope::task_project_key(project);
+        if projects_scoped(a) {
+            let kept = &mut self.work.kept_projects;
+            if listing {
+                kept.listed(&mut self.projects, project);
+            } else {
+                kept.probe(&mut self.projects, project);
+            }
+        }
+        let host = self.host.context().atem_device_id.clone();
+        let matches = |entry: &str| self.projects.matches(&key, entry);
+        if authority.session_in_scope(&host, &key, &matches) {
+            return InScope::Yes;
+        }
+        // In scope if every comparison still pending matched: it waits.
+        if authority.session_in_scope(&host, &key, &|entry| matches(entry).or(Some(true))) {
+            return InScope::Pending;
+        }
+        InScope::No
+    }
+
+    /// The workspace a local launch on message runs in (`atem message send
+    /// --launch`; designs/agent-workspaces.md §6), resolved now: the send's
+    /// `--workspace` or `--path` (a directory under a root, found as a local
+    /// launch's is, [`locate_local`]); else `route`'s one `paths` entry
+    /// ([`HostBridge::route_spot`]); else the send is refused. It must be a
+    /// workspace the route reaches (the session it starts is the route's).
+    /// `--create` waits for created workspaces. Only a launch asks: a route
+    /// whose agent already runs (or whose launch is under way) takes the
+    /// send there, whatever it names (`collab_resolve`).
+    pub(in crate::runtime) fn local_launch_workspace(
+        &mut self,
+        send: Option<&SendWorkspace>,
+        route: &Route,
+    ) -> Result<ResolvedWorkspace, LaunchWorkspaceError> {
+        use LaunchWorkspaceError::{Reading, Refused, Unavailable};
+        let not_reached = || {
+            Refused(format!(
+                "the launch's workspace: not a workspace route `{}` reaches (its `paths`)",
+                route.id
+            ))
+        };
+        let (roots, at) = match send {
+            Some(SendWorkspace::Id(id)) => {
+                let located = self.locate_workspace(&WorkspaceSpec::Id { id: id.clone() });
+                // Its record's spot is known before its project is: a
+                // workspace the route doesn't reach is refused at once.
+                if self.work.spots.contains_key(id) && !self.route_covers(route, id) {
+                    return Err(not_reached());
+                }
+                let (roots, at, recorded) = located?;
+                let facts = self.dir_facts(&at).ok_or(Reading)?;
+                return Ok(self.workspace_with_facts(
+                    &Sender::Local,
+                    &roots,
+                    &at,
+                    recorded,
+                    &facts,
+                )?);
+            }
+            Some(SendWorkspace::Create { .. }) => return Err(Refused(CREATE_NOT_YET.into())),
+            Some(SendWorkspace::Path(path)) => {
+                let roots = self
+                    .work_roots()
+                    .map_err(|_| Unavailable(ROOTS_UNAVAILABLE))?;
+                let at = locate_local(&roots, path).ok_or_else(|| {
+                    Refused(if roots.is_root(path) {
+                        format!(
+                            "--path {} is a workspace root itself, which is no workspace: name a directory under it",
+                            path.display()
+                        )
+                    } else {
+                        format!(
+                            "--path {} names no directory under a workspace root (`atem runtime check` lists them)",
+                            path.display()
+                        )
+                    })
+                })?;
+                (roots, at)
+            }
+            None => self.route_spot(route).map_err(|why| match why {
+                NoSpot::NoPath => Refused(LAUNCH_NEEDS_WORKSPACE.into()),
+                NoSpot::RootsUnavailable => Unavailable(ROOTS_UNAVAILABLE),
+                NoSpot::Unreadable => Unavailable(WORKSPACE_UNCHECKED),
+                NoSpot::Missing(path) => Refused(format!(
+                    "route `{}`'s path {path:?} names no directory under a workspace root",
+                    route.id
+                )),
+            })?,
+        };
+        // Not under the route's `paths`: neither is the workspace that
+        // encloses it (its path a prefix of this one), refused at once.
+        if !route.covers_path(at.path()) {
+            return Err(not_reached());
+        }
+        let facts = self.dir_facts(&at).ok_or(Reading)?;
+        let workspace = self.record_workspace(&roots, &at, &facts)?;
+        if !self.route_covers(route, &workspace.id) {
+            return Err(not_reached());
+        }
+        Ok(workspace)
+    }
+
+    /// Whether `route` reaches a session in workspace `id` (its spot, as
+    /// recorded: `session_in_route`'s rule; never a root itself, which is
+    /// no workspace).
+    fn route_covers(&self, route: &Route, id: &str) -> bool {
+        self.work.spots.get(id).is_some_and(|spot| {
+            !spot.path.is_empty()
+                && self.work.config.workspaces.roots.contains(&spot.root)
+                && route.covers_path(&spot.path)
+        })
+    }
+
+    /// Where a launch on message through `route` runs when nothing names
+    /// its workspace (designs/agent-workspaces.md §6): the route's one
+    /// `paths` entry ([`Route::launch_path`]), the existing directory it is
+    /// under the first root where it is one. One that can't be read under
+    /// a root now (a permission or an I/O error), and is under no other,
+    /// may be later (`Unreadable`), not `Missing`.
+    fn route_spot(&self, route: &Route) -> Result<(Roots, Resolved), NoSpot> {
+        use crate::runtime::workspaces::PathRefusal;
+        let path = route.launch_path().ok_or(NoSpot::NoPath)?;
+        let roots = self.work_roots().map_err(|_| NoSpot::RootsUnavailable)?;
+        let mut unreadable = false;
+        for root in roots.configured() {
+            let rp = RootPath {
+                root,
+                path: path.to_string(),
+            };
+            match roots.existing(&rp) {
+                Ok(at) => return Ok((roots, at)),
+                Err(PathRefusal::Permission | PathRefusal::Unreadable) => unreadable = true,
+                Err(_) => {}
+            }
+        }
+        Err(if unreadable {
+            NoSpot::Unreadable
+        } else {
+            NoSpot::Missing(path.to_string())
+        })
+    }
+
+    /// The workspace a host sender's launch on message through `route`
+    /// runs in: the route's own ([`HostBridge::route_spot`]), until a
+    /// `select` names one. Its project being read waits uncounted; what
+    /// else can clear (the records, the roots, a path that can't be read
+    /// now, a workspace being prepared) is tried again as a failed
+    /// admission; what can't is refused (design II.6, review I5). Needs the
+    /// records open (`admit_mail` opens them).
+    pub(in crate::runtime) fn host_route_workspace(&self, route: &Route) -> HostLaunchWorkspace {
+        let (roots, at) = match self.route_spot(route) {
+            Ok(spot) => spot,
+            Err(NoSpot::RootsUnavailable) => {
+                return HostLaunchWorkspace::Unavailable(ROOTS_UNAVAILABLE);
+            }
+            Err(NoSpot::Unreadable) => {
+                return HostLaunchWorkspace::Unavailable(WORKSPACE_UNCHECKED);
+            }
+            Err(NoSpot::NoPath) => {
+                return HostLaunchWorkspace::Refused(format!(
+                    "route `{}` has no workspace for a launch (give it one `paths` entry)",
+                    route.id
+                ));
+            }
+            Err(NoSpot::Missing(path)) => {
+                return HostLaunchWorkspace::Refused(format!(
+                    "route `{}`'s path {path:?} names no directory under a workspace root",
+                    route.id
+                ));
+            }
+        };
+        let Some(facts) = self.dir_facts(&at) else {
+            return HostLaunchWorkspace::Wait;
+        };
+        let workspace = match self.workspace_at(&roots, &at, &facts) {
+            Ok(workspace) => workspace,
+            Err(refusal) if refusal.code == "forbidden" => {
+                return HostLaunchWorkspace::Refused(format!(
+                    "route `{}`'s workspace: {}",
+                    route.id,
+                    refusal.detail.unwrap_or(refusal.code)
+                ));
+            }
+            Err(refusal) => {
+                return HostLaunchWorkspace::Unavailable(
+                    refusal.detail.unwrap_or(RECORDS_UNAVAILABLE),
+                );
+            }
+        };
+        // The workspace whose record it is (a created one enclosing it,
+        // if any) must be one the route reaches.
+        let row = self
+            .work
+            .workspaces
+            .as_ref()
+            .map(|db| db.store().by_id(&workspace.id));
+        match row {
+            Some(Ok(Some(row))) if route.covers_path(&row.path) => {
+                HostLaunchWorkspace::Ready(workspace)
+            }
+            Some(Ok(Some(_))) => HostLaunchWorkspace::Refused(format!(
+                "route `{}`'s workspace is not one it reaches (its `paths`)",
+                route.id
+            )),
+            _ => HostLaunchWorkspace::Unavailable(RECORDS_UNAVAILABLE),
+        }
+    }
+
+    /// Workspace `id`'s spot (a session's, just added), from its record as
+    /// it is now; a session runs there now ([`HostBridge::workspace_used`]).
+    pub(in crate::runtime) fn note_workspace(&mut self, id: &str) {
+        if self.workspace_db().is_some() {
+            self.workspace_used(id);
+            self.refresh_spot(id);
+        }
+    }
+
+    /// A session ran in workspace `id` now (it started, was adopted or
+    /// ended): its last use, what `workspace_list` orders by
+    /// (`WorkspaceStore::touch`; a record gone meanwhile is no matter).
+    pub(in crate::runtime) fn workspace_used(&mut self, id: &str) {
+        if let Some(db) = self.workspace_db() {
+            let _ = db.store().touch(id, host_now().wall_ms);
+        }
+        self.work.lists.records_changed();
+    }
+
+    /// Each live session's workspace spot read from its record when not
+    /// noted yet (`spots`: refreshed whenever a lookup returns its record,
+    /// cleared whenever the configured roots change).
+    pub(in crate::runtime) fn note_workspaces(
+        &mut self,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+    ) {
+        let missing: Vec<String> = sessions
+            .values()
+            .filter_map(|s| s.workspace_id.clone())
+            .filter(|id| !self.work.spots.contains_key(id))
+            .collect();
+        if missing.is_empty() || self.workspace_db().is_none() {
+            return;
+        }
+        for id in missing {
+            self.note_spot(&id);
+        }
+    }
+
+    /// Whether `session` runs in a workspace `route` covers: its workspace
+    /// (as recorded) is under a root configured now and, with the route's
+    /// `paths`, at or under one of them. A session with no workspace (a
+    /// local launch outside every root, or a worker adopted from a build
+    /// before workspaces) is no route's.
+    pub(in crate::runtime) fn session_in_route(
+        &self,
+        session: &BrokerSession,
+        route: &Route,
+    ) -> bool {
+        session
+            .workspace_id
+            .as_ref()
+            .is_some_and(|id| self.route_covers(route, id))
+    }
+}

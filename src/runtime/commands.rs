@@ -70,6 +70,36 @@ pub async fn tag(action: super::protocol::TagOp, name: Option<String>) -> Result
     Ok(())
 }
 
+/// The workspace `atem message send --launch` names
+/// (designs/agent-workspaces.md §6): one of `--workspace`, `--path` (made
+/// absolute against the current directory) and `--create` (with its
+/// `--repo`, `--ref` and `--branch`), or none.
+fn send_workspace(
+    workspace: Option<String>,
+    path: Option<std::path::PathBuf>,
+    create: bool,
+    repo: Option<String>,
+    git_ref: Option<String>,
+    branch: Option<String>,
+) -> Result<Option<super::collab::SendWorkspace>> {
+    use super::collab::SendWorkspace;
+    Ok(match (workspace, path, create) {
+        (Some(id), None, false) => Some(SendWorkspace::Id(id)),
+        (None, Some(path), false) => Some(SendWorkspace::Path(if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()?.join(path)
+        })),
+        (None, None, true) => Some(SendWorkspace::Create {
+            repo,
+            git_ref,
+            branch,
+        }),
+        (None, None, false) => None,
+        _ => anyhow::bail!("name one of --workspace, --path and --create"),
+    })
+}
+
 pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
     use crate::cli::MessageCommands;
     crate::auth::require_pairing("agent collaboration")?;
@@ -82,6 +112,12 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
             vault,
             launch,
             expires,
+            workspace,
+            path,
+            create,
+            repo,
+            ref_,
+            branch,
         } => ClientMsg::MessageSend {
             request: super::collab::SendRequest {
                 to,
@@ -91,6 +127,7 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
                 launch,
                 expires_ms: super::host_work::duration_ms(&expires)
                     .ok_or_else(|| anyhow!("expiry must be 1s to 24h"))?,
+                workspace: send_workspace(workspace, path, create, repo, ref_, branch)?,
             },
         },
         MessageCommands::Reply {

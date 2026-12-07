@@ -28,7 +28,7 @@ use support::host_clock::HostClock;
 use support::r9::{Router, write_pin};
 use support::r9log::{self, MAC, TestLog, auth, secret};
 use support::station::{FakeStation, Pump};
-use support::{Sandbox, within};
+use support::{Sandbox, home_workspace, launch_answer, within};
 
 const HOST: &str = "host-delegated";
 const ACCOUNT: &str = "acct-delegated";
@@ -395,7 +395,7 @@ fn sender_disconnects_and_later_reads_both_replies() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(false);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let first = task(IDS, &launch, "OFFLINE_FIRST", HOUR);
     let second = task(IDS, &launch, "OFFLINE_SECOND", HOUR);
@@ -449,7 +449,7 @@ fn an_expired_grants_task_still_runs_and_nothing_runs_twice() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(true);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let first = task(IDS, &launch, "EXPIRY_FIRST", 2 * HOUR);
     let second = task(IDS, &launch, "EXPIRY_SECOND", 2 * HOUR);
     for t in [&first, &second] {
@@ -524,7 +524,7 @@ fn browser_and_uncovered_service_keep_v1() {
     // feed (ruling T35d, B): an empty one, read.
     rig.station_online(false);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     // The session is busy with a task of the service's.
     let busy = task(IDS, &launch, "V1_BUSY", 2 * HOUR);
     enqueue(&mut svc, &mut r, &busy);
@@ -661,7 +661,7 @@ fn local_tasks_never_wait_for_a_gate() {
     // (ruling T35d, B). The phone, its channel caught up (I.5.8), launches
     // the session and keeps it busy.
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    let launch = phone.session(&mut r);
+    let launch = phone.session(&mut r, &rig);
     let busy = task(IDS, &launch, "GATE_BUSY", HOUR);
     enqueue(&mut phone, &mut r, &busy);
     in_turn(&rig, &busy["task_id"], "GATE_BUSY");
@@ -780,7 +780,7 @@ fn a_freeze_at_the_start_fails_the_attempt() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(false);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let mut mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
     mac.list(&mut r, &sid);
@@ -891,7 +891,7 @@ fn native_on_a_lan_runs_after_its_carriage() {
     // its feed, ruling T35d, B.)
     rig.log.add_native("dev-tablet", &["view"]);
     let mut phone = Dev::new_via(&mut r, "direct", IDS, &rig.log, PHONE, false);
-    let launch = phone.session(&mut r);
+    let launch = phone.session(&mut r, &rig);
     let first = task(IDS, &launch, "LAN_FIRST", HOUR);
     enqueue(&mut phone, &mut r, &first);
     in_turn(&rig, &first["task_id"], "LAN_FIRST");
@@ -960,7 +960,7 @@ fn clock_set_back_never_runs_an_expired_task() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(false);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let wall = rig.clock().wall();
     let running = task_until(IDS, &launch, "BACK_RUNNING", wall + 3 * HOUR);
@@ -1110,8 +1110,8 @@ fn sigkill_at_each_crash_point() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(true);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
-    let other = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
+    let other = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let crash = |rig: &Rig, name: &str| private(&rig.faults().join(name), "");
     // What every restart keeps: each prompt written at most once, the
@@ -1411,7 +1411,7 @@ fn sigkill_at_each_crash_point() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(true);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let (first, second) = (svc.session(&mut r), svc.session(&mut r));
+    let (first, second) = (svc.session(&mut r, &rig), svc.session(&mut r, &rig));
     let turn = task(IDS, &first, "REVOKED_AFTER_COMMIT_TURN", HOUR);
     enqueue(&mut svc, &mut r, &turn);
     in_turn(&rig, &turn["task_id"], "REVOKED_AFTER_COMMIT_TURN");
@@ -1615,7 +1615,7 @@ fn a_fetch_stopping_at_a_deferred_entry_marks_device_list_update_pending() {
     // The phone launches the session: services wait for the host's first
     // complete read of its feed (ruling T35d, B).
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    let launch = phone.session(&mut r);
+    let launch = phone.session(&mut r, &rig);
     let pinned = list_head(&rig);
     // The Station's list: a pending recovery, then an entry its subject
     // signed.
@@ -1693,7 +1693,7 @@ fn the_deferral_ends_with_the_recovery_wait_and_tasks_are_checked_again() {
     // complete read of its feed, ruling T35d, B), and its channel goes: a
     // native channel left open would pass its gate (I.5.8).
     let mut launcher = Dev::new(&mut r, IDS, &rig.log, MAC, false);
-    let launch = launcher.session(&mut r);
+    let launch = launcher.session(&mut r, &rig);
     launcher.close(&mut r);
     let pinned = list_head(&rig);
     // The recovery reaches the host by its fetch: its wait starts now on
@@ -1818,7 +1818,7 @@ fn task_resolve_refused_inside_an_agent_session() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(false);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let t = task(IDS, &launch, "IN_ITS_TURN", HOUR);
     enqueue(&mut phone, &mut r, &t);
@@ -1891,7 +1891,7 @@ fn the_owner_lists_and_resolves_unknown_outcomes_from_the_terminal() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(false);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let (first, second) = (svc.session(&mut r), svc.session(&mut r));
+    let (first, second) = (svc.session(&mut r, &rig), svc.session(&mut r, &rig));
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let one = task(IDS, &first, "OWNER_ONE", HOUR);
     let two = task(IDS, &second, "OWNER_TWO", HOUR);
@@ -2017,7 +2017,7 @@ fn a_done_whose_client_goes_away_resolves_nothing_and_says_so() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(false);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let t = task(IDS, &launch, "GOES_AWAY", HOUR);
     enqueue(&mut phone, &mut r, &t);
@@ -2135,7 +2135,7 @@ fn a_turn_running_at_its_deadline_is_interrupted_and_expires() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(false);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let t = task_until(IDS, &launch, "DEADLINE_TURN", rig.clock().wall() + 10 * MIN);
     let tid = &t["task_id"];
@@ -2218,7 +2218,7 @@ fn a_paused_host_still_interrupts_a_turn_at_its_deadline() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(false);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let t = task_until(IDS, &launch, "PAUSED_TURN", rig.clock().wall() + 10 * MIN);
     let tid = &t["task_id"];
@@ -2301,7 +2301,7 @@ fn work_interrupt_over_the_senders_channel() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(false);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let t = task(IDS, &launch, "CHANNEL_INTERRUPT", HOUR);
     let tid = &t["task_id"];
@@ -2356,7 +2356,7 @@ fn work_interrupt_is_served_while_hosting_is_paused() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(false);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let t = task(IDS, &launch, "PAUSED_INTERRUPT", HOUR);
     let tid = &t["task_id"];
@@ -2429,17 +2429,16 @@ fn control(rig: &Rig, action: ControlAction) {
     });
 }
 
-/// `dev`'s `host_launch` of profile `backend`, expiring in ten minutes
-/// (room for a slow runner): its request id and session id (the reply
-/// says `starting`).
-fn launch_backend(dev: &mut Dev, r: &mut Router) -> (String, String) {
+/// `dev`'s `host_launch` of profile `backend` in `rig`'s home, expiring in
+/// ten minutes (room for a slow runner): its request id and session id (the
+/// reply says `starting`).
+fn launch_backend(dev: &mut Dev, r: &mut Router, rig: &Rig) -> (String, String) {
     let rid = uuid();
-    let reply = dev.request(
-        r,
-        json!({"op":"host_launch","host":host(),"request_id":rid,
-            "profile_id":"backend","profile_revision":1,
-            "expires_at":r9log::host_now().wall_ms + 10 * MIN}),
-    );
+    let request = json!({"op":"host_launch","host":host(),"request_id":rid,
+        "profile_id":"backend","profile_revision":1,
+        "expires_at":r9log::host_now().wall_ms + 10 * MIN,
+        "workspace":home_workspace(&rig.sandbox.home)});
+    let reply = launch_answer(|| dev.request(r, request.clone()));
     let launch = &reply["result"]["launch"];
     assert_eq!(launch["state"], "starting", "{reply}");
     (rid, launch["session_id"].as_str().unwrap().to_string())
@@ -2696,7 +2695,7 @@ fn pause_holds_and_resume_releases() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(true);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let busy = task(IDS, &launch, "PAUSE_PHONE_BUSY", HOUR);
     enqueue(&mut phone, &mut r, &busy);
@@ -2905,7 +2904,7 @@ fn revoke_at_dispatch_and_while_accepted_never_both() {
         let mut r = Router::new(&rig.astation);
         rig.station_online(true);
         let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-        let launch = svc.session(&mut r);
+        let launch = svc.session(&mut r, &rig);
         let mut mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
         let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
         let t = task(IDS, &launch, &format!("ACCEPTED_{event:?}"), HOUR);
@@ -2981,7 +2980,7 @@ fn revoke_at_dispatch_and_while_accepted_never_both() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(true);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let hold_host_work = rig.faults().join("hold_host_work");
     private(&hold_host_work, "");
     two_passes(&rig);
@@ -3059,7 +3058,7 @@ fn an_unknown_outcome(
     phone: &mut Dev,
     prompt: &str,
 ) -> (Value, Value) {
-    let launch = svc.session(r);
+    let launch = svc.session(r, rig);
     let t = task(IDS, &launch, prompt, HOUR);
     enqueue(phone, r, &t);
     in_turn(rig, &t["task_id"], prompt);
@@ -3150,7 +3149,7 @@ fn unresolved_limits_refuse_new_tasks() {
 
     // A third, left unresolved, and 63 more of the phone's: 64.
     let (third, _) = an_unknown_outcome(&rig, &mut r, &mut svc, &mut phone, "UNKNOWN_THIRD");
-    let open = svc.session(&mut r);
+    let open = svc.session(&mut r, &rig);
     let sid = open["session_id"].as_str().unwrap().to_string();
     unresolved_outcomes(&rig, &phone_name, &sid, 63);
     let stored_before = stored_tasks(&rig);
@@ -3297,7 +3296,7 @@ fn launch_then_hold(rig: &Rig, svc: &mut Dev, r: &mut Router) -> (String, String
     let hold_launches = rig.faults().join("hold_launches");
     private(&hold_launches, "");
     two_passes(rig);
-    let launched = launch_backend(svc, r);
+    let launched = launch_backend(svc, r, rig);
     control(rig, ControlAction::Hold);
     std::fs::remove_file(&hold_launches).unwrap();
     launched
@@ -3404,7 +3403,7 @@ fn launch_at_the_spawn_boundary_waits_for_hold_gap_and_deferral_and_fails_on_rev
     within("the gate closed", || {
         dumped(&rig)["station"]["feed"]["open"] == false
     });
-    let (rid, sid) = launch_backend(&mut svc, &mut r);
+    let (rid, sid) = launch_backend(&mut svc, &mut r, &rig);
     launch_waits(&rig, &rid, &sid, "revocations not yet checked");
     let station = rig.station.clone().expect("the fake Station");
     *rig.pump.lock().unwrap() = Some(Pump::start(station));
@@ -3421,7 +3420,7 @@ fn launch_at_the_spawn_boundary_waits_for_hold_gap_and_deferral_and_fails_on_rev
     until_station(&rig, "the stop at the deferred entry", |s| {
         s["fetch"]["stopped"] == pinned + 2
     });
-    let (rid, sid) = launch_backend(&mut svc, &mut r);
+    let (rid, sid) = launch_backend(&mut svc, &mut r, &rig);
     launch_waits(&rig, &rid, &sid, "device list update pending");
     let approve = rig
         .log
@@ -3503,7 +3502,7 @@ fn a_record_against_a_live_attempt() {
     let mut r = Router::new(&rig.astation);
     rig.station_online(true);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let mut mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
     let t = task(IDS, &launch, "REVOKED_AS_IT_STARTS", HOUR);
     let tid = t["task_id"].clone();

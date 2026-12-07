@@ -7,7 +7,7 @@
 
 use super::r9::{Out, Router, client_ms};
 use super::r9log::{self, TestLog, auth};
-use super::within;
+use super::{home_workspace, launch_answer, within};
 use atem_client::connect::{Attached, Event, Identity};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
@@ -56,24 +56,30 @@ pub trait HostRig {
     fn config_dir(&self) -> PathBuf;
     /// The fake agent's directory (`input`, `complete`, `run-<n>`).
     fn fake_dir(&self) -> PathBuf;
+    /// The profile's home, the directory `hosting_toml`'s profile runs in
+    /// (the config directory's grandparent).
+    fn home(&self) -> PathBuf {
+        let config = self.config_dir();
+        config.parent().unwrap().parent().unwrap().to_path_buf()
+    }
 }
 
-/// `runtime.toml` with agent hosting on: the profile `backend` (the fake
-/// Claude, its environment from `env_file`, its directory `home`) and its
-/// route of the same name, both for `principals`.
+/// `runtime.toml` with agent hosting on: `home`'s parent its workspace
+/// root, the profile `backend` (the fake Claude, its environment from
+/// `env_file`; its launches name `home`, `home_workspace`) and its route of
+/// the same name (any workspace), both for `principals`.
 pub fn hosting_toml(home: &Path, env_file: &Path, principals: &[String]) -> String {
     let principals = format!("{principals:?}");
     format!(
         r#"
-version = 1
+version = 2
 enabled = true
+{workspaces}
 [[profiles]]
 id = "backend"
 revision = 1
 label = "Backend"
 provider = "claude"
-cwd = {cwd:?}
-project = "local:home"
 principals = {principals}
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
 env_file = {env_file:?}
@@ -83,7 +89,7 @@ revision = 1
 profile_id = "backend"
 principals = {principals}
 "#,
-        cwd = home.to_str().unwrap(),
+        workspaces = super::workspaces_toml(home),
         env_file = env_file.to_str().unwrap()
     )
 }
@@ -271,17 +277,16 @@ impl Dev {
         }
     }
 
-    /// A session it launches on profile `backend`: its `launch` (session
-    /// id and process generation).
-    pub fn session(&mut self, r: &mut Router) -> Value {
+    /// A session it launches on profile `backend`, in `rig`'s home: its
+    /// `launch` (session id and process generation).
+    pub fn session(&mut self, r: &mut Router, rig: &impl HostRig) -> Value {
         let rid = uuid();
         let host = self.ids.json();
-        let launch = self.request(
-            r,
-            json!({"op":"host_launch","host":host,"request_id":rid,
-                "profile_id":"backend","profile_revision":1,
-                "expires_at":r9log::host_now().wall_ms + 60_000}),
-        );
+        let request = json!({"op":"host_launch","host":host,"request_id":rid,
+            "profile_id":"backend","profile_revision":1,
+            "expires_at":r9log::host_now().wall_ms + 60_000,
+            "workspace":home_workspace(&rig.home())});
+        let launch = launch_answer(|| self.request(r, request.clone()));
         assert!(launch["result"].is_object(), "{launch}");
         let deadline = Instant::now() + WAIT;
         loop {

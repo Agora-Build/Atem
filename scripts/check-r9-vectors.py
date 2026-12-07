@@ -54,7 +54,12 @@ verdicts of `host-work/requests-v1`'s requests that name a task (the
 owner's ops naming a host sender's selector task among them), of its `work`
 and `reply` results and of its `answers` correlation; and of its
 `host_routes` requests, `routes` results and their correlation (agreed
-with Astation, #120 comment 7370905131).
+with Astation, #120 comment 7370905131), the workspace form's too
+(`include_workspace`, `workspace_routes`; #120 comment 7476817767); and of agent workspaces'
+(`host.workspaces`, designs/agent-workspaces.md §4): `host_launch` with its
+required `workspace`, `workspace_list`, `workspace_browse` and
+`workspace_delete`, their `workspaces`, `browse` and `workspace_deleted`
+results, and their correlation.
 
 Usage: python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures
 
@@ -70,6 +75,7 @@ import hmac
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
@@ -6576,7 +6582,8 @@ def routes_request_ok(text):
     """A whole `host_routes` request: strict JSON, `{"type":"session",
     "data":{...}}`, exactly v 1, a UUID v4 id, the host and the op, and
     `session_id` (`ses-` and 12 of `[a-z2-7]`) with `process_gen` (a
-    lowercase UUID v4) both or neither."""
+    lowercase UUID v4) both or neither; `include_workspace`, the workspace
+    form's opt-in (#120 comment 7476817767), only the JSON `true`."""
     try:
         message = json.loads(text, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant)
     except (ValueError, NotStrict):
@@ -6586,6 +6593,10 @@ def routes_request_ok(text):
     d = message["data"]
     if not isinstance(d, dict) or d.get("op") != "host_routes":
         return False
+    if "include_workspace" in d:
+        if d["include_workspace"] is not True:
+            return False
+        d = {k: v for k, v in d.items() if k != "include_workspace"}
     keys = sorted(d)
     plain = sorted(["v", "id", "host", "op"])
     if keys == plain:
@@ -6700,22 +6711,152 @@ def profiles_result_ok(r):
     return host_result_ok(r, "profiles", body_ok)
 
 
+def workspace_route_ok(r):
+    """One route of a `workspace_routes` result (the workspace form,
+    #120 comment 7476817767): a `routes` result's route, its sessions each
+    exactly `session_id`, `process_gen` and `workspace_id` (`ws-` and 12 of
+    `[a-z2-7]`, required), the same order and bounds."""
+    if not isinstance(r, dict) or not isinstance(r.get("sessions"), list):
+        return False
+    sessions = r["sessions"]
+    if not all(
+        isinstance(s, dict) and sorted(s) == ["process_gen", "session_id", "workspace_id"]
+        and isinstance(s["workspace_id"], str) and re.fullmatch(r"ws-[a-z2-7]{12}", s["workspace_id"]) is not None
+        for s in sessions
+    ):
+        return False
+    ordinary = dict(r)
+    ordinary["sessions"] = [{"session_id": s["session_id"], "process_gen": s["process_gen"]} for s in sessions]
+    return route_ok(ordinary)
+
+
+def workspace_routes_result_ok(r):
+    """A `workspace_routes` result: at most 64 routes, each a valid
+    workspace route, sorted by `id` (by bytes) and each once; nothing
+    beside them; and one session in one workspace: a session (its id at its
+    process generation) under several routes names the same `workspace_id`
+    under each (Atem's reading, for Astation)."""
+
+    def body_ok(b):
+        routes = b.get("routes")
+        if sorted(b) != ["kind", "routes"] or not isinstance(routes, list) or len(routes) > MAX_ROUTES:
+            return False
+        if not all(workspace_route_ok(x) for x in routes):
+            return False
+        ids = [x["id"].encode() for x in routes]
+        workspace_of = {}
+        for x in routes:
+            for s in x["sessions"]:
+                if workspace_of.setdefault((s["session_id"], s["process_gen"]), s["workspace_id"]) != s["workspace_id"]:
+                    return False
+        return all(a < b for a, b in zip(ids, ids[1:]))
+
+    return host_result_ok(r, "workspace_routes", body_ok)
+
+
 def routes_answer(request, result):
     """Whether a result (its data) answers a request: its `re` and host, a
-    `routes` result to a `host_routes`, and, asked for one session, every
-    route listing that session at the process generation asked."""
+    `routes` result to a `host_routes` without `include_workspace` and a
+    `workspace_routes` result to one with it (each form only to its own
+    request), and, asked for one session, every route listing that session
+    at the process generation asked."""
     d = request["data"]
     if result["re"] != d["id"] or result["host"] != d["host"]:
         return False
     body = result["result"]
     if d["op"] == "host_profiles":
         return body["kind"] == "profiles"
-    if d["op"] != "host_routes" or body["kind"] != "routes":
+    if d["op"] != "host_routes":
+        return False
+    wanted = "workspace_routes" if d.get("include_workspace") is True else "routes"
+    if body["kind"] != wanted:
         return False
     if "session_id" not in d:
         return True
-    asked = {"session_id": d["session_id"], "process_gen": d["process_gen"]}
-    return all(asked in r["sessions"] for r in body["routes"])
+    return all(
+        any(s["session_id"] == d["session_id"] and s["process_gen"] == d["process_gen"] for s in r["sessions"])
+        for r in body["routes"]
+    )
+
+
+# The workspace form's vectors (#120 comment 7476817767), each required by
+# name with its verdict: deleting or flipping one turns the check red.
+WORKSPACE_ROUTES_CASES = {
+    "list_workspace_routes": True,
+    "list_workspace_routes_of_a_session": True,
+    "host_routes_include_workspace_false": False,
+    "host_routes_include_workspace_false_of_a_session": False,
+    "host_routes_include_workspace_null": False,
+    "host_routes_include_workspace_string": False,
+    "host_routes_include_workspace_number": False,
+    "host_routes_include_workspace_session_id_needs_its_process_gen": False,
+}
+WORKSPACE_ROUTES_RESULTS = {
+    "workspace_routes_empty": True,
+    "workspace_routes_sorted_by_id": True,
+    "workspace_routes_64": True,
+    "workspace_route_sessions_64": True,
+    "workspace_route_sessions_share_a_workspace": True,
+    "workspace_route_label_128_bytes": True,
+    "workspace_route_label_format_character": True,
+    "workspace_routes_one_session_in_two_routes_one_workspace": True,
+    "workspace_routes_at_most_64": False,
+    "workspace_route_sessions_at_most_64": False,
+    "workspace_routes_out_of_order": False,
+    "workspace_routes_each_once": False,
+    "workspace_route_sessions_in_order": False,
+    "workspace_route_session_once_at_one_generation": False,
+    "workspace_route_never_names_principals": False,
+    "workspace_route_revision_from_one": False,
+    "workspace_route_revision_is_a_safe_integer": False,
+    "workspace_route_revision_string": False,
+    "workspace_route_revision_negative": False,
+    "workspace_route_revision_boolean": False,
+    "workspace_route_id_is_an_opaque_id": False,
+    "workspace_route_profile_id_is_an_opaque_id": False,
+    "workspace_route_label_not_empty": False,
+    "workspace_route_label_at_most_128_bytes": False,
+    "workspace_route_label_without_control_characters": False,
+    "workspace_route_label_null": False,
+    "workspace_route_needs_a_label": False,
+    "workspace_route_label_c1_control": False,
+    "workspace_route_label_delete": False,
+    "workspace_route_unknown_field": False,
+    "workspace_route_needs_its_sessions": False,
+    "workspace_route_session_listed_twice": False,
+    "workspace_route_session_twice_in_two_workspaces": False,
+    "workspace_route_session_id_form": False,
+    "workspace_route_process_gen_is_uuid_v4": False,
+    "workspace_route_session_unknown_field": False,
+    "workspace_route_session_needs_its_workspace_id": False,
+    "workspace_route_session_workspace_id_null": False,
+    "workspace_route_session_workspace_id_form": False,
+    "workspace_route_session_workspace_id_upper_case": False,
+    "workspace_route_session_workspace_id_not_a_string": False,
+    "workspace_route_session_extra_field": False,
+    "workspace_routes_unknown_result_field": False,
+    "workspace_routes_null": False,
+    "workspace_routes_one_session_in_two_workspaces": False,
+    "workspace_routes_named_session_in_two_workspaces": False,
+    "routes_with_a_workspace_session": False,
+}
+WORKSPACE_ROUTES_ANSWERS = {
+    "workspace_routes_answer_their_request": True,
+    "no_workspace_route_answers_their_request": True,
+    "workspace_routes_of_a_session_list_it": True,
+    "no_workspace_route_answers_a_session": True,
+    "a_workspace_route_without_the_session_does_not_answer": False,
+    "a_workspace_route_with_the_session_at_another_generation_does_not_answer": False,
+    "workspace_routes_do_not_answer_ordinary_host_routes": False,
+    "empty_workspace_routes_do_not_answer_ordinary_host_routes": False,
+    "workspace_routes_do_not_answer_ordinary_host_routes_of_a_session": False,
+    "ordinary_routes_do_not_answer_a_workspace_request": False,
+    "empty_ordinary_routes_do_not_answer_a_workspace_request": False,
+    "ordinary_routes_do_not_answer_a_workspace_request_of_a_session": False,
+    "workspace_routes_do_not_answer_host_profiles": False,
+    "workspace_routes_with_another_re_do_not_answer": False,
+    "workspace_routes_for_another_host_do_not_answer": False,
+}
 
 
 def check_host_work_routes(file, data, report):
@@ -6728,10 +6869,34 @@ def check_host_work_routes(file, data, report):
         m = c.get("message")
         return m["data"].get("op") if isinstance(m, dict) and isinstance(m.get("data"), dict) else None
 
+    with report.case(file, "workspace routes coverage") as case:
+        for section, required, verdict in (
+            ("cases", WORKSPACE_ROUTES_CASES, "valid"),
+            ("results", WORKSPACE_ROUTES_RESULTS, "valid"),
+            ("answers", WORKSPACE_ROUTES_ANSWERS, "answers"),
+        ):
+            have = {c["name"]: c[verdict] for c in data[section]}
+            for name, want in required.items():
+                case.check(have.get(name) is want, f"{section}: {name} ({verdict} {want})")
+        # The cases do what their names say.
+        by_name = {c["name"]: c for c in data["cases"]}
+        case.check('"include_workspace":null' in by_name["host_routes_include_workspace_null"].get("raw", "").replace(" ", ""), "include_workspace null, as raw text")
+        case.check(by_name["host_routes_include_workspace_string"]["message"]["data"]["include_workspace"] == "true", "include_workspace a string")
+        case.check(type(by_name["host_routes_include_workspace_number"]["message"]["data"]["include_workspace"]) is int, "include_workspace a number")
+        results = {c["name"]: c["result"]["result"] for c in data["results"]}
+        case.check(len(results["workspace_route_sessions_64"]["routes"][0]["sessions"]) == MAX_ROUTE_SESSIONS, "64 sessions read")
+        case.check(len(results["workspace_route_sessions_at_most_64"]["routes"][0]["sessions"]) == MAX_ROUTE_SESSIONS + 1, "65 sessions refused")
+        answers = {c["name"]: c for c in data["answers"]}
+        for name in ("empty_workspace_routes_do_not_answer_ordinary_host_routes", "empty_ordinary_routes_do_not_answer_a_workspace_request"):
+            case.check(answers[name]["result"]["result"]["routes"] == [], f"{name}: an empty list")
+        for name in ("a_workspace_route_without_the_session_does_not_answer", "a_workspace_route_with_the_session_at_another_generation_does_not_answer", "ordinary_routes_do_not_answer_a_workspace_request_of_a_session", "workspace_routes_do_not_answer_ordinary_host_routes_of_a_session"):
+            case.check("session_id" in answers[name]["request"]["data"], f"{name}: names a session")
     with report.case(file, "routes requests") as case:
         cases = [c for c in data["cases"] if op_of(c) == "host_routes" or "host_routes" in c.get("raw", "")]
         case.check(any(c["valid"] and "session_id" not in c["message"]["data"] for c in cases if "message" in c), "the caller's routes read")
         case.check(any(c["valid"] and "session_id" in c["message"]["data"] for c in cases if "message" in c), "one session's routes read")
+        case.check(any(c["valid"] and c["message"]["data"].get("include_workspace") is True for c in cases if "message" in c), "the workspace form asked")
+        case.check(any(not c["valid"] and c["message"]["data"].get("include_workspace") is False for c in cases if "message" in c), "include_workspace false refused")
         case.check(
             any(not c["valid"] and ("session_id" in c["message"]["data"]) != ("process_gen" in c["message"]["data"]) for c in cases if "message" in c),
             "one id without the other refused",
@@ -6745,19 +6910,479 @@ def check_host_work_routes(file, data, report):
         case.check(any(not c["valid"] and isinstance(c["result"]["result"].get("routes"), list) and len(c["result"]["result"]["routes"]) == MAX_ROUTES + 1 for c in routes), "65 routes refused")
         for c in routes:
             case.equal(routes_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
+    with report.case(file, "workspace routes results") as case:
+        routes = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "workspace_routes"]
+        case.check(any(c["valid"] and len(c["result"]["result"]["routes"]) == MAX_ROUTES for c in routes), "64 routes read")
+        case.check(any(not c["valid"] and isinstance(c["result"]["result"].get("routes"), list) and len(c["result"]["result"]["routes"]) == MAX_ROUTES + 1 for c in routes), "65 routes refused")
+        def sessions_of(c):
+            body = c["result"]["result"]
+            routes_ = body.get("routes") if isinstance(body.get("routes"), list) else []
+            return [s for r in routes_ if isinstance(r, dict) and isinstance(r.get("sessions"), list) for s in r["sessions"] if isinstance(s, dict)]
+
+        case.check(any(not c["valid"] and any("workspace_id" not in s for s in sessions_of(c)) for c in routes), "an ordinary session entry refused")
+        case.check(
+            any(
+                not c["valid"] and isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "routes"
+                and any("workspace_id" in s for s in sessions_of(c))
+                for c in data["results"]
+            ),
+            "a workspace session in an ordinary result refused",
+        )
+        for c in routes:
+            case.equal(workspace_routes_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
     with report.case(file, "routes answers") as case:
         answers = [c for c in data["answers"] if c["request"]["data"].get("op") in ("host_routes", "host_profiles")]
         case.check(any(c["answers"] and "session_id" in c["request"]["data"] and c["result"]["result"]["routes"] for c in answers), "a session's routes answer it")
+        kinds = lambda c: (c["request"]["data"].get("include_workspace") is True, c["result"]["result"]["kind"])
+        case.check(any(not c["answers"] and kinds(c) == (True, "routes") for c in answers), "an ordinary result to the workspace form answers nothing")
+        case.check(any(not c["answers"] and kinds(c) == (False, "workspace_routes") for c in answers), "a workspace result to the ordinary form answers nothing")
+        case.check(any(c["answers"] and kinds(c) == (True, "workspace_routes") for c in answers), "a workspace result answers the workspace form")
         for c in answers:
             text = json.dumps(c["request"], ensure_ascii=False)
             case.check(routes_request_ok(text) or profiles_request_ok(text), f"{c['name']}: its request reads")
-            case.check(routes_result_ok(c["result"]) or profiles_result_ok(c["result"]), f"{c['name']}: its result reads")
+            case.check(
+                routes_result_ok(c["result"]) or workspace_routes_result_ok(c["result"]) or profiles_result_ok(c["result"]),
+                f"{c['name']}: its result reads",
+            )
             case.equal(routes_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
         case.equal(
-            len(answers) + sum(c["request"]["data"].get("op") in TASK_OPS for c in data["answers"]),
+            len(answers)
+            + sum(c["request"]["data"].get("op") in TASK_OPS for c in data["answers"])
+            + sum(c["request"]["data"].get("op") in WORKSPACE_OPS for c in data["answers"]),
             len(data["answers"]),
             "every answers case checked",
         )
+
+
+# --------------------------------------- host-work/requests-v1 (workspaces)
+
+# Agent workspaces (`host.workspaces`, designs/agent-workspaces.md §4): a
+# path is `{root, path}`, the root as the host configures it, the path
+# relative to it; refs are branch or tag names only.
+WORKSPACE_OPS = {"host_launch", "workspace_list", "workspace_browse", "workspace_delete"}
+WORKSPACE_ID = r"ws-[a-z2-7]{12}"
+MAX_ROOT_PATH_BYTES = 1024
+MAX_BROWSE = 256
+MAX_LIST = 256
+MAX_ROOTS = 64
+MAX_REPOS = 64
+MAX_REF_PATTERNS = 64
+MAX_WORKSPACE_SESSIONS = 64
+
+
+def is_cc(c):
+    return unicodedata.category(c) == "Cc"
+
+
+def ws_id_ok(v):
+    return isinstance(v, str) and re.fullmatch(WORKSPACE_ID, v) is not None
+
+
+def ws_root_ok(v):
+    """A root as configured: 1-1024 bytes, no control character."""
+    return isinstance(v, str) and 1 <= len(v.encode()) <= MAX_ROOT_PATH_BYTES and not any(is_cc(c) for c in v)
+
+
+def ws_rel_path_ok(v, allow_empty):
+    """A path relative to a root, in its one form: at most 1024 bytes, no
+    control character (C0 with NUL, DEL, C1), `/`-separated components none
+    empty, `.` or `..`; "" (the root itself) only where allowed."""
+    if not isinstance(v, str):
+        return False
+    if v == "":
+        return allow_empty
+    return (
+        len(v.encode()) <= MAX_ROOT_PATH_BYTES
+        and not any(is_cc(c) for c in v)
+        and all(c not in ("", ".", "..") for c in v.split("/"))
+    )
+
+
+def ws_request_path_ok(v, allow_empty):
+    """A path a request names (and the browse result that echoes it): a
+    relative path with no hidden component, none starting with `.` (Atem's
+    reading)."""
+    return ws_rel_path_ok(v, allow_empty) and not any(c.startswith(".") for c in v.split("/"))
+
+
+def ref_name_ok(v):
+    """A branch or tag name as `git check-ref-format --allow-onelevel` takes
+    it, and no leading `-`: 1-255 bytes; no `..`, `@{`, ASCII control,
+    space, ~ ^ : ? * [ or backslash; not `@`, not ending in `.`; no empty
+    component, none starting with `.` or ending in `.lock`."""
+    if not isinstance(v, str) or not 1 <= len(v.encode()) <= 255:
+        return False
+    return (
+        not v.startswith("-")
+        and v != "@"
+        and ".." not in v
+        and "@{" not in v
+        and not v.endswith(".")
+        and not any(ord(c) < 0x20 or ord(c) == 0x7F or c in " ~^:?*[\\" for c in v)
+        and all(c != "" and not c.startswith(".") and not c.endswith(".lock") for c in v.split("/"))
+    )
+
+
+def ref_pattern_ok(v):
+    """`*`, an exact name, or `<prefix>/*` with a valid prefix."""
+    if v == "*":
+        return True
+    if isinstance(v, str) and v.endswith("/*"):
+        return ref_name_ok(v[:-2])
+    return ref_name_ok(v)
+
+
+def repo_key_ok(v):
+    """A repo's project key: `<host>/<path>`, 1-1024 bytes of printable
+    ASCII but space and A-Z, the host non-empty without `:` or `@`, the path
+    non-empty and not ending in `/` (Atem's reading)."""
+    if not isinstance(v, str) or not 1 <= len(v.encode()) <= MAX_ROOT_PATH_BYTES:
+        return False
+    if not all(0x21 <= ord(c) <= 0x7E and not "A" <= c <= "Z" for c in v) or "/" not in v:
+        return False
+    host, path = v.split("/", 1)
+    return host != "" and ":" not in host and "@" not in host and path != "" and not path.endswith("/")
+
+
+def project_key_ok(v):
+    """A project key as the host reports it: 1-1024 bytes, no control
+    character."""
+    return isinstance(v, str) and 1 <= len(v.encode()) <= MAX_ROOT_PATH_BYTES and not any(is_cc(c) for c in v)
+
+
+def git_ref_ok(r):
+    """`{"branch": name}` or `{"tag": name}`, exactly one key."""
+    return isinstance(r, dict) and len(r) == 1 and next(iter(r)) in ("branch", "tag") and ref_name_ok(next(iter(r.values())))
+
+
+def create_ok(c):
+    """`create`: its fields from root, path, name, repo, ref and branch,
+    none null; root and path together (a non-empty request path) or
+    neither; name only without them; repo and ref together or neither;
+    branch only with them; name 1-64 bytes of [A-Za-z0-9._-] not starting
+    with `.`."""
+    if not isinstance(c, dict) or not set(c) <= {"root", "path", "name", "repo", "ref", "branch"}:
+        return False
+    if ("root" in c) != ("path" in c) or ("repo" in c) != ("ref" in c):
+        return False
+    if "branch" in c and "repo" not in c or "name" in c and "root" in c:
+        return False
+    if "root" in c and not (ws_root_ok(c["root"]) and ws_request_path_ok(c["path"], False)):
+        return False
+    if "repo" in c and not (repo_key_ok(c["repo"]) and git_ref_ok(c["ref"])):
+        return False
+    if "branch" in c and not ref_name_ok(c["branch"]):
+        return False
+    name = c.get("name")
+    return name is None and "name" not in c or (
+        isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name) is not None and not name.startswith(".")
+    )
+
+
+def workspace_spec_ok(w):
+    """`host_launch`'s `workspace`: exactly `{id}`, `{root, path}` (a
+    non-empty path) or `{create}`."""
+    if not isinstance(w, dict):
+        return False
+    keys = sorted(w)
+    if keys == ["id"]:
+        return ws_id_ok(w["id"])
+    if keys == ["path", "root"]:
+        return ws_root_ok(w["root"]) and ws_request_path_ok(w["path"], False)
+    if keys == ["create"]:
+        return create_ok(w["create"])
+    return False
+
+
+def workspace_request_ok(text):
+    """A whole `host_launch`, `workspace_list`, `workspace_browse` or
+    `workspace_delete`: strict JSON, `{"type":"session","data":{...}}`, the
+    op's exact fields, v 1, a UUID v4 id, the host, and the op's own rules
+    (`host_launch`'s `workspace` required; `discard` only `true`)."""
+    try:
+        message = json.loads(text, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant)
+    except (ValueError, NotStrict):
+        return False
+    if not isinstance(message, dict) or sorted(message) != ["data", "type"] or message["type"] != "session":
+        return False
+    d = message["data"]
+    if not isinstance(d, dict) or d.get("op") not in WORKSPACE_OPS:
+        return False
+    if len(json.dumps(d, separators=(",", ":"), ensure_ascii=False).encode()) > MAX_REQUEST_BYTES:
+        return False
+    base = {"v", "id", "host", "op"}
+    keys = set(d)
+    if not base <= keys or not (d["v"] == 1 and type(d["v"]) is int and is_uuid(d["id"], 4) and host_target_ok(d["host"])):
+        return False
+    op = d["op"]
+    if op == "host_launch":
+        return (
+            keys == base | {"request_id", "profile_id", "profile_revision", "expires_at", "workspace"}
+            and is_uuid(d["request_id"], 4)
+            and isinstance(d["profile_id"], str) and re.fullmatch(OPAQUE_ID, d["profile_id"]) is not None
+            and safe_int(d["profile_revision"], 1)
+            and safe_int(d["expires_at"])
+            and workspace_spec_ok(d["workspace"])
+        )
+    if op == "workspace_list":
+        return (
+            base <= keys <= base | {"root", "project"}
+            and ("root" not in d or ws_root_ok(d["root"]))
+            and ("project" not in d or project_key_ok(d["project"]))
+        )
+    if op == "workspace_browse":
+        return keys == base | {"root", "path"} and ws_root_ok(d["root"]) and ws_request_path_ok(d["path"], True)
+    return (
+        base | {"request_id", "workspace_id"} <= keys <= base | {"request_id", "workspace_id", "discard"}
+        and is_uuid(d["request_id"], 4)
+        and ws_id_ok(d["workspace_id"])
+        and ("discard" not in d or d["discard"] is True)
+    )
+
+
+def workspace_info_ok(w):
+    """One workspace of a `workspaces` result: exactly its fields (ref,
+    branch and reason omitted when absent, never null); a path under its
+    root, never the root itself ("": a root is never a workspace, Atem's
+    reading); a ref only on a created one, a branch only with a ref; at
+    most 64 sessions sorted by id, each once; a reason whenever it
+    failed."""
+    required = {"id", "root", "path", "kind", "project", "state", "sessions", "last_used", "dirty", "unpushed"}
+    if not isinstance(w, dict) or not required <= set(w) <= required | {"ref", "branch", "reason"}:
+        return False
+    sessions = w["sessions"]
+    if not isinstance(sessions, list) or len(sessions) > MAX_WORKSPACE_SESSIONS:
+        return False
+    if not all(isinstance(x, str) and re.fullmatch(SESSION_ID, x) is not None for x in sessions):
+        return False
+    reason = w.get("reason")
+    return (
+        ws_id_ok(w["id"])
+        and ws_root_ok(w["root"])
+        and ws_rel_path_ok(w["path"], False)
+        and w["kind"] in ("existing", "created")
+        and project_key_ok(w["project"])
+        and w["state"] in ("preparing", "ready", "failed", "deleted")
+        and ("ref" not in w or git_ref_ok(w["ref"]) and w["kind"] == "created")
+        and ("branch" not in w or ref_name_ok(w["branch"]) and "ref" in w)
+        and all(a.encode() < b.encode() for a, b in zip(sessions, sessions[1:]))
+        and safe_int(w["last_used"])
+        and type(w["dirty"]) is bool
+        and type(w["unpushed"]) is bool
+        and (
+            "reason" not in w
+            or isinstance(reason, str)
+            and 1 <= len(reason.encode()) <= 1024
+            and any(c not in WHITE_SPACE for c in reason)
+            and not any(is_cc(c) for c in reason)
+        )
+        and (w["state"] != "failed" or "reason" in w)
+    )
+
+
+def workspaces_result_ok(r):
+    """A `workspaces` result: at most 64 roots, each once; at most 64
+    repos (exactly repo and 1-64 ref patterns, each once; never a url),
+    sorted by repo, each once; at most 256 workspaces sorted by id, each
+    once; `more`, a boolean, true only with 256 workspaces."""
+
+    def body_ok(b):
+        if sorted(b) != ["kind", "more", "repos", "roots", "workspaces"] or type(b["more"]) is not bool:
+            return False
+        roots, repos, listed = b["roots"], b["repos"], b["workspaces"]
+        if not (isinstance(roots, list) and isinstance(repos, list) and isinstance(listed, list)):
+            return False
+        if len(roots) > MAX_ROOTS or not all(ws_root_ok(x) for x in roots) or len(set(roots)) != len(roots):
+            return False
+        for repo in repos:
+            if not (isinstance(repo, dict) and sorted(repo) == ["refs", "repo"] and repo_key_ok(repo["repo"])):
+                return False
+            refs = repo["refs"]
+            if not (isinstance(refs, list) and 1 <= len(refs) <= MAX_REF_PATTERNS and all(ref_pattern_ok(x) for x in refs)):
+                return False
+            if len(set(refs)) != len(refs):
+                return False
+        names = [x["repo"].encode() for x in repos]
+        ids = [x["id"].encode() for x in listed if isinstance(x, dict) and isinstance(x.get("id"), str)]
+        return (
+            len(repos) <= MAX_REPOS
+            and all(a < b for a, b in zip(names, names[1:]))
+            and len(listed) <= MAX_LIST
+            and (not b["more"] or len(listed) == MAX_LIST)
+            and all(workspace_info_ok(x) for x in listed)
+            and all(a < b for a, b in zip(ids, ids[1:]))
+        )
+
+    return host_result_ok(r, "workspaces", body_ok)
+
+
+def browse_entry_ok(e):
+    """A subdirectory: exactly name, git, in_use, and project (exactly when
+    it is a Git checkout) and workspace_id when known, never null; a name of
+    1-255 bytes, no `/` or NUL, not starting with `.`."""
+    required = {"name", "git", "in_use"}
+    if not isinstance(e, dict) or not required <= set(e) <= required | {"project", "workspace_id"}:
+        return False
+    name = e["name"]
+    return (
+        isinstance(name, str) and 1 <= len(name.encode()) <= 255
+        and not name.startswith(".") and "/" not in name and not any(is_cc(c) for c in name)
+        and type(e["git"]) is bool and type(e["in_use"]) is bool
+        and ("project" in e) == e["git"]
+        and ("project" not in e or project_key_ok(e["project"]))
+        and ("workspace_id" not in e or ws_id_ok(e["workspace_id"]))
+    )
+
+
+def browse_result_ok(r):
+    """A `browse` result: the root and path browsed (a request's path), at
+    most 256 entries sorted by name (by bytes), each once; `more`, a
+    boolean, true only with 256 entries."""
+
+    def body_ok(b):
+        if sorted(b) != ["entries", "kind", "more", "path", "root"] or not isinstance(b["entries"], list):
+            return False
+        entries = b["entries"]
+        if type(b["more"]) is not bool or b["more"] and len(entries) != MAX_BROWSE:
+            return False
+        if len(entries) > MAX_BROWSE or not all(browse_entry_ok(e) for e in entries):
+            return False
+        names = [e["name"].encode() for e in entries]
+        return ws_root_ok(b["root"]) and ws_request_path_ok(b["path"], True) and all(a < b for a, b in zip(names, names[1:]))
+
+    return host_result_ok(r, "browse", body_ok)
+
+
+def deleted_result_ok(r):
+    """A `workspace_deleted` result: exactly its request_id (a UUID v4) and
+    workspace_id."""
+
+    def body_ok(b):
+        return sorted(b) == ["kind", "request_id", "workspace_id"] and is_uuid(b["request_id"], 4) and ws_id_ok(b["workspace_id"])
+
+    return host_result_ok(r, "workspace_deleted", body_ok)
+
+
+def launch_result_ok(r):
+    """A `launch` result (§3): exactly request_id, session_id, process_gen
+    and state."""
+
+    def body_ok(b):
+        launch = b.get("launch")
+        return (
+            sorted(b) == ["kind", "launch"]
+            and isinstance(launch, dict)
+            and sorted(launch) == ["process_gen", "request_id", "session_id", "state"]
+            and is_uuid(launch["request_id"], 4)
+            and isinstance(launch["session_id"], str) and re.fullmatch(SESSION_ID, launch["session_id"]) is not None
+            and is_uuid(launch["process_gen"], 4)
+            and launch["state"] in ("starting", "started", "failed", "outcome_unknown")
+        )
+
+    return host_result_ok(r, "launch", body_ok)
+
+
+def workspace_answer(request, result):
+    """Whether a result (its data) answers a workspace request: its `re` and
+    host, then a `workspaces` result to a `workspace_list` (asked for a root
+    or a project, every workspace under that root or of that project), a
+    `browse` result of the directory asked, a `workspace_deleted` of the
+    request and workspace asked, a `launch` of the launch asked."""
+    d = request["data"]
+    if result["re"] != d["id"] or result["host"] != d["host"]:
+        return False
+    body, op = result["result"], d["op"]
+    if op == "workspace_list" and body["kind"] == "workspaces":
+        return all(
+            ("root" not in d or w["root"] == d["root"]) and ("project" not in d or w["project"] == d["project"])
+            for w in body["workspaces"]
+        )
+    if op == "workspace_browse" and body["kind"] == "browse":
+        return body["root"] == d["root"] and body["path"] == d["path"]
+    if op == "workspace_delete" and body["kind"] == "workspace_deleted":
+        return body["request_id"] == d["request_id"] and body["workspace_id"] == d["workspace_id"]
+    if op == "host_launch" and body["kind"] == "launch":
+        return body["launch"]["request_id"] == d["request_id"]
+    return False
+
+
+def check_host_work_workspaces(file, data, report):
+    """host-work/requests-v1's agent workspaces (`host.workspaces`): every
+    `host_launch` (a workspace required: the launches without one refused),
+    `workspace_list`, `workspace_browse` and `workspace_delete` case; every
+    `workspaces`, `browse` and `workspace_deleted` result; and the
+    correlation of each `answers` case about them, its request and result
+    read first. Each verdict recomputed from the rules above."""
+
+    def op_of(c):
+        m = c.get("message")
+        return m["data"].get("op") if isinstance(m, dict) and isinstance(m.get("data"), dict) else None
+
+    def text_of(c):
+        return c["raw"] if "raw" in c else json.dumps(c["message"], ensure_ascii=False)
+
+    with report.case(file, "workspace requests") as case:
+        cases = [c for c in data["cases"] if op_of(c) in WORKSPACE_OPS or any(op in c.get("raw", "") for op in WORKSPACE_OPS)]
+        launches = [c for c in cases if op_of(c) == "host_launch"]
+        case.check(all(not c["valid"] for c in launches if "workspace" not in c["message"]["data"]), "a launch without a workspace refused")
+        for form in (["id"], ["path", "root"], ["create"]):
+            case.check(
+                any(c["valid"] and sorted(c["message"]["data"]["workspace"]) == form for c in launches),
+                f"a launch into a workspace {form} read",
+            )
+        for op in sorted(WORKSPACE_OPS - {"host_launch"}):
+            case.check(any(op_of(c) == op and c["valid"] for c in cases), f"{op}: read")
+            case.check(any(op_of(c) == op and not c["valid"] for c in cases), f"{op}: refused")
+        paths = [c["message"]["data"]["workspace"].get("path") for c in launches if isinstance(c["message"]["data"].get("workspace"), dict)]
+        for component, what in ((".", "a `.` component"), (".ssh", "a hidden component")):
+            case.check(
+                any(isinstance(p, str) and component in p.split("/") for p in paths)
+                and all(not c["valid"] for c in launches if isinstance(c["message"]["data"].get("workspace"), dict) and isinstance(c["message"]["data"]["workspace"].get("path"), str) and component in c["message"]["data"]["workspace"]["path"].split("/")),
+                f"a launch path with {what} refused",
+            )
+        for c in cases:
+            case.equal(workspace_request_ok(text_of(c)), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
+    with report.case(file, "workspace results") as case:
+        readers = {"workspaces": workspaces_result_ok, "browse": browse_result_ok, "workspace_deleted": deleted_result_ok}
+        results = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") in readers]
+        case.check(any(c["valid"] and len(c["result"]["result"]["workspaces"]) == MAX_LIST for c in results if c["name"].startswith("workspaces_")), "256 workspaces read")
+        case.check(any(not c["valid"] and isinstance(c["result"]["result"].get("workspaces"), list) and len(c["result"]["result"]["workspaces"]) == MAX_LIST + 1 for c in results), "257 workspaces refused")
+        case.check(any(c["valid"] and len(c["result"]["result"]["entries"]) == MAX_BROWSE for c in results if c["result"]["result"]["kind"] == "browse"), "256 entries read")
+        case.check(any(not c["valid"] and isinstance(c["result"]["result"].get("entries"), list) and len(c["result"]["result"]["entries"]) == MAX_BROWSE + 1 for c in results), "257 entries refused")
+        # A root is never a workspace (Atem's reading): a workspace listed
+        # at a root itself ("") is refused; a browse of the root itself
+        # still reads (its answer, below).
+        case.check(
+            any(
+                not c["valid"]
+                and c["result"]["result"]["kind"] == "workspaces"
+                and any(isinstance(w, dict) and w.get("path") == "" for w in c["result"]["result"].get("workspaces", []))
+                for c in results
+            ),
+            "a workspace at a root itself refused",
+        )
+        for kind in ("workspaces", "browse"):
+            case.check(any(c["valid"] and c["result"]["result"]["kind"] == kind and c["result"]["result"]["more"] is True for c in results), f"a cut {kind} result read")
+            case.check(any(not c["valid"] and c["result"]["result"]["kind"] == kind and "more" not in c["result"]["result"] for c in results), f"a {kind} result without more refused")
+        for c in results:
+            reader = readers[c["result"]["result"]["kind"]]
+            case.equal(reader(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
+    with report.case(file, "workspace answers") as case:
+        answers = [c for c in data["answers"] if c["request"]["data"].get("op") in WORKSPACE_OPS]
+        case.check(
+            any(c["answers"] and c["result"]["result"]["kind"] == "browse" and c["result"]["result"]["path"] == "" for c in answers),
+            "a browse of a root itself answers",
+        )
+        for kind in ("workspaces", "browse", "workspace_deleted"):
+            case.check(any(c["answers"] and c["result"]["result"]["kind"] == kind for c in answers), f"a {kind} result answers")
+            case.check(any(not c["answers"] and c["result"]["result"]["kind"] == kind for c in answers), f"a {kind} result that doesn't answer")
+        for c in answers:
+            case.check(workspace_request_ok(json.dumps(c["request"], ensure_ascii=False)), f"{c['name']}: its request reads")
+            case.check(
+                any(reader(c["result"]) for reader in (workspaces_result_ok, browse_result_ok, deleted_result_ok, launch_result_ok)),
+                f"{c['name']}: its result reads",
+            )
+            case.equal(workspace_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
 
 
 # ---------------------------------------------------------------------- main
@@ -6810,6 +7435,7 @@ def main(argv):
     requests_data = load_strict(fixtures / f"{requests}.json")
     check_host_work_task_requests(requests, requests_data, report)
     check_host_work_routes(requests, requests_data, report)
+    check_host_work_workspaces(requests, requests_data, report)
     print(f"{report.cases} cases, {report.failures} failed")
     return 1 if report.failures else 0
 

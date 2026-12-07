@@ -32,6 +32,8 @@ async fn launch(body: &str) -> Setup {
         cwd: dir.path().to_path_buf(),
         rows: 24,
         cols: 80,
+        workspace: None,
+        no_repo_config: false,
     };
     let env = LaunchEnv(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
@@ -167,6 +169,8 @@ async fn the_first_chat_snapshot_names_the_chat_capabilities() {
         cwd: dir.path().to_path_buf(),
         rows: 24,
         cols: 80,
+        workspace: None,
+        no_repo_config: false,
     };
     let env = LaunchEnv(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),

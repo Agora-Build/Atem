@@ -1,8 +1,16 @@
 # Agent workspaces: profile, workspace and route
 
-**Status: proposed (2026-12-07), for the owner's review, then Astation's.**
-Nothing here is built. The owner's decisions of 2026-12-06 and 2026-12-07 are
-marked **(owner)**. The rest is Atem's proposal.
+**Status: Stage 1 built** (§8, "Stages"): `runtime.toml` version 2,
+launches into existing workspaces (`{id}` or `{root, path}`), routes that
+cover any workspace, local launches inside a root, launch on message into
+an existing workspace, `workspace_list` and `workspace_browse` (feature
+`host.workspaces`). The Stage 1 wire was agreed
+with Astation on #120 comment 7476817767, with `host_routes` gaining the
+opt-in form `include_workspace: true`. Stage 2 (created workspaces) isn't
+built: `{create}` and `workspace_delete` answer `busy`. The owner's
+decisions of 2026-12-06 and 2026-12-07 are marked **(owner)**; the wire is
+[protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §3,
+"Workspaces", which marks Atem's readings for Astation.
 
 Related designs:
 
@@ -15,10 +23,10 @@ Related designs:
 
 ## 1. Why
 
-Today a profile names one fixed directory (`cwd`) and its project. A route
-finds its agents by exact `cwd`, provider and project equality. So every
-project an agent may work in has to be set up on the host in advance, one
-profile per directory.
+Before version 2, a profile named one fixed directory (`cwd`) and its
+project. A route found its agents by exact `cwd`, provider and project
+equality. So every project an agent might work in had to be set up on the
+host in advance, one profile per directory.
 
 The owner wants Atem to be a general host-side agent execution runtime
 **(owner)**:
@@ -31,7 +39,7 @@ The owner wants Atem to be a general host-side agent execution runtime
 
 Three concepts, kept apart **(owner)**:
 
-| Concept | Meaning | Today |
+| Concept | Meaning | Before version 2 |
 |---|---|---|
 | **Profile** | how to launch an agent: provider, arguments, environment | a profile, minus its `cwd` and `project` |
 | **Workspace** | where the agent works: a directory under one of the owner's roots, a Git checkout or not | a profile's `cwd` |
@@ -137,7 +145,10 @@ or not **(owner)**.
 
 - **Existing.** Any directory under a root: the owner's own projects, Git or
   not. A request names it by its path relative to a root (§4). Atem records it
-  the first time it's used, giving it an id.
+  the first time it's used, giving it an id. A root itself is never a
+  workspace (**Atem's reading, for Astation**): a session in a root itself
+  belongs to no workspace, as one outside every root, and no list names a
+  root.
 - **Created.** One Atem makes on request, anywhere under a root **(owner)**. It's either:
   - an **empty directory**, or
   - a **fresh worktree of an allowed repo** at an allowed ref. A fresh
@@ -151,14 +162,30 @@ Every workspace Atem has used or made has:
 - its root and its path relative to the root;
 - its kind;
 - its project key: from the Git `origin` as today, or `local:<directory
-  name>` when it isn't a Git checkout (today's rule);
+  name>` when it isn't a Git checkout (today's rule). It is read, never
+  guessed (**Atem's reading, for Astation**): when a `.git` is on the way
+  from the directory up to its root and Git fails or runs out of time, the
+  project can't be read. A `workspace_list` then leaves the workspace out
+  until it reads, a `workspace_browse` leaves out a checkout whose key
+  can't be read (and, to a caller scoped to `projects`, a plain directory
+  whose launch key can't be), a scoped caller's launch there is `busy`, and
+  one by a caller not scoped to `projects` (a native, an unscoped service,
+  a host sender) goes ahead with no project, its session in no `projects`
+  scope. Such a session matches routes as any other does, for callers not
+  scoped to `projects` and for local collaboration; a scoped caller never
+  matches it. Roots bound the search for a `.git`: one above a root is out
+  of view. An answer nobody asked for meanwhile may be up to five minutes
+  old, its keys too; a launch reads fresh and checks again at the spawn;
 - for a created one, the repo and ref it started from (if any), and who
   created it;
 - its state: `preparing`, `ready`, `failed` or `deleted`;
 - when it was last used.
 
-The records live in `runtime/host-work.sqlite` and survive restarts, as
-sessions and tasks do.
+The records live in `runtime/workspaces.sqlite`, a file of their own (a new
+host identity retires `runtime/host-work.sqlite`, never this), and survive
+restarts, as sessions and tasks do. A record is bookkeeping: what a directory
+is (its project, whether Atem created it) is read from the directory at each
+use, never from the record.
 
 ### Finding workspaces
 
@@ -255,8 +282,10 @@ contents exist anywhere else. It goes only by an explicit delete.
   uncommitted files and the unpushed commits).
 - **A created non-Git directory** is removed by an explicit delete. It needs
   `discard: true` when it isn't empty.
-- **The owner can also just delete the directory.** Atem notices, prunes the
-  Git worktree metadata, and marks the record `deleted`.
+- **The owner can also just delete the directory.** Atem notices and marks
+  the record `deleted`. Git's worktree metadata is pruned only by Atem's own
+  delete or expiry of a workspace it created (Stage 2), never because a
+  record was retired.
 
 #### What Atem never removes
 
@@ -264,6 +293,17 @@ contents exist anywhere else. It goes only by an explicit delete.
   whose directory disappears becomes `deleted`.
 - **A repo's bare clone** is removed only once it has had no worktree for
   `idle_days`; the next workspace of that repo clones again.
+
+#### Limits of the records
+
+- **A moved created workspace.** A created workspace moved within its root
+  keeps its record only if a launch (or a lookup by its content) reaches it
+  at its new place first. A `workspace_list`, or any other check of its
+  record, that reads its old path empty retires the record (`deleted`).
+- **An unmounted mount point under a root** reads as directories gone, so
+  its records are retired. Nothing on disk is removed because a record was
+  retired: Git's worktree metadata is pruned only by Atem's own delete or
+  expiry of a workspace it created (Stage 2).
 
 ### Limits
 
@@ -329,7 +369,10 @@ the launch fails with the reason (a clone error, a ref the patterns refuse, a
 limit), and the half-made workspace is removed.
 
 `host_profiles` and `work_enqueue` are unchanged. `host_routes` gains each
-session's `workspace_id`; §8 covers how that reaches the strict readers.
+session's `workspace_id` as an opt-in: a request with `include_workspace:
+true` gets `{kind: "workspace_routes"}`, under the existing features
+(`host.routes` and `host.workspaces`; Astation, #120 comment 7476817767).
+The ordinary reply is unchanged (§8).
 
 ## 5. Launching
 
@@ -345,12 +388,15 @@ session's `workspace_id`; §8 covers how that reaches the strict readers.
 
   `CLAUDE.md` and `AGENTS.md` instructions are still read, as from any repo,
   and the agent's own tool approvals apply. The exact flags are verified
-  against Claude Code and Codex when this is built.
+  against Claude Code and Codex when this is built. Stage 1 makes the
+  decision at the launch and checks it again at the spawn; applying it to
+  the agent (the flags) comes with created workspaces in Stage 2, the
+  first clones Atem makes.
 - **Existing directories load their configuration as usual.** They're the
   owner's own, as today.
 - **Local launches.** `atem agent launch` from a directory keeps working. A
   session in a directory under a root belongs to that workspace. One outside
-  every root runs as before, but no route reaches it.
+  every root, or in a root itself, runs as before, but no route reaches it.
 
 ## 6. Routes (approach A, chosen by the owner)
 
@@ -362,10 +408,19 @@ A route stays what the owner writes: consent (`principals`) and addressing
   them. The directory no longer has to match exactly.
 - **`work_enqueue`** keeps `route_id` and `route_revision`, so a sender's
   consent stays explicit and pinned.
-- **`host_routes`** lists each matching session with its workspace.
+- **`host_routes`** lists each matching session with its workspace when
+  asked with `include_workspace: true` (`workspace_routes`, under the
+  existing features; Astation, #120 comment 7476817767). The ordinary reply
+  is unchanged.
 - **Launch on message** (`launch = "on_message"`) needs a workspace. The send
-  names it with `--workspace ws-…` or `--path <root>/<path>`, or asks for a
-  new one with `--create [--repo … --ref …]`.
+  names it with `--workspace ws-…` or `--path <root>/<path>` (Stage 1), or
+  asks for a new one with `--create [--repo … --ref …]` (Stage 2). A send
+  that names none falls back to the route's own: its one `paths` entry,
+  the existing directory it names under the first root where it is one. A
+  route with no `paths` entry or several refuses such a send (`--launch
+  needs --workspace, --path or --create`), and a host sender's `select`,
+  which names no workspace, is refused `forbidden` for that recipient. The
+  workspace must be one the route reaches.
 
 ## 7. Security
 
@@ -376,7 +431,7 @@ A route stays what the owner writes: consent (`principals`) and addressing
 | Credentials | Clones use the host's own git credentials. No credential or clone URL ever comes from a request. |
 | Ref injection | Ref names are validated (`check-ref-format`, no leading `-`) and matched against the patterns before any git command sees them, and git gets them after `--`. |
 | Exhausting the host | A limit on created workspaces, a free-disk floor, one git job per repo, and clone and fetch timeouts. |
-| Losing work | Atem never deletes an existing directory, nor a created one that has a live session, uncommitted changes or unpushed commits. It never expires a non-Git one. |
+| Losing work | Atem never deletes an existing directory, nor a created one that has a live session. It removes uncommitted changes or unpushed commits only on `workspace_delete` with `discard: true`. It never expires a non-Git one. |
 | Who did what | `runtime.log` gets a line per workspace created, failed, deleted or expired, naming the workspace, path, repo, ref and principal. |
 
 ## 8. Rollout
@@ -393,9 +448,11 @@ A route stays what the owner writes: consent (`principals`) and addressing
 - **The wire needs Astation's agreement before release:** `host_launch`'s
   required `workspace` field, paths on the wire and the new requests.
 - **`host_routes` and the strict reader.** The SDK's strict reader refuses
-  an unknown field, so adding `workspace_id` to its sessions must be agreed.
-  Either it's added before Astation adopts `host_routes`, or it ships as a new
-  reply form under a new feature.
+  an unknown field, so `workspace_id` ships as the opt-in form
+  `include_workspace: true`, answered `{kind: "workspace_routes"}` with each
+  session's `workspace_id`, under the existing features (`host.routes` and
+  `host.workspaces`; Astation, #120 comment 7476817767). The ordinary reply
+  is unchanged.
 
 ### Stages
 
@@ -405,14 +462,16 @@ A route stays what the owner writes: consent (`principals`) and addressing
    - `workspace_list` and `workspace_browse`;
    - `host_launch` with `{"id"}` or `{"root","path"}`;
    - routes covering any workspace;
-   - local launches inside a root.
+   - local launches inside a root;
+   - launch on message with an existing workspace: `--workspace` or
+     `--path`, else the route's one `paths` entry (a host sender's too).
 2. **Created workspaces:**
-   - `host_launch` with `{"create"}`;
+   - `host_launch` with `{"create"}`, and `--create` for launch on message;
    - `workspace_delete`;
    - empty directories, bare clones and worktrees;
+   - the agent flags that keep a clone's own configuration out (§5);
    - idle expiry and limits;
-   - the `Workspaces:` line in `atem status`;
-   - launch on message with a workspace.
+   - the `Workspaces:` line in `atem status`.
 3. **Astation's side:** the composer and launcher pick the agent, path or
    repo, ref and workspace. Astation builds it; Atem provides the SDK pin.
 4. **Later:** a sandbox per workspace (§9).

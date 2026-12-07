@@ -1387,7 +1387,7 @@ fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
     // caught the host up (I.5.8: no gate for it then), launches the session
     // and keeps it busy.
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    let launch = phone.session(&mut r);
+    let launch = phone.session(&mut r, &rig);
     let busy = task(IDS, &launch, "GATE_BUSY", HOUR);
     enqueue(&mut phone, &mut r, &busy);
     in_turn(&rig, &busy["task_id"], "GATE_BUSY");
@@ -1480,7 +1480,7 @@ fn another_accounts_records_apply_nothing() {
     let mut r = Router::on(&rig.astation, rig.link());
     rig.cover_and_open();
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let principal = format!("service:{SVC}");
     let part = rig.part(&principal).expect("the cover's part");
     let pinned = rig.unmoved().list;
@@ -1871,7 +1871,7 @@ fn a_routed_host_syncs_the_feed_and_opens_the_gate() {
     assert_eq!(rig.cursor(), Some(1));
     rig.status_feeds(&format!("revocations checked ({})", rig.origin()));
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let first = task(IDS, &launch, "ROUTED_FIRST", HOUR);
     let second = task(IDS, &launch, "ROUTED_SECOND", HOUR);
     for t in [&first, &second] {
@@ -1911,7 +1911,7 @@ fn routed_turn<'r>(rig: &'r Rig, prompt: &str) -> (Router<'r>, Dev, String, Valu
     rig.online();
     rig.until_station("the routed link", |s| s["link"]["kind"] == "routed");
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, rig);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let first = task(IDS, &launch, prompt, HOUR);
     let second = task(IDS, &launch, &format!("{prompt}_BEHIND"), HOUR);
@@ -2099,7 +2099,7 @@ fn a_revoked_service_is_refused_across_restarts_and_every_service_is_busy_while_
     rig.set_part(&principal, &revoked);
     let toml = rig.sandbox.config().join("runtime.toml");
     let hosting = std::fs::read_to_string(&toml).unwrap();
-    replace(&toml, "version = 1\nenabled = maybe\n");
+    replace(&toml, "version = 2\nenabled = maybe\n");
     rig.start_again();
     within("the pause", || {
         rig.runtime_log()
@@ -2176,7 +2176,7 @@ fn a_station_clock_a_year_ahead_closes_the_gate_alerts_once_and_expires_nothing(
     let mut r = Router::on(&rig.astation, rig.link());
     rig.cover_and_open();
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let floor = rig.floor_offset();
     let wall = r9log::host_now().wall_ms;
     let ahead = |rig: &Rig| rig.runtime_log().matches(CLOCK_AHEAD).count();
@@ -2261,7 +2261,7 @@ fn restored_from_backup(mode: StaleFeed) {
     let mut r = Router::on(&rig.astation, link);
     rig.cover_and_open();
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     // A hold: the service's task waits, paused. Enqueued before the hold
     // is read (a held service has no channel: its hold fences it), host
     // work's scheduling held meanwhile so it stays queued.
@@ -2370,7 +2370,7 @@ fn rolled_back_across_a_crash() {
         let mut r = Router::on(&rig.astation, link);
         rig.cover_and_open();
         let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-        let launch = svc.session(&mut r);
+        let launch = svc.session(&mut r, &rig);
         rig.append(SVC, ControlAction::Hold);
         rig.append(SVC, ControlAction::Release);
         rig.clock.add_mono(1_000);
@@ -2457,7 +2457,7 @@ fn a_damaged_control_part_keeps_a_services_requests_busy_until_repaired() {
         let mut r = Router::on(&rig.astation, rig.link());
         rig.cover_and_open();
         let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-        svc.session(&mut r)
+        svc.session(&mut r, &rig)
     };
     let part = rig.part(&principal).expect("the cover's part");
     rig.kill();
@@ -2528,7 +2528,7 @@ fn a_reset_read_in_a_pause_after_the_link_dropped_lowers_the_cursor_first() {
     // Hosting pauses.
     replace(
         &rig.sandbox.config().join("runtime.toml"),
-        "version = 1\nenabled = maybe\n",
+        "version = 2\nenabled = maybe\n",
     );
     within("the pause", || {
         rig.runtime_log()
@@ -2660,7 +2660,7 @@ fn a_reauthentication_mid_read_never_reads_past_a_revoke() {
         let mut r = Router::on(&rig.astation, link);
         rig.cover_and_open();
         let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-        let launch = svc.session(&mut r);
+        let launch = svc.session(&mut r, &rig);
         for n in 0..128 {
             rig.append(&format!("svc-filler-{n}"), ControlAction::Cover);
         }
@@ -2719,7 +2719,7 @@ fn a_reauthentication_mid_read_never_reads_past_a_revoke() {
         let mut r = Router::on(&rig.astation, link);
         rig.cover_and_open();
         let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-        let launch = svc.session(&mut r);
+        let launch = svc.session(&mut r, &rig);
         rig.append("svc-other", ControlAction::Cover);
         rig.append("svc-third", ControlAction::Cover);
         rig.clock.add_mono(1_000);
@@ -2901,7 +2901,7 @@ fn mismatched_echoes_and_unsolicited_pages_apply_nothing() {
     let mut r = Router::on(&rig.astation, link);
     rig.cover_and_open();
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let principal = format!("service:{SVC}");
     let covered = rig.part(&principal).unwrap();
     // A turn of the service's runs: what the revoke's interrupt would stop
@@ -3040,7 +3040,7 @@ fn a_page_that_doesnt_read_applies_nothing_and_retires_the_call() {
     let mut r = Router::on(&rig.astation, link);
     rig.cover_and_open();
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let principal = format!("service:{SVC}");
     let covered = rig.part(&principal).unwrap();
     rig.append(
@@ -3311,7 +3311,7 @@ fn revoke_without_interrupt_lets_the_running_turn_finish() {
     let mut r = Router::on(&rig.astation, link);
     rig.cover_and_open();
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let running = task(IDS, &launch, "REVOKED_TURN_RUNS", HOUR);
     let queued = task(IDS, &launch, "REVOKED_QUEUED", HOUR);
@@ -3423,7 +3423,7 @@ fn revoke_with_interrupt_after_a_native_takeover() {
         let mut r = Router::on(&rig.astation, rig.link());
         rig.cover_and_open();
         let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-        let launch = svc.session(&mut r);
+        let launch = svc.session(&mut r, &rig);
         let sid = launch["session_id"].as_str().unwrap().to_string();
         let first = task(IDS, &launch, "TAKEN_OVER_TURN", HOUR);
         let second = task(IDS, &launch, "TAKEN_OVER_BEHIND", HOUR);
@@ -3527,7 +3527,7 @@ fn revoke_while_offline_then_reconnect_never_starts() {
         let mut r = Router::on(&rig.astation, dropped);
         rig.cover_and_open();
         let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-        let launch = svc.session(&mut r);
+        let launch = svc.session(&mut r, &rig);
         let running = task(IDS, &launch, "OFFLINE_RUNNING", HOUR);
         let queued = task(IDS, &launch, "OFFLINE_QUEUED", HOUR);
         for t in [&running, &queued] {
@@ -3625,7 +3625,7 @@ fn kill_during_the_sync_and_repeat() {
         // The feed read once (empty): services are admitted.
         rig.open_gate();
         let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-        let launch = svc.session(&mut r);
+        let launch = svc.session(&mut r, &rig);
         let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
         let running = task(IDS, &launch, "SYNC_KILLED_RUNNING", HOUR);
         enqueue(&mut phone, &mut r, &running);
@@ -3832,7 +3832,7 @@ fn a_hold_fences_the_services_session_v1_until_its_release_and_across_a_crash() 
         let mut r = Router::on(&rig.astation, rig.link());
         rig.cover_and_open();
         let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-        let launch = svc.session(&mut r);
+        let launch = svc.session(&mut r, &rig);
         let sid = launch["session_id"].as_str().unwrap().to_string();
         svc.list(&mut r, &sid);
         // Its prompt, accepted with the lease, held back from dispatch.
@@ -4057,7 +4057,7 @@ fn relay_switch_waits_for_the_new_feed() {
         let mut r = Router::on(&rig.astation, rig.link());
         rig.cover_and_open();
         let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-        let launch = svc.session(&mut r);
+        let launch = svc.session(&mut r, &rig);
         // Enqueued before the hold is read (a held service has no channel:
         // its hold fences it), host work's scheduling held meanwhile.
         let held = task(IDS, &launch, "HELD_ACROSS_THE_SWITCH", HOUR);

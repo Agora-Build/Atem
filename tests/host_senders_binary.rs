@@ -108,7 +108,10 @@ impl Host {
         SenderHost::write_enc_key(&config, 1, &secret(enc));
         let fake = sandbox.dir.path().join("fake");
         let launched_fake = sandbox.dir.path().join("launched-fake");
-        let launched_cwd = sandbox.home.join("launched");
+        // Beside `home`, under the same workspace root: route `launcher`
+        // launches there (its one `paths` entry), route `backend` reaches
+        // `home` only.
+        let launched_cwd = sandbox.dir.path().join("launched");
         for dir in [&fake, &launched_fake, &launched_cwd] {
             std::fs::create_dir_all(dir).unwrap();
         }
@@ -135,6 +138,7 @@ id = "launcher"
 revision = 1
 profile_id = "launched"
 principals = ["project:{PROJECT}"]
+paths = ["launched"]
 launch = "on_message"
 "#
                 ),
@@ -143,8 +147,9 @@ launch = "on_message"
         };
         let toml = format!(
             r#"
-version = 1
+version = 2
 enabled = true
+{workspaces}
 [collab]
 send = true
 {collab}
@@ -153,8 +158,6 @@ id = "backend"
 revision = 1
 label = "Backend"
 provider = "claude"
-cwd = {cwd:?}
-project = "local:home"
 principals = [{mac:?}]
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
 env_file = {env:?}
@@ -163,8 +166,6 @@ id = "launched"
 revision = 1
 label = "Launched"
 provider = "claude"
-cwd = {launched_cwd:?}
-project = "local:launched"
 principals = [{mac:?}]
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
 env_file = {launched_env:?}
@@ -173,12 +174,12 @@ id = "backend"
 revision = 1
 profile_id = "backend"
 principals = [{mac:?}{pair}, "local"]
+paths = ["home"]
 results = true
 {launcher}
 {host_senders}"#,
-            cwd = sandbox.home.to_str().unwrap(),
+            workspaces = support::workspaces_toml(&sandbox.home),
             env = env_file.to_str().unwrap(),
-            launched_cwd = launched_cwd.to_str().unwrap(),
             launched_env = launched_env.to_str().unwrap(),
             host_senders = if hook == Hook::Config {
                 "[host_senders]\nenabled = true"

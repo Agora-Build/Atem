@@ -1547,6 +1547,8 @@ async fn session_running(dir: &Path, agent: &Path) -> crate::runtime::broker::Br
         cwd: dir.to_path_buf(),
         rows: 24,
         cols: 80,
+        workspace: None,
+        no_repo_config: false,
     };
     let env = LaunchEnv(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
@@ -2759,6 +2761,8 @@ async fn approval_codex(dir: &Path, fake: &Path) -> crate::runtime::broker::Brok
         cwd: dir.to_path_buf(),
         rows: 24,
         cols: 80,
+        workspace: None,
+        no_repo_config: false,
     };
     let hook = crate::chat::codex::hook_command(&dir.join("chat/approval-hook.sh"));
     let env = LaunchEnv(vec![
@@ -3923,6 +3927,8 @@ async fn host_rebinds_drop_the_workers_session_rules() {
         cwd: dir.path().to_path_buf(),
         rows: 24,
         cols: 80,
+        workspace: None,
+        no_repo_config: false,
     };
     let hook = crate::chat::codex::hook_command(&dir.path().join("chat/approval-hook.sh"));
     let env = LaunchEnv(vec![

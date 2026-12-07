@@ -1893,6 +1893,7 @@ profile_id = "auth"
 labels = ["tag:auth"]                      # address only
 principals = ["local", "project:astation"] # consent: local agents, and hosts of the signed project "astation"
 launch = "on_message"                       # also needs the project's `launch` op for a host sender
+paths = ["astation"]                        # where a host sender's launch runs (exactly one entry)
 ```
 
 - **Two locks, as today** (collaboration §6). The route's consent and the signed project's permission are both
@@ -1902,6 +1903,11 @@ launch = "on_message"                       # also needs the project's `launch` 
   things, and `atem runtime check` prints them apart.
 - A message task needs `message`, `notify` and `prompt`; a launch on message also needs `launch` (collaboration §5);
   a host or project notice needs `message`.
+- **Where a host sender's launch runs** ([agent-workspaces.md](agent-workspaces.md) §6). A host sender's `select`
+  names no workspace, so the receiving route's one `paths` entry does: the existing directory it names under the first
+  workspace root where it is one. A route with no `paths` entry or several, one naming no directory under a root, or a
+  workspace the route doesn't reach, refuses that recipient `forbidden` (host-work-v1 §11.5, "A `select`'s
+  `launch`").
 
 ## II.3 Stops for host senders: Revoke and Readmit
 

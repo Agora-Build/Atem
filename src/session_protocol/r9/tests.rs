@@ -4831,15 +4831,133 @@ mod host_routes {
         assert!(rig.engine.take_host_work().is_empty());
     }
 
+    /// `host.workspaces` (designs/agent-workspaces.md §4): listed with
+    /// hosting on; `workspace_list` and `workspace_browse` taken under
+    /// `launch` (a native holding `control`; a service without it
+    /// `forbidden`), `workspace_delete` under `view`, each read strictly
+    /// and queued for the runtime.
+    #[test]
+    fn workspace_requests_are_taken_with_hosting_on() {
+        use atem_client::session::workspace::WORKSPACES_FEATURE;
+        let mut rig = rig(true);
+        let features = welcome(&mut rig, "ch-phone").features;
+        assert!(
+            features.iter().any(|f| f == WORKSPACES_FEATURE),
+            "{features:?}"
+        );
+        let delete = json!({"request_id": "aaaaaaaa-0000-4000-8000-0000000000f2",
+            "workspace_id": "ws-abcdefgh2345"});
+        let browse = json!({"root": "/r", "path": ""});
+        for (op, fields) in [
+            ("workspace_list", json!({})),
+            (
+                "workspace_list",
+                json!({"root": "/r", "project": "local:x"}),
+            ),
+            ("workspace_browse", browse.clone()),
+            ("workspace_delete", delete.clone()),
+        ] {
+            assert!(ask(&mut rig, "ch-phone", op, fields).is_empty(), "{op}");
+        }
+        let kinds = |rig: &mut Rig| -> Vec<&'static str> {
+            rig.engine
+                .take_host_work()
+                .into_iter()
+                .map(|q| match q.request {
+                    Request::WorkspaceList { .. } => "workspace_list",
+                    Request::WorkspaceBrowse { .. } => "workspace_browse",
+                    Request::WorkspaceDelete { .. } => "workspace_delete",
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            kinds(&mut rig),
+            [
+                "workspace_list",
+                "workspace_list",
+                "workspace_browse",
+                "workspace_delete"
+            ]
+        );
+        // The bot (`prompt`, `view`): no `launch`; `view` deletes.
+        for (op, fields) in [("workspace_list", json!({})), ("workspace_browse", browse)] {
+            assert_eq!(
+                refused(&ask(&mut rig, "ch-bot", op, fields)),
+                ("forbidden".into(), None),
+                "{op}"
+            );
+        }
+        assert!(ask(&mut rig, "ch-bot", "workspace_delete", delete.clone()).is_empty());
+        assert_eq!(kinds(&mut rig), ["workspace_delete"]);
+        // Read strictly: a hidden path, `discard: false`.
+        assert_eq!(
+            refused(&ask(
+                &mut rig,
+                "ch-phone",
+                "workspace_browse",
+                json!({"root": "/r", "path": ".git"})
+            ))
+            .0,
+            "invalid_request"
+        );
+        let mut keep = delete;
+        keep["discard"] = json!(false);
+        assert_eq!(
+            refused(&ask(&mut rig, "ch-phone", "workspace_delete", keep)).0,
+            "invalid_request"
+        );
+        assert!(rig.engine.take_host_work().is_empty());
+        // `host_routes`' workspace form: `true` queued, `false` no request.
+        assert!(
+            ask(
+                &mut rig,
+                "ch-phone",
+                "host_routes",
+                json!({"include_workspace": true})
+            )
+            .is_empty()
+        );
+        assert!(matches!(
+            rig.engine.take_host_work()[..],
+            [HostWorkRequest {
+                request: Request::HostRoutes {
+                    include_workspace: Some(true),
+                    ..
+                },
+                ..
+            }]
+        ));
+        assert_eq!(
+            refused(&ask(
+                &mut rig,
+                "ch-phone",
+                "host_routes",
+                json!({"include_workspace": false})
+            ))
+            .0,
+            "invalid_request"
+        );
+    }
+
     #[test]
     fn busy_with_hosting_off_as_host_profiles() {
         let mut rig = rig(false);
         let features = welcome(&mut rig, "ch-phone").features;
         assert!(
-            !features.iter().any(|f| f == ROUTES_FEATURE),
+            !features
+                .iter()
+                .any(|f| f == ROUTES_FEATURE
+                    || f == atem_client::session::workspace::WORKSPACES_FEATURE),
             "{features:?}"
         );
-        for op in ["host_routes", "host_profiles"] {
+        for op in [
+            "host_routes",
+            "host_profiles",
+            "workspace_list",
+            "workspace_browse",
+            "workspace_delete",
+        ] {
             assert_eq!(
                 refused(&ask(&mut rig, "ch-phone", op, json!({}))),
                 (

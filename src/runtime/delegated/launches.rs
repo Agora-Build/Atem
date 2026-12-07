@@ -25,8 +25,10 @@
 //! - **At the spawn boundary** ([`PreSpawnCheck`], before anything is
 //!   written or spawned) the check runs again, with the fences, the file
 //!   re-read (one that doesn't load is waited out there too; a profile it
-//!   no longer approves, or a directory now of another project, is `route
-//!   changed`) and the pass's `D` from the start view: a wait hands the
+//!   no longer approves, or a workspace no longer the same directory at the
+//!   same place of the same project and agent configuration decision, is
+//!   `route changed`) and the pass's `D` from the start view: a wait hands
+//!   the
 //!   launch back to the queue, a refusal fails it. That is the launch's
 //!   linearization point: after the spawn, up to the worker's `start`, its
 //!   guard only fences (`outcome_unknown`, the worker may run), as every
@@ -87,6 +89,7 @@ impl HostBridge {
         &self,
         a: &Sender,
         profile: &Profile,
+        workspace: &ResolvedWorkspace,
         expires_at: u64,
         permit: &Arc<AtomicBool>,
     ) -> Result<Option<(StartLaunch, SpawnGuard, PreSpawnCheck)>, &'static str> {
@@ -94,13 +97,19 @@ impl HostBridge {
         if !self.features.delegated {
             return Ok(None);
         }
-        // A launch has no route: the profile stands for it.
-        let Some(admission) = self.admission(a, "", 0, &profile.scope_key())? else {
+        // A launch has no route: the profile stands for it, and its
+        // `projects` entries are matched against its workspace's project
+        // (kept hashed by `resolve_workspace`).
+        let key = crate::runtime::project_scope::task_project_key(
+            workspace.project.as_deref().unwrap_or_default(),
+        );
+        let Some(admission) = self.admission(a, "", 0, &key)? else {
             return Ok(None);
         };
         let launch = StartLaunch {
             admission,
             profile: profile.clone(),
+            workspace: workspace.clone(),
             expires_at,
         };
         let (guard, check) = self.delegated_spawn(&launch, None, permit);
@@ -123,24 +132,23 @@ impl HostBridge {
         permit: &Arc<AtomicBool>,
     ) -> (SpawnGuard, PreSpawnCheck) {
         let (profile, expires_at) = (&launch.profile, launch.expires_at);
-        let (flag, dir, view, approved) = (
+        let (flag, dir, view, approved, at) = (
             permit.clone(),
             self.work.dir.clone(),
             self.start_view.clone(),
             profile.clone(),
+            launch.workspace.clone(),
         );
         // After the spawn, up to `start`: the fences, as a v1 launch's
         // guard, its expiry on the delegated clock.
         let guard: SpawnGuard = Arc::new(move || {
             flag.load(Ordering::SeqCst)
-                && Config::load(&dir)
-                    .is_ok_and(|c| c.enabled && c.profile(&approved.id) == Some(&approved))
+                && crate::runtime::workspace_launch::still_approved(&dir, &approved, None, &at)
                 && view
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .now_d_ms
                     .is_some_and(|d| d < expires_at)
-                && crate::memory::project::project_key_for(&approved.cwd) == approved.project
         });
         let (flag, dir, view, start) = (
             permit.clone(),
@@ -193,12 +201,13 @@ impl HostBridge {
             match verdict {
                 LaunchVerdict::Wait(_) => PreSpawn::Wait,
                 LaunchVerdict::Fail(detail) => PreSpawn::Fail(detail),
-                // The file as re-read here, and the project its directory
-                // is now: the profile it was approved under (condition 4).
+                // The file as re-read here, and its workspace now: the
+                // profile it was approved under (condition 4), the same
+                // directory at the same place, of the same project and
+                // agent configuration decision.
                 LaunchVerdict::Go
                     if config.profile(&start.profile.id) != Some(&start.profile)
-                        || crate::memory::project::project_key_for(&start.profile.cwd)
-                            != start.profile.project =>
+                        || !start.workspace.still(&config) =>
                 {
                     PreSpawn::Fail(details::ROUTE_CHANGED)
                 }

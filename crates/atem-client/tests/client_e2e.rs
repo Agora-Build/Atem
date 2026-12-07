@@ -2962,4 +2962,835 @@ mod host_routes_op {
             );
         }
     }
+
+    // The workspace form (Astation's choice, #120 comment 7476817767):
+    // `include_workspace: true`, answered by `workspace_routes`, each session
+    // with its `workspace_id`; asked only of a host listing `host.routes` and
+    // `host.workspaces`.
+
+    fn opted(attached: &Attached, id: &str, session: Option<(&str, &str)>) -> Value {
+        let mut m = message(attached, id, session);
+        m["data"]["include_workspace"] = json!(true);
+        m
+    }
+
+    fn advertise_workspace_routes(world: &World) {
+        world.core.lock().unwrap().welcome_override = Some(|w| {
+            w.features.push(ROUTES_FEATURE.into());
+            w.features
+                .push(atem_client::session::workspace::WORKSPACES_FEATURE.into());
+        });
+    }
+
+    /// The `workspace_routes` result a family event carries, if it is one.
+    fn workspace_routes_of(
+        events: &[Event],
+    ) -> Option<Vec<atem_client::session::host_work::WorkspaceRouteInfo>> {
+        events.iter().find_map(|e| match e {
+            Event::Family(f) => f
+                .data
+                .as_ref()
+                .filter(|d| {
+                    d["op"] == "host_work_result" && d["result"]["kind"] == "workspace_routes"
+                })
+                .map(|d| serde_json::from_value(d["result"]["routes"].clone()).unwrap()),
+            _ => None,
+        })
+    }
+
+    /// A host that lists `host.routes` but not `host.workspaces` (a v0.12
+    /// host), or the reverse, is never sent the workspace form: it fails
+    /// before anything is sealed, the ordinary form still goes, and its
+    /// reply is the ordinary one.
+    #[test]
+    fn the_workspace_form_is_never_sent_without_both_features() {
+        use atem_client::session::host_work::workspace_routes_allowed;
+        // `host.routes` alone.
+        let world = World::new(&L);
+        advertise_routes(&world);
+        let log = world.log(&L);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", log);
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        assert!(!workspace_routes_allowed(&attached.welcome().features));
+        for session in [None, Some((SES_A, GEN_A))] {
+            assert_eq!(
+                attached.send(&opted(&attached, MINE, session), now()).err(),
+                Some(ConnectError::Request("host feature not available"))
+            );
+        }
+        let frame = attached
+            .send(&message(&attached, MINE, None), now())
+            .unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            routes_of(e).is_some()
+        });
+        assert_eq!(
+            ids(&routes_of(&events).unwrap()[0]),
+            vec![(SES_A, GEN_A), (SES_B, GEN_B)]
+        );
+        assert!(workspace_routes_of(&events).is_none());
+
+        // `host.workspaces` alone.
+        let world = World::new(&L);
+        world.core.lock().unwrap().welcome_override = Some(|w| {
+            w.features
+                .push(atem_client::session::workspace::WORKSPACES_FEATURE.into())
+        });
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        assert!(!workspace_routes_allowed(&attached.welcome().features));
+        assert_eq!(
+            attached
+                .send(&opted(&attached, MINE, None), world.mono())
+                .err(),
+            Some(ConnectError::Request("host feature not available"))
+        );
+    }
+
+    /// Both features listed: the workspace form round-trips (each session
+    /// with its workspace), one session's too, and is tracked as any
+    /// request; `include_workspace: false` is refused before sealing; the
+    /// ordinary form still gets the ordinary reply.
+    #[test]
+    fn the_workspace_form_round_trips_and_correlates() {
+        use atem_client::session::host_work::workspace_routes_allowed;
+        let world = World::new(&L);
+        advertise_workspace_routes(&world);
+        let log = world.log(&L);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", log);
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        assert!(workspace_routes_allowed(&attached.welcome().features));
+        let all = opted(&attached, MINE, None);
+        let frame = attached.send(&all, now()).unwrap();
+        assert_eq!(
+            attached.send(&all, now()).err(),
+            Some(ConnectError::Request("duplicate host work message id"))
+        );
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            workspace_routes_of(e).is_some()
+        });
+        let routes = workspace_routes_of(&events).unwrap();
+        assert!(routes_of(&events).is_none());
+        assert_eq!(routes.len(), 1);
+        assert_eq!(
+            routes[0]
+                .sessions
+                .iter()
+                .map(|s| (
+                    s.session_id.as_str(),
+                    s.process_gen.as_str(),
+                    s.workspace_id.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (SES_A, GEN_A, "ws-aaaaaaaaaaaa"),
+                (SES_B, GEN_B, "ws-bbbbbbbbbbbb")
+            ]
+        );
+        // One session, by both of its ids.
+        let one = opted(
+            &attached,
+            "aaaaaaaa-0000-4000-8000-0000000000e1",
+            Some((SES_B, GEN_B)),
+        );
+        let frame = attached.send(&one, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            workspace_routes_of(e).is_some()
+        });
+        assert!(workspace_routes_of(&events).unwrap()[0].lists(SES_B, GEN_B));
+        // `false` is no form of the request.
+        let mut off = opted(&attached, "aaaaaaaa-0000-4000-8000-0000000000e2", None);
+        off["data"]["include_workspace"] = json!(false);
+        assert_eq!(
+            attached.send(&off, now()).err(),
+            Some(ConnectError::Request("invalid_request"))
+        );
+        // The ordinary form on the same host: the ordinary reply.
+        let plain = message(&attached, "aaaaaaaa-0000-4000-8000-0000000000e3", None);
+        let frame = attached.send(&plain, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            routes_of(e).is_some()
+        });
+        assert_eq!(
+            ids(&routes_of(&events).unwrap()[0]),
+            vec![(SES_A, GEN_A), (SES_B, GEN_B)]
+        );
+        assert!(workspace_routes_of(&events).is_none());
+    }
+
+    /// Each form answers only its own request: the ordinary form to a
+    /// request for the workspace form, or the workspace form to an ordinary
+    /// request, answers nothing (refused as any unbound result); a
+    /// workspace session without its `workspace_id` is no result.
+    #[test]
+    fn a_routes_form_answering_the_other_request_is_refused() {
+        let (unbound, invalid) = ("unbound host work result", "invalid host work result");
+        type Build = fn(&Attached) -> Value;
+        let workspace_request: Build = |a| opted(a, MINE, None);
+        let ordinary_request: Build = |a| message(a, MINE, None);
+        for (what, build, rewrite, refused) in [
+            (
+                "the ordinary form to the workspace request",
+                workspace_request,
+                (|b: &mut Value| {
+                    b["kind"] = json!("routes");
+                    for r in b["routes"].as_array_mut().unwrap() {
+                        for s in r["sessions"].as_array_mut().unwrap() {
+                            s.as_object_mut().unwrap().remove("workspace_id");
+                        }
+                    }
+                }) as fn(&mut Value),
+                unbound,
+            ),
+            (
+                "the workspace form to the ordinary request",
+                ordinary_request,
+                |b| {
+                    b["kind"] = json!("workspace_routes");
+                    for r in b["routes"].as_array_mut().unwrap() {
+                        for s in r["sessions"].as_array_mut().unwrap() {
+                            s["workspace_id"] = json!("ws-aaaaaaaaaaaa");
+                        }
+                    }
+                },
+                unbound,
+            ),
+            (
+                "an empty ordinary form to the workspace request",
+                workspace_request,
+                |b| *b = json!({"kind": "routes", "routes": []}),
+                unbound,
+            ),
+            (
+                "an empty workspace form to the ordinary request",
+                ordinary_request,
+                |b| *b = json!({"kind": "workspace_routes", "routes": []}),
+                unbound,
+            ),
+            (
+                "a workspace session without its workspace",
+                workspace_request,
+                |b| {
+                    b["routes"][0]["sessions"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("workspace_id");
+                },
+                invalid,
+            ),
+            (
+                "a session id as the workspace",
+                workspace_request,
+                |b| b["routes"][0]["sessions"][0]["workspace_id"] = json!(SES_A),
+                invalid,
+            ),
+        ] {
+            let world = World::new(&L);
+            advertise_workspace_routes(&world);
+            world.core.lock().unwrap().host_routes_result_override = Some(rewrite);
+            let log = world.log(&L);
+            let now = || world.mono();
+            let phone = Device::native(&world, "dev-phone", log);
+            let mut wire = world.tcp();
+            let mut attached = phone.connect(&mut wire).unwrap();
+            let frame = attached.send(&build(&attached), now()).unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert_eq!(
+                attached.on_frame(&reply, now()).err(),
+                Some(ConnectError::Malformed(refused)),
+                "{what}"
+            );
+        }
+    }
+}
+
+/// Agent workspaces (feature `host.workspaces`, designs/agent-workspaces.md
+/// §4) on the client: `host_launch` (with its required `workspace`, in each
+/// of its three forms), `workspace_list` and `workspace_browse` under the
+/// `launch` op, `workspace_delete` under `view`; each sent only to a host
+/// that lists the feature, read as the host reads it, tracked until the
+/// host answers, and its result taken only when it reads and answers. The
+/// host here is a stand-in (two roots, two workspaces); what a caller may
+/// list, browse, launch into or delete is the runtime's.
+mod workspace_ops {
+    use super::*;
+    use atem_client::session::workspace::{BrowseEntry, WORKSPACES_FEATURE, WorkspaceInfo};
+
+    const WS_A: &str = "ws-aaaaaaaaaaaa";
+    const WS_B: &str = "ws-bbbbbbbbbbbb";
+    const REQUEST: &str = "aaaaaaaa-0000-4000-8000-0000000000e0";
+
+    /// The message an app builds, for the host `attached` is on: `op` with
+    /// `fields` beside its `v`, `id`, `op` and `host`.
+    fn message(attached: &Attached, id: &str, op: &str, fields: Value) -> Value {
+        let w = attached.welcome();
+        let mut data = json!({
+            "v": 1, "id": id, "op": op,
+            "host": {
+                "account_id": w.account_id,
+                "atem_device_id": w.atem_device_id,
+                "host_trust_gen": w.host_trust_gen,
+            },
+        });
+        for (k, v) in fields.as_object().unwrap() {
+            data[k] = v.clone();
+        }
+        json!({"type": "session", "data": data})
+    }
+
+    fn launch(attached: &Attached, id: &str, workspace: Value) -> Value {
+        message(
+            attached,
+            id,
+            "host_launch",
+            json!({"request_id": REQUEST, "profile_id": "backend", "profile_revision": 1,
+                "expires_at": WALL + 600_000, "workspace": workspace}),
+        )
+    }
+
+    fn advertise(world: &World) {
+        world.core.lock().unwrap().welcome_override =
+            Some(|w| w.features.push(WORKSPACES_FEATURE.into()));
+    }
+
+    /// The `host_work_result` body of `kind` a family event carries, if any.
+    fn result_of(events: &[Event], kind: &str) -> Option<Value> {
+        events.iter().find_map(|e| match e {
+            Event::Family(f) => f
+                .data
+                .as_ref()
+                .filter(|d| d["op"] == "host_work_result" && d["result"]["kind"] == kind)
+                .map(|d| d["result"].clone()),
+            _ => None,
+        })
+    }
+
+    /// Sends `message` and waits for its result of `kind` (or an error).
+    fn ask(
+        attached: &mut Attached,
+        wire: &mut Wire,
+        message: &Value,
+        now: u64,
+        kind: &str,
+    ) -> Result<Value, String> {
+        let frame = attached.send(message, now).unwrap();
+        let events = exchange(attached, wire, &frame, now, |e| {
+            result_of(e, kind).is_some() || error_code(e).is_some()
+        });
+        result_of(&events, kind).ok_or_else(|| error_code(&events).unwrap())
+    }
+
+    /// A host that doesn't list `host.workspaces` is never sent any of the
+    /// four requests (a launch included): each fails before anything is
+    /// sealed, so the channel carries on.
+    #[test]
+    fn client_refuses_without_feature() {
+        let world = World::new(&L);
+        let log = world.log(&L);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", log);
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        assert!(
+            !attached
+                .welcome()
+                .features
+                .iter()
+                .any(|f| f == WORKSPACES_FEATURE)
+        );
+        let id = "aaaaaaaa-0000-4000-8000-0000000000e1";
+        for sent in [
+            launch(&attached, id, json!({"id": WS_A})),
+            message(&attached, id, "workspace_list", json!({})),
+            message(
+                &attached,
+                id,
+                "workspace_browse",
+                json!({"root": "~/Dev", "path": ""}),
+            ),
+            message(
+                &attached,
+                id,
+                "workspace_delete",
+                json!({"request_id": REQUEST, "workspace_id": WS_B}),
+            ),
+        ] {
+            assert_eq!(
+                attached.send(&sent, now()).err(),
+                Some(ConnectError::Request("host feature not available")),
+                "{sent}"
+            );
+        }
+        assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
+    }
+
+    /// A native member holding `control` lists the workspaces (all, and
+    /// one root's), browses a root, and launches into a workspace in each
+    /// form; what the host wouldn't read is refused before sealing.
+    #[test]
+    fn a_native_with_control_lists_browses_and_launches() {
+        let world = World::new(&L);
+        advertise(&world);
+        let log = world.log(&L);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", log);
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+
+        let all = message(
+            &attached,
+            "aaaaaaaa-0000-4000-8000-0000000000e2",
+            "workspace_list",
+            json!({}),
+        );
+        let frame = attached.send(&all, now()).unwrap();
+        assert_eq!(
+            attached.send(&all, now()).err(),
+            Some(ConnectError::Request("duplicate host work message id"))
+        );
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            result_of(e, "workspaces").is_some()
+        });
+        let listed = result_of(&events, "workspaces").unwrap();
+        assert_eq!(listed["roots"], json!(["~/Dev", "~/atem-workspaces"]));
+        assert_eq!(listed["more"], false);
+        assert_eq!(
+            listed["repos"],
+            json!([{"repo": "github.com/agora-build/atem", "refs": ["main", "release/*"]}])
+        );
+        let workspaces: Vec<WorkspaceInfo> =
+            serde_json::from_value(listed["workspaces"].clone()).unwrap();
+        assert_eq!(
+            workspaces.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+            [WS_A, WS_B]
+        );
+        assert_eq!(workspaces[0].sessions, [SES_A]);
+
+        let one_root = message(
+            &attached,
+            "aaaaaaaa-0000-4000-8000-0000000000e3",
+            "workspace_list",
+            json!({"root": "~/atem-workspaces"}),
+        );
+        let listed = ask(&mut attached, &mut wire, &one_root, now(), "workspaces").unwrap();
+        assert_eq!(listed["workspaces"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["workspaces"][0]["id"], WS_B);
+
+        let browse = message(
+            &attached,
+            "aaaaaaaa-0000-4000-8000-0000000000e4",
+            "workspace_browse",
+            json!({"root": "~/Dev", "path": ""}),
+        );
+        let browsed = ask(&mut attached, &mut wire, &browse, now(), "browse").unwrap();
+        let entries: Vec<BrowseEntry> = serde_json::from_value(browsed["entries"].clone()).unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["atem", "notes"]
+        );
+        assert_eq!(entries[0].workspace_id.as_deref(), Some(WS_A));
+        // A root the host doesn't have: its `forbidden`.
+        let elsewhere = message(
+            &attached,
+            "aaaaaaaa-0000-4000-8000-0000000000e5",
+            "workspace_browse",
+            json!({"root": "/etc", "path": ""}),
+        );
+        assert_eq!(
+            ask(&mut attached, &mut wire, &elsewhere, now(), "browse"),
+            Err("forbidden".into())
+        );
+
+        // A launch into a recorded workspace, an existing directory, and
+        // one to create (an empty directory, a worktree).
+        for (n, workspace) in [
+            json!({"id": WS_A}),
+            json!({"root": "~/Dev", "path": "notes"}),
+            json!({"create": {}}),
+            json!({"create": {"repo": "github.com/agora-build/atem", "ref": {"branch": "main"},
+                "branch": "fix/login"}}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sent = launch(
+                &attached,
+                &format!("aaaaaaaa-0000-4000-8000-0000000000f{n}"),
+                workspace,
+            );
+            let started = ask(&mut attached, &mut wire, &sent, now(), "launch").unwrap();
+            assert_eq!(started["launch"]["request_id"], REQUEST);
+            assert_eq!(started["launch"]["state"], "starting");
+        }
+
+        // Refused before sealing.
+        let id = "aaaaaaaa-0000-4000-8000-0000000000e6";
+        let mut no_workspace = launch(&attached, id, json!({"id": WS_A}));
+        no_workspace["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("workspace");
+        for (what, sent) in [
+            ("a launch without a workspace", no_workspace),
+            (
+                "an id and a path",
+                launch(
+                    &attached,
+                    id,
+                    json!({"id": WS_A, "root": "~/Dev", "path": "a"}),
+                ),
+            ),
+            (
+                "a path out of its root",
+                launch(&attached, id, json!({"root": "~/Dev", "path": "../etc"})),
+            ),
+            (
+                "a commit",
+                launch(
+                    &attached,
+                    id,
+                    json!({"create": {"repo": "github.com/agora-build/atem",
+                        "ref": {"commit": "0123456789abcdef"}}}),
+                ),
+            ),
+            (
+                "a clone url",
+                launch(
+                    &attached,
+                    id,
+                    json!({"create": {"url": "git@evil.example:x.git"}}),
+                ),
+            ),
+            (
+                "the root by another name",
+                launch(&attached, id, json!({"root": "~/Dev", "path": "."})),
+            ),
+            (
+                "a hidden directory",
+                launch(&attached, id, json!({"root": "~", "path": ".ssh"})),
+            ),
+            (
+                "a control character",
+                launch(&attached, id, json!({"root": "~/Dev", "path": "a\nb"})),
+            ),
+            (
+                "a name with a path",
+                launch(
+                    &attached,
+                    id,
+                    json!({"create": {"root": "~/Dev", "path": "a", "name": "a"}}),
+                ),
+            ),
+            (
+                "a browse out of its root",
+                message(
+                    &attached,
+                    id,
+                    "workspace_browse",
+                    json!({"root": "~/Dev", "path": ".."}),
+                ),
+            ),
+            (
+                "a hidden directory to browse",
+                message(
+                    &attached,
+                    id,
+                    "workspace_browse",
+                    json!({"root": "~/Dev", "path": "atem/.git"}),
+                ),
+            ),
+            (
+                "discard false",
+                message(
+                    &attached,
+                    id,
+                    "workspace_delete",
+                    json!({"request_id": REQUEST, "workspace_id": WS_B, "discard": false}),
+                ),
+            ),
+            (
+                "a session id to delete",
+                message(
+                    &attached,
+                    id,
+                    "workspace_delete",
+                    json!({"request_id": REQUEST, "workspace_id": SES_A}),
+                ),
+            ),
+        ] {
+            assert_eq!(
+                attached.send(&sent, now()).err(),
+                Some(ConnectError::Request("invalid_request")),
+                "{what}"
+            );
+        }
+        let mut stale = message(&attached, id, "workspace_list", json!({}));
+        stale["data"]["host"]["host_trust_gen"] = json!(99);
+        assert_eq!(
+            attached.send(&stale, now()).err(),
+            Some(ConnectError::Request("stale host target"))
+        );
+    }
+
+    /// `workspace_delete` is in the `view` op: a service without `launch`
+    /// (`svc-discord`: `interrupt`, `prompt`, `view`) deletes a workspace
+    /// Atem created, but can't list, browse or launch (`forbidden`, the one
+    /// authority check); granted `launch`, it lists.
+    #[test]
+    fn delete_needs_only_view() {
+        let world = World::new(&L);
+        advertise(&world);
+        let log = world.log(&L);
+        let now = || world.mono();
+        let bot = Device::service(&world, "svc-discord", log.clone());
+        let mut wire = world.tcp();
+        let mut attached = bot.connect(&mut wire).unwrap();
+        let delete = message(
+            &attached,
+            "aaaaaaaa-0000-4000-8000-0000000000e7",
+            "workspace_delete",
+            json!({"request_id": REQUEST, "workspace_id": WS_B, "discard": true}),
+        );
+        let deleted = ask(
+            &mut attached,
+            &mut wire,
+            &delete,
+            now(),
+            "workspace_deleted",
+        )
+        .unwrap();
+        assert_eq!(
+            deleted,
+            json!({"kind": "workspace_deleted", "request_id": REQUEST, "workspace_id": WS_B})
+        );
+        // The owner's own directory: the host's `forbidden`.
+        let owners = message(
+            &attached,
+            "aaaaaaaa-0000-4000-8000-0000000000e8",
+            "workspace_delete",
+            json!({"request_id": REQUEST, "workspace_id": WS_A}),
+        );
+        assert_eq!(
+            ask(
+                &mut attached,
+                &mut wire,
+                &owners,
+                now(),
+                "workspace_deleted"
+            ),
+            Err("forbidden".into())
+        );
+        for (n, sent) in [
+            message(
+                &attached,
+                "aaaaaaaa-0000-4000-8000-0000000000e9",
+                "workspace_list",
+                json!({}),
+            ),
+            message(
+                &attached,
+                "aaaaaaaa-0000-4000-8000-0000000000ea",
+                "workspace_browse",
+                json!({"root": "~/Dev", "path": ""}),
+            ),
+            launch(
+                &attached,
+                "aaaaaaaa-0000-4000-8000-0000000000eb",
+                json!({"create": {}}),
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                ask(&mut attached, &mut wire, sent, now(), "-"),
+                Err("forbidden".into()),
+                "{n}"
+            );
+        }
+
+        let world = World::new(&L);
+        advertise(&world);
+        world.core.lock().unwrap().authority_override = Some(|a| {
+            a.scope
+                .as_mut()
+                .expect("a service's scope")
+                .ops
+                .insert(atem_client::principal::Op::Launch);
+        });
+        let bot = Device::service(&world, "svc-discord", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = bot.connect(&mut wire).unwrap();
+        let all = message(
+            &attached,
+            "aaaaaaaa-0000-4000-8000-0000000000ec",
+            "workspace_list",
+            json!({}),
+        );
+        assert!(ask(&mut attached, &mut wire, &all, world.mono(), "workspaces").is_ok());
+    }
+
+    /// A result that answers nothing asked (a list asked for one root naming
+    /// a workspace under another, a browse of another directory, a deletion
+    /// of another workspace, another launch) is refused as any unbound
+    /// result; one the reader refuses (out of order, `null`, a field it
+    /// doesn't have) is no result.
+    #[test]
+    fn a_result_that_answers_nothing_is_refused() {
+        let (unbound, invalid) = ("unbound host work result", "invalid host work result");
+        let list_root = |a: &Attached| {
+            message(
+                a,
+                "aaaaaaaa-0000-4000-8000-0000000000d1",
+                "workspace_list",
+                json!({"root": "~/atem-workspaces"}),
+            )
+        };
+        let list_all = |a: &Attached| {
+            message(
+                a,
+                "aaaaaaaa-0000-4000-8000-0000000000d1",
+                "workspace_list",
+                json!({}),
+            )
+        };
+        let browse = |a: &Attached| {
+            message(
+                a,
+                "aaaaaaaa-0000-4000-8000-0000000000d1",
+                "workspace_browse",
+                json!({"root": "~/Dev", "path": ""}),
+            )
+        };
+        let delete = |a: &Attached| {
+            message(
+                a,
+                "aaaaaaaa-0000-4000-8000-0000000000d1",
+                "workspace_delete",
+                json!({"request_id": REQUEST, "workspace_id": WS_B}),
+            )
+        };
+        let launching = |a: &Attached| {
+            launch(
+                a,
+                "aaaaaaaa-0000-4000-8000-0000000000d1",
+                json!({"id": WS_A}),
+            )
+        };
+        type Build = fn(&Attached) -> Value;
+        for (what, build, rewrite, refused) in [
+            (
+                "a workspace under another root",
+                list_root as Build,
+                (|b: &mut Value| b["workspaces"][0]["root"] = json!("~/Dev")) as fn(&mut Value),
+                unbound,
+            ),
+            (
+                "workspaces out of order",
+                list_all,
+                |b| b["workspaces"].as_array_mut().unwrap().reverse(),
+                invalid,
+            ),
+            (
+                "a workspace twice",
+                list_all,
+                |b| {
+                    let first = b["workspaces"][0].clone();
+                    b["workspaces"][1] = first;
+                },
+                invalid,
+            ),
+            (
+                "a null reason",
+                list_all,
+                |b| b["workspaces"][0]["reason"] = Value::Null,
+                invalid,
+            ),
+            (
+                "a repo's url",
+                list_all,
+                |b| b["repos"][0]["url"] = json!("git@github.com:Agora-Build/Atem.git"),
+                invalid,
+            ),
+            (
+                "more without a full list",
+                list_all,
+                |b| b["more"] = json!(true),
+                invalid,
+            ),
+            (
+                "a browse without more",
+                browse,
+                |b| {
+                    b.as_object_mut().unwrap().remove("more");
+                },
+                invalid,
+            ),
+            (
+                "an entry with a control character",
+                browse,
+                |b| b["entries"][0]["name"] = json!("atem\u{1b}[2J"),
+                invalid,
+            ),
+            (
+                "a browse of another directory",
+                browse,
+                |b| b["path"] = json!("atem"),
+                unbound,
+            ),
+            (
+                "a hidden entry",
+                browse,
+                |b| b["entries"][0]["name"] = json!(".git"),
+                invalid,
+            ),
+            (
+                "entries out of order",
+                browse,
+                |b| b["entries"].as_array_mut().unwrap().reverse(),
+                invalid,
+            ),
+            (
+                "another workspace deleted",
+                delete,
+                |b| b["workspace_id"] = json!(WS_A),
+                unbound,
+            ),
+            (
+                "another request's deletion",
+                delete,
+                |b| b["request_id"] = json!("aaaaaaaa-0000-4000-8000-0000000000ff"),
+                unbound,
+            ),
+            (
+                "another launch",
+                launching,
+                |b| b["launch"]["request_id"] = json!("aaaaaaaa-0000-4000-8000-0000000000ff"),
+                unbound,
+            ),
+        ] {
+            let world = World::new(&L);
+            advertise(&world);
+            world.core.lock().unwrap().workspace_result_override = Some(rewrite);
+            let log = world.log(&L);
+            let now = || world.mono();
+            let phone = Device::native(&world, "dev-phone", log);
+            let mut wire = world.tcp();
+            let mut attached = phone.connect(&mut wire).unwrap();
+            let frame = attached.send(&build(&attached), now()).unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert_eq!(
+                attached.on_frame(&reply, now()).err(),
+                Some(ConnectError::Malformed(refused)),
+                "{what}"
+            );
+        }
+    }
 }

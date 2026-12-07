@@ -1,6 +1,7 @@
 //! Same-runtime collaboration, using the host's ordinary receipt scheduler.
 use super::delegated_remote_stops::Stop;
 use super::delegated_send_pass::{OUTBOX_UNAVAILABLE, SEAL_UNAVAILABLE};
+use super::workspace_bridge::LaunchWorkspaceError;
 use super::*;
 use crate::runtime::collab::results::{
     self, Binding, EarlyEnd, Origin, OriginRoute, Reply, ReplyState, ResultRow, ReturnGrant,
@@ -120,6 +121,13 @@ fn publication_refused(detail: &str) -> bool {
         || detail.starts_with("limit:")
 }
 
+/// What a send waiting for its launch's workspace (its project being read
+/// off the pass, ruling R7) shows while it waits, as a publication with
+/// nothing to publish if it had none.
+pub(super) const WORKSPACE_WAIT: &str = "reading the launch's workspace; the send waits";
+/// How soon a send waiting for its launch's workspace is tried again.
+const WORKSPACE_RETRY_MS: u64 = 2_000;
+
 impl HostBridge {
     fn collab_origin(
         &self,
@@ -142,7 +150,9 @@ impl HostBridge {
                 revision: r.revision,
                 profile_id: p.id.clone(),
                 profile_revision: p.revision,
-                project: p.project.clone(),
+                // Its workspace's, fixed at launch (a candidate's is known;
+                // `""`: none).
+                project: self.session_task_project(session.id.as_str()),
                 results: r.results,
             }
         });
@@ -178,21 +188,48 @@ impl HostBridge {
             return false;
         }
         origin.route.as_ref().is_none_or(|approved| {
-            self.work.config.route(&approved.id).is_some_and(|r| {
+            let Some(route) = self.work.config.route(&approved.id).filter(|r| {
                 r.revision == approved.revision
                     && r.profile_id == approved.profile_id
                     && r.results == approved.results
                     && r.principals.iter().any(|p| p == "local")
-            }) && self
-                .work
+            }) else {
+                return false;
+            };
+            self.work
                 .config
                 .profile(&approved.profile_id)
                 .is_some_and(|p| {
                     p.revision == approved.profile_revision
-                        && p.project == approved.project
-                        && self.session_matches(session, p)
+                        && self.session_project_is(session.id.as_str(), &approved.project)
+                        && self.session_matches(session, route, p)
                 })
         })
+    }
+
+    /// Whether `origin`'s route can't be checked yet, which is no change:
+    /// its session's launch record isn't read yet (a broker that just
+    /// started reads each session's on its first passes), or it runs, live,
+    /// in a workspace whose spot isn't noted yet (the records weren't open
+    /// when it was adopted, or the configured roots changed and the next
+    /// pass notes the spots again, `note_workspaces`). Its return grant
+    /// waits meanwhile, never ends for it.
+    pub(super) fn origin_unchecked(
+        &self,
+        origin: &Origin,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+    ) -> bool {
+        let sid = origin.target.session_id.as_str();
+        origin.route.is_some()
+            && (self.project_unread.contains_key(sid)
+                || SessionId::parse(sid)
+                    .and_then(|id| sessions.get(&id))
+                    .is_some_and(|s| {
+                        s.is_live()
+                            && s.workspace_id
+                                .as_ref()
+                                .is_some_and(|id| !self.work.spots.contains_key(id))
+                    }))
     }
 
     /// The provider turn `task`'s prompt became (spec section 10): stored
@@ -951,15 +988,11 @@ impl HostBridge {
             }
             return Ok(None);
         }
-        // A broker that just started reads each session's launch record
-        // (its project) on its first passes: until the sender's is read,
-        // its route can't be checked, which is no change.
-        if grant.origin.route.is_some()
-            && self
-                .project_unread
-                .contains_key(&grant.origin.target.session_id)
-        {
-            return Ok(Some(now.saturating_add(1_000)));
+        // Until the sender's route can be checked (its launch record read,
+        // its workspace's spot noted), which is no change: looked at again
+        // in a second, by its deadline at the latest.
+        if now < grant.expires_at && self.origin_unchecked(&grant.origin, sessions) {
+            return Ok(Some(now.saturating_add(1_000).min(grant.expires_at)));
         }
         let route_valid = self.work_route_allowed(&task, &Sender::Local);
         let live = self.collab_origin_live(&grant.origin, sessions)
@@ -1343,7 +1376,7 @@ impl HostBridge {
             };
             for session in sessions
                 .values()
-                .filter(|s| s.is_live() && self.session_matches(s, profile))
+                .filter(|s| s.is_live() && self.session_matches(s, route, profile))
             {
                 let labels = self
                     .work
@@ -1389,7 +1422,7 @@ impl HostBridge {
                 .ok_or_else(|| anyhow!("missing route profile"))?;
             let matched: Vec<_> = sessions
                 .values()
-                .filter(|s| s.is_live() && self.session_matches(s, profile))
+                .filter(|s| s.is_live() && self.session_matches(s, route, profile))
                 .collect();
             for session in matched
                 .iter()
@@ -1481,6 +1514,19 @@ impl HostBridge {
             &request.memory,
             &request.vault,
         )?;
+        // Where `--launch` starts its agent: only with `--launch`, and of
+        // its form; resolved when the message is accepted.
+        if let Some(workspace) = &request.workspace {
+            if !request.launch {
+                bail!("--workspace, --path and --create go with --launch");
+            }
+            if let Some(problem) = workspace.problem() {
+                bail!("{problem}");
+            }
+            if matches!(workspace, collab::SendWorkspace::Create { .. }) {
+                bail!("{}", super::workspace_bridge::CREATE_NOT_YET);
+            }
+        }
         // Other hosts (host senders, with `host.senders` on): the plan
         // checks `--launch` itself; without one, stage 1's rule.
         let remote = self.remote_plan(atem_id, &request.to, request.launch)?;
@@ -1565,27 +1611,66 @@ impl HostBridge {
                     atem_id: atem_id.into(),
                     origin: source.clone(),
                     launch: request.launch,
+                    workspace: request.workspace,
                     context: specs,
                     remote,
                 },
             )?;
         } else {
-            self.collab_accept(
+            let accepted = self.collab_accept(
                 atem_id,
                 &message,
                 &source,
-                request.launch,
+                collab_launch_bridge::LaunchAsk {
+                    launch: request.launch,
+                    workspace: request.workspace.as_ref(),
+                },
                 sessions,
                 remote.as_ref(),
-            )?;
+            );
+            match accepted {
+                // Its launch's workspace is being read off the pass: the
+                // send waits as a publication with nothing to publish,
+                // accepted on a later pass (never failed back for it).
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<LaunchWorkspaceError>(),
+                        Some(LaunchWorkspaceError::Reading)
+                    ) =>
+                {
+                    let store = self.work.store.as_ref().unwrap();
+                    collab::reserve_context(
+                        store,
+                        &self.work.config.collab,
+                        &message,
+                        &collab::Publication {
+                            atem_id: atem_id.into(),
+                            origin: source.clone(),
+                            launch: request.launch,
+                            workspace: request.workspace.clone(),
+                            context: Vec::new(),
+                            remote,
+                        },
+                    )?;
+                    collab::publication_state(
+                        store,
+                        &message.message_id,
+                        "publishing",
+                        WORKSPACE_WAIT,
+                        host_now().wall_ms.saturating_add(WORKSPACE_RETRY_MS),
+                    )?;
+                }
+                other => other?,
+            }
         }
         Ok(message.message_id)
     }
 
     /// Accepts `message`: resolves its selectors once, then writes the
     /// message, its tasks, grants and reserved launches in one transaction.
-    /// `launch` is the sender's `--launch`: only then may a route with
-    /// `launch = "on_message"` and no agent start one (spec section 5). A
+    /// `launch` is the sender's `--launch` and the workspace it names: only
+    /// then may a route with `launch = "on_message"` and no agent start one
+    /// (spec section 5), in that workspace or the route's own. A
     /// send whose session ended while its context was published still makes
     /// its tasks, with their return grants ended from the start: their
     /// replies are kept, never delivered. `remote`: its part for other
@@ -1596,7 +1681,7 @@ impl HostBridge {
         atem_id: &str,
         message: &Message,
         origin: &Origin,
-        launch: bool,
+        ask: collab_launch_bridge::LaunchAsk<'_>,
         sessions: &BTreeMap<SessionId, BrokerSession>,
         remote: Option<&RemotePart>,
     ) -> Result<()> {
@@ -1631,10 +1716,11 @@ impl HostBridge {
         }
         let from = message.from_session.as_deref().unwrap();
         let early = self.collab_origin_end(origin, sessions);
-        let plan = self.collab_resolve(atem_id, message, launch, sessions)?;
+        let plan = self.collab_resolve(atem_id, message, ask, sessions)?;
         let resolved = &plan.tasks;
         let mut work = Vec::new();
         for r in resolved {
+            let project = self.resolved_project(&plan, r)?;
             let route = self.work.config.route(&r.route_id).unwrap();
             let profile = self.work.config.profile(&route.profile_id).unwrap();
             let target = wire::Target {
@@ -1657,7 +1743,7 @@ impl HostBridge {
                 route_revision: route.revision,
                 profile_id: profile.id.clone(),
                 profile_revision: profile.revision,
-                project: profile.project.clone(),
+                project,
                 digest: hw::digest(&serde_json::to_vec(&(&message, &r.task_id))?),
                 task,
                 status: WorkStatus {
@@ -1852,7 +1938,10 @@ impl HostBridge {
                         &publication.atem_id,
                         &message,
                         &publication.origin,
-                        publication.launch,
+                        collab_launch_bridge::LaunchAsk {
+                            launch: publication.launch,
+                            workspace: publication.workspace.as_ref(),
+                        },
                         cx.sessions,
                         publication.remote.as_ref(),
                     )
@@ -1860,7 +1949,22 @@ impl HostBridge {
                 if let Err(error) = result {
                     let detail = error.to_string();
                     let store = self.work.store.as_ref().unwrap();
-                    if publication_refused(&detail) {
+                    // Its launch's workspace, by kind: refused for good,
+                    // waiting for its project to be read (soon again, no
+                    // backoff counted), or unavailable for now (the usual
+                    // backoff, its own words).
+                    let workspace = error.downcast_ref::<LaunchWorkspaceError>();
+                    if let Some(LaunchWorkspaceError::Refused(why)) = workspace {
+                        collab::publication_state(store, &id, "refused", why, 0)?;
+                    } else if let Some(LaunchWorkspaceError::Reading) = workspace {
+                        collab::publication_state(
+                            store,
+                            &id,
+                            "publishing",
+                            WORKSPACE_WAIT,
+                            now.saturating_add(WORKSPACE_RETRY_MS),
+                        )?;
+                    } else if publication_refused(&detail) {
                         collab::publication_state(store, &id, "refused", &detail, 0)?;
                     } else {
                         let delay = 1_000u64
@@ -1870,17 +1974,20 @@ impl HostBridge {
                             "UPDATE publications SET attempts=attempts+1 WHERE message_id=?1",
                             [&id],
                         )?;
-                        // The outbox's own reason, or the relay's.
+                        // The outbox's own reason, the launch's
+                        // workspace's, or the relay's.
                         let retry = if detail == SEAL_UNAVAILABLE {
-                            OUTBOX_UNAVAILABLE
+                            OUTBOX_UNAVAILABLE.to_string()
+                        } else if workspace.is_some() {
+                            format!("{detail}; the send will retry")
                         } else {
-                            "relay unreachable; publication will retry"
+                            "relay unreachable; publication will retry".to_string()
                         };
                         collab::publication_state(
                             store,
                             &id,
                             "publishing",
-                            retry,
+                            &retry,
                             now.saturating_add(delay),
                         )?;
                     }

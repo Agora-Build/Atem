@@ -231,16 +231,15 @@ impl Rig {
             None => hosting_toml(&sandbox.home, &env_file, std::slice::from_ref(&mac)),
             Some(collab) => format!(
                 r#"
-version = 1
+version = 2
 enabled = true
+{workspaces}
 {collab}
 [[profiles]]
 id = "backend"
 revision = 1
 label = "Backend"
 provider = "claude"
-cwd = {cwd:?}
-project = "local:home"
 principals = [{mac:?}]
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
 env_file = {env:?}
@@ -251,7 +250,7 @@ profile_id = "backend"
 principals = [{mac:?}, "project:{PROJECT}"{local}]
 {results}
 "#,
-                cwd = sandbox.home.to_str().unwrap(),
+                workspaces = support::workspaces_toml(&sandbox.home),
                 env = env_file.to_str().unwrap()
             ),
         };

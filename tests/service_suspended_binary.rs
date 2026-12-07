@@ -549,7 +549,7 @@ fn a_suspended_routed_host_keeps_its_state_retries_and_resumes_once_restored() {
     let cover = rig.append(SVC, ControlAction::Cover);
     rig.online();
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r);
+    let launch = svc.session(&mut r, &rig);
     let first = task(IDS, &launch, "SUSPENDED_FIRST", HOUR);
     let second = task(IDS, &launch, "SUSPENDED_SECOND", HOUR);
     for t in [&first, &second] {

@@ -9,17 +9,15 @@
 // `ad_*`); every name here starts with `hl_`.
 
 /// The rig as a receiving host with a launch route: `sp_host`, and profile
-/// `pl` (a directory no agent runs in), route `rl` launching it on message
-/// for `project:pl`, a project listing this host and B with `launch` and a
-/// task's ops.
+/// `pl`, route `rl` launching it on message for `project:pl` in its one
+/// workspace path `launched` (a directory no agent runs in), a project
+/// listing this host and B with `launch` and a task's ops.
 fn hl_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
     let mut host = sp_host(rig, root, os);
     let cwd = root.join("launched");
     std::fs::create_dir_all(&cwd).unwrap();
     let mut profile = rig.bridge.work.config.profile("p").unwrap().clone();
     profile.id = "pl".into();
-    profile.cwd = cwd;
-    profile.project = "local:launched".into();
     rig.bridge.work.config.profiles.push(profile);
     rig.bridge
         .work
@@ -31,6 +29,7 @@ fn hl_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
             profile_id: "pl".into(),
             principals: vec!["project:pl".into()],
             labels: vec![],
+            paths: vec!["launched".into()],
             launch: crate::runtime::host_work::RouteLaunch::OnMessage,
             results: false,
             auto_report: Default::default(),
@@ -195,6 +194,113 @@ fn without_every_condition_a_select_launches_nothing() {
     });
 }
 
+/// Review I5 and ruling R7: a launch on message whose route's workspace
+/// can't be told yet (its project still being read off the pass) keeps the
+/// request waiting in the inbox, nothing admitted, refused or told its
+/// sender, and admits it once the project is read. A route with no
+/// workspace for a launch (two `paths` entries, or one that is no
+/// directory under a root) refuses the recipient `forbidden`, nothing
+/// reserved.
+#[test]
+fn hl_a_launch_waits_for_its_workspace_or_is_refused_without_one() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let _host = hl_host(&mut rig, root, &os);
+        rig.bridge.work.facts.get_mut().unwrap().inline = false;
+        let message = hl_message(&rig, &["atem:host/rl"], true);
+        ad_inbox_request(&rig, &message);
+        ad_admit(&mut rig);
+        assert_eq!(ad_inbox_rows(&rig), 1, "waiting in the inbox");
+        assert!(ad_tasks(&rig, &message).is_empty());
+        assert!(ad_statuses(&rig).is_empty(), "nothing told its sender");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while ad_inbox_rows(&rig) > 0 {
+            assert!(Instant::now() < deadline, "never admitted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            rig.bridge.dir_facts_pass();
+            ad_admit(&mut rig);
+        }
+        assert_eq!(ad_tasks(&rig, &message).len(), 1);
+        let db = &rig.bridge.work.store.as_ref().unwrap().db;
+        assert_eq!(hl_launches(db).len(), 1);
+        rig.bridge.work.launches.clear();
+        rig.bridge.work.pending.clear();
+        // No workspace for a launch: refused, nothing reserved.
+        for paths in [vec!["launched", "elsewhere"], vec!["gone"]] {
+            rig.bridge
+                .work
+                .config
+                .routes
+                .iter_mut()
+                .find(|r| r.id == "rl")
+                .unwrap()
+                .paths = paths.iter().map(|p| p.to_string()).collect();
+            let message = hl_message(&rig, &["atem:host/rl"], true);
+            assert!(hl_admit(&mut rig, &message).is_empty(), "{paths:?}");
+            assert_eq!(
+                ad_receipts(&rig, &message)[0].delivery,
+                Delivery::Refused {
+                    code: "forbidden".into()
+                },
+                "{paths:?}"
+            );
+            let db = &rig.bridge.work.store.as_ref().unwrap().db;
+            assert_eq!(hl_launches(db).len(), 1, "{paths:?}");
+        }
+    });
+}
+
+/// Review carry 3: a launch route's workspace that can't be read now (its
+/// one `paths` entry under a directory this user can't search) is no
+/// facts read under way: the admission fails this try, counted toward
+/// settling it `busy`, the request kept in the inbox; readable again, it
+/// is admitted and the count goes.
+#[test]
+fn hl_a_launch_whose_workspace_cannot_be_read_now_counts_as_a_failure() {
+    local_test(async |root| {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let _host = hl_host(&mut rig, root, &os);
+        std::fs::create_dir_all(root.join("locked/sub")).unwrap();
+        rig.bridge
+            .work
+            .config
+            .routes
+            .iter_mut()
+            .find(|r| r.id == "rl")
+            .unwrap()
+            .paths = vec!["locked/sub".into()];
+        let message = hl_message(&rig, &["atem:host/rl"], true);
+        ad_inbox_request(&rig, &message);
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        ad_admit(&mut rig);
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert_eq!(ad_inbox_rows(&rig), 1, "tried again");
+        assert!(ad_tasks(&rig, &message).is_empty());
+        assert_eq!(
+            rig.bridge
+                .work
+                .admit_failures
+                .values()
+                .map(|(tries, _)| *tries)
+                .collect::<Vec<_>>(),
+            [1],
+            "counted"
+        );
+        ad_admit(&mut rig);
+        assert_eq!(ad_inbox_rows(&rig), 0);
+        assert_eq!(ad_tasks(&rig, &message).len(), 1);
+        assert!(rig.bridge.work.admit_failures.is_empty());
+    });
+}
+
 /// The tasks wait for their launch: one that failed (refused at its
 /// spawn, or of unknown outcome after a restart) fails them, never runs
 /// them, and never makes them `outcome_unknown`.
@@ -207,7 +313,7 @@ fn a_task_whose_launch_failed_fails() {
         for (state, detail) in [
             (
                 LaunchState::Failed,
-                "approved route launch failed; check its cwd and environment",
+                "approved route launch failed; check its workspace and environment",
             ),
             (
                 LaunchState::OutcomeUnknown,
@@ -445,10 +551,16 @@ fn hl_configure(rig: &LocalRig, root: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let p = rig.bridge.work.config.profile("pl").unwrap();
     let mut text = format!(
-        "version = 1\nenabled = true\n[[profiles]]\nid = {:?}\nrevision = {}\nlabel = {:?}\n\
-         provider = {:?}\ncwd = {:?}\nproject = {:?}\nargs = {:?}\nprincipals = {:?}\n\
-         env_names = {:?}\n",
-        p.id, p.revision, p.label, p.provider, p.cwd, p.project, p.args, p.principals, p.env_names
+        "{}[[profiles]]\nid = {:?}\nrevision = {}\nlabel = {:?}\nprovider = {:?}\n\
+         args = {:?}\nprincipals = {:?}\nenv_names = {:?}\n",
+        rig_toml_head(root),
+        p.id,
+        p.revision,
+        p.label,
+        p.provider,
+        p.args,
+        p.principals,
+        p.env_names
     );
     if let Some(env) = &p.env_file {
         text += &format!("env_file = {env:?}\n");

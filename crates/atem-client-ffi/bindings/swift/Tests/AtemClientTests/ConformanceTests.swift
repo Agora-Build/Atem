@@ -1,8 +1,9 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
 // framing-size-v1.json) and the host-work request, result_id, answers, reply
-// result and routes result vectors (fixtures/host-work/requests-v1.json) run
-// through the Swift binding, the same checks as the Kotlin
+// result, routes result and workspace result vectors
+// (fixtures/host-work/requests-v1.json) run through the Swift binding, the
+// same checks as the Kotlin
 // (bindings/kotlin/Conformance.kt) and WASM (bindings/js/conformance.mjs)
 // runs. ATEM_FIXTURES names the fixtures directory.
 import CryptoKit
@@ -3141,12 +3142,17 @@ final class ConformanceTests: XCTestCase {
                 let text = c["raw"] != nil ? s(c["raw"]) : js(o(c["message"]))
                 try eq(hostWorkRequestValid(messageJson: text), c["valid"] as! Bool, s(c["name"]))
             }
-            for name in ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session"] {
+            for name in ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session", "list_workspace_routes", "list_workspace_routes_of_a_session", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete"] {
                 try eq(cases.contains { s($0["name"]) == name && ($0["valid"] as! Bool) }, true, name)
+            }
+            // A launch without its workspace isn't sealed any more
+            // (host.workspaces).
+            for name in ["approved_profile_launch_without_workspace", "launch_without_workspace_is_refused"] {
+                try eq(cases.contains { s($0["name"]) == name && !($0["valid"] as! Bool) }, true, name)
             }
             try eq(hostWorkRequestValid(messageJson: "not json"), false)
             let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 23)
+            try eq(answers.count, 65)
             for c in answers {
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
             }
@@ -3276,7 +3282,7 @@ final class ConformanceTests: XCTestCase {
             try eq(hostWorkRequestValid(messageJson: js(one)), true, "list_routes_of_a_session")
             let asked = o(one["data"])
             let routes = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "routes" }
-            try eq(routes.count, 35)
+            try eq(routes.count, 36)
             var listed = 0
             for c in routes {
                 let valid = c["valid"] as! Bool
@@ -3294,9 +3300,104 @@ final class ConformanceTests: XCTestCase {
             try eq(listed > 0, true, "a result listing the session")
         }
 
+        // Every workspaces, browse and workspace_deleted result of the
+        // vectors (results; host.workspaces) through hostWorkResultAnswers,
+        // as the answer to its request (workspace_list,
+        // workspace_browse_subdirectory and workspace_delete, whose id, host,
+        // directory and workspace every result of that kind names): it
+        // answers exactly when it is valid.
+        check("host work: workspace results read as the core reads them (host.workspaces)") {
+            for (kind, name, count) in [
+                ("workspaces", "workspace_list", 73),
+                ("browse", "workspace_browse_subdirectory", 44),
+                ("workspace_deleted", "workspace_delete", 6),
+            ] {
+                guard let c = a(requests["cases"]).map(o).first(where: { s($0["name"]) == name }) else {
+                    throw Failure(description: "\(name) missing")
+                }
+                let request = js(o(c["message"]))
+                try eq(hostWorkRequestValid(messageJson: request), true, name)
+                let results = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == kind }
+                try eq(results.count, count, kind)
+                try eq(results.contains { $0["valid"] as! Bool }, true, "\(kind): a valid result")
+                for r in results {
+                    try eq(hostWorkResultAnswers(requestJson: request, resultJson: js(o(r["result"]))), r["valid"] as! Bool, s(r["name"]))
+                }
+            }
+        }
+
+        // host_routes' workspace form (include_workspace: true; Astation's
+        // choice, #120 comment 7476817767): every workspace_routes result
+        // through hostWorkResultAnswers as the answer to
+        // list_workspace_routes (whose id and host every result names)
+        // answers exactly when it is valid, and one naming a session only
+        // when every route lists it; no valid result of either form answers
+        // the other form's request; hostWorkWorkspaceRoutesAllowed holds
+        // only with both host.routes and host.workspaces listed.
+        check("host work: workspace routes results read as the core reads them (include_workspace)") {
+            func named(_ name: String) throws -> [String: Any] {
+                guard let c = a(requests["cases"]).map(o).first(where: { s($0["name"]) == name }) else {
+                    throw Failure(description: "\(name) missing")
+                }
+                return o(c["message"])
+            }
+            let opted = try named("list_workspace_routes")
+            let plain = try named("list_routes")
+            let one = try named("list_workspace_routes_of_a_session")
+            try eq(hostWorkRequestValid(messageJson: js(opted)), true, "list_workspace_routes")
+            try eq(hostWorkRequestValid(messageJson: js(one)), true, "list_workspace_routes_of_a_session")
+            let off = try named("host_routes_include_workspace_false")
+            try eq(hostWorkRequestValid(messageJson: js(off)), false, "include_workspace false")
+            let asked = o(one["data"])
+            let routes = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "workspace_routes" }
+            try eq(routes.count, 46)
+            var listed = 0
+            for c in routes {
+                let valid = c["valid"] as! Bool
+                let result = o(c["result"])
+                try eq(hostWorkResultAnswers(requestJson: js(opted), resultJson: js(result)), valid, s(c["name"]))
+                try eq(hostWorkResultAnswers(requestJson: js(plain), resultJson: js(result)), false, "\(s(c["name"])): the ordinary request")
+                if !valid { continue }
+                let listsIt = a(o(result["result"])["routes"]).map(o).allSatisfy { route in
+                    a(route["sessions"]).map(o).contains {
+                        s($0["session_id"]) == s(asked["session_id"]) && s($0["process_gen"]) == s(asked["process_gen"])
+                    }
+                }
+                if listsIt { listed += 1 }
+                try eq(hostWorkResultAnswers(requestJson: js(one), resultJson: js(result)), listsIt, "\(s(c["name"])): asked for one session")
+            }
+            try eq(listed > 0, true, "a result listing the session")
+            // One session runs in one workspace: in two workspaces across
+            // routes, the whole list is refused, for every request; in one,
+            // it answers both.
+            func resultText(_ name: String) throws -> String {
+                guard let c = routes.first(where: { s($0["name"]) == name }) else {
+                    throw Failure(description: "\(name) missing")
+                }
+                return js(o(c["result"]))
+            }
+            for name in ["workspace_routes_one_session_in_two_workspaces", "workspace_routes_named_session_in_two_workspaces"] {
+                let split = try resultText(name)
+                for request in [opted, one] {
+                    try eq(hostWorkResultAnswers(requestJson: js(request), resultJson: split), false, name)
+                }
+            }
+            let same = try resultText("workspace_routes_one_session_in_two_routes_one_workspace")
+            for request in [opted, one] {
+                try eq(hostWorkResultAnswers(requestJson: js(request), resultJson: same), true, "one workspace")
+            }
+            for c in a(requests["results"]).map(o) where s(o(o(c["result"])["result"])["kind"]) == "routes" && (c["valid"] as! Bool) {
+                try eq(hostWorkResultAnswers(requestJson: js(opted), resultJson: js(o(c["result"]))), false, "\(s(c["name"])): the workspace request")
+            }
+            try eq(hostWorkWorkspaceRoutesAllowed(features: ["host.routes", "host.workspaces"]), true, "both features")
+            try eq(hostWorkWorkspaceRoutesAllowed(features: ["host.routes"]), false, "host.routes alone")
+            try eq(hostWorkWorkspaceRoutesAllowed(features: ["host.workspaces"]), false, "host.workspaces alone")
+            try eq(hostWorkWorkspaceRoutesAllowed(features: []), false, "none")
+        }
+
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 161)
+        XCTAssertEqual(passed, 163)
     }
 }

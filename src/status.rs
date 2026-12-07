@@ -120,6 +120,11 @@ pub struct StatusReport {
     /// runtime reports `host.senders` on (the opt-in, or the debug hook)
     /// and the file exists.
     pub host_key: Option<Line>,
+    /// `Agent hosting:` only while `runtime.toml` exists and doesn't load:
+    /// why, as the runtime says it when it turns hosting off
+    /// (designs/agent-workspaces.md §8: a version 1 file, a profile's
+    /// `cwd`, …).
+    pub hosting: Option<Line>,
     /// Printed after the block (e.g. the reset steps for broken key files).
     pub notes: Vec<String>,
 }
@@ -471,8 +476,22 @@ pub fn gather_full(
         delegated,
         host_senders,
         host_key: host_key_line(src, senders),
+        hosting: hosting_line(src),
         notes,
     }
+}
+
+/// `Agent hosting:`: why `runtime.toml` doesn't load, when it exists and
+/// doesn't, in the runtime's own words (`host_work::refused_text`). Read
+/// only.
+fn hosting_line(src: &Sources) -> Option<Line> {
+    let dir = src.paths.config.parent()?;
+    dir.join(crate::runtime::host_work::CONFIG_FILE)
+        .symlink_metadata()
+        .ok()?;
+    crate::runtime::host_work::Config::load(dir)
+        .err()
+        .map(|error| Line::new(crate::runtime::host_work::refused_text(&error)))
 }
 
 /// `Host key:` (host-work-v1 §11.5): only while the running runtime reports
@@ -772,6 +791,9 @@ pub fn render(report: &StatusReport) -> String {
     if let Some(line) = &report.host_key {
         out.push_str(&format!("{:<16}{}\n", "Host key:", line.value));
     }
+    if let Some(line) = &report.hosting {
+        out.push_str(&format!("{:<16}{}\n", "Agent hosting:", line.value));
+    }
     for note in &report.notes {
         out.push_str(note);
         out.push('\n');
@@ -996,6 +1018,7 @@ pub(crate) mod tests {
             delegated: None,
             host_senders: None,
             host_key: None,
+            hosting: None,
             notes: Vec::new(),
         };
         assert!(render(&report).contains("\nDevice list:    held ("));
@@ -1150,6 +1173,7 @@ pub(crate) mod tests {
             delegated: None,
             host_senders: None,
             host_key: None,
+            hosting: None,
             notes: Vec::new(),
         };
         assert_eq!(
@@ -2463,5 +2487,44 @@ pub(crate) mod tests {
                 .value,
             "unlocked (started by another atem build; run atem cred lock, then atem cred unlock)"
         );
+    }
+
+    /// Review M7: `Agent hosting:` says why `runtime.toml` doesn't load, in
+    /// the runtime's own words; nothing without the file or once it loads.
+    #[test]
+    fn the_hosting_line_says_why_runtime_toml_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(report(dir.path()).hosting, None, "no file");
+        let file = dir.path().join(crate::runtime::host_work::CONFIG_FILE);
+        std::fs::write(&file, "version = 1\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let line = report(dir.path()).hosting.unwrap();
+        let Err(error) = crate::runtime::host_work::Config::load(dir.path()) else {
+            panic!("version 1 loads");
+        };
+        assert_eq!(line.value, crate::runtime::host_work::refused_text(&error));
+        assert!(
+            line.value
+                .starts_with("runtime.toml version 1 isn't supported"),
+            "{}",
+            line.value
+        );
+        assert!(
+            line.value
+                .ends_with("agent hosting is off until it is fixed (`atem runtime check`)")
+        );
+        let mut rendered = gather_with(&Sources::in_dir(dir.path()), None);
+        rendered.notes.clear();
+        assert!(render(&rendered).contains("\nAgent hosting:  runtime.toml version 1 "));
+        std::fs::write(
+            &file,
+            format!(
+                "version = {}\n[workspaces]\nroots = [\"~\"]\n",
+                crate::runtime::host_work::CONFIG_VERSION
+            ),
+        )
+        .unwrap();
+        assert_eq!(report(dir.path()).hosting, None, "it loads");
     }
 }

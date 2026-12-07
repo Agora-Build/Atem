@@ -19,7 +19,9 @@
 //! - [`host_policy`]: §R9.8a's relay-only policy (`host_policy_set`,
 //!   `host_policy_get`, `host_policy_result`) and the client's tracker;
 //! - [`framing`]: the prompt framing sender text can't imitate (delegated
-//!   host-work design III.2): per-prompt tags, counted blocks, escaping.
+//!   host-work design III.2): per-prompt tags, counted blocks, escaping;
+//! - [`workspace`]: agent workspaces' wire types and validators
+//!   (designs/agent-workspaces.md §4, `host.workspaces`).
 use rand_core::{OsRng, RngCore};
 
 pub mod alerts;
@@ -37,6 +39,7 @@ pub mod r9;
 pub mod revision;
 pub mod terminal;
 pub mod wire;
+pub mod workspace;
 
 /// A fresh UUID v4 (lowercase, hyphenated): request and message ids.
 pub fn new_id() -> String {

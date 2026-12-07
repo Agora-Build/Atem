@@ -745,6 +745,9 @@ impl Attached {
                         | "host_routes"
                         | "host_launch"
                         | "host_launch_query"
+                        | "workspace_list"
+                        | "workspace_browse"
+                        | "workspace_delete"
                         | "work_enqueue"
                         | "work_query"
                         | "reply_query"
@@ -768,8 +771,9 @@ impl Attached {
             {
                 return Err(ConnectError::Request("stale host target"));
             }
-            let feature = request.feature();
-            if !w.features.iter().any(|f| f == feature) {
+            // Its feature listed; the workspace form of `host_routes` also
+            // needs `host.workspaces` (`workspace_routes_allowed`).
+            if !request.available_in(&w.features) {
                 return Err(ConnectError::Request("host feature not available"));
             }
             if self.id_pending(request.id()) {

@@ -66,6 +66,9 @@ async fn start_with(
         cols: 80,
         socket: dir.path().join("sock").join(format!("{sid}.sock")),
         project_key: None,
+        workspace_id: None,
+        dir_id: None,
+        no_repo_config: false,
     };
     let listener = worker::listen(&spec.socket).unwrap();
     let extra = extra_env(dir.path());
@@ -435,6 +438,7 @@ fn gone_record(state: &Path) -> WorkerRecord {
         agent_start_time: None,
         exited: None,
         project_key: None,
+        workspace_id: None,
     }
 }
 
@@ -515,6 +519,9 @@ fn records_and_specs_are_private_files() {
         cols: 80,
         socket: "/tmp/x.sock".into(),
         project_key: None,
+        workspace_id: None,
+        dir_id: None,
+        no_repo_config: false,
     };
     worker::write_spec(&state, &spec).unwrap();
     let text = std::fs::read_to_string(worker::spec_path(&state, &spec.session_id)).unwrap();
@@ -582,6 +589,9 @@ async fn a_silent_connection_does_not_use_up_the_first_connect_window() {
         cols: 80,
         socket: dir.path().join("sock").join(format!("{sid}.sock")),
         project_key: None,
+        workspace_id: None,
+        dir_id: None,
+        no_repo_config: false,
     };
     let listener = worker::listen(&spec.socket).unwrap();
     let options = WorkerOptions {

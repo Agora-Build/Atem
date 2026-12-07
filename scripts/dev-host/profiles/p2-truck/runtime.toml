@@ -5,8 +5,14 @@
 # never replaces it once there. Check it with `env.sh runtime check` once the host is paired
 # and verified: the check refuses an unpaired profile, and env.sh sets the hook for it.
 # Rules: designs/agent-hosting.md §2, and §14 "Host senders on a dev host".
-version = 1
+version = 2
 enabled = true
+
+# Every agent works in a workspace under these roots (designs/agent-workspaces.md section 2):
+# here $ROOT/work, which `env.sh setup` makes; this profile's sessions run in its
+# $ROOT/work/p2-truck (`env.sh agent launch claude` launches there).
+[workspaces]
+roots = ["@ROOT@/work"]
 
 # This host's agents may send: `atem message send`, run from inside an agent session (to
 # other hosts only behind the hook). Off by default.
@@ -14,7 +20,8 @@ enabled = true
 send = true
 
 # The scripted fake agent: a Claude Code stand-in ($ROOT/bin/fake-agent.py) with Claude-like
-# hooks and transcript and no model calls. Its turns are driven through files in
+# hooks and transcript and no model calls. A profile names no directory: a launch names its
+# workspace. Its turns are driven through files in
 # $ROOT/fake/p2-truck (README.md, "Driving the fake agent").
 #
 # No `principals`: launching with this profile is open to the paired Astation only
@@ -25,8 +32,6 @@ id = "p2-truck"
 revision = 1
 label = "Part II sender (scripted fake agent)"
 provider = "claude"
-cwd = "@ROOT@/work/p2-truck"
-project = "local:p2-truck"
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
 env_file = "@ROOT@/p2-truck.env"
 
@@ -52,5 +57,7 @@ env_file = "@ROOT@/p2-truck.env"
 id = "p2-truck"
 revision = 1
 profile_id = "p2-truck"
+# This profile's sessions in the workspace $ROOT/work/p2-truck only.
+paths = ["p2-truck"]
 principals = ["local", "project:atem-p2-dev"]
 results = true

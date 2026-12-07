@@ -68,6 +68,7 @@ fn host_senders_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> HostSend
                 profile_id: "p".into(),
                 principals: vec![principal.into()],
                 labels: vec![],
+                paths: vec![],
                 launch: Default::default(),
                 results: false,
                 auto_report: Default::default(),
