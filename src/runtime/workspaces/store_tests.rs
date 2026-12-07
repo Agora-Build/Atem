@@ -194,7 +194,8 @@ fn every_clone_on_the_way_down_is_found() {
 /// Atem's on the way down is of a repo that allows it.
 #[test]
 fn a_repos_agent_configuration_loads_only_where_every_clone_allows_it() {
-    use crate::runtime::host_work::{Config, RepoConfig, repo_config_off};
+    use crate::runtime::host_work::{Config, RepoConfig};
+    use crate::runtime::workspace_launch::repo_config_off;
     let fx = Fx::new();
     let root = fx.root("r");
     let repos = fx.base.join("state/repos");

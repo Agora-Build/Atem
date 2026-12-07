@@ -209,7 +209,7 @@ pub struct SpawnWorkspace {
 }
 
 impl SpawnWorkspace {
-    pub fn of(workspace: &super::host_work::ResolvedWorkspace) -> Self {
+    pub fn of(workspace: &super::workspace_launch::ResolvedWorkspace) -> Self {
         Self {
             id: workspace.id.clone(),
             project: workspace.project.clone(),

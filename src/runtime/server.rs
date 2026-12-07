@@ -1219,21 +1219,24 @@ impl Server {
                 self.launching += 1;
                 let launcher = self.options.launcher.clone();
                 let (tx, wake) = (self.launches.clone(), self.wake.clone());
-                // The client's directory, and the workspace it is under a
-                // root (designs/agent-workspaces.md §5), if any: only then
-                // may a route reach the session.
-                let config_dir = self.bridge.as_ref().map(|b| b.config_dir().to_path_buf());
+                // The client's directory, the workspace it is under a root
+                // (designs/agent-workspaces.md §5), if any (only then may a
+                // route reach the session), and, recorded or not, whether
+                // an Atem clone's own agent configuration stays out there.
                 tokio::spawn(async move {
-                    if let Some(config_dir) = config_dir {
-                        let (state, cwd) = (launcher.state().to_path_buf(), request.cwd.clone());
-                        if let Ok(Some(workspace)) = tokio::task::spawn_blocking(move || {
-                            super::host_work::local_workspace(&config_dir, &state, &cwd)
-                        })
-                        .await
-                        {
-                            request.workspace = Some(super::adopt::SpawnWorkspace::of(&workspace));
-                            request.no_repo_config = workspace.no_repo_config;
-                        }
+                    let state = launcher.state().to_path_buf();
+                    let config_dir = state.parent().unwrap_or(&state).to_path_buf();
+                    let cwd = request.cwd.clone();
+                    if let Ok(local) = tokio::task::spawn_blocking(move || {
+                        super::workspace_launch::local_launch(&config_dir, &state, &cwd)
+                    })
+                    .await
+                    {
+                        request.workspace = local
+                            .workspace
+                            .as_ref()
+                            .map(super::adopt::SpawnWorkspace::of);
+                        request.no_repo_config = local.no_repo_config;
                     }
                     let result = launcher.spawn(request.clone(), env).await;
                     let _ = tx.send(LaunchDone {
@@ -2077,14 +2080,19 @@ impl Server {
             let (tx, wake) = (self.launches.clone(), self.wake.clone());
             tokio::spawn(async move {
                 let (result, no_start) = match tokio::task::spawn_blocking(move || {
+                    // Its directory gone or replaced meanwhile: nothing
+                    // starts, the launch fails.
                     launch
-                        .profile
-                        .launch_in(
-                            &launch.workspace.dir,
-                            launch.session_id,
-                            launch.process_gen,
-                            launch.workspace.no_repo_config,
-                        )
+                        .workspace
+                        .present()
+                        .and_then(|()| {
+                            launch.profile.launch_in(
+                                &launch.workspace.dir,
+                                launch.session_id,
+                                launch.process_gen,
+                                launch.workspace.no_repo_config,
+                            )
+                        })
                         .map(|(mut checked, env)| {
                             checked.workspace = Some(workspace);
                             (checked, env)

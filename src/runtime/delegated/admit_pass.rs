@@ -29,6 +29,7 @@
 //!   owed for a host sender's task whose state changed ([`admit`]'s
 //!   trigger). A sender with no current key, or no longer a current host,
 //!   gets none: the record keeps the state for the owner.
+use super::workspace_bridge::HostLaunchWorkspace;
 use super::*;
 use crate::runtime::delegated::admit::{self, InboxRow};
 use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
@@ -65,6 +66,28 @@ const STATUSES_PER_PASS: usize = 64;
 
 static UNADMITTED: AtomicU64 = AtomicU64::new(0);
 static UNSEALED: AtomicU64 = AtomicU64::new(0);
+
+/// A route as a host sender's request names it: its id and revision.
+#[derive(Clone, Copy)]
+struct RouteAt<'a> {
+    id: &'a str,
+    revision: u64,
+}
+
+/// A request that can't be decided yet for what can clear (a launch on
+/// message's workspace still being read, its records or roots unavailable
+/// for now): nothing written, it waits in the inbox and is decided on a
+/// later pass, never counted as a failure.
+#[derive(Debug)]
+struct AdmissionWaits;
+
+impl std::fmt::Display for AdmissionWaits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("waiting for a launch's workspace")
+    }
+}
+
+impl std::error::Error for AdmissionWaits {}
 /// Launches on message refused for want of a workspace (their lines).
 static NO_LAUNCH_WORKSPACE: AtomicU64 = AtomicU64::new(0);
 
@@ -433,6 +456,8 @@ impl HostBridge {
     /// [`launch_check`]: crate::runtime::delegated::start::launch_check
     fn start_host_launch(&mut self, launch: HostLaunch) {
         let HostLaunch { record, start, .. } = launch;
+        // Its workspace's record as the admission's lookup left it.
+        self.refresh_spot(&start.workspace.id);
         // Its profile was approved in the pass that reserved it; one gone
         // since fails it, nothing started (its tasks fail with it).
         let Some(profile) = self.work.config.profile(&record.profile_id).cloned() else {
@@ -605,7 +630,14 @@ impl HostBridge {
         let mut launches = Vec::new();
         let decided = match &row.plain {
             Some(EnvelopePlain::Request { message }) => {
-                self.admit_request(&tx, store, signing, row, message, sessions, &mut launches)?;
+                match self.admit_request(&tx, store, signing, row, message, sessions, &mut launches)
+                {
+                    // Waiting (review I5): nothing written, decided later.
+                    Err(error) if error.downcast_ref::<AdmissionWaits>().is_some() => {
+                        return Ok((false, Vec::new(), Vec::new()));
+                    }
+                    other => other?,
+                }
                 true
             }
             Some(EnvelopePlain::Cancel { task_id }) => {
@@ -1068,7 +1100,10 @@ impl HostBridge {
                         message,
                         digest,
                         sender,
-                        (route_id, *route_revision),
+                        RouteAt {
+                            id: route_id,
+                            revision: *route_revision,
+                        },
                         task,
                         project.to_string(),
                     )
@@ -1166,7 +1201,10 @@ impl HostBridge {
                         message,
                         digest,
                         sender,
-                        (&t.route_id, t.route_revision),
+                        RouteAt {
+                            id: &t.route_id,
+                            revision: t.route_revision,
+                        },
                         task,
                         project,
                     ) {
@@ -1218,8 +1256,11 @@ impl HostBridge {
     /// candidate, in the route's workspace (its one `paths` entry,
     /// `host_route_workspace`, until a `select` names one). `waiting`: each
     /// such session, by id, with its launch and its workspace's project.
-    /// False when a route it would launch on has no workspace for a launch:
-    /// the recipient is refused (`forbidden`).
+    /// False when a route it would launch on has no workspace for a launch
+    /// it ever could (no one `paths` entry, one under no root, one the
+    /// route doesn't reach): the recipient is refused (`forbidden`). An
+    /// error ([`AdmissionWaits`]) when it can't be told yet: the request
+    /// waits in the inbox.
     #[allow(clippy::too_many_arguments)]
     fn host_launches(
         &self,
@@ -1287,15 +1328,19 @@ impl HostBridge {
                 continue;
             };
             // Where it runs: the route's own workspace, until a `select`
-            // names one (designs/agent-workspaces.md §6).
-            let Some(workspace) = self.host_route_workspace(route) else {
-                super::delegated_mail_pass::log_limited(&NO_LAUNCH_WORKSPACE, || {
-                    format!(
-                        "atem runtime: host sender {sender}'s launch on route `{}` refused: route has no workspace for a launch (give it one `paths` entry)",
-                        route.id
-                    )
-                });
-                return Ok(false);
+            // names one (designs/agent-workspaces.md §6). What can clear
+            // keeps the request waiting in the inbox (review I5).
+            let workspace = match self.host_route_workspace(route) {
+                HostLaunchWorkspace::Ready(workspace) => workspace,
+                HostLaunchWorkspace::Wait => return Err(AdmissionWaits.into()),
+                HostLaunchWorkspace::Refused(why) => {
+                    super::delegated_mail_pass::log_limited(&NO_LAUNCH_WORKSPACE, || {
+                        format!(
+                            "atem runtime: host sender {sender}'s launch on message refused: {why}"
+                        )
+                    });
+                    return Ok(false);
+                }
             };
             let record = LaunchRecord {
                 principal: host_principal(sender),
@@ -1382,10 +1427,14 @@ impl HostBridge {
         message: &Message,
         digest: &str,
         sender: &str,
-        (route_id, revision): (&str, u64),
+        route: RouteAt<'_>,
         task: hw::WorkTask,
         project: String,
     ) -> Option<WorkRecord> {
+        let RouteAt {
+            id: route_id,
+            revision,
+        } = route;
         let route = self
             .work
             .config

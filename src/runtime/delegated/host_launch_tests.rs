@@ -194,6 +194,63 @@ fn without_every_condition_a_select_launches_nothing() {
     });
 }
 
+/// Review I5 and ruling R7: a launch on message whose route's workspace
+/// can't be told yet (its project still being read off the pass) keeps the
+/// request waiting in the inbox, nothing admitted, refused or told its
+/// sender, and admits it once the project is read. A route with no
+/// workspace for a launch (two `paths` entries, or one that is no
+/// directory under a root) refuses the recipient `forbidden`, nothing
+/// reserved.
+#[test]
+fn hl_a_launch_waits_for_its_workspace_or_is_refused_without_one() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let _host = hl_host(&mut rig, root, &os);
+        rig.bridge.work.facts.get_mut().unwrap().inline = false;
+        let message = hl_message(&rig, &["atem:host/rl"], true);
+        ad_inbox_request(&rig, &message);
+        ad_admit(&mut rig);
+        assert_eq!(ad_inbox_rows(&rig), 1, "waiting in the inbox");
+        assert!(ad_tasks(&rig, &message).is_empty());
+        assert!(ad_statuses(&rig).is_empty(), "nothing told its sender");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while ad_inbox_rows(&rig) > 0 {
+            assert!(Instant::now() < deadline, "never admitted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            rig.bridge.dir_facts_pass();
+            ad_admit(&mut rig);
+        }
+        assert_eq!(ad_tasks(&rig, &message).len(), 1);
+        let db = &rig.bridge.work.store.as_ref().unwrap().db;
+        assert_eq!(hl_launches(db).len(), 1);
+        rig.bridge.work.launches.clear();
+        rig.bridge.work.pending.clear();
+        // No workspace for a launch: refused, nothing reserved.
+        for paths in [vec!["launched", "elsewhere"], vec!["gone"]] {
+            rig.bridge
+                .work
+                .config
+                .routes
+                .iter_mut()
+                .find(|r| r.id == "rl")
+                .unwrap()
+                .paths = paths.iter().map(|p| p.to_string()).collect();
+            let message = hl_message(&rig, &["atem:host/rl"], true);
+            assert!(hl_admit(&mut rig, &message).is_empty(), "{paths:?}");
+            assert_eq!(
+                ad_receipts(&rig, &message)[0].delivery,
+                Delivery::Refused {
+                    code: "forbidden".into()
+                },
+                "{paths:?}"
+            );
+            let db = &rig.bridge.work.store.as_ref().unwrap().db;
+            assert_eq!(hl_launches(db).len(), 1, "{paths:?}");
+        }
+    });
+}
+
 /// The tasks wait for their launch: one that failed (refused at its
 /// spawn, or of unknown outcome after a restart) fails them, never runs
 /// them, and never makes them `outcome_unknown`.

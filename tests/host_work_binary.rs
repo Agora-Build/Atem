@@ -13,7 +13,7 @@ use support::astation::{ASTATION, FakeAstation, write_encryption_mode, write_ver
 use support::host_clock::{Delegated, HostClock};
 use support::r9::{Out, Router, client_ms, write_pin};
 use support::r9log::{self, MAC, TestLog, auth, secret};
-use support::{Sandbox, home_workspace, within};
+use support::{Sandbox, home_workspace, launch_answer, within};
 
 /// The longest a "wait until" helper waits. A passing run never gets near it;
 /// a slow runner (the Intel macOS CI one takes ~340 s for ~45 s of tests) needs
@@ -421,9 +421,10 @@ impl Dev {
     /// Its `host_launch` of profile `backend` in `home` (the rig's
     /// sandbox home, the profile's `cwd`).
     fn launch(&mut self, r: &mut Router, rid: &str, home: &Path) -> Value {
-        self.request(r, json!({"op":"host_launch","host":host(),"request_id":rid,
+        let request = json!({"op":"host_launch","host":host(),"request_id":rid,
             "profile_id":"backend","profile_revision":1,"expires_at":r9log::host_now().wall_ms+60_000,
-            "workspace":home_workspace(home)}))
+            "workspace":home_workspace(home)});
+        launch_answer(|| self.request(r, request.clone()))
     }
     fn launched(&mut self, r: &mut Router, rid: &str) -> Value {
         let deadline = Instant::now() + WAIT;
@@ -2584,7 +2585,7 @@ fn remote_launch_deduplicates_and_adopts_original_worker_after_restart() {
         let expiry = r9log::host_now().wall_ms + 60_000;
         let launch = json!({"op":"host_launch","host":host(),"request_id":rid,"profile_id":"backend","profile_revision":1,"expires_at":expiry,
             "workspace":home_workspace(&rig.sandbox.home)});
-        dev.request(&mut r, launch.clone());
+        launch_answer(|| dev.request(&mut r, launch.clone()));
         let result = dev.launched(&mut r, &rid);
         assert_eq!(
             dev.request(&mut r, launch.clone())["result"]["launch"],

@@ -28,7 +28,7 @@ use support::host_clock::HostClock;
 use support::r9::{Router, write_pin};
 use support::r9log::{self, MAC, TestLog, auth, secret};
 use support::station::{FakeStation, Pump};
-use support::{Sandbox, home_workspace, within};
+use support::{Sandbox, home_workspace, launch_answer, within};
 
 const HOST: &str = "host-delegated";
 const ACCOUNT: &str = "acct-delegated";
@@ -2434,13 +2434,11 @@ fn control(rig: &Rig, action: ControlAction) {
 /// reply says `starting`).
 fn launch_backend(dev: &mut Dev, r: &mut Router, rig: &Rig) -> (String, String) {
     let rid = uuid();
-    let reply = dev.request(
-        r,
-        json!({"op":"host_launch","host":host(),"request_id":rid,
-            "profile_id":"backend","profile_revision":1,
-            "expires_at":r9log::host_now().wall_ms + 10 * MIN,
-            "workspace":home_workspace(&rig.sandbox.home)}),
-    );
+    let request = json!({"op":"host_launch","host":host(),"request_id":rid,
+        "profile_id":"backend","profile_revision":1,
+        "expires_at":r9log::host_now().wall_ms + 10 * MIN,
+        "workspace":home_workspace(&rig.sandbox.home)});
+    let reply = launch_answer(|| dev.request(r, request.clone()));
     let launch = &reply["result"]["launch"];
     assert_eq!(launch["state"], "starting", "{reply}");
     (rid, launch["session_id"].as_str().unwrap().to_string())

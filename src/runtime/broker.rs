@@ -212,6 +212,13 @@ pub struct BrokerSession {
     pending_gap: Option<(Option<String>, Option<String>)>,
 }
 
+/// Where a session runs: its directory, and the workspace that is (none
+/// for a local launch outside every root).
+struct Place {
+    cwd: PathBuf,
+    workspace_id: Option<String>,
+}
+
 /// What one pass over a worker's messages changed.
 #[derive(Debug, Default)]
 pub struct Pumped {
@@ -232,10 +239,11 @@ impl BrokerSession {
         id: SessionId,
         process_gen: String,
         provider: String,
-        (cwd, workspace_id): (PathBuf, Option<String>),
+        place: Place,
         created_at_ms: u64,
         (rows, cols): (u16, u16),
     ) -> Self {
+        let Place { cwd, workspace_id } = place;
         let chat = ChatSession::new(process_gen.clone(), now_ms());
         Self {
             self_tags: Default::default(),
@@ -289,10 +297,10 @@ impl BrokerSession {
             request.session_id.clone(),
             request.process_gen.clone(),
             request.provider.as_str().to_string(),
-            (
-                request.cwd.clone(),
-                request.workspace.as_ref().map(|w| w.id.clone()),
-            ),
+            Place {
+                cwd: request.cwd.clone(),
+                workspace_id: request.workspace.as_ref().map(|w| w.id.clone()),
+            },
             created_at_ms,
             (request.rows.clamp(2, 200), request.cols.clamp(2, 400)),
         );
@@ -314,7 +322,10 @@ impl BrokerSession {
                 sid.clone(),
                 record.process_gen.clone(),
                 record.provider.clone(),
-                (record.cwd.clone(), record.workspace_id.clone()),
+                Place {
+                    cwd: record.cwd.clone(),
+                    workspace_id: record.workspace_id.clone(),
+                },
                 record.created_at_ms,
                 UNKNOWN_SIZE,
             )
@@ -351,7 +362,10 @@ impl BrokerSession {
                         sid.clone(),
                         String::new(),
                         "unknown".into(),
-                        (PathBuf::new(), None),
+                        Place {
+                            cwd: PathBuf::new(),
+                            workspace_id: None,
+                        },
                         0,
                         UNKNOWN_SIZE,
                     ),

@@ -26,8 +26,9 @@
 //!   written or spawned) the check runs again, with the fences, the file
 //!   re-read (one that doesn't load is waited out there too; a profile it
 //!   no longer approves, or a workspace no longer the same directory at the
-//!   same place of the same project, is `route changed`) and the pass's
-//!   `D` from the start view: a wait hands the
+//!   same place of the same project and agent configuration decision, is
+//!   `route changed`) and the pass's `D` from the start view: a wait hands
+//!   the
 //!   launch back to the queue, a refusal fails it. That is the launch's
 //!   linearization point: after the spawn, up to the worker's `start`, its
 //!   guard only fences (`outcome_unknown`, the worker may run), as every
@@ -140,9 +141,7 @@ impl HostBridge {
         // guard, its expiry on the delegated clock.
         let guard: SpawnGuard = Arc::new(move || {
             flag.load(Ordering::SeqCst)
-                && Config::load(&dir).is_ok_and(|c| {
-                    c.enabled && c.profile(&approved.id) == Some(&approved) && at.still(&c)
-                })
+                && crate::runtime::workspace_launch::still_approved(&dir, &approved, None, &at)
                 && view
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -202,7 +201,8 @@ impl HostBridge {
                 LaunchVerdict::Fail(detail) => PreSpawn::Fail(detail),
                 // The file as re-read here, and its workspace now: the
                 // profile it was approved under (condition 4), the same
-                // directory at the same place, of the same project.
+                // directory at the same place, of the same project and
+                // agent configuration decision.
                 LaunchVerdict::Go
                     if config.profile(&start.profile.id) != Some(&start.profile)
                         || !start.workspace.still(&config) =>

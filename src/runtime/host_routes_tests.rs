@@ -407,12 +407,14 @@ fn enqueue(
 /// Services scoped to `projects` (R9.6), on the pinned list, with the
 /// rig's session's launch project hashed by a test cred agent: the scope
 /// check `work_enqueue` makes is the session's own launch project (its
-/// workspace's; a profile names none, so a `projects` scope hides no
-/// route). One covering the rig's project (`svc-proj`) gets the rig's route
-/// with the session; one covering another project (`svc-elsewhere`) or none
-/// of them (`svc-neither`) gets the routes with no session, and the rig's
-/// session named is `forbidden`. Each listed (route, session) is one its
-/// `work_enqueue` takes, and each pair not listed one it refuses.
+/// workspace's). A profile names no project, so a caller scoped to
+/// `projects` sees a route only with a live session of its projects (Atem's
+/// reading, ruling R8): one covering the rig's project (`svc-proj`) gets the
+/// rig's route with the session, and not the route that reaches no session
+/// (`rq`); one covering another project (`svc-elsewhere`) or none of them
+/// (`svc-neither`) gets nothing, and the rig's session named is
+/// `forbidden`. Each listed (route, session) is one its `work_enqueue`
+/// takes, and each pair not listed one it refuses.
 #[test]
 fn host_routes_follows_a_projects_scope() {
     use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, TableAgent};
@@ -520,17 +522,14 @@ fn host_routes_follows_a_projects_scope() {
         let forbidden = Err("forbidden".into());
         assert_eq!(
             listed(&host_routes(&mut rig, &proj, None).unwrap()),
-            [("rq", vec![]), ("rs", vec![sid.as_str()])]
+            [("rs", vec![sid.as_str()])]
         );
         assert_eq!(
             listed(&host_routes(&mut rig, &proj, named).unwrap()),
             [("rs", vec![sid.as_str()])]
         );
         for other in [&elsewhere, &neither] {
-            assert_eq!(
-                listed(&host_routes(&mut rig, other, None).unwrap()),
-                [("rq", vec![]), ("rs", vec![])]
-            );
+            assert_eq!(host_routes(&mut rig, other, None), Ok(vec![]));
             assert_eq!(host_routes(&mut rig, other, named), forbidden);
         }
 

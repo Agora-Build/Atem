@@ -88,8 +88,8 @@ principals = ["{PHONE}", "{BOT}"]
 }
 
 /// The workspace a launch of the tests runs in (`local:project`).
-fn workspace() -> crate::runtime::host_work::ResolvedWorkspace {
-    crate::runtime::host_work::ResolvedWorkspace {
+fn workspace() -> crate::runtime::workspace_launch::ResolvedWorkspace {
+    crate::runtime::workspace_launch::ResolvedWorkspace {
         id: "ws-aaaaaaaaaaaa".into(),
         dir: "/tmp/start-check/project".into(),
         project: "local:project".into(),
@@ -101,6 +101,7 @@ fn workspace() -> crate::runtime::host_work::ResolvedWorkspace {
             ino: 2,
             born: None,
         },
+        repos_dir: "/tmp/start-check/runtime/repos".into(),
     }
 }
 

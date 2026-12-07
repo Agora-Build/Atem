@@ -122,12 +122,24 @@ async fn ws_spawn(rig: &mut LocalRig, launch: &RemoteLaunch) -> anyhow::Result<S
         socket_dir: rig.root.join("ws"),
         chat_root: rig.root.join("chat"),
     });
-    let (mut request, _) = launch.profile.launch_in(
-        &launch.workspace.dir,
-        launch.session_id.clone(),
-        launch.process_gen.clone(),
-        launch.workspace.no_repo_config,
-    )?;
+    // Prepared as the runtime prepares it: its directory checked first, a
+    // failure there (or in the profile) meaning nothing started.
+    let prepared = launch.workspace.present().and_then(|()| {
+        launch.profile.launch_in(
+            &launch.workspace.dir,
+            launch.session_id.clone(),
+            launch.process_gen.clone(),
+            launch.workspace.no_repo_config,
+        )
+    });
+    let (mut request, _) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            rig.bridge
+                .launch_finished(&launch.request_id, Err(&error), true);
+            return Err(error);
+        }
+    };
     request.workspace = Some(SpawnWorkspace::of(&launch.workspace));
     request.rows = 24;
     request.cols = 80;
@@ -217,7 +229,7 @@ fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
         let record = rig.bridge.work.store.as_ref().unwrap().launch(&id).unwrap();
         assert_eq!(
             record.unwrap().workspace,
-            Some(crate::runtime::host_work::LaunchedWorkspace {
+            Some(crate::runtime::workspace_launch::LaunchedWorkspace {
                 id: ws.id.clone(),
                 project: "local:proj-a".into(),
             })
@@ -351,7 +363,9 @@ fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
 
 /// The guard at the spawn boundary checks the workspace again: a directory
 /// that became another project (here a Git origin), or another directory
-/// in its place, fences the launch, nothing started; v1's refusal.
+/// in its place, fences the launch. Found so as the launch is prepared,
+/// before its spawn boundary, it fails, nothing started (as a missing
+/// approved directory did before workspaces), never `outcome_unknown`.
 #[test]
 fn ws_the_guard_refuses_a_workspace_that_changed() {
     local_test(async |root| {
@@ -393,13 +407,22 @@ fn ws_the_guard_refuses_a_workspace_that_changed() {
         );
         assert!(!(handed[0].guard)());
         let error = ws_spawn(&mut rig, &handed[0]).await.unwrap_err();
-        assert_eq!(error.to_string(), "remote launch authorization changed");
+        assert_eq!(
+            error.to_string(),
+            "the launch's workspace's Git project changed"
+        );
         // proj-c: another directory in its place (the same path, another
         // identity).
         std::fs::rename(root.join("proj-c"), root.join("proj-c-old")).unwrap();
         std::fs::create_dir_all(root.join("proj-c")).unwrap();
         assert!(!(handed[1].guard)());
-        assert!(ws_spawn(&mut rig, &handed[1]).await.is_err());
+        let error = ws_spawn(&mut rig, &handed[1]).await.unwrap_err();
+        assert_eq!(error.to_string(), "the launch's workspace changed");
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        for launch in &handed[..2] {
+            let record = store.launch(&launch.request_id).unwrap().unwrap();
+            assert_eq!(record.status.state, LaunchState::Failed);
+        }
         assert!(
             rig.sessions
                 .values()
@@ -445,76 +468,18 @@ fn ws_the_worker_refuses_another_directory_than_resolved() {
 /// launches anywhere at once.
 #[test]
 fn ws_a_scoped_service_launches_only_into_its_projects() {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, TableAgent};
-    use crate::session_protocol::membership::{HostPin, MembershipHost};
-    const KID: &str = "0a0b0c0d";
-    const PROJECT: &str =
-        "h1.0a0b0c0d.1111111111111111111111111111111111111111111111111111111111111111";
-    const OTHER: &str =
-        "h1.0a0b0c0d.2222222222222222222222222222222222222222222222222222222222222222";
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(&mut rig, &["service:svc-proj"], "");
         for name in ["proj-a", "proj-b"] {
             std::fs::create_dir_all(root.join(name)).unwrap();
         }
-        let mut log = TestLog::genesis("acct", &secret("workspaces astation"));
-        log.add_host("host", 1, &secret("workspaces host"));
-        log.add_native("dev-phone", &["control", "view"]);
-        log.add_service_projects(
-            "svc-proj",
-            &["host"],
-            Some(&[PROJECT]),
-            None,
-            &["launch", "view"],
-            now().wall_ms + 3_600_000,
-        );
-        let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
-            .paths
-            .pairing;
-        MembershipHost::pin(
-            &pairing,
-            &rig.bridge.dir,
-            &HostPin {
-                host_id: "host".into(),
-                host_trust_gen: 1,
-            },
-            &log.log,
-            &secret("workspaces host"),
-        )
-        .unwrap();
-        rig.bridge.pairing = Some(pairing);
-        rig.bridge.reopen_list_if_changed(&mut Cx {
-            client: &rig.app.astation_client,
-            sessions: &mut rig.sessions,
-        });
-        rig.bridge.pairing = None;
-        let agent = TableAgent::new(true);
-        agent.table.lock().unwrap().extend([
-            (("local:proj-a".into(), KID.into()), PROJECT.into()),
-            (("local:proj-b".into(), KID.into()), OTHER.into()),
-        ]);
-        rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
-            agent: agent.clone(),
-            astation_id: "astation-test".into(),
-        }));
-        let service = Authority::resolve(
-            &log.log,
-            &Principal::Service {
-                device_id: "svc-proj".into(),
-            },
-            None,
-            "host",
-            1,
-            &now(),
-            &|_| false,
-        )
-        .unwrap();
+        let service = ws_scoped_service(&mut rig, &["launch", "view"]);
         let pending = ws_refused(
             "busy",
             "the workspace's project is being compared with the caller's scope",
         );
-        for (name, entry) in [("proj-b", OTHER), ("proj-a", PROJECT)] {
+        for (name, entry) in [("proj-b", WS_OTHER), ("proj-a", WS_PROJECT)] {
             let (_, first) = ws_launch(&mut rig, &service, ws_at(root, name));
             assert_eq!(first.unwrap_err(), pending, "{name}");
             let key = crate::runtime::project_scope::task_project_key(&format!("local:{name}"));
@@ -664,7 +629,7 @@ fn ws_routes_reach_sessions_by_workspace() {
     });
 }
 
-/// `host::local_workspace`: what a local launch in a directory belongs to
+/// `workspace_launch::local_workspace`: what a local launch in a directory belongs to
 /// (the workspace under a root, recorded once; none outside every root or
 /// under a hidden component).
 #[test]
@@ -675,7 +640,7 @@ fn ws_a_local_launch_belongs_to_the_workspace_it_is_in() {
         let state = root.join("runtime");
         let at = |cwd: &Path| {
             std::fs::create_dir_all(cwd).unwrap();
-            crate::runtime::host_work::local_workspace(root, &state, cwd)
+            crate::runtime::workspace_launch::local_workspace(root, &state, cwd)
         };
         let inside = at(&root.join("team/app")).unwrap();
         assert_eq!(
@@ -718,11 +683,25 @@ fn ws_a_launch_on_message_needs_a_workspace() {
                     "atem-host",
                     &message,
                     &origin,
-                    (true, workspace.as_ref()),
+                    collab_launch_bridge::LaunchAsk {
+                        launch: true,
+                        workspace: workspace.as_ref(),
+                    },
                     &rig.sessions,
                     None,
                 )
                 .map(|()| message)
+        };
+        // Each refusal stands, by kind (never told by its text): its
+        // context publication isn't tried again.
+        let refused = |error: &anyhow::Error| {
+            assert!(
+                matches!(
+                    error.downcast_ref::<workspace_bridge::LaunchWorkspaceError>(),
+                    Some(workspace_bridge::LaunchWorkspaceError::Refused(_))
+                ),
+                "{error}"
+            );
         };
         // Neither: two `paths` entries name no one workspace.
         let error = send(&mut rig, None).unwrap_err();
@@ -730,6 +709,7 @@ fn ws_a_launch_on_message_needs_a_workspace() {
             error.to_string(),
             "--launch needs --workspace, --path or --create"
         );
+        refused(&error);
         assert_eq!(rows(&rig, "launches"), 0);
         // `--path`: the directory under the root.
         send(&mut rig, Some(SendWorkspace::Path(root.join("launch-a")))).unwrap();
@@ -740,7 +720,7 @@ fn ws_a_launch_on_message_needs_a_workspace() {
         // share the pending one: a new message after it started).
         rig.bridge.work.launches.clear();
         rig.bridge.work.pending.clear();
-        let id = crate::runtime::host_work::local_workspace(
+        let id = crate::runtime::workspace_launch::local_workspace(
             root,
             &root.join("runtime"),
             &root.join("launch-b"),
@@ -760,6 +740,7 @@ fn ws_a_launch_on_message_needs_a_workspace() {
                 .starts_with("the launch's workspace: not a workspace route `q` reaches"),
             "{error}"
         );
+        refused(&error);
         let outside = tempfile::tempdir().unwrap();
         let error = send(&mut rig, Some(SendWorkspace::Path(outside.path().into()))).unwrap_err();
         assert!(
@@ -768,6 +749,7 @@ fn ws_a_launch_on_message_needs_a_workspace() {
                 .contains("names no directory under a workspace root"),
             "{error}"
         );
+        refused(&error);
         let error = send(
             &mut rig,
             Some(SendWorkspace::Create {
@@ -778,23 +760,26 @@ fn ws_a_launch_on_message_needs_a_workspace() {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "creating workspaces isn't available yet");
-        // Each a refusal for good (its context publication not tried again).
-        for detail in [
-            "--launch needs --workspace, --path or --create",
-            "creating workspaces isn't available yet",
-            "the launch's workspace: not a workspace route `q` reaches (its `paths`)",
-        ] {
-            assert!(workspace_bridge::launch_refused(detail), "{detail}");
-        }
+        refused(&error);
+        // One `paths` entry that is no directory: refused, naming it.
+        let config = std::fs::read_to_string(root.join("runtime.toml")).unwrap();
+        let with_paths = |paths: &str| {
+            std::fs::write(
+                root.join("runtime.toml"),
+                config.replace("paths = [\"launch-a\", \"launch-b\"]", paths),
+            )
+            .unwrap();
+            Config::load(root).unwrap()
+        };
+        rig.bridge.work.config = with_paths("paths = [\"launch-gone\"]");
+        let error = send(&mut rig, None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "route `q`'s path \"launch-gone\" names no directory under a workspace root"
+        );
+        refused(&error);
         // One `paths` entry: the send names none and launches there.
-        let text = std::fs::read_to_string(root.join("runtime.toml"))
-            .unwrap()
-            .replace(
-                "paths = [\"launch-a\", \"launch-b\"]",
-                "paths = [\"launch-b\"]",
-            );
-        std::fs::write(root.join("runtime.toml"), text).unwrap();
-        rig.bridge.work.config = Config::load(root).unwrap();
+        rig.bridge.work.config = with_paths("paths = [\"launch-b\"]");
         send(&mut rig, None).unwrap();
         assert_eq!(
             rig.bridge.work.launches.back().unwrap().workspace.dir,
@@ -835,5 +820,563 @@ fn ws_a_send_checks_its_workspace_flags() {
             send(&mut rig, request),
             "creating workspaces isn't available yet"
         );
+    });
+}
+
+/// Passes (with a short sleep each) until `done`; the deadline only bounds
+/// a failure.
+async fn ws_until(rig: &mut LocalRig, mut done: impl FnMut(&mut LocalRig) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done(rig) {
+        assert!(Instant::now() < deadline, "never happened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        for s in rig.sessions.values_mut() {
+            s.pump();
+        }
+        rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+    }
+}
+
+/// Ruling R7: no Git on the bridge's pass. A launch into a directory whose
+/// project isn't read yet answers `busy`, "reading the workspace's
+/// project", nothing reserved, while a job reads it off the pass; asked
+/// again once the pass collected it, it launches. A local send with
+/// `--launch` waits meanwhile (a publication with nothing to publish, its
+/// own status text), never failed back for it, and launches once read.
+#[test]
+fn ws_a_launch_waits_while_its_workspaces_project_is_read() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(
+            &mut rig,
+            &[],
+            "[[profiles]]\nid = \"q\"\nrevision = 1\nlabel = \"q\"\nprovider = \"claude\"\n\
+             principals = [\"member:owner\"]\n[[routes]]\nid = \"q\"\nrevision = 1\n\
+             profile_id = \"q\"\nprincipals = [\"local\"]\npaths = [\"launch-q\"]\n\
+             launch = \"on_message\"\n",
+        );
+        rig.bridge.work.facts.get_mut().unwrap().inline = false;
+        let phone = ws_phone();
+        std::fs::create_dir_all(root.join("proj-r")).unwrap();
+        let (id, first) = ws_launch(&mut rig, &phone, ws_at(root, "proj-r"));
+        assert_eq!(
+            first.unwrap_err(),
+            ws_refused("busy", "reading the workspace's project")
+        );
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        assert!(store.launch(&id).unwrap().is_none(), "nothing reserved");
+        let dir = std::fs::symlink_metadata(root.join("proj-r")).unwrap();
+        let dir_id = crate::runtime::workspaces::DirId::of(&dir);
+        assert!(rig.bridge.work.facts.get_mut().unwrap().reading(&dir_id));
+        let mut answer = None;
+        ws_until(&mut rig, |rig| {
+            let (_, reply) = ws_launch(rig, &phone, ws_at(root, "proj-r"));
+            match reply {
+                Err(e) if e == ws_refused("busy", "reading the workspace's project") => false,
+                other => {
+                    answer = Some(other);
+                    true
+                }
+            }
+        })
+        .await;
+        assert!(
+            matches!(answer, Some(Ok(ResultBody::Launch { .. }))),
+            "{answer:?}"
+        );
+        let launched = rig.bridge.take_remote_launches();
+        assert_eq!(launched[0].workspace.project, "local:proj-r");
+
+        // A local send whose launch waits for its workspace's project.
+        std::fs::create_dir_all(root.join("launch-q")).unwrap();
+        let mut request = send_request(&["atem:atem-host/q"]);
+        request.launch = true;
+        let sid = rig.sid.clone();
+        let message_id = rig
+            .bridge
+            .collab_send("atem-host", &sid, request, &rig.sessions)
+            .unwrap();
+        let detail = |rig: &LocalRig| {
+            rig.bridge
+                .work
+                .store
+                .as_ref()
+                .unwrap()
+                .db
+                .query_row(
+                    "SELECT detail FROM outbox WHERE message_id=?1",
+                    [&message_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            detail(&rig),
+            "reading the launch's workspace; the send waits"
+        );
+        assert_eq!(rows(&rig, "launches"), 1, "only the first launch's");
+        ws_until(&mut rig, |rig| rows(rig, "launches") == 2).await;
+        assert_eq!(detail(&rig), "delivered to local queue");
+        assert_eq!(
+            rig.bridge.work.launches.back().unwrap().workspace.dir,
+            root.join("launch-q")
+        );
+    });
+}
+
+/// Launches go only into a `ready` workspace: an `{id}` of a deleted or
+/// failed record is `forbidden`, of one being prepared `busy`, each with
+/// its fixed detail; one whose directory can't be checked now (another
+/// user may write it) is `busy`, "the workspace can't be checked now"
+/// (review m9), nothing reserved.
+#[test]
+fn ws_an_id_launches_only_into_a_ready_workspace() {
+    use atem_client::session::workspace::WorkspaceState;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let phone = ws_phone();
+        std::fs::create_dir_all(root.join("proj-s")).unwrap();
+        let (_, answer) = ws_launch(&mut rig, &phone, ws_at(root, "proj-s"));
+        assert!(matches!(answer, Ok(ResultBody::Launch { .. })));
+        let id = rig.bridge.take_remote_launches()[0].workspace.id.clone();
+        let set = |rig: &LocalRig, state| {
+            rig.bridge
+                .work
+                .workspaces
+                .as_ref()
+                .unwrap()
+                .store()
+                .set_state(&id, state, None)
+                .unwrap();
+        };
+        for (state, refusal) in [
+            (
+                WorkspaceState::Deleted,
+                ws_refused("forbidden", "the workspace was deleted"),
+            ),
+            (
+                WorkspaceState::Failed,
+                ws_refused("forbidden", "the workspace failed to be prepared"),
+            ),
+            (
+                WorkspaceState::Preparing,
+                ws_refused("busy", "the workspace is being prepared"),
+            ),
+        ] {
+            set(&rig, state);
+            let (rid, answer) = ws_launch(&mut rig, &phone, WorkspaceSpec::Id { id: id.clone() });
+            assert_eq!(answer.unwrap_err(), refusal, "{state:?}");
+            let store = rig.bridge.work.store.as_ref().unwrap();
+            assert!(store.launch(&rid).unwrap().is_none());
+        }
+        set(&rig, WorkspaceState::Ready);
+        std::fs::set_permissions(root.join("proj-s"), std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+        let (_, answer) = ws_launch(&mut rig, &phone, WorkspaceSpec::Id { id: id.clone() });
+        assert_eq!(
+            answer.unwrap_err(),
+            ws_refused("busy", "the workspace can't be checked now")
+        );
+        std::fs::set_permissions(root.join("proj-s"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let (_, answer) = ws_launch(&mut rig, &phone, WorkspaceSpec::Id { id });
+        assert!(
+            matches!(answer, Ok(ResultBody::Launch { .. })),
+            "{answer:?}"
+        );
+    });
+}
+
+/// `dir` as a worktree of Atem's bare clone `<repos>/<bare>` (its `.git`
+/// file naming it; the clone's own metadata needn't exist).
+fn ws_fake_clone(dir: &Path, repos: &Path, bare: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            repos.join(bare).join("worktrees/w").display()
+        ),
+    )
+    .unwrap();
+}
+
+/// Ruling R6, review I1: whether an Atem clone's own agent configuration
+/// loads is decided from the directory's content, and decided again at the
+/// spawn boundary against `runtime.toml` as re-read then: a launch reserved
+/// while its repo allowed it is fenced once `agent_config` is turned off,
+/// and one reserved while it was off once it is turned on.
+#[test]
+fn ws_the_repo_configuration_decision_is_checked_again_at_spawn() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let repos = crate::runtime::workspaces::repos_dir(&root.join("runtime"));
+        ws_fake_clone(&root.join("clone-a"), &repos, "repo.git");
+        let repo = |allowed: bool| {
+            format!(
+                "[[repos]]\nrepo = \"example.com/a/repo\"\nurl = \"file:///nowhere\"\n\
+                 agent_config = {allowed}\n"
+            )
+        };
+        for allowed in [true, false] {
+            ws_configure(&mut rig, &[], &repo(allowed));
+            let (_, answer) = ws_launch_as(&mut rig, None, ws_at(root, "clone-a"));
+            assert!(
+                matches!(answer, Ok(ResultBody::Launch { .. })),
+                "{answer:?}"
+            );
+            let launch = rig.bridge.take_remote_launches().remove(0);
+            assert_eq!(launch.workspace.no_repo_config, !allowed);
+            assert!((launch.guard)(), "unchanged: it may start");
+            ws_configure(&mut rig, &[], &repo(!allowed));
+            assert!(!(launch.guard)(), "the decision changed: fenced");
+        }
+    });
+}
+
+/// The scoped service of these tests: `svc-proj`, scoped to `local:proj-a`'s
+/// keyed hash (`WS_PROJECT`), with `ops`, on the pinned list; the bridge's
+/// hashes from a table agent (`local:proj-a`, `local:proj-b`). Its
+/// authority.
+fn ws_scoped_service(rig: &mut LocalRig, ops: &[&str]) -> Authority {
+    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
+    use crate::session_protocol::membership::{HostPin, MembershipHost};
+    let root = rig.root.clone();
+    let mut log = TestLog::genesis("acct", &secret("workspaces astation"));
+    log.add_host("host", 1, &secret("workspaces host"));
+    log.add_native("dev-phone", &["control", "view"]);
+    log.add_service_projects(
+        "svc-proj",
+        &["host"],
+        Some(&[WS_PROJECT]),
+        None,
+        ops,
+        now().wall_ms + 3_600_000,
+    );
+    let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
+        .paths
+        .pairing;
+    MembershipHost::pin(
+        &pairing,
+        &rig.bridge.dir,
+        &HostPin {
+            host_id: "host".into(),
+            host_trust_gen: 1,
+        },
+        &log.log,
+        &secret("workspaces host"),
+    )
+    .unwrap();
+    rig.bridge.pairing = Some(pairing);
+    rig.bridge.reopen_list_if_changed(&mut Cx {
+        client: &rig.app.astation_client,
+        sessions: &mut rig.sessions,
+    });
+    rig.bridge.pairing = None;
+    rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
+        agent: ws_table(),
+        astation_id: "astation-test".into(),
+    }));
+    Authority::resolve(
+        &log.log,
+        &Principal::Service {
+            device_id: "svc-proj".into(),
+        },
+        None,
+        "host",
+        1,
+        &now(),
+        &|_| false,
+    )
+    .unwrap()
+}
+
+/// The kid of the scoped service's project entries.
+const WS_KID: &str = "0a0b0c0d";
+/// `local:proj-a`'s keyed hash, the scoped service's one project.
+const WS_PROJECT: &str =
+    "h1.0a0b0c0d.1111111111111111111111111111111111111111111111111111111111111111";
+/// `local:proj-b`'s keyed hash.
+const WS_OTHER: &str =
+    "h1.0a0b0c0d.2222222222222222222222222222222222222222222222222222222222222222";
+
+/// A cred agent hashing the tests' projects.
+fn ws_table() -> Arc<crate::runtime::project_scope::TableAgent> {
+    let agent = crate::runtime::project_scope::TableAgent::new(true);
+    agent.table.lock().unwrap().extend([
+        (("local:proj-a".into(), WS_KID.into()), WS_PROJECT.into()),
+        (("local:proj-b".into(), WS_KID.into()), WS_OTHER.into()),
+    ]);
+    agent
+}
+
+/// Review I3: a projects-scoped service's own v1 task stays its to read
+/// after a restart, once its session is gone: the query keeps the task's
+/// project hashed (as a delegated task's), `busy` while that comparison is
+/// pending, then answered; another service's query stays `forbidden`.
+#[test]
+fn ws_a_scoped_senders_task_is_read_after_a_restart() {
+    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(
+            &mut rig,
+            &["service:svc-proj"],
+            "[[routes]]\nid = \"rs\"\nrevision = 1\nprofile_id = \"p\"\n\
+             principals = [\"service:svc-proj\"]\n",
+        );
+        let service = ws_scoped_service(&mut rig, &["notify", "prompt", "view"]);
+        let sid = ws_session(&mut rig, &root.join("proj-a")).await;
+        rig.until(|r| r.bridge.projects.matches(sid.as_str(), WS_PROJECT) == Some(true))
+            .await;
+        let host = rig.bridge.work_host();
+        let task_id = uuid::Uuid::new_v4().to_string();
+        let enqueue = hw::Request::Enqueue {
+            v: 1,
+            id: uuid::Uuid::new_v4().to_string(),
+            host: host.clone(),
+            route_id: "rs".into(),
+            route_revision: 1,
+            task: hw::WorkTask {
+                task_id: task_id.clone(),
+                workflow_id: uuid::Uuid::new_v4().to_string(),
+                target: wire::Target {
+                    account_id: host.account_id.clone(),
+                    atem_device_id: host.atem_device_id.clone(),
+                    host_trust_gen: host.host_trust_gen,
+                    session_id: sid.to_string(),
+                    process_gen: rig.sessions[&sid].process_gen.clone(),
+                },
+                expires_at: host_now().wall_ms + 60_000,
+                prompt: "WS_SCOPED_TASK".into(),
+                context: vec![],
+                attachments: vec![],
+            },
+        };
+        let ask = |rig: &mut LocalRig, req: &hw::Request| {
+            rig.bridge.work_request_as(
+                "att-ws",
+                req,
+                Sender::Remote(Box::new(service.clone())),
+                &mut Cx {
+                    client: &rig.app.astation_client,
+                    sessions: &mut rig.sessions,
+                },
+            )
+        };
+        assert!(matches!(
+            ask(&mut rig, &enqueue),
+            Ok(ResultBody::Work { .. })
+        ));
+        // A restart: the hashes and what was kept are this run's; the
+        // session is gone.
+        rig.sessions.remove(&sid);
+        rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
+            agent: ws_table(),
+            astation_id: "astation-test".into(),
+        }));
+        rig.bridge.work.kept_projects = KeptProjects::default();
+        rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+        let query = hw::Request::WorkQuery {
+            v: 1,
+            id: uuid::Uuid::new_v4().to_string(),
+            host: host.clone(),
+            task_id: task_id.clone(),
+        };
+        assert_eq!(ask(&mut rig, &query).unwrap_err(), "busy".into());
+        let key = crate::runtime::project_scope::task_project_key("local:proj-a");
+        rig.until(|r| r.bridge.projects.matches(&key, WS_PROJECT) == Some(true))
+            .await;
+        assert!(matches!(ask(&mut rig, &query), Ok(ResultBody::Work { .. })));
+        // The enqueue's retry is answered the same way.
+        assert!(matches!(
+            ask(&mut rig, &enqueue),
+            Ok(ResultBody::Work { .. })
+        ));
+    });
+}
+
+/// Review M5: the projects kept hashed for work are bounded (the least
+/// recently used forgotten first), and a launch's probes stay apart and
+/// bounded: a refused launch keeps nothing for good; an accepted one moves
+/// its project to the kept ones.
+#[test]
+fn ws_kept_projects_are_bounded() {
+    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, task_project_key};
+    let mut projects = ProjectScopes::new(Arc::new(CredAgentHasher {
+        agent: ws_table(),
+        astation_id: "astation-test".into(),
+    }));
+    let mut kept = KeptProjects::default();
+    let registered =
+        |projects: &ProjectScopes, p: &str| projects.key_of(&task_project_key(p)).is_some();
+    for i in 0..MAX_PROBED_PROJECTS + 6 {
+        kept.probe(&mut projects, &format!("local:probe-{i}"));
+    }
+    assert_eq!(kept.counts(), (0, MAX_PROBED_PROJECTS));
+    assert!(
+        !registered(&projects, "local:probe-0"),
+        "the oldest probe forgotten"
+    );
+    let newest = format!("local:probe-{}", MAX_PROBED_PROJECTS + 5);
+    assert!(registered(&projects, &newest));
+    kept.keep(&mut projects, &newest);
+    assert_eq!(kept.counts(), (1, MAX_PROBED_PROJECTS - 1));
+    for i in 0..MAX_KEPT_PROJECTS + 3 {
+        kept.keep(&mut projects, &format!("local:task-{i}"));
+    }
+    assert_eq!(kept.counts().0, MAX_KEPT_PROJECTS);
+    assert!(
+        !registered(&projects, &newest),
+        "the least recently kept forgotten"
+    );
+    assert!(!registered(&projects, "local:task-0"));
+    assert!(registered(
+        &projects,
+        &format!("local:task-{}", MAX_KEPT_PROJECTS + 2)
+    ));
+    // A kept one probed again stays kept, no probe added.
+    let probes = kept.counts().1;
+    kept.probe(&mut projects, "local:task-1000");
+    assert_eq!(kept.counts().1, probes);
+}
+
+/// Review N1 (Task 2's round 3 moves records): a session's spot follows its
+/// record. A root re-spelled while the session runs keeps it its route's
+/// (the record re-homed when read again); a created workspace moved under
+/// another route's `paths`, once a lookup finds it there by its content,
+/// moves its sessions to that route.
+#[test]
+fn ws_a_sessions_spot_follows_its_record() {
+    use atem_client::session::workspace::{WorkspaceKind, WorkspaceState};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let routes = "[[routes]]\nid = \"ro\"\nrevision = 1\nprofile_id = \"p\"\n\
+                      principals = [\"local\"]\npaths = [\"old\"]\n\
+                      [[routes]]\nid = \"rn\"\nrevision = 1\nprofile_id = \"p\"\n\
+                      principals = [\"local\"]\npaths = [\"new\"]\n";
+        ws_configure(&mut rig, &[], routes);
+        let reached = |rig: &LocalRig, sid: &SessionId, route: &str| {
+            let config = &rig.bridge.work.config;
+            rig.bridge.session_matches(
+                &rig.sessions[sid],
+                config.route(route).unwrap(),
+                config.profile("p").unwrap(),
+            )
+        };
+        // A root re-spelled (here with a trailing `/`), loaded as the
+        // runtime loads it.
+        let rig_sid = rig.sid.clone();
+        assert!(reached(&rig, &rig_sid, "r"));
+        let text = std::fs::read_to_string(root.join("runtime.toml")).unwrap();
+        let respelled = format!("{}/", root.to_str().unwrap());
+        std::fs::write(
+            root.join("runtime.toml"),
+            text.replace(
+                &format!("roots = [{:?}]", root.to_str().unwrap()),
+                &format!("roots = [{respelled:?}]"),
+            ),
+        )
+        .unwrap();
+        rig.bridge.work.available = true;
+        rig.bridge.work.refresh = Instant::now();
+        rig.bridge.work_config();
+        assert_eq!(
+            rig.bridge.work.config.workspaces.roots,
+            vec![respelled.clone()]
+        );
+        rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+        assert!(reached(&rig, &rig_sid, "r"), "still its route's");
+        std::fs::write(root.join("runtime.toml"), &text).unwrap();
+        rig.bridge.work.refresh = Instant::now();
+        rig.bridge.work_config();
+        // A created workspace (its marker), a session in it under `old`.
+        let ws = root.join("old/ws1");
+        std::fs::create_dir_all(&ws).unwrap();
+        let id = crate::runtime::workspaces::new_workspace_id();
+        crate::runtime::workspaces::write_marker(&ws, &id).unwrap();
+        let meta = std::fs::symlink_metadata(&ws).unwrap();
+        rig.bridge
+            .workspace_db()
+            .unwrap()
+            .store()
+            .insert_created(&crate::runtime::workspaces::WorkspaceRow {
+                id: id.clone(),
+                root: root.to_str().unwrap().into(),
+                path: "old/ws1".into(),
+                dir_id: crate::runtime::workspaces::DirId::of(&meta),
+                kind: WorkspaceKind::Created,
+                project: "local:ws1".into(),
+                state: WorkspaceState::Ready,
+                git_ref: None,
+                branch: None,
+                repo: None,
+                clone: None,
+                created_by: Some("member:owner".into()),
+                created_at: 1,
+                last_used: 1,
+                reason: None,
+                agent_config: true,
+            })
+            .unwrap();
+        let sid = ws_session(&mut rig, &ws).await;
+        assert_eq!(
+            rig.sessions[&sid].workspace_id.as_deref(),
+            Some(id.as_str())
+        );
+        assert!(reached(&rig, &sid, "ro") && !reached(&rig, &sid, "rn"));
+        // Moved under `new`, then found there by its content.
+        std::fs::create_dir_all(root.join("new")).unwrap();
+        std::fs::rename(&ws, root.join("new/ws1")).unwrap();
+        let (_, answer) = ws_launch_as(&mut rig, None, ws_at(root, "new/ws1"));
+        assert!(
+            matches!(answer, Ok(ResultBody::Launch { .. })),
+            "{answer:?}"
+        );
+        assert_eq!(rig.bridge.take_remote_launches()[0].workspace.id, id);
+        assert!(reached(&rig, &sid, "rn") && !reached(&rig, &sid, "ro"));
+    });
+}
+
+/// Review N2: a local launch's decision on an Atem clone's own agent
+/// configuration needs no record. With the workspace records unavailable,
+/// a clone of a repo not allowing it (or of no listed repo) keeps it out,
+/// one allowing it loads it; with `runtime.toml` that doesn't load, any
+/// clone keeps it out; a directory with no clone loads its own.
+#[test]
+fn ws_a_local_launch_decides_a_clones_configuration_without_a_record() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        // Its own state, whose workspace records can't be opened.
+        let state = root.join("state-x");
+        std::fs::create_dir_all(state.join(crate::runtime::workspaces::DB_FILE)).unwrap();
+        let repos = crate::runtime::workspaces::repos_dir(&state);
+        let clone = root.join("clone-b");
+        ws_fake_clone(&clone, &repos, "repo.git");
+        let plain = root.join("plain-b");
+        std::fs::create_dir_all(&plain).unwrap();
+        let launch = |cwd: &Path| crate::runtime::workspace_launch::local_launch(root, &state, cwd);
+        for (repos, off) in [
+            ("", true),
+            (
+                "[[repos]]\nrepo = \"example.com/a/repo\"\nurl = \"file:///nowhere\"\n",
+                true,
+            ),
+            (
+                "[[repos]]\nrepo = \"example.com/a/repo\"\nurl = \"file:///nowhere\"\n\
+                 agent_config = true\n",
+                false,
+            ),
+        ] {
+            ws_configure(&mut rig, &[], repos);
+            let local = launch(&clone);
+            assert_eq!(local.workspace, None, "no record");
+            assert_eq!(local.no_repo_config, off, "{repos}");
+            assert!(!launch(&plain).no_repo_config);
+        }
+        std::fs::write(root.join("runtime.toml"), "version = 1\n").unwrap();
+        assert!(launch(&clone).no_repo_config, "any clone: off");
+        assert!(!launch(&plain).no_repo_config);
     });
 }

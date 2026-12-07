@@ -92,6 +92,30 @@ pub fn workspaces_toml(home: &Path) -> String {
     format!("[workspaces]\nroots = [{:?}]\n", workspace_root(home))
 }
 
+/// Whether a `host_launch` answer says its workspace's project is still
+/// being read off the runtime's pass (designs/agent-workspaces.md, ruling
+/// R7): asked again shortly, it answers.
+pub fn reading_workspace(reply: &serde_json::Value) -> bool {
+    reply["code"] == "busy" && reply["detail"] == "reading the workspace's project"
+}
+
+/// `ask()` (a `host_launch`) again while its workspace's project is being
+/// read ([`reading_workspace`]): the first other answer.
+pub fn launch_answer(mut ask: impl FnMut() -> serde_json::Value) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let reply = ask();
+        if !reading_workspace(&reply) {
+            return reply;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the workspace's project was never read"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// The `host_launch` workspace of `home`, the directory a test's
 /// `runtime.toml` profile runs in: `{root, path}`, its parent directory
 /// as configured ([`workspace_root`]) and its name.

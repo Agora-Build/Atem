@@ -175,6 +175,15 @@ impl Default for Collab {
     }
 }
 
+/// What the runtime says (`runtime.log`) and `atem status` shows when
+/// `runtime.toml` doesn't load (`error`, from [`Config::load`]): hosting is
+/// off until it is fixed.
+pub fn refused_text(error: &anyhow::Error) -> String {
+    format!(
+        "runtime.toml: {error:#}; agent hosting is off until it is fixed (`atem runtime check`)"
+    )
+}
+
 /// Configuration and CLI durations have the same bounded seconds/minutes/hours syntax.
 pub fn duration_ms(text: &str) -> Option<u64> {
     let (number, unit) = text.split_at_checked(text.len().checked_sub(1)?)?;
@@ -256,21 +265,21 @@ fn labels_problem(labels: &[String]) -> Option<String> {
         .find_map(|label| label_problem(label, true).map(|p| format!("label {label:?}: {p}")))
 }
 
-/// How to launch an agent (designs/agent-workspaces.md §2): its provider,
-/// arguments and environment. Where it works is its launch's workspace.
 /// What is wrong with a route's `paths`, if anything: at most 64, each a
-/// path relative to a root (no leading `/`, no `.` or `..`, no empty
-/// component), listed once.
+/// path relative to a root that a request could name (no leading `/`, no
+/// `.` or `..`, no empty or hidden component: a workspace under a hidden
+/// directory is never a session's or a launch's,
+/// [`Roots::locate`](super::workspaces::Roots::locate)), listed once.
 fn paths_problem(paths: &[String]) -> Option<String> {
     if paths.len() > 64 {
         return Some("at most 64 paths".into());
     }
     let mut seen = BTreeSet::new();
     paths.iter().find_map(|path| {
-        if !atem_client::session::workspace::rel_path_ok(path, false) {
+        if !atem_client::session::workspace::request_path_ok(path, false) {
             Some(format!(
                 "paths: {path:?} must be a path relative to a workspace root (no leading `/`, no \
-                 `.` or `..`, no empty component); {CONFIG_DESIGN}"
+                 `.` or `..`, no empty or hidden component); {CONFIG_DESIGN}"
             ))
         } else if !seen.insert(path.as_str()) {
             Some(format!("paths: {path:?} is listed twice"))
@@ -280,6 +289,8 @@ fn paths_problem(paths: &[String]) -> Option<String> {
     })
 }
 
+/// How to launch an agent (designs/agent-workspaces.md §2): its provider,
+/// arguments and environment. Where it works is its launch's workspace.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -520,11 +531,19 @@ fn bounds_problem(workspaces: &WorkspacesConfig, repos: &[RepoConfig]) -> Option
                 "refs must list 1 to {MAX_REF_PATTERNS} patterns (`*` allows every branch and tag)"
             ))
         } else {
-            r.refs.iter().find(|p| !ref_pattern_ok(p)).map(|p| {
-                format!(
-                    "ref pattern {p:?} must be a branch or tag name, `<prefix>/*` or `*` (no \
-                     leading `-`, no `..`, no other `*`)"
-                )
+            // Each of the wire's form, each once (`RepoBound::valid`).
+            let mut patterns = BTreeSet::new();
+            r.refs.iter().find_map(|p| {
+                if !ref_pattern_ok(p) {
+                    Some(format!(
+                        "ref pattern {p:?} must be a branch or tag name, `<prefix>/*` or `*` (no \
+                         leading `-`, no `..`, no other `*`)"
+                    ))
+                } else if !patterns.insert(p.as_str()) {
+                    Some(format!("ref pattern {p:?} is listed twice"))
+                } else {
+                    None
+                }
             })
         };
         if let Some(problem) = problem {
@@ -833,174 +852,6 @@ impl Profile {
     }
 }
 
-/// A launch's workspace, resolved (designs/agent-workspaces.md §5): its
-/// record's id, the directory it runs in (as `{root, path}` names it, and
-/// its identity on disk), the directory's project key (read from it, never
-/// from a record) and whether the repo's own agent configuration stays out
-/// (decided by the directory's content: an Atem-made clone of a repo
-/// without `agent_config`). Checked again at the spawn boundary
-/// ([`ResolvedWorkspace::still`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedWorkspace {
-    pub id: String,
-    pub dir: PathBuf,
-    pub project: String,
-    pub no_repo_config: bool,
-    /// The root as configured.
-    pub root: String,
-    /// Relative to the root (`dir` is its root's directory and this).
-    pub path: String,
-    /// `dir`'s identity when resolved.
-    pub dir_id: super::workspaces::DirId,
-}
-
-impl ResolvedWorkspace {
-    /// `at` (a directory under `roots`), its record `id` and `project`
-    /// (`project_key(at.dir())`), whether the repo's agent configuration
-    /// stays out decided by `at`'s content against `config`'s repos
-    /// ([`repo_config_off`]) with Atem's clones in `repos_dir`.
-    pub fn of(
-        at: &super::workspaces::Resolved,
-        id: String,
-        project: String,
-        config: &Config,
-        repos_dir: &Path,
-    ) -> Self {
-        Self {
-            id,
-            dir: at.dir().to_path_buf(),
-            project,
-            no_repo_config: repo_config_off(config, at, repos_dir),
-            root: at.root().to_string(),
-            path: at.path().to_string(),
-            dir_id: at.id(),
-        }
-    }
-
-    /// Whether it still resolves as it did, under `config` (as re-read at
-    /// the spawn boundary): its `{root, path}` under the roots configured
-    /// now, the same directory (by identity) at the same place, of the same
-    /// project. Blocking (disk and Git).
-    pub fn still(&self, config: &Config) -> bool {
-        let Ok(roots) = config.roots() else {
-            return false;
-        };
-        roots.recorded(&self.root, &self.path).is_ok_and(|at| {
-            at.dir() == self.dir
-                && at.id().same(&self.dir_id)
-                && super::workspaces::project_key(at.dir()) == self.project
-        })
-    }
-
-    /// What a launch record keeps of it.
-    pub fn launched(&self) -> LaunchedWorkspace {
-        LaunchedWorkspace {
-            id: self.id.clone(),
-            project: self.project.clone(),
-        }
-    }
-}
-
-/// The workspace a local launch in `cwd` (`atem agent launch`, absolute)
-/// belongs to (designs/agent-workspaces.md §5, "Local launches"): the
-/// directory [`Roots::locate`](super::workspaces::Roots::locate) finds under
-/// the roots of `runtime.toml` in `config_dir`, recorded in `state`'s
-/// workspace records (the created workspace enclosing it, by identity, if
-/// any; launches go only into a `ready` one); none outside every root,
-/// under a hidden or symlinked component, or when the file, its roots or
-/// the records can't be read (the session runs as before, and no route
-/// reaches it). Blocking (the disk and Git).
-pub fn local_workspace(config_dir: &Path, state: &Path, cwd: &Path) -> Option<ResolvedWorkspace> {
-    workspace_in(&Config::load(config_dir).ok()?, state, cwd)
-}
-
-/// [`local_workspace`] under `config` as loaded.
-pub fn workspace_in(config: &Config, state: &Path, cwd: &Path) -> Option<ResolvedWorkspace> {
-    use atem_client::session::workspace::WorkspaceState;
-    let roots = config.roots().ok()?;
-    let at = locate_local(&roots, cwd)?;
-    let project = super::workspaces::project_key(at.dir());
-    let db = super::workspaces::WorkspaceDb::open(state).ok()?;
-    let row = db
-        .store()
-        .record_existing(
-            &roots,
-            &at,
-            &project,
-            crate::session_protocol::membership::host_now().wall_ms,
-        )
-        .ok()?;
-    (row.state == WorkspaceState::Ready).then(|| {
-        ResolvedWorkspace::of(
-            &at,
-            row.id,
-            project,
-            config,
-            &super::workspaces::repos_dir(state),
-        )
-    })
-}
-
-/// The directory under `roots` a local path names (a local launch's
-/// directory, `atem message send --path`): found by identity
-/// ([`Roots::locate`](super::workspaces::Roots::locate)), also when the
-/// path reaches its root through a symlink above it (macOS's `/tmp`: the
-/// same path under the root, canonical above it), and only when `path`
-/// itself is that directory (not a symlink to it).
-pub fn locate_local(
-    roots: &super::workspaces::Roots,
-    path: &Path,
-) -> Option<super::workspaces::Resolved> {
-    let at = roots.locate(path).or_else(|| {
-        let canonical = std::fs::canonicalize(path).ok()?;
-        let at = roots.locate(&canonical)?;
-        path.ends_with(at.path()).then_some(at)
-    })?;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    (!meta.file_type().is_symlink() && super::workspaces::DirId::of(&meta).same(&at.id()))
-        .then_some(at)
-}
-
-/// Whether a launch in `at` leaves the repo's own agent configuration out
-/// (designs/agent-workspaces.md §5; ruling R6): decided by content, never by
-/// a record. Every directory from `/` down to `at` is looked at
-/// ([`created_clones_on`](super::workspaces::created_clones_on)): the
-/// configuration loads only if each of Atem's clones found there is of a
-/// repo `config` lists with `agent_config = true`. Off for a clone of no
-/// listed repo, one whose `<slug>.git` several repos share with at least
-/// one of them without it, and a `.git` file another user owns (its repo
-/// can't be told).
-pub fn repo_config_off(
-    config: &Config,
-    at: &super::workspaces::Resolved,
-    repos_dir: &Path,
-) -> bool {
-    super::workspaces::created_clones_on(&at.dirs_from_slash(), repos_dir)
-        .iter()
-        .any(|(_, clone)| {
-            let Some(clone) = clone else {
-                return true;
-            };
-            let mut repos = config
-                .repos
-                .iter()
-                .filter(|r| {
-                    format!("{}.git", super::workspaces::repo_slug(&r.repo)) == clone.bare_name
-                })
-                .peekable();
-            repos.peek().is_none() || repos.any(|r| !r.agent_config)
-        })
-}
-
-/// The workspace a launch runs in, as its record keeps it: the workspace's
-/// id and project key, as resolved when the launch was reserved (the
-/// project of the tasks waiting for its session).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LaunchedWorkspace {
-    pub id: String,
-    pub project: String,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LaunchRecord {
     pub principal: String,
@@ -1011,7 +862,7 @@ pub struct LaunchRecord {
     pub status: LaunchStatus,
     /// The workspace it launches in, as resolved when it was reserved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<LaunchedWorkspace>,
+    pub workspace: Option<super::workspace_launch::LaunchedWorkspace>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -6652,8 +6503,21 @@ profile_id = "backend-codex"
         ))
         .unwrap();
         assert!(error.contains("repo is listed twice"), "{error}");
+        // A pattern listed twice: the wire's bounds refuse it (review I2).
+        let error = v2_error(&repo(&format!(
+            "repo = \"github.com/agora-build/atem\"\n{url}\nrefs = [\"main\", \"release/*\", \"main\"]"
+        )))
+        .unwrap();
+        assert!(
+            error.starts_with(
+                "repo `github.com/agora-build/atem`: ref pattern \"main\" is listed twice"
+            ),
+            "{error}"
+        );
         // A route's paths.
-        for path in ["/abs", "a/../b", "..", "a//b", "a/", "."] {
+        for path in [
+            "/abs", "a/../b", "..", "a//b", "a/", ".", ".hidden", "a/.cache",
+        ] {
             let error = v2_error(&format!("{PROFILE}paths = [{path:?}]")).unwrap();
             assert!(
                 error.starts_with(&format!("route `backend`: paths: {path:?} must be")),

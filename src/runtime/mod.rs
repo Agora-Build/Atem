@@ -27,6 +27,7 @@ pub mod worker;
 pub mod worker_approvals;
 pub mod worker_chat;
 pub mod worker_protocol;
+pub mod workspace_launch;
 pub mod workspaces;
 
 #[cfg(test)]

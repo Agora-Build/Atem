@@ -1,6 +1,7 @@
 //! Same-runtime collaboration, using the host's ordinary receipt scheduler.
 use super::delegated_remote_stops::Stop;
 use super::delegated_send_pass::{OUTBOX_UNAVAILABLE, SEAL_UNAVAILABLE};
+use super::workspace_bridge::LaunchWorkspaceError;
 use super::*;
 use crate::runtime::collab::results::{
     self, Binding, EarlyEnd, Origin, OriginRoute, Reply, ReplyState, ResultRow, ReturnGrant,
@@ -118,8 +119,14 @@ fn publication_refused(detail: &str) -> bool {
         || detail == super::delegated_send_pass::SENDERS_OFF
         || detail.starts_with("ambiguous vault reference")
         || detail.starts_with("limit:")
-        || super::workspace_bridge::launch_refused(detail)
 }
+
+/// What a send waiting for its launch's workspace (its project being read
+/// off the pass, ruling R7) shows while it waits, as a publication with
+/// nothing to publish if it had none.
+pub(super) const WORKSPACE_WAIT: &str = "reading the launch's workspace; the send waits";
+/// How soon a send waiting for its launch's workspace is tried again.
+const WORKSPACE_RETRY_MS: u64 = 2_000;
 
 impl HostBridge {
     fn collab_origin(
@@ -1593,14 +1600,51 @@ impl HostBridge {
                 },
             )?;
         } else {
-            self.collab_accept(
+            let accepted = self.collab_accept(
                 atem_id,
                 &message,
                 &source,
-                (request.launch, request.workspace.as_ref()),
+                collab_launch_bridge::LaunchAsk {
+                    launch: request.launch,
+                    workspace: request.workspace.as_ref(),
+                },
                 sessions,
                 remote.as_ref(),
-            )?;
+            );
+            match accepted {
+                // Its launch's workspace is being read off the pass: the
+                // send waits as a publication with nothing to publish,
+                // accepted on a later pass (never failed back for it).
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<LaunchWorkspaceError>(),
+                        Some(LaunchWorkspaceError::Reading)
+                    ) =>
+                {
+                    let store = self.work.store.as_ref().unwrap();
+                    collab::reserve_context(
+                        store,
+                        &self.work.config.collab,
+                        &message,
+                        &collab::Publication {
+                            atem_id: atem_id.into(),
+                            origin: source.clone(),
+                            launch: request.launch,
+                            workspace: request.workspace.clone(),
+                            context: Vec::new(),
+                            remote,
+                        },
+                    )?;
+                    collab::publication_state(
+                        store,
+                        &message.message_id,
+                        "publishing",
+                        WORKSPACE_WAIT,
+                        host_now().wall_ms.saturating_add(WORKSPACE_RETRY_MS),
+                    )?;
+                }
+                other => other?,
+            }
         }
         Ok(message.message_id)
     }
@@ -1620,7 +1664,7 @@ impl HostBridge {
         atem_id: &str,
         message: &Message,
         origin: &Origin,
-        (launch, workspace): (bool, Option<&collab::SendWorkspace>),
+        ask: collab_launch_bridge::LaunchAsk<'_>,
         sessions: &BTreeMap<SessionId, BrokerSession>,
         remote: Option<&RemotePart>,
     ) -> Result<()> {
@@ -1655,7 +1699,7 @@ impl HostBridge {
         }
         let from = message.from_session.as_deref().unwrap();
         let early = self.collab_origin_end(origin, sessions);
-        let plan = self.collab_resolve(atem_id, message, launch, workspace, sessions)?;
+        let plan = self.collab_resolve(atem_id, message, ask, sessions)?;
         let resolved = &plan.tasks;
         let mut work = Vec::new();
         for r in resolved {
@@ -1877,7 +1921,10 @@ impl HostBridge {
                         &publication.atem_id,
                         &message,
                         &publication.origin,
-                        (publication.launch, publication.workspace.as_ref()),
+                        collab_launch_bridge::LaunchAsk {
+                            launch: publication.launch,
+                            workspace: publication.workspace.as_ref(),
+                        },
                         cx.sessions,
                         publication.remote.as_ref(),
                     )
@@ -1885,7 +1932,22 @@ impl HostBridge {
                 if let Err(error) = result {
                     let detail = error.to_string();
                     let store = self.work.store.as_ref().unwrap();
-                    if publication_refused(&detail) {
+                    // Its launch's workspace, by kind: refused for good,
+                    // waiting for its project to be read (soon again, no
+                    // backoff counted), or unavailable for now (the usual
+                    // backoff, its own words).
+                    let workspace = error.downcast_ref::<LaunchWorkspaceError>();
+                    if let Some(LaunchWorkspaceError::Refused(why)) = workspace {
+                        collab::publication_state(store, &id, "refused", why, 0)?;
+                    } else if let Some(LaunchWorkspaceError::Reading) = workspace {
+                        collab::publication_state(
+                            store,
+                            &id,
+                            "publishing",
+                            WORKSPACE_WAIT,
+                            now.saturating_add(WORKSPACE_RETRY_MS),
+                        )?;
+                    } else if publication_refused(&detail) {
                         collab::publication_state(store, &id, "refused", &detail, 0)?;
                     } else {
                         let delay = 1_000u64
@@ -1895,17 +1957,20 @@ impl HostBridge {
                             "UPDATE publications SET attempts=attempts+1 WHERE message_id=?1",
                             [&id],
                         )?;
-                        // The outbox's own reason, or the relay's.
+                        // The outbox's own reason, the launch's
+                        // workspace's, or the relay's.
                         let retry = if detail == SEAL_UNAVAILABLE {
-                            OUTBOX_UNAVAILABLE
+                            OUTBOX_UNAVAILABLE.to_string()
+                        } else if workspace.is_some() {
+                            format!("{detail}; the send will retry")
                         } else {
-                            "relay unreachable; publication will retry"
+                            "relay unreachable; publication will retry".to_string()
                         };
                         collab::publication_state(
                             store,
                             &id,
                             "publishing",
-                            retry,
+                            &retry,
                             now.saturating_add(delay),
                         )?;
                     }

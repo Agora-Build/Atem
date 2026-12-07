@@ -7,7 +7,7 @@
 
 use super::r9::{Out, Router, client_ms};
 use super::r9log::{self, TestLog, auth};
-use super::{home_workspace, within};
+use super::{home_workspace, launch_answer, within};
 use atem_client::connect::{Attached, Event, Identity};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
@@ -282,13 +282,11 @@ impl Dev {
     pub fn session(&mut self, r: &mut Router, rig: &impl HostRig) -> Value {
         let rid = uuid();
         let host = self.ids.json();
-        let launch = self.request(
-            r,
-            json!({"op":"host_launch","host":host,"request_id":rid,
-                "profile_id":"backend","profile_revision":1,
-                "expires_at":r9log::host_now().wall_ms + 60_000,
-                "workspace":home_workspace(&rig.home())}),
-        );
+        let request = json!({"op":"host_launch","host":host,"request_id":rid,
+            "profile_id":"backend","profile_revision":1,
+            "expires_at":r9log::host_now().wall_ms + 60_000,
+            "workspace":home_workspace(&rig.home())});
+        let launch = launch_answer(|| self.request(r, request.clone()));
         assert!(launch["result"].is_object(), "{launch}");
         let deadline = Instant::now() + WAIT;
         loop {

@@ -11,6 +11,16 @@ use atem_client::session::{
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
+/// A send's `--launch` and the workspace it names (`collab_accept`): a
+/// route launching on message starts an agent only when `launch`, in
+/// `workspace` or the route's own; one whose agent already runs (or whose
+/// launch is under way) takes the send there, whatever `workspace` names.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct LaunchAsk<'a> {
+    pub(super) launch: bool,
+    pub(super) workspace: Option<&'a SendWorkspace>,
+}
+
 pub(super) struct LocalLaunch {
     record: LaunchRecord,
     route: Route,
@@ -25,19 +35,24 @@ pub(super) struct Resolution {
 
 impl HostBridge {
     /// `message`'s selectors resolved once, against the live sessions and
-    /// the launches under way; with `launch` (the send's `--launch`), a
+    /// the launches under way; with `ask.launch` (the send's `--launch`), a
     /// session started on each route a selector names that launches on
-    /// message and has no agent, in `workspace` (the send's) or the
-    /// route's own (`local_launch_workspace`: none of them refuses the
-    /// send).
+    /// message and has no agent (none running, none under way), in
+    /// `ask.workspace` (the send's) or the route's own
+    /// (`local_launch_workspace`: none of them refuses the send, a project
+    /// still being read makes it wait, `LaunchWorkspaceError`). A route
+    /// whose agent already runs takes the send there, wherever it runs:
+    /// the workspace a send names is used only for a launch. A workspace
+    /// record may be written here for a launch that no task then takes
+    /// (bookkeeping only).
     pub(super) fn collab_resolve(
         &mut self,
         atem_id: &str,
         message: &Message,
-        launch: bool,
-        workspace: Option<&SendWorkspace>,
+        ask: LaunchAsk<'_>,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Result<Resolution> {
+        let LaunchAsk { launch, workspace } = ask;
         let Destination::Select {
             selectors, budget, ..
         } = &message.recipients[0].destination
@@ -267,12 +282,12 @@ impl HostBridge {
             let guard = Arc::new(move || {
                 flag.load(Ordering::SeqCst)
                     && host_now().wall_ms < expires_at
-                    && Config::load(&dir).is_ok_and(|c| {
-                        c.enabled
-                            && c.profile(&approved.id) == Some(&approved)
-                            && c.route(&approved_route.id) == Some(&approved_route)
-                            && at.still(&c)
-                    })
+                    && crate::runtime::workspace_launch::still_approved(
+                        &dir,
+                        &approved,
+                        Some(&approved_route),
+                        &at,
+                    )
             });
             let status = launch.record.status;
             self.work.pending.insert(

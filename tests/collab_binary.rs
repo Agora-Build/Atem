@@ -27,6 +27,8 @@ struct Rig {
     runtime: Option<Child>,
     config: String,
     context_hook: bool,
+    /// `ATEM_TEST_PTY_FAULTS` for the runtime (debug builds' hooks).
+    faults: Option<PathBuf>,
 }
 
 /// `runtime.toml`'s `[workspaces]` with the sandbox's home (canonical) as
@@ -98,6 +100,7 @@ paths = ["{route}"]
             runtime: None,
             config,
             context_hook: false,
+            faults: None,
         }
     }
 
@@ -110,6 +113,9 @@ paths = ["{route}"]
         command.env_clear();
         if self.context_hook {
             command.env("ATEM_TEST_CONTEXT_DIR", context);
+        }
+        if let Some(faults) = &self.faults {
+            command.env("ATEM_TEST_PTY_FAULTS", faults);
         }
         self.runtime = Some(
             command
@@ -3164,6 +3170,37 @@ fn a_failed_launch_fails_its_task() {
             .len(),
         1
     );
+}
+
+/// A launch whose workspace goes while it waits for its spawn (held there,
+/// `hold_launches`): the spawn's check finds the directory gone, the
+/// launch fails and so does its task; nothing starts.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS hook"
+)]
+fn a_launch_whose_workspace_went_before_its_spawn_fails_its_task() {
+    let mut rig = Rig::unstarted();
+    let faults = rig.sandbox.dir.path().join("faults");
+    std::fs::create_dir_all(&faults).unwrap();
+    rig.faults = Some(faults.clone());
+    rig.start();
+    let _ = configure_launch(&mut rig);
+    std::fs::write(faults.join("hold_launches"), "").unwrap();
+    let (_, a) = rig.launch("a", "sender");
+    let id = rig.send_launch(&a, 1, "c", "a workspace that goes");
+    within("the task waiting for its launch", || {
+        rig.status(&id)["tasks"][0]["state"] == "blocked"
+    });
+    std::fs::remove_dir_all(rig.sandbox.home.join("c")).unwrap();
+    std::fs::remove_file(faults.join("hold_launches")).unwrap();
+    within("failed launch task", || {
+        rig.status(&id)["tasks"][0]["state"] == "failed"
+    });
+    let detail = rig.status(&id)["tasks"][0]["detail"].clone();
+    assert!(detail.as_str().unwrap().contains("launch"), "{detail}");
+    assert_eq!(rig.sessions(), 1, "only the sender");
 }
 
 /// A local task queued behind a busy agent, then `runtime.toml` changed by

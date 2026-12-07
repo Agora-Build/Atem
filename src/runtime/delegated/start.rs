@@ -751,7 +751,7 @@ pub struct StartLaunch {
     pub admission: Admission,
     pub profile: Profile,
     /// Where it runs (designs/agent-workspaces.md §5).
-    pub workspace: crate::runtime::host_work::ResolvedWorkspace,
+    pub workspace: crate::runtime::workspace_launch::ResolvedWorkspace,
     /// `expires_at`, compared with the delegated clock.
     pub expires_at: u64,
 }

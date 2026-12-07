@@ -37,6 +37,8 @@ pub struct SendRequest {
 /// §6): a recorded one (`--workspace ws-…`), a directory under a root
 /// (`--path <root>/<path>`, absolute, found as a local launch's is), or a
 /// new one (`--create [--repo … --ref … --branch …]`, not built yet).
+/// Used only when a launch starts: a route whose agent already runs, in
+/// whatever workspace, or whose launch is under way, takes the send there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SendWorkspace {

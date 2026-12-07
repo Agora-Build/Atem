@@ -296,10 +296,10 @@ pub enum MessageCommands {
         launch: bool,
         #[arg(long, default_value = "24h")]
         expires: String,
-        /// With --launch: start the agent in this recorded workspace (ws-…)
+        /// With --launch: start the agent in this recorded workspace (ws-…). Used only when a launch starts: a route whose agent already runs (or is starting) gets the message there
         #[arg(long, requires = "launch", conflicts_with_all = ["path", "create"])]
         workspace: Option<String>,
-        /// With --launch: start the agent in this directory under a workspace root
+        /// With --launch: start the agent in this directory under a workspace root. Used only when a launch starts: a route whose agent already runs (or is starting) gets the message there
         #[arg(long, requires = "launch", conflicts_with = "create")]
         path: Option<std::path::PathBuf>,
         /// With --launch: start the agent in a new workspace (not available yet)

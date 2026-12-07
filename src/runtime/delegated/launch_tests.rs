@@ -428,6 +428,22 @@ fn an_unclearable_reason_fails_at_once_never_outcome_unknown() {
         );
         assert!(spawn(&mut rig, root, &launches[0]).await.is_some());
         failed_with(&rig, &id, details::ROUTE_CHANGED);
+        // So does its workspace, changed before its spawn (review M4):
+        // another directory in its place.
+        configure(&mut rig, root, &phone_toml(root, 1));
+        let id = phone_launch(&mut rig, &phone, 60_000);
+        let launches = handed(&mut rig);
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].check.as_ref().unwrap()(), PreSpawn::Go);
+        std::fs::rename(root.join("project"), root.join("project-moved")).unwrap();
+        std::fs::create_dir(root.join("project")).unwrap();
+        assert_eq!(
+            launches[0].check.as_ref().unwrap()(),
+            PreSpawn::Fail(details::ROUTE_CHANGED)
+        );
+        assert!(!(launches[0].guard)());
+        assert!(spawn(&mut rig, root, &launches[0]).await.is_some());
+        failed_with(&rig, &id, details::ROUTE_CHANGED);
         assert_eq!(rig.sessions.len(), 1, "nothing spawned");
     });
 }

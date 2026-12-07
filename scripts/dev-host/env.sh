@@ -194,8 +194,8 @@ setup() {
   # $ROOT/work is runtime.toml's workspace root: no other user may write it, or its
   # profile's directory under it (designs/agent-workspaces.md section 2).
   chmod go-w "$ROOT/work" "$work"
-  # A profile's project is its directory's project key: `local:<folder>` only outside a Git
-  # checkout (designs/agent-hosting.md §2).
+  # A session's project is its workspace directory's project key: `local:<folder>` only outside
+  # a Git checkout (designs/agent-workspaces.md section 3).
   if command -v git >/dev/null 2>&1 && git -C "$work" rev-parse --show-toplevel >/dev/null 2>&1; then
     die "$work is inside a Git checkout, so its project isn't local:$PROFILE: unpack the artifact outside any checkout"
   fi
