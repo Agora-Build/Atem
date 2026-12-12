@@ -206,10 +206,11 @@ Where a launched agent works: a directory under one of the owner's
 `[workspaces] roots` ([../agent-workspaces.md](../agent-workspaces.md) §3
 and §4; the Stage 1 wire agreed with Astation, #120 comment 7476817767).
 The host lists `host.workspaces` while hosting is on; with it off, the
-requests below are `busy`, as `host_profiles` is (§1). Built now (Stage 1):
-launches into existing workspaces, `workspace_list` and `workspace_browse`.
-`{create}` and `workspace_delete` answer `busy` until created workspaces are
-built (Stage 2).
+requests below are `busy`, as `host_profiles` is (§1). Built: launches into
+existing workspaces, `workspace_list` and `workspace_browse` (Stage 1), and
+created workspaces, `{create}` and `workspace_delete` (Stage 2: the wire
+still needs Astation's agreement before release; the readings are marked
+and listed at the end of this section).
 
 | Op | Fields | Result `kind` | Op (§2) |
 |---|---|---|---|
@@ -237,8 +238,33 @@ profile". Both are reads: nothing is reserved or granted.
   under a root, not the root). The directory is recorded as a workspace the
   first time it is used; one inside a workspace Atem created is that
   workspace.
-- `{"create": {…}}`: `busy`, "creating workspaces isn't available yet"
-  (Stage 2).
+- `{"create": {…}}`: create a workspace and launch in it. The fields (all
+  optional, `deny_unknown_fields`): `root` and `path` together (where: a
+  new directory whose parent exists under a root, by the path rules
+  below), or `name` alone (the default spot: the first root, at
+  `<root>/<name>`, or `<root>/<repo-slug>-<ws-id>` without one); `repo` and
+  `ref` (`{"branch": …}` or `{"tag": …}`) together, a fresh worktree of a
+  repo `[[repos]]` lists, detached at the ref; `branch`, only with a repo,
+  a new branch for it; with neither repo nor ref, an empty directory. The
+  host refuses at the request, before anything is made (`forbidden` with a
+  fixed detail): "not a repo this host may clone", "the ref isn't one its
+  repo's patterns allow", the path rules' details, "the path already
+  exists", a scoped caller's project out of scope ("the workspace's
+  project isn't in the caller's scope"), and a Codex launch into a repo
+  whose agent configuration is off (below); `busy`, "the most workspaces
+  Atem may create exist", when `[workspaces] max` created workspaces exist
+  or are being prepared. Otherwise the launch is reserved `starting`
+  while the workspace is prepared (a clone and fetch of one ref for a Git
+  workspace, off the host's pass), then started as any launch is; a
+  preparation that fails, or a workspace not ready by the launch's
+  `expires_at`, makes the launch `failed` with a `detail` ("its workspace
+  couldn't be created: " and the reason: "the repo couldn't be cloned",
+  "the ref couldn't be fetched", "the worktree couldn't be added", "too
+  little free disk space for a new workspace" for `min_free_gb`, …). The
+  new workspace is recorded `ready` and found by `workspace_list` as a
+  `created` one. A retry of the same `request_id` is answered from the
+  launch's record and never prepares another. `--create` of a launch on
+  message isn't built (a local send is refused).
 
 A root itself is never a workspace (Atem's reading, for Astation): a
 launch never names one (`path` `""` is refused, above), a `{"id"}` of a
@@ -377,9 +403,37 @@ root itself, checked as a launch's `{root, path}` is:
   caller scoped to `projects`, is a plain directory whose launch key can't
   be read (Atem's readings below).
 
-**`workspace_delete`.** `busy`, "deleting workspaces isn't available yet",
-until created workspaces are built (Stage 2). A reader already refuses
-`discard: false` (`discard` is `true` or absent).
+**`workspace_delete`.** Deletes a workspace Atem created (`view`: any caller
+the host admits, a scoped caller only one whose project its scope holds).
+`request_id` is a UUID v4 kept across retries; `discard` is `true` or absent
+(`false` is `invalid_request`). The answer is `{"kind":"workspace_deleted",
+"request_id":"…","workspace_id":"ws-…"}`, or an error:
+
+- `forbidden`: "no such workspace" (no live record, or, for a caller scoped
+  to `projects`, a workspace whose project its scope doesn't hold:
+  answered as for a missing one), "not a workspace Atem created" (an
+  existing directory, a failed record, or a record whose content no longer
+  proves Atem made it);
+- `busy`: "a session runs in it" (even with `discard: true`); without
+  `discard`, its work counted (uncommitted entries, unpushed commits,
+  "its Git state couldn't be read", "its remote couldn't be fetched to
+  check its work"); "it changed while being checked" (its content changed
+  between the listing and the removal); "a filesystem is mounted in it";
+  "the workspace is being prepared"; "the workspace is being deleted"; "the
+  last run's workspaces are being settled" (a delete waits for the start's
+  settling); "too many workspaces are being deleted"; and "the workspace
+  is being checked and deleted", the first ask's answer while the job
+  runs (a retry with the same `request_id` gets the job's answer, kept 10
+  seconds after it was first given);
+- `request_id_reused`: the same `request_id` with another `workspace_id`,
+  `discard` or sender.
+
+A delete that removed its workspace is recorded with its `request_id`; the
+same request again is `workspace_deleted`, whatever became of the record
+since. The refusal order, what `discard` lists in `runtime.log` and what a
+removal does to the directory are
+[../agent-workspaces.md](../agent-workspaces.md) §3, "Explicit delete" and
+"How a workspace is removed".
 
 **Atem's readings, for Astation** (each in the shared core and its
 vectors, `fixtures/host-work/requests-v1.json`):
@@ -440,6 +494,53 @@ vectors, `fixtures/host-work/requests-v1.json`):
   facts, project keys included, up to 5 minutes old; a launch reads its
   directory fresh and checks it again at the spawn.
 - A root itself is never a workspace (above).
+
+**Atem's readings, for Astation (Stage 2: created workspaces).** Each of
+these is built and tested on the host; the shared core's vectors cover the
+forms, not these behaviours.
+
+- **The refusal order of `workspace_delete`:** scope (as for a missing
+  workspace), then created (by record, content, identity and the clone's
+  worktree registry), then live (a session in it or under it, a launch
+  waiting for it, by record, path or identity, even with `discard`), then
+  safety without `discard`.
+- **Containment.** A session in a directory under a workspace counts as a
+  session in it; so does a session whose worker can't be trusted (its
+  agent may still run). A workspace being removed takes no launch (`busy`,
+  "the workspace is being deleted").
+- **`discard`.** It overrides unsaved work only; never a live session, never
+  Git that couldn't tell. What it discards is logged before the removal
+  (the first 32 uncommitted entries and unpushed commits, then "and N
+  more"), the content is listed again just before it, and a change answers
+  `busy`.
+- **Expiry.** Created Git workspaces only, idle `idle_days` (0 never), once
+  a day and five minutes after a start; kept, with their work, when not
+  safe to remove; a created non-Git directory never expires.
+- **What never goes:** an existing directory; a created workspace with a
+  live session or unsaved work (without `discard`); an empty created
+  directory an agent ran `git init` in (no longer proven Atem's: the owner
+  removes it); the worktree metadata of a directory the owner removed (its
+  record is retired, the entry stays locked in the clone); a bare clone
+  holding a local branch with commits on no remote or a stash, or one
+  with a worktree entry. A bare clone with an empty worktree registry for
+  `idle_days` is pruned.
+- **A scoped create of an unnamed empty directory is `forbidden`.** An
+  integration scoped to `projects` that creates an empty directory without
+  `name` and without `{root, path}` would get a directory named by its new
+  id, in no scope; with a name, its key is `local:<name>`, which its scope
+  must hold.
+- **Codex into a clone whose repo has `agent_config = false`** is
+  `forbidden` at the request and at the spawn (above).
+- **The launch `detail`.** `LaunchStatus.detail`, on `failed` only, at most
+  1024 bytes, not blank, no Cc or Cf character, never `null`; the text
+  names no path or URL. A host that wrote one can't be read back by an
+  older build (move `runtime/host-work.sqlite` aside to downgrade).
+- **The first-ask `busy`.** A `workspace_delete` is a job off the host's
+  pass: its first ask is `busy`, "the workspace is being checked and
+  deleted", and the client asks again with the same `request_id`.
+- **A branch name** is checked as ref names are (their format, no leading
+  `-`), not against the `refs` patterns, which match the ref being
+  cloned.
 
 ## 4. Directed work
 

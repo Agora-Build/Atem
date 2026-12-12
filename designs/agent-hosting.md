@@ -5,11 +5,13 @@ Status: implemented and released (Atem v0.8.2; principals default to the paired 
 native member's or a covered service's task while its sender is offline) is also used by the
 ordinary host-sender opt-in described in section 2. The debug hook in section 14 remains available
 for isolated development.
-**Agent workspaces, Stage 1** ([agent-workspaces.md](agent-workspaces.md)):
+**Agent workspaces, Stages 1 and 2** ([agent-workspaces.md](agent-workspaces.md)):
 `runtime.toml` version 2 (profiles name no directory), launches into
-workspaces under the owner's roots, routes that cover any workspace, and
-`workspace_list` and `workspace_browse`. Created workspaces (Stage 2) aren't
-built.
+workspaces under the owner's roots, routes that cover any workspace,
+`workspace_list` and `workspace_browse`, and created workspaces (`{create}`
+in `host_launch`, `workspace_delete`, idle expiry, the pruning of bare
+clones, `atem status`'s `Workspaces:`). Not built: launch on message with a
+created workspace.
 **Not implemented:** OS service installation and boot startup, automatic
 remote launch when work arrives, and durable delivery through the Station (outbox,
 replay, offline senders); section 12 lists the rest.
@@ -72,7 +74,7 @@ enabled = true
 [workspaces]
 roots = ["~/Dev"]                               # every workspace lives under one of these
 
-# [[repos]]                                     # what Atem may clone (created workspaces, Stage 2)
+# [[repos]]                                     # what Atem may clone into created workspaces
 # repo = "github.com/your-org/backend"
 # url = "git@github.com:your-org/backend.git"
 # refs = ["main", "release/*"]                  # default ["*"]
@@ -125,8 +127,13 @@ this user's private group), its ancestors this user's or the system's, and
 no root inside another. A workspace is any directory under a root (not
 hidden, every directory on its way this user's and writable by no one
 else); Atem records one the first time an agent runs in it, in
-`runtime/workspaces.sqlite`. `idle_days`, `max` and `min_free_gb` bound
-created workspaces (Stage 2). `[[repos]]` (at most 64) bounds what Atem may
+`runtime/workspaces.sqlite`. `idle_days` (default 14), `max` (64) and
+`min_free_gb` (10) bound the workspaces Atem creates: a created Git
+workspace idle `idle_days` days with nothing unsaved expires (0: never; a
+created non-Git directory never does, and `workspace_delete` removes
+either); a `host_launch` that would make more than `max` is `busy`; a
+launch whose workspace would go where less than `min_free_gb` is free
+fails with that reason. `[[repos]]` (at most 64) bounds what Atem may
 clone: `repo` is the project key of its `origin`, `url` how to clone it
 (never sent to a client), `refs` its branch and tag patterns (1 to 64, each
 once; `main` exact, `release/*` any name under it, `*` every name; default
@@ -145,7 +152,12 @@ and Codex is refused (its CLI, 0.173.0, has no flag that keeps a
 project's configuration out: owner decision 2026-12-12; `forbidden`,
 naming `agent_config = true` as the way to allow it). A root itself is
 never a workspace: a session in a root itself belongs to no workspace, as
-one outside every root.
+one outside every root. A created workspace is an empty directory or a
+worktree of one bare clone per repo, kept in `runtime/repos/` (the repo's
+last segment, 8 hex of its key's hash, `.git`); how one is made, deleted,
+expired and pruned is [agent-workspaces.md](agent-workspaces.md) §3.
+`atem runtime check` warns for a `[[repos]]` entry whose `repo` isn't the
+normalized project key of its `url` (the clone's sessions take the url's).
 
 A route (`id`, `revision`, `profile_id`, `principals`) names a profile and who
 may send work to sessions that match it; its `revision` follows the profile's
@@ -450,9 +462,11 @@ owner's local consent in `runtime.toml`.
    `host_profiles` (only profiles it may use are listed), finds a workspace
    (`workspace_list`, `workspace_browse`) and sends `host_launch` with a new
    request id, the profile id and revision, an expiry ≤ 24 h ahead and the
-   workspace: a recorded one (`{"id"}`) or an existing directory
-   (`{"root", "path"}`, the root as `runtime.toml` spells it). `{"create"}`
-   is `busy` until created workspaces are built.
+   workspace: a recorded one (`{"id"}`), an existing directory
+   (`{"root", "path"}`, the root as `runtime.toml` spells it) or one to
+   create (`{"create"}`: an empty directory or a worktree of an allowed
+   repo; the launch stays `starting` while it is prepared, and a failed
+   preparation is `failed` with a `detail`).
 2. The runtime checks the workspace on disk (protocol host-work-v1 §3,
    "Workspaces": a fixed detail for each refusal, naming no path) and reads
    its project off its pass: a directory not read in the last minute answers
