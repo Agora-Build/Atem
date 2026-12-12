@@ -42,6 +42,11 @@ pub const AUTHORIZATION_EXPIRED: &str = "sender's authorization expired";
 /// The detail of a launch found `starting` at a start whose workspace (one
 /// it was creating) never got ready: nothing was spawned.
 pub const NEVER_READY: &str = "its workspace was never ready; nothing was started";
+/// The detail of a launch found `starting` at a start whose workspace (one
+/// it created) was ready but which was never handed to the launcher (it
+/// waited for its sender, its scope's comparison or its class): nothing was
+/// spawned.
+pub const NOT_HANDED: &str = "its workspace was ready, but it never started; nothing was started";
 /// The detail of a task whose record this build can't read
 /// (`Store::fail_unreadable`).
 pub const RECORD_UNREADABLE: &str = "record unreadable";
@@ -2962,10 +2967,12 @@ impl Store {
     }
 
     /// At a start: a launch still starting is started (its worker is
-    /// live), failed when the workspace it created never got ready (only a
-    /// `{create}` launch's, `LaunchedWorkspace::created`; `never_ready` of
-    /// its id: its record still `preparing`, `failed`, or missing;
-    /// [`NEVER_READY`]), else of unknown outcome; and a
+    /// live), failed when it created its workspace (`{create}`,
+    /// `LaunchedWorkspace::created`) and was never handed to the launcher
+    /// (`LaunchedWorkspace::handed`, written before it is): [`NEVER_READY`]
+    /// when that workspace never got ready (`never_ready` of its id: its
+    /// record still `preparing`, `failed`, or missing), else
+    /// [`NOT_HANDED`]; else of unknown outcome; and a
     /// task found submitting is of unknown outcome; neither is ever retried. Identities stay for the life of
     /// the database (`drop_payloads` drops payloads only), so a retry is
     /// always answered from its record, never turned into new work. A
@@ -2986,15 +2993,16 @@ impl Store {
                 .and_then(|id| sessions.get(&id));
             if session.is_some_and(|s| s.process_gen == record.status.process_gen && s.is_live()) {
                 record.status.state = LaunchState::Started;
-            } else if record
-                .workspace
-                .as_ref()
-                .is_some_and(|w| w.created && never_ready(&w.id))
-            {
-                // Its workspace (one it created) never got ready: nothing
-                // was spawned (a launch goes to the launcher only then).
+            } else if let Some(w) = record.workspace.as_ref().filter(|w| w.created && !w.handed) {
+                // A launch that creates its workspace goes to the launcher
+                // only once its record says so: this one never did, so
+                // nothing was spawned.
+                let detail = match never_ready(&w.id) {
+                    true => NEVER_READY,
+                    false => NOT_HANDED,
+                };
                 record.status.state = LaunchState::Failed;
-                record.status.detail = Some(NEVER_READY.into());
+                record.status.detail = Some(detail.into());
             } else {
                 record.status.state = LaunchState::OutcomeUnknown;
             }

@@ -33,9 +33,9 @@ use std::time::{Duration, Instant};
 /// What a directory's content says, read off the async pass
 /// ([`DirFacts::read`]): its project key (none when it couldn't be read,
 /// ruling R10: never guessed), and each of Atem's clones from `/` down to
-/// it (the bare clone's `<slug>.git`; none for a `.git` file another user
-/// owns, whose repo can't be told). A list reads its workspaces' Git work
-/// on its own ([`GitWork`], `workspace_requests.rs`).
+/// it (the bare clone's `<slug>-<8 hex>.git`; none for a `.git` file
+/// another user owns, whose repo can't be told). A list reads its
+/// workspaces' Git work on its own ([`GitWork`], `workspace_requests.rs`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirFacts {
     pub project: Option<String>,
@@ -105,31 +105,45 @@ impl GitWork {
     /// whatever Git can't tell (a failure, a timeout, the deadline, no
     /// slot: a worktree whose gitdir is gone, a repository another user
     /// owns or a damaged one) is [`GitWork::UNKNOWN`], never clean; a
-    /// repository with no commit has none unpushed. Blocking.
+    /// repository with no commit has none unpushed. With `start`, the
+    /// commit a created workspace started from (`WorkspaceRow::start`),
+    /// what it reaches counts as pushed too (its ref was the remote's when
+    /// it was fetched: a checkout at a tag on no branch, never moved, holds
+    /// nothing unpushed); one Git no longer has is left out (the rule
+    /// without it). Blocking.
     pub fn read(
         at: &Resolved,
         per_call: Duration,
         deadline: Instant,
         slots: Option<&Slots>,
+        start: Option<&str>,
     ) -> GitWork {
-        Self::read_into(at, per_call, deadline, slots, None)
+        Self::read_into(at, per_call, deadline, slots, start, None)
     }
 
     /// [`GitWork::read`], with what the work is listed (a created
     /// workspace's removal: what it would lose, `lifecycle.rs`): its
     /// uncommitted entries and its unpushed commits, the first
     /// [`MAX_LISTED`] of each, and how many there are. Nothing is listed
-    /// when Git couldn't tell. Blocking.
-    /// Its Git calls counted in `groups` (killed with them at an orderly
-    /// stop).
+    /// when Git couldn't tell. `start` as [`GitWork::read`] takes it. Its
+    /// Git calls counted in `groups` (killed with them at an orderly stop).
+    /// Blocking.
     pub fn listed(
         at: &Resolved,
         per_call: Duration,
         deadline: Instant,
         groups: Option<&Groups>,
+        start: Option<&str>,
     ) -> (GitWork, WorkList) {
         let mut list = WorkList::default();
-        let work = Self::read_into(at, per_call, deadline, None, Some((&mut list, groups)));
+        let work = Self::read_into(
+            at,
+            per_call,
+            deadline,
+            None,
+            start,
+            Some((&mut list, groups)),
+        );
         if work.unknown {
             list = WorkList::default();
         }
@@ -163,6 +177,7 @@ impl GitWork {
         per_call: Duration,
         deadline: Instant,
         slots: Option<&Slots>,
+        start: Option<&str>,
         listing: Option<(&mut WorkList, Option<&Groups>)>,
     ) -> GitWork {
         use super::workspaces::git::{GitError, MAX_OUTPUT};
@@ -215,47 +230,76 @@ impl GitWork {
             // No commit yet.
             Err(GitError::Failed { .. }) => false,
             Err(_) => return GitWork::UNKNOWN,
-            Ok(head) => match list {
-                None => {
-                    let commits = ["rev-list", "-n", "1", "HEAD", "--not", "--remotes"];
-                    match run(at.dir(), &commits, left()) {
-                        Ok(commits) => !commits.trim().is_empty(),
-                        Err(_) => return GitWork::UNKNOWN,
-                    }
-                }
-                Some(list) => {
-                    list.head = Some(head.trim().to_string());
-                    let count = ["rev-list", "--count", "HEAD", "--not", "--remotes"];
-                    let Some(n) = run(at.dir(), &count, left())
-                        .ok()
-                        .and_then(|n| n.trim().parse::<usize>().ok())
-                    else {
-                        return GitWork::UNKNOWN;
-                    };
-                    if n > 0 {
-                        let max = MAX_LISTED.to_string();
-                        let commits = [
-                            "-c",
-                            "log.showSignature=false",
-                            "log",
-                            "--no-color",
-                            "--no-decorate",
-                            "--format=%h %s",
-                            "-n",
-                            &max,
-                            "HEAD",
-                            "--not",
-                            "--remotes",
-                        ];
-                        match run(at.dir(), &commits, left()) {
-                            Ok(out) => list.commits = out.lines().map(str::to_string).collect(),
+            Ok(head) => {
+                // What HEAD reaches that no remote branch does, nor the
+                // commit it started from (while Git still has it).
+                let start = match start.filter(|c| super::workspaces::git::is_commit_id(c)) {
+                    None => None,
+                    Some(start) => {
+                        let rev = format!("{start}^{{commit}}");
+                        match run(
+                            at.dir(),
+                            &["rev-parse", "--verify", "--quiet", &rev],
+                            left(),
+                        ) {
+                            Ok(_) => Some(start),
+                            Err(GitError::Failed { .. }) => None,
                             Err(_) => return GitWork::UNKNOWN,
                         }
                     }
-                    list.commit_count = n;
-                    n > 0
+                };
+                let not: Vec<&str> = ["HEAD", "--not", "--remotes"]
+                    .into_iter()
+                    .chain(start)
+                    .collect();
+                match list {
+                    None => {
+                        let commits: Vec<&str> = ["rev-list", "-n", "1"]
+                            .into_iter()
+                            .chain(not.iter().copied())
+                            .collect();
+                        match run(at.dir(), &commits, left()) {
+                            Ok(commits) => !commits.trim().is_empty(),
+                            Err(_) => return GitWork::UNKNOWN,
+                        }
+                    }
+                    Some(list) => {
+                        list.head = Some(head.trim().to_string());
+                        let count: Vec<&str> = ["rev-list", "--count"]
+                            .into_iter()
+                            .chain(not.iter().copied())
+                            .collect();
+                        let Some(n) = run(at.dir(), &count, left())
+                            .ok()
+                            .and_then(|n| n.trim().parse::<usize>().ok())
+                        else {
+                            return GitWork::UNKNOWN;
+                        };
+                        if n > 0 {
+                            let max = MAX_LISTED.to_string();
+                            let commits: Vec<&str> = [
+                                "-c",
+                                "log.showSignature=false",
+                                "log",
+                                "--no-color",
+                                "--no-decorate",
+                                "--format=%h %s",
+                                "-n",
+                                &max,
+                            ]
+                            .into_iter()
+                            .chain(not.iter().copied())
+                            .collect();
+                            match run(at.dir(), &commits, left()) {
+                                Ok(out) => list.commits = out.lines().map(str::to_string).collect(),
+                                Err(_) => return GitWork::UNKNOWN,
+                            }
+                        }
+                        list.commit_count = n;
+                        n > 0
+                    }
                 }
-            },
+            }
         };
         GitWork {
             dirty,
@@ -852,6 +896,7 @@ impl ResolvedWorkspace {
             id: self.id.clone(),
             project: self.project.clone(),
             created: false,
+            handed: false,
         }
     }
 }
@@ -880,9 +925,11 @@ pub fn still_approved(
 /// The workspace a launch runs in, as its record keeps it: the workspace's
 /// id and project key, as resolved when the launch was reserved (the
 /// project of the tasks waiting for its session; none when it couldn't be
-/// read, ruling R10), and whether the launch created it (`{create}`: only
-/// such a launch's workspace can prove, at a start, that it never got ready
-/// and so that the launch never spawned).
+/// read, ruling R10), whether the launch created it (`{create}`: only such
+/// a launch's workspace can prove, at a start, that it never got ready and
+/// so that the launch never spawned), and whether such a launch was handed
+/// to the launcher (written before it is: one not handed never spawned,
+/// whatever its workspace became).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchedWorkspace {
     pub id: String,
@@ -890,6 +937,8 @@ pub struct LaunchedWorkspace {
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub created: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handed: bool,
 }
 
 /// What a local launch in `cwd` (`atem agent launch`, absolute) runs with
@@ -1233,6 +1282,7 @@ mod tests {
                 Duration::from_secs(10),
                 Instant::now() + Duration::from_secs(30),
                 None,
+                None,
             )
         };
         let gone = at("gone");
@@ -1260,7 +1310,7 @@ mod tests {
         assert_eq!(read(&fresh), GitWork::default());
         // Past its deadline, inside Git: unknown.
         assert_eq!(
-            GitWork::read(&fresh, Duration::from_secs(10), Instant::now(), None),
+            GitWork::read(&fresh, Duration::from_secs(10), Instant::now(), None, None),
             GitWork::UNKNOWN
         );
     }

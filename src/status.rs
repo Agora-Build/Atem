@@ -525,16 +525,17 @@ fn host_key_line(src: &Sources, senders: bool) -> Option<Line> {
 }
 
 /// `Workspaces:` (designs/agent-workspaces.md §3, "Lifecycle"): the created
-/// workspaces, then those with work not safe to remove and those due at
-/// the next expiry, when there are any (`Workspaces: 3 (1 with unpushed
-/// work, 1 expiring)`); none without a created workspace.
+/// workspaces, then those not safe to remove (with work to save: something
+/// uncommitted, unpushed, or that Git couldn't tell) and those due at the
+/// next expiry, when there are any (`Workspaces: 3 (1 with work to save,
+/// 1 expiring)`); none without a created workspace.
 fn workspaces_line(status: &crate::runtime::protocol::WorkspacesStatus) -> Option<Line> {
     if status.total == 0 {
         return None;
     }
     let mut parts = Vec::new();
     if status.unsafe_to_remove > 0 {
-        parts.push(format!("{} with unpushed work", status.unsafe_to_remove));
+        parts.push(format!("{} with work to save", status.unsafe_to_remove));
     }
     if status.expiring > 0 {
         parts.push(format!("{} expiring", status.expiring));
@@ -1478,8 +1479,8 @@ pub(crate) mod tests {
         let none = WorkspacesStatus::default();
         assert_eq!(with(Some(none)).workspaces, None);
         for (status, text) in [
-            ((3, 1, 1), "3 (1 with unpushed work, 1 expiring)"),
-            ((12, 2, 0), "12 (2 with unpushed work)"),
+            ((3, 1, 1), "3 (1 with work to save, 1 expiring)"),
+            ((12, 2, 0), "12 (2 with work to save)"),
             ((2, 0, 1), "2 (1 expiring)"),
             ((1, 0, 0), "1"),
         ] {

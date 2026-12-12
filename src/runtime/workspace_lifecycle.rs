@@ -9,11 +9,15 @@
 //!   Refused in this order: a caller scoped to `projects` whose scope
 //!   doesn't hold the workspace's project, read from its directory now
 //!   (ruling R10: never a guessed key), as for a missing workspace; a
-//!   workspace Atem didn't create (the record's kind and state here, its
-//!   content and identity in the job); a session in it or under it (the
-//!   sessions and launches under way when it was asked), even with
-//!   `discard: true`; work it holds, without `discard: true` (`busy` with
-//!   its counts). No delete runs before the last run's workspaces are
+//!   workspace Atem didn't create by its record, content and identity (the
+//!   record's kind and state here; in the job its identity, its project
+//!   read again for a scoped caller, then its content); a session in it or
+//!   under it (the sessions and launches under way when it was asked),
+//!   even with `discard: true`; a Git workspace the clone's worktree
+//!   registry doesn't list at its place (read under the clone's hold, so
+//!   after the sessions: `forbidden`); work it holds, without `discard:
+//!   true` (`busy` with its counts), or a listing cut at its bound (`busy`,
+//!   whatever `discard` says). No delete runs before the last run's workspaces are
 //!   settled (`busy`: the start's sweep never meets this run's tombstone).
 //!   The first ask starts the job and is `busy`, "the
 //!   workspace is being checked and deleted"; a retry gets its answer, kept
@@ -229,14 +233,22 @@ impl HostBridge {
 
     /// The sessions a removal must not run under (`lifecycle::holds_session`):
     /// each running, or whose worker can't be trusted (its agent may still
-    /// run), each remote launch handed on and not yet a session, and each
-    /// launch waiting for the workspace it creates (its directory once
-    /// ready, else where it goes). The local launches in flight are the
-    /// holds' (`Holds::launch_started`).
-    fn live_sessions(&self, sessions: &BTreeMap<SessionId, BrokerSession>) -> Vec<LiveSession> {
+    /// run), or interrupted while its worker or agent isn't confirmed gone
+    /// (`BrokerSession::may_still_run`), each remote launch handed on and
+    /// not yet a session, and each launch waiting for the workspace it
+    /// creates (its directory once ready, else where it goes). The local
+    /// launches in flight are the holds' (`Holds::launch_started`).
+    pub(super) fn live_sessions(
+        &self,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+    ) -> Vec<LiveSession> {
         let mut live: Vec<LiveSession> = sessions
             .values()
-            .filter(|s| !matches!(s.state, SessionState::Exited | SessionState::Interrupted))
+            .filter(|s| match s.state {
+                SessionState::Exited => false,
+                SessionState::Interrupted => s.may_still_run(),
+                SessionState::Running | SessionState::RecoveryRequired => true,
+            })
             .map(|s| LiveSession {
                 workspace_id: s.workspace_id.clone(),
                 cwd: s.cwd.clone(),

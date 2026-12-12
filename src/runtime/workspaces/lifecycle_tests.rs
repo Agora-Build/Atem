@@ -16,12 +16,14 @@ use std::borrow::Cow;
 const REPO: &str = "example.com/fixture/repo";
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
-/// A root `r`, the runtime's state and the git fixture's URL.
+/// A root `r`, the runtime's state, the git fixture's URL and a
+/// `runtime.toml` listing its repo.
 struct Rig {
     fx: Fx,
     roots: Roots,
     state: PathBuf,
     url: String,
+    config: PathBuf,
 }
 
 impl Rig {
@@ -30,11 +32,13 @@ impl Rig {
         let url = fixture(&fx.dir("src"));
         let roots = fx.roots(&["r"]);
         let state = fx.dir("state");
+        let config = fx.repo_config("config", &fx.root("r"), REPO, &url);
         Rig {
             fx,
             roots,
             state,
             url,
+            config,
         }
     }
 
@@ -48,10 +52,12 @@ impl Rig {
             name: None,
             kind,
             state: self.state.clone(),
+            config_dir: self.config.clone(),
             created_by: "member:owner".into(),
             max: 64,
             min_free_gb: 0,
             git: Git::default(),
+            abandoned: Default::default(),
             free_gb: None,
         };
         match run(&plan) {
@@ -461,7 +467,7 @@ fn a_tombstone_left_by_a_stopped_removal_is_swept_at_start() {
     std::fs::write(other.join("owner.txt"), "o").unwrap();
     let store_tomb = repos_dir(&rig.state).join(".atem-removing-x.git");
     std::fs::create_dir_all(store_tomb.join("objects")).unwrap();
-    settle(&rig.state, &rig.roots, &Git::default());
+    settle(&rig.state, &rig.roots, &Git::default(), &Holds::default());
     assert!(!tomb.exists());
     assert!(other.join("owner.txt").exists() && at.dir().exists());
     assert!(!store_tomb.exists());
@@ -837,7 +843,7 @@ fn a_partial_removal_says_so_and_is_swept_later() {
     let tomb = rig.fx.base.join(format!("r/.atem-removing-{id}"));
     assert_eq!(marker_id(&tomb).as_deref(), Some(id.as_str()));
     std::fs::set_permissions(tomb.join("locked"), std::fs::Permissions::from_mode(0o700)).unwrap();
-    settle(&rig.state, &rig.roots, &Git::default());
+    settle(&rig.state, &rig.roots, &Git::default(), &Holds::default());
     assert!(!tomb.exists());
 }
 
@@ -929,7 +935,7 @@ fn a_start_locks_an_unlocked_worktree_again() {
     );
     let locked = |rig: &Rig| Git::default().worktrees(&rig.bare()).unwrap()[0].locked;
     assert!(!locked(&rig));
-    settle(&rig.state, &rig.roots, &Git::default());
+    settle(&rig.state, &rig.roots, &Git::default(), &Holds::default());
     assert!(locked(&rig));
 }
 
@@ -1025,4 +1031,152 @@ fn a_launch_in_flight_stays_when_its_spawn_panics() {
     assert!(!holds.in_flight(token), "ended");
     assert!(!holds.in_flight(flight(false)), "nothing was spawned");
     assert!(holds.in_flight(flight(true)), "kept: it may have spawned");
+}
+
+/// Final review I3: a clone's pruning judges its local branches on its
+/// remote as it is now (every branch fetched, those gone pruned), never on
+/// the view last fetched: a branch pushed, then deleted upstream unmerged,
+/// keeps the clone; a fetch that fails keeps it too; with no local branch
+/// left, it goes (no fetch needed).
+#[test]
+fn a_branch_deleted_upstream_unmerged_keeps_its_clone() {
+    let rig = Rig::new();
+    let git = Git::default();
+    let (id, at) = rig.worktree(Some("feature/z"));
+    std::fs::write(at.dir().join("z"), "z\n").unwrap();
+    fixture_git(at.dir(), &["add", "z"]);
+    fixture_git(at.dir(), &["commit", "-q", "-m", "on z"]);
+    fixture_git(
+        at.dir(),
+        &["push", "-q", "origin", "HEAD:refs/heads/feature/z"],
+    );
+    // Off the branch, so the delete leaves it (pushed, as the clone sees).
+    fixture_git(at.dir(), &["checkout", "-q", "--detach", "origin/main"]);
+    rig.delete(&id, false, &[]).unwrap();
+    assert!(git.has_branch(&rig.bare(), "feature/z").unwrap());
+    assert!(
+        git.local_work(&rig.bare()).unwrap().is_empty(),
+        "stale view"
+    );
+    let repos = repos_dir(&rig.state);
+    assert!(prune_bare(&git, &repos, &rig.db(), 0, 1).is_empty());
+    // Its remote can't be fetched: kept.
+    let url = fixture_git(&rig.bare(), &["config", "remote.origin.url"]);
+    let gone = format!("file://{}", rig.fx.base.join("gone.git").display());
+    fixture_git(&rig.bare(), &["config", "remote.origin.url", &gone]);
+    assert!(prune_bare(&git, &repos, &rig.db(), 30 * DAY, 1).is_empty());
+    assert!(rig.bare().exists(), "not fetched: kept");
+    fixture_git(&rig.bare(), &["config", "remote.origin.url", url.trim()]);
+    // Deleted upstream, unmerged: kept, its branch named.
+    let upstream = rig.fx.base.join("src/fixture.git");
+    fixture_git(&upstream, &["branch", "-q", "-D", "feature/z"]);
+    assert!(prune_bare(&git, &repos, &rig.db(), 31 * DAY, 1).is_empty());
+    assert!(rig.bare().exists(), "its only copy: kept");
+    assert_eq!(
+        git.local_work(&rig.bare()).unwrap(),
+        vec!["branch feature/z".to_string()]
+    );
+    // The owner deletes the branch: pruned.
+    fixture_git(&rig.bare(), &["branch", "-q", "-D", "feature/z"]);
+    assert_eq!(
+        prune_bare(&git, &repos, &rig.db(), 32 * DAY, 1),
+        vec![rig.bare()]
+    );
+}
+
+/// Final review M9: a workspace created at a tag on no branch, never
+/// moved, holds nothing unpushed (what its start commit reaches counts as
+/// pushed): its delete needs no discard and discards nothing, and it
+/// expires. A record from before the start commit was kept keeps the rule
+/// without it (its tag's commit unpushed).
+#[test]
+fn a_checkout_at_a_tag_on_no_branch_is_clean() {
+    let rig = Rig::new();
+    let src = rig.fx.base.join("src/fixture-src");
+    fixture_git(&src, &["checkout", "-q", "--detach", "main"]);
+    std::fs::write(src.join("lonely"), "l\n").unwrap();
+    fixture_git(&src, &["add", "lonely"]);
+    fixture_git(&src, &["commit", "-q", "-m", "lonely"]);
+    fixture_git(&src, &["tag", "lonely"]);
+    fixture_git(&src, &["checkout", "-q", "main"]);
+    let upstream = rig.fx.base.join("src/fixture.git");
+    fixture_git(
+        &src,
+        &["push", "-q", upstream.to_str().unwrap(), "refs/tags/lonely"],
+    );
+    let at_tag = |rig: &Rig| {
+        rig.create(CreateKind::Git {
+            repo: RepoConfig {
+                repo: REPO.into(),
+                url: rig.url.clone(),
+                refs: vec!["*".into()],
+                agent_config: false,
+            },
+            r: RefName::Tag("lonely".into()),
+            branch: None,
+        })
+    };
+    let (id, at) = at_tag(&rig);
+    let row = rig.row(&id);
+    let start = fixture_git(at.dir(), &["rev-parse", "HEAD"]);
+    assert_eq!(row.start.as_deref(), Some(start.trim()));
+    let checked = check(&rig.db(), &rig.roots, &Git::default(), &row, None, &[]).unwrap();
+    let read = safety(&Git::default(), &checked);
+    assert_eq!(read.reason(), None);
+    assert!(discard_lines(&read).is_empty(), "nothing to discard");
+    drop(checked);
+    rig.delete(&id, false, &[]).unwrap();
+    assert!(!at.dir().exists());
+    // With `discard: true`, nothing is discarded either.
+    let (id, _) = at_tag(&rig);
+    rig.delete(&id, true, &[]).unwrap();
+    assert_eq!(rig.row(&id).reason.as_deref(), Some(DELETED));
+    // It expires.
+    let (id, at) = at_tag(&rig);
+    let row = rig.row(&id);
+    let plan = ExpiryPlan {
+        state: rig.state.clone(),
+        roots: rig.roots.clone(),
+        git: Git::default(),
+        due: vec![row.clone()],
+        sessions: Vec::new(),
+        holds: Holds::default(),
+        now: row.last_used + 15 * DAY,
+        idle_days: 14,
+        abandoned: Default::default(),
+    };
+    assert_eq!(expire(&plan).outcomes, vec![(id, Expired::Removed)]);
+    assert!(!at.dir().exists());
+    // A record from before its start commit was kept.
+    let (id, _) = at_tag(&rig);
+    let db = rusqlite::Connection::open(rig.state.join("workspaces.sqlite")).unwrap();
+    db.execute("UPDATE workspaces SET start=NULL WHERE id=?1", [&id])
+        .unwrap();
+    assert_eq!(rig.delete(&id, false, &[]), busy("1 unpushed commit"));
+}
+
+/// Final review M10: a Git listing cut at its bound (`git status` past its
+/// output bound) is refused with its own reason, without `discard` and
+/// with it: nothing removed. A plain listing cut likewise.
+#[test]
+fn a_listing_cut_at_its_bound_is_never_removed() {
+    let rig = Rig::new();
+    let (id, at) = rig.worktree(None);
+    let long = "x".repeat(96);
+    for i in 0..800 {
+        std::fs::write(at.dir().join(format!("f-{long}-{i:04}")), "").unwrap();
+    }
+    for discard in [false, true] {
+        assert_eq!(rig.delete(&id, discard, &[]), busy(TOO_MUCH), "{discard}");
+    }
+    assert!(at.dir().exists());
+    assert_eq!(rig.registry(), vec![at.dir().to_path_buf()]);
+    let plain = Safety::Plain(PlainList {
+        entries: vec!["a".into()],
+        count: 100_000,
+        cut: true,
+        ..PlainList::default()
+    });
+    assert_eq!(plain.reason().as_deref(), Some(TOO_MUCH));
+    assert!(!plain.listed(), "a discard never goes on a cut listing");
 }

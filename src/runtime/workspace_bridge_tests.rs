@@ -232,6 +232,7 @@ fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
                 id: ws.id.clone(),
                 project: Some("local:proj-a".into()),
                 created: false,
+                handed: false,
             })
         );
 
@@ -1319,6 +1320,7 @@ fn ws_a_sessions_spot_follows_its_record() {
                     last_used: 1,
                     reason: None,
                     agent_config: true,
+                    start: None,
                 },
                 usize::MAX,
             )
@@ -2012,6 +2014,43 @@ fn ws_create(
     ws_launch_as(rig, a, WorkspaceSpec::Create { create })
 }
 
+/// A channel of `a` open on `attachment` (the seam beside the r9 engine's
+/// channels): what a create's launch is handed on over.
+fn ws_channel(rig: &mut LocalRig, attachment: &str, a: &Authority) {
+    ws_close(rig, attachment);
+    rig.bridge
+        .work
+        .channels
+        .push((attachment.to_string(), a.clone()));
+}
+
+/// The channel on `attachment` closed.
+fn ws_close(rig: &mut LocalRig, attachment: &str) {
+    rig.bridge
+        .work
+        .channels
+        .retain(|(att, _)| att != attachment);
+}
+
+/// Another native member holding `control`, `dev-tablet`.
+fn ws_tablet() -> Authority {
+    let mut log = TestLog::genesis("acct", &secret("workspaces astation"));
+    log.add_host("host", 1, &secret("workspaces host"));
+    log.add_native("dev-tablet", &["control", "view"]);
+    Authority::resolve(
+        &log.log,
+        &Principal::Native {
+            device_id: "dev-tablet".into(),
+        },
+        None,
+        "host",
+        1,
+        &now(),
+        &|_| false,
+    )
+    .unwrap()
+}
+
 /// Passes until launch `id` no longer waits for its workspace (handed to
 /// the launcher, or failed).
 async fn ws_created(rig: &mut LocalRig, id: &str) {
@@ -2138,6 +2177,8 @@ fn ws_a_create_of_a_repo_launches_in_its_worktree_when_ready() {
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
         ws_configure(&mut rig, &[], &ws_repo(&url, "[\"main\", \"release/*\"]"));
         let phone = ws_phone();
+        // Its channel (a create's launch is handed on over its sender's).
+        ws_channel(&mut rig, "att-ws", &phone);
         let (id, answer) = ws_create(
             &mut rig,
             Some(&phone),
@@ -2377,6 +2418,8 @@ fn ws_a_scoped_create_needs_its_project_in_scope() {
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
         ws_configure(&mut rig, &["service:svc-proj"], &ws_repo(&url, "[\"*\"]"));
         let service = ws_scoped_service(&mut rig, &["launch", "view"]);
+        // Its channel (a create's launch is handed on over its sender's).
+        ws_channel(&mut rig, "att-ws", &service);
         let named = |name: &str| CreateSpec {
             name: Some(name.into()),
             ..CreateSpec::default()
@@ -2592,6 +2635,8 @@ fn ws_a_scoped_create_is_compared_again_with_what_it_reads() {
         let url = crate::runtime::workspaces::git_tests::fixture(src.path());
         ws_configure(&mut rig, &["service:svc-proj"], &ws_repo(&url, "[\"*\"]"));
         let service = ws_scoped_service(&mut rig, &["launch", "view"]);
+        // Its channel (a create's launch is handed on over its sender's).
+        ws_channel(&mut rig, "att-ws", &service);
         ws_hashes(
             &mut rig,
             &[
@@ -2705,17 +2750,44 @@ fn ws_an_identity_change_drops_the_creates() {
     });
 }
 
-/// Review N5 (round 2): at a start, a `{create}` launch found `starting`
-/// whose workspace never got ready (no record yet) provably never spawned:
-/// `failed`, with its detail, not `outcome_unknown`. Only a created
-/// launch's: a `{root, path}` launch whose record went missing, and a
-/// created one whose row can't be read, stay unknown, as one whose
-/// workspace is ready does.
+/// Review N5 (round 2) and final review M11: at a start, a `{create}`
+/// launch found `starting` that was never handed to the launcher (its
+/// record says so before it is) provably never spawned: `failed`, not
+/// `outcome_unknown`, with why: its workspace never got ready (no record
+/// yet), or it was ready but the launch waited (here for its sender's
+/// channel; a row that can't be read likewise). A created launch handed on,
+/// and a `{root, path}` launch (its record gone too), stay unknown.
 #[test]
 fn ws_a_launch_whose_workspace_never_got_ready_recovers_failed() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(&mut rig, &[], "");
+        let named = |name: &str| CreateSpec {
+            name: Some(name.into()),
+            ..CreateSpec::default()
+        };
+        // Handed to the launcher; and ready while its sender had no
+        // channel, never handed.
+        let (handed_create, _) = ws_create(&mut rig, None, named("handed"));
+        ws_created(&mut rig, &handed_create).await;
+        assert!(
+            ws_record(&rig, &handed_create)
+                .unwrap()
+                .workspace
+                .unwrap()
+                .handed
+        );
+        let phone = ws_phone();
+        let (waited, _) = ws_create(&mut rig, Some(&phone), named("waited"));
+        rig.until(|r| {
+            r.bridge
+                .work
+                .creates
+                .get(&waited)
+                .is_some_and(|c| c.waits_for_sender())
+        })
+        .await;
+        assert!(!ws_record(&rig, &waited).unwrap().workspace.unwrap().handed);
         let (never, _) = ws_create(&mut rig, None, CreateSpec::default());
         let (unreadable, _) = ws_create(&mut rig, None, CreateSpec::default());
         std::fs::create_dir_all(root.join("ready")).unwrap();
@@ -2752,7 +2824,16 @@ fn ws_a_launch_whose_workspace_never_got_ready_recovers_failed() {
             never.detail.as_deref(),
             Some(crate::runtime::host_work::NEVER_READY)
         );
-        for id in [&handed, &missing, &unreadable] {
+        for id in [&waited, &unreadable] {
+            let status = ws_record(&rig, id).unwrap().status;
+            assert_eq!(status.state, LaunchState::Failed, "{id}");
+            assert_eq!(
+                status.detail.as_deref(),
+                Some(crate::runtime::host_work::NOT_HANDED),
+                "{id}"
+            );
+        }
+        for id in [&handed_create, &handed, &missing] {
             let status = ws_record(&rig, id).unwrap().status;
             assert_eq!(status.state, LaunchState::OutcomeUnknown, "{id}");
             assert_eq!(status.detail, None);
@@ -2810,6 +2891,8 @@ fn ws_a_restart_waits_only_for_a_running_preparation() {
         // launch is held. No wait.
         ws_configure(&mut rig, &["service:svc-proj"], &ws_repo(&url, "[\"*\"]"));
         let service = ws_scoped_service(&mut rig, &["launch", "view"]);
+        // Its channel (a create's launch is handed on over its sender's).
+        ws_channel(&mut rig, "att-ws", &service);
         ws_hashes(&mut rig, &[("example.com/fixture/repo", WS_PROJECT)]);
         let held = CreateSpec {
             root: Some(root.to_str().unwrap().into()),
@@ -2831,5 +2914,115 @@ fn ws_a_restart_waits_only_for_a_running_preparation() {
         }
         assert!(rig.bridge.work.creates.contains_key(&id), "held");
         assert!(!rig.bridge.creating_workspaces());
+    });
+}
+
+/// Final review I1 (Atem's reading, for Astation): a `{create}` whose
+/// sender's channel closed while its workspace was prepared is handed on
+/// over another channel of the same principal open then (its authority
+/// there, checked as at a new launch), and isn't fenced; one with no channel
+/// at its hand-off waits `starting` and goes once its principal connects
+/// again; another principal's channel never takes it.
+#[test]
+fn ws_a_create_follows_its_sender_to_another_channel() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &["member:dev-tablet"], "");
+        let (phone, tablet) = (ws_phone(), ws_tablet());
+        let named = |name: &str| CreateSpec {
+            name: Some(name.into()),
+            ..CreateSpec::default()
+        };
+        // Its channel closed during the preparation, another one open.
+        ws_channel(&mut rig, "att-ws", &phone);
+        let (moved, answer) = ws_create(&mut rig, Some(&phone), named("moved"));
+        assert!(answer.is_ok(), "{answer:?}");
+        ws_close(&mut rig, "att-ws");
+        ws_channel(&mut rig, "att-phone-2", &phone);
+        ws_created(&mut rig, &moved).await;
+        let handed = rig.bridge.take_remote_launches();
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0].workspace.dir, root.join("moved"));
+        let pending = &rig.bridge.work.pending[&moved];
+        assert_eq!(pending.attachment, "att-phone-2");
+        assert!(pending.permit.load(Ordering::SeqCst), "not fenced");
+
+        // No channel of its principal at its hand-off: it waits, the
+        // tablet's channel never taking it.
+        ws_close(&mut rig, "att-phone-2");
+        ws_channel(&mut rig, "att-tablet", &tablet);
+        let (waits, answer) = ws_create(&mut rig, Some(&phone), named("waits"));
+        assert!(answer.is_ok(), "{answer:?}");
+        rig.until(|r| {
+            r.bridge
+                .work
+                .creates
+                .get(&waits)
+                .is_some_and(|c| c.waits_for_sender())
+        })
+        .await;
+        for _ in 0..5 {
+            rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+        }
+        assert!(rig.bridge.work.creates.contains_key(&waits), "it waits");
+        assert!(!rig.bridge.work.pending.contains_key(&waits));
+        assert!(rig.bridge.take_remote_launches().is_empty());
+        assert_eq!(
+            ws_record(&rig, &waits).unwrap().status.state,
+            LaunchState::Starting
+        );
+        // Its principal connects again: it goes, over that channel.
+        ws_channel(&mut rig, "att-phone-3", &phone);
+        ws_created(&mut rig, &waits).await;
+        let handed = rig.bridge.take_remote_launches();
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0].workspace.dir, root.join("waits"));
+        assert_eq!(rig.bridge.work.pending[&waits].attachment, "att-phone-3");
+    });
+}
+
+/// Final review I1: a `{create}` whose sender has no channel from its
+/// workspace's readiness to its expiry fails then, with its own detail
+/// (never `outcome_unknown`); another principal's channel meanwhile takes
+/// nothing; its workspace stays, as any created one.
+#[test]
+fn ws_a_create_whose_sender_never_came_back_fails_at_its_expiry() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &["member:dev-tablet"], "");
+        let (phone, tablet) = (ws_phone(), ws_tablet());
+        ws_channel(&mut rig, "att-tablet", &tablet);
+        let spec = WorkspaceSpec::Create {
+            create: CreateSpec {
+                name: Some("late".into()),
+                ..CreateSpec::default()
+            },
+        };
+        let (late, answer) = ws_launch_until(
+            &mut rig,
+            Some(&phone),
+            "p",
+            spec,
+            host_now().wall_ms + 3_000,
+        );
+        assert!(answer.is_ok(), "{answer:?}");
+        rig.until(|r| {
+            r.bridge
+                .work
+                .creates
+                .get(&late)
+                .is_some_and(|c| c.waits_for_sender())
+        })
+        .await;
+        ws_created(&mut rig, &late).await;
+        let status = ws_record(&rig, &late).unwrap().status;
+        assert_eq!(status.state, LaunchState::Failed);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("its sender wasn't connected when its workspace was ready")
+        );
+        assert!(rig.bridge.take_remote_launches().is_empty());
+        assert!(!rig.bridge.work.pending.contains_key(&late));
+        assert!(root.join("late").exists(), "its workspace stays");
     });
 }

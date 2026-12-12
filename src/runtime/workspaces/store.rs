@@ -40,8 +40,8 @@ use super::created::CloneInfo;
 use super::{DirId, PathRefusal, Resolved, Roots, Where, atem_clone_of, git_on_the_way, marker_id};
 
 /// A created Git workspace's clone, as its content names it: the bare
-/// clone's name in Atem's store (`<slug>.git`) and the worktree's name in
-/// it ([`super::CloneInfo`]).
+/// clone's name in Atem's store (`<slug>-<8 hex>.git`) and the worktree's
+/// name in it ([`super::CloneInfo`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloneName {
     pub bare: String,
@@ -85,6 +85,10 @@ pub struct WorkspaceRow {
     /// The repo's own agent configuration is loaded: false only for clones
     /// of repos with `agent_config = false`.
     pub agent_config: bool,
+    /// The commit a created Git workspace's worktree started from (its ref
+    /// as fetched then): what it reaches counts as pushed (`GitWork`). None
+    /// for one with no repo, or recorded before it was kept.
+    pub start: Option<String>,
 }
 
 /// What a record's directory is now ([`WorkspaceStore::validated`]).
@@ -155,7 +159,8 @@ pub fn repos_dir(state: &Path) -> PathBuf {
 /// a retry is answered from; written with the record's `deleted`).
 /// `bare_clones`: when each of Atem's bare clones was first found with no
 /// worktree in its registry (`lifecycle::prune_bare`), until it has one
-/// again or is pruned.
+/// again or is pruned. A `workspaces` table made before `start` was kept
+/// gains it ([`prepare`]), its rows none.
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,
@@ -178,6 +183,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     last_used INTEGER NOT NULL,
     reason TEXT,
     agent_config INTEGER NOT NULL CHECK (agent_config IN (0,1)),
+    start TEXT,
     CHECK ((ref_kind IS NULL) = (ref_name IS NULL)),
     CHECK (branch IS NULL OR ref_kind IS NOT NULL),
     CHECK ((clone_bare IS NULL) = (clone_worktree IS NULL)),
@@ -203,10 +209,19 @@ CREATE TABLE IF NOT EXISTS bare_clones (
 );
 ";
 
-/// The workspaces table in `db`, made if missing.
+/// The workspaces table in `db`, made if missing (one made before `start`
+/// was kept gains that column).
 pub fn prepare(db: &Connection) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
     tx.execute_batch(TABLES)?;
+    let has_start: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspaces') WHERE name='start')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_start {
+        tx.execute_batch("ALTER TABLE workspaces ADD COLUMN start TEXT")?;
+    }
     tx.commit()
 }
 
@@ -259,8 +274,8 @@ impl WorkspaceDb {
 
 const COLUMNS: &str = "id, root, path, dev, ino, born, kind, project, state, ref_kind,
     ref_name, branch, repo, clone_bare, clone_worktree, created_by, created_at, last_used,
-    reason, agent_config";
-const COLUMN_COUNT: usize = 20;
+    reason, agent_config, start";
+const COLUMN_COUNT: usize = 21;
 
 fn kind_text(kind: WorkspaceKind) -> &'static str {
     match kind {
@@ -362,6 +377,7 @@ fn parse_row(v: &[Value]) -> Option<WorkspaceRow> {
         1 => true,
         _ => return None,
     };
+    let start = opt_text(20)?;
     let fields_ok = git_ref.as_ref().is_none_or(RefName::valid)
         && branch.as_deref().is_none_or(ref_name_ok)
         && (branch.is_none() || git_ref.is_some())
@@ -371,6 +387,9 @@ fn parse_row(v: &[Value]) -> Option<WorkspaceRow> {
             .as_deref()
             .is_none_or(|p| !p.is_empty() && !p.chars().any(char::is_control))
         && reason.as_deref().is_none_or(reason_ok)
+        && start
+            .as_deref()
+            .is_none_or(|c| repo.is_some() && super::git::is_commit_id(c))
         && (kind == WorkspaceKind::Created
             || (git_ref.is_none() && repo.is_none() && created_by.is_none() && agent_config));
     if !fields_ok {
@@ -393,6 +412,7 @@ fn parse_row(v: &[Value]) -> Option<WorkspaceRow> {
         last_used,
         reason,
         agent_config,
+        start,
     })
 }
 
@@ -1003,6 +1023,7 @@ impl<'a> WorkspaceStore<'a> {
                         last_used: now,
                         reason: None,
                         agent_config: true,
+                        start: None,
                     };
                     self.insert(
                         &row,
@@ -1191,8 +1212,8 @@ impl<'a> WorkspaceStore<'a> {
         Ok(rows)
     }
 
-    /// Whether a live record names bare clone `bare` (`<slug>.git`) as its
-    /// workspace's clone.
+    /// Whether a live record names bare clone `bare` (`<slug>-<8 hex>.git`)
+    /// as its workspace's clone.
     pub fn clone_named(&self, bare: &str) -> rusqlite::Result<bool> {
         self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspaces WHERE clone_bare=?1 AND state!='deleted')",
@@ -1722,7 +1743,8 @@ impl<'a> WorkspaceStore<'a> {
         self.db.execute(
             &format!(
                 "INSERT INTO workspaces({COLUMNS})
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)\
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,\
+                    ?21)\
                 {on_conflict}"
             ),
             params![
@@ -1746,6 +1768,7 @@ impl<'a> WorkspaceStore<'a> {
                 row.last_used,
                 row.reason,
                 row.agent_config,
+                row.start,
             ],
         )?;
         Ok(())

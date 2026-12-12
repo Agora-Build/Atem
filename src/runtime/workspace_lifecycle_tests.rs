@@ -33,10 +33,12 @@ fn wl_create(
         name: name.map(str::to_string),
         kind,
         state: rig.bridge.workspace_state(),
+        config_dir: rig.bridge.work.dir.clone(),
         created_by: "member:owner".into(),
         max: 64,
         min_free_gb: 0,
         git: crate::runtime::workspaces::git::Git::default(),
+        abandoned: Default::default(),
         free_gb: None,
     };
     match run(&plan) {
@@ -283,7 +285,7 @@ fn wl_a_workspace_being_deleted_takes_no_launch() {
 
 /// Spec §3, "Expiry", and `atem status`: the daily expiry removes a created
 /// Git workspace idle for `idle_days` and safe to remove (`expired`), keeps
-/// one that isn't with its reason (counted as with unpushed work; a
+/// one that isn't with its reason (counted as with work to save; a
 /// session's use clears it), never a plain one; a safe idle one a list read
 /// is counted as expiring.
 #[test]
@@ -582,5 +584,60 @@ fn wl_a_ready_create_waits_while_its_workspace_is_held() {
         let handed = rig.bridge.take_remote_launches();
         assert_eq!(handed.len(), 1);
         assert_eq!(handed[0].workspace.id, ws_id);
+    });
+}
+
+/// Final review M5: an interrupted session counts as a session in its
+/// workspace (a removal waits for it) until its worker and its agent are
+/// confirmed gone, by the check adoption uses (a pid running with its
+/// recorded start time); once confirmed, it counts no more.
+#[test]
+fn wl_an_interrupted_session_counts_until_its_processes_are_gone() {
+    use crate::runtime::adopt::{Adoption, process_start_time};
+    use crate::runtime::worker_protocol::WorkerRecord;
+    local_test(async |root| {
+        let rig = LocalRig::new(root).await;
+        let me = std::process::id();
+        let my_start = process_start_time(me).unwrap();
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        let dead = ended.id();
+        ended.wait().unwrap();
+        let interrupted = |cwd: &str, agent: (u32, u64)| {
+            let record = WorkerRecord {
+                session_id: SessionId::new().to_string(),
+                process_gen: uuid::Uuid::new_v4().to_string(),
+                provider: "claude".into(),
+                cwd: root.join(cwd),
+                created_at_ms: 1,
+                socket: root.join("gone.sock"),
+                worker_pid: dead,
+                start_time: 1,
+                agent_pid: Some(agent.0),
+                agent_start_time: Some(agent.1),
+                exited: None,
+                project_key: None,
+                workspace_id: None,
+            };
+            BrokerSession::from_adoption(Adoption::Interrupted { record }).unwrap()
+        };
+        let mut sessions = BTreeMap::new();
+        for session in [
+            interrupted("agent-runs", (me, my_start)),
+            interrupted("all-gone", (dead, 1)),
+        ] {
+            sessions.insert(session.id.clone(), session);
+        }
+        let cwds: Vec<PathBuf> = rig
+            .bridge
+            .live_sessions(&sessions)
+            .into_iter()
+            .map(|s| s.cwd)
+            .collect();
+        assert_eq!(cwds, [root.join("agent-runs")]);
+        let gone = sessions
+            .values()
+            .find(|s| s.cwd == root.join("all-gone"))
+            .unwrap();
+        assert!(!gone.may_still_run(), "confirmed gone, not asked again");
     });
 }

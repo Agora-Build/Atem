@@ -115,6 +115,12 @@ impl Groups {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Whether they were killed ([`Groups::kill`]): a call that failed
+    /// since failed for it, or was refused.
+    pub fn killed(&self) -> bool {
+        self.lock().killed
+    }
+
     /// Every group still running killed (SIGKILL), and none started from
     /// now on. A call spawns and counts its group under the same lock
     /// ([`exec`]), so none slips between.
@@ -286,6 +292,12 @@ pub fn checked_ref(name: &str) -> Result<(), GitError> {
         return Err(GitError::Refused("not a branch or tag name"));
     }
     Ok(())
+}
+
+/// Whether `id` is a full commit id as Git prints one: 40 (SHA-1) or 64
+/// (SHA-256) lowercase hex digits.
+pub fn is_commit_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// `r` fully qualified, as the remote names it.
@@ -723,6 +735,22 @@ impl Git {
             Err(e) => return Err(e),
         }
         Ok(found)
+    }
+
+    /// Whether `bare` has a local branch (`refs/heads/`): a create's, which
+    /// may hold commits no remote has.
+    pub fn has_local_branches(&self, bare: &Path) -> Result<bool, GitError> {
+        let first = self.on(
+            bare,
+            &[
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)",
+                "refs/heads/",
+            ],
+            self.other,
+        )?;
+        Ok(!first.trim().is_empty())
     }
 
     /// `branch` deleted from `bare`, merged or not.

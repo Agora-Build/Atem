@@ -630,7 +630,13 @@ fn log_unread(id: &str) {
 fn read_work(rows: &[Listed], slots: &Slots) -> Vec<GitWork> {
     let deadline = Instant::now() + LIST_GIT_OVERALL;
     read_all(rows, LIST_READERS, |l| {
-        GitWork::read(&l.at, LIST_GIT_PER_CALL, deadline, Some(slots))
+        GitWork::read(
+            &l.at,
+            LIST_GIT_PER_CALL,
+            deadline,
+            Some(slots),
+            l.row.start.as_deref(),
+        )
     })
 }
 

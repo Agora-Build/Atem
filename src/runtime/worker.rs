@@ -291,6 +291,15 @@ fn launch_codex_home(env: Option<&[(OsString, OsString)]>) -> PathBuf {
     }
 }
 
+/// Claude Code's flags for a clone whose own agent configuration stays out
+/// (Claude Code 2.1.302's `--help`): `--setting-sources user` loads the
+/// user's settings only, not the project's or the local ones (their hooks
+/// and permissions with them); `--strict-mcp-config` takes MCP servers
+/// only from `--mcp-config`, none given, so neither the repo's `.mcp.json`
+/// nor any other source starts one. Atem's own hooks still load: they come
+/// with `--settings`, which no setting source governs.
+pub const NO_REPO_CONFIG_CLAUDE: [&str; 3] = ["--setting-sources", "user", "--strict-mcp-config"];
+
 /// The binary, arguments and chat adapter for `spec`, exactly as the App
 /// launches a session: `CLAUDE_CLI_*`/`CODEX_CLI_*` from the launch
 /// environment (else the worker's own), the spec's arguments after them,
@@ -305,15 +314,6 @@ fn launch_codex_home(env: Option<&[(OsString, OsString)]>) -> PathBuf {
 /// user's settings and no MCP server ([`NO_REPO_CONFIG_CLAUDE`]); Codex is
 /// refused (its CLI has no flag that keeps a project's configuration out:
 /// owner decision 2026-12-12).
-/// Claude Code's flags for a clone whose own agent configuration stays out
-/// (Claude Code 2.1.302's `--help`): `--setting-sources user` loads the
-/// user's settings only, not the project's or the local ones (their hooks
-/// and permissions with them); `--strict-mcp-config` takes MCP servers
-/// only from `--mcp-config`, none given, so neither the repo's `.mcp.json`
-/// nor any other source starts one. Atem's own hooks still load: they come
-/// with `--settings`, which no setting source governs.
-pub const NO_REPO_CONFIG_CLAUDE: [&str; 3] = ["--setting-sources", "user", "--strict-mcp-config"];
-
 fn agent_command(
     spec: &WorkerSpec,
     env: Option<&[(OsString, OsString)]>,

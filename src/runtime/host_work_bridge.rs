@@ -455,6 +455,10 @@ pub(super) struct State {
     /// spawn (production only logs it).
     #[cfg(test)]
     failed_before_spawn: HashMap<String, &'static str>,
+    /// Tests: channels' attachments and their current authority, beside
+    /// the r9 engine's (`work_authority`, `work_attachments`).
+    #[cfg(test)]
+    channels: Vec<(String, Authority)>,
     /// Tests: each ack as it was handed to the link (its results' record
     /// ids) with the principals the r9 engine held attachments of then.
     #[cfg(test)]
@@ -571,6 +575,8 @@ impl State {
             recovery: Vec::new(),
             #[cfg(test)]
             failed_before_spawn: HashMap::new(),
+            #[cfg(test)]
+            channels: Vec::new(),
             #[cfg(test)]
             acks_handed: Vec::new(),
             #[cfg(test)]
@@ -1235,8 +1241,26 @@ impl HostBridge {
         if !attachment.is_empty() && attachment == self.local_attachment() {
             return self.local_healthy().then_some(Sender::Local);
         }
+        #[cfg(test)]
+        if let Some((_, a)) = self.work.channels.iter().find(|(att, _)| att == attachment) {
+            return Some(Sender::Remote(Box::new(a.clone())));
+        }
         self.r9_call(|r9, parts| r9.current_work_authority(attachment, parts))
             .map(|authority| Sender::Remote(Box::new(authority)))
+    }
+
+    /// The attachments a sender may be on now: the runtime's own (`local`),
+    /// then each r9 channel's.
+    fn work_attachments(&self) -> Vec<String> {
+        let local = Some(self.local_attachment().to_string()).filter(|a| !a.is_empty());
+        #[allow(unused_mut)]
+        let mut attachments: Vec<String> = local
+            .into_iter()
+            .chain(self.r9.attachments().into_iter().map(|(a, _)| a))
+            .collect();
+        #[cfg(test)]
+        attachments.extend(self.work.channels.iter().map(|(a, _)| a.clone()));
+        attachments
     }
 
     /// Whether `authority` may see `profile` (with `launch`, launch it):
@@ -1772,6 +1796,12 @@ impl HostBridge {
         // the lists under way.
         self.dir_facts_pass();
         self.list_reads_pass();
+        // What a removal, or the start's settling of the workspaces left
+        // preparing, must not run under, as of now.
+        self.work
+            .lifecycle
+            .holds()
+            .set_live(self.live_sessions(cx.sessions));
         // The workspaces being created: what ended, the launches waiting
         // for them handed on or failed.
         self.prepare_pass();

@@ -252,6 +252,7 @@ fn a_worktrees_work_is_seen_until_it_is_saved() {
             Duration::from_secs(10),
             Instant::now() + Duration::from_secs(30),
             None,
+            None,
         )
     };
     assert_eq!(read(), GitWork::default(), "fresh");

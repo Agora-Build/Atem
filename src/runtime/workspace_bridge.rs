@@ -69,6 +69,9 @@ const REF_NOT_ALLOWED: &str = crate::runtime::workspaces::prepare::REF_NOT_ALLOW
 const CREATE_HOSTING_OFF: &str = "hosting was switched off before its workspace was ready";
 /// A launch waiting for its workspace at a receipt-database fault.
 const CREATE_FAULT: &str = "the host's records failed before its workspace was ready";
+/// A launch whose workspace got ready while its sender (not a delegated
+/// one) had no channel, and none came back before its expiry.
+const SENDER_AWAY: &str = "its sender wasn't connected when its workspace was ready";
 /// `[workspaces] max` created workspaces exist (or are being prepared).
 const CREATED_FULL: &str = crate::runtime::workspaces::prepare::FULL;
 /// A workspace whose directory's project is being read off the pass
@@ -220,17 +223,28 @@ pub(in crate::runtime) enum HostLaunchWorkspace {
 
 /// A launch whose workspace is being created ([`HostBridge::launch_create`]):
 /// its order, its workspace's id, and, once that is ready, the directory and
-/// its facts, while what can clear holds the launch (its caller's scope
-/// compared, its class decided: [`HostBridge::hand_create`]).
+/// its facts, while what can clear holds the launch (its sender connected,
+/// its caller's scope compared, its class decided:
+/// [`HostBridge::hand_create`]).
 pub(in crate::runtime) struct CreateLaunch {
     order: LaunchOrder,
     id: String,
     /// Where its workspace goes (its directory once made).
     spot: PathBuf,
     ready: Option<(Resolved, DirFacts)>,
+    /// Its workspace ready, its sender (not a delegated one) had no channel
+    /// at the last hand-off: it waits for one.
+    away: bool,
 }
 
 impl CreateLaunch {
+    /// Whether its workspace is ready and it waits for its sender's
+    /// channel (tests).
+    #[cfg(test)]
+    pub(in crate::runtime) fn waits_for_sender(&self) -> bool {
+        self.ready.is_some() && self.away
+    }
+
     /// It as a session in its workspace (a removal waits for it).
     pub(in crate::runtime) fn live(&self) -> crate::runtime::workspaces::lifecycle::LiveSession {
         crate::runtime::workspaces::lifecycle::LiveSession {
@@ -870,6 +884,7 @@ impl HostBridge {
             id: id.clone(),
             project: None,
             created: true,
+            handed: false,
         };
         store
             .reserve_launch(&order.record(Some(workspace)))
@@ -893,6 +908,7 @@ impl HostBridge {
                 id,
                 spot,
                 ready: None,
+                away: false,
             },
         );
         Ok(ResultBody::Launch { launch: status })
@@ -1003,10 +1019,12 @@ impl HostBridge {
             name: create.name.clone(),
             kind,
             state: self.workspace_state(),
+            config_dir: self.work.dir.clone(),
             created_by: a.name(),
             max,
             min_free_gb,
             git: Git::default(),
+            abandoned: Default::default(),
             #[cfg(test)]
             free_gb: self.work.free_gb,
         })
@@ -1039,15 +1057,18 @@ impl HostBridge {
             }
         }
         // With hosting on, the roots as the configuration's load checked
-        // them (no check of the disk here).
+        // them (no check of the disk here); the sessions and launches in
+        // flight as the holds have them (the adopted workers among them: no
+        // pass runs before the start's adoptions ended).
         if self.work.preparing.settle_due()
             && self.hosting_enabled()
             && let Ok(roots) = self.work_roots()
         {
             let state = self.workspace_state();
+            let holds = self.work.lifecycle.holds();
             self.work
                 .preparing
-                .start_settle(state, roots, Git::default());
+                .start_settle(state, roots, Git::default(), holds);
         }
         for (request, prepared) in self.work.preparing.pass() {
             self.work.lists.records_changed();
@@ -1087,18 +1108,29 @@ impl HostBridge {
 
     /// Launch `request`, its workspace ready, handed to the launcher as any
     /// launch is ([`HostBridge::hand_launch`]), its record naming the
-    /// project read from the workspace, once its caller's scope holds that
-    /// project (a comparison pending waits; one the scope doesn't hold, or
-    /// a project that couldn't be read for a caller scoped to `projects`,
-    /// fails it) and its class is decided (waits while it can't be: never a
-    /// v1 launch in its place). Past its expiry, still waiting, it fails;
-    /// its workspace stays, as any created one.
+    /// project read from the workspace, once its class is decided (waits
+    /// while it can't be: never a v1 launch in its place), its sender is
+    /// connected, and its caller's scope holds that project (a comparison
+    /// pending waits; one the scope doesn't hold, or a project that couldn't
+    /// be read for a caller scoped to `projects`, fails it). A delegated
+    /// sender's launch goes as accepted (no channel of its sender needed:
+    /// design I.4.3); any other is bound to its principal's current
+    /// authority on a live channel ([`HostBridge::create_sender`]: the one
+    /// it came on, or another, as after a reconnect), checked as at a new
+    /// launch, and with none it waits for one (Atem's reading, for
+    /// Astation). Past its expiry, still waiting, it fails
+    /// ([`SENDER_AWAY`] when it waited for its sender); its workspace stays,
+    /// as any created one.
     fn hand_create(&mut self, request: &str, now: u64) {
         let Some(create) = self.work.creates.get(request) else {
             return;
         };
         if now >= create.order.expires_at {
-            return self.fail_create(request, "it expired before its workspace was ready");
+            let why = match create.ready.is_some() && create.away {
+                true => SENDER_AWAY,
+                false => "it expired before its workspace was ready",
+            };
+            return self.fail_create(request, why);
         }
         let Some((at, facts)) = create.ready.clone() else {
             return;
@@ -1108,7 +1140,7 @@ impl HostBridge {
         if self.work.lifecycle.held(&create.id) {
             return;
         }
-        let (sender, profile, expires_at) = (
+        let (accepted, profile, expires_at) = (
             create.order.sender.clone(),
             create.order.profile.clone(),
             create.order.expires_at,
@@ -1120,13 +1152,35 @@ impl HostBridge {
             &self.work.config,
             &self.repos_dir(),
         );
-        if facts.project.is_none() && projects_scoped(&sender) {
-            return self.fail_create(request, PROJECT_UNREAD);
-        }
         if codex_refused(&profile.provider, ws.no_repo_config) {
             return self.fail_create(request, CODEX_REPO_CONFIG_OFF);
         }
-        match self.workspace_in_scope(&sender, facts.project.as_deref()) {
+        let permit = Arc::new(AtomicBool::new(true));
+        let Ok(delegated) = self.delegated_launch(&accepted, &profile, &ws, expires_at, &permit)
+        else {
+            return;
+        };
+        // Its sender: as accepted for a delegated one, else bound now.
+        let bound = match delegated {
+            Some(_) => None,
+            None => match self.create_sender(request) {
+                Some(bound) => Some(bound),
+                None => {
+                    if let Some(create) = self.work.creates.get_mut(request) {
+                        create.away = true;
+                    }
+                    return;
+                }
+            },
+        };
+        if let Some(create) = self.work.creates.get_mut(request) {
+            create.away = false;
+        }
+        let sender = bound.as_ref().map_or(&accepted, |(_, a)| a);
+        if facts.project.is_none() && projects_scoped(sender) {
+            return self.fail_create(request, PROJECT_UNREAD);
+        }
+        match self.workspace_in_scope(sender, facts.project.as_deref()) {
             Ok(()) => {}
             Err(refusal) if refusal.code == "forbidden" => {
                 return self.fail_create(request, OUT_OF_SCOPE);
@@ -1134,17 +1188,20 @@ impl HostBridge {
             // Compared once the hash is made.
             Err(_) => return,
         }
-        let permit = Arc::new(AtomicBool::new(true));
-        let Ok(delegated) = self.delegated_launch(&sender, &profile, &ws, expires_at, &permit)
-        else {
-            return;
-        };
         let Some(store) = self.work.store.as_ref() else {
             return;
         };
-        let create = self.work.creates.remove(request).expect("checked above");
+        let mut create = self.work.creates.remove(request).expect("checked above");
+        if let Some((attachment, sender)) = bound {
+            create.order.attachment = attachment;
+            create.order.sender = sender;
+        }
+        // Handed on from here: written before the launcher has it, so a
+        // start that finds a create's launch not marked so knows it never
+        // spawned.
         let workspace = LaunchedWorkspace {
             created: true,
+            handed: true,
             ..ws.launched()
         };
         if store
@@ -1155,6 +1212,38 @@ impl HostBridge {
             return;
         }
         self.hand_launch(create.order, ws, delegated, permit);
+    }
+
+    /// Launch `request`'s sender now, a launch that isn't a delegated
+    /// sender's (final review I1): its principal's current authority on the
+    /// channel it came on, else on another live channel of that principal (a
+    /// phone that backgrounded and reconnected, or polls on a new one), each
+    /// checked as at a new launch (its profile still configured as it was
+    /// accepted, and allowed to that authority); its attachment and that
+    /// authority. None while its principal has no such channel; another
+    /// principal's channel never takes it.
+    fn create_sender(&mut self, request: &str) -> Option<(String, Sender)> {
+        let create = self.work.creates.get(request)?;
+        let (principal, profile, came_on) = (
+            create.order.principal.clone(),
+            create.order.profile.clone(),
+            create.order.attachment.clone(),
+        );
+        let attachments: Vec<String> = std::iter::once(came_on)
+            .chain(self.work_attachments())
+            .collect();
+        for attachment in attachments {
+            let Some(a) = self.work_authority(&attachment) else {
+                continue;
+            };
+            if a.name() == principal
+                && self.work.config.profile(&profile.id) == Some(&profile)
+                && self.profile_allowed(&profile, &a, true)
+            {
+                return Some((attachment, a));
+            }
+        }
+        None
     }
 
     /// Whether a workspace's preparation job runs: a restart waits for it,

@@ -24,10 +24,12 @@
 //! 3. safe to remove ([`Safety`]): a Git workspace, after every branch of
 //!    its remote was fetched (gone ones pruned), with nothing uncommitted
 //!    (tracked changes, or untracked files Git doesn't ignore) and every
-//!    commit its checkout reaches on a remote branch (`GitWork::listed`); a
-//!    plain one empty but for its marker. Not safe, it goes only with
-//!    `discard: true`, once what it discards is listed (in `runtime.log`,
-//!    before anything goes; never when Git couldn't tell);
+//!    commit its checkout reaches on a remote branch, or reached from the
+//!    commit it started from (`GitWork::listed`); a plain one empty but for
+//!    its marker. Not safe, it goes only with `discard: true`, once what it
+//!    discards is listed (in `runtime.log`, before anything goes; never
+//!    when Git couldn't tell, nor when the listing was cut at its bound:
+//!    [`TOO_MUCH`]);
 //! 4. its identity checked again, no filesystem mounted at or under it,
 //!    its content checked again (a plain directory's once set aside, a
 //!    discarded Git workspace's status and `HEAD`: [`CONTENT_CHANGED`] when
@@ -99,6 +101,11 @@ const MOUNTED: &str = "a filesystem is mounted in it";
 pub const PROJECT_CHANGED: &str = "its project changed";
 /// A workspace held for removal takes no launch.
 pub const BEING_DELETED: &str = "the workspace is being deleted";
+/// A listing cut at its bound (a Git workspace's uncommitted entries past
+/// Git's output bound, a plain one's entries past [`MAX_WALK`]): what it
+/// holds can't all be listed, nor compared just before a removal, so it is
+/// never removed, `discard` or not.
+pub const TOO_MUCH: &str = "too much uncommitted work to list; delete with the owner at the host";
 
 /// A day, in ms.
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -288,6 +295,16 @@ impl Holds {
         self.lock().live = live;
     }
 
+    /// The sessions and launches as the bridge last saw them, with the
+    /// launches in flight now (what the start's settling must not run
+    /// under, `prepare::settle`).
+    pub fn live_now(&self) -> Vec<LiveSession> {
+        let state = self.lock();
+        let mut live = state.live.clone();
+        live.extend(state.launching.values().cloned());
+        live
+    }
+
     /// Workspace `id` at `dir` (made yet or not) held as by a delete
     /// (tests).
     #[cfg(test)]
@@ -450,26 +467,30 @@ pub enum Safety {
 impl Safety {
     /// Why it isn't safe to remove (its work counted), none when it is:
     /// safe is a Git workspace fetched, with nothing uncommitted or
-    /// unpushed and Git able to tell, or a plain one empty.
+    /// unpushed and Git able to tell, or a plain one empty. A listing cut at
+    /// its bound is [`TOO_MUCH`].
     pub fn reason(&self) -> Option<Cow<'static, str>> {
         match self {
             Self::Git { work, .. } if work.unknown => Some(GIT_UNREAD.into()),
+            Self::Git { list, .. } if list.files_cut => Some(TOO_MUCH.into()),
             Self::Git { list, fetched, .. } => match list.reason() {
                 Some(reason) => Some(reason.into()),
                 None if !fetched => Some(NOT_FETCHED.into()),
                 None => None,
             },
+            Self::Plain(list) if list.cut => Some(TOO_MUCH.into()),
             Self::Plain(list) => list.reason().map(Cow::Owned),
             Self::Unknown(why) => Some(Cow::Borrowed(why)),
         }
     }
 
-    /// Whether a discard may remove it: what it discards was listed (never
-    /// when Git or the disk couldn't tell).
+    /// Whether a discard may remove it: what it discards was listed whole
+    /// (never when Git or the disk couldn't tell, nor a listing cut at its
+    /// bound).
     pub fn listed(&self) -> bool {
         match self {
-            Self::Git { work, .. } => !work.unknown,
-            Self::Plain(_) => true,
+            Self::Git { work, list, .. } => !work.unknown && !list.files_cut,
+            Self::Plain(list) => !list.cut,
             Self::Unknown(_) => false,
         }
     }
@@ -632,6 +653,7 @@ pub fn safety(git: &Git, checked: &Checked) -> Safety {
                 git.other,
                 Instant::now() + git.fetch,
                 git.groups.as_ref(),
+                checked.row.start.as_deref(),
             );
             Safety::Git {
                 work,
@@ -705,6 +727,10 @@ pub fn remove(
             );
             return Err(Refusal::Busy(MOUNTED.into()));
         }
+    }
+    // What can't be listed whole can't be compared either.
+    if safety.reason().as_deref() == Some(TOO_MUCH) {
+        return Err(Refusal::Busy(TOO_MUCH.into()));
     }
     match &checked.clone {
         Some(clone) => {
@@ -1192,7 +1218,7 @@ pub struct DeletePlan {
 pub struct Abandoned(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl Abandoned {
-    fn set(&self) {
+    pub(super) fn set(&self) {
         self.0.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -1461,9 +1487,16 @@ fn expire_one(db: &WorkspaceDb, plan: &ExpiryPlan, row: &WorkspaceRow) -> Expire
 /// empty that long, which no live record names and which holds no work no
 /// remote has (a local branch with commits on no remote branch, a stash:
 /// kept, with a `runtime.log` line naming them), renamed to a tombstone in
-/// the store and removed. The next create of its repo clones again. Each
-/// clone held while it is looked at, so no preparation uses it meanwhile.
-/// The clones pruned. Blocking.
+/// the store and removed. A clone with a local branch is judged after every
+/// branch of its remote was fetched, those gone pruned (as a delete's
+/// safety is: no stale remote-tracking ref vouches for a branch's commits,
+/// one deleted upstream unmerged or force-pushed included); one whose fetch
+/// fails is kept, with a `runtime.log` line. So a branch squash-merged and
+/// deleted upstream keeps its clone until the owner deletes the branch. One
+/// with no local branch is judged with no fetch (a stash is no remote's
+/// anyway). The next create of its repo clones again. Each clone held while
+/// it is looked at, so no preparation uses it meanwhile. The clones pruned.
+/// Blocking.
 pub fn prune_bare(
     git: &Git,
     repos: &Path,
@@ -1507,6 +1540,20 @@ pub fn prune_bare(
         };
         if now.saturating_sub(since) < u64::from(idle_days) * DAY_MS {
             continue;
+        }
+        // A local branch is judged on the remote as it is now.
+        match git.has_local_branches(&bare) {
+            Ok(false) => {}
+            Ok(true) => {
+                if let Err(error) = git.fetch_branches(&bare) {
+                    eprintln!(
+                        "atem runtime: workspaces: bare clone {name} kept: its remote couldn't be fetched to check its branches ({})",
+                        one_line(&error.to_string())
+                    );
+                    continue;
+                }
+            }
+            Err(_) => continue,
         }
         match git.local_work(&bare) {
             Ok(work) if work.is_empty() => {}

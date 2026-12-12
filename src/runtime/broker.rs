@@ -210,6 +210,22 @@ pub struct BrokerSession {
     /// asked for: the retained message before the gap and the first one
     /// after it. A reload that fails reports it as a hole.
     pending_gap: Option<(Option<String>, Option<String>)>,
+    /// An interrupted session's worker and agent as last known, until both
+    /// are confirmed gone ([`BrokerSession::may_still_run`]).
+    processes: Option<Processes>,
+    /// Its worker and agent were confirmed gone (a pid never comes back as
+    /// the same process): not asked again.
+    gone: std::sync::atomic::AtomicBool,
+}
+
+/// A worker's and its agent's processes, each a pid and its OS start time
+/// (`adopt::process_start_time`), as a worker's `hello` or record says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Processes {
+    worker_pid: u32,
+    worker_start: u64,
+    agent_pid: Option<u32>,
+    agent_start: Option<u64>,
 }
 
 /// Where a session runs: its directory, and the workspace that is (none
@@ -287,6 +303,8 @@ impl BrokerSession {
             history_overflow: false,
             history_parts_turn: None,
             pending_gap: None,
+            processes: None,
+            gone: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -365,6 +383,12 @@ impl BrokerSession {
             Adoption::Interrupted { record } => {
                 let mut session = from_record(&record);
                 session.end(SessionState::Interrupted, "interrupted".into());
+                session.processes = Some(Processes {
+                    worker_pid: record.worker_pid,
+                    worker_start: record.start_time,
+                    agent_pid: record.agent_pid,
+                    agent_start: record.agent_start_time,
+                });
                 session.record = Some(record);
                 session
             }
@@ -458,6 +482,27 @@ impl BrokerSession {
         {
             self.released = true;
         }
+    }
+
+    /// Whether an interrupted session's worker or its agent may still run
+    /// (a removal of its workspace must not run under it): until each is
+    /// confirmed gone by the check adoption uses (its pid no longer running
+    /// with its recorded start time, `adopt::same_process`), then never
+    /// asked again; with neither known, it may. False in every other state.
+    /// Blocking (a look at each process: `/proc` on Linux).
+    pub fn may_still_run(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.state != SessionState::Interrupted || self.gone.load(Ordering::Relaxed) {
+            return false;
+        }
+        let runs = self.processes.is_none_or(|p| {
+            adopt::same_process(Some(p.worker_pid), Some(p.worker_start))
+                || adopt::same_process(p.agent_pid, p.agent_start)
+        });
+        if !runs {
+            self.gone.store(true, Ordering::Relaxed);
+        }
+        runs
     }
 
     pub fn is_live(&self) -> bool {
@@ -816,6 +861,15 @@ impl BrokerSession {
                 Ok(message) => self.apply(message, &mut pumped),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    // What may still run of it, until confirmed gone.
+                    if let Some(worker) = &self.worker {
+                        self.processes = Some(Processes {
+                            worker_pid: worker.info.pid,
+                            worker_start: worker.info.start_time,
+                            agent_pid: worker.info.agent_pid,
+                            agent_start: worker.info.agent_start_time,
+                        });
+                    }
                     self.worker = None;
                     // A reload it never answered: what the backlog dropped
                     // stays missing (a hole, r8 §C).

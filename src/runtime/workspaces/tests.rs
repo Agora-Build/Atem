@@ -55,6 +55,25 @@ impl Fx {
         self.dir(rel).to_str().unwrap().to_string()
     }
 
+    /// A `runtime.toml` in `<base>/<rel>` (made first; version 2) with
+    /// `root` its one root, listing repo `repo` at `url` with every ref, its
+    /// agent configuration off: what a preparation reads again
+    /// (`CreatePlan::config_dir`). Its directory.
+    pub(super) fn repo_config(&self, rel: &str, root: &str, repo: &str, url: &str) -> PathBuf {
+        let dir = self.dir(rel);
+        let path = dir.join("runtime.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "version = 2\n[workspaces]\nroots = [{root:?}]\n[[repos]]\nrepo = \"{repo}\"\n\
+                 url = \"{url}\"\nrefs = [\"*\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        dir
+    }
+
     /// Roots for `rels`, each made first, checked by [`checker`].
     pub(super) fn roots(&self, rels: &[&str]) -> Roots {
         let configured: Vec<String> = rels.iter().map(|r| self.root(r)).collect();
@@ -993,6 +1012,7 @@ fn a_git_above_the_root_is_out_of_view() {
         &at,
         Duration::from_secs(5),
         deadline,
+        None,
         None,
     );
     assert_eq!(work, crate::runtime::workspace_launch::GitWork::default());

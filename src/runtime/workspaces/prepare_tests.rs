@@ -1,8 +1,9 @@
 //! Created workspaces prepared ([`prepare`]): an empty directory or a
 //! worktree of Atem's clone of the git fixture (`file://`), what a failure
 //! leaves, and what the next start settles.
-use super::git::Git;
+use super::git::{Git, Groups};
 use super::git_tests::{fixture, fixture_git};
+use super::lifecycle::{Holds, LiveSession};
 use super::prepare::*;
 use super::tests::{Fx, rp};
 use super::*;
@@ -11,12 +12,14 @@ use atem_client::session::workspace::{RefName, WorkspaceKind, WorkspaceState};
 
 const REPO: &str = "example.com/fixture/repo";
 
-/// A root `r`, the runtime's state, and the git fixture's URL.
+/// A root `r`, the runtime's state, the git fixture's URL and a
+/// `runtime.toml` listing its repo.
 struct Rig {
     fx: Fx,
     roots: Roots,
     state: PathBuf,
     url: String,
+    config: PathBuf,
 }
 
 impl Rig {
@@ -25,11 +28,13 @@ impl Rig {
         let url = fixture(&fx.dir("src"));
         let roots = fx.roots(&["r"]);
         let state = fx.dir("state");
+        let config = fx.repo_config("config", &fx.root("r"), REPO, &url);
         Rig {
             fx,
             roots,
             state,
             url,
+            config,
         }
     }
 
@@ -46,10 +51,12 @@ impl Rig {
             name: None,
             kind,
             state: self.state.clone(),
+            config_dir: self.config.clone(),
             created_by: "member:owner".into(),
             max: 64,
             min_free_gb: 0,
             git: Git::default(),
+            abandoned: Default::default(),
             free_gb: None,
         }
     }
@@ -91,6 +98,33 @@ impl Rig {
             .unwrap_or_default();
         names.sort();
         names
+    }
+
+    /// A branch `name` of the fixture whose checkout takes about `secs`
+    /// seconds in Atem's clone (made first): a smudge filter that sleeps.
+    fn slow_branch(&self, name: &str, secs: u32) {
+        let src = self.fx.base.join("src/fixture-src");
+        fixture_git(&src, &["checkout", "-q", "-b", name, "main"]);
+        std::fs::write(src.join(".gitattributes"), "a filter=slow\n").unwrap();
+        fixture_git(&src, &["add", ".gitattributes"]);
+        fixture_git(&src, &["commit", "-q", "-m", name]);
+        fixture_git(&src, &["checkout", "-q", "main"]);
+        let fixture_bare = self.fx.base.join("src/fixture.git");
+        fixture_git(&src, &["push", "-q", fixture_bare.to_str().unwrap(), name]);
+        let bare = self.repos().join(bare_name(REPO));
+        let smudge = format!("sleep {secs}; cat");
+        fixture_git(&bare, &["config", "filter.slow.smudge", &smudge]);
+        fixture_git(&bare, &["config", "filter.slow.clean", "cat"]);
+        fixture_git(&bare, &["config", "filter.slow.required", "true"]);
+    }
+
+    /// Waits until record `id` is written (a preparation's step 4).
+    fn wait_for_record(&self, id: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while self.record(id).is_none() {
+            assert!(std::time::Instant::now() < deadline, "no record");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// What's under the root.
@@ -244,10 +278,17 @@ fn refusals_before_anything_is_made() {
     assert!(rig.record(&first_id).is_some());
 
     let mut broken = rig.plan(rig.git(&["*"], branch("main"), None));
+    let nowhere = format!("file://{}", rig.fx.base.join("nowhere.git").display());
     if let CreateKind::Git { repo, .. } = &mut broken.kind {
         repo.repo = "example.com/fixture/gone".into();
-        repo.url = format!("file://{}", rig.fx.base.join("nowhere.git").display());
+        repo.url = nowhere.clone();
     }
+    broken.config_dir = rig.fx.repo_config(
+        "config-gone",
+        &rig.root(),
+        "example.com/fixture/gone",
+        &nowhere,
+    );
     match run(&broken) {
         Prepared::Failed { reason } => assert_eq!(reason, "the repo couldn't be cloned"),
         Prepared::Ready { .. } => panic!("cloned nothing"),
@@ -374,7 +415,12 @@ fn creates_of_a_repo_queue_behind_one_job() {
     assert!(preparing.pass().is_empty());
     assert_eq!(preparing.counts(), (0, 3), "waits for the settling");
     assert_eq!(preparing.ids().len(), 3);
-    preparing.start_settle(rig.state.clone(), rig.roots.clone(), Git::default());
+    preparing.start_settle(
+        rig.state.clone(),
+        rig.roots.clone(),
+        Git::default(),
+        Holds::default(),
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let mut ended = Vec::new();
     let mut most = 0;
@@ -410,7 +456,12 @@ fn a_cancelled_preparation_makes_nothing() {
     let plan = rig.plan(CreateKind::Empty);
     preparing.add("x".into(), plan.clone());
     preparing.cancel("x");
-    preparing.start_settle(rig.state.clone(), rig.roots.clone(), Git::default());
+    preparing.start_settle(
+        rig.state.clone(),
+        rig.roots.clone(),
+        Git::default(),
+        Holds::default(),
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while preparing.settle_due() || preparing.counts() != (0, 0) || !preparing.pass().is_empty() {
         assert!(std::time::Instant::now() < deadline);
@@ -456,7 +507,7 @@ fn the_last_runs_preparations_are_settled_at_a_start() {
     std::fs::remove_dir(gone_at.dir()).unwrap();
     preparing(&gone);
 
-    settle(&rig.state, &rig.roots, &Git::default());
+    settle(&rig.state, &rig.roots, &Git::default(), &Holds::default());
     for id in [&empty, &unmarked, &tree, &worked, &gone] {
         let row = rig.record(id).unwrap();
         assert_eq!(row.state, WorkspaceState::Failed, "{id}");
@@ -529,7 +580,7 @@ fn a_start_removes_half_made_clones() {
     ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
     let partial = rig.repos().join("other-0123abcd.git.partial");
     std::fs::create_dir_all(partial.join("objects")).unwrap();
-    settle(&rig.state, &rig.roots, &Git::default());
+    settle(&rig.state, &rig.roots, &Git::default(), &Holds::default());
     assert!(!partial.exists());
     assert_eq!(rig.clones(), vec![bare_name(REPO)]);
 }
@@ -572,7 +623,7 @@ fn a_start_keeps_a_preparing_worktree_that_holds_work() {
         pushed_at.dir(),
         &["push", "-q", "origin", "HEAD:refs/heads/b-pushed"],
     );
-    settle(&rig.state, &rig.roots, &Git::default());
+    settle(&rig.state, &rig.roots, &Git::default(), &Holds::default());
     let bare = rig.repos().join(bare_name(REPO));
     let git = Git::default();
     for (id, at, branch) in [
@@ -612,7 +663,7 @@ fn a_start_keeps_a_directory_replaced_at_its_path() {
         .checker
         .renumbered
         .insert(at.dir().to_path_buf(), other);
-    settle(&rig.state, &rig.roots, &Git::default());
+    settle(&rig.state, &rig.roots, &Git::default(), &Holds::default());
     assert!(at.dir().exists(), "another directory now: kept");
     assert_eq!(rig.record(&id).unwrap().state, WorkspaceState::Failed);
 }
@@ -642,15 +693,23 @@ fn a_given_up_preparation_holds_its_repos_queue_until_it_ends() {
         &["config", "core.sshCommand", script.to_str().unwrap()],
     );
     fixture_git(&bare, &["config", "ssh.variant", "ssh"]);
+    let ssh = "ssh://example.invalid/x.git";
+    let ssh_config = rig.fx.repo_config("config-ssh", &rig.root(), REPO, ssh);
     let hanging = |rig: &Rig| {
         let mut plan = rig.plan(rig.git(&["*"], branch("main"), None));
         if let CreateKind::Git { repo, .. } = &mut plan.kind {
-            repo.url = "ssh://example.invalid/x.git".into();
+            repo.url = ssh.into();
         }
+        plan.config_dir = ssh_config.clone();
         plan
     };
     let mut preparing = Preparing::with_deadline(Duration::from_millis(300));
-    preparing.start_settle(rig.state.clone(), rig.roots.clone(), Git::default());
+    preparing.start_settle(
+        rig.state.clone(),
+        rig.roots.clone(),
+        Git::default(),
+        Holds::default(),
+    );
     preparing.add("a".into(), hanging(&rig));
     preparing.add("b".into(), rig.plan(rig.git(&["*"], branch("v2/x"), None)));
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -721,4 +780,152 @@ fn two_creates_at_once_never_nest() {
             Prepared::Ready { .. } => panic!("nested in o{i}"),
         }
     }
+}
+
+/// Final review M1: a preparation whose Git an orderly stop killed (here
+/// its worktree's checkout) removes nothing and leaves its record
+/// `preparing`, its launch told why; the next start's settling then makes
+/// it `failed`.
+#[test]
+fn a_preparation_a_stop_killed_is_left_to_the_next_start() {
+    let rig = Rig::new();
+    ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
+    rig.slow_branch("slow", 5);
+    let groups = Groups::default();
+    let mut plan = rig.plan(rig.git(&["*"], branch("slow"), None));
+    plan.git.groups = Some(groups.clone());
+    let id = plan.id.clone();
+    let job = std::thread::spawn(move || run(&plan));
+    rig.wait_for_record(&id);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    groups.kill();
+    assert_eq!(reason(job.join().unwrap()), STOPPED);
+    let row = rig.record(&id).unwrap();
+    assert_eq!((row.state, row.reason), (WorkspaceState::Preparing, None));
+    settle(&rig.state, &rig.roots, &Git::default(), &Holds::default());
+    let row = rig.record(&id).unwrap();
+    assert_eq!(
+        (row.state, row.reason.as_deref()),
+        (WorkspaceState::Failed, Some(INTERRUPTED))
+    );
+}
+
+/// Final review M3: a preparation the pass gave up makes nothing from then
+/// on: given up before its directory, nothing is made and no record
+/// written; given up during its worktree's checkout, it never becomes
+/// `ready` (`failed`, what it made removed).
+#[test]
+fn a_given_up_preparation_makes_nothing_more() {
+    let rig = Rig::new();
+    let plan = rig.plan(CreateKind::Empty);
+    plan.abandoned.set();
+    assert_eq!(reason(run(&plan)), NOT_ENDED);
+    assert!(rig.under_root().is_empty());
+    assert!(rig.record(&plan.id).is_none());
+
+    ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
+    let before = rig.under_root();
+    rig.slow_branch("slow", 2);
+    let plan = rig.plan(rig.git(&["*"], branch("slow"), None));
+    let (id, abandoned) = (plan.id.clone(), plan.abandoned.clone());
+    let job = std::thread::spawn(move || run(&plan));
+    rig.wait_for_record(&id);
+    abandoned.set();
+    assert_eq!(reason(job.join().unwrap()), NOT_ENDED);
+    let row = rig.record(&id).unwrap();
+    assert_eq!(
+        (row.state, row.reason.as_deref()),
+        (WorkspaceState::Failed, Some(NOT_ENDED))
+    );
+    assert_eq!(rig.under_root(), before, "what it made removed");
+}
+
+/// Final review M4: a preparation reads `runtime.toml` again for its repo:
+/// one no longer listed, listed at another URL, or whose patterns no longer
+/// allow the ref fails the create with its reason, nothing made; a file
+/// that doesn't load fails it too.
+#[test]
+fn a_repo_changed_in_runtime_toml_fails_its_preparation() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    let write = |text: &str| {
+        let path = rig.config.join("runtime.toml");
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let head = format!("version = 2\n[workspaces]\nroots = [{:?}]\n", rig.root());
+    let repo = |url: &str, refs: &str| {
+        format!("{head}[[repos]]\nrepo = \"{REPO}\"\nurl = \"{url}\"\nrefs = {refs}\n")
+    };
+    for (text, why) in [
+        (
+            head.clone(),
+            "its repo is no longer one this host may clone",
+        ),
+        (
+            repo("file:///elsewhere.git", "[\"*\"]"),
+            "its repo's URL changed in runtime.toml",
+        ),
+        (repo(&rig.url, "[\"release/*\"]"), REF_NOT_ALLOWED),
+        ("version = 3\n".to_string(), "runtime.toml doesn't load"),
+    ] {
+        write(&text);
+        let plan = rig.plan(rig.git(&["*"], branch("main"), None));
+        assert_eq!(reason(run(&plan)), why, "{text}");
+        assert!(rig.under_root().is_empty());
+        assert!(rig.record(&plan.id).is_none());
+    }
+    assert!(rig.clones().is_empty(), "nothing cloned");
+    write(&repo(&rig.url, "[\"*\"]"));
+    ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
+}
+
+/// Final review M2: the start's settling keeps a record left `preparing`
+/// that a session runs in (at its directory, under it, or recorded in it,
+/// a launch in flight included): `preparing`, nothing removed; one with no
+/// session is settled.
+#[test]
+fn a_start_keeps_a_preparing_record_a_session_runs_in() {
+    let rig = Rig::new();
+    let db = WorkspaceDb::open(&rig.state).unwrap();
+    let store = db.store();
+    let make = || {
+        let (id, at, _) = ready(run(&rig.plan(CreateKind::Empty)));
+        store
+            .set_state(&id, WorkspaceState::Preparing, None)
+            .unwrap();
+        (id, at)
+    };
+    let (at_dir, at_dir_at) = make();
+    let (under, under_at) = make();
+    let (recorded, recorded_at) = make();
+    let (free, free_at) = make();
+    let holds = Holds::default();
+    holds.add_live(LiveSession {
+        workspace_id: None,
+        cwd: at_dir_at.dir().to_path_buf(),
+    });
+    let _token = holds.launch_started(LiveSession {
+        workspace_id: None,
+        cwd: under_at.dir().join("sub"),
+    });
+    holds.add_live(LiveSession {
+        workspace_id: Some(recorded.clone()),
+        cwd: rig.fx.dir("elsewhere"),
+    });
+    settle(&rig.state, &rig.roots, &Git::default(), &holds);
+    for (id, at) in [
+        (&at_dir, &at_dir_at),
+        (&under, &under_at),
+        (&recorded, &recorded_at),
+    ] {
+        assert_eq!(
+            rig.record(id).unwrap().state,
+            WorkspaceState::Preparing,
+            "{id}"
+        );
+        assert!(at.dir().exists(), "{id}");
+    }
+    assert_eq!(rig.record(&free).unwrap().state, WorkspaceState::Failed);
+    assert!(!free_at.dir().exists());
 }

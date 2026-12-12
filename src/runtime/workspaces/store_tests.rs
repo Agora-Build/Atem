@@ -403,6 +403,7 @@ impl Disk {
             last_used: 10,
             reason: None,
             agent_config: false,
+            start: None,
         }
     }
 
@@ -450,6 +451,7 @@ fn a_directory_is_recorded_once_whatever_spells_it() {
             last_used: 1,
             reason: None,
             agent_config: true,
+            start: None,
         }
     );
     assert_eq!(disk.record("proj"), row);
