@@ -540,7 +540,8 @@ fn a_start_removes_half_made_clones() {
 /// Review M5 and N2: a `preparing` record's worktree goes at a start only
 /// while it holds no work: one with an untracked file, or with a commit
 /// that is on no remote branch, is kept (the record `failed`), its branch
-/// too; a branch that moved from where its worktree started is kept.
+/// too; a clean one goes, its branch with it only while that is still at
+/// the commit the worktree started from.
 #[test]
 fn a_start_keeps_a_preparing_worktree_that_holds_work() {
     let rig = Rig::new();
@@ -564,6 +565,16 @@ fn a_start_keeps_a_preparing_worktree_that_holds_work() {
     fixture_git(ahead_at.dir(), &["add", "c"]);
     fixture_git(ahead_at.dir(), &["commit", "-q", "-m", "c"]);
     let (clean, clean_at) = make("b-clean");
+    // Committed and pushed: nothing held there, but its branch moved from
+    // where the worktree started.
+    let (pushed, pushed_at) = make("b-pushed");
+    std::fs::write(pushed_at.dir().join("p"), "p").unwrap();
+    fixture_git(pushed_at.dir(), &["add", "p"]);
+    fixture_git(pushed_at.dir(), &["commit", "-q", "-m", "p"]);
+    fixture_git(
+        pushed_at.dir(),
+        &["push", "-q", "origin", "HEAD:refs/heads/b-pushed"],
+    );
     settle(&rig.state, &rig.roots, &Git::default());
     let bare = rig.repos().join(bare_name(REPO));
     let git = Git::default();
@@ -579,6 +590,9 @@ fn a_start_keeps_a_preparing_worktree_that_holds_work() {
     assert_eq!(rig.record(&clean).unwrap().state, WorkspaceState::Failed);
     assert!(!clean_at.dir().exists());
     assert!(!git.has_branch(&bare, "b-clean").unwrap());
+    assert_eq!(rig.record(&pushed).unwrap().state, WorkspaceState::Failed);
+    assert!(!pushed_at.dir().exists(), "clean and pushed: removed");
+    assert!(git.has_branch(&bare, "b-pushed").unwrap(), "moved: kept");
 }
 
 /// Review M10: a `preparing` record whose directory was replaced at its

@@ -64,10 +64,12 @@ const CREATE_ONLY_AT_LAUNCH: &str = "a workspace is created only by a launch";
 const REPO_NOT_LISTED: &str = "not a repo this host may clone";
 /// A `{create}` whose ref its repo's patterns don't allow.
 const REF_NOT_ALLOWED: &str = crate::runtime::workspaces::prepare::REF_NOT_ALLOWED;
+/// A launch waiting for its workspace when hosting is switched off.
+const CREATE_HOSTING_OFF: &str = "hosting was switched off before its workspace was ready";
+/// A launch waiting for its workspace at a receipt-database fault.
+const CREATE_FAULT: &str = "the host's records failed before its workspace was ready";
 /// `[workspaces] max` created workspaces exist (or are being prepared).
 const CREATED_FULL: &str = crate::runtime::workspaces::prepare::FULL;
-/// Less than `[workspaces] min_free_gb` free where a new workspace goes.
-const NO_ROOM: &str = crate::runtime::workspaces::prepare::NO_ROOM;
 /// A workspace whose directory's project is being read off the pass
 /// (ruling R7): asked again shortly, it answers.
 pub(in crate::runtime) const READING_PROJECT: &str = "reading the workspace's project";
@@ -876,14 +878,13 @@ impl HostBridge {
     ///   key, or an empty directory's `local:<its name>` (one the default
     ///   spot names by its new id is in no `projects` scope); read again
     ///   from the directory once made ([`HostBridge::hand_create`]);
-    /// - one look at the place (`forbidden`, "the path already exists"),
-    ///   and at the free space there (`busy` below `[workspaces]
-    ///   min_free_gb`; one that can't be read is the preparation's to
-    ///   read);
+    /// - one look at the place (`forbidden`, "the path already exists");
     /// - `busy` when `[workspaces] max` created workspaces exist or are
     ///   being prepared.
     ///
-    /// The preparation checks the place again, walking it from its root.
+    /// The preparation checks the place again, walking it from its root,
+    /// and the free space there (`[workspaces] min_free_gb`: its launch
+    /// fails with the reason).
     fn plan_create(
         &mut self,
         a: &Sender,
@@ -945,9 +946,6 @@ impl HostBridge {
             return Err(busy(CREATED_FULL));
         }
         let min_free_gb = u64::from(self.work.config.workspaces.min_free_gb);
-        if self.free_gb(&dir).is_ok_and(|free| free < min_free_gb) {
-            return Err(busy(NO_ROOM));
-        }
         Ok(CreatePlan {
             id: id.to_string(),
             roots,
@@ -964,17 +962,6 @@ impl HostBridge {
         })
     }
 
-    /// The free space where `dir` would go
-    /// ([`free_gb`](crate::runtime::workspaces::prepare::free_gb); tests:
-    /// the seam's).
-    fn free_gb(&self, dir: &Path) -> std::io::Result<u64> {
-        #[cfg(test)]
-        if let Some(free) = self.work.free_gb {
-            return Ok(free);
-        }
-        crate::runtime::workspaces::prepare::free_gb(dir)
-    }
-
     /// The workspaces being created, each pass: the last run's left
     /// `preparing` settled first (once hosting is on and its roots read:
     /// none prepared before), what ended since collected (a ready one's directory and
@@ -982,6 +969,25 @@ impl HostBridge {
     /// reason), and the launches whose workspace is ready handed on
     /// ([`HostBridge::hand_create`]), those past their expiry failed.
     pub(in crate::runtime) fn prepare_pass(&mut self) {
+        // Hosting switched off (a file that loads with `enabled = false`)
+        // or a receipt-database fault fences what waits for a workspace,
+        // as the other launches' fences do: the preparations not started
+        // dropped, the launches failed (a file that doesn't load is waited
+        // out).
+        let fenced =
+            self.work.error || (!self.work.config.enabled && self.work.config_problem.is_none());
+        if fenced && !self.work.creates.is_empty() {
+            self.work.preparing.cancel_all();
+            let why = if self.work.error {
+                CREATE_FAULT
+            } else {
+                CREATE_HOSTING_OFF
+            };
+            let requests: Vec<String> = self.work.creates.keys().cloned().collect();
+            for request in requests {
+                self.fail_create(&request, why);
+            }
+        }
         // With hosting on, the roots as the configuration's load checked
         // them (no check of the disk here).
         if self.work.preparing.settle_due()
@@ -1096,11 +1102,12 @@ impl HostBridge {
         self.hand_launch(create.order, ws, delegated, permit);
     }
 
-    /// Whether a workspace is being created (or one a launch waits for is
-    /// ready, its launch not handed on yet): a restart waits, as for a
-    /// session starting.
+    /// Whether a workspace's preparation job runs: a restart waits for it,
+    /// as for a session starting (never for a ready workspace whose launch
+    /// waits for its scope's comparison or its sender's class, nor for one
+    /// waiting for its turn).
     pub(in crate::runtime) fn creating_workspaces(&self) -> bool {
-        !self.work.creates.is_empty() || self.work.preparing.busy()
+        self.work.preparing.busy()
     }
 
     /// Launch `request`, waiting for the workspace it creates, failed with

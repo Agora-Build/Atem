@@ -39,6 +39,9 @@ pub const RESULT_PUBLISHED: &str = "explicit correlated result published";
 /// A task whose sender's authorization (a service or browser grant) expired
 /// since it was accepted: a renewal or a new grant never revives it.
 pub const AUTHORIZATION_EXPIRED: &str = "sender's authorization expired";
+/// The detail of a launch found `starting` at a start whose workspace (one
+/// it was creating) never got ready: nothing was spawned.
+pub const NEVER_READY: &str = "its workspace was never ready; nothing was started";
 /// The detail of a task whose record this build can't read
 /// (`Store::fail_unreadable`).
 pub const RECORD_UNREADABLE: &str = "record unreadable";
@@ -2959,8 +2962,10 @@ impl Store {
     }
 
     /// At a start: a launch still starting is started (its worker is
-    /// live) or of unknown outcome, and a task found submitting is of unknown
-    /// outcome; neither is ever retried. Identities stay for the life of
+    /// live), failed when its workspace never got ready (`never_ready` of its
+    /// workspace's id: a created one whose record is still `preparing`, is
+    /// `failed`, or is gone; [`NEVER_READY`]), else of unknown outcome; and a
+    /// task found submitting is of unknown outcome; neither is ever retried. Identities stay for the life of
     /// the database (`drop_payloads` drops payloads only), so a retry is
     /// always answered from its record, never turned into new work. A
     /// delegated task (one with an admission record) is left to its own
@@ -2969,6 +2974,7 @@ impl Store {
     pub fn recover(
         &self,
         sessions: &BTreeMap<crate::session::SessionId, super::broker::BrokerSession>,
+        never_ready: &dyn Fn(&str) -> bool,
     ) -> Result<()> {
         // A launch still starting is open (it closes only once settled).
         for mut record in self.open_launches()? {
@@ -2977,13 +2983,20 @@ impl Store {
             }
             let session = crate::session::SessionId::parse(&record.status.session_id)
                 .and_then(|id| sessions.get(&id));
-            record.status.state = if session
-                .is_some_and(|s| s.process_gen == record.status.process_gen && s.is_live())
+            if session.is_some_and(|s| s.process_gen == record.status.process_gen && s.is_live()) {
+                record.status.state = LaunchState::Started;
+            } else if record
+                .workspace
+                .as_ref()
+                .is_some_and(|w| never_ready(&w.id))
             {
-                LaunchState::Started
+                // Its workspace (one it created) never got ready: nothing
+                // was spawned (a launch goes to the launcher only then).
+                record.status.state = LaunchState::Failed;
+                record.status.detail = Some(NEVER_READY.into());
             } else {
-                LaunchState::OutcomeUnknown
-            };
+                record.status.state = LaunchState::OutcomeUnknown;
+            }
             self.save_launch(&record)?;
         }
         for mut record in self.tasks_in(WorkState::Submitting)? {
@@ -3451,7 +3464,7 @@ fn route_lines(route: &Route, named: &dyn Fn(&[String]) -> String) -> Vec<String
 /// roots (and, while hosting is off, why they wouldn't do once it is on),
 /// the limits on created workspaces (`idle_days` marked as not used yet:
 /// no expiry is built), and the repos Atem may clone with their ref
-/// patterns.
+/// patterns, warning for a repo whose key isn't its url's normalized key.
 fn bounds_lines(config: &Config) -> Vec<String> {
     let w = &config.workspaces;
     let mut lines = vec![format!("Workspace roots: {}", w.roots.join(", "))];
@@ -3472,6 +3485,20 @@ fn bounds_lines(config: &Config) -> Vec<String> {
             r.refs.join(", "),
             r.agent_config
         ));
+        // A clone's project is read from its `origin` (its url): a key
+        // that isn't the url's makes its workspaces another project than
+        // the one a scope was compared with at the request (review N7).
+        match atem_client::project::project_key_of_remote(&r.url) {
+            Some(key) if key == r.repo => {}
+            Some(key) => lines.push(format!(
+                "    warning: its url's project key is {key:?}, not {:?}: its clones' sessions take the url's",
+                r.repo
+            )),
+            None => lines.push(format!(
+                "    warning: its url names no host and path: its clones' sessions take a `local:` key, not {:?}",
+                r.repo
+            )),
+        }
     }
     lines
 }
@@ -3660,7 +3687,7 @@ mod tests {
         drop(store);
         let store = Store::open(dir.path()).unwrap();
         assert!(!store.reserve_launch(&record).unwrap());
-        store.recover(&BTreeMap::new()).unwrap();
+        store.recover(&BTreeMap::new(), &|_| false).unwrap();
         assert_eq!(
             store
                 .launch(&record.status.request_id)
@@ -3765,7 +3792,7 @@ mod tests {
         store.save_work(&record).unwrap();
         drop(store);
         let store = Store::open(dir.path()).unwrap();
-        store.recover(&BTreeMap::new()).unwrap();
+        store.recover(&BTreeMap::new(), &|_| false).unwrap();
         assert_eq!(
             store
                 .work(&record.task.task_id)
@@ -6099,7 +6126,7 @@ mod tests {
         store.save_work(&submitted).unwrap();
         drop(store);
         let store = Store::open(dir.path()).unwrap();
-        store.recover(&BTreeMap::new()).unwrap();
+        store.recover(&BTreeMap::new(), &|_| false).unwrap();
         record = store.message(&message.message_id).unwrap().unwrap();
         let receipt = store.message_receipt(&record).unwrap();
         assert!(
@@ -6612,6 +6639,38 @@ profile_id = "backend-codex"
             "{:?}",
             bounds_lines(&config)
         );
+        // A repo whose key isn't its url's: warned.
+        let mut repos = config.clone();
+        repos.repos = vec![
+            RepoConfig {
+                repo: "github.com/agora-build/atem".into(),
+                url: "git@github.com:Agora-Build/Atem.git".into(),
+                refs: vec!["*".into()],
+                agent_config: false,
+            },
+            RepoConfig {
+                repo: "github.com/agora-build/other".into(),
+                url: "https://github.com/agora-build/atem".into(),
+                refs: vec!["*".into()],
+                agent_config: false,
+            },
+            RepoConfig {
+                repo: "example.com/local/fixture".into(),
+                url: "file:///srv/fixture.git".into(),
+                refs: vec!["*".into()],
+                agent_config: false,
+            },
+        ];
+        let warned: Vec<String> = bounds_lines(&repos)
+            .into_iter()
+            .filter(|l| l.contains("warning:"))
+            .collect();
+        assert_eq!(warned.len(), 2, "{warned:?}");
+        assert!(
+            warned[0].contains("\"github.com/agora-build/atem\""),
+            "{warned:?}"
+        );
+        assert!(warned[1].contains("names no host and path"), "{warned:?}");
         // The limits on created workspaces and the repos; no expiry yet.
         let lines = bounds_lines(&config);
         for what in [

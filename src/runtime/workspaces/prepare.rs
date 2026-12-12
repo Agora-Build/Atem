@@ -827,12 +827,13 @@ impl Preparing {
         self.queued = waiting;
     }
 
-    /// Whether a preparation runs or waits (a runtime asked to restart
-    /// waits for it, as for a session starting: Git it started would
-    /// outlive it). Not the settling of the last run's: what a restart cuts
-    /// short there, the next start settles again.
+    /// Whether a preparation's job runs (a runtime asked to restart waits
+    /// for it, as for a session starting: Git it started would outlive it).
+    /// Not one waiting for its turn, which made nothing yet (its launch
+    /// fails at the next start: its workspace never got ready), nor the
+    /// settling of the last run's, which the next start does again.
     pub fn busy(&self) -> bool {
-        !self.running.is_empty() || !self.queued.is_empty()
+        !self.running.is_empty()
     }
 
     /// How many run, and how many wait (tests).

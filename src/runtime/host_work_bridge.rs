@@ -1852,14 +1852,31 @@ impl HostBridge {
             if self.may_hold_delegated() && !self.recovered {
                 return;
             }
-            if self
+            // A launch whose workspace never got ready (one it created: its
+            // record `preparing` or `failed`, or none) provably never
+            // spawned: `failed`, not `outcome_unknown` (review N5). With the
+            // records unreadable, nothing is proven.
+            self.workspace_db();
+            let records = self.work.workspaces.as_ref().map(|db| db.store());
+            let never_ready = |id: &str| {
+                records.as_ref().is_some_and(|store| match store.by_id(id) {
+                    Ok(None) => true,
+                    Ok(Some(row)) => matches!(
+                        row.state,
+                        atem_client::session::workspace::WorkspaceState::Preparing
+                            | atem_client::session::workspace::WorkspaceState::Failed
+                    ),
+                    Err(_) => false,
+                })
+            };
+            let recovered = self
                 .work
                 .store
                 .as_ref()
                 .unwrap()
-                .recover(cx.sessions)
-                .is_err()
-            {
+                .recover(cx.sessions, &never_ready);
+            drop(records);
+            if recovered.is_err() {
                 self.work_fail();
                 return;
             }
