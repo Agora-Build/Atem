@@ -689,11 +689,13 @@ impl ResolvedWorkspace {
         Ok(())
     }
 
-    /// What a launch record keeps of it.
+    /// What a launch record keeps of it (one that existed: `created`
+    /// false).
     pub fn launched(&self) -> LaunchedWorkspace {
         LaunchedWorkspace {
             id: self.id.clone(),
             project: self.project.clone(),
+            created: false,
         }
     }
 }
@@ -722,12 +724,16 @@ pub fn still_approved(
 /// The workspace a launch runs in, as its record keeps it: the workspace's
 /// id and project key, as resolved when the launch was reserved (the
 /// project of the tasks waiting for its session; none when it couldn't be
-/// read, ruling R10).
+/// read, ruling R10), and whether the launch created it (`{create}`: only
+/// such a launch's workspace can prove, at a start, that it never got ready
+/// and so that the launch never spawned).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchedWorkspace {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created: bool,
 }
 
 /// What a local launch in `cwd` (`atem agent launch`, absolute) runs with

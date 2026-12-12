@@ -831,6 +831,7 @@ impl HostBridge {
         let workspace = LaunchedWorkspace {
             id: id.clone(),
             project: None,
+            created: true,
         };
         store
             .reserve_launch(&order.record(Some(workspace)))
@@ -1092,8 +1093,12 @@ impl HostBridge {
             return;
         };
         let create = self.work.creates.remove(request).expect("checked above");
+        let workspace = LaunchedWorkspace {
+            created: true,
+            ..ws.launched()
+        };
         if store
-            .save_launch(&create.order.record(Some(ws.launched())))
+            .save_launch(&create.order.record(Some(workspace)))
             .is_err()
         {
             self.work_fail();

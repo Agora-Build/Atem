@@ -496,3 +496,35 @@ fn codex_launch_asks_once_and_merges_the_hooks() {
         .unwrap();
     assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
 }
+
+/// Agent workspaces (owner decision 2026-12-12, review I1): a local
+/// `atem agent launch codex` in one of Atem's clones whose repo's agent
+/// configuration is off (here with no `runtime.toml`, so no repo allows
+/// it) is refused, naming the opt-in; the agent never starts.
+#[test]
+fn codex_is_refused_locally_in_a_clone_whose_configuration_is_off() {
+    let sandbox = Sandbox::new();
+    let (fixture, argv) = recording_agent(&sandbox);
+    let clone = sandbox.home.join("clone");
+    std::fs::create_dir_all(&clone).unwrap();
+    let gitdir = sandbox
+        .config()
+        .join("runtime/repos/repo-0123abcd.git/worktrees/clone");
+    std::fs::write(
+        clone.join(".git"),
+        format!("gitdir: {}\n", gitdir.display()),
+    )
+    .unwrap();
+    let frontend = sandbox.spawn(
+        &["agent", "launch", "codex"],
+        &clone,
+        &[
+            ("CODEX_CLI_BIN", fixture.to_str().unwrap()),
+            ("ATEM_TEST_ARGV", argv.to_str().unwrap()),
+        ],
+    );
+    frontend.shows("agent configuration is off");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!argv.exists(), "the agent never started");
+    sandbox.track();
+}

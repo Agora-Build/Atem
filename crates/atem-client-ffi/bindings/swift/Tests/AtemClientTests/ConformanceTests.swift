@@ -3311,7 +3311,7 @@ final class ConformanceTests: XCTestCase {
                 ("workspaces", "workspace_list", 73),
                 ("browse", "workspace_browse_subdirectory", 44),
                 ("workspace_deleted", "workspace_delete", 6),
-                ("launch", "recover_launch", 20),
+                ("launch", "recover_launch", 22),
             ] {
                 guard let c = a(requests["cases"]).map(o).first(where: { s($0["name"]) == name }) else {
                     throw Failure(description: "\(name) missing")

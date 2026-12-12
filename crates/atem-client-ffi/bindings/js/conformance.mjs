@@ -2360,7 +2360,7 @@ check("host work: workspace results read as the core reads them (host.workspaces
     ["workspaces", "workspace_list", 73],
     ["browse", "workspace_browse_subdirectory", 44],
     ["workspace_deleted", "workspace_delete", 6],
-    ["launch", "recover_launch", 20],
+    ["launch", "recover_launch", 22],
   ]) {
     const request = requests.cases.find((c) => c.name === name).message;
     eq(m.hostWorkRequestValid(str(request)), true, name);

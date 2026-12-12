@@ -463,7 +463,7 @@ fn every_workspace_result_reads_as_the_vectors_say() {
         ("browse", "workspace_browse_subdirectory", 44),
         ("workspace_deleted", "workspace_delete", 6),
         // A launch's status: a detail only on a failed launch (Stage 2).
-        ("launch", "recover_launch", 20),
+        ("launch", "recover_launch", 22),
     ] {
         let request = named(request);
         assert!(host_work_request_valid(request.to_string()), "{kind}");

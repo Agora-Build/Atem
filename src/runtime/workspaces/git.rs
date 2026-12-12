@@ -86,18 +86,30 @@ pub fn run<S: AsRef<OsStr>>(dir: &Path, args: &[S], timeout: Duration) -> Result
 /// [`Git`]'s): killed together at an orderly stop ([`Groups::kill`]), so
 /// none outlives its runtime.
 #[derive(Clone, Debug, Default)]
-pub struct Groups(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<libc::pid_t>>>);
+pub struct Groups(std::sync::Arc<std::sync::Mutex<GroupSet>>);
+
+/// [`Groups`]' running groups, and whether they were killed (no call
+/// starts after that).
+#[derive(Debug, Default)]
+struct GroupSet {
+    running: std::collections::HashSet<libc::pid_t>,
+    killed: bool,
+}
 
 impl Groups {
-    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<libc::pid_t>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, GroupSet> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Every group still running killed (SIGKILL).
+    /// Every group still running killed (SIGKILL), and none started from
+    /// now on. A call spawns and counts its group under the same lock
+    /// ([`exec`]), so none slips between.
     pub fn kill(&self) {
-        for group in self.lock().drain() {
+        let mut set = self.lock();
+        set.killed = true;
+        for group in set.running.drain() {
             unsafe { libc::kill(-group, libc::SIGKILL) };
         }
     }
@@ -144,14 +156,20 @@ fn exec(
             Ok(())
         });
     }
+    // Spawned and counted under one lock: a kill never misses it, and none
+    // starts once its groups were killed.
+    let counted = groups.map(Groups::lock);
+    if counted.as_ref().is_some_and(|set| set.killed) {
+        return Err(GitError::Refused("its jobs were stopped"));
+    }
     let mut child = cmd.spawn().map_err(GitError::Spawn)?;
     let group = child.id() as libc::pid_t;
-    if let Some(groups) = groups {
-        groups.lock().insert(group);
+    if let Some(mut set) = counted {
+        set.running.insert(group);
     }
     let done = |groups: Option<&Groups>| {
         if let Some(groups) = groups {
-            groups.lock().remove(&group);
+            groups.lock().running.remove(&group);
         }
     };
     let (tx, rx) = mpsc::channel();

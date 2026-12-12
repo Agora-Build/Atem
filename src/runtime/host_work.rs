@@ -2962,9 +2962,10 @@ impl Store {
     }
 
     /// At a start: a launch still starting is started (its worker is
-    /// live), failed when its workspace never got ready (`never_ready` of its
-    /// workspace's id: a created one whose record is still `preparing`, is
-    /// `failed`, or is gone; [`NEVER_READY`]), else of unknown outcome; and a
+    /// live), failed when the workspace it created never got ready (only a
+    /// `{create}` launch's, `LaunchedWorkspace::created`; `never_ready` of
+    /// its id: its record still `preparing`, `failed`, or missing;
+    /// [`NEVER_READY`]), else of unknown outcome; and a
     /// task found submitting is of unknown outcome; neither is ever retried. Identities stay for the life of
     /// the database (`drop_payloads` drops payloads only), so a retry is
     /// always answered from its record, never turned into new work. A
@@ -2988,7 +2989,7 @@ impl Store {
             } else if record
                 .workspace
                 .as_ref()
-                .is_some_and(|w| never_ready(&w.id))
+                .is_some_and(|w| w.created && never_ready(&w.id))
             {
                 // Its workspace (one it created) never got ready: nothing
                 // was spawned (a launch goes to the launcher only then).

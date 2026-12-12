@@ -7405,6 +7405,8 @@ def check_host_work_workspaces(file, data, report):
         case.check(any(c["valid"] and launch_of(c).get("state") == "failed" for c in detail), "a failed launch with its detail read")
         case.check(any(c["valid"] and isinstance(launch_of(c)["detail"], str) and len(launch_of(c)["detail"].encode()) == 1024 for c in detail), "a detail of 1024 bytes read")
         case.check(any(not c["valid"] and isinstance(launch_of(c)["detail"], str) and len(launch_of(c)["detail"].encode()) == 1025 for c in detail), "a detail of 1025 bytes refused")
+        case.check(any(c["valid"] and isinstance(launch_of(c)["detail"], str) and len(launch_of(c)["detail"]) < 1024 and len(launch_of(c)["detail"].encode()) == 1024 for c in detail), "a multibyte detail of 1024 bytes read")
+        case.check(any(not c["valid"] and isinstance(launch_of(c)["detail"], str) and len(launch_of(c)["detail"]) == 1024 and len(launch_of(c)["detail"].encode()) == 1025 for c in detail), "a detail of 1024 characters and 1025 bytes refused (counted in bytes)")
         case.check(any(not c["valid"] and isinstance(launch_of(c)["detail"], str) and any(ord(ch) < 0x20 for ch in launch_of(c)["detail"]) for c in detail), "a detail with a control character refused")
         case.check(any(not c["valid"] and launch_of(c)["detail"] is None for c in detail), "a null detail refused")
         for state in ("starting", "started", "outcome_unknown"):

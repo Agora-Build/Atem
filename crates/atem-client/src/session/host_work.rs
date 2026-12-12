@@ -2182,6 +2182,9 @@ mod tests {
             ("launch_failed_with_its_detail", true),
             ("launch_failed_detail_1024_bytes", true),
             ("launch_failed_detail_1025_bytes", false),
+            // Counted in bytes: a two-byte character at the bound.
+            ("launch_failed_detail_multibyte_at_1024_bytes", true),
+            ("launch_failed_detail_multibyte_over_1024_bytes", false),
             ("launch_failed_detail_control_character", false),
             ("launch_failed_detail_format_character", false),
             ("launch_failed_detail_blank", false),

@@ -689,6 +689,15 @@ impl<'a> WorkspaceStore<'a> {
         )
     }
 
+    /// Whether a row with id `id` is stored, readable or not.
+    pub fn has_row(&self, id: &str) -> rusqlite::Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id=?1)",
+            [id],
+            |r| r.get(0),
+        )
+    }
+
     /// The live (not deleted) record holding `dir`'s device and inode, as
     /// stored (unchecked: [`WorkspaceStore::validated`] checks it).
     pub fn by_dir(&self, dir: DirId) -> rusqlite::Result<Option<WorkspaceRow>> {

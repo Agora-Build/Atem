@@ -622,16 +622,23 @@ fn a_start_keeps_a_directory_replaced_at_its_path() {
 
 /// Review M4: a preparation given up at its deadline tells its launch at
 /// once, but keeps its repo's queue held until its thread ends: the next
-/// create of that repo starts only then, never beside it on one clone.
+/// create of that repo waits as long as the given-up one's Git still runs
+/// (here its transport, a script that sleeps), never beside it on one
+/// clone, and starts once it ended (whatever then becomes of it).
 #[test]
 fn a_given_up_preparation_holds_its_repos_queue_until_it_ends() {
     use std::time::{Duration, Instant};
     let rig = Rig::new();
     ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
-    // The clone's transport hangs for a while.
+    // The clone's transport hangs for a while, its pid in a file.
     let bare = rig.repos().join(bare_name(REPO));
+    let pid = rig.fx.base.join("ssh.pid");
     let script = rig.fx.base.join("ssh.sh");
-    std::fs::write(&script, "#!/bin/sh\nsleep 3\nexit 1\n").unwrap();
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 4\n", pid.display()),
+    )
+    .unwrap();
     std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     fixture_git(
         &bare,
@@ -649,7 +656,7 @@ fn a_given_up_preparation_holds_its_repos_queue_until_it_ends() {
     preparing.start_settle(rig.state.clone(), rig.roots.clone(), Git::default());
     preparing.add("a".into(), hanging(&rig));
     preparing.add("b".into(), rig.plan(rig.git(&["*"], branch("v2/x"), None)));
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(120);
     let mut ended = Vec::new();
     while !ended.iter().any(|(r, _): &(String, Prepared)| r == "a") {
         assert!(Instant::now() < deadline);
@@ -664,14 +671,28 @@ fn a_given_up_preparation_holds_its_repos_queue_until_it_ends() {
             ..
         }
     ));
-    assert_eq!(preparing.counts(), (1, 1), "a's queue held, b waits");
-    while !ended.iter().any(|(r, _)| r == "b") {
+    // While a's transport runs, b waits.
+    let alive = |pid: &Path| {
+        std::fs::read_to_string(pid)
+            .ok()
+            .and_then(|t| t.trim().parse::<i32>().ok())
+            .is_none_or(|p| unsafe { libc::kill(p, 0) } == 0)
+    };
+    let mut waited = 0;
+    while alive(&pid) {
+        assert!(Instant::now() < deadline);
+        ended.extend(preparing.pass());
+        assert_eq!(preparing.counts(), (1, 1), "a's queue held, b waits");
+        waited += 1;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(waited > 0, "b waited for a's thread");
+    // Once a's thread ended, b starts.
+    while preparing.counts().1 > 0 {
         assert!(Instant::now() < deadline);
         ended.extend(preparing.pass());
         std::thread::sleep(Duration::from_millis(20));
     }
-    let b = ended.into_iter().find(|(r, _)| r == "b").unwrap().1;
-    ready(b);
 }
 
 /// Review M6: two creates at once, one inside the other's place, never

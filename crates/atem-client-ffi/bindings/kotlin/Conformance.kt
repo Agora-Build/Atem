@@ -2770,7 +2770,7 @@ fun main(args: Array<String>) {
             Triple("workspaces", "workspace_list", 73),
             Triple("browse", "workspace_browse_subdirectory", 44),
             Triple("workspace_deleted", "workspace_delete", 6),
-            Triple("launch", "recover_launch", 20),
+            Triple("launch", "recover_launch", 22),
         )) {
             val request = requests["cases"].arr().first { it["name"] == name }["message"]
             eq(hostWorkRequestValid(Json.write(request)), true, name)
