@@ -267,16 +267,22 @@ pub(super) fn folder_name(dir: &Path) -> String {
 }
 
 /// What every call on one of Atem's clones runs with: no hook (its own, or
-/// a `core.hooksPath` of the user's), no fsmonitor, and worktree links
+/// a `core.hooksPath` of the user's), no fsmonitor, worktree links
 /// written as absolute paths (`worktree.useRelativePaths`, pinned: what
-/// tells a worktree as Atem's, `created.rs`, reads either).
-const CLONE_CONFIG: [&str; 6] = [
+/// tells a worktree as Atem's, `created.rs`, reads either), and no
+/// `refs/remotes/origin/HEAD` made by a fetch (Git 2.48 and later make one
+/// by default, `remote.<name>.followRemoteHEAD`): a clone's refs are its
+/// remote's branches, whatever Git the host has. An older Git ignores the
+/// keys it doesn't know.
+const CLONE_CONFIG: [&str; 8] = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
     "core.fsmonitor=false",
     "-c",
     "worktree.useRelativePaths=false",
+    "-c",
+    "remote.origin.followRemoteHEAD=never",
 ];
 
 /// Why a worktree is locked (`git worktree list` shows it): so neither
