@@ -466,7 +466,9 @@ owner's local consent in `runtime.toml`.
    (`{"root", "path"}`, the root as `runtime.toml` spells it) or one to
    create (`{"create"}`: an empty directory or a worktree of an allowed
    repo; the launch stays `starting` while it is prepared, and a failed
-   preparation is `failed` with a `detail`).
+   preparation is `failed` with a `detail`; once it is ready, the launch
+   goes on over its sender's current channel, one opened after a reconnect
+   included, or waits for one until its expiry: agent-workspaces.md §4).
 2. The runtime checks the workspace on disk (protocol host-work-v1 §3,
    "Workspaces": a fixed detail for each refusal, naming no path) and reads
    its project off its pass: a directory not read in the last minute answers
