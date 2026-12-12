@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::created::CloneInfo;
-use super::{DirId, PathRefusal, Resolved, Roots, Where, atem_clone_of, marker_id};
+use super::{DirId, PathRefusal, Resolved, Roots, Where, atem_clone_of, git_on_the_way, marker_id};
 
 /// A created Git workspace's clone, as its content names it: the bare
 /// clone's name in Atem's store (`<slug>.git`) and the worktree's name in
@@ -609,13 +609,18 @@ impl<'a> WorkspaceStore<'a> {
         found
     }
 
-    /// [`marker_id`], as probed before the transaction.
-    fn marker_of(&self, dir: &Path) -> Option<String> {
+    /// [`marker_id`] of `at`'s directory, as probed before the
+    /// transaction; none when a `.git` is on its way up to its root
+    /// ([`git_on_the_way`]): a repo's tree (a marker committed to it, a
+    /// worktree checked out over one) never makes a directory look
+    /// Atem-made (review M9).
+    fn marker_of(&self, at: &Resolved) -> Option<String> {
+        let dir = at.dir();
         if let Some(hit) = self.disk.borrow().markers.get(dir) {
             return hit.clone();
         }
         self.before_read();
-        let found = marker_id(dir);
+        let found = marker_id(dir).filter(|_| !git_on_the_way(at));
         if self.disk.borrow().keeping {
             self.disk
                 .borrow_mut()
@@ -640,7 +645,7 @@ impl<'a> WorkspaceStore<'a> {
         }
         let found = match self.where_of(roots, &row.root, &row.path) {
             Ok(at) => {
-                self.proves(row, at.dir());
+                self.proves(row, &at);
                 Some(at)
             }
             Err((PathRefusal::UnknownRoot, _)) => roots.configured().iter().find_map(|root| {
@@ -665,7 +670,7 @@ impl<'a> WorkspaceStore<'a> {
     fn prefetch_spot(&self, roots: &Roots, at: &Resolved) -> rusqlite::Result<()> {
         for k in 0..at.chain().len() {
             let spot = at.upto(k);
-            if let Some(row) = self.content_row(spot.dir())? {
+            if let Some(row) = self.content_row(&spot)? {
                 self.prefetch_row(roots, &row, 0)?;
             }
             if let Some(holder) = self.by_dir(spot.id())? {
@@ -826,7 +831,7 @@ impl<'a> WorkspaceStore<'a> {
             });
         }
         let follows = match row.kind {
-            WorkspaceKind::Created => self.proves(row, at.dir()),
+            WorkspaceKind::Created => self.proves(row, &at),
             WorkspaceKind::Existing => remounted(&row.dir_id, &at.id()),
         };
         let wins = row.kind == WorkspaceKind::Created;
@@ -882,7 +887,7 @@ impl<'a> WorkspaceStore<'a> {
     ) -> Result<Option<WorkspaceRow>, StoreError> {
         for k in 0..at.chain().len() {
             let spot = at.upto(k);
-            if let Some(row) = self.content_row(spot.dir())?
+            if let Some(row) = self.content_row(&spot)?
                 && let Some(row) = self.claim(roots, row, &spot)?
             {
                 return Ok(Some(row));
@@ -1110,28 +1115,29 @@ impl<'a> WorkspaceStore<'a> {
         ids.collect()
     }
 
-    /// Whether `dir`'s content proves it is created workspace `row`: its
+    /// Whether `at`'s content proves it is created workspace `row`: its
     /// clone's names (one with a repo), or its marker naming the record
-    /// (one without).
-    fn proves(&self, row: &WorkspaceRow, dir: &Path) -> bool {
+    /// (one without; none with a `.git` on its way, `marker_of`).
+    fn proves(&self, row: &WorkspaceRow, at: &Resolved) -> bool {
         if row.kind != WorkspaceKind::Created {
             return false;
         }
         match &row.repo {
-            Some(_) => match (self.clone_of(dir), &row.clone) {
+            Some(_) => match (self.clone_of(at.dir()), &row.clone) {
                 (Some(info), Some(clone)) => {
                     info.bare_name == clone.bare && info.worktree_name == clone.worktree
                 }
                 _ => false,
             },
-            None => is_workspace_id(&row.id) && self.marker_of(dir).as_deref() == Some(&row.id),
+            None => is_workspace_id(&row.id) && self.marker_of(at).as_deref() == Some(&row.id),
         }
     }
 
-    /// The live created record `dir`'s content names: one of Atem's clones
-    /// by its names, else its marker by the record's id.
-    fn content_row(&self, dir: &Path) -> rusqlite::Result<Option<WorkspaceRow>> {
-        if let Some(info) = self.clone_of(dir) {
+    /// The live created record `at`'s content names: one of Atem's clones
+    /// by its names, else its marker by the record's id (none with a
+    /// `.git` on its way, `marker_of`).
+    fn content_row(&self, at: &Resolved) -> rusqlite::Result<Option<WorkspaceRow>> {
+        if let Some(info) = self.clone_of(at.dir()) {
             return self.one(
                 &format!(
                     "SELECT {COLUMNS} FROM workspaces
@@ -1141,7 +1147,7 @@ impl<'a> WorkspaceStore<'a> {
                 [Value::Text(info.bare_name), Value::Text(info.worktree_name)],
             );
         }
-        let Some(id) = self.marker_of(dir) else {
+        let Some(id) = self.marker_of(at) else {
             return Ok(None);
         };
         Ok(self.by_id(&id)?.filter(|row| {
@@ -1181,7 +1187,7 @@ impl<'a> WorkspaceStore<'a> {
         spot: &Resolved,
     ) -> Result<Option<WorkspaceRow>, StoreError> {
         match self.where_of(roots, &row.root, &row.path) {
-            Ok(own) if self.proves(&row, own.dir()) => {
+            Ok(own) if self.proves(&row, &own) => {
                 if !own.id().same(&spot.id()) {
                     return Ok(None);
                 }
@@ -1300,7 +1306,7 @@ impl<'a> WorkspaceStore<'a> {
                 Err("its path shows the same device and inode".to_string())
             }
             Ok(at) => match holder.kind {
-                WorkspaceKind::Created if self.proves(holder, at.dir()) => Ok(at),
+                WorkspaceKind::Created if self.proves(holder, &at) => Ok(at),
                 WorkspaceKind::Existing if remounted(&holder.dir_id, &at.id()) => Ok(at),
                 _ => Err("its path holds another directory".to_string()),
             },

@@ -75,17 +75,51 @@ enum Event {
     Exited(std::io::Result<ExitStatus>),
 }
 
-/// `git -C <dir> <args…>`, its stdout on success. In its own process
-/// group, so a timeout kills it with anything it started; inherited
-/// `GIT_*` variables removed, then `GIT_TERMINAL_PROMPT=0`,
-/// `GIT_OPTIONAL_LOCKS=0` and an empty `GIT_ASKPASS` (Git then asks no
-/// askpass program, `core.askPass` and `SSH_ASKPASS` included), with
-/// `SSH_ASKPASS` removed and `SSH_ASKPASS_REQUIRE=never` for SSH itself;
-/// stdin null; stdout and stderr bounded ([`MAX_OUTPUT`]).
+/// `git -C <dir> <args…>`, its stdout on success ([`exec`]).
 pub fn run<S: AsRef<OsStr>>(dir: &Path, args: &[S], timeout: Duration) -> Result<String, GitError> {
-    let deadline = Instant::now() + timeout;
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
+    exec(cmd, &[], None, timeout)
+}
+
+/// The process groups of the Git calls a set of jobs runs (a
+/// [`Git`]'s): killed together at an orderly stop ([`Groups::kill`]), so
+/// none outlives its runtime.
+#[derive(Clone, Debug, Default)]
+pub struct Groups(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<libc::pid_t>>>);
+
+impl Groups {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<libc::pid_t>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Every group still running killed (SIGKILL).
+    pub fn kill(&self) {
+        for group in self.lock().drain() {
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+    }
+}
+
+/// A Git command (`git` and its arguments, set) run: its stdout on
+/// success. In its own process group, so a timeout kills it with anything
+/// it started (and, with `groups`, counted there while it runs); on Linux
+/// killed too when the thread that started it ends (`PR_SET_PDEATHSIG`: a
+/// runtime that dies takes its Git with it); inherited `GIT_*` variables
+/// removed, then `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0` and an
+/// empty `GIT_ASKPASS` (Git then asks no askpass program, `core.askPass`
+/// and `SSH_ASKPASS` included), with `SSH_ASKPASS` removed and
+/// `SSH_ASKPASS_REQUIRE=never` for SSH itself, then `env`; stdin null;
+/// stdout and stderr bounded ([`MAX_OUTPUT`]).
+fn exec(
+    mut cmd: Command,
+    env: &[(OsString, OsString)],
+    groups: Option<&Groups>,
+    timeout: Duration,
+) -> Result<String, GitError> {
+    let deadline = Instant::now() + timeout;
     for (key, _) in std::env::vars_os() {
         if key.as_bytes().starts_with(b"GIT_") {
             cmd.env_remove(&key);
@@ -95,13 +129,31 @@ pub fn run<S: AsRef<OsStr>>(dir: &Path, args: &[S], timeout: Duration) -> Result
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_ASKPASS", "")
         .env_remove("SSH_ASKPASS")
-        .env("SSH_ASKPASS_REQUIRE", "never")
-        .stdin(Stdio::null())
+        .env("SSH_ASKPASS_REQUIRE", "never");
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
     let mut child = cmd.spawn().map_err(GitError::Spawn)?;
     let group = child.id() as libc::pid_t;
+    if let Some(groups) = groups {
+        groups.lock().insert(group);
+    }
+    let done = |groups: Option<&Groups>| {
+        if let Some(groups) = groups {
+            groups.lock().remove(&group);
+        }
+    };
     let (tx, rx) = mpsc::channel();
     let (mut stdout, mut stderr, mut status) = (None, None, None);
     match child.stdout.take() {
@@ -124,12 +176,16 @@ pub fn run<S: AsRef<OsStr>>(dir: &Path, args: &[S], timeout: Duration) -> Result
         match rx.recv_timeout(left) {
             Ok(Event::Stdout(bytes)) => stdout = Some(bytes),
             Ok(Event::Stderr(bytes)) => stderr = Some(bytes),
-            Ok(Event::Exited(exited)) => status = Some(exited.map_err(GitError::Spawn)?),
+            Ok(Event::Exited(exited)) => {
+                done(groups);
+                status = Some(exited.map_err(GitError::Spawn)?);
+            }
             Err(_) => {
                 // The group: git, and whatever it started that still holds
                 // its pipes. The waiter reaps git; the readers end with the
                 // pipes.
                 unsafe { libc::kill(-group, libc::SIGKILL) };
+                done(groups);
                 return Err(GitError::Timeout);
             }
         }
@@ -221,7 +277,11 @@ fn kept_ref(r: &RefName) -> String {
 }
 
 /// Git on Atem's bare clones (designs/agent-workspaces.md §3), each call
-/// bounded by its kind's timeout. Blocking.
+/// bounded by its kind's timeout. Every call names its clone with
+/// `--git-dir` (never `-C`: a path that isn't a Git directory then lets Git
+/// act on no repository, never on one it would discover around it), with
+/// `GIT_CEILING_DIRECTORIES` at the store's parent as a second guard.
+/// Blocking.
 #[derive(Clone, Debug)]
 pub struct Git {
     /// A clone (every branch of the remote fetched).
@@ -231,6 +291,13 @@ pub struct Git {
     pub fetch: Duration,
     /// Anything else.
     pub other: Duration,
+    /// Where its calls are counted while they run (killed together at an
+    /// orderly stop): a preparation's jobs'.
+    pub groups: Option<Groups>,
+    /// Tests: variables set for each call after the inherited `GIT_*` are
+    /// removed (a global configuration of the test's own).
+    #[cfg(test)]
+    pub env: Vec<(OsString, OsString)>,
 }
 
 impl Default for Git {
@@ -239,21 +306,76 @@ impl Default for Git {
             clone: Duration::from_secs(10 * 60),
             fetch: Duration::from_secs(2 * 60),
             other: Duration::from_secs(30),
+            groups: None,
+            #[cfg(test)]
+            env: Vec::new(),
         }
     }
 }
 
 impl Git {
-    /// [`run`] on a clone (or in `dir`) with [`CLONE_CONFIG`].
-    fn on<S: AsRef<OsStr>>(
+    /// `git <CLONE_CONFIG> <args…>` in `cwd`, discovering nothing above
+    /// `ceiling` (`GIT_CEILING_DIRECTORIES`).
+    fn exec<S: AsRef<OsStr>>(
         &self,
-        dir: &Path,
+        cwd: &Path,
+        ceiling: &Path,
+        git_dir: Option<&Path>,
         args: &[S],
         timeout: Duration,
     ) -> Result<String, GitError> {
-        let mut all: Vec<OsString> = CLONE_CONFIG.iter().map(OsString::from).collect();
-        all.extend(args.iter().map(|a| a.as_ref().to_os_string()));
-        run(dir, &all, timeout)
+        let mut cmd = Command::new("git");
+        if let Some(git_dir) = git_dir {
+            let mut flag = OsString::from("--git-dir=");
+            flag.push(git_dir);
+            cmd.arg(flag);
+        }
+        cmd.args(CLONE_CONFIG).args(args).current_dir(cwd);
+        #[allow(unused_mut)]
+        let mut env = vec![(
+            OsString::from("GIT_CEILING_DIRECTORIES"),
+            ceiling.as_os_str().to_os_string(),
+        )];
+        #[cfg(test)]
+        env.extend(self.env.iter().cloned());
+        exec(cmd, &env, self.groups.as_ref(), timeout)
+    }
+
+    /// `args` on the bare clone `bare` (`--git-dir`), from its store.
+    fn on<S: AsRef<OsStr>>(
+        &self,
+        bare: &Path,
+        args: &[S],
+        timeout: Duration,
+    ) -> Result<String, GitError> {
+        let store = bare
+            .parent()
+            .ok_or(GitError::Refused("a clone with no parent directory"))?;
+        let ceiling = store.parent().unwrap_or(store);
+        self.exec(store, ceiling, Some(bare), args, timeout)
+    }
+
+    /// Whether `bare` is a bare Git directory: `HEAD`, `objects/` and
+    /// `refs/` there (none a symlink), and Git says it is bare. Checked
+    /// before an existing clone is used: anything else there is never
+    /// touched.
+    pub fn is_bare(&self, bare: &Path) -> Result<bool, GitError> {
+        let kind = |name: &str| {
+            std::fs::symlink_metadata(bare.join(name))
+                .ok()
+                .filter(|m| !m.file_type().is_symlink())
+        };
+        let shaped = kind("HEAD").is_some_and(|m| m.is_file())
+            && kind("objects").is_some_and(|m| m.is_dir())
+            && kind("refs").is_some_and(|m| m.is_dir());
+        if !shaped {
+            return Ok(false);
+        }
+        match self.on(bare, &["rev-parse", "--is-bare-repository"], self.other) {
+            Ok(out) => Ok(out.trim() == "true"),
+            Err(GitError::Failed { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// A bare clone of `url` at `dest` (which mustn't exist; its parent
@@ -267,9 +389,10 @@ impl Git {
         if url.starts_with('-') {
             return Err(GitError::Refused("a URL beginning with `-`"));
         }
-        let parent = dest
+        let store = dest
             .parent()
             .ok_or(GitError::Refused("a clone with no parent directory"))?;
+        let ceiling = store.parent().unwrap_or(store);
         let mut partial = dest.as_os_str().to_os_string();
         partial.push(".partial");
         let partial = PathBuf::from(partial);
@@ -278,16 +401,15 @@ impl Git {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(GitError::Spawn(e)),
         }
-        let init: [&OsStr; 6] = [
-            "init".as_ref(),
-            "--bare".as_ref(),
-            "-q".as_ref(),
-            "--template=".as_ref(),
-            "--".as_ref(),
-            partial.as_os_str(),
-        ];
         let made = (|| {
-            self.on(parent, &init, self.other)?;
+            let init: [&OsStr; 5] = [
+                "init".as_ref(),
+                "--bare".as_ref(),
+                "-q".as_ref(),
+                "--template=".as_ref(),
+                partial.as_os_str(),
+            ];
+            self.exec(store, ceiling, None, &init, self.other)?;
             self.on(
                 &partial,
                 &["config", "--", "remote.origin.url", url],
@@ -344,14 +466,49 @@ impl Git {
         .map(drop)
     }
 
-    /// Whether `r` passes `git check-ref-format`, fully qualified.
-    pub fn ref_format_ok(&self, dir: &Path, r: &RefName) -> Result<bool, GitError> {
+    /// Whether `r` passes `git check-ref-format`, fully qualified (in
+    /// `store`, Atem's clones' directory: a command that reads no
+    /// repository, and discovers none above it).
+    pub fn ref_format_ok(&self, store: &Path, r: &RefName) -> Result<bool, GitError> {
         checked_ref(r.name())?;
-        match run(dir, &["check-ref-format", &remote_ref(r)], self.other) {
+        let ceiling = store.parent().unwrap_or(store);
+        match self.exec(
+            store,
+            ceiling,
+            None,
+            &["check-ref-format", &remote_ref(r)],
+            self.other,
+        ) {
             Ok(_) => Ok(true),
             Err(GitError::Failed { code: Some(1), .. }) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// The commit `rev` names in `bare` (none when it names none).
+    fn commit(&self, bare: &Path, rev: &str) -> Result<Option<String>, GitError> {
+        let rev = format!("{rev}^{{commit}}");
+        match self.on(
+            bare,
+            &["rev-parse", "--verify", "--quiet", &rev],
+            self.other,
+        ) {
+            Ok(out) => Ok(Some(out.trim().to_string())),
+            Err(GitError::Failed { code: Some(1), .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The commit `r` is at in `bare` as fetched ([`Git::fetch_ref`]).
+    pub fn commit_of(&self, bare: &Path, r: &RefName) -> Result<Option<String>, GitError> {
+        checked_ref(r.name())?;
+        self.commit(bare, &kept_ref(r))
+    }
+
+    /// The commit branch `branch` is at in `bare`.
+    pub fn branch_tip(&self, bare: &Path, branch: &str) -> Result<Option<String>, GitError> {
+        checked_ref(branch)?;
+        self.commit(bare, &format!("refs/heads/{branch}"))
     }
 
     /// A worktree of `bare` added at `dir` (an empty directory, or none
@@ -384,18 +541,37 @@ impl Git {
     }
 
     /// The worktree at `dir` removed from `bare` (its directory and its
-    /// metadata), locked or not, whatever is in it: only for a workspace
-    /// Atem made.
+    /// metadata): unlocked, then removed only as Git removes a clean one
+    /// (no `--force`: one holding changes or files Git doesn't ignore
+    /// stays, locked again).
     pub fn worktree_remove(&self, bare: &Path, dir: &Path) -> Result<(), GitError> {
-        let args: [&OsStr; 6] = [
+        let unlock: [&OsStr; 4] = [
             "worktree".as_ref(),
-            "remove".as_ref(),
-            "--force".as_ref(),
-            "--force".as_ref(),
+            "unlock".as_ref(),
             "--".as_ref(),
             dir.as_os_str(),
         ];
-        self.on(bare, &args, self.other).map(drop)
+        // Not locked (any more): nothing to do.
+        let _ = self.on(bare, &unlock, self.other);
+        let remove: [&OsStr; 4] = [
+            "worktree".as_ref(),
+            "remove".as_ref(),
+            "--".as_ref(),
+            dir.as_os_str(),
+        ];
+        let removed = self.on(bare, &remove, self.other).map(drop);
+        if removed.is_err() {
+            let lock: [&OsStr; 6] = [
+                "worktree".as_ref(),
+                "lock".as_ref(),
+                "--reason".as_ref(),
+                LOCK_REASON.as_ref(),
+                "--".as_ref(),
+                dir.as_os_str(),
+            ];
+            let _ = self.on(bare, &lock, self.other);
+        }
+        removed
     }
 
     /// `branch` deleted from `bare`, merged or not.

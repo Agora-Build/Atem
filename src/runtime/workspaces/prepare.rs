@@ -47,7 +47,7 @@
 //! a repo's clone and fetch run once at a time and the creates behind it
 //! share its clone; an empty directory's at once; none before [`settle`]
 //! ended. Blocking work all of it, never on the async pass.
-use super::git::Git;
+use super::git::{Git, Groups};
 use super::{
     CloneName, MARKER, NewSpot, PathRefusal, Resolved, Roots, StoreError, UNREAD_PROJECT,
     WorkspaceDb, WorkspaceRow, atem_clone_of, bare_name, make_dir, marker_id, nesting, repos_dir,
@@ -60,10 +60,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How long a preparation may run before the pass gives it up: past every
-/// Git call's own timeout together (a clone, a fetch, a worktree's
-/// checkout and the checks beside them).
-pub const PREPARE_DEADLINE: Duration = Duration::from_secs(20 * 60);
+/// How long a preparation may run before the pass gives its launch up: well
+/// past every Git call's own timeout together (about 18 minutes: a clone's
+/// 10, a fetch's and a worktree's checkout's 2 each, the checks beside them
+/// at 30 seconds each). Its repo's queue stays held until its thread ends.
+pub const PREPARE_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 /// The records can't be opened or written.
 pub const RECORDS_FAILED: &str = "the workspace records are unavailable";
@@ -262,42 +263,39 @@ pub fn run(plan: &CreatePlan) -> Prepared {
     }
 }
 
+/// Steps 3 and 4 (and an empty directory's marker) are taken by one
+/// preparation at a time in the process, the place checked again first:
+/// two creates never nest (one's directory made, its record not yet
+/// written, while the other checks a place inside it). Git runs outside it.
+static CREATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn prepare(plan: &CreatePlan) -> Result<(Resolved, DirFacts), Failure> {
     let repos = repos_dir(&plan.state);
-    // 1. Where.
-    let spot = plan
-        .roots
-        .spot(
-            plan.at.as_ref(),
-            plan.name.as_deref(),
-            plan.kind.repo(),
-            &plan.id,
-        )
-        .map_err(refused)?;
-    nesting(&spot.parent).map_err(refused)?;
     let db = WorkspaceDb::open(&plan.state).map_err(because(RECORDS_FAILED))?;
-    // Nor inside a created workspace its records name (its content gone).
-    match db.store().enclosing(&plan.roots, &spot.parent) {
-        Ok(None) => {}
-        Ok(Some(_)) => return Err(refused(PathRefusal::InsideWorkspace)),
-        Err(StoreError::Busy) => return Err(failed(RECORD_UNCHECKED)),
-        Err(e) => return Err(because(RECORDS_FAILED)(e)),
-    }
+    // 1. Where (checked again in step 3).
+    let spot = place(plan, &db)?;
     if plan.free(&spot.dir).map_err(because(ROOM_UNREAD))? < plan.min_free_gb {
         return Err(failed(NO_ROOM));
     }
-    // 2. A Git workspace's clone and ref.
-    let bare = match &plan.kind {
-        CreateKind::Empty => None,
-        CreateKind::Git { repo, r, branch } => Some(clone_and_fetch(
-            &plan.git,
-            &repos,
-            repo,
-            r,
-            branch.as_deref(),
-        )?),
+    // 2. A Git workspace's clone and ref, and the commit its worktree
+    // starts from.
+    let (bare, start) = match &plan.kind {
+        CreateKind::Empty => (None, None),
+        CreateKind::Git { repo, r, branch } => {
+            let bare = clone_and_fetch(&plan.git, &repos, repo, r, branch.as_deref())?;
+            let start = plan
+                .git
+                .commit_of(&bare, r)
+                .map_err(because(FETCH_FAILED))?
+                .ok_or(failed(FETCH_FAILED))?;
+            (Some(bare), Some(start))
+        }
     };
-    // 3. The directory.
+    let creating = CREATING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // 3. The directory, its place checked again.
+    let spot = place(plan, &db)?;
     let at = make(plan, &spot)?;
     // 4. Its record.
     let (git_ref, branch, repo, agent_config) = match &plan.kind {
@@ -308,6 +306,13 @@ fn prepare(plan: &CreatePlan) -> Result<(Resolved, DirFacts), Failure> {
             Some(repo.repo.clone()),
             repo.agent_config,
         ),
+    };
+    let made = Made {
+        at: &at,
+        id: &plan.id,
+        repo: repo.as_deref(),
+        branch: branch.as_deref(),
+        start: start.as_deref(),
     };
     let now = crate::session_protocol::membership::host_now().wall_ms;
     let row = WorkspaceRow {
@@ -331,7 +336,7 @@ fn prepare(plan: &CreatePlan) -> Result<(Resolved, DirFacts), Failure> {
     };
     let store = db.store();
     if let Err(e) = store.insert_created(&plan.roots, &row, plan.max) {
-        remove_made(&plan.git, &repos, &at, &plan.id, None, None, false);
+        remove_made(&plan.git, &repos, &made, false);
         return Err(match e {
             StoreError::Full => failed(FULL),
             e => because(RECORDS_FAILED)(e),
@@ -339,19 +344,16 @@ fn prepare(plan: &CreatePlan) -> Result<(Resolved, DirFacts), Failure> {
     }
     // From here on a failure leaves the record `failed`.
     let fail = |f: Failure| {
-        remove_made(
-            &plan.git,
-            &repos,
-            &at,
-            &plan.id,
-            repo.as_deref(),
-            branch.as_deref(),
-            true,
-        );
+        remove_made(&plan.git, &repos, &made, false);
         let _ = store.set_state(&plan.id, WorkspaceState::Failed, Some(f.reason));
         f
     };
-    // 5. Its content.
+    // 5. Its content: an empty directory's marker, under the lock; a Git
+    // workspace's worktree after it.
+    if bare.is_none() {
+        write_marker(at.dir(), &plan.id).map_err(|e| fail(because(MARKER_FAILED)(e)))?;
+    }
+    drop(creating);
     let clone = match (&plan.kind, &bare) {
         (CreateKind::Git { r, branch, .. }, Some(bare)) => {
             plan.git
@@ -367,10 +369,7 @@ fn prepare(plan: &CreatePlan) -> Result<(Resolved, DirFacts), Failure> {
                 _ => return Err(fail(failed(WORKTREE_FAILED))),
             }
         }
-        _ => {
-            write_marker(at.dir(), &plan.id).map_err(|e| fail(because(MARKER_FAILED)(e)))?;
-            None
-        }
+        _ => None,
     };
     // Still the directory made (Git fills the one it is given).
     match plan.roots.recorded(&spot.root, &spot.path) {
@@ -386,6 +385,29 @@ fn prepare(plan: &CreatePlan) -> Result<(Resolved, DirFacts), Failure> {
         let _ = store.set_project(at.id(), project);
     }
     Ok((at, facts))
+}
+
+/// Where `plan`'s workspace goes, checked on disk now ([`Roots::spot`]),
+/// with nothing created or Git's on its way: by content ([`nesting`]) and
+/// by record (a created workspace whose content is gone,
+/// `WorkspaceStore::enclosing`).
+fn place(plan: &CreatePlan, db: &WorkspaceDb) -> Result<NewSpot, Failure> {
+    let spot = plan
+        .roots
+        .spot(
+            plan.at.as_ref(),
+            plan.name.as_deref(),
+            plan.kind.repo(),
+            &plan.id,
+        )
+        .map_err(refused)?;
+    nesting(&spot.parent).map_err(refused)?;
+    match db.store().enclosing(&plan.roots, &spot.parent) {
+        Ok(None) => Ok(spot),
+        Ok(Some(_)) => Err(refused(PathRefusal::InsideWorkspace)),
+        Err(StoreError::Busy) => Err(failed(RECORD_UNCHECKED)),
+        Err(e) => Err(because(RECORDS_FAILED)(e)),
+    }
 }
 
 /// Step 2: `repo`'s bare clone (made if missing, its `origin` the URL
@@ -409,7 +431,11 @@ fn clone_and_fetch(
     }
     let bare = repos.join(bare_name(&repo.repo));
     match std::fs::symlink_metadata(&bare) {
+        // Only a bare Git directory: anything else there is never touched.
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            if !git.is_bare(&bare).map_err(because(STORE_FAILED))? {
+                return Err(failed(STORE_FAILED));
+            }
             git.set_origin(&bare, &repo.url)
                 .map_err(because(FETCH_FAILED))?;
         }
@@ -451,52 +477,70 @@ fn make(plan: &CreatePlan, spot: &NewSpot) -> Result<Resolved, Failure> {
     }
 }
 
-/// What a preparation of record `id` made at `at` removed, while `at` is
-/// still that directory (its identity as checked): a worktree of Atem's
-/// clone of `repo` (with `branch`, the new branch its add made); else the
-/// marker naming `id` and the directory, only if nothing else is in it.
-/// With `branch_made` (the preparation found no such branch before its add,
-/// one preparation of a repo at a time), the branch goes too when no
-/// worktree is left with it: a worktree's add that failed after making it
-/// (Git makes the branch, then checks it out). Never a remote's branch (the
-/// clone keeps those as `refs/remotes/…`). Whether the directory is gone.
-fn remove_made(
-    git: &Git,
-    repos: &Path,
-    at: &Resolved,
-    id: &str,
-    repo: Option<&str>,
-    branch: Option<&str>,
-    branch_made: bool,
-) -> bool {
+/// What a preparation made: its directory as checked, its record's id,
+/// and for a Git workspace its repo, the new branch it asked for and the
+/// commit its worktree starts from.
+struct Made<'a> {
+    at: &'a Resolved,
+    id: &'a str,
+    repo: Option<&'a str>,
+    branch: Option<&'a str>,
+    start: Option<&'a str>,
+}
+
+/// What a preparation made removed, while its directory is still the one
+/// made (its identity as checked), and only what holds no work:
+///
+/// - a worktree of Atem's clone of its repo, removed as Git removes a clean
+///   one (unlocked, no `--force`); with `clean`, only if its Git work reads
+///   clean, with nothing unpushed and nothing unknown (`GitWork::read`);
+/// - else the marker naming its record and the directory, only if nothing
+///   else is in it.
+///
+/// Its new branch goes too (the one its add made, or that an add that
+/// failed made before its checkout), only while no worktree has it and its
+/// tip is still the commit the worktree started from: nothing on it that
+/// the clone's `refs/remotes/…` doesn't hold. Whether the directory is gone.
+fn remove_made(git: &Git, repos: &Path, made: &Made, clean: bool) -> bool {
+    let at = made.at;
     let still = std::fs::symlink_metadata(at.dir()).is_ok_and(|meta| {
         meta.is_dir() && !meta.file_type().is_symlink() && super::DirId::of(&meta).same(&at.id())
     });
-    let clone = repo.filter(|_| still).and_then(|repo| {
+    let clone = made.repo.filter(|_| still).and_then(|repo| {
         atem_clone_of(at.dir(), repos).filter(|info| info.bare_name == bare_name(repo))
     });
-    let (removed, branch_ours) = match clone {
-        Some(info) => match git.worktree_remove(&info.bare, at.dir()) {
-            Ok(()) => (true, true),
-            Err(_) => (false, false),
-        },
+    let removed = match clone {
+        Some(info) => {
+            let work = clean.then(|| {
+                crate::runtime::workspace_launch::GitWork::read(
+                    at,
+                    git.other,
+                    std::time::Instant::now() + git.fetch,
+                    None,
+                )
+            });
+            if work.is_some_and(|w| w.dirty || w.unpushed || w.unknown) {
+                return false;
+            }
+            git.worktree_remove(&info.bare, at.dir()).is_ok()
+        }
         None if still => {
             // Nothing in it but (maybe) its marker: never a directory kept
             // touched.
             let only_marker = std::fs::read_dir(at.dir())
                 .is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| e.file_name() == MARKER)));
-            let marked = marker_id(at.dir()).as_deref() == Some(id);
-            let removed = only_marker
+            let marked = marker_id(at.dir()).as_deref() == Some(made.id);
+            only_marker
                 && (!marked || std::fs::remove_file(at.dir().join(MARKER)).is_ok())
-                && std::fs::remove_dir(at.dir()).is_ok();
-            (removed, branch_made)
+                && std::fs::remove_dir(at.dir()).is_ok()
         }
-        None => (false, branch_made),
+        None => false,
     };
-    if let (Some(repo), Some(branch), true) = (repo, branch, branch_ours) {
+    if let (Some(repo), Some(branch), Some(start)) = (made.repo, made.branch, made.start) {
         let bare = repos.join(bare_name(repo));
-        if git.has_branch(&bare, branch).unwrap_or(false)
+        if git.is_bare(&bare).unwrap_or(false)
             && !git.branch_checked_out(&bare, branch).unwrap_or(true)
+            && git.branch_tip(&bare, branch).ok().flatten().as_deref() == Some(start)
         {
             let _ = git.branch_delete(&bare, branch);
         }
@@ -504,16 +548,34 @@ fn remove_made(
     removed
 }
 
-/// At a start, before any preparation of this run: each record a stopped
-/// run left `preparing` (its preparation went with it; a launch waits for
-/// `ready`, so none ran there) becomes `failed` ([`INTERRUPTED`]). Its
-/// directory is removed only while it is still the directory recorded (its
-/// identity at its path) and its content shows this preparation made it
-/// and nothing else is there: empty (or holding only its marker), or a
-/// worktree of Atem's clone of its repo (with the branch the request
-/// named, if Git made it); otherwise it is kept, Atem no longer managing
-/// it. One `runtime.log` line per record. Blocking.
+/// At a start, before any preparation of this run: Atem's own half-made
+/// clones (`<x>.git.partial`, a clone a stopped run was making) removed,
+/// then each record a stopped run left `preparing` (its preparation went
+/// with it; a launch waits for `ready`, so none ran there) becomes `failed`
+/// ([`INTERRUPTED`]). What it made is removed only while its directory is
+/// still the one recorded (its identity at its path) and holds no work
+/// ([`remove_made`] with `clean`): empty (or holding only its marker), or a
+/// worktree of Atem's clone of its repo whose Git work reads clean with
+/// nothing unpushed (with its new branch, still at its start); otherwise
+/// it is kept, Atem no longer managing it. One `runtime.log` line per
+/// record. Blocking.
 pub fn settle(state: &Path, roots: &Roots, git: &Git) {
+    let repos = repos_dir(state);
+    if let Ok(entries) = std::fs::read_dir(&repos) {
+        for entry in entries.flatten() {
+            let partial = entry
+                .file_name()
+                .as_encoded_bytes()
+                .ends_with(b".git.partial")
+                && entry.file_type().is_ok_and(|t| t.is_dir());
+            if partial && std::fs::remove_dir_all(entry.path()).is_ok() {
+                eprintln!(
+                    "atem runtime: workspaces: a clone the last run was making removed ({})",
+                    entry.file_name().to_string_lossy()
+                );
+            }
+        }
+    }
     // No records yet: nothing was ever prepared (none made here either).
     if std::fs::symlink_metadata(state.join(super::store::DB_FILE)).is_err() {
         return;
@@ -537,23 +599,33 @@ pub fn settle(state: &Path, roots: &Roots, git: &Git) {
             return;
         }
     };
-    let repos = repos_dir(state);
     for row in rows
         .into_iter()
         .filter(|r| r.state == WorkspaceState::Preparing && r.kind == WorkspaceKind::Created)
     {
         let removed = match roots.recorded(&row.root, &row.path) {
-            // Its branch only with its worktree: whose branch one found
-            // alone is can't be told now.
-            Ok(at) if at.id().same(&row.dir_id) => remove_made(
-                git,
-                &repos,
-                &at,
-                &row.id,
-                row.repo.as_deref(),
-                row.branch.as_deref(),
-                false,
-            ),
+            Ok(at) if at.id().same(&row.dir_id) => {
+                // The commit its worktree started from, as the clone holds
+                // its ref now.
+                let start = match (&row.repo, &row.git_ref) {
+                    (Some(repo), Some(r)) => {
+                        let bare = repos.join(bare_name(repo));
+                        git.is_bare(&bare)
+                            .unwrap_or(false)
+                            .then(|| git.commit_of(&bare, r).ok().flatten())
+                            .flatten()
+                    }
+                    _ => None,
+                };
+                let made = Made {
+                    at: &at,
+                    id: &row.id,
+                    repo: row.repo.as_deref(),
+                    branch: row.branch.as_deref(),
+                    start: start.as_deref(),
+                };
+                remove_made(git, &repos, &made, true)
+            }
             _ => false,
         };
         if store
@@ -569,17 +641,20 @@ pub fn settle(state: &Path, roots: &Roots, git: &Git) {
         let what = if removed {
             "what it made removed"
         } else {
-            "its directory kept, no longer managed"
+            "its directory kept (gone, replaced, or holding work), no longer managed"
         };
         eprintln!("atem runtime: workspace {}: {INTERRUPTED}; {what}", row.id);
     }
 }
 
-/// A preparation under way: its launch request, its workspace's id.
+/// A preparation under way: its launch request, its workspace's id, and
+/// whether its launch was given up (past [`PREPARE_DEADLINE`]: its queue
+/// stays held until its thread ends).
 struct Running {
     request: String,
     id: String,
     job: Job<Prepared>,
+    given_up: bool,
 }
 
 /// The settling of what the last run left ([`settle`]).
@@ -602,6 +677,8 @@ pub struct Preparing {
     /// Waiting for their queue, in order.
     queued: VecDeque<(String, CreatePlan)>,
     settle: Settle,
+    /// The process groups of their Git calls (killed at an orderly stop).
+    groups: Groups,
 }
 
 impl Default for Preparing {
@@ -611,11 +688,21 @@ impl Default for Preparing {
             running: HashMap::new(),
             queued: VecDeque::new(),
             settle: Settle::Due,
+            groups: Groups::default(),
         }
     }
 }
 
 impl Preparing {
+    /// Preparations given up after `deadline` (tests).
+    #[cfg(test)]
+    pub fn with_deadline(deadline: Duration) -> Self {
+        Self {
+            budget: JobBudget::lasting(deadline),
+            ..Self::default()
+        }
+    }
+
     /// Whether the last run's are still to be settled (not started yet).
     pub fn settle_due(&self) -> bool {
         matches!(self.settle, Settle::Due)
@@ -623,18 +710,26 @@ impl Preparing {
 
     /// The last run's settled now, in the background ([`settle`]), unless
     /// started already.
-    pub fn start_settle(&mut self, state: PathBuf, roots: Roots, git: Git) {
+    pub fn start_settle(&mut self, state: PathBuf, roots: Roots, mut git: Git) {
         if !self.settle_due() {
             return;
         }
+        git.groups = Some(self.groups.clone());
         if let Some(job) = self.budget.spawn(move || settle(&state, &roots, &git)) {
             self.settle = Settle::Running(job);
         }
     }
 
     /// `plan`, the preparation of launch `request`'s workspace, queued.
-    pub fn add(&mut self, request: String, plan: CreatePlan) {
+    pub fn add(&mut self, request: String, mut plan: CreatePlan) {
+        plan.git.groups = Some(self.groups.clone());
         self.queued.push_back((request, plan));
+    }
+
+    /// Every Git call of theirs still running killed (an orderly stop: none
+    /// outlives the runtime; what they leave, the next start settles).
+    pub fn kill_running(&self) {
+        self.groups.kill();
     }
 
     /// Launch `request`'s preparation dropped if it hasn't started (nothing
@@ -659,8 +754,9 @@ impl Preparing {
     /// What ended since the last pass, by launch request: a preparation
     /// given up past its deadline, or whose job went away, as
     /// [`NOT_ENDED`] (its record left as it is: `preparing`, settled at the
-    /// next start, if its thread never ends). Then the next of each queue
-    /// started, once the last run's are settled.
+    /// next start, if its thread never ends); a given-up one keeps its
+    /// queue held until its thread ends, what it makes then kept. Then the
+    /// next of each queue started, once the last run's are settled.
     pub fn pass(&mut self) -> Vec<(String, Prepared)> {
         if let Settle::Running(job) = &mut self.settle
             && !matches!(job.poll(), Polled::Running)
@@ -673,12 +769,26 @@ impl Preparing {
             let running = self.running.get_mut(&queue).expect("listed");
             let ended = match running.job.poll() {
                 Polled::Running => continue,
+                // Its launch already told: the queue frees now.
+                _ if running.given_up => {
+                    self.running.remove(&queue);
+                    continue;
+                }
                 Polled::Ready(prepared) => prepared,
-                Polled::Gone => Prepared::Failed {
-                    id: running.id.clone(),
-                    reason: NOT_ENDED,
-                    cause: None,
-                },
+                // Given up (or gone): its launch told now, its queue held
+                // until its thread ends (a later poll says so).
+                Polled::Gone => {
+                    running.given_up = true;
+                    out.push((
+                        running.request.clone(),
+                        Prepared::Failed {
+                            id: running.id.clone(),
+                            reason: NOT_ENDED,
+                            cause: None,
+                        },
+                    ));
+                    continue;
+                }
             };
             let running = self.running.remove(&queue).expect("listed");
             out.push((running.request, ended));
@@ -702,7 +812,13 @@ impl Preparing {
             match self.budget.spawn(move || run(&job_plan)) {
                 Some(job) => {
                     let id = plan.id;
-                    self.running.insert(queue, Running { request, id, job });
+                    let running = Running {
+                        request,
+                        id,
+                        job,
+                        given_up: false,
+                    };
+                    self.running.insert(queue, running);
                 }
                 // Too many given up still run: tried again next pass.
                 None => waiting.push_back((request, plan)),

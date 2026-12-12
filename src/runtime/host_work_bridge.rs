@@ -1714,8 +1714,11 @@ impl HostBridge {
         view.config = config;
     }
 
-    /// At an orderly stop: the delegated clock's last reading, written.
+    /// At an orderly stop: the Git of the workspaces being created killed
+    /// (none outlives the runtime; the next start settles what they left),
+    /// and the delegated clock's last reading written.
     pub(super) fn work_close(&mut self) {
+        self.work.preparing.kill_running();
         if let (Some(clock), Some(store)) = (self.work.clock.as_mut(), self.work.store.as_ref())
             && !self.work.error
         {

@@ -2017,3 +2017,34 @@ fn the_created_count_bounds_an_insert() {
         "no longer preparing"
     );
 }
+
+/// Review M9: a marker with a `.git` on its way up to its root (committed
+/// to a repo, checked out over a created workspace's old path) never proves
+/// a directory Atem-made: a record whose directory gave way to such a
+/// checkout is retired, never moved onto it, and the checkout is recorded
+/// as itself.
+#[test]
+fn a_marker_inside_a_checkout_proves_nothing() {
+    let mut disk = Disk::new(&["x", "y"]);
+    let ws = disk.marked("ws-aaaaaaaaaaaa", "x");
+    // `x` replaced by a checkout carrying ws's marker (another identity).
+    disk.renumber("x", renumbered(61, Some(7)));
+    std::fs::create_dir_all(disk.path("x/.git")).unwrap();
+    assert_eq!(
+        disk.store().validated(&disk.roots, &ws).unwrap(),
+        Validity::Gone
+    );
+    // Found by its content elsewhere: a checkout's marker leads nowhere.
+    std::fs::create_dir_all(disk.path("y/.git")).unwrap();
+    write_marker(&disk.path("y"), "ws-bbbbbbbbbbbb").unwrap();
+    let b = disk.created("ws-bbbbbbbbbbbb", "y", false);
+    disk.store()
+        .insert_created(&disk.roots, &b, usize::MAX)
+        .unwrap();
+    disk.renumber("y", renumbered(62, Some(8)));
+    assert_eq!(
+        disk.store().validated(&disk.roots, &b).unwrap(),
+        Validity::Gone,
+        "its own marker under a .git: not proven"
+    );
+}

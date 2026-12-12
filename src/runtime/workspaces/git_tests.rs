@@ -314,3 +314,139 @@ fn a_timeout_kills_the_child() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// Review I2: every call on a clone names it with `--git-dir`. A
+/// directory at a clone's path that isn't a Git directory (inside a home
+/// that is a repository, as the reviewer found it) is never taken for one:
+/// Git refuses there, and the repository around it is never touched.
+#[test]
+fn a_directory_that_isnt_a_clone_never_lets_git_act_around_it() {
+    let fx = Fx::new();
+    let home = fx.dir("home");
+    fixture_git(&home, &["init", "-q"]);
+    fixture_git(
+        &home,
+        &["remote", "add", "origin", "file:///the-owners-own"],
+    );
+    let repos = fx.dir("home/.config/atem/runtime/repos");
+    let plain = repos.join("plain.git");
+    std::fs::create_dir_all(&plain).unwrap();
+    let git = Git::default();
+    assert!(!git.is_bare(&plain).unwrap());
+    assert!(git.set_origin(&plain, "file:///elsewhere").is_err());
+    assert!(git.fetch_ref(&plain, &branch("main")).is_err());
+    assert!(git.branch_checked_out(&plain, "x").is_err());
+    // Shaped as one (HEAD, objects, refs), still not one Git takes as bare.
+    std::fs::write(plain.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(plain.join("objects")).unwrap();
+    std::fs::create_dir_all(plain.join("refs")).unwrap();
+    assert!(!git.is_bare(&plain).unwrap());
+    assert_eq!(
+        fixture_git(&home, &["remote", "get-url", "origin"]).trim(),
+        "file:///the-owners-own"
+    );
+    // A clone Atem made is one.
+    let (git, bare) = cloned(&fx);
+    assert!(git.is_bare(&bare).unwrap());
+}
+
+/// Review I2: with a global `safe.bareRepository = explicit` (the user's
+/// own configuration), a clone, a fetch, a worktree and its removal still
+/// work: every call names its clone.
+#[test]
+fn a_global_safe_bare_repository_explicit_still_creates() {
+    let fx = Fx::new();
+    let url = fixture(&fx.dir("src"));
+    let global = fx.base.join("gitconfig");
+    std::fs::write(&global, "[safe]\n\tbareRepository = explicit\n").unwrap();
+    let git = Git {
+        env: vec![("GIT_CONFIG_GLOBAL".into(), global.into_os_string())],
+        ..Git::default()
+    };
+    let bare = fx.dir("repos").join("fixture.git");
+    git.clone_bare(&url, &bare).unwrap();
+    assert!(git.is_bare(&bare).unwrap());
+    git.fetch_ref(&bare, &branch("main")).unwrap();
+    let dir = fx.dir("ws/one");
+    git.worktree_add(&bare, &dir, &branch("main"), Some("feature/e"))
+        .unwrap();
+    assert!(git.branch_checked_out(&bare, "feature/e").unwrap());
+    git.worktree_remove(&bare, &dir).unwrap();
+    assert!(!dir.exists());
+}
+
+/// A worktree is removed only as Git removes a clean one (no `--force`):
+/// one with an untracked file stays, locked again.
+#[test]
+fn a_worktree_holding_work_is_never_removed() {
+    let fx = Fx::new();
+    let (git, bare) = cloned(&fx);
+    git.fetch_ref(&bare, &branch("main")).unwrap();
+    let dir = fx.dir("ws/one");
+    git.worktree_add(&bare, &dir, &branch("main"), None)
+        .unwrap();
+    std::fs::write(dir.join("ignored.txt"), "x").unwrap();
+    std::fs::write(dir.join("work.txt"), "x").unwrap();
+    assert!(git.worktree_remove(&bare, &dir).is_err());
+    assert!(dir.join("work.txt").exists());
+    let list = fixture_git(&bare, &["worktree", "list", "--porcelain"]);
+    assert!(list.contains("locked an Atem workspace"), "{list}");
+    std::fs::remove_file(dir.join("work.txt")).unwrap();
+    git.worktree_remove(&bare, &dir).unwrap();
+    assert!(!dir.exists(), "an ignored file alone holds nothing");
+}
+
+/// Review M7: the Git calls of a set of jobs are killed together
+/// ([`Groups::kill`], at an orderly stop): a fetch whose transport never
+/// answers ends at once, its transport gone.
+#[test]
+fn the_git_of_a_set_of_jobs_is_killed_together() {
+    use super::git::Groups;
+    let fx = Fx::new();
+    let (_, bare) = cloned(&fx);
+    let pid = fx.base.join("ssh.pid");
+    let script = fx.base.join("ssh.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n", pid.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fixture_git(
+        &bare,
+        &["config", "core.sshCommand", script.to_str().unwrap()],
+    );
+    fixture_git(&bare, &["config", "ssh.variant", "ssh"]);
+    let groups = Groups::default();
+    let git = Git {
+        groups: Some(groups.clone()),
+        ..Git::default()
+    };
+    git.set_origin(&bare, "ssh://example.invalid/x.git")
+        .unwrap();
+    let started = Instant::now();
+    let fetch = std::thread::spawn({
+        let (git, bare) = (git.clone(), bare.clone());
+        move || git.fetch_ref(&bare, &branch("main"))
+    });
+    while !pid.exists() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    groups.kill();
+    assert!(matches!(
+        fetch.join().unwrap(),
+        Err(GitError::Failed { code: None, .. })
+    ));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let pid: i32 = std::fs::read_to_string(&pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(Instant::now() < deadline, "the transport still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

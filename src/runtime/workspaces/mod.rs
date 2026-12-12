@@ -8,7 +8,9 @@
 //! - [`created`]: whether Atem created a directory, decided by what's in it,
 //!   never by a record: a worktree linked into Atem's own bare clones
 //!   ([`atem_clone_of`], [`created_clones_on`]) or a directory holding its
-//!   workspace's marker ([`marker_id`]). That holds across reboots,
+//!   workspace's marker ([`marker_id`]; never one with a `.git` on its way
+//!   up to its root, which a repo's own tree could carry). That holds
+//!   across reboots,
 //!   remounts, restores, renames, reused inodes and any spelling;
 //! - [`WorkspaceDb`] and [`WorkspaceStore`]: the workspaces Atem has used or
 //!   made, in `runtime/workspaces.sqlite`, a file of its own (a new host

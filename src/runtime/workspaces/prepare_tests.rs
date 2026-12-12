@@ -491,3 +491,202 @@ fn bare_clones_are_one_per_repo() {
     }
     assert_eq!(a, bare_name("example.com/x/shared"), "stable");
 }
+
+// --- review round 1 ---
+
+/// Review I2: a directory at the repo's clone path that isn't a bare Git
+/// directory (here in a home that is itself a repository) fails the
+/// preparation and is never touched, nor is the repository around it.
+#[test]
+fn a_clone_path_that_isnt_a_bare_clone_is_never_used() {
+    let rig = Rig::new();
+    let home = rig.fx.dir("home");
+    fixture_git(&home, &["init", "-q"]);
+    fixture_git(
+        &home,
+        &["remote", "add", "origin", "file:///the-owners-own"],
+    );
+    let state = rig.fx.dir("home/.config/atem/runtime");
+    let planted = repos_dir(&state).join(bare_name(REPO));
+    std::fs::create_dir_all(&planted).unwrap();
+    std::fs::write(planted.join("notes"), "mine").unwrap();
+    let mut plan = rig.plan(rig.git(&["*"], branch("main"), None));
+    plan.state = state.clone();
+    assert_eq!(reason(run(&plan)), "Atem's clones can't be kept");
+    assert_eq!(
+        fixture_git(&home, &["remote", "get-url", "origin"]).trim(),
+        "file:///the-owners-own"
+    );
+    assert_eq!(
+        std::fs::read_to_string(planted.join("notes")).unwrap(),
+        "mine"
+    );
+    assert!(rig.under_root().is_empty());
+}
+
+/// Review M7: a start's settling removes Atem's own half-made clones
+/// (`<x>.git.partial`) and nothing else in the store.
+#[test]
+fn a_start_removes_half_made_clones() {
+    let rig = Rig::new();
+    ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
+    let partial = rig.repos().join("other-0123abcd.git.partial");
+    std::fs::create_dir_all(partial.join("objects")).unwrap();
+    settle(&rig.state, &rig.roots, &Git::default());
+    assert!(!partial.exists());
+    assert_eq!(rig.clones(), vec![bare_name(REPO)]);
+}
+
+/// Review M5 and N2: a `preparing` record's worktree goes at a start only
+/// while it holds no work: one with an untracked file, or with a commit
+/// that is on no remote branch, is kept (the record `failed`), its branch
+/// too; a branch that moved from where its worktree started is kept.
+#[test]
+fn a_start_keeps_a_preparing_worktree_that_holds_work() {
+    let rig = Rig::new();
+    let db = WorkspaceDb::open(&rig.state).unwrap();
+    let store = db.store();
+    let make = |branch: &str| {
+        let (id, at, _) = ready(run(&rig.plan(rig.git(
+            &["*"],
+            self::branch("main"),
+            Some(branch),
+        ))));
+        store
+            .set_state(&id, WorkspaceState::Preparing, None)
+            .unwrap();
+        (id, at)
+    };
+    let (dirty, dirty_at) = make("b-dirty");
+    std::fs::write(dirty_at.dir().join("work.txt"), "x").unwrap();
+    let (ahead, ahead_at) = make("b-ahead");
+    std::fs::write(ahead_at.dir().join("c"), "c").unwrap();
+    fixture_git(ahead_at.dir(), &["add", "c"]);
+    fixture_git(ahead_at.dir(), &["commit", "-q", "-m", "c"]);
+    let (clean, clean_at) = make("b-clean");
+    settle(&rig.state, &rig.roots, &Git::default());
+    let bare = rig.repos().join(bare_name(REPO));
+    let git = Git::default();
+    for (id, at, branch) in [
+        (&dirty, &dirty_at, "b-dirty"),
+        (&ahead, &ahead_at, "b-ahead"),
+    ] {
+        assert_eq!(rig.record(id).unwrap().state, WorkspaceState::Failed);
+        assert!(at.dir().exists(), "{branch} kept");
+        assert!(git.has_branch(&bare, branch).unwrap(), "{branch} kept");
+    }
+    assert!(dirty_at.dir().join("work.txt").exists());
+    assert_eq!(rig.record(&clean).unwrap().state, WorkspaceState::Failed);
+    assert!(!clean_at.dir().exists());
+    assert!(!git.has_branch(&bare, "b-clean").unwrap());
+}
+
+/// Review M10: a `preparing` record whose directory was replaced at its
+/// path (another identity, the identity seam) keeps that directory, empty
+/// or not; the record is `failed`.
+#[test]
+fn a_start_keeps_a_directory_replaced_at_its_path() {
+    let mut rig = Rig::new();
+    let (id, at, _) = ready(run(&rig.plan(CreateKind::Empty)));
+    WorkspaceDb::open(&rig.state)
+        .unwrap()
+        .store()
+        .set_state(&id, WorkspaceState::Preparing, None)
+        .unwrap();
+    let other = DirId {
+        ino: at.id().ino.wrapping_add(1_000_000),
+        ..at.id()
+    };
+    rig.roots
+        .checker
+        .renumbered
+        .insert(at.dir().to_path_buf(), other);
+    settle(&rig.state, &rig.roots, &Git::default());
+    assert!(at.dir().exists(), "another directory now: kept");
+    assert_eq!(rig.record(&id).unwrap().state, WorkspaceState::Failed);
+}
+
+/// Review M4: a preparation given up at its deadline tells its launch at
+/// once, but keeps its repo's queue held until its thread ends: the next
+/// create of that repo starts only then, never beside it on one clone.
+#[test]
+fn a_given_up_preparation_holds_its_repos_queue_until_it_ends() {
+    use std::time::{Duration, Instant};
+    let rig = Rig::new();
+    ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
+    // The clone's transport hangs for a while.
+    let bare = rig.repos().join(bare_name(REPO));
+    let script = rig.fx.base.join("ssh.sh");
+    std::fs::write(&script, "#!/bin/sh\nsleep 3\nexit 1\n").unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    fixture_git(
+        &bare,
+        &["config", "core.sshCommand", script.to_str().unwrap()],
+    );
+    fixture_git(&bare, &["config", "ssh.variant", "ssh"]);
+    let hanging = |rig: &Rig| {
+        let mut plan = rig.plan(rig.git(&["*"], branch("main"), None));
+        if let CreateKind::Git { repo, .. } = &mut plan.kind {
+            repo.url = "ssh://example.invalid/x.git".into();
+        }
+        plan
+    };
+    let mut preparing = Preparing::with_deadline(Duration::from_millis(300));
+    preparing.start_settle(rig.state.clone(), rig.roots.clone(), Git::default());
+    preparing.add("a".into(), hanging(&rig));
+    preparing.add("b".into(), rig.plan(rig.git(&["*"], branch("v2/x"), None)));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut ended = Vec::new();
+    while !ended.iter().any(|(r, _): &(String, Prepared)| r == "a") {
+        assert!(Instant::now() < deadline);
+        ended.extend(preparing.pass());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let a = ended.iter().position(|(r, _)| r == "a").unwrap();
+    assert!(matches!(
+        ended[a].1,
+        Prepared::Failed {
+            reason: NOT_ENDED,
+            ..
+        }
+    ));
+    assert_eq!(preparing.counts(), (1, 1), "a's queue held, b waits");
+    while !ended.iter().any(|(r, _)| r == "b") {
+        assert!(Instant::now() < deadline);
+        ended.extend(preparing.pass());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let b = ended.into_iter().find(|(r, _)| r == "b").unwrap().1;
+    ready(b);
+}
+
+/// Review M6: two creates at once, one inside the other's place, never
+/// both make their directory: the inner one finds the outer's directory
+/// missing, or made and marked as created.
+#[test]
+fn two_creates_at_once_never_nest() {
+    let rig = Rig::new();
+    for i in 0..12 {
+        let mut outer = rig.plan(CreateKind::Empty);
+        outer.at = Some(rp(&rig.root(), &format!("o{i}")));
+        let mut inner = rig.plan(CreateKind::Empty);
+        inner.at = Some(rp(&rig.root(), &format!("o{i}/in")));
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(|| run(&outer));
+            let b = s.spawn(|| run(&inner));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert!(matches!(a, Prepared::Ready { .. }), "{a:?}");
+        match b {
+            Prepared::Failed { reason, .. } => assert!(
+                [
+                    PathRefusal::ParentMissing.detail(),
+                    PathRefusal::InsideWorkspace.detail()
+                ]
+                .contains(&reason),
+                "{reason}"
+            ),
+            Prepared::Ready { .. } => panic!("nested in o{i}"),
+        }
+    }
+}
