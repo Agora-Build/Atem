@@ -445,6 +445,10 @@ pub const DIRECTORY_GONE: &str = "directory gone";
 pub const DELETED: &str = "deleted";
 pub const DISCARDED: &str = "discarded";
 pub const EXPIRED: &str = "expired";
+/// Why it became `deleted` when Atem removed it from its place but
+/// couldn't remove what it set aside whole (`runtime.log` says what
+/// remains; the next start's sweep goes on).
+pub const PARTLY_REMOVED: &str = "partly removed";
 
 /// A `workspace_delete` that deleted its workspace, as recorded
 /// (`workspace_deletes`).
@@ -1122,7 +1126,8 @@ impl<'a> WorkspaceStore<'a> {
     /// or Git's work, done before). A record retired meanwhile because its
     /// directory was found gone (Atem's own removal, read by a list) takes
     /// the precise reason. Whether it was marked (false: no such record,
-    /// or one deleted for another reason).
+    /// or one deleted for another reason; the request is recorded either
+    /// way: its workspace is gone).
     pub fn mark_deleted(
         &self,
         id: &str,
@@ -1135,9 +1140,9 @@ impl<'a> WorkspaceStore<'a> {
             WHERE id=?1 AND kind='created' AND (state!='deleted' OR reason=?3)",
             params![id, reason, DIRECTORY_GONE],
         )?;
-        if n == 1
-            && let Some(r) = request
-        {
+        // The request is recorded whatever the record's state, so a retry
+        // gets the same answer.
+        if let Some(r) = request {
             self.db.execute(
                 "INSERT INTO workspace_deletes(request_id, workspace_id, discard, principal, at)
                 VALUES(?1, ?2, ?3, ?4, ?5)",
@@ -1209,6 +1214,19 @@ impl<'a> WorkspaceStore<'a> {
             [name],
             |r| r.get(0),
         )
+    }
+
+    /// The `bare_clones` rows of clones no longer in the store dropped (only
+    /// `names` are).
+    pub fn clone_rows_only(&self, names: &[String]) -> rusqlite::Result<()> {
+        let mut q = self.db.prepare("SELECT name FROM bare_clones")?;
+        let rows: Vec<String> = q
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for name in rows.iter().filter(|n| !names.contains(n)) {
+            self.clone_not_empty(name)?;
+        }
+        Ok(())
     }
 
     /// Bare clone `name` has a worktree again, or is gone: no longer empty.

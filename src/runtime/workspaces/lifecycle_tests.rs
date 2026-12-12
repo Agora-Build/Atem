@@ -5,7 +5,7 @@ use super::git::Git;
 use super::git_tests::{fixture, fixture_git};
 use super::lifecycle::*;
 use super::prepare::{CreateKind, CreatePlan, Prepared, run, settle};
-use super::store::{DELETED, DIRECTORY_GONE, DISCARDED, EXPIRED};
+use super::store::{DELETED, DIRECTORY_GONE, DISCARDED, EXPIRED, PARTLY_REMOVED};
 use super::tests::Fx;
 use super::*;
 use crate::runtime::host_work::RepoConfig;
@@ -106,6 +106,7 @@ impl Rig {
             discard,
             request_id: request_id.into(),
             principal: "member:dev-phone".into(),
+            project: None,
             sessions: sessions.to_vec(),
             now: 1,
         })
@@ -224,7 +225,15 @@ fn work_needs_discard_and_is_counted() {
     let rig = Rig::new();
     let (id, at) = rig.worktree(None);
     let read = |rig: &Rig| {
-        let checked = check(&rig.db(), &rig.roots, &Git::default(), &rig.row(&id), &[]).unwrap();
+        let checked = check(
+            &rig.db(),
+            &rig.roots,
+            &Git::default(),
+            &rig.row(&id),
+            None,
+            &[],
+        )
+        .unwrap();
         safety(&Git::default(), &checked)
     };
     std::fs::write(at.dir().join("ignored.txt"), "x").unwrap();
@@ -266,6 +275,7 @@ fn a_discard_lists_32_of_each_and_how_many_more() {
             files_cut: false,
             commits: vec!["abc1234 one\x1bline".into()],
             commit_count: 1,
+            ..WorkList::default()
         },
         fetched: true,
     };
@@ -281,7 +291,7 @@ fn a_discard_lists_32_of_each_and_how_many_more() {
     let plain = Safety::Plain(PlainList {
         entries: vec!["a".into()],
         count: 1,
-        cut: false,
+        ..PlainList::default()
     });
     assert_eq!(discard_lines(&plain), ["file: a"]);
     assert_eq!(plain.reason().as_deref(), Some("1 file in it"));
@@ -349,6 +359,7 @@ fn what_atem_did_not_create_is_forbidden() {
         discard: true,
         request_id: "req".into(),
         principal: "member:owner".into(),
+        project: None,
         sessions: Vec::new(),
         now: 1,
     });
@@ -372,7 +383,15 @@ fn a_plain_workspace_needs_discard_unless_empty() {
     std::fs::create_dir_all(at.dir().join("sub/empty")).unwrap();
     std::fs::write(at.dir().join("sub/b.txt"), "b").unwrap();
     assert_eq!(rig.delete(&full, false, &[]), busy("3 files in it"));
-    let checked = check(&rig.db(), &rig.roots, &Git::default(), &rig.row(&full), &[]).unwrap();
+    let checked = check(
+        &rig.db(),
+        &rig.roots,
+        &Git::default(),
+        &rig.row(&full),
+        None,
+        &[],
+    )
+    .unwrap();
     assert_eq!(
         discard_lines(&safety(&Git::default(), &checked)),
         ["file: a.txt", "file: sub/b.txt", "file: sub/empty/"]
@@ -496,6 +515,7 @@ fn the_expiry_removes_idle_safe_workspaces_and_keeps_the_rest() {
             workspace_id: Some(used.clone()),
             cwd: rig.fx.base.clone(),
         }],
+        holds: Holds::default(),
         now,
         idle_days: 14,
     };
@@ -550,11 +570,339 @@ fn a_plain_workspaces_content_is_listed_without_its_marker() {
     let fx = Fx::new();
     let dir = fx.dir("ws");
     std::fs::write(dir.join(MARKER), "ws-abcdefgh2345").unwrap();
-    assert_eq!(plain_content(&dir).unwrap(), PlainList::default());
+    let empty = plain_content(&dir).unwrap();
+    assert_eq!((empty.count, empty.entries.len(), empty.cut), (0, 0, false));
+    assert_eq!(empty.reason(), None);
     std::fs::create_dir_all(dir.join("d/e")).unwrap();
     std::fs::write(dir.join("d/f"), "f").unwrap();
     std::os::unix::fs::symlink(fx.dir("elsewhere"), dir.join("link")).unwrap();
     let list = plain_content(&dir).unwrap();
     assert_eq!(list.entries, ["d/e/", "d/f", "link"]);
     assert_eq!(list.count, 3);
+}
+
+/// Review I-1: what was judged is checked again just before anything
+/// goes: a plain workspace's content, listed again once set aside, and with
+/// `discard` a Git workspace's `git status` and `HEAD`. A file written
+/// after the listing: `busy`, nothing removed (the plain one back in its
+/// place, no tombstone left).
+#[test]
+fn a_change_after_the_listing_removes_nothing() {
+    let rig = Rig::new();
+    let (plain, at) = rig.create(CreateKind::Empty);
+    std::fs::write(at.dir().join("a.txt"), "a").unwrap();
+    let checked = check(
+        &rig.db(),
+        &rig.roots,
+        &Git::default(),
+        &rig.row(&plain),
+        None,
+        &[],
+    )
+    .unwrap();
+    let read = safety(&Git::default(), &checked);
+    std::fs::write(at.dir().join("late.txt"), "late").unwrap();
+    assert_eq!(
+        remove(&Git::default(), &rig.roots, &checked, &read, true),
+        Err(Refusal::Busy(CONTENT_CHANGED.into()))
+    );
+    assert!(at.dir().join("a.txt").exists() && at.dir().join("late.txt").exists());
+    assert!(
+        !rig.fx
+            .base
+            .join(format!("r/.atem-removing-{plain}"))
+            .exists()
+    );
+    drop(checked);
+
+    let (git, at) = rig.worktree(None);
+    std::fs::write(at.dir().join("a"), "changed\n").unwrap();
+    let checked = check(
+        &rig.db(),
+        &rig.roots,
+        &Git::default(),
+        &rig.row(&git),
+        None,
+        &[],
+    )
+    .unwrap();
+    let read = safety(&Git::default(), &checked);
+    std::fs::write(at.dir().join("late.txt"), "late").unwrap();
+    assert_eq!(
+        remove(&Git::default(), &rig.roots, &checked, &read, true),
+        Err(Refusal::Busy(CONTENT_CHANGED.into()))
+    );
+    drop(checked);
+    assert!(at.dir().join("late.txt").exists());
+    assert_eq!(rig.registry(), vec![at.dir().to_path_buf()]);
+    // A new listing judges it again: the discard then goes.
+    rig.delete(&git, true, &[]).unwrap();
+    assert!(!at.dir().exists());
+}
+
+/// Review I-1: a launch into a workspace held for removal, by its id, its
+/// directory or one under it, is seen as held; and a removal that takes its
+/// hold gets the launches in flight with it.
+#[test]
+fn holds_tell_launches_and_removals_of_each_other() {
+    let rig = Rig::new();
+    let (id, at) = rig.create(CreateKind::Empty);
+    let sub = at.dir().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let holds = Holds::default();
+    let elsewhere = session_at(&rig.fx.dir("elsewhere"));
+    let token = holds.launch_started(elsewhere.clone());
+    let live = holds
+        .hold(
+            &id,
+            at.dir().to_path_buf(),
+            at.id(),
+            super::lifecycle::Holder::Expiry,
+        )
+        .unwrap();
+    assert_eq!(live, vec![elsewhere.clone()], "the launch in flight");
+    assert!(holds.held(&id));
+    assert!(
+        holds
+            .hold(
+                &id,
+                at.dir().to_path_buf(),
+                at.id(),
+                super::lifecycle::Holder::Expiry
+            )
+            .is_none(),
+        "held once"
+    );
+    for launch in [
+        session_at(at.dir()),
+        session_at(&sub),
+        LiveSession {
+            workspace_id: Some(id.clone()),
+            cwd: rig.fx.base.clone(),
+        },
+    ] {
+        assert!(holds.holding(&launch), "{launch:?}");
+    }
+    assert!(!holds.holding(&elsewhere));
+    holds.launch_ended(token);
+    holds.release(&id, &super::lifecycle::Holder::Expiry);
+    assert!(!holds.held(&id) && !holds.holding(&session_at(at.dir())));
+}
+
+/// Review I-2: a clone keeps what no remote has: a local branch with a
+/// commit on no remote branch (a create's branch whose tip moved off the
+/// workspace stays), or a stash. Past `idle_days` with no worktree, such a
+/// clone is kept; once that work is gone, it is pruned.
+#[test]
+fn a_clone_holding_local_work_is_never_pruned() {
+    let rig = Rig::new();
+    let (id, at) = rig.worktree(Some("feature/y"));
+    std::fs::write(at.dir().join("b"), "b\n").unwrap();
+    fixture_git(at.dir(), &["add", "b"]);
+    fixture_git(at.dir(), &["commit", "-q", "-m", "on y"]);
+    fixture_git(at.dir(), &["checkout", "-q", "--detach", "origin/main"]);
+    rig.delete(&id, false, &[]).unwrap();
+    let git = Git::default();
+    let repos = repos_dir(&rig.state);
+    assert!(prune_bare(&git, &repos, &rig.db(), 0, 1).is_empty());
+    assert!(prune_bare(&git, &repos, &rig.db(), 30 * DAY, 1).is_empty());
+    assert!(rig.bare().exists(), "branch feature/y holds a commit");
+    assert_eq!(
+        git.local_work(&rig.bare()).unwrap(),
+        vec!["branch feature/y".to_string()]
+    );
+    fixture_git(&rig.bare(), &["branch", "-D", "feature/y"]);
+
+    // A stash, made in a workspace since removed.
+    let (id, at) = rig.worktree(None);
+    std::fs::write(at.dir().join("a"), "stashed\n").unwrap();
+    fixture_git(at.dir(), &["stash", "-q"]);
+    rig.delete(&id, false, &[]).unwrap();
+    assert!(prune_bare(&git, &repos, &rig.db(), 60 * DAY, 1).is_empty());
+    assert_eq!(
+        git.local_work(&rig.bare()).unwrap(),
+        vec!["a stash".to_string()]
+    );
+    fixture_git(&rig.bare(), &["update-ref", "-d", "refs/stash"]);
+    assert_eq!(
+        prune_bare(&git, &repos, &rig.db(), 90 * DAY, 1),
+        vec![rig.bare()]
+    );
+}
+
+/// The safety fetch updates every remote branch: one that fails leaves a
+/// clean workspace `busy` (what's on its remote isn't known), and with
+/// `discard` it goes.
+#[test]
+fn a_failed_fetch_holds_a_delete_without_discard() {
+    let rig = Rig::new();
+    let (id, at) = rig.worktree(None);
+    let gone = format!("file://{}", rig.fx.base.join("gone.git").display());
+    fixture_git(&rig.bare(), &["config", "remote.origin.url", &gone]);
+    assert_eq!(rig.delete(&id, false, &[]), busy(NOT_FETCHED));
+    assert!(at.dir().exists());
+    rig.delete(&id, true, &[]).unwrap();
+    assert!(!at.dir().exists());
+    assert_eq!(
+        rig.row(&id).reason.as_deref(),
+        Some(DELETED),
+        "nothing lost"
+    );
+}
+
+/// Review M8: a scoped caller's delete reads the workspace's project again:
+/// another key than the one its scope was compared with is `busy`.
+#[test]
+fn a_project_that_changed_since_the_scope_check_holds_a_delete() {
+    let rig = Rig::new();
+    let (id, at) = rig.create(CreateKind::Empty);
+    let plan = |project: &str| DeletePlan {
+        state: rig.state.clone(),
+        roots: rig.roots.clone(),
+        git: Git::default(),
+        row: rig.row(&id),
+        discard: false,
+        request_id: uuid::Uuid::new_v4().to_string(),
+        principal: "service:svc".into(),
+        project: Some(project.into()),
+        sessions: Vec::new(),
+        now: 1,
+    };
+    assert_eq!(delete(&plan("local:other")), busy(PROJECT_CHANGED));
+    assert!(at.dir().exists());
+    delete(&plan(&format!("local:{id}"))).unwrap();
+    assert!(!at.dir().exists());
+}
+
+/// Review M2: a tombstone that can't be removed whole (a directory in it
+/// this user can't write) is its own outcome: the record says `partly
+/// removed`, and the next start's sweep, once it can, removes the rest.
+#[test]
+fn a_partial_removal_says_so_and_is_swept_later() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    let (id, at) = rig.create(CreateKind::Empty);
+    let locked = at.dir().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("f"), "f").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::remove_file(locked.join("f")).is_ok() {
+        // Root ignores modes: nothing to show here.
+        return;
+    }
+    rig.delete(&id, true, &[]).unwrap();
+    assert!(!at.dir().exists());
+    assert_eq!(rig.row(&id).reason.as_deref(), Some(PARTLY_REMOVED));
+    let tomb = rig.fx.base.join(format!("r/.atem-removing-{id}"));
+    assert_eq!(marker_id(&tomb).as_deref(), Some(id.as_str()));
+    std::fs::set_permissions(tomb.join("locked"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    settle(&rig.state, &rig.roots, &Git::default());
+    assert!(!tomb.exists());
+}
+
+/// Review M12: `mark_deleted` takes over a record retired meanwhile as
+/// `directory gone` (Atem's own removal read by a list), and records the
+/// request even when the record was deleted for another reason (a retry
+/// then gets the same answer).
+#[test]
+fn mark_deleted_takes_over_a_retired_record_and_always_records_its_request() {
+    use super::store::DeleteRequest;
+    let rig = Rig::new();
+    let request = |n: &str, id: &str| DeleteRequest {
+        request_id: n.into(),
+        workspace_id: id.into(),
+        discard: false,
+        principal: "member:owner".into(),
+        at: 1,
+    };
+    let (gone, at) = rig.create(CreateKind::Empty);
+    std::fs::remove_dir_all(at.dir()).unwrap();
+    let store_db = rig.db();
+    let store = store_db.store();
+    assert_eq!(
+        store.validated(&rig.roots, &rig.row(&gone)).unwrap(),
+        Validity::Gone
+    );
+    assert!(
+        store
+            .mark_deleted(&gone, DELETED, Some(&request("r1", &gone)))
+            .unwrap()
+    );
+    assert_eq!(rig.row(&gone).reason.as_deref(), Some(DELETED));
+    let (other, _) = rig.create(CreateKind::Empty);
+    store
+        .set_state(&other, WorkspaceState::Deleted, Some(EXPIRED))
+        .unwrap();
+    assert!(
+        !store
+            .mark_deleted(&other, DELETED, Some(&request("r2", &other)))
+            .unwrap()
+    );
+    assert_eq!(rig.row(&other).reason.as_deref(), Some(EXPIRED));
+    for r in ["r1", "r2"] {
+        assert!(store.delete_request(r).unwrap().is_some(), "{r}");
+    }
+}
+
+/// Review M11 and the nits: a clone's "empty since" is cleared when a
+/// worktree is added (its count starts again when it next empties), and a
+/// row of a clone no longer in the store is dropped.
+#[test]
+fn a_clones_empty_since_follows_its_worktrees() {
+    let rig = Rig::new();
+    let (id, _) = rig.worktree(None);
+    rig.delete(&id, false, &[]).unwrap();
+    let git = Git::default();
+    let repos = repos_dir(&rig.state);
+    let name = bare_name(REPO);
+    assert!(prune_bare(&git, &repos, &rig.db(), 10 * DAY, 14).is_empty());
+    assert_eq!(
+        rig.db().store().clone_empty_since(&name, 99 * DAY).unwrap(),
+        10 * DAY
+    );
+    let (again, _) = rig.worktree(None);
+    assert_eq!(
+        rig.db().store().clone_empty_since(&name, 20 * DAY).unwrap(),
+        20 * DAY,
+        "cleared by the add"
+    );
+    rig.delete(&again, false, &[]).unwrap();
+    rig.db().store().clone_empty_since("gone.git", 1).unwrap();
+    assert!(prune_bare(&git, &repos, &rig.db(), 21 * DAY, 14).is_empty());
+    assert_eq!(
+        rig.db().store().clone_empty_since("gone.git", 5).unwrap(),
+        5,
+        "its row was dropped"
+    );
+}
+
+/// Review M3: a removal stopped between its unlock and its removal leaves
+/// the worktree unlocked; the next start locks it again.
+#[test]
+fn a_start_locks_an_unlocked_worktree_again() {
+    let rig = Rig::new();
+    let (_, at) = rig.worktree(None);
+    fixture_git(
+        &rig.bare(),
+        &["worktree", "unlock", at.dir().to_str().unwrap()],
+    );
+    let locked = |rig: &Rig| Git::default().worktrees(&rig.bare()).unwrap()[0].locked;
+    assert!(!locked(&rig));
+    settle(&rig.state, &rig.roots, &Git::default());
+    assert!(locked(&rig));
+}
+
+/// Review M6: mount points are read from `mountinfo` (escaped as the
+/// kernel writes them); one at or under a directory is found.
+#[cfg(target_os = "linux")]
+#[test]
+fn mounts_at_or_under_a_directory_are_found() {
+    assert_eq!(
+        super::lifecycle::unescape_mount("/a\\040b/c\\134d"),
+        PathBuf::from("/a b/c\\d")
+    );
+    assert_eq!(
+        super::lifecycle::mounted_under(Path::new("/proc")).unwrap(),
+        Some(PathBuf::from("/proc"))
+    );
 }

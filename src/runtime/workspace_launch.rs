@@ -20,7 +20,7 @@
 //! Which of these a request or a send names, and what it may do, is the
 //! bridge's (`workspace_bridge.rs`).
 use super::host_work::Config;
-use super::workspaces::git::Slots;
+use super::workspaces::git::{Groups, Slots};
 use super::workspaces::{
     DirId, KeyRead, PROJECT_KEY_TIMEOUT, Resolved, Roots, bare_name, created_clones_on,
     git_on_the_way, project_key, project_key_in,
@@ -120,13 +120,38 @@ impl GitWork {
     /// uncommitted entries and its unpushed commits, the first
     /// [`MAX_LISTED`] of each, and how many there are. Nothing is listed
     /// when Git couldn't tell. Blocking.
-    pub fn listed(at: &Resolved, per_call: Duration, deadline: Instant) -> (GitWork, WorkList) {
+    /// Its Git calls counted in `groups` (killed with them at an orderly
+    /// stop).
+    pub fn listed(
+        at: &Resolved,
+        per_call: Duration,
+        deadline: Instant,
+        groups: Option<&Groups>,
+    ) -> (GitWork, WorkList) {
         let mut list = WorkList::default();
-        let work = Self::read_into(at, per_call, deadline, None, Some(&mut list));
+        let work = Self::read_into(at, per_call, deadline, None, Some((&mut list, groups)));
         if work.unknown {
             list = WorkList::default();
         }
         (work, list)
+    }
+
+    /// Whether `at`'s work is still what `list` read (a removal that
+    /// discards it checks just before): the same `git status` and the
+    /// same `HEAD`. Blocking.
+    pub fn still(
+        at: &Resolved,
+        list: &WorkList,
+        per_call: Duration,
+        groups: Option<&Groups>,
+    ) -> bool {
+        use super::workspaces::git::run_in;
+        let head = ["rev-parse", "--verify", "--quiet", "HEAD"];
+        run_in(at.dir(), &STATUS, per_call, groups).is_ok_and(|status| status == list.status)
+            && run_in(at.dir(), &head, per_call, groups)
+                .ok()
+                .map(|h| h.trim().to_string())
+                == list.head
     }
 
     fn read_into(
@@ -134,9 +159,16 @@ impl GitWork {
         per_call: Duration,
         deadline: Instant,
         slots: Option<&Slots>,
-        mut list: Option<&mut WorkList>,
+        listing: Option<(&mut WorkList, Option<&Groups>)>,
     ) -> GitWork {
-        use super::workspaces::git::{GitError, MAX_OUTPUT, run};
+        use super::workspaces::git::{GitError, MAX_OUTPUT};
+        let (mut list, groups) = match listing {
+            Some((list, groups)) => (Some(list), groups),
+            None => (None, None),
+        };
+        let run = |dir: &Path, args: &[&str], timeout: Duration| {
+            super::workspaces::git::run_in(dir, args, timeout, groups)
+        };
         if !git_on_the_way(at) {
             return GitWork::default();
         }
@@ -156,17 +188,10 @@ impl GitWork {
             // A `.git` on the way that isn't a work tree's.
             _ => return GitWork::UNKNOWN,
         }
-        let status = [
-            "-c",
-            "core.fsmonitor=false",
-            "status",
-            "--porcelain",
-            "--untracked-files=normal",
-            "--ignore-submodules=none",
-        ];
-        let dirty = match run(at.dir(), &status, left()) {
+        let dirty = match run(at.dir(), &STATUS, left()) {
             Ok(changes) => {
                 if let Some(list) = list.as_deref_mut() {
+                    list.status = changes.clone();
                     let entries: Vec<&str> = changes.lines().filter(|l| !l.is_empty()).collect();
                     list.file_count = entries.len();
                     // Cut at the output's bound: a lower bound.
@@ -186,7 +211,7 @@ impl GitWork {
             // No commit yet.
             Err(GitError::Failed { .. }) => false,
             Err(_) => return GitWork::UNKNOWN,
-            Ok(_) => match list {
+            Ok(head) => match list {
                 None => {
                     let commits = ["rev-list", "-n", "1", "HEAD", "--not", "--remotes"];
                     match run(at.dir(), &commits, left()) {
@@ -195,6 +220,7 @@ impl GitWork {
                     }
                 }
                 Some(list) => {
+                    list.head = Some(head.trim().to_string());
                     let count = ["rev-list", "--count", "HEAD", "--not", "--remotes"];
                     let Some(n) = run(at.dir(), &count, left())
                         .ok()
@@ -240,6 +266,16 @@ impl GitWork {
 /// discarded).
 pub const MAX_LISTED: usize = 32;
 
+/// `git status` as [`GitWork`] reads a checkout's uncommitted work.
+const STATUS: [&str; 6] = [
+    "-c",
+    "core.fsmonitor=false",
+    "status",
+    "--porcelain",
+    "--untracked-files=normal",
+    "--ignore-submodules=none",
+];
+
 /// A checkout's work, listed ([`GitWork::listed`]): its uncommitted entries
 /// (`git status --porcelain`'s lines: tracked changes and untracked files
 /// Git doesn't ignore, an untracked directory as one) and its unpushed
@@ -253,6 +289,10 @@ pub struct WorkList {
     pub files_cut: bool,
     pub commits: Vec<String>,
     pub commit_count: usize,
+    /// `git status`'s whole output and the `HEAD` commit as read
+    /// ([`GitWork::still`] compares them).
+    pub status: String,
+    pub head: Option<String>,
 }
 
 impl WorkList {

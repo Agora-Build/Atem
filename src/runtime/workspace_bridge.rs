@@ -225,7 +225,22 @@ pub(in crate::runtime) enum HostLaunchWorkspace {
 pub(in crate::runtime) struct CreateLaunch {
     order: LaunchOrder,
     id: String,
+    /// Where its workspace goes (its directory once made).
+    spot: PathBuf,
     ready: Option<(Resolved, DirFacts)>,
+}
+
+impl CreateLaunch {
+    /// It as a session in its workspace (a removal waits for it).
+    pub(in crate::runtime) fn live(&self) -> crate::runtime::workspaces::lifecycle::LiveSession {
+        crate::runtime::workspaces::lifecycle::LiveSession {
+            workspace_id: Some(self.id.clone()),
+            cwd: match &self.ready {
+                Some((at, _)) => at.dir().to_path_buf(),
+                None => self.spot.clone(),
+            },
+        }
+    }
 }
 
 /// Why a route has no directory for a launch ([`HostBridge::route_spot`]).
@@ -860,12 +875,23 @@ impl HostBridge {
             .reserve_launch(&order.record(Some(workspace)))
             .map_err(|_| "busy")?;
         let status = order.status.clone();
+        let spot = plan
+            .roots
+            .spot_of(
+                plan.at.as_ref(),
+                plan.name.as_deref(),
+                plan.kind.repo(),
+                &plan.id,
+            )
+            .map(|(_, _, dir)| dir)
+            .unwrap_or_default();
         self.work.preparing.add(order.request_id.clone(), plan);
         self.work.creates.insert(
             order.request_id.clone(),
             CreateLaunch {
                 order,
                 id,
+                spot,
                 ready: None,
             },
         );
@@ -1077,6 +1103,11 @@ impl HostBridge {
         let Some((at, facts)) = create.ready.clone() else {
             return;
         };
+        // Being removed: not handed on while it is (the removal counts
+        // this launch as a session in it, so it is refused, and lets go).
+        if self.work.lifecycle.held(&create.id) {
+            return;
+        }
         let (sender, profile, expires_at) = (
             create.order.sender.clone(),
             create.order.profile.clone(),

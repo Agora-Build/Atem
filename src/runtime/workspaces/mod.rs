@@ -582,6 +582,13 @@ impl Roots {
         self.resolve(root, path)
     }
 
+    /// The directory `{root, path}` spells (the root as configured, its
+    /// path as recorded), by name alone (nothing on disk read); none for a
+    /// root not configured.
+    pub fn dir_of(&self, root: &str, path: &str) -> Option<PathBuf> {
+        self.root(root).ok().map(|r| r.dir.join(path))
+    }
+
     /// Where a created workspace goes, by its name alone (nothing on disk
     /// read): with `root_path`, the root configured and a non-empty path a
     /// request may name, no `name` beside it (a name only names the default

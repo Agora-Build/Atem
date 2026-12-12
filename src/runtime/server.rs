@@ -13,6 +13,7 @@ use super::protocol::{
     ClientMsg, DecodeError, MAX_OUTPUT, PROTOCOL, RuntimeMsg, SessionSummary, b64, encode_runtime,
     input_bytes, paste_text,
 };
+use super::workspaces::lifecycle::{self, Holds, LiveSession};
 use crate::app::App;
 use crate::session::{EXITED_KEEP, Provider, SessionId};
 use futures_util::FutureExt;
@@ -68,6 +69,19 @@ struct LaunchDone {
     request: SpawnRequest,
     /// The worker and the session's creation time.
     result: anyhow::Result<(WorkerHandle, u64)>,
+    /// Its registration in flight with the workspaces' holds (ended once
+    /// its session is one of the holds' sessions, or it failed).
+    in_flight: Option<(Holds, u64)>,
+}
+
+/// A launch's registration in flight, ended when dropped (after its
+/// session, if it started, was added).
+struct EndFlight(Holds, u64);
+
+impl Drop for EndFlight {
+    fn drop(&mut self) {
+        self.0.launch_ended(self.1);
+    }
 }
 
 /// A line read from a client.
@@ -875,6 +889,12 @@ impl Server {
         let sid = session.id.clone();
         if let Some(bridge) = self.bridge.as_mut() {
             bridge.session_added(&sid);
+            // A removal of its workspace that takes its hold from now sees
+            // it (designs/agent-workspaces.md §3, "Lifecycle").
+            bridge.workspace_holds().add_live(LiveSession {
+                workspace_id: session.workspace_id.clone(),
+                cwd: session.cwd.clone(),
+            });
         }
         if self.sessions.insert(sid.clone(), session).is_none() {
             self.order.push(sid);
@@ -903,7 +923,11 @@ impl Server {
             no_start,
             request,
             result,
+            in_flight,
         } = done;
+        // Its session, if any, is one of the holds' sessions by the time
+        // it is out of flight.
+        let _ended = in_flight.map(|(holds, token)| EndFlight(holds, token));
         if let Some(id) = &remote
             && let Some(bridge) = self.bridge.as_mut()
         {
@@ -1230,6 +1254,18 @@ impl Server {
                 self.launching += 1;
                 let launcher = self.options.launcher.clone();
                 let (tx, wake) = (self.launches.clone(), self.wake.clone());
+                // In flight from now, on this task: a removal of its
+                // workspace that takes its hold later counts it as a
+                // session there (designs/agent-workspaces.md §3,
+                // "Lifecycle").
+                let in_flight = self.bridge.as_ref().map(|bridge| {
+                    let holds = bridge.workspace_holds();
+                    let token = holds.launch_started(LiveSession {
+                        workspace_id: None,
+                        cwd: request.cwd.clone(),
+                    });
+                    (holds, token)
+                });
                 // The client's directory, the workspace it is under a root
                 // (designs/agent-workspaces.md §5), if any (only then may a
                 // route reach the session), and, recorded or not, whether
@@ -1247,7 +1283,20 @@ impl Server {
                     // A check that didn't end (it panicked) starts nothing: a
                     // clone's own configuration never loads for a check that
                     // failed.
+                    // Into a workspace being removed (one a removal
+                    // held before this launch was in flight): refused.
+                    let held = |local: &super::workspace_launch::LocalLaunch| {
+                        in_flight.as_ref().is_some_and(|(holds, _)| {
+                            holds.holding(&LiveSession {
+                                workspace_id: local.workspace.as_ref().map(|w| w.id.clone()),
+                                cwd: request.cwd.clone(),
+                            })
+                        })
+                    };
                     let result = match local {
+                        Ok(local) if held(&local) => {
+                            Err(anyhow::anyhow!("{}", lifecycle::BEING_DELETED))
+                        }
                         // Codex in a clone whose repo's configuration is
                         // off (owner decision 2026-12-12): refused.
                         Ok(local)
@@ -1277,6 +1326,7 @@ impl Server {
                         no_start: false,
                         request,
                         result,
+                        in_flight,
                     });
                     wake.notify_one();
                 });
@@ -2124,8 +2174,31 @@ impl Server {
             self.launching += 1;
             let launcher = self.options.launcher.clone();
             let (tx, wake) = (self.launches.clone(), self.wake.clone());
+            // In flight from now, on this task, as a local launch is.
+            let in_flight = self.bridge.as_ref().map(|bridge| {
+                let holds = bridge.workspace_holds();
+                let launching = LiveSession {
+                    workspace_id: Some(launch.workspace.id.clone()),
+                    cwd: launch.workspace.dir.clone(),
+                };
+                let token = holds.launch_started(launching.clone());
+                (holds, token, launching)
+            });
+            let held_check = in_flight
+                .as_ref()
+                .map(|(holds, _, launching)| (holds.clone(), launching.clone()));
+            let in_flight = in_flight.map(|(holds, token, _)| (holds, token));
             tokio::spawn(async move {
                 let (result, no_start) = match tokio::task::spawn_blocking(move || {
+                    // Its workspace being removed: nothing starts, the
+                    // launch fails with why.
+                    if let Some((holds, launching)) = &held_check
+                        && holds.holding(launching)
+                    {
+                        return Err(anyhow::Error::new(super::adopt::NotSpawned::Fail(
+                            lifecycle::BEING_DELETED,
+                        )));
+                    }
                     // Its directory gone or replaced meanwhile: nothing
                     // starts, the launch fails.
                     launch
@@ -2161,6 +2234,7 @@ impl Server {
                     no_start,
                     request,
                     result,
+                    in_flight,
                 });
                 wake.notify_one();
             });

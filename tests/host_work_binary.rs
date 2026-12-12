@@ -4585,7 +4585,7 @@ fn a_created_workspace_with_unpushed_work_goes_only_with_discard() {
     assert!(!cwd.exists());
     within("the discard in runtime.log", || {
         let log = runtime_log(&rig);
-        log.contains("discarded: unpushed: ") && log.contains(" unpushed work")
+        log.contains("discarding: unpushed: ") && log.contains(" unpushed work")
     });
     let log = runtime_log(&rig);
     assert!(
@@ -4604,5 +4604,115 @@ fn a_created_workspace_with_unpushed_work_goes_only_with_discard() {
             && line.contains("created by member:"),
         "{line}"
     );
+    rig.sandbox.track();
+}
+
+/// Review I-1 and M12 in the real runtime: while a delete runs (its fetch's
+/// transport takes a few seconds), a local `atem agent launch` into that
+/// workspace is refused ("the workspace is being deleted") and a `restart`
+/// is refused too ("a workspace is being deleted"); the delete then goes
+/// (`discard`: its remote couldn't be fetched).
+#[test]
+fn a_workspace_being_deleted_takes_no_local_launch_and_holds_a_restart() {
+    let src = tempfile::tempdir().unwrap();
+    let url = fixture_repo(src.path());
+    let mut rig = Rig::prepared("claude", |_| {});
+    with_repos(
+        &rig,
+        &format!("[[repos]]\nrepo = \"example.com/fixture/repo\"\nurl = \"{url}\"\n"),
+    );
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
+    let rid = uuid();
+    let launch = json!({"op":"host_launch","host":host(),"request_id":rid,
+        "profile_id":"backend","profile_revision":1,
+        "expires_at":r9log::host_now().wall_ms + 120_000,
+        "workspace":{"create":{"repo":"example.com/fixture/repo","ref":{"branch":"main"}}}});
+    dev.request(&mut r, launch);
+    let launched = dev.launched(&mut r, &rid);
+    let sid = launched["session_id"].as_str().unwrap().to_string();
+    let record = rig
+        .sandbox
+        .records()
+        .into_iter()
+        .find(|w| w["session_id"] == launched["session_id"])
+        .unwrap();
+    let pid = record["agent_pid"].as_u64().unwrap();
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+    let ws_id = cwd
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("repo-")
+        .unwrap()
+        .to_string();
+    local_request(&rig, json!({"op":"stop","session_id":sid}), "stopped");
+    // Its remote reached through a transport that takes 5 s, then fails.
+    let bare = rig.sandbox.config().join("runtime/repos").join(
+        std::fs::read_dir(rig.sandbox.config().join("runtime/repos"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name(),
+    );
+    let script = src.path().join("slow-ssh.sh");
+    std::fs::write(&script, "#!/bin/sh\nsleep 5\nexit 1\n").unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    fixture_git(
+        &bare,
+        &["config", "core.sshCommand", script.to_str().unwrap()],
+    );
+    fixture_git(&bare, &["config", "ssh.variant", "ssh"]);
+    fixture_git(
+        &bare,
+        &["config", "remote.origin.url", "ssh://example.invalid/x.git"],
+    );
+    // The session gone: then the delete runs its fetch.
+    within("the session exited", || {
+        local_request(&rig, json!({"op":"list"}), "sessions")["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"] != sid.as_str() || s["state"] != "running")
+    });
+    let checking = |v: &Value| v["detail"] == "the workspace is being checked and deleted";
+    let delete_id = uuid();
+    let delete = json!({"op":"workspace_delete","host":host(),
+        "request_id":delete_id,"workspace_id":ws_id,"discard":true});
+    let first = dev.request(&mut r, delete.clone());
+    assert!(checking(&first), "{first}");
+    let fake = rig.sandbox.dir.path().join("late");
+    std::fs::create_dir_all(&fake).unwrap();
+    let refused = local_request(
+        &rig,
+        json!({"op":"launch","provider":"claude","cwd":cwd,
+            "env":agent_env(&rig, &fake),"rows":24,"cols":80}),
+        "launched",
+    );
+    assert_eq!(refused["op"], "error", "{refused}");
+    assert!(
+        refused["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("the workspace is being deleted")),
+        "{refused}"
+    );
+    let restart = local_request(&rig, json!({"op":"restart"}), "restarting");
+    assert_eq!(restart["op"], "error", "{restart}");
+    assert!(
+        restart["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("a workspace is being deleted")),
+        "{restart}"
+    );
+    let deleted = asked_until(&mut dev, &mut r, &delete, |v| !checking(v));
+    assert_eq!(
+        deleted["result"],
+        json!({"kind":"workspace_deleted","request_id":delete_id,"workspace_id":ws_id}),
+        "{deleted}"
+    );
+    assert!(!cwd.exists());
     rig.sandbox.track();
 }

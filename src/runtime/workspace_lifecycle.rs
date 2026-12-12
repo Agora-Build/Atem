@@ -21,8 +21,13 @@
 //!   workspace, `discard` or sender is `request_id_reused`.
 //! - A workspace a delete or the expiry holds takes no launch (`busy`,
 //!   "the workspace is being deleted"): a session started meanwhile would
-//!   run in a directory being removed. A local `atem agent launch` there,
-//!   decided off the bridge, isn't held back (the owner's own terminal).
+//!   run in a directory being removed. The holds are shared with the
+//!   runtime (`Holds`): a local `atem agent launch` and a remote launch's
+//!   spawn register in flight on the runtime's task and check the holds
+//!   just before the spawn, so either the removal sees the launch among its
+//!   sessions or the launch sees the hold. A launch waiting for the
+//!   workspace it creates counts as a session in it, and isn't handed on
+//!   while it is held.
 //! - The daily expiry: five minutes after a start (the last run's settled
 //!   first), then once a day, with hosting on, the created Git workspaces
 //!   idle for `idle_days` (none with a session in them) are checked off the
@@ -41,8 +46,8 @@ use crate::runtime::broker::SessionState;
 use crate::runtime::protocol::WorkspacesStatus;
 use crate::runtime::workspaces::git::Git;
 use crate::runtime::workspaces::lifecycle::{
-    self, DeletePlan, ExpiryPlan, LiveSession, NO_SUCH_WORKSPACE, NOT_CREATED, PREPARING, Refusal,
-    UNCHECKED,
+    self, DeletePlan, ExpiryPlan, Holds, LiveSession, NO_SUCH_WORKSPACE, NOT_CREATED, NotStarted,
+    PREPARING, Refusal, UNCHECKED,
 };
 use crate::runtime::workspaces::{Roots, Validity, WorkspaceRow};
 use atem_client::session::workspace::{WorkspaceKind, WorkspaceState};
@@ -51,9 +56,11 @@ use atem_client::session::workspace::{WorkspaceKind, WorkspaceState};
 /// answers.
 pub(in crate::runtime) const DELETING: &str = "the workspace is being checked and deleted";
 /// A workspace a delete or the expiry holds: no launch goes into it.
-pub(in crate::runtime) const BEING_DELETED: &str = "the workspace is being deleted";
+pub(in crate::runtime) const BEING_DELETED: &str = lifecycle::BEING_DELETED;
 /// The most deletes are kept at once (running, or their answers).
 const TOO_MANY_DELETES: &str = "too many workspaces are being deleted";
+/// No job can start now (too many given up still run).
+const TOO_MANY_JOBS: &str = "too many workspace jobs";
 /// How often the `Workspaces:` counts are read again from the records (and
 /// whenever a delete or the expiry changed them).
 pub(in crate::runtime) const STATUS_EVERY: Duration = Duration::from_secs(10);
@@ -127,10 +134,12 @@ impl HostBridge {
             .filter(|row| row.state != WorkspaceState::Deleted)
             .ok_or(forbidden(NO_SUCH_WORKSPACE))?;
         let roots = self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
-        // 1. A scoped caller's projects, by its directory's project now.
-        if projects_scoped(a) {
-            self.delete_in_scope(a, &roots, &row)?;
-        }
+        // 1. A scoped caller's projects, by its directory's project now
+        // (read again by the job).
+        let project = match projects_scoped(a) {
+            true => Some(self.delete_in_scope(a, &roots, &row)?),
+            false => None,
+        };
         // 2. The record's part of a created workspace (its content's and
         // identity's in the job).
         if row.kind != WorkspaceKind::Created || row.path.is_empty() {
@@ -144,10 +153,19 @@ impl HostBridge {
         if self.work.lifecycle.held(&row.id) {
             return Err(busy(BEING_DELETED));
         }
+        let dir = roots
+            .dir_of(&row.root, &row.path)
+            .ok_or(forbidden(NOT_CREATED))?;
         if !self.work.lifecycle.room() {
             return Err(busy(TOO_MANY_DELETES));
         }
-        // 3, 4 and the removal: off the pass.
+        // 3, 4 and the removal: off the pass, the workspace held from now
+        // (no launch goes in), its sessions those now with the launches in
+        // flight (the holds give them with the hold).
+        self.work
+            .lifecycle
+            .holds()
+            .set_live(self.live_sessions(sessions));
         let plan = DeletePlan {
             state: self.workspace_state(),
             roots,
@@ -156,24 +174,28 @@ impl HostBridge {
             discard,
             request_id: request_id.to_string(),
             principal,
-            sessions: self.live_sessions(sessions),
+            project,
+            sessions: Vec::new(),
             now: host_now().wall_ms,
         };
-        self.work.lifecycle.start_delete(plan);
-        Err(busy(DELETING))
+        match self.work.lifecycle.start_delete(plan, dir) {
+            Ok(()) => Err(busy(DELETING)),
+            Err(NotStarted::Held) => Err(busy(BEING_DELETED)),
+            Err(NotStarted::NoRoom) => Err(busy(TOO_MANY_JOBS)),
+        }
     }
 
     /// Whether a caller scoped to `projects` may delete `row`: its scope
     /// holds the project read from its directory now (off the pass, as a
     /// launch's: `busy` while it's read; one that couldn't be read is
     /// never guessed, `busy`), else `forbidden` as for a missing
-    /// workspace.
+    /// workspace. The project compared (the job reads it again).
     fn delete_in_scope(
         &mut self,
         a: &Sender,
         roots: &Roots,
         row: &WorkspaceRow,
-    ) -> Result<(), HostWorkError> {
+    ) -> Result<String, HostWorkError> {
         let validity = self
             .workspace_db()
             .ok_or(busy(RECORDS_UNAVAILABLE))?
@@ -188,7 +210,7 @@ impl HostBridge {
         let facts = self.dir_facts(&at).ok_or(busy(READING_PROJECT))?;
         let project = facts.project.ok_or(busy(PROJECT_UNREAD))?;
         match self.project_scope(a, &project, false) {
-            InScope::Yes => Ok(()),
+            InScope::Yes => Ok(project),
             InScope::Pending => Err(busy(SCOPE_PENDING)),
             InScope::No => Err(forbidden(NO_SUCH_WORKSPACE)),
         }
@@ -196,7 +218,10 @@ impl HostBridge {
 
     /// The sessions a removal must not run under (`lifecycle::holds_session`):
     /// each running, or whose worker can't be trusted (its agent may still
-    /// run), and each remote launch handed on and not yet a session.
+    /// run), each remote launch handed on and not yet a session, and each
+    /// launch waiting for the workspace it creates (its directory once
+    /// ready, else where it goes). The local launches in flight are the
+    /// holds' (`Holds::launch_started`).
     fn live_sessions(&self, sessions: &BTreeMap<SessionId, BrokerSession>) -> Vec<LiveSession> {
         let mut live: Vec<LiveSession> = sessions
             .values()
@@ -211,7 +236,15 @@ impl HostBridge {
             workspace_id: Some(ws.id.clone()),
             cwd: ws.dir.clone(),
         }));
+        live.extend(self.work.creates.values().map(|c| c.live()));
         live
+    }
+
+    /// The holds of the workspaces being removed, shared with the
+    /// runtime's launches (a local launch registers itself and checks them
+    /// before its spawn: `server.rs`).
+    pub fn workspace_holds(&self) -> Holds {
+        self.work.lifecycle.holds()
     }
 
     /// The deletes' and the expiry's jobs, each pass: what ended collected
@@ -223,6 +256,12 @@ impl HostBridge {
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) {
         let ended = self.work.lifecycle.pass();
+        // What a removal that takes its hold off the pass (the expiry)
+        // must not run under, as of now.
+        self.work
+            .lifecycle
+            .holds()
+            .set_live(self.live_sessions(sessions));
         if ended.changed {
             self.work.lists.records_changed();
             self.work.status_due = true;
@@ -251,7 +290,7 @@ impl HostBridge {
 
     /// The daily expiry started: the workspaces due now
     /// (`lifecycle::expiry_due`), none a delete holds or a session is
-    /// recorded in, held while it runs.
+    /// recorded in, each held while the job handles it.
     fn start_expiry(&mut self, roots: Roots, sessions: &BTreeMap<SessionId, BrokerSession>) {
         let idle_days = self.work.config.workspaces.idle_days;
         let now = self.expiry_now();
@@ -275,6 +314,7 @@ impl HostBridge {
             git: Git::default(),
             due,
             sessions: live,
+            holds: Holds::default(),
             now,
             idle_days,
         };

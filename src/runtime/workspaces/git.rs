@@ -78,9 +78,20 @@ enum Event {
 
 /// `git -C <dir> <args…>`, its stdout on success ([`exec`]).
 pub fn run<S: AsRef<OsStr>>(dir: &Path, args: &[S], timeout: Duration) -> Result<String, GitError> {
+    run_in(dir, args, timeout, None)
+}
+
+/// [`run`], counted in `groups` while it runs (killed with them at an
+/// orderly stop; none starts once they were).
+pub fn run_in<S: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[S],
+    timeout: Duration,
+    groups: Option<&Groups>,
+) -> Result<String, GitError> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
-    exec(cmd, &[], None, timeout)
+    exec(cmd, &[], groups, timeout)
 }
 
 /// The process groups of the Git calls a set of jobs runs (a
@@ -308,6 +319,9 @@ pub struct Git {
     /// A fetch of one ref, or the checkout a worktree's add writes (a whole
     /// tree).
     pub fetch: Duration,
+    /// A worktree's removal (a whole tree, its ignored files included:
+    /// `target/`, `node_modules/`).
+    pub remove: Duration,
     /// Anything else.
     pub other: Duration,
     /// Where its calls are counted while they run (killed together at an
@@ -324,6 +338,7 @@ impl Default for Git {
         Self {
             clone: Duration::from_secs(10 * 60),
             fetch: Duration::from_secs(2 * 60),
+            remove: Duration::from_secs(5 * 60),
             other: Duration::from_secs(30),
             groups: None,
             #[cfg(test)]
@@ -343,6 +358,20 @@ impl Git {
         args: &[S],
         timeout: Duration,
     ) -> Result<String, GitError> {
+        self.exec_in(cwd, ceiling, git_dir, args, timeout, self.groups.as_ref())
+    }
+
+    /// [`Git::exec`], counted in `groups` (none: never refused because its
+    /// jobs were stopped).
+    fn exec_in<S: AsRef<OsStr>>(
+        &self,
+        cwd: &Path,
+        ceiling: &Path,
+        git_dir: Option<&Path>,
+        args: &[S],
+        timeout: Duration,
+        groups: Option<&Groups>,
+    ) -> Result<String, GitError> {
         let mut cmd = Command::new("git");
         if let Some(git_dir) = git_dir {
             let mut flag = OsString::from("--git-dir=");
@@ -357,7 +386,7 @@ impl Git {
         )];
         #[cfg(test)]
         env.extend(self.env.iter().cloned());
-        exec(cmd, &env, self.groups.as_ref(), timeout)
+        exec(cmd, &env, groups, timeout)
     }
 
     /// `args` on the bare clone `bare` (`--git-dir`), from its store.
@@ -589,19 +618,111 @@ impl Git {
             remove.push("--force".as_ref());
         }
         remove.extend(["--".as_ref(), dir.as_os_str()]);
-        let removed = self.on(bare, &remove, self.other).map(drop);
+        let removed = self.on(bare, &remove, self.remove).map(drop);
         if removed.is_err() {
-            let lock: [&OsStr; 6] = [
-                "worktree".as_ref(),
-                "lock".as_ref(),
-                "--reason".as_ref(),
-                LOCK_REASON.as_ref(),
-                "--".as_ref(),
-                dir.as_os_str(),
-            ];
-            let _ = self.on(bare, &lock, self.other);
+            let _ = self.worktree_lock(bare, dir);
         }
         removed
+    }
+
+    /// The worktree at `dir` locked in `bare` (Atem's reason), whether or
+    /// not its jobs were stopped: relocking is always allowed (a removal
+    /// killed after its unlock leaves the worktree locked again).
+    pub fn worktree_lock(&self, bare: &Path, dir: &Path) -> Result<(), GitError> {
+        let lock: [&OsStr; 6] = [
+            "worktree".as_ref(),
+            "lock".as_ref(),
+            "--reason".as_ref(),
+            LOCK_REASON.as_ref(),
+            "--".as_ref(),
+            dir.as_os_str(),
+        ];
+        let store = bare
+            .parent()
+            .ok_or(GitError::Refused("a clone with no parent directory"))?;
+        let ceiling = store.parent().unwrap_or(store);
+        self.exec_in(store, ceiling, Some(bare), &lock, self.other, None)
+            .map(drop)
+    }
+
+    /// Every branch of `bare`'s `origin` fetched as
+    /// `refs/remotes/origin/<name>`, those the remote no longer has pruned:
+    /// what "on some remote branch" is judged on, current.
+    pub fn fetch_branches(&self, bare: &Path) -> Result<(), GitError> {
+        self.on(
+            bare,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--prune",
+                "origin",
+                "--",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+            self.clone,
+        )
+        .map(drop)
+    }
+
+    /// `branch` deleted from `bare` only while its tip is still `tip`
+    /// (`update-ref -d`, an atomic compare and delete).
+    pub fn branch_delete_at(&self, bare: &Path, branch: &str, tip: &str) -> Result<(), GitError> {
+        checked_ref(branch)?;
+        if tip.is_empty() || !tip.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(GitError::Refused("not a commit id"));
+        }
+        let name = format!("refs/heads/{branch}");
+        self.on(bare, &["update-ref", "-d", &name, tip], self.other)
+            .map(drop)
+    }
+
+    /// Whether `bare` holds work no remote has: a local branch with commits
+    /// on no remote branch (which branches, at most 8), or a stash.
+    pub fn local_work(&self, bare: &Path) -> Result<Vec<String>, GitError> {
+        let mut found = Vec::new();
+        let unpushed = self.on(
+            bare,
+            &["rev-list", "-n", "1", "--branches", "--not", "--remotes"],
+            self.other,
+        )?;
+        if !unpushed.trim().is_empty() {
+            let branches = self.on(
+                bare,
+                &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+                self.other,
+            )?;
+            for branch in branches.lines().filter(|b| !b.is_empty()) {
+                let only_here = self.on(
+                    bare,
+                    &[
+                        "rev-list",
+                        "-n",
+                        "1",
+                        &format!("refs/heads/{branch}"),
+                        "--not",
+                        "--remotes",
+                    ],
+                    self.other,
+                )?;
+                if !only_here.trim().is_empty() && found.len() < 8 {
+                    found.push(format!("branch {branch}"));
+                }
+            }
+            if found.is_empty() {
+                found.push("a local branch".to_string());
+            }
+        }
+        match self.on(
+            bare,
+            &["rev-parse", "--verify", "--quiet", "refs/stash"],
+            self.other,
+        ) {
+            Ok(_) => found.push("a stash".to_string()),
+            Err(GitError::Failed { code: Some(1), .. }) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(found)
     }
 
     /// `branch` deleted from `bare`, merged or not.

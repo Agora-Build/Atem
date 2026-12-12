@@ -405,6 +405,8 @@ fn prepare(plan: &CreatePlan) -> Result<(Resolved, DirFacts), Failure> {
                 .map_err(|e| fail(because(WORKTREE_FAILED)(e)))?;
             match atem_clone_of(at.dir(), &repos) {
                 Some(info) if info.bare_name == bare_name(repo.as_deref().unwrap_or_default()) => {
+                    // A worktree again: its clone isn't empty.
+                    let _ = store.clone_not_empty(&info.bare_name);
                     Some(CloneName {
                         bare: info.bare_name,
                         worktree: info.worktree_name,
@@ -602,7 +604,9 @@ fn remove_made(git: &Git, repos: &Path, made: &Made, clean: bool) -> bool {
 /// worktree of Atem's clone of its repo whose Git work reads clean with
 /// nothing unpushed (with its new branch, still at its start); otherwise
 /// it is kept, Atem no longer managing it. One `runtime.log` line per
-/// record. Blocking.
+/// record. Then what a removal stopped half way left: its tombstones
+/// (`lifecycle::sweep`), a worktree it unlocked (`lifecycle::relock`).
+/// Blocking.
 pub fn settle(state: &Path, roots: &Roots, git: &Git) {
     let repos = repos_dir(state);
     if let Ok(entries) = std::fs::read_dir(&repos) {
@@ -689,8 +693,10 @@ pub fn settle(state: &Path, roots: &Roots, git: &Git) {
         };
         eprintln!("atem runtime: workspace {}: {INTERRUPTED}; {what}", row.id);
     }
-    // What a removal stopped half way left (its tombstones).
+    // What a removal stopped half way left (its tombstones, a worktree it
+    // unlocked).
     super::lifecycle::sweep(state, roots, &db);
+    super::lifecycle::relock(roots, git, &db);
 }
 
 /// A preparation under way: its launch request, its workspace's id, and

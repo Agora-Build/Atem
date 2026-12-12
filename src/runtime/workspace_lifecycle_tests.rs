@@ -340,3 +340,142 @@ fn wl_the_daily_expiry_and_the_status_counts() {
         assert!(row.last_used >= before && row.reason.is_none());
     });
 }
+
+/// Review I-1: a launch waiting for the workspace it creates counts as a
+/// session in it. Its workspace ready, the launch held back (its scoped
+/// caller's comparison never ends: the clone reads a key the table doesn't
+/// hash), a delete of that workspace is `busy`, "a session runs in it", and
+/// the launch still waits.
+#[test]
+fn wl_a_create_waiting_to_launch_holds_its_workspace() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &["service:svc-proj"], &ws_repo(&url, "[\"*\"]"));
+        let service = ws_scoped_service(&mut rig, &["launch", "view"]);
+        ws_hashes(&mut rig, &[("example.com/fixture/repo", WS_PROJECT)]);
+        let held = CreateSpec {
+            root: Some(root.to_str().unwrap().into()),
+            path: Some("held-clone".into()),
+            ..ws_clone("main", None)
+        };
+        let key = crate::runtime::project_scope::task_project_key("example.com/fixture/repo");
+        let _ = ws_create(&mut rig, Some(&service), held.clone());
+        rig.until(|r| r.bridge.projects.matches(&key, WS_PROJECT).is_some())
+            .await;
+        let (launch, answer) = ws_create(&mut rig, Some(&service), held);
+        assert!(answer.is_ok(), "{answer:?}");
+        rig.until(|r| {
+            root.join("held-clone/.git").exists() && r.bridge.work.preparing.counts() == (0, 0)
+        })
+        .await;
+        assert_eq!(
+            rig.bridge.work.creates.get(&launch).map(|c| c.live().cwd),
+            Some(root.join("held-clone")),
+            "ready, waiting to launch"
+        );
+        let ws_id = ws_record(&rig, &launch).unwrap().workspace.unwrap().id;
+        let req = wl_delete(&rig, &ws_id, "req-race", Some(true));
+        assert_eq!(
+            wl_answer(&mut rig, &ws_phone(), &req).await,
+            Err(ws_refused("busy", "a session runs in it"))
+        );
+        assert!(root.join("held-clone/.git").exists());
+        assert!(rig.bridge.work.creates.contains_key(&launch), "still waits");
+    });
+}
+
+/// Review M12: at most 16 deletes are kept at once: a 17th, while all of
+/// them run (their clone held here), is `busy`.
+#[test]
+fn wl_too_many_deletes_at_once_are_busy() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
+        let phone = ws_phone();
+        let max = crate::runtime::workspaces::lifecycle::MAX_DELETES;
+        let ids: Vec<String> = (0..=max)
+            .map(|_| wl_create(&rig, wl_worktree(&url), None).0)
+            .collect();
+        let bare = rig
+            .bridge
+            .repos_dir()
+            .join(crate::runtime::workspaces::bare_name(
+                "example.com/fixture/repo",
+            ));
+        let held = crate::runtime::workspaces::git::hold(&bare);
+        for (n, id) in ids[..max].iter().enumerate() {
+            let req = wl_delete(&rig, id, &format!("req-{n}"), None);
+            assert_eq!(
+                ws_ask(&mut rig, &phone, &req),
+                Err(ws_refused("busy", WL_DELETING))
+            );
+        }
+        let last = wl_delete(&rig, &ids[max], "req-last", None);
+        assert_eq!(
+            ws_ask(&mut rig, &phone, &last),
+            Err(ws_refused("busy", "too many workspaces are being deleted"))
+        );
+        drop(held);
+        rig.until(|r| !r.bridge.removing_workspaces()).await;
+        assert!(matches!(
+            wl_answer(&mut rig, &phone, &last).await,
+            Ok(ResultBody::WorkspaceDeleted { .. })
+        ));
+    });
+}
+
+/// Review M12: an orderly stop kills a delete's Git (here its fetch, whose
+/// transport takes long): the job ends at once, `busy`, nothing removed.
+#[test]
+fn wl_an_orderly_stop_kills_a_deletes_git() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
+        let phone = ws_phone();
+        let (id, dir) = wl_create(&rig, wl_worktree(&url), None);
+        let bare = rig
+            .bridge
+            .repos_dir()
+            .join(crate::runtime::workspaces::bare_name(
+                "example.com/fixture/repo",
+            ));
+        let started = root.join("ssh-started");
+        let script = root.join("slow-ssh.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\nsleep 60\n", started.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let git = crate::runtime::workspaces::git_tests::fixture_git;
+        git(
+            &bare,
+            &["config", "core.sshCommand", script.to_str().unwrap()],
+        );
+        git(&bare, &["config", "ssh.variant", "ssh"]);
+        git(
+            &bare,
+            &["config", "remote.origin.url", "ssh://example.invalid/x.git"],
+        );
+        let req = wl_delete(&rig, &id, "req-slow", None);
+        assert_eq!(
+            ws_ask(&mut rig, &phone, &req),
+            Err(ws_refused("busy", WL_DELETING))
+        );
+        rig.until(|_| started.exists()).await;
+        assert!(rig.bridge.removing_workspaces());
+        let stopped = Instant::now();
+        rig.bridge.work_close();
+        let answer = wl_answer(&mut rig, &phone, &req).await;
+        assert!(stopped.elapsed() < Duration::from_secs(30));
+        assert!(matches!(&answer, Err(e) if e.code == "busy"), "{answer:?}");
+        assert!(dir.exists());
+        assert!(!rig.bridge.removing_workspaces());
+    });
+}
