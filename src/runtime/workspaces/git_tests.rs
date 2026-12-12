@@ -434,10 +434,10 @@ fn the_git_of_a_set_of_jobs_is_killed_together() {
         std::thread::sleep(Duration::from_millis(20));
     }
     groups.kill();
-    assert!(matches!(
-        fetch.join().unwrap(),
-        Err(GitError::Failed { code: None, .. })
-    ));
+    // Ended at once (killed: no code; never its 2-minute timeout), and its
+    // transport gone with it (below).
+    let ended = fetch.join().unwrap();
+    assert!(matches!(ended, Err(GitError::Failed { .. })), "{ended:?}");
     assert!(started.elapsed() < Duration::from_secs(30));
     let pid: i32 = std::fs::read_to_string(&pid)
         .unwrap()

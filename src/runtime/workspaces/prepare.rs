@@ -17,21 +17,24 @@
 //!    ([`Git::clone_bare`], `<state>/repos/<bare_name>`), its `origin` the
 //!    configured URL, the one ref fetched ([`Git::fetch_ref`]), a named
 //!    branch neither checked out in another worktree nor existing;
-//! 3. the directory, made with one `mkdir` in its parent ([`make_dir`])
-//!    and found again from the root as the same directory;
+//! 3. the directory, its place checked again, made with one `mkdir` in
+//!    its parent ([`make_dir`]) and found again from the root as the same
+//!    directory;
 //! 4. its record `preparing` (`WorkspaceStore::insert_created`, within
 //!    `[workspaces] max`);
 //! 5. its content: the marker naming its record (an empty directory,
 //!    [`write_marker`]) or a locked worktree ([`Git::worktree_add`]),
-//!    detached at the ref or on the new branch;
+//!    detached at the ref or on the new branch. Steps 3 and 4, and an
+//!    empty directory's marker, are one preparation's at a time in the
+//!    process (two creates never nest); Git runs outside that.
 //! 6. its record `ready` with what its content proves (a clone's names),
 //!    and its facts read for the launch (its project, the clones on its
 //!    way down: [`DirFacts`]).
 //!
 //! A step after 3 that fails removes what this preparation made (the
 //! worktree and a branch it added, the marker, the directory: only while it
-//! is still the directory made, [`remove_made`]) and leaves the record
-//! `failed`. Every reason is a fixed text that names no path or URL (it is
+//! is still the directory made and holds no work, [`remove_made`]) and
+//! leaves the record `failed`. Every reason is a fixed text that names no path or URL (it is
 //! shown to remote callers with the record); Git's own words go to
 //! `runtime.log` only.
 //!
