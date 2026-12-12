@@ -24,8 +24,9 @@
 //! 3. safe to remove ([`Safety`]): a Git workspace, after every branch of
 //!    its remote was fetched (gone ones pruned), with nothing uncommitted
 //!    (tracked changes, or untracked files Git doesn't ignore) and every
-//!    commit its checkout reaches on a remote branch, or reached from the
-//!    commit it started from (`GitWork::listed`); a plain one empty but for
+//!    commit its checkout reaches on a remote branch, or, made from a tag,
+//!    reached from the commit that tag still names (`GitWork::listed`,
+//!    [`TagStart`]); a plain one empty but for
 //!    its marker. Not safe, it goes only with `discard: true`, once what it
 //!    discards is listed (in `runtime.log`, before anything goes; never
 //!    when Git couldn't tell, nor when the listing was cut at its bound:
@@ -60,7 +61,9 @@ use super::{
     DirId, KeyRead, MARKER, Resolved, Roots, Validity, WorkspaceDb, WorkspaceRow, atem_clone_of,
     bare_name, git_entry, git_on_the_way, marker_id, one_line, project_key, repos_dir,
 };
-use crate::runtime::workspace_launch::{GitWork, Job, JobBudget, MAX_LISTED, Polled, WorkList};
+use crate::runtime::workspace_launch::{
+    GitWork, Job, JobBudget, MAX_LISTED, Polled, TagStart, WorkList,
+};
 use atem_client::session::workspace::{RefName, WorkspaceKind, WorkspaceState};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -632,8 +635,11 @@ pub fn check(
 /// Step 3: what removing `checked` would lose ([`Safety`]), a Git
 /// workspace's judged after every branch of its remote was fetched, those
 /// gone pruned (its view of "on some remote branch" current: no stale
-/// remote-tracking ref vouches for a commit), its clone held. Blocking
-/// (Git, the disk).
+/// remote-tracking ref vouches for a commit), and, for one made from a tag,
+/// that tag fetched again (what the commit it started from reaches counts
+/// as pushed only while the tag still names it: [`TagStart`]; a tag that
+/// can't be fetched, gone upstream included, leaves it out), its clone
+/// held. Blocking (Git, the disk).
 pub fn safety(git: &Git, checked: &Checked) -> Safety {
     match &checked.clone {
         Some(clone) => {
@@ -648,12 +654,25 @@ pub fn safety(git: &Git, checked: &Checked) -> Safety {
                     false
                 }
             };
+            let start = TagStart::of(&checked.row).filter(|start| {
+                match git.fetch_ref(&clone.bare, &RefName::Tag(start.tag.to_string())) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!(
+                            "atem runtime: workspace {}: its tag couldn't be fetched; judged without its start ({})",
+                            checked.row.id,
+                            one_line(&error.to_string())
+                        );
+                        false
+                    }
+                }
+            });
             let (work, list) = GitWork::listed(
                 &checked.at,
                 git.other,
                 Instant::now() + git.fetch,
                 git.groups.as_ref(),
-                checked.row.start.as_deref(),
+                start,
             );
             Safety::Git {
                 work,
@@ -1395,6 +1414,7 @@ pub fn expire(plan: &ExpiryPlan) -> ExpiryReport {
         &db,
         plan.now,
         plan.idle_days,
+        &plan.abandoned,
     );
     report
 }
@@ -1495,14 +1515,17 @@ fn expire_one(db: &WorkspaceDb, plan: &ExpiryPlan, row: &WorkspaceRow) -> Expire
 /// deleted upstream keeps its clone until the owner deletes the branch. One
 /// with no local branch is judged with no fetch (a stash is no remote's
 /// anyway). The next create of its repo clones again. Each clone held while
-/// it is looked at, so no preparation uses it meanwhile. The clones pruned.
-/// Blocking.
+/// it is looked at, so no preparation uses it meanwhile. Once `abandoned`
+/// is set (the pass gave the expiry up), nothing more is looked at or
+/// removed: checked before each clone and again before its rename. The
+/// clones pruned. Blocking.
 pub fn prune_bare(
     git: &Git,
     repos: &Path,
     db: &WorkspaceDb,
     now: u64,
     idle_days: u32,
+    abandoned: &Abandoned,
 ) -> Vec<PathBuf> {
     let mut pruned = Vec::new();
     if idle_days == 0 {
@@ -1524,6 +1547,9 @@ pub fn prune_bare(
     let names: Vec<String> = clones.iter().map(|(name, _)| name.clone()).collect();
     let _ = store.clone_rows_only(&names);
     for (name, bare) in clones {
+        if abandoned.is_set() {
+            break;
+        }
         let _held = hold(&bare);
         if !git.is_bare(&bare).unwrap_or(false) {
             continue;
@@ -1565,6 +1591,10 @@ pub fn prune_bare(
                 continue;
             }
             Err(_) => continue,
+        }
+        // Given up meanwhile (a fetch may have taken long): nothing goes.
+        if abandoned.is_set() {
+            break;
         }
         let tomb = repos.join(format!("{TOMBSTONE}{name}"));
         if let Ok(meta) = std::fs::symlink_metadata(&tomb)

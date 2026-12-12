@@ -202,10 +202,12 @@ and drops the channel. A host of this build writes it on:
 
 - a create's failure: its workspace couldn't be created ("its workspace
   couldn't be created: " and the reason), wasn't ready by the launch's
-  expiry, or got ready while its sender had no channel until then, and the
-  other ends of a launch waiting for its workspace (hosting switched off, a
-  receipt-database fault, a scope that doesn't hold its project, Codex in a
-  clone whose configuration is off);
+  expiry, got ready while its sender had no channel until then, or got
+  ready while it couldn't start before its expiry; its sender's control
+  changed while it was prepared; and the other ends of a launch waiting
+  for its workspace (hosting switched off, a receipt-database fault, a
+  scope that doesn't hold its project, Codex in a clone whose
+  configuration is off);
 - `launch_refused`: the runtime refused to start the launch (the
   live-session limit, a restart under way);
 - a delegated sender's launch failed before its spawn (§11.6's details);
@@ -300,13 +302,21 @@ profile". Both are reads: nothing is reserved or granted.
   by a sender that isn't a delegated one (§11) is handed on over its
   principal's current authority on any live channel: the one it came on,
   or another (a phone that backgrounded and reconnected, or polls on a new
-  channel), checked again as at a new launch (the profile as approved and
-  allowed to that authority, the scope over the workspace's project). With
-  none, it stays `starting` and goes once the principal connects again,
-  until its expiry; then it is `failed`, "its sender wasn't connected when
-  its workspace was ready", never `outcome_unknown`. Another principal's
-  channel never takes it. A delegated sender's launch is unchanged: it
-  needs no channel.
+  channel), checked again as at a new launch (a service not refused for
+  its control standing, the profile as approved and allowed to that
+  authority, the scope over the workspace's project). Its principal's
+  control generation must still be the one the launch was accepted under
+  (§2, `control_gen`): a fence during the preparation fails it, "its
+  sender's control changed while its workspace was prepared", whatever
+  channel it would go on, as it rejects a launch waiting for its spawn.
+  With no channel, it stays `starting` and goes once the principal
+  connects again, until its expiry; then it is `failed`, "its sender
+  wasn't connected when its workspace was ready", never `outcome_unknown`.
+  Another principal's channel never takes it. A ready workspace's launch
+  that expires waiting for anything else (its scope's comparison, its
+  class, a removal's hold) fails "it expired before it could start"; one
+  whose workspace isn't ready, "it expired before its workspace was
+  ready". A delegated sender's launch is unchanged: it needs no channel.
 
 A root itself is never a workspace (Atem's reading, for Astation): a
 launch never names one (`path` `""` is refused, above), a `{"id"}` of a
@@ -572,12 +582,16 @@ forms, not these behaviours.
   are confirmed gone (the pid and start-time check adoption uses). A
   workspace being removed takes no launch (`busy`, "the workspace is being
   deleted").
-- **Unpushed, from where it started.** A created Git workspace's record
-  keeps the commit it started from (its ref as fetched); a commit its
-  checkout reaches counts as unpushed only when it is on no remote branch
-  and not reached from that commit. A pristine checkout at a tag on no
-  branch is clean: it expires, and deletes without `discard`. A record from
-  before that commit was kept is judged without it.
+- **Unpushed, from the tag it started at.** A created Git workspace's
+  record keeps the commit it started from (its ref as fetched). For one
+  made from a tag, a commit its checkout reaches counts as unpushed only
+  when it is on no remote branch and not reached from that commit, while
+  the tag, fetched again just before a removal, still names it. A
+  pristine checkout at a tag on no branch is clean: it expires, and
+  deletes without `discard`; a tag moved or deleted upstream leaves the
+  rule without that commit. One made from a branch relies on the remote's
+  branches alone. A record from before that commit was kept is judged
+  without it.
 - **A cut listing.** More uncommitted entries than the host's output bound
   (or, for a plain workspace, more than 100,000 entries): never removed,
   `discard` or not (`busy`, "too much uncommitted work to list; delete with
@@ -616,7 +630,8 @@ forms, not these behaviours.
   older SDK refuses a launch carrying one ("Compatibility", above).
 - **A create's sender after a reconnect** (above): its launch goes on over
   the same principal's current channel, or waits for one until its
-  expiry.
+  expiry, while that principal's control generation is still the one it
+  was accepted under.
 - **The first-ask `busy`.** A `workspace_delete` is a job off the host's
   pass: its first ask is `busy`, "the workspace is being checked and
   deleted", and the client asks again with the same `request_id`.

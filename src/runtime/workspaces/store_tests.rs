@@ -2050,3 +2050,84 @@ fn a_marker_inside_a_checkout_proves_nothing() {
         "its own marker under a .git: not proven"
     );
 }
+
+/// Final re-review: a `workspaces.sqlite` made at Stage 1 (caa75156, its
+/// table without `start`) opens: the column is added (once, in an
+/// IMMEDIATE transaction), its rows read with no start commit, and new
+/// rows keep theirs.
+#[test]
+fn a_stage_1_table_gains_the_start_column() {
+    use std::os::unix::fs::PermissionsExt;
+    const STAGE_1: &str = "
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    root TEXT NOT NULL,
+    path TEXT NOT NULL,
+    dev INTEGER NOT NULL,
+    ino INTEGER NOT NULL,
+    born INTEGER,
+    kind TEXT NOT NULL CHECK (kind IN ('existing','created')),
+    project TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('preparing','ready','failed','deleted')),
+    ref_kind TEXT CHECK (ref_kind IN ('branch','tag')),
+    ref_name TEXT,
+    branch TEXT,
+    repo TEXT,
+    clone_bare TEXT,
+    clone_worktree TEXT,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    last_used INTEGER NOT NULL,
+    reason TEXT,
+    agent_config INTEGER NOT NULL CHECK (agent_config IN (0,1)),
+    CHECK ((ref_kind IS NULL) = (ref_name IS NULL)),
+    CHECK (branch IS NULL OR ref_kind IS NOT NULL),
+    CHECK ((clone_bare IS NULL) = (clone_worktree IS NULL)),
+    CHECK (clone_bare IS NULL OR repo IS NOT NULL),
+    CHECK (kind = 'created' OR (ref_kind IS NULL AND repo IS NULL
+        AND created_by IS NULL AND agent_config = 1))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS workspaces_live_dir
+    ON workspaces(dev, ino) WHERE state != 'deleted';
+CREATE UNIQUE INDEX IF NOT EXISTS workspaces_live_clone
+    ON workspaces(clone_bare, clone_worktree)
+    WHERE state != 'deleted' AND clone_bare IS NOT NULL;
+";
+    let fx = Fx::new();
+    let state = fx.dir("state");
+    {
+        let old = Connection::open(state.join("workspaces.sqlite")).unwrap();
+        old.execute_batch(STAGE_1).unwrap();
+        old.execute(
+            "INSERT INTO workspaces(id, root, path, dev, ino, kind, project, state,
+                ref_kind, ref_name, repo, created_by, created_at, last_used, agent_config)
+            VALUES('ws-aaaaaaaaaaaa', '/r', 'a', 1, 1, 'created', 'example.com/a/repo',
+                'ready', 'tag', 'v1', 'example.com/a/repo', 'member:x', 1, 1, 0)",
+            [],
+        )
+        .unwrap();
+    }
+    std::fs::set_permissions(
+        state.join("workspaces.sqlite"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let db = WorkspaceDb::open(&state).unwrap();
+    let row = db.store().by_id("ws-aaaaaaaaaaaa").unwrap().unwrap();
+    assert_eq!(row.start, None, "recorded before it was kept");
+    assert_eq!(row.git_ref, Some(RefName::Tag("v1".into())));
+    // Opened again: the column isn't added twice; a start written there
+    // reads back.
+    drop(db);
+    let db = WorkspaceDb::open(&state).unwrap();
+    let start = "a".repeat(40);
+    Connection::open(state.join("workspaces.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE workspaces SET start=?1 WHERE id='ws-aaaaaaaaaaaa'",
+            [&start],
+        )
+        .unwrap();
+    let row = db.store().by_id("ws-aaaaaaaaaaaa").unwrap().unwrap();
+    assert_eq!(row.start.as_deref(), Some(start.as_str()));
+}

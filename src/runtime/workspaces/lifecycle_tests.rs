@@ -444,7 +444,8 @@ fn a_directory_the_owner_removed_keeps_its_worktree_metadata() {
             &repos_dir(&rig.state),
             &rig.db(),
             1000 * DAY,
-            1
+            1,
+            &Abandoned::default()
         )
         .is_empty()
     );
@@ -555,10 +556,27 @@ fn the_expiry_removes_idle_safe_workspaces_and_keeps_the_rest() {
         rig.delete(&row.id, true, &[]).unwrap();
     }
     let repos = repos_dir(&rig.state);
-    assert!(prune_bare(&git, &repos, &rig.db(), now, 14).is_empty());
-    assert!(prune_bare(&git, &repos, &rig.db(), now + 13 * DAY, 14).is_empty());
+    assert!(prune_bare(&git, &repos, &rig.db(), now, 14, &Abandoned::default()).is_empty());
+    assert!(
+        prune_bare(
+            &git,
+            &repos,
+            &rig.db(),
+            now + 13 * DAY,
+            14,
+            &Abandoned::default()
+        )
+        .is_empty()
+    );
     assert_eq!(
-        prune_bare(&git, &repos, &rig.db(), now + 14 * DAY, 14),
+        prune_bare(
+            &git,
+            &repos,
+            &rig.db(),
+            now + 14 * DAY,
+            14,
+            &Abandoned::default()
+        ),
         vec![rig.bare()]
     );
     assert!(!rig.bare().exists());
@@ -569,7 +587,17 @@ fn the_expiry_removes_idle_safe_workspaces_and_keeps_the_rest() {
     assert_eq!(rig.row(&again).state, WorkspaceState::Ready);
     // `idle_days` 0: never pruned.
     rig.delete(&again, false, &[]).unwrap();
-    assert!(prune_bare(&git, &repos, &rig.db(), now + 1000 * DAY, 0).is_empty());
+    assert!(
+        prune_bare(
+            &git,
+            &repos,
+            &rig.db(),
+            now + 1000 * DAY,
+            0,
+            &Abandoned::default()
+        )
+        .is_empty()
+    );
 }
 
 /// A plain directory's content as a removal reads it: its marker apart, a
@@ -736,8 +764,8 @@ fn a_clone_holding_local_work_is_never_pruned() {
     rig.delete(&id, false, &[]).unwrap();
     let git = Git::default();
     let repos = repos_dir(&rig.state);
-    assert!(prune_bare(&git, &repos, &rig.db(), 0, 1).is_empty());
-    assert!(prune_bare(&git, &repos, &rig.db(), 30 * DAY, 1).is_empty());
+    assert!(prune_bare(&git, &repos, &rig.db(), 0, 1, &Abandoned::default()).is_empty());
+    assert!(prune_bare(&git, &repos, &rig.db(), 30 * DAY, 1, &Abandoned::default()).is_empty());
     assert!(rig.bare().exists(), "branch feature/y holds a commit");
     assert_eq!(
         git.local_work(&rig.bare()).unwrap(),
@@ -750,14 +778,14 @@ fn a_clone_holding_local_work_is_never_pruned() {
     std::fs::write(at.dir().join("a"), "stashed\n").unwrap();
     fixture_git(at.dir(), &["stash", "-q"]);
     rig.delete(&id, false, &[]).unwrap();
-    assert!(prune_bare(&git, &repos, &rig.db(), 60 * DAY, 1).is_empty());
+    assert!(prune_bare(&git, &repos, &rig.db(), 60 * DAY, 1, &Abandoned::default()).is_empty());
     assert_eq!(
         git.local_work(&rig.bare()).unwrap(),
         vec!["a stash".to_string()]
     );
     fixture_git(&rig.bare(), &["update-ref", "-d", "refs/stash"]);
     assert_eq!(
-        prune_bare(&git, &repos, &rig.db(), 90 * DAY, 1),
+        prune_bare(&git, &repos, &rig.db(), 90 * DAY, 1, &Abandoned::default()),
         vec![rig.bare()]
     );
 }
@@ -902,7 +930,7 @@ fn a_clones_empty_since_follows_its_worktrees() {
     let git = Git::default();
     let repos = repos_dir(&rig.state);
     let name = bare_name(REPO);
-    assert!(prune_bare(&git, &repos, &rig.db(), 10 * DAY, 14).is_empty());
+    assert!(prune_bare(&git, &repos, &rig.db(), 10 * DAY, 14, &Abandoned::default()).is_empty());
     assert_eq!(
         rig.db().store().clone_empty_since(&name, 99 * DAY).unwrap(),
         10 * DAY
@@ -915,7 +943,7 @@ fn a_clones_empty_since_follows_its_worktrees() {
     );
     rig.delete(&again, false, &[]).unwrap();
     rig.db().store().clone_empty_since("gone.git", 1).unwrap();
-    assert!(prune_bare(&git, &repos, &rig.db(), 21 * DAY, 14).is_empty());
+    assert!(prune_bare(&git, &repos, &rig.db(), 21 * DAY, 14, &Abandoned::default()).is_empty());
     assert_eq!(
         rig.db().store().clone_empty_since("gone.git", 5).unwrap(),
         5,
@@ -1059,18 +1087,18 @@ fn a_branch_deleted_upstream_unmerged_keeps_its_clone() {
         "stale view"
     );
     let repos = repos_dir(&rig.state);
-    assert!(prune_bare(&git, &repos, &rig.db(), 0, 1).is_empty());
+    assert!(prune_bare(&git, &repos, &rig.db(), 0, 1, &Abandoned::default()).is_empty());
     // Its remote can't be fetched: kept.
     let url = fixture_git(&rig.bare(), &["config", "remote.origin.url"]);
     let gone = format!("file://{}", rig.fx.base.join("gone.git").display());
     fixture_git(&rig.bare(), &["config", "remote.origin.url", &gone]);
-    assert!(prune_bare(&git, &repos, &rig.db(), 30 * DAY, 1).is_empty());
+    assert!(prune_bare(&git, &repos, &rig.db(), 30 * DAY, 1, &Abandoned::default()).is_empty());
     assert!(rig.bare().exists(), "not fetched: kept");
     fixture_git(&rig.bare(), &["config", "remote.origin.url", url.trim()]);
     // Deleted upstream, unmerged: kept, its branch named.
     let upstream = rig.fx.base.join("src/fixture.git");
     fixture_git(&upstream, &["branch", "-q", "-D", "feature/z"]);
-    assert!(prune_bare(&git, &repos, &rig.db(), 31 * DAY, 1).is_empty());
+    assert!(prune_bare(&git, &repos, &rig.db(), 31 * DAY, 1, &Abandoned::default()).is_empty());
     assert!(rig.bare().exists(), "its only copy: kept");
     assert_eq!(
         git.local_work(&rig.bare()).unwrap(),
@@ -1079,16 +1107,17 @@ fn a_branch_deleted_upstream_unmerged_keeps_its_clone() {
     // The owner deletes the branch: pruned.
     fixture_git(&rig.bare(), &["branch", "-q", "-D", "feature/z"]);
     assert_eq!(
-        prune_bare(&git, &repos, &rig.db(), 32 * DAY, 1),
+        prune_bare(&git, &repos, &rig.db(), 32 * DAY, 1, &Abandoned::default()),
         vec![rig.bare()]
     );
 }
 
 /// Final review M9: a workspace created at a tag on no branch, never
 /// moved, holds nothing unpushed (what its start commit reaches counts as
-/// pushed): its delete needs no discard and discards nothing, and it
-/// expires. A record from before the start commit was kept keeps the rule
-/// without it (its tag's commit unpushed).
+/// pushed while the tag, fetched again, still names it): its delete needs
+/// no discard and discards nothing, and it expires. A record from before
+/// the start commit was kept keeps the rule without it, and so does one
+/// whose tag moved or was deleted upstream (its tag's commit unpushed).
 #[test]
 fn a_checkout_at_a_tag_on_no_branch_is_clean() {
     let rig = Rig::new();
@@ -1152,6 +1181,41 @@ fn a_checkout_at_a_tag_on_no_branch_is_clean() {
     let db = rusqlite::Connection::open(rig.state.join("workspaces.sqlite")).unwrap();
     db.execute("UPDATE workspaces SET start=NULL WHERE id=?1", [&id])
         .unwrap();
+    assert_eq!(rig.delete(&id, false, &[]), busy("1 unpushed commit"));
+    // The tag moved upstream (the delete fetches it again): its start no
+    // longer counts as pushed.
+    let (moved, _) = at_tag(&rig);
+    let main = fixture_git(&upstream, &["rev-parse", "refs/heads/main"]);
+    fixture_git(&upstream, &["update-ref", "refs/tags/lonely", main.trim()]);
+    assert_eq!(rig.delete(&moved, false, &[]), busy("1 unpushed commit"));
+    // Deleted upstream: the same.
+    fixture_git(&upstream, &["update-ref", "-d", "refs/tags/lonely"]);
+    assert_eq!(rig.delete(&moved, false, &[]), busy("1 unpushed commit"));
+}
+
+/// Final re-review, M9 narrowed: a workspace created from a branch relies
+/// on the remote's branches alone, never on the commit it started from: a
+/// branch force-pushed upstream past that commit leaves it unpushed there.
+#[test]
+fn a_checkout_from_a_branch_relies_on_the_remote_alone() {
+    let rig = Rig::new();
+    let (id, _) = rig.create(CreateKind::Git {
+        repo: RepoConfig {
+            repo: REPO.into(),
+            url: rig.url.clone(),
+            refs: vec!["*".into()],
+            agent_config: false,
+        },
+        r: RefName::Branch("release/1".into()),
+        branch: None,
+    });
+    assert!(rig.row(&id).start.is_some(), "its start is recorded");
+    let upstream = rig.fx.base.join("src/fixture.git");
+    let main = fixture_git(&upstream, &["rev-parse", "refs/heads/main"]);
+    fixture_git(
+        &upstream,
+        &["update-ref", "refs/heads/release/1", main.trim()],
+    );
     assert_eq!(rig.delete(&id, false, &[]), busy("1 unpushed commit"));
 }
 

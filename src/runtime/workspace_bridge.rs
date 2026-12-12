@@ -72,6 +72,14 @@ const CREATE_FAULT: &str = "the host's records failed before its workspace was r
 /// A launch whose workspace got ready while its sender (not a delegated
 /// one) had no channel, and none came back before its expiry.
 const SENDER_AWAY: &str = "its sender wasn't connected when its workspace was ready";
+/// A launch whose sender (not a delegated one) was fenced (§H: its control
+/// generation raised) while its workspace was prepared.
+const CONTROL_CHANGED: &str = "its sender's control changed while its workspace was prepared";
+/// A launch past its expiry, its workspace not ready.
+const EXPIRED_UNREADY: &str = "it expired before its workspace was ready";
+/// A launch past its expiry, its workspace ready, while it waited for its
+/// scope's comparison, its class or a removal's hold.
+const EXPIRED_WAITING: &str = "it expired before it could start";
 /// `[workspaces] max` created workspaces exist (or are being prepared).
 const CREATED_FULL: &str = crate::runtime::workspaces::prepare::FULL;
 /// A workspace whose directory's project is being read off the pass
@@ -886,6 +894,9 @@ impl HostBridge {
             created: true,
             handed: false,
         };
+        // Its principal's control state is kept while it waits: the
+        // generation it was accepted under is compared at its hand-off.
+        self.host.keep_principal(&order.principal);
         store
             .reserve_launch(&order.record(Some(workspace)))
             .map_err(|_| "busy")?;
@@ -1118,17 +1129,21 @@ impl HostBridge {
     /// authority on a live channel ([`HostBridge::create_sender`]: the one
     /// it came on, or another, as after a reconnect), checked as at a new
     /// launch, and with none it waits for one (Atem's reading, for
-    /// Astation). Past its expiry, still waiting, it fails
-    /// ([`SENDER_AWAY`] when it waited for its sender); its workspace stays,
-    /// as any created one.
+    /// Astation); its principal's control generation must still be the one
+    /// it was accepted under ([`CONTROL_CHANGED`] else: a §H fence during
+    /// the preparation rejects it, whatever channel it would go on). Past
+    /// its expiry, still waiting, it fails ([`EXPIRED_UNREADY`], or with its
+    /// workspace ready [`SENDER_AWAY`] when it waited for its sender, else
+    /// [`EXPIRED_WAITING`]); its workspace stays, as any created one.
     fn hand_create(&mut self, request: &str, now: u64) {
         let Some(create) = self.work.creates.get(request) else {
             return;
         };
         if now >= create.order.expires_at {
-            let why = match create.ready.is_some() && create.away {
-                true => SENDER_AWAY,
-                false => "it expired before its workspace was ready",
+            let why = match (create.ready.is_some(), create.away) {
+                (false, _) => EXPIRED_UNREADY,
+                (true, true) => SENDER_AWAY,
+                (true, false) => EXPIRED_WAITING,
             };
             return self.fail_create(request, why);
         }
@@ -1160,7 +1175,16 @@ impl HostBridge {
         else {
             return;
         };
-        // Its sender: as accepted for a delegated one, else bound now.
+        // Its sender: as accepted for a delegated one, else bound now, once
+        // its principal's control generation is still the one it was
+        // accepted under (§H: a fence meanwhile rejects it, as it does a
+        // launch waiting for its spawn).
+        if delegated.is_none() {
+            let order = &self.work.creates[request].order;
+            if self.host.control_gen(&order.principal) != order.control_gen {
+                return self.fail_create(request, CONTROL_CHANGED);
+            }
+        }
         let bound = match delegated {
             Some(_) => None,
             None => match self.create_sender(request) {
@@ -1219,9 +1243,10 @@ impl HostBridge {
     /// channel it came on, else on another live channel of that principal (a
     /// phone that backgrounded and reconnected, or polls on a new one), each
     /// checked as at a new launch (its profile still configured as it was
-    /// accepted, and allowed to that authority); its attachment and that
-    /// authority. None while its principal has no such channel; another
-    /// principal's channel never takes it.
+    /// accepted, and allowed to that authority, a service not refused for
+    /// its control standing); its attachment and that authority. None while
+    /// its principal has no such channel; another principal's channel never
+    /// takes it.
     fn create_sender(&mut self, request: &str) -> Option<(String, Sender)> {
         let create = self.work.creates.get(request)?;
         let (principal, profile, came_on) = (
@@ -1237,6 +1262,7 @@ impl HostBridge {
                 continue;
             };
             if a.name() == principal
+                && self.service_refused(&a).is_ok()
                 && self.work.config.profile(&profile.id) == Some(&profile)
                 && self.profile_allowed(&profile, &a, true)
             {
@@ -1244,6 +1270,16 @@ impl HostBridge {
             }
         }
         None
+    }
+
+    /// The principals of the launches waiting for the workspace they create
+    /// (their control states kept meanwhile: `SessionHost::keep_principals`).
+    pub(super) fn create_principals(&self) -> Vec<String> {
+        self.work
+            .creates
+            .values()
+            .map(|c| c.order.principal.clone())
+            .collect()
     }
 
     /// Whether a workspace's preparation job runs: a restart waits for it,

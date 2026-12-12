@@ -3026,3 +3026,134 @@ fn ws_a_create_whose_sender_never_came_back_fails_at_its_expiry() {
         assert!(root.join("late").exists(), "its workspace stays");
     });
 }
+
+/// Final re-review N1: a `{create}` whose sender is fenced (§H: its control
+/// generation raised) while its workspace is prepared, then reconnects on a
+/// new channel, never starts: `failed`, its detail saying why, as a launch
+/// waiting for its spawn is rejected.
+#[test]
+fn ws_a_create_whose_sender_was_fenced_meanwhile_fails() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let phone = ws_phone();
+        ws_channel(&mut rig, "att-ws", &phone);
+        let named = CreateSpec {
+            name: Some("fenced".into()),
+            ..CreateSpec::default()
+        };
+        let (id, answer) = ws_create(&mut rig, Some(&phone), named);
+        assert!(answer.is_ok(), "{answer:?}");
+        // Fenced during the preparation (its channel closed with it), then
+        // back on a new channel.
+        ws_close(&mut rig, "att-ws");
+        let accepted = rig.bridge.host.control_gen("member:dev-phone");
+        let effects = rig.bridge.host.fence_principal("member:dev-phone", 0);
+        rig.bridge.exec(
+            effects,
+            &mut Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            },
+        );
+        assert!(rig.bridge.host.control_gen("member:dev-phone") > accepted);
+        ws_channel(&mut rig, "att-phone-2", &phone);
+        ws_created(&mut rig, &id).await;
+        let status = ws_record(&rig, &id).unwrap().status;
+        assert_eq!(status.state, LaunchState::Failed);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("its sender's control changed while its workspace was prepared")
+        );
+        assert!(rig.bridge.take_remote_launches().is_empty());
+        assert!(!rig.bridge.work.pending.contains_key(&id));
+    });
+}
+
+/// Final re-review: a `{create}` rebound to a new channel of its sender is
+/// compared with that channel's scope: one narrowed meanwhile so it no
+/// longer holds the workspace's project fails the launch, the scope's
+/// refusal its detail.
+#[test]
+fn ws_a_rebound_sender_out_of_scope_fails_its_create() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &["service:svc-proj"], "");
+        let service = ws_scoped_service(&mut rig, &["launch", "view"]);
+        ws_channel(&mut rig, "att-ws", &service);
+        let named = CreateSpec {
+            name: Some("proj-a".into()),
+            ..CreateSpec::default()
+        };
+        let key = crate::runtime::project_scope::task_project_key("local:proj-a");
+        let _ = ws_create(&mut rig, Some(&service), named.clone());
+        rig.until(|r| r.bridge.projects.matches(&key, WS_PROJECT).is_some())
+            .await;
+        let (id, answer) = ws_create(&mut rig, Some(&service), named);
+        assert!(answer.is_ok(), "{answer:?}");
+        // Back on a new channel, its scope narrowed to another project.
+        let mut log = TestLog::genesis("acct", &secret("workspaces astation"));
+        log.add_host("host", 1, &secret("workspaces host"));
+        log.add_service_projects(
+            "svc-proj",
+            &["host"],
+            Some(&[WS_OTHER]),
+            None,
+            &["launch", "view"],
+            now().wall_ms + 3_600_000,
+        );
+        let narrowed = Authority::resolve(
+            &log.log,
+            &Principal::Service {
+                device_id: "svc-proj".into(),
+            },
+            None,
+            "host",
+            1,
+            &now(),
+            &|_| false,
+        )
+        .unwrap();
+        ws_close(&mut rig, "att-ws");
+        ws_channel(&mut rig, "att-svc-2", &narrowed);
+        ws_created(&mut rig, &id).await;
+        let status = ws_record(&rig, &id).unwrap().status;
+        assert_eq!(status.state, LaunchState::Failed);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("the workspace's project isn't in the caller's scope")
+        );
+        assert!(rig.bridge.take_remote_launches().is_empty());
+    });
+}
+
+/// Final re-review: a `{create}` whose workspace is ready but which can't
+/// start before its expiry (here its workspace held by a removal) fails
+/// with that said, not "before its workspace was ready".
+#[test]
+fn ws_a_ready_create_that_expires_waiting_says_so() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let spec = WorkspaceSpec::Create {
+            create: CreateSpec {
+                name: Some("held".into()),
+                ..CreateSpec::default()
+            },
+        };
+        let (late, answer) = ws_launch_until(&mut rig, None, "p", spec, host_now().wall_ms + 3_000);
+        assert!(answer.is_ok(), "{answer:?}");
+        let ws_id = ws_record(&rig, &late).unwrap().workspace.unwrap().id;
+        let holds = rig.bridge.workspace_holds();
+        holds.hold_for_test(&ws_id, &root.join("held"));
+        ws_created(&mut rig, &late).await;
+        let status = ws_record(&rig, &late).unwrap().status;
+        assert_eq!(status.state, LaunchState::Failed);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("it expired before it could start")
+        );
+        assert!(root.join("held").exists(), "its workspace stays");
+        holds.release_for_test(&ws_id);
+    });
+}

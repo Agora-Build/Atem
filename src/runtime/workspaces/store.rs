@@ -86,8 +86,9 @@ pub struct WorkspaceRow {
     /// of repos with `agent_config = false`.
     pub agent_config: bool,
     /// The commit a created Git workspace's worktree started from (its ref
-    /// as fetched then): what it reaches counts as pushed (`GitWork`). None
-    /// for one with no repo, or recorded before it was kept.
+    /// as fetched then). For one made from a tag, what it reaches counts as
+    /// pushed while that tag still names it (`TagStart`). None for one with
+    /// no repo, or recorded before it was kept.
     pub start: Option<String>,
 }
 
@@ -210,9 +211,10 @@ CREATE TABLE IF NOT EXISTS bare_clones (
 ";
 
 /// The workspaces table in `db`, made if missing (one made before `start`
-/// was kept gains that column).
+/// was kept gains that column), in one IMMEDIATE transaction: two
+/// connections opening the file at once never both add it.
 pub fn prepare(db: &Connection) -> rusqlite::Result<()> {
-    let tx = db.unchecked_transaction()?;
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     tx.execute_batch(TABLES)?;
     let has_start: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspaces') WHERE name='start')",

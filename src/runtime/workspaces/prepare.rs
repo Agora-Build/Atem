@@ -67,7 +67,7 @@ use super::{
     write_marker,
 };
 use crate::runtime::host_work::{Config, RepoConfig, ref_allowed};
-use crate::runtime::workspace_launch::{DirFacts, Job, JobBudget, Polled};
+use crate::runtime::workspace_launch::{DirFacts, Job, JobBudget, Polled, TagStart};
 use atem_client::session::workspace::{RefName, RootPath, WorkspaceKind, WorkspaceState};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -381,6 +381,7 @@ fn prepare(plan: &CreatePlan) -> Result<(Resolved, DirFacts), Failure> {
         repo: repo.as_deref(),
         branch: branch.as_deref(),
         start: start.as_deref(),
+        tag_start: None,
     };
     let now = crate::session_protocol::membership::host_now().wall_ms;
     let row = WorkspaceRow {
@@ -581,13 +582,15 @@ fn make(plan: &CreatePlan, spot: &NewSpot) -> Result<Resolved, Failure> {
 
 /// What a preparation made: its directory as checked, its record's id,
 /// and for a Git workspace its repo, the new branch it asked for and the
-/// commit its worktree starts from.
+/// commit its worktree starts from (and, made from a tag, that tag with it:
+/// what a clean check counts as pushed, [`TagStart`]).
 struct Made<'a> {
     at: &'a Resolved,
     id: &'a str,
     repo: Option<&'a str>,
     branch: Option<&'a str>,
     start: Option<&'a str>,
+    tag_start: Option<TagStart<'a>>,
 }
 
 /// What a preparation made removed, while its directory is still the one
@@ -619,7 +622,7 @@ fn remove_made(git: &Git, repos: &Path, made: &Made, clean: bool) -> bool {
                     git.other,
                     std::time::Instant::now() + git.fetch,
                     None,
-                    made.start,
+                    made.tag_start,
                 )
             });
             if work.is_some_and(|w| w.dirty || w.unpushed || w.unknown) {
@@ -744,6 +747,7 @@ pub fn settle(state: &Path, roots: &Roots, git: &Git, holds: &Holds) {
                     repo: row.repo.as_deref(),
                     branch: row.branch.as_deref(),
                     start: start.as_deref(),
+                    tag_start: TagStart::of(&row),
                 };
                 remove_made(git, &repos, &made, true)
             }

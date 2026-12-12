@@ -635,7 +635,7 @@ fn read_work(rows: &[Listed], slots: &Slots) -> Vec<GitWork> {
             LIST_GIT_PER_CALL,
             deadline,
             Some(slots),
-            l.row.start.as_deref(),
+            crate::runtime::workspace_launch::TagStart::of(&l.row),
         )
     })
 }

@@ -904,7 +904,8 @@ pub(super) fn hanging_checkout(dir: &Path) {
 }
 
 /// A worktree at `wt` of a bare clone `<repos>/<slug>.git`, as Atem makes
-/// one.
+/// one, the clone named as given (a test's own name, not `bare_name`'s
+/// `<slug>-<8 hex>.git`).
 pub(super) fn atem_clone(fx: &Fx, repos: &Path, slug: &str, wt: &Path) {
     let src = fx.base.join(format!("src-{slug}"));
     if !src.exists() {

@@ -317,11 +317,14 @@ remote is current:
 - it has no uncommitted work: no tracked changes, and no untracked files that
   aren't ignored (so `target/` or `node_modules/` don't count);
 - every commit reachable from its checkout is on some remote branch (on a
-  branch or detached alike), or reachable from the commit the workspace
-  started from (its ref as fetched when it was created: that came from the
-  remote). So a checkout at a tag on no branch, never moved, holds nothing
-  unpushed. A record from before Atem kept that commit is judged without
-  it.
+  branch or detached alike). For a workspace made from a tag, a commit
+  reachable from the commit it started from counts as pushed too, while
+  that tag, fetched again just before, still names that commit (it came
+  from the remote, and a tag on no branch is on no remote branch). So a
+  checkout at a tag on no branch, never moved, holds nothing unpushed; a
+  tag moved or deleted upstream leaves the rule without it. A workspace
+  made from a branch relies on the remote's branches alone. A record from
+  before Atem kept that commit is judged without it.
 
 Work Git couldn't tell is unknown, never clean, and counts as not safe, as
 does a remote that couldn't be fetched. A plain (non-Git) workspace is safe
@@ -579,12 +582,20 @@ can take minutes, and a phone may background or poll on a new channel
 meanwhile. A launch by a sender that isn't a delegated one (design I.4.3)
 is handed on over its principal's current authority on any live channel:
 the one it came on, or another after a reconnect, checked again as at a
-new launch (the profile as approved and allowed to that authority, the
-scope over the workspace's project). With none, the launch stays
-`starting` and goes once the principal connects again, until its expiry;
-then it is `failed`, "its sender wasn't connected when its workspace was
-ready", never `outcome_unknown`. Another principal's channel never takes
-it. A delegated sender's launch is unchanged: it needs no channel.
+new launch (a service not refused for its control standing, the profile
+as approved and allowed to that authority, the scope over the workspace's
+project). Its principal's control generation must still be the one the
+launch was accepted under: a §H fence during the preparation (`control`
+removed and given back, a service held and released, or unchecked then
+checked) fails it, "its sender's control changed while its workspace was
+prepared", whatever channel it would go on, as it rejects a launch waiting
+for its spawn. With no channel, the launch stays `starting` and goes once
+the principal connects again, until its expiry; then it is `failed`, "its
+sender wasn't connected when its workspace was ready", never
+`outcome_unknown`. Another principal's channel never takes it. A ready
+workspace's launch that expires waiting for anything else (its scope's
+comparison, its class, a removal's hold) fails "it expired before it could
+start". A delegated sender's launch is unchanged: it needs no channel.
 
 `host_profiles` and `work_enqueue` are unchanged. `host_routes` gains each
 session's `workspace_id` as an opt-in: a request with `include_workspace:
@@ -688,7 +699,8 @@ A route stays what the owner writes: consent (`principals`) and addressing
   `atem-client-sdk-caa75156e9ad` and earlier) refuses a `failed` launch
   that carries one and drops the channel. A host of this build writes it
   on a create's failure (its workspace couldn't be created, wasn't ready
-  by the launch's expiry, or its sender wasn't connected then), on a launch
+  by the launch's expiry, its sender wasn't connected then, its sender's
+  control changed meanwhile, or it couldn't start before its expiry), on a launch
   the runtime refused to start (`launch_refused`: the live-session limit, a
   restart), on a delegated launch failed before its spawn, and at a
   start's recovery of a create's launch that was never handed on (its

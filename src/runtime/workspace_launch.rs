@@ -105,18 +105,19 @@ impl GitWork {
     /// whatever Git can't tell (a failure, a timeout, the deadline, no
     /// slot: a worktree whose gitdir is gone, a repository another user
     /// owns or a damaged one) is [`GitWork::UNKNOWN`], never clean; a
-    /// repository with no commit has none unpushed. With `start`, the
-    /// commit a created workspace started from (`WorkspaceRow::start`),
-    /// what it reaches counts as pushed too (its ref was the remote's when
-    /// it was fetched: a checkout at a tag on no branch, never moved, holds
-    /// nothing unpushed); one Git no longer has is left out (the rule
-    /// without it). Blocking.
+    /// repository with no commit has none unpushed. With `start`, a created
+    /// workspace made from a tag ([`TagStart`]), what the commit it started
+    /// from reaches counts as pushed too, while that tag (as the repository
+    /// has it now: a removal fetches it first) still names that commit (a
+    /// checkout at a tag on no branch, never moved, holds nothing unpushed);
+    /// a tag moved or gone leaves the rule without it. One made from a
+    /// branch has none: `--remotes` alone. Blocking.
     pub fn read(
         at: &Resolved,
         per_call: Duration,
         deadline: Instant,
         slots: Option<&Slots>,
-        start: Option<&str>,
+        start: Option<TagStart<'_>>,
     ) -> GitWork {
         Self::read_into(at, per_call, deadline, slots, start, None)
     }
@@ -133,7 +134,7 @@ impl GitWork {
         per_call: Duration,
         deadline: Instant,
         groups: Option<&Groups>,
-        start: Option<&str>,
+        start: Option<TagStart<'_>>,
     ) -> (GitWork, WorkList) {
         let mut list = WorkList::default();
         let work = Self::read_into(
@@ -177,7 +178,7 @@ impl GitWork {
         per_call: Duration,
         deadline: Instant,
         slots: Option<&Slots>,
-        start: Option<&str>,
+        start: Option<TagStart<'_>>,
         listing: Option<(&mut WorkList, Option<&Groups>)>,
     ) -> GitWork {
         use super::workspaces::git::{GitError, MAX_OUTPUT};
@@ -232,18 +233,18 @@ impl GitWork {
             Err(_) => return GitWork::UNKNOWN,
             Ok(head) => {
                 // What HEAD reaches that no remote branch does, nor the
-                // commit it started from (while Git still has it).
-                let start = match start.filter(|c| super::workspaces::git::is_commit_id(c)) {
+                // commit a tag it started from still names.
+                let start = match start.filter(TagStart::well_formed) {
                     None => None,
                     Some(start) => {
-                        let rev = format!("{start}^{{commit}}");
+                        let rev = format!("refs/tags/{}^{{commit}}", start.tag);
                         match run(
                             at.dir(),
                             &["rev-parse", "--verify", "--quiet", &rev],
                             left(),
                         ) {
-                            Ok(_) => Some(start),
-                            Err(GitError::Failed { .. }) => None,
+                            Ok(named) if named.trim() == start.commit => Some(start.commit),
+                            Ok(_) | Err(GitError::Failed { .. }) => None,
                             Err(_) => return GitWork::UNKNOWN,
                         }
                     }
@@ -306,6 +307,37 @@ impl GitWork {
             unpushed,
             unknown: false,
         }
+    }
+}
+
+/// A created Git workspace made from a tag: the tag's name and the commit
+/// it named when the workspace was made (`WorkspaceRow::start`). While the
+/// tag still names that commit, what it reaches counts as pushed
+/// ([`GitWork::read`]): it came from the remote, and a tag on no branch is
+/// on no remote branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TagStart<'a> {
+    pub tag: &'a str,
+    pub commit: &'a str,
+}
+
+impl<'a> TagStart<'a> {
+    /// `row`'s: one created from a tag whose record keeps the commit it
+    /// started from (none for a branch's, or a record from before it was
+    /// kept).
+    pub fn of(row: &'a super::workspaces::WorkspaceRow) -> Option<Self> {
+        match (&row.git_ref, &row.start) {
+            (Some(atem_client::session::workspace::RefName::Tag(tag)), Some(commit)) => {
+                Some(Self { tag, commit })
+            }
+            _ => None,
+        }
+    }
+
+    /// A tag name Git may see and a full commit id.
+    fn well_formed(&self) -> bool {
+        super::workspaces::git::checked_ref(self.tag).is_ok()
+            && super::workspaces::git::is_commit_id(self.commit)
     }
 }
 

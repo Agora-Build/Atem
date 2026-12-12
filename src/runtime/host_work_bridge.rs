@@ -162,6 +162,9 @@ pub(super) struct LaunchOrder {
     attachment: String,
     principal: String,
     sender: Sender,
+    /// Its principal's control generation when it was accepted (§H): a
+    /// fence after that rejects it, whenever it is handed on.
+    control_gen: u64,
     profile: Profile,
     expires_at: u64,
     digest: String,
@@ -732,7 +735,7 @@ impl HostBridge {
             order.request_id.clone(),
             PendingLaunch {
                 attachment: order.attachment,
-                control_gen: self.host.control_gen(&order.principal),
+                control_gen: order.control_gen,
                 principal: order.principal,
                 profile: order.profile,
                 workspace: ws,
@@ -2405,6 +2408,7 @@ impl HostBridge {
                 let order = LaunchOrder {
                     request_id: request_id.clone(),
                     attachment: attachment.to_string(),
+                    control_gen: self.host.control_gen(&principal),
                     principal: principal.clone(),
                     sender: a.clone(),
                     profile: p.clone(),
@@ -3217,6 +3221,10 @@ impl HostBridge {
         self.work
             .named
             .extend(tasks.iter().map(|r| r.principal.clone()));
+        // And while a launch waits for the workspace it creates (its
+        // generation is compared at its hand-off).
+        let creating = self.create_principals();
+        self.work.named.extend(creating);
         // Their control states stay known while a task names them.
         self.host.keep_principals(self.work.named.clone());
         // A task of unknown outcome holds its session's queue.
