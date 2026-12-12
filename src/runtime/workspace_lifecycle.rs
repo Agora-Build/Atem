@@ -13,7 +13,9 @@
 //!   content and identity in the job); a session in it or under it (the
 //!   sessions and launches under way when it was asked), even with
 //!   `discard: true`; work it holds, without `discard: true` (`busy` with
-//!   its counts). The first ask starts the job and is `busy`, "the
+//!   its counts). No delete runs before the last run's workspaces are
+//!   settled (`busy`: the start's sweep never meets this run's tombstone).
+//!   The first ask starts the job and is `busy`, "the
 //!   workspace is being checked and deleted"; a retry gets its answer, kept
 //!   10 seconds after it was first given. Idempotent by `request_id`: a
 //!   delete that removed its workspace is recorded with it, and the same
@@ -61,6 +63,9 @@ pub(in crate::runtime) const BEING_DELETED: &str = lifecycle::BEING_DELETED;
 const TOO_MANY_DELETES: &str = "too many workspaces are being deleted";
 /// No job can start now (too many given up still run).
 const TOO_MANY_JOBS: &str = "too many workspace jobs";
+/// The last run's workspaces aren't settled yet (`prepare::settle`, its
+/// sweep of tombstones included): asked again shortly, it answers.
+pub(in crate::runtime) const SETTLING: &str = "the last run's workspaces are being settled";
 /// How often the `Workspaces:` counts are read again from the records (and
 /// whenever a delete or the expiry changed them).
 pub(in crate::runtime) const STATUS_EVERY: Duration = Duration::from_secs(10);
@@ -153,6 +158,11 @@ impl HostBridge {
         if self.work.lifecycle.held(&row.id) {
             return Err(busy(BEING_DELETED));
         }
+        // Not before the last run's are settled: its sweep never meets a
+        // tombstone of this run's.
+        if !self.work.preparing.settled() {
+            return Err(busy(SETTLING));
+        }
         let dir = roots
             .dir_of(&row.root, &row.path)
             .ok_or(forbidden(NOT_CREATED))?;
@@ -177,6 +187,7 @@ impl HostBridge {
             project,
             sessions: Vec::new(),
             now: host_now().wall_ms,
+            abandoned: Default::default(),
         };
         match self.work.lifecycle.start_delete(plan, dir) {
             Ok(()) => Err(busy(DELETING)),
@@ -317,6 +328,7 @@ impl HostBridge {
             holds: Holds::default(),
             now,
             idle_days,
+            abandoned: Default::default(),
         };
         self.work.lifecycle.start_expiry(plan);
     }

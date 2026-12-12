@@ -136,9 +136,10 @@ impl GitWork {
         (work, list)
     }
 
-    /// Whether `at`'s work is still what `list` read (a removal that
-    /// discards it checks just before): the same `git status` and the
-    /// same `HEAD`. Blocking.
+    /// Whether `at`'s work is still what `list` read (a removal checks just
+    /// before): the same `git status` and the same `HEAD`; never when the
+    /// listing was cut (its status beyond Git's output bound can't be
+    /// compared). Blocking.
     pub fn still(
         at: &Resolved,
         list: &WorkList,
@@ -146,6 +147,9 @@ impl GitWork {
         groups: Option<&Groups>,
     ) -> bool {
         use super::workspaces::git::run_in;
+        if list.files_cut {
+            return false;
+        }
         let head = ["rev-parse", "--verify", "--quiet", "HEAD"];
         run_in(at.dir(), &STATUS, per_call, groups).is_ok_and(|status| status == list.status)
             && run_in(at.dir(), &head, per_call, groups)

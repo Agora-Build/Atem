@@ -109,6 +109,7 @@ impl Rig {
             project: None,
             sessions: sessions.to_vec(),
             now: 1,
+            abandoned: Default::default(),
         })
     }
 
@@ -362,6 +363,7 @@ fn what_atem_did_not_create_is_forbidden() {
         project: None,
         sessions: Vec::new(),
         now: 1,
+        abandoned: Default::default(),
     });
     assert_eq!(refused, Err(Refusal::Forbidden(NOT_CREATED)));
     assert!(at.dir().exists());
@@ -518,6 +520,7 @@ fn the_expiry_removes_idle_safe_workspaces_and_keeps_the_rest() {
         holds: Holds::default(),
         now,
         idle_days: 14,
+        abandoned: Default::default(),
     };
     let report = expire(&plan);
     assert_eq!(
@@ -638,6 +641,29 @@ fn a_change_after_the_listing_removes_nothing() {
     // A new listing judges it again: the discard then goes.
     rig.delete(&git, true, &[]).unwrap();
     assert!(!at.dir().exists());
+
+    // Without discard too: a commit made after the safety check stops it.
+    let (clean, at) = rig.worktree(None);
+    let checked = check(
+        &rig.db(),
+        &rig.roots,
+        &Git::default(),
+        &rig.row(&clean),
+        None,
+        &[],
+    )
+    .unwrap();
+    let read = safety(&Git::default(), &checked);
+    assert_eq!(read.reason(), None);
+    std::fs::write(at.dir().join("c"), "c\n").unwrap();
+    fixture_git(at.dir(), &["add", "c"]);
+    fixture_git(at.dir(), &["commit", "-q", "-m", "late"]);
+    assert_eq!(
+        remove(&Git::default(), &rig.roots, &checked, &read, false),
+        Err(Refusal::Busy(CONTENT_CHANGED.into()))
+    );
+    drop(checked);
+    assert!(at.dir().join("c").exists());
 }
 
 /// Review I-1: a launch into a workspace held for removal, by its id, its
@@ -741,12 +767,26 @@ fn a_failed_fetch_holds_a_delete_without_discard() {
     fixture_git(&rig.bare(), &["config", "remote.origin.url", &gone]);
     assert_eq!(rig.delete(&id, false, &[]), busy(NOT_FETCHED));
     assert!(at.dir().exists());
+    let checked = check(
+        &rig.db(),
+        &rig.roots,
+        &Git::default(),
+        &rig.row(&id),
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        discard_lines(&safety(&Git::default(), &checked)),
+        ["its ref couldn't be fetched; judged on the last fetched view"]
+    );
+    drop(checked);
     rig.delete(&id, true, &[]).unwrap();
     assert!(!at.dir().exists());
     assert_eq!(
         rig.row(&id).reason.as_deref(),
-        Some(DELETED),
-        "nothing lost"
+        Some(DISCARDED),
+        "judged on a view it couldn't fetch"
     );
 }
 
@@ -767,6 +807,7 @@ fn a_project_that_changed_since_the_scope_check_holds_a_delete() {
         project: Some(project.into()),
         sessions: Vec::new(),
         now: 1,
+        abandoned: Default::default(),
     };
     assert_eq!(delete(&plan("local:other")), busy(PROJECT_CHANGED));
     assert!(at.dir().exists());
@@ -892,17 +933,96 @@ fn a_start_locks_an_unlocked_worktree_again() {
     assert!(locked(&rig));
 }
 
-/// Review M6: mount points are read from `mountinfo` (escaped as the
-/// kernel writes them); one at or under a directory is found.
+/// Review M6: mount points are read from `mountinfo` as bytes (escaped as
+/// the kernel writes them; a mount point elsewhere that isn't UTF-8 refuses
+/// nothing); one at or under a directory is found.
 #[cfg(target_os = "linux")]
 #[test]
 fn mounts_at_or_under_a_directory_are_found() {
+    use super::lifecycle::{mount_under_in, unescape_mount};
     assert_eq!(
-        super::lifecycle::unescape_mount("/a\\040b/c\\134d"),
+        unescape_mount(b"/a\\040b/c\\134d"),
         PathBuf::from("/a b/c\\d")
+    );
+    let mut info = b"22 1 8:1 / / rw - ext4 /dev/sda1 rw\n".to_vec();
+    info.extend_from_slice(b"23 22 0:5 / /media/\xff\xfe rw - tmpfs t rw\n");
+    info.extend_from_slice(b"24 22 0:6 / /home/u/ws/sub\\040dir rw - tmpfs t rw\n");
+    assert_eq!(mount_under_in(&info, Path::new("/home/u/other")), None);
+    assert_eq!(
+        mount_under_in(&info, Path::new("/home/u/ws")),
+        Some(PathBuf::from("/home/u/ws/sub dir"))
     );
     assert_eq!(
         super::lifecycle::mounted_under(Path::new("/proc")).unwrap(),
         Some(PathBuf::from("/proc"))
     );
+}
+
+/// Review N5: a directory that changed while being removed and can't be
+/// put back (something is at its place now) is renamed where no sweep
+/// removes it (`.atem-kept-<id>`), never left as a tombstone.
+#[test]
+fn what_cant_be_put_back_is_kept_under_another_name() {
+    let fx = Fx::new();
+    let tomb = fx.dir("r/.atem-removing-ws-abcdefgh2345");
+    std::fs::write(tomb.join("late.txt"), "late").unwrap();
+    let place = fx.dir("r/ws-abcdefgh2345");
+    std::fs::write(place.join("new.txt"), "new").unwrap();
+    super::lifecycle::put_back(&tomb, &place, "ws-abcdefgh2345");
+    let kept = fx.base.join("r/.atem-kept-ws-abcdefgh2345");
+    assert!(!tomb.exists());
+    assert!(kept.join("late.txt").exists() && place.join("new.txt").exists());
+}
+
+/// Review N2: a delete the pass gave up removes nothing afterwards.
+#[test]
+fn a_given_up_delete_removes_nothing() {
+    let rig = Rig::new();
+    let (id, at) = rig.create(CreateKind::Empty);
+    let abandoned = Abandoned::default();
+    let plan = DeletePlan {
+        state: rig.state.clone(),
+        roots: rig.roots.clone(),
+        git: Git::default(),
+        row: rig.row(&id),
+        discard: false,
+        request_id: "req".into(),
+        principal: "member:owner".into(),
+        project: None,
+        sessions: Vec::new(),
+        now: 1,
+        abandoned: abandoned.clone(),
+    };
+    abandoned.set_for_test();
+    assert_eq!(delete(&plan), busy(NOT_ENDED));
+    assert!(at.dir().exists());
+    assert_eq!(rig.row(&id).state, WorkspaceState::Ready);
+}
+
+/// Review concern 3: a launch's entry in flight ends when its guard drops,
+/// after its session was added or as it failed (a panic before its spawn
+/// included); not when its task panics (or is dropped) while its spawn had
+/// begun: then it stays, and a removal of its workspace keeps refusing
+/// (fail closed).
+#[test]
+fn a_launch_in_flight_stays_when_its_spawn_panics() {
+    let holds = Holds::default();
+    let launch = session_at(Path::new("/somewhere"));
+    let flight = |spawning: bool| {
+        let token = std::sync::Mutex::new(0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut flight = InFlight::start(holds.clone(), launch.clone());
+            *token.lock().unwrap() = flight.token;
+            flight.spawning = spawning;
+            panic!("the launch's task");
+        }));
+        assert!(panicked.is_err());
+        token.into_inner().unwrap()
+    };
+    let ended = InFlight::start(holds.clone(), launch.clone());
+    let token = ended.token;
+    drop(ended);
+    assert!(!holds.in_flight(token), "ended");
+    assert!(!holds.in_flight(flight(false)), "nothing was spawned");
+    assert!(holds.in_flight(flight(true)), "kept: it may have spawned");
 }

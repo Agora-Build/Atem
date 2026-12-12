@@ -8,6 +8,14 @@
 
 /// The first answer to a delete, and every one while its job runs.
 const WL_DELETING: &str = "the workspace is being checked and deleted";
+/// A delete before the last run's workspaces are settled.
+const WL_SETTLING: &str = "the last run's workspaces are being settled";
+
+/// Passes until the last run's workspaces are settled (deletes wait for
+/// it).
+async fn wl_settled(rig: &mut LocalRig) {
+    rig.until(|r| r.bridge.work.preparing.settled()).await;
+}
 
 /// A workspace made in the rig's root as `kind` asks (at the default spot,
 /// or at `name`), as a launch's preparation makes it, with no launch: its
@@ -72,6 +80,7 @@ async fn wl_answer(
 ) -> Result<ResultBody, HostWorkError> {
     let waiting = [
         WL_DELETING,
+        WL_SETTLING,
         "reading the workspace's project",
         "the workspace's project is being compared with the caller's scope",
     ];
@@ -108,6 +117,7 @@ fn wl_a_delete_is_answered_and_idempotent_by_its_request() {
         let mut rig = LocalRig::new(root).await;
         ws_configure(&mut rig, &[], "");
         let phone = ws_phone();
+        wl_settled(&mut rig).await;
         let empty = crate::runtime::workspaces::prepare::CreateKind::Empty;
         let (id, dir) = wl_create(&rig, empty.clone(), None);
         let req = wl_delete(&rig, &id, "req-a", None);
@@ -239,6 +249,7 @@ fn wl_a_workspace_being_deleted_takes_no_launch() {
         ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
         let phone = ws_phone();
         let (id, dir) = wl_create(&rig, wl_worktree(&url), None);
+        wl_settled(&mut rig).await;
         let bare = rig
             .bridge
             .repos_dir()
@@ -400,6 +411,7 @@ fn wl_too_many_deletes_at_once_are_busy() {
         let ids: Vec<String> = (0..=max)
             .map(|_| wl_create(&rig, wl_worktree(&url), None).0)
             .collect();
+        wl_settled(&mut rig).await;
         let bare = rig
             .bridge
             .repos_dir()
@@ -463,6 +475,7 @@ fn wl_an_orderly_stop_kills_a_deletes_git() {
             &bare,
             &["config", "remote.origin.url", "ssh://example.invalid/x.git"],
         );
+        wl_settled(&mut rig).await;
         let req = wl_delete(&rig, &id, "req-slow", None);
         assert_eq!(
             ws_ask(&mut rig, &phone, &req),
@@ -477,5 +490,97 @@ fn wl_an_orderly_stop_kills_a_deletes_git() {
         assert!(matches!(&answer, Err(e) if e.code == "busy"), "{answer:?}");
         assert!(dir.exists());
         assert!(!rig.bridge.removing_workspaces());
+    });
+}
+
+/// Review N5: no delete runs before the last run's workspaces are settled
+/// (the start's sweep then never meets this run's tombstone): `busy` until
+/// then.
+#[test]
+fn wl_a_delete_waits_for_the_last_runs_settling() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let phone = ws_phone();
+        let empty = crate::runtime::workspaces::prepare::CreateKind::Empty;
+        let (id, dir) = wl_create(&rig, empty, None);
+        // As at a start: the last run's not settled yet.
+        rig.bridge.work.preparing = Default::default();
+        assert!(!rig.bridge.work.preparing.settled());
+        let req = wl_delete(&rig, &id, "req-early", None);
+        assert_eq!(
+            ws_ask(&mut rig, &phone, &req),
+            Err(ws_refused("busy", WL_SETTLING))
+        );
+        assert!(dir.exists());
+        wl_settled(&mut rig).await;
+        assert_eq!(
+            ws_ask(&mut rig, &phone, &req),
+            Err(ws_refused("busy", WL_DELETING))
+        );
+        assert!(matches!(
+            wl_answer(&mut rig, &phone, &req).await,
+            Ok(ResultBody::WorkspaceDeleted { .. })
+        ));
+    });
+}
+
+/// Review M9: when no job can start (too many given up still run), a delete
+/// is `busy`, "too many workspace jobs", and holds nothing.
+#[test]
+fn wl_a_delete_with_no_room_for_a_job_is_busy() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        wl_settled(&mut rig).await;
+        let phone = ws_phone();
+        let empty = crate::runtime::workspaces::prepare::CreateKind::Empty;
+        let (id, dir) = wl_create(&rig, empty, None);
+        rig.bridge.work.lifecycle = crate::runtime::workspaces::lifecycle::Lifecycle::with_budget(
+            crate::runtime::workspace_launch::JobBudget::with(Duration::from_secs(60), 0),
+        );
+        let req = wl_delete(&rig, &id, "req-full", None);
+        assert_eq!(
+            ws_ask(&mut rig, &phone, &req),
+            Err(ws_refused("busy", "too many workspace jobs"))
+        );
+        assert!(!rig.bridge.work.lifecycle.held(&id));
+        assert!(dir.exists());
+    });
+}
+
+/// Review I-1 (N7): a launch whose workspace is ready but held for removal
+/// isn't handed on while it is held; it is once the hold ends.
+#[test]
+fn wl_a_ready_create_waits_while_its_workspace_is_held() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        wl_settled(&mut rig).await;
+        let (launch, answer) = ws_create(&mut rig, None, CreateSpec::default());
+        assert!(answer.is_ok(), "{answer:?}");
+        let ws_id = ws_record(&rig, &launch).unwrap().workspace.unwrap().id;
+        let dir = root.join(&ws_id);
+        // Held before it is made (as a delete holds it, by its id).
+        rig.bridge
+            .work
+            .lifecycle
+            .holds()
+            .hold_for_test(&ws_id, &dir);
+        rig.until(|r| {
+            dir.join(crate::runtime::workspaces::MARKER).exists()
+                && r.bridge.work.preparing.counts() == (0, 0)
+        })
+        .await;
+        for _ in 0..5 {
+            rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+        }
+        assert!(rig.bridge.take_remote_launches().is_empty(), "held");
+        assert!(rig.bridge.work.creates.contains_key(&launch));
+        rig.bridge.work.lifecycle.holds().release_for_test(&ws_id);
+        ws_created(&mut rig, &launch).await;
+        let handed = rig.bridge.take_remote_launches();
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0].workspace.id, ws_id);
     });
 }

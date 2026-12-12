@@ -15,10 +15,12 @@
 //!    directory of its identity (`WorkspaceStore::validated`; a scoped
 //!    caller's project read again), and its content proving Atem made it: a
 //!    worktree of Atem's clone of its repo whose names are the record's and
-//!    which the clone's registry lists at this path, or the record's marker
-//!    with no `.git` from it up to its root ([`NOT_CREATED`] else: an
-//!    existing directory, a record whose content no longer proves it);
-//! 2. no session in it, nor in a directory under it ([`SESSION_RUNS`]);
+//!    which the clone's registry lists at this path (read after step 2,
+//!    under the clone's hold), or the record's marker with no `.git` from
+//!    it up to its root ([`NOT_CREATED`] else: an existing directory, a
+//!    record whose content no longer proves it);
+//! 2. no session in it, nor in a directory under it ([`SESSION_RUNS`]),
+//!    checked before its clone's hold is waited for;
 //! 3. safe to remove ([`Safety`]): a Git workspace, after every branch of
 //!    its remote was fetched (gone ones pruned), with nothing uncommitted
 //!    (tracked changes, or untracked files Git doesn't ignore) and every
@@ -104,6 +106,9 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_WALK: usize = 100_000;
 /// A tombstone's name's prefix: hidden, so no browse lists it.
 const TOMBSTONE: &str = ".atem-removing-";
+/// What a removal couldn't put back is renamed to (hidden; no sweep
+/// removes it): `.atem-kept-<ws-id>`.
+const KEPT: &str = ".atem-kept-";
 
 /// Why a workspace isn't removed: `forbidden` (a fixed detail), or `busy`
 /// (a fixed detail, or its work counted).
@@ -162,6 +167,38 @@ struct HoldState {
     launching: HashMap<u64, LiveSession>,
     next: u64,
     live: Vec<LiveSession>,
+}
+
+/// A launch in flight with [`Holds`] ([`Holds::launch_started`]), ended
+/// when dropped: after its session was added (`launched()`), or as it
+/// fails. Not while its spawn had begun and not returned (`spawning`): a
+/// task that panicked or was dropped there may have started an agent, so
+/// the entry stays and a removal of its workspace keeps refusing (fail
+/// closed).
+pub struct InFlight {
+    pub holds: Holds,
+    pub token: u64,
+    pub spawning: bool,
+}
+
+impl InFlight {
+    /// A launch into `launch`'s directory in flight from now.
+    pub fn start(holds: Holds, launch: LiveSession) -> Self {
+        let token = holds.launch_started(launch);
+        Self {
+            holds,
+            token,
+            spawning: false,
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if !self.spawning {
+            self.holds.launch_ended(self.token);
+        }
+    }
 }
 
 /// A workspace held for removal: its directory and identity as recorded,
@@ -251,6 +288,32 @@ impl Holds {
         self.lock().live = live;
     }
 
+    /// Workspace `id` at `dir` (made yet or not) held as by a delete
+    /// (tests).
+    #[cfg(test)]
+    pub fn hold_for_test(&self, id: &str, dir: &Path) {
+        let dir_id = std::fs::symlink_metadata(dir)
+            .map(|m| DirId::of(&m))
+            .unwrap_or(DirId {
+                dev: 0,
+                ino: 0,
+                born: None,
+            });
+        self.hold(id, dir.to_path_buf(), dir_id, Holder::Delete("test".into()));
+    }
+
+    /// Workspace `id`'s test hold let go (tests).
+    #[cfg(test)]
+    pub fn release_for_test(&self, id: &str) {
+        self.release(id, &Holder::Delete("test".into()));
+    }
+
+    /// Whether a launch registered with `token` is still in flight (tests).
+    #[cfg(test)]
+    pub fn in_flight(&self, token: u64) -> bool {
+        self.lock().launching.contains_key(&token)
+    }
+
     /// Whether `launch` would run in a workspace held for removal
     /// ([`contains`]). Blocking (the disk, outside the lock).
     pub fn holding(&self, launch: &LiveSession) -> bool {
@@ -269,8 +332,9 @@ impl Holds {
 /// entry but a directory holding something (a file, a symlink, an empty
 /// directory as `name/`), the first [`MAX_LISTED`] by name, and how many
 /// (`cut`: more than [`MAX_WALK`] were read, so the count is a lower bound);
-/// `digest` covers every entry read, its name, size and change time (what a
-/// removal compares just before, [`remove`]).
+/// `digest` covers every entry read, its name, size, inode and its
+/// modification and change times (what a removal compares just before,
+/// [`remove`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlainList {
     pub entries: Vec<String>,
@@ -300,6 +364,9 @@ pub fn plain_content(dir: &Path) -> std::io::Result<PlainList> {
         digest.update(meta.len().to_le_bytes());
         digest.update(meta.mtime().to_le_bytes());
         digest.update(meta.mtime_nsec().to_le_bytes());
+        digest.update(meta.ctime().to_le_bytes());
+        digest.update(meta.ctime_nsec().to_le_bytes());
+        digest.update(meta.ino().to_le_bytes());
         if !meta.is_dir() {
             list.note(rel);
             continue;
@@ -453,9 +520,10 @@ impl Checked {
 /// checked on disk (`WorkspaceStore::validated`: a gone one retired), with
 /// `scope_key` the project key a scoped caller's scope was compared with
 /// still its directory's (read again, ruling R10: [`PROJECT_CHANGED`] when
-/// it differs or can't be read), its content proving it, and no session
-/// of `sessions` in it. A Git workspace's clone stays held while the
-/// result lives. Blocking.
+/// it differs or can't be read), its content proving it, no session of
+/// `sessions` in it (checked before its clone's hold is waited for), and,
+/// under that hold, the clone's registry listing it. A Git workspace's
+/// clone stays held while the result lives. Blocking.
 pub fn check(
     db: &WorkspaceDb,
     roots: &Roots,
@@ -489,16 +557,34 @@ pub fn check(
         WorkspaceState::Deleted => return Err(Refusal::Forbidden(NO_SUCH_WORKSPACE)),
     }
     let repos = db.repos();
-    let clone = match &row.repo {
-        Some(repo) => {
-            let info = atem_clone_of(at.dir(), repos)
+    // Its content: one of Atem's clones of its repo by the record's names,
+    // or its marker with no `.git` on the way (the clone's registry is read
+    // below, under its hold).
+    let info = match &row.repo {
+        Some(repo) => Some(
+            atem_clone_of(at.dir(), repos)
                 .filter(|info| {
                     info.bare_name == bare_name(repo)
                         && row.clone.as_ref().is_some_and(|c| {
                             c.bare == info.bare_name && c.worktree == info.worktree_name
                         })
                 })
-                .ok_or(Refusal::Forbidden(NOT_CREATED))?;
+                .ok_or(Refusal::Forbidden(NOT_CREATED))?,
+        ),
+        None => {
+            if marker_id(at.dir()).as_deref() != Some(row.id.as_str()) || git_on_the_way(&at) {
+                return Err(Refusal::Forbidden(NOT_CREATED));
+            }
+            None
+        }
+    };
+    // A session in it: refused before waiting for its clone (a preparation
+    // may hold it), so a delete that will refuse holds no launch meanwhile.
+    if holds_session(&row, &at, sessions) {
+        return Err(Refusal::Busy(SESSION_RUNS.into()));
+    }
+    let clone = match info {
+        Some(info) => {
             let held = hold(&info.bare);
             let entry = match git.worktrees(&info.bare) {
                 Ok(list) => list
@@ -517,16 +603,8 @@ pub fn check(
                 _held: held,
             })
         }
-        None => {
-            if marker_id(at.dir()).as_deref() != Some(row.id.as_str()) || git_on_the_way(&at) {
-                return Err(Refusal::Forbidden(NOT_CREATED));
-            }
-            None
-        }
+        None => None,
     };
-    if holds_session(&row, &at, sessions) {
-        return Err(Refusal::Busy(SESSION_RUNS.into()));
-    }
     Ok(Checked { row, at, clone })
 }
 
@@ -579,10 +657,10 @@ pub enum Removed {
 }
 
 /// Step 4: `checked` removed, just before which its identity and content
-/// are checked again (with `discard`, its work too: a plain directory's
-/// content listed again once set aside, a Git workspace's `git status` and
-/// `HEAD` read again, each the same as `safety` judged, else
-/// [`CONTENT_CHANGED`] and nothing removed), and no filesystem is mounted
+/// are checked again (a plain directory's content listed again once set
+/// aside, a Git workspace's `git status` and `HEAD` read again, each the
+/// same as `safety` judged, else [`CONTENT_CHANGED`] and nothing
+/// removed), and no filesystem is mounted
 /// at or under it. A Git worktree is unlocked and removed by Git
 /// (`--force` only when `discard` and it holds uncommitted work); its
 /// branch deleted when the create named one, its tip still the
@@ -630,8 +708,9 @@ pub fn remove(
     }
     match &checked.clone {
         Some(clone) => {
+            // Its status and `HEAD` as judged (a commit made since stops
+            // it, discard or not).
             if let Safety::Git { list, .. } = safety
-                && discard
                 && !GitWork::still(at, list, git.other, git.groups.as_ref())
             {
                 return Err(Refusal::Busy(CONTENT_CHANGED.into()));
@@ -688,12 +767,7 @@ fn repos_dir_of(checked: &Checked) -> PathBuf {
 pub(super) fn mounted_under(dir: &Path) -> std::io::Result<Option<PathBuf>> {
     #[cfg(target_os = "linux")]
     {
-        let info = std::fs::read_to_string("/proc/self/mountinfo")?;
-        Ok(info
-            .lines()
-            .filter_map(|line| line.split(' ').nth(4))
-            .map(unescape_mount)
-            .find(|mount| mount.starts_with(dir)))
+        Ok(mount_under_in(&std::fs::read("/proc/self/mountinfo")?, dir))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -702,21 +776,31 @@ pub(super) fn mounted_under(dir: &Path) -> std::io::Result<Option<PathBuf>> {
     }
 }
 
-/// A mount point as `mountinfo` writes it (space, tab, newline and
-/// backslash as `\ooo`).
+/// The first mount point `mountinfo` (its bytes: a mount point elsewhere on
+/// the host needn't be UTF-8) lists at or under `dir`, compared as bytes.
 #[cfg(target_os = "linux")]
-pub(super) fn unescape_mount(field: &str) -> PathBuf {
+pub(super) fn mount_under_in(mountinfo: &[u8], dir: &Path) -> Option<PathBuf> {
+    mountinfo
+        .split(|b| *b == b'\n')
+        .filter_map(|line| line.split(|b| *b == b' ').nth(4))
+        .map(unescape_mount)
+        .find(|mount| mount.starts_with(dir))
+}
+
+/// A mount point as `mountinfo` writes it (space, tab, newline and
+/// backslash as `\ooo`), as bytes.
+#[cfg(target_os = "linux")]
+pub(super) fn unescape_mount(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStringExt;
-    let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         let octal = bytes
             .get(i + 1..i + 4)
             .filter(|o| bytes[i] == b'\\' && o.iter().all(|b| (b'0'..=b'7').contains(b)));
-        match octal.and_then(|o| u8::from_str_radix(std::str::from_utf8(o).ok()?, 8).ok()) {
-            Some(b) => {
-                out.push(b);
+        match octal {
+            Some(o) => {
+                out.push(o.iter().fold(0u8, |n, d| n.wrapping_mul(8) + (d - b'0')));
                 i += 4;
             }
             None => {
@@ -742,8 +826,24 @@ fn remove_plain(
     judged: &PlainList,
 ) -> Result<Removed, Refusal> {
     let (parent, tomb) = tombstone_of(roots, row).ok_or(Refusal::Busy(CHANGED.into()))?;
-    if std::fs::symlink_metadata(&tomb).is_ok() && !sweep_one(&parent, &tomb, &row.id) {
-        return Err(Refusal::Busy(CHANGED.into()));
+    if std::fs::symlink_metadata(&tomb).is_ok() {
+        match sweep_one(&parent, &tomb, &row.id) {
+            Swept::Removed => {}
+            Swept::NotProven => {
+                eprintln!(
+                    "atem runtime: workspace {}: not removed: a tombstone of its name that doesn't prove Atem made it is in the way",
+                    row.id
+                );
+                return Err(Refusal::Busy(CHANGED.into()));
+            }
+            Swept::Failed(error) => {
+                eprintln!(
+                    "atem runtime: workspace {}: not removed: an earlier tombstone of it couldn't be removed ({error})",
+                    row.id
+                );
+                return Err(Refusal::Busy(NOT_REMOVED.into()));
+            }
+        }
     }
     if let Err(error) = std::fs::rename(at.dir(), &tomb) {
         eprintln!(
@@ -756,12 +856,12 @@ fn remove_plain(
         .is_ok_and(|meta| meta.is_dir() && DirId::of(&meta).same(&at.id()));
     if !same {
         // Another directory came between: put back where it was.
-        let _ = std::fs::rename(&tomb, at.dir());
+        put_back(&tomb, at.dir(), &row.id);
         return Err(Refusal::Busy(CHANGED.into()));
     }
     if plain_content(&tomb).ok().as_ref() != Some(judged) {
         // Written to since it was judged: back in its place, untouched.
-        let _ = std::fs::rename(&tomb, at.dir());
+        put_back(&tomb, at.dir(), &row.id);
         return Err(Refusal::Busy(CONTENT_CHANGED.into()));
     }
     match remove_marked(&tomb) {
@@ -770,6 +870,33 @@ fn remove_plain(
             "{} ({error})",
             one_line(&tomb.to_string_lossy())
         ))),
+    }
+}
+
+/// A directory set aside as `tomb` put back at `dir`; where that fails,
+/// renamed to `.atem-kept-<id>` beside it (a name no sweep removes), so a
+/// directory that changed never stays a tombstone; one `runtime.log` line.
+pub(super) fn put_back(tomb: &Path, dir: &Path, id: &str) {
+    let Err(error) = std::fs::rename(tomb, dir) else {
+        return;
+    };
+    let kept = (0..8).find_map(|n| {
+        let name = match n {
+            0 => format!("{KEPT}{id}"),
+            n => format!("{KEPT}{id}-{n}"),
+        };
+        let kept = tomb.with_file_name(name);
+        std::fs::rename(tomb, &kept).ok().map(|()| kept)
+    });
+    match kept {
+        Some(kept) => eprintln!(
+            "atem runtime: workspace {id}: it changed while being removed and couldn't be put back ({error}); kept at {}",
+            one_line(&kept.to_string_lossy())
+        ),
+        None => eprintln!(
+            "atem runtime: workspace {id}: it changed while being removed and couldn't be put back or set aside ({error}); left at {}",
+            one_line(&tomb.to_string_lossy())
+        ),
     }
 }
 
@@ -817,17 +944,32 @@ fn remove_tree(path: &Path, dev: u64) -> std::io::Result<()> {
     std::fs::remove_dir(path)
 }
 
+/// What [`sweep_one`] met.
+#[derive(Debug)]
+enum Swept {
+    Removed,
+    /// Nothing proves Atem made it: kept.
+    NotProven,
+    /// Proven, but its removal failed again: kept for the next start.
+    Failed(std::io::Error),
+}
+
 /// Tombstone `tomb` of workspace `id` (in `parent`) removed when its
 /// content proves Atem made it (a directory of this user's, its marker
-/// naming `id`, no `.git` in it nor from `parent` up to its root): whether
-/// it is gone.
-fn sweep_one(parent: &Resolved, tomb: &Path, id: &str) -> bool {
+/// naming `id`, no `.git` in it nor from `parent` up to its root).
+fn sweep_one(parent: &Resolved, tomb: &Path, id: &str) -> Swept {
     let proven = std::fs::symlink_metadata(tomb).is_ok_and(|meta| {
         meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == unsafe { libc::getuid() }
     }) && marker_id(tomb).as_deref() == Some(id)
         && git_entry(tomb) == Some(false)
         && !git_on_the_way(parent);
-    proven && remove_marked(tomb).is_ok()
+    if !proven {
+        return Swept::NotProven;
+    }
+    match remove_marked(tomb) {
+        Ok(()) => Swept::Removed,
+        Err(error) => Swept::Failed(error),
+    }
 }
 
 /// At a start (`prepare::settle`), what stopped removals left: a pruned
@@ -864,22 +1006,25 @@ pub fn sweep(state: &Path, roots: &Roots, db: &WorkspaceDb) {
         if std::fs::symlink_metadata(&tomb).is_err() {
             continue;
         }
-        if sweep_one(&parent, &tomb, &row.id) {
-            eprintln!(
+        match sweep_one(&parent, &tomb, &row.id) {
+            Swept::Removed => eprintln!(
                 "atem runtime: workspace {}: what its removal left removed",
                 row.id
-            );
-        } else if row.reason.as_deref() == Some(PARTLY_REMOVED) {
-            eprintln!(
+            ),
+            Swept::Failed(error) => eprintln!(
+                "atem runtime: workspace {}: what its removal left couldn't be removed again ({error}); kept at {} for the next start",
+                row.id,
+                one_line(&tomb.to_string_lossy())
+            ),
+            Swept::NotProven if row.reason.as_deref() == Some(PARTLY_REMOVED) => eprintln!(
                 "atem runtime: workspace {}: what its partial removal left is kept at {} (its marker went first; remove it by hand)",
                 row.id,
                 one_line(&tomb.to_string_lossy())
-            );
-        } else {
-            eprintln!(
+            ),
+            Swept::NotProven => eprintln!(
                 "atem runtime: workspace {}: a tombstone beside its place kept (its content doesn't prove Atem made it)",
                 row.id
-            );
+            ),
         }
     }
 }
@@ -962,13 +1107,19 @@ pub fn describe(
     ))
 }
 
-/// What a discard of `safety` lost, for `runtime.log` (each line after
-/// `atem runtime: workspace <id> discarded: `): the uncommitted entries and
-/// the unpushed commits (a plain workspace's files), [`MAX_LISTED`] of each
-/// and how many more.
+/// What a discard of `safety` loses, for `runtime.log` (each line after
+/// `atem runtime: workspace <id> discarding: `): that its remote couldn't
+/// be fetched (what was judged rests on the last fetched view), the
+/// uncommitted entries and the unpushed commits (a plain workspace's
+/// files), [`MAX_LISTED`] of each and how many more.
 pub fn discard_lines(safety: &Safety) -> Vec<String> {
     let mut lines = Vec::new();
-    let mut list = |kind: &str, items: &[String], count: usize, cut: bool, more: &str| {
+    let list = |lines: &mut Vec<String>,
+                kind: &str,
+                items: &[String],
+                count: usize,
+                cut: bool,
+                more: &str| {
         for item in items {
             lines.push(format!("{kind}: {}", one_line(item)));
         }
@@ -978,23 +1129,32 @@ pub fn discard_lines(safety: &Safety) -> Vec<String> {
         }
     };
     match safety {
-        Safety::Git { list: l, .. } => {
+        Safety::Git {
+            list: l, fetched, ..
+        } => {
+            if !fetched {
+                lines.push("its ref couldn't be fetched; judged on the last fetched view".into());
+            }
+            let (files, cut) = (&l.files, l.files_cut);
             list(
+                &mut lines,
                 "uncommitted",
-                &l.files,
+                files,
                 l.file_count,
-                l.files_cut,
+                cut,
                 "uncommitted files",
             );
+            let commits = &l.commits;
             list(
+                &mut lines,
                 "unpushed",
-                &l.commits,
+                commits,
                 l.commit_count,
                 false,
                 "unpushed commits",
             );
         }
-        Safety::Plain(l) => list("file", &l.entries, l.count, l.cut, "files"),
+        Safety::Plain(l) => list(&mut lines, "file", &l.entries, l.count, l.cut, "files"),
         Safety::Unknown(_) => {}
     }
     lines
@@ -1021,6 +1181,30 @@ pub struct DeletePlan {
     pub sessions: Vec<LiveSession>,
     /// Unix ms on the host's wall clock.
     pub now: u64,
+    /// Set once the pass gave it up ([`LIFECYCLE_DEADLINE`]): it then
+    /// removes nothing (its answer was [`NOT_ENDED`]).
+    pub abandoned: Abandoned,
+}
+
+/// Whether the pass gave a job up past [`LIFECYCLE_DEADLINE`] (its thread
+/// still running): it then removes nothing more.
+#[derive(Clone, Debug, Default)]
+pub struct Abandoned(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Abandoned {
+    fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Set (tests).
+    #[cfg(test)]
+    pub fn set_for_test(&self) {
+        self.set();
+    }
 }
 
 /// `plan`'s workspace removed (the module's order): refused at the first
@@ -1046,11 +1230,16 @@ pub fn delete(plan: &DeletePlan) -> Result<(), Refusal> {
         return Err(Refusal::Busy(reason));
     }
     let id = &checked.row.id;
-    let discarding = plan.discard && safety.holds_work();
+    // Work goes, or what was judged rests on a remote it couldn't fetch.
+    let discarding = plan.discard
+        && (safety.holds_work() || matches!(safety, Safety::Git { fetched: false, .. }));
     if discarding {
         for line in discard_lines(&safety) {
             eprintln!("atem runtime: workspace {id} discarding: {line}");
         }
+    }
+    if plan.abandoned.is_set() {
+        return Err(Refusal::Busy(NOT_ENDED.into()));
     }
     let removed = match remove(&plan.git, &plan.roots, &checked, &safety, plan.discard) {
         Ok(removed) => removed,
@@ -1126,6 +1315,8 @@ pub struct ExpiryPlan {
     pub holds: Holds,
     pub now: u64,
     pub idle_days: u32,
+    /// Set once the pass gave it up: it then removes nothing more.
+    pub abandoned: Abandoned,
 }
 
 /// What became of a workspace the expiry looked at.
@@ -1225,6 +1416,9 @@ fn expire_one(db: &WorkspaceDb, plan: &ExpiryPlan, row: &WorkspaceRow) -> Expire
     if let Some(reason) = safety.reason() {
         let _ = db.store().set_reason(&checked.row.id, Some(&reason));
         return Expired::Kept(reason.into_owned());
+    }
+    if plan.abandoned.is_set() {
+        return Expired::Skipped("the expiry was given up".into());
     }
     let removed = match remove(&plan.git, &plan.roots, &checked, &safety, false) {
         Ok(removed) => removed,
@@ -1350,11 +1544,16 @@ pub fn prune_bare(
     pruned
 }
 
-/// How long a delete or an expiry may run before the pass gives it up:
-/// past every Git call's own timeout (a fetch's 2 minutes, the checks' 30
-/// seconds each), a clone held by a preparation (its clone's 10 minutes)
-/// included. Its workspace stays held until its thread ends.
-pub const LIFECYCLE_DEADLINE: Duration = Duration::from_secs(30 * 60);
+/// How long a delete may run before the pass gives it up (the expiry, all
+/// its workspaces together, too), with a real margin over a delete's worst
+/// case: waiting for
+/// its clone behind a preparation (a clone's 10 minutes, a fetch's and a
+/// worktree add's 2 each, their checks), then every branch fetched (10
+/// minutes), its work listed (2), its worktree removed (5), the checks
+/// between at 30 seconds each, about 35 minutes in all. One given up
+/// answers [`NOT_ENDED`], removes nothing afterwards ([`Abandoned`]) and
+/// keeps its workspace held until its thread ends.
+pub const LIFECYCLE_DEADLINE: Duration = Duration::from_secs(60 * 60);
 /// The first expiry after a start, then one a day.
 pub const EXPIRY_FIRST: Duration = Duration::from_secs(5 * 60);
 pub const EXPIRY_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -1381,6 +1580,8 @@ pub struct DeleteRun {
     pub discard: bool,
     pub principal: String,
     stage: DeleteStage,
+    /// Set if the pass gives it up (it then removes nothing).
+    abandoned: Abandoned,
 }
 
 /// A delete's job ([`delete`]).
@@ -1440,11 +1641,11 @@ pub struct Lifecycle {
     deletes: HashMap<String, DeleteRun>,
     /// Deletes given up while their threads still run (their workspaces
     /// stay held until then): their request and workspace.
-    abandoned: Vec<(String, String, DeleteJob)>,
+    given_up: Vec<(String, String, DeleteJob)>,
     expiry: Option<Job<ExpiryReport>>,
     /// The expiry running was given up past its deadline (its thread still
-    /// runs).
-    expiry_given_up: bool,
+    /// runs, removing nothing more).
+    expiry_given_up: Abandoned,
     next_expiry: Instant,
     holds: Holds,
     /// By workspace id: whether it was last read as not safe to remove.
@@ -1457,9 +1658,9 @@ impl Default for Lifecycle {
             budget: JobBudget::lasting(LIFECYCLE_DEADLINE),
             groups: Groups::default(),
             deletes: HashMap::new(),
-            abandoned: Vec::new(),
+            given_up: Vec::new(),
             expiry: None,
-            expiry_given_up: false,
+            expiry_given_up: Abandoned::default(),
             next_expiry: Instant::now() + EXPIRY_FIRST,
             holds: Holds::default(),
             safety: HashMap::new(),
@@ -1526,6 +1727,8 @@ impl Lifecycle {
             .hold(&id, dir, plan.row.dir_id, holder.clone())
             .ok_or(NotStarted::Held)?;
         plan.sessions.extend(live);
+        let abandoned = Abandoned::default();
+        plan.abandoned = abandoned.clone();
         let (discard, principal) = (plan.discard, plan.principal.clone());
         let Some(job) = self.budget.spawn(move || delete(&plan)) else {
             self.holds.release(&id, &holder);
@@ -1536,6 +1739,7 @@ impl Lifecycle {
             discard,
             principal,
             stage: DeleteStage::Running(job),
+            abandoned,
         };
         self.deletes.insert(request, run);
         Ok(())
@@ -1557,10 +1761,12 @@ impl Lifecycle {
     pub fn start_expiry(&mut self, mut plan: ExpiryPlan) {
         plan.git.groups = Some(self.groups.clone());
         plan.holds = self.holds.clone();
+        let abandoned = Abandoned::default();
+        plan.abandoned = abandoned.clone();
         match self.budget.spawn(move || expire(&plan)) {
             Some(job) => {
                 self.expiry = Some(job);
-                self.expiry_given_up = false;
+                self.expiry_given_up = abandoned;
                 self.next_expiry = Instant::now() + EXPIRY_EVERY;
             }
             // Too many given up still run: tried again later.
@@ -1597,7 +1803,8 @@ impl Lifecycle {
                         unreachable!("running")
                     };
                     let id = run.workspace_id.clone();
-                    self.abandoned.push((request.clone(), id, job));
+                    run.abandoned.set();
+                    self.given_up.push((request.clone(), id, job));
                     Err(Refusal::Busy(NOT_ENDED.into()))
                 }
             };
@@ -1611,7 +1818,7 @@ impl Lifecycle {
                 given: None,
             };
         }
-        self.abandoned
+        self.given_up
             .retain_mut(|(request, id, job)| match job.poll() {
                 Polled::Running => true,
                 _ => {
@@ -1631,8 +1838,8 @@ impl Lifecycle {
                 // Given up past its deadline: its holds kept until its
                 // thread ends (its report then); gone again, it ended with
                 // none.
-                Polled::Gone if !self.expiry_given_up => {
-                    self.expiry_given_up = true;
+                Polled::Gone if !self.expiry_given_up.is_set() => {
+                    self.expiry_given_up.set();
                     None
                 }
                 Polled::Gone => Some(ExpiryReport::default()),
@@ -1676,7 +1883,7 @@ impl Lifecycle {
     /// restart waits for it, as for a workspace being prepared).
     pub fn busy(&self) -> bool {
         self.expiry.is_some()
-            || !self.abandoned.is_empty()
+            || !self.given_up.is_empty()
             || self
                 .deletes
                 .values()
@@ -1686,5 +1893,15 @@ impl Lifecycle {
     /// Every Git call of theirs still running killed (an orderly stop).
     pub fn kill_running(&self) {
         self.groups.kill();
+    }
+
+    /// A lifecycle whose jobs start under `budget` (tests: one that starts
+    /// none).
+    #[cfg(test)]
+    pub fn with_budget(budget: JobBudget) -> Self {
+        Self {
+            budget,
+            ..Self::default()
+        }
     }
 }
