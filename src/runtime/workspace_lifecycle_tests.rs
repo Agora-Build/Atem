@@ -1,0 +1,342 @@
+// Created workspaces' lifecycle in the bridge (designs/agent-workspaces.md
+// §3, "Lifecycle"; §4, `workspace_delete`): a delete asked over a channel,
+// answered from its job and then from its record, refused in its order;
+// launches held off a workspace being removed; the daily expiry; the
+// `Workspaces:` counts. Included in `host_work_bridge.rs`'s `local_tests`
+// (the rig) beside the other workspace tests; every name here starts with
+// `wl_`.
+
+/// The first answer to a delete, and every one while its job runs.
+const WL_DELETING: &str = "the workspace is being checked and deleted";
+
+/// A workspace made in the rig's root as `kind` asks (at the default spot,
+/// or at `name`), as a launch's preparation makes it, with no launch: its
+/// id and directory.
+fn wl_create(
+    rig: &LocalRig,
+    kind: crate::runtime::workspaces::prepare::CreateKind,
+    name: Option<&str>,
+) -> (String, PathBuf) {
+    use crate::runtime::workspaces::prepare::{CreatePlan, Prepared, run};
+    let plan = CreatePlan {
+        id: crate::runtime::workspaces::new_workspace_id(),
+        roots: rig.bridge.work_roots().unwrap(),
+        at: None,
+        name: name.map(str::to_string),
+        kind,
+        state: rig.bridge.workspace_state(),
+        created_by: "member:owner".into(),
+        max: 64,
+        min_free_gb: 0,
+        git: crate::runtime::workspaces::git::Git::default(),
+        free_gb: None,
+    };
+    match run(&plan) {
+        Prepared::Ready { id, at, .. } => (id, at.dir().to_path_buf()),
+        Prepared::Failed { reason } => panic!("failed: {reason}"),
+    }
+}
+
+/// A worktree of the fixture repo (`url`) at `main`, detached.
+fn wl_worktree(url: &str) -> crate::runtime::workspaces::prepare::CreateKind {
+    crate::runtime::workspaces::prepare::CreateKind::Git {
+        repo: crate::runtime::host_work::RepoConfig {
+            repo: "example.com/fixture/repo".into(),
+            url: url.into(),
+            refs: vec!["*".into()],
+            agent_config: false,
+        },
+        r: atem_client::session::workspace::RefName::Branch("main".into()),
+        branch: None,
+    }
+}
+
+/// `workspace_delete` of `id` under `request_id`.
+fn wl_delete(rig: &LocalRig, id: &str, request_id: &str, discard: Option<bool>) -> hw::Request {
+    hw::Request::WorkspaceDelete {
+        v: 1,
+        id: uuid::Uuid::new_v4().to_string(),
+        host: rig.bridge.work_host(),
+        request_id: request_id.into(),
+        workspace_id: id.into(),
+        discard,
+    }
+}
+
+/// `a` asks `req` until it is no longer being read or done off the pass
+/// (its job, its directory's project, a scope comparison): the answer.
+async fn wl_answer(
+    rig: &mut LocalRig,
+    a: &Authority,
+    req: &hw::Request,
+) -> Result<ResultBody, HostWorkError> {
+    let waiting = [
+        WL_DELETING,
+        "reading the workspace's project",
+        "the workspace's project is being compared with the caller's scope",
+    ];
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let answer = ws_ask(rig, a, req);
+        let busy = matches!(&answer, Err(e) if e.code == "busy"
+            && e.detail.as_deref().is_some_and(|d| waiting.contains(&d)));
+        if !busy {
+            return answer;
+        }
+        assert!(Instant::now() < deadline, "never answered: {answer:?}");
+        rig.until(|_| true).await;
+    }
+}
+
+/// A `busy` refusal made for its workspace (its work counted).
+fn wl_busy(detail: &str) -> HostWorkError {
+    HostWorkError {
+        code: "busy",
+        detail: Some(detail.to_string().into()),
+    }
+}
+
+/// Spec §4: the first ask starts the delete off the pass (`busy`); a retry
+/// gets its answer, `workspace_deleted`, the directory gone. The same
+/// request again is answered from the record (also once the run is
+/// forgotten, as after a restart); its id with another workspace or with
+/// `discard` is `request_id_reused`; another request for the deleted
+/// workspace finds none.
+#[test]
+fn wl_a_delete_is_answered_and_idempotent_by_its_request() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let phone = ws_phone();
+        let empty = crate::runtime::workspaces::prepare::CreateKind::Empty;
+        let (id, dir) = wl_create(&rig, empty.clone(), None);
+        let req = wl_delete(&rig, &id, "req-a", None);
+        assert_eq!(
+            ws_ask(&mut rig, &phone, &req),
+            Err(ws_refused("busy", WL_DELETING))
+        );
+        let deleted = ResultBody::WorkspaceDeleted {
+            request_id: "req-a".into(),
+            workspace_id: id.clone(),
+        };
+        assert_eq!(wl_answer(&mut rig, &phone, &req).await, Ok(deleted.clone()));
+        assert!(!dir.exists());
+        assert_eq!(ws_ask(&mut rig, &phone, &req), Ok(deleted.clone()));
+        rig.bridge.work.lifecycle = Default::default();
+        assert_eq!(ws_ask(&mut rig, &phone, &req), Ok(deleted));
+        let (other, other_dir) = wl_create(&rig, empty, None);
+        for reused in [
+            wl_delete(&rig, &other, "req-a", None),
+            wl_delete(&rig, &id, "req-a", Some(true)),
+        ] {
+            assert_eq!(
+                ws_ask(&mut rig, &phone, &reused),
+                Err("request_id_reused".into())
+            );
+        }
+        assert!(other_dir.exists());
+        // Another sender with that id: reused too.
+        let same_id = wl_delete(&rig, &id, "req-a", None);
+        assert_eq!(
+            wr_ask(&mut rig, None, same_id),
+            Err("request_id_reused".into())
+        );
+        let again = wl_delete(&rig, &id, "req-b", None);
+        assert_eq!(
+            wl_answer(&mut rig, &phone, &again).await,
+            Err(ws_refused("forbidden", "no such workspace"))
+        );
+    });
+}
+
+/// Spec §4 and the rulings' order: no such workspace; a caller scoped to
+/// `projects` whose scope doesn't hold the workspace's project is answered
+/// as for a missing one (before anything else, an existing directory
+/// included); an existing directory is `forbidden`; a session in it (in a
+/// directory under it) is `busy` even with `discard`; work it holds needs
+/// `discard` (`busy`, counted), which removes it.
+#[test]
+fn wl_refusals_come_in_their_order() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &["service:svc-proj"], &ws_repo(&url, "[\"*\"]"));
+        let phone = ws_phone();
+        let missing = wl_delete(&rig, "ws-abcdefgh2345", "req-0", None);
+        assert_eq!(
+            ws_ask(&mut rig, &phone, &missing),
+            Err(ws_refused("forbidden", "no such workspace"))
+        );
+        // An existing directory, recorded.
+        std::fs::create_dir_all(root.join("proj-b")).unwrap();
+        let roots = rig.bridge.work_roots().unwrap();
+        let at = roots.locate(&root.join("proj-b")).unwrap();
+        let existing = rig
+            .bridge
+            .workspace_db()
+            .unwrap()
+            .store()
+            .record_existing(&roots, &at, Some("local:proj-b"), 1)
+            .unwrap();
+        let service = ws_scoped_service(&mut rig, &["view"]);
+        let req = wl_delete(&rig, &existing.id, "req-1", None);
+        assert_eq!(
+            wl_answer(&mut rig, &service, &req).await,
+            Err(ws_refused("forbidden", "no such workspace"))
+        );
+        assert_eq!(
+            ws_ask(&mut rig, &phone, &req),
+            Err(ws_refused("forbidden", "not a workspace Atem created"))
+        );
+        // A created one in the service's scope (`local:proj-a`) goes.
+        let empty = crate::runtime::workspaces::prepare::CreateKind::Empty;
+        let (mine, mine_dir) = wl_create(&rig, empty, Some("proj-a"));
+        let req = wl_delete(&rig, &mine, "req-2", None);
+        assert!(matches!(
+            wl_answer(&mut rig, &service, &req).await,
+            Ok(ResultBody::WorkspaceDeleted { .. })
+        ));
+        assert!(!mine_dir.exists());
+
+        // A session in a directory under it, then work it holds.
+        let (id, dir) = wl_create(&rig, wl_worktree(&url), None);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/new.txt"), "n").unwrap();
+        let cwd = rig.sessions[&rig.sid].cwd.clone();
+        rig.sessions.get_mut(&rig.sid).unwrap().cwd = dir.join("sub");
+        for (n, discard) in [(3, None), (4, Some(true))] {
+            let req = wl_delete(&rig, &id, &format!("req-{n}"), discard);
+            assert_eq!(
+                wl_answer(&mut rig, &phone, &req).await,
+                Err(ws_refused("busy", "a session runs in it"))
+            );
+        }
+        rig.sessions.get_mut(&rig.sid).unwrap().cwd = cwd;
+        let req = wl_delete(&rig, &id, "req-5", None);
+        assert_eq!(
+            wl_answer(&mut rig, &phone, &req).await,
+            Err(wl_busy("1 uncommitted file"))
+        );
+        let req = wl_delete(&rig, &id, "req-6", Some(true));
+        assert!(matches!(
+            wl_answer(&mut rig, &phone, &req).await,
+            Ok(ResultBody::WorkspaceDeleted { .. })
+        ));
+        assert!(!dir.exists());
+        assert_eq!(ws_row(&mut rig, &id).reason.as_deref(), Some("discarded"));
+    });
+}
+
+/// A workspace a delete is removing takes no launch, by its id or by its
+/// path (`busy`): its clone held here keeps the delete's job waiting.
+#[test]
+fn wl_a_workspace_being_deleted_takes_no_launch() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
+        let phone = ws_phone();
+        let (id, dir) = wl_create(&rig, wl_worktree(&url), None);
+        let bare = rig
+            .bridge
+            .repos_dir()
+            .join(crate::runtime::workspaces::bare_name(
+                "example.com/fixture/repo",
+            ));
+        let held = crate::runtime::workspaces::git::hold(&bare);
+        let req = wl_delete(&rig, &id, "req-held", None);
+        assert_eq!(
+            ws_ask(&mut rig, &phone, &req),
+            Err(ws_refused("busy", WL_DELETING))
+        );
+        let being_deleted = ws_refused("busy", "the workspace is being deleted");
+        let (_, by_id) = ws_launch(&mut rig, &phone, WorkspaceSpec::Id { id: id.clone() });
+        assert_eq!(by_id, Err(being_deleted.clone()));
+        let path = dir.file_name().unwrap().to_str().unwrap().to_string();
+        let (_, by_path) = ws_launch(&mut rig, &phone, ws_at(root, &path));
+        assert_eq!(by_path, Err(being_deleted.clone()));
+        // Another request for it waits too.
+        let other = wl_delete(&rig, &id, "req-other", None);
+        assert_eq!(ws_ask(&mut rig, &phone, &other), Err(being_deleted));
+        assert!(rig.bridge.removing_workspaces(), "a restart waits");
+        drop(held);
+        assert!(matches!(
+            wl_answer(&mut rig, &phone, &req).await,
+            Ok(ResultBody::WorkspaceDeleted { .. })
+        ));
+        assert!(!rig.bridge.removing_workspaces());
+    });
+}
+
+/// Spec §3, "Expiry", and `atem status`: the daily expiry removes a created
+/// Git workspace idle for `idle_days` and safe to remove (`expired`), keeps
+/// one that isn't with its reason (counted as with unpushed work; a
+/// session's use clears it), never a plain one; a safe idle one a list read
+/// is counted as expiring.
+#[test]
+fn wl_the_daily_expiry_and_the_status_counts() {
+    use crate::runtime::protocol::WorkspacesStatus;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
+        let (clean, clean_dir) = wl_create(&rig, wl_worktree(&url), None);
+        let (kept, kept_dir) = wl_create(&rig, wl_worktree(&url), None);
+        std::fs::write(kept_dir.join("b"), "b\n").unwrap();
+        crate::runtime::workspaces::git_tests::fixture_git(&kept_dir, &["add", "b"]);
+        crate::runtime::workspaces::git_tests::fixture_git(&kept_dir, &["commit", "-q", "-m", "b"]);
+        let empty = crate::runtime::workspaces::prepare::CreateKind::Empty;
+        let (plain, plain_dir) = wl_create(&rig, empty, None);
+        let later = host_now().wall_ms + 15 * 24 * 3_600_000;
+        rig.bridge.work.expiry_now = Some(later);
+        rig.bridge.work.lifecycle.expire_now();
+        rig.until(|r| !r.bridge.work.lifecycle.busy() && !clean_dir.exists())
+            .await;
+        rig.until(|r| !r.bridge.work.lifecycle.busy()).await;
+        assert_eq!(ws_row(&mut rig, &clean).reason.as_deref(), Some("expired"));
+        let row = ws_row(&mut rig, &kept);
+        assert_eq!(
+            (row.state, row.reason.as_deref()),
+            (
+                atem_client::session::workspace::WorkspaceState::Ready,
+                Some("1 unpushed commit")
+            )
+        );
+        assert!(kept_dir.exists() && plain_dir.exists());
+        assert_eq!(
+            ws_row(&mut rig, &plain).state,
+            atem_client::session::workspace::WorkspaceState::Ready
+        );
+        rig.bridge.work.status_due = true;
+        rig.until(|_| true).await;
+        assert_eq!(
+            rig.bridge.workspaces_status(),
+            Some(WorkspacesStatus {
+                total: 2,
+                unsafe_to_remove: 1,
+                expiring: 0,
+            })
+        );
+        // A clean, idle one a list read as safe: due at the next expiry.
+        let (due, _) = wl_create(&rig, wl_worktree(&url), None);
+        rig.bridge.work.lifecycle.note_safety(&due, false);
+        rig.bridge.work.status_due = true;
+        rig.until(|_| true).await;
+        assert_eq!(
+            rig.bridge.workspaces_status(),
+            Some(WorkspacesStatus {
+                total: 3,
+                unsafe_to_remove: 1,
+                expiring: 1,
+            })
+        );
+        // A session's use restarts the count and clears the reason.
+        let before = ws_row(&mut rig, &kept).last_used;
+        rig.bridge.note_workspace(&kept);
+        let row = ws_row(&mut rig, &kept);
+        assert!(row.last_used >= before && row.reason.is_none());
+    });
+}

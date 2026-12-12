@@ -25,7 +25,11 @@
 //! - [`prepare`]: the workspaces a launch creates, made off the pass (an
 //!   empty directory, or a worktree of Atem's bare clone of an allowed
 //!   repo), and what a stopped run left half made, settled at a start;
-//! - [`git`]: Git, bounded ([`git::Git`]: Atem's bare clones).
+//! - [`lifecycle`]: a created workspace's removal (`workspace_delete`, the
+//!   daily expiry of idle Git ones), the pruning of a bare clone no
+//!   worktree uses, and the tombstones a stopped removal left;
+//! - [`git`]: Git, bounded ([`git::Git`]: Atem's bare clones, one job's Git
+//!   on a clone at a time, [`git::hold`]).
 //!
 //! [`project_key`], [`scan`](browse::scan) and every check here read
 //! the disk (and Git): callers run them off the async pass
@@ -76,6 +80,9 @@ pub mod created;
 pub mod git;
 #[cfg(test)]
 pub(crate) mod git_tests;
+pub mod lifecycle;
+#[cfg(test)]
+mod lifecycle_tests;
 pub mod prepare;
 #[cfg(test)]
 mod prepare_tests;
@@ -1115,4 +1122,18 @@ pub fn repo_slug(repo: &str) -> String {
     } else {
         slug.to_string()
     }
+}
+
+/// `text` on one line for `runtime.log` (its control characters as spaces),
+/// at most 512 bytes of it.
+pub fn one_line(text: &str) -> String {
+    let mut line = String::new();
+    for c in text.trim().chars() {
+        if line.len() + c.len_utf8() > 512 {
+            line.push('…');
+            break;
+        }
+        line.push(if c.is_control() { ' ' } else { c });
+    }
+    line
 }

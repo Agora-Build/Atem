@@ -150,7 +150,12 @@ pub fn repos_dir(state: &Path) -> PathBuf {
 /// The `workspaces` table: one live record (not `deleted`) per directory
 /// (device and inode) and per clone; deleted ones kept, so an id is never
 /// reused. `dev`, `ino` and `born` (ns since the epoch) are stored as their
-/// 64 bits (SQLite's integers are signed).
+/// 64 bits (SQLite's integers are signed). `workspace_deletes`: each
+/// `workspace_delete` that deleted a workspace, by its `request_id` (what
+/// a retry is answered from; written with the record's `deleted`).
+/// `bare_clones`: when each of Atem's bare clones was first found with no
+/// worktree in its registry (`lifecycle::prune_bare`), until it has one
+/// again or is pruned.
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,
@@ -185,6 +190,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS workspaces_live_dir
 CREATE UNIQUE INDEX IF NOT EXISTS workspaces_live_clone
     ON workspaces(clone_bare, clone_worktree)
     WHERE state != 'deleted' AND clone_bare IS NOT NULL;
+CREATE TABLE IF NOT EXISTS workspace_deletes (
+    request_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    discard INTEGER NOT NULL CHECK (discard IN (0,1)),
+    principal TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bare_clones (
+    name TEXT PRIMARY KEY,
+    empty_since INTEGER NOT NULL
+);
 ";
 
 /// The workspaces table in `db`, made if missing.
@@ -233,6 +249,11 @@ impl WorkspaceDb {
 
     pub fn store(&self) -> WorkspaceStore<'_> {
         WorkspaceStore::new(&self.db, &self.repos)
+    }
+
+    /// Atem's bare clones (`<state>/repos`).
+    pub fn repos(&self) -> &Path {
+        &self.repos
     }
 }
 
@@ -418,6 +439,25 @@ pub const UNREAD_PROJECT: &str = "";
 /// when it gave up a directory's identity it could no longer follow (its
 /// `runtime.log` line says why).
 pub const DIRECTORY_GONE: &str = "directory gone";
+/// Why a created workspace's record became `deleted` when Atem removed it:
+/// a `workspace_delete` that discarded nothing, one with `discard: true`
+/// that discarded work, or the daily expiry (`lifecycle.rs`).
+pub const DELETED: &str = "deleted";
+pub const DISCARDED: &str = "discarded";
+pub const EXPIRED: &str = "expired";
+
+/// A `workspace_delete` that deleted its workspace, as recorded
+/// (`workspace_deletes`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteRequest {
+    pub request_id: String,
+    pub workspace_id: String,
+    pub discard: bool,
+    /// Its sender.
+    pub principal: String,
+    /// Unix ms on the host's wall clock.
+    pub at: u64,
+}
 
 /// Whether `new` is `old`'s directory renumbered by a remount (Linux): the
 /// same inode and birth time (both known), only the device changed.
@@ -1049,15 +1089,132 @@ impl<'a> WorkspaceStore<'a> {
     }
 
     /// A session ran in `id` at `now`: its last use, never moved back (an
-    /// error when there's no such record).
+    /// error when there's no such record). A `ready` one's reason (why the
+    /// last expiry kept it: `lifecycle.rs`) goes, its work having moved
+    /// since; the next expiry that finds it idle judges it again.
     pub fn touch(&self, id: &str, now: u64) -> rusqlite::Result<()> {
         let n = self.db.execute(
-            "UPDATE workspaces SET last_used=max(last_used, ?2) WHERE id=?1",
+            "UPDATE workspaces SET last_used=max(last_used, ?2),
+                reason=CASE WHEN state='ready' THEN NULL ELSE reason END
+            WHERE id=?1",
             params![id, now],
         )?;
         if n == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
+        Ok(())
+    }
+
+    /// Created workspace `id`, still `ready`, takes `reason` (why the expiry
+    /// kept it: its work, counted), or none.
+    pub fn set_reason(&self, id: &str, reason: Option<&str>) -> rusqlite::Result<()> {
+        self.db.execute(
+            "UPDATE workspaces SET reason=?2 WHERE id=?1 AND state='ready' AND kind='created'",
+            params![id, reason],
+        )?;
+        Ok(())
+    }
+
+    /// Created workspace `id`, which Atem just removed from disk, is
+    /// `deleted` with `reason` ([`DELETED`], [`DISCARDED`] or [`EXPIRED`]),
+    /// and the `workspace_delete` that asked for it (if one did) recorded
+    /// with it, in one IMMEDIATE transaction (never held across the disk's
+    /// or Git's work, done before). A record retired meanwhile because its
+    /// directory was found gone (Atem's own removal, read by a list) takes
+    /// the precise reason. Whether it was marked (false: no such record,
+    /// or one deleted for another reason).
+    pub fn mark_deleted(
+        &self,
+        id: &str,
+        reason: &str,
+        request: Option<&DeleteRequest>,
+    ) -> rusqlite::Result<bool> {
+        let tx = self.begin()?;
+        let n = self.db.execute(
+            "UPDATE workspaces SET state='deleted', reason=?2
+            WHERE id=?1 AND kind='created' AND (state!='deleted' OR reason=?3)",
+            params![id, reason, DIRECTORY_GONE],
+        )?;
+        if n == 1
+            && let Some(r) = request
+        {
+            self.db.execute(
+                "INSERT INTO workspace_deletes(request_id, workspace_id, discard, principal, at)
+                VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![r.request_id, r.workspace_id, r.discard, r.principal, r.at],
+            )?;
+        }
+        self.commit(tx)?;
+        Ok(n == 1)
+    }
+
+    /// The `workspace_delete` recorded under `request_id`, if one deleted
+    /// its workspace.
+    pub fn delete_request(&self, request_id: &str) -> rusqlite::Result<Option<DeleteRequest>> {
+        self.db
+            .query_row(
+                "SELECT request_id, workspace_id, discard, principal, at
+                FROM workspace_deletes WHERE request_id=?1",
+                [request_id],
+                |r| {
+                    Ok(DeleteRequest {
+                        request_id: r.get(0)?,
+                        workspace_id: r.get(1)?,
+                        discard: r.get(2)?,
+                        principal: r.get(3)?,
+                        at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Every created record of no repo, whatever its state (what a start
+    /// looks for tombstones of: `lifecycle::sweep`); one this build can't
+    /// read is left out.
+    pub fn created_plain(&self) -> rusqlite::Result<Vec<WorkspaceRow>> {
+        let mut q = self.db.prepare(&format!(
+            "SELECT {COLUMNS} FROM workspaces WHERE kind='created' AND repo IS NULL ORDER BY id"
+        ))?;
+        let raws = q.query_map([], raw_row)?;
+        let mut rows = Vec::new();
+        for raw in raws {
+            if let Some(row) = parse_row(&raw?) {
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Whether a live record names bare clone `bare` (`<slug>.git`) as its
+    /// workspace's clone.
+    pub fn clone_named(&self, bare: &str) -> rusqlite::Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspaces WHERE clone_bare=?1 AND state!='deleted')",
+            [bare],
+            |r| r.get(0),
+        )
+    }
+
+    /// When bare clone `name` was first found with no worktree, recorded
+    /// now (`now`) if it wasn't.
+    pub fn clone_empty_since(&self, name: &str, now: u64) -> rusqlite::Result<u64> {
+        self.db.execute(
+            "INSERT INTO bare_clones(name, empty_since) VALUES(?1, ?2)
+            ON CONFLICT(name) DO NOTHING",
+            params![name, now],
+        )?;
+        self.db.query_row(
+            "SELECT empty_since FROM bare_clones WHERE name=?1",
+            [name],
+            |r| r.get(0),
+        )
+    }
+
+    /// Bare clone `name` has a worktree again, or is gone: no longer empty.
+    pub fn clone_not_empty(&self, name: &str) -> rusqlite::Result<()> {
+        self.db
+            .execute("DELETE FROM bare_clones WHERE name=?1", [name])?;
         Ok(())
     }
 

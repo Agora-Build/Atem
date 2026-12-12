@@ -90,6 +90,8 @@ mod delegated_results_pass;
 mod delegated_send_pass;
 #[path = "workspace_bridge.rs"]
 mod workspace_bridge;
+#[path = "workspace_lifecycle.rs"]
+mod workspace_lifecycle;
 #[path = "workspace_requests.rs"]
 mod workspace_requests;
 
@@ -287,6 +289,18 @@ pub(super) struct State {
     /// reserved `starting`, handed to the launcher once it is ready
     /// (`hand_create`).
     creates: HashMap<String, workspace_bridge::CreateLaunch>,
+    /// The created workspaces being deleted or expired, off the pass, and
+    /// what was last read of their work (`workspace_lifecycle.rs`).
+    lifecycle: crate::runtime::workspaces::lifecycle::Lifecycle,
+    /// `atem status`'s `Workspaces:` counts as last read, when, and whether
+    /// they're to be read again at the next pass
+    /// (`refresh_workspaces_status`).
+    workspaces_status: Option<crate::runtime::protocol::WorkspacesStatus>,
+    status_at: Instant,
+    status_due: bool,
+    /// Tests: the wall clock the expiry judges idleness on.
+    #[cfg(test)]
+    expiry_now: Option<u64>,
     /// Tests: the free disk space a created workspace's checks read, in
     /// place of the disk's (`[workspaces] min_free_gb`).
     #[cfg(test)]
@@ -493,6 +507,12 @@ impl State {
             roots: std::sync::Mutex::new(None),
             preparing: Default::default(),
             creates: HashMap::new(),
+            lifecycle: Default::default(),
+            workspaces_status: None,
+            status_at: Instant::now(),
+            status_due: true,
+            #[cfg(test)]
+            expiry_now: None,
             #[cfg(test)]
             free_gb: None,
             kept_projects: KeptProjects::default(),
@@ -1726,11 +1746,12 @@ impl HostBridge {
         view.config = config;
     }
 
-    /// At an orderly stop: the Git of the workspaces being created killed
-    /// (none outlives the runtime; the next start settles what they left),
-    /// and the delegated clock's last reading written.
+    /// At an orderly stop: the Git of the workspaces being created, deleted
+    /// or expired killed (none outlives the runtime; the next start settles
+    /// what they left), and the delegated clock's last reading written.
     pub(super) fn work_close(&mut self) {
         self.work.preparing.kill_running();
+        self.work.lifecycle.kill_running();
         if let (Some(clock), Some(store)) = (self.work.clock.as_mut(), self.work.store.as_ref())
             && !self.work.error
         {
@@ -1754,6 +1775,8 @@ impl HostBridge {
         // The workspaces being created: what ended, the launches waiting
         // for them handed on or failed.
         self.prepare_pass();
+        // The workspaces being deleted or expired, and the daily expiry.
+        self.lifecycle_pass(cx.sessions);
         if Instant::now() >= self.work.read_due {
             self.take_reading();
         }
@@ -2678,10 +2701,20 @@ impl HostBridge {
             Request::WorkspaceBrowse { root, path, .. } => {
                 self.workspace_browse(&a, root, path, cx.sessions)
             }
-            // Deleting a created workspace isn't built yet.
-            Request::WorkspaceDelete { .. } => {
-                Err(workspace_bridge::busy(workspace_requests::DELETE_NOT_YET))
-            }
+            // Under the `view` op: any admitted caller may ask
+            // (`workspace_lifecycle.rs`).
+            Request::WorkspaceDelete {
+                request_id,
+                workspace_id,
+                discard,
+                ..
+            } => self.workspace_delete(
+                &a,
+                request_id,
+                workspace_id,
+                *discard == Some(true),
+                cx.sessions,
+            ),
             Request::Publish { .. }
             | Request::MessageQuery { .. }
             | Request::AttachmentPut { .. } => unreachable!(),
@@ -4025,12 +4058,13 @@ mod local_tests {
         use super::*;
         include!("host_routes_tests.rs");
     }
-    /// Launches into workspaces, routes by workspace, and listing and
-    /// browsing workspaces, beside the rig.
+    /// Launches into workspaces, routes by workspace, listing, browsing and
+    /// deleting workspaces, and their expiry, beside the rig.
     mod workspace_tests {
         use super::*;
         include!("workspace_bridge_tests.rs");
         include!("workspace_requests_tests.rs");
+        include!("workspace_lifecycle_tests.rs");
     }
     use crate::runtime::adopt::SpawnRequest;
     use crate::runtime::broker::{InProcess, Launcher};

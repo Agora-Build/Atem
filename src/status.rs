@@ -114,6 +114,11 @@ pub struct StatusReport {
     /// on a host that keeps the control feeds without having opted in,
     /// what it keeps and what ends it.
     pub host_senders: Option<Line>,
+    /// The runtime's created workspaces (`Workspaces:`,
+    /// designs/agent-workspaces.md §3, "Lifecycle"): how many, how many
+    /// aren't safe to remove and how many expire at the next daily expiry;
+    /// only with hosting on and a created workspace.
+    pub workspaces: Option<Line>,
     /// Host senders' encryption key (`Host key:`, host-work-v1 §11.5): from
     /// the key file, the current key's id, a pending one and the previous
     /// one with its deadline on the delegated clock. Only while the running
@@ -428,6 +433,13 @@ pub fn gather_full(
         } => status.host_senders.clone().map(Line::new),
         _ => None,
     };
+    let workspaces = match runtime {
+        Look::Running {
+            status: Some(status),
+            ..
+        } => status.workspaces.as_ref().and_then(workspaces_line),
+        _ => None,
+    };
     // What the running runtime runs, never this process's own environment.
     let senders = matches!(
         runtime,
@@ -475,6 +487,7 @@ pub fn gather_full(
         feeds,
         delegated,
         host_senders,
+        workspaces,
         host_key: host_key_line(src, senders),
         hosting: hosting_line(src),
         notes,
@@ -509,6 +522,27 @@ fn host_key_line(src: &Sources, senders: bool) -> Option<Line> {
         crate::runtime::host_clock::status_reading,
     )
     .map(Line::new)
+}
+
+/// `Workspaces:` (designs/agent-workspaces.md §3, "Lifecycle"): the created
+/// workspaces, then those with work not safe to remove and those due at
+/// the next expiry, when there are any (`Workspaces: 3 (1 with unpushed
+/// work, 1 expiring)`); none without a created workspace.
+fn workspaces_line(status: &crate::runtime::protocol::WorkspacesStatus) -> Option<Line> {
+    if status.total == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if status.unsafe_to_remove > 0 {
+        parts.push(format!("{} with unpushed work", status.unsafe_to_remove));
+    }
+    if status.expiring > 0 {
+        parts.push(format!("{} expiring", status.expiring));
+    }
+    Some(Line::new(match parts.is_empty() {
+        true => status.total.to_string(),
+        false => format!("{} ({})", status.total, parts.join(", ")),
+    }))
 }
 
 /// `Delegated:` (host-work-v1 §11.6 "On the host"): how many delegated
@@ -791,6 +825,9 @@ pub fn render(report: &StatusReport) -> String {
     if let Some(line) = &report.host_key {
         out.push_str(&format!("{:<16}{}\n", "Host key:", line.value));
     }
+    if let Some(line) = &report.workspaces {
+        out.push_str(&format!("{:<16}{}\n", "Workspaces:", line.value));
+    }
     if let Some(line) = &report.hosting {
         out.push_str(&format!("{:<16}{}\n", "Agent hosting:", line.value));
     }
@@ -1017,6 +1054,7 @@ pub(crate) mod tests {
             feeds: None,
             delegated: None,
             host_senders: None,
+            workspaces: None,
             host_key: None,
             hosting: None,
             notes: Vec::new(),
@@ -1172,6 +1210,7 @@ pub(crate) mod tests {
             feeds: None,
             delegated: None,
             host_senders: None,
+            workspaces: None,
             host_key: None,
             hosting: None,
             notes: Vec::new(),
@@ -1409,6 +1448,55 @@ pub(crate) mod tests {
             assert_eq!(
                 rendered.replace(&format!("Delegated:      {text}\n"), ""),
                 { render(&quiet) }
+            );
+        }
+    }
+
+    /// Agent workspaces §3, "Lifecycle": the runtime's `Workspaces:` line,
+    /// its created workspaces counted with those not safe to remove and
+    /// those due at the next expiry; only the total when neither; nothing
+    /// without a created workspace (the runtime sends none then, and a zero
+    /// total is no line either), the block as before the line existed.
+    #[test]
+    fn status_counts_created_workspaces() {
+        use crate::runtime::protocol::WorkspacesStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let src = Sources::in_dir(dir.path());
+        let with = |workspaces: Option<WorkspacesStatus>| {
+            gather_full(
+                &src,
+                None,
+                &running(RuntimeStatus {
+                    workspaces,
+                    ..Default::default()
+                }),
+            )
+        };
+        let quiet = with(None);
+        assert_eq!(quiet.workspaces, None);
+        assert!(!render(&quiet).contains("Workspaces"));
+        let none = WorkspacesStatus::default();
+        assert_eq!(with(Some(none)).workspaces, None);
+        for (status, text) in [
+            ((3, 1, 1), "3 (1 with unpushed work, 1 expiring)"),
+            ((12, 2, 0), "12 (2 with unpushed work)"),
+            ((2, 0, 1), "2 (1 expiring)"),
+            ((1, 0, 0), "1"),
+        ] {
+            let (total, unsafe_to_remove, expiring) = status;
+            let report = with(Some(WorkspacesStatus {
+                total,
+                unsafe_to_remove,
+                expiring,
+            }));
+            let rendered = render(&report);
+            assert!(
+                rendered.ends_with(&format!("\nWorkspaces:     {text}\n")),
+                "{rendered}"
+            );
+            assert_eq!(
+                rendered.replace(&format!("Workspaces:     {text}\n"), ""),
+                render(&quiet)
             );
         }
     }

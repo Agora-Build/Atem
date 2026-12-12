@@ -129,10 +129,6 @@ fn a_clone_a_fetch_and_worktrees_at_a_ref() {
             .unwrap_or(true),
         "no template"
     );
-    assert_eq!(
-        git.remote_default_branch(&bare).unwrap().as_deref(),
-        Some("main")
-    );
 
     // Detached at `main`.
     git.fetch_ref(&bare, &branch("main")).unwrap();

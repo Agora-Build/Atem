@@ -451,7 +451,8 @@ fn wr_a_list_of_many_records_answers_after_one_ask() {
 }
 
 /// Spec §4: listing and browsing need what launching needs: a caller
-/// allowed to launch no profile is `forbidden`, with its fixed detail.
+/// allowed to launch no profile is `forbidden`, with its fixed detail
+/// (deleting doesn't: the `view` op).
 #[test]
 fn wr_a_caller_who_may_launch_no_profile_is_refused() {
     local_test(async |root| {
@@ -468,7 +469,8 @@ fn wr_a_caller_who_may_launch_no_profile_is_refused() {
             wr_browse(&mut rig, &stranger, &top, "").unwrap_err(),
             refused
         );
-        // `workspace_delete` waits for created workspaces (Stage 2).
+        // `workspace_delete` is in the `view` op: launching nothing, the
+        // caller is still answered (no such workspace).
         let req = hw::Request::WorkspaceDelete {
             v: 1,
             id: uuid::Uuid::new_v4().to_string(),
@@ -478,8 +480,8 @@ fn wr_a_caller_who_may_launch_no_profile_is_refused() {
             discard: None,
         };
         assert_eq!(
-            wr_ask(&mut rig, Some(&ws_phone()), req).unwrap_err(),
-            ws_refused("busy", "deleting workspaces isn't available yet")
+            wr_ask(&mut rig, Some(&stranger), req).unwrap_err(),
+            ws_refused("forbidden", "no such workspace")
         );
     });
 }

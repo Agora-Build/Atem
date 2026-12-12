@@ -3463,9 +3463,9 @@ fn route_lines(route: &Route, named: &dyn Fn(&[String]) -> String) -> Vec<String
 
 /// What `atem runtime check` prints of the owner's bounds: the workspace
 /// roots (and, while hosting is off, why they wouldn't do once it is on),
-/// the limits on created workspaces (`idle_days` marked as not used yet:
-/// no expiry is built), and the repos Atem may clone with their ref
-/// patterns, warning for a repo whose key isn't its url's normalized key.
+/// the limits on created workspaces (with what `idle_days` does), and the
+/// repos Atem may clone with their ref patterns, warning for a repo whose
+/// key isn't its url's normalized key.
 fn bounds_lines(config: &Config) -> Vec<String> {
     let w = &config.workspaces;
     let mut lines = vec![format!("Workspace roots: {}", w.roots.join(", "))];
@@ -3474,8 +3474,12 @@ fn bounds_lines(config: &Config) -> Vec<String> {
     {
         lines.push(format!("  not usable once hosting is on: {error:#}"));
     }
+    let expiry = match w.idle_days {
+        0 => "created workspaces never expire".to_string(),
+        n => format!("a created Git workspace idle {n} days, with nothing unsaved, expires"),
+    };
     lines.push(format!(
-        "Created workspaces' limits: max = {}; min_free_gb = {}; idle_days = {} (no expiry yet)",
+        "Created workspaces' limits: max = {}; min_free_gb = {}; idle_days = {} ({expiry})",
         w.max, w.min_free_gb, w.idle_days
     ));
     lines.push(format!("{} repo(s) Atem may clone.", config.repos.len()));
@@ -6672,10 +6676,10 @@ profile_id = "backend-codex"
             "{warned:?}"
         );
         assert!(warned[1].contains("names no host and path"), "{warned:?}");
-        // The limits on created workspaces and the repos; no expiry yet.
+        // The limits on created workspaces (what `idle_days` does) and the repos.
         let lines = bounds_lines(&config);
         for what in [
-            "max = 64; min_free_gb = 10; idle_days = 14 (no expiry yet)",
+            "max = 64; min_free_gb = 10; idle_days = 14 (a created Git workspace idle 14 days, with nothing unsaved, expires)",
             "0 repo(s) Atem may clone.",
         ] {
             assert!(lines.iter().any(|line| line.contains(what)), "{lines:?}");

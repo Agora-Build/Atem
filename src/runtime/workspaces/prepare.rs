@@ -26,7 +26,9 @@
 //!    [`write_marker`]) or a locked worktree ([`Git::worktree_add`]),
 //!    detached at the ref or on the new branch. Steps 3 and 4, and an
 //!    empty directory's marker, are one preparation's at a time in the
-//!    process (two creates never nest); Git runs outside that.
+//!    process (two creates never nest); Git runs outside that. A Git
+//!    workspace's steps 2 to 5 hold its repo's clone ([`hold`]): no removal
+//!    or pruning runs Git on it meanwhile.
 //! 6. its record `ready` with what its content proves (a clone's names),
 //!    and its facts read for the launch (its project, the clones on its
 //!    way down: [`DirFacts`]).
@@ -36,7 +38,8 @@
 //! is still the directory made and holds no work, [`remove_made`]) and
 //! leaves the record `failed`. Every reason is a fixed text that names no path or URL (it is
 //! shown to remote callers with the record); Git's own words go to
-//! `runtime.log` only.
+//! `runtime.log` only, in the one line each preparation writes there (made
+//! or not, naming the workspace, its place, repo, ref and who asked).
 //!
 //! The launch's record (`host-work.sqlite`) is reserved before any of this,
 //! when the request is accepted: `starting` while its workspace is
@@ -50,7 +53,7 @@
 //! a repo's clone and fetch run once at a time and the creates behind it
 //! share its clone; an empty directory's at once; none before [`settle`]
 //! ended. Blocking work all of it, never on the async pass.
-use super::git::{Git, Groups};
+use super::git::{Git, Groups, hold};
 use super::{
     CloneName, MARKER, NewSpot, PathRefusal, Resolved, Roots, StoreError, UNREAD_PROJECT,
     WorkspaceDb, WorkspaceRow, atem_clone_of, bare_name, make_dir, marker_id, nesting, repos_dir,
@@ -169,6 +172,26 @@ impl CreatePlan {
         }
     }
 
+    /// Its workspace for `runtime.log` (`lifecycle::describe`): its id,
+    /// where it goes as the request named it, its repo and ref.
+    fn described(&self) -> String {
+        let (root, path) = self
+            .roots
+            .spot_of(
+                self.at.as_ref(),
+                self.name.as_deref(),
+                self.kind.repo(),
+                &self.id,
+            )
+            .map(|(root, path, _)| (root, path))
+            .unwrap_or_else(|_| ("?".into(), "?".into()));
+        let (r, branch) = match &self.kind {
+            CreateKind::Empty => (None, None),
+            CreateKind::Git { r, branch, .. } => (Some(r), branch.as_deref()),
+        };
+        super::lifecycle::describe(&self.id, &root, &path, self.kind.repo(), r, branch)
+    }
+
     /// The free space where `dir` would go ([`free_gb`]).
     fn free(&self, dir: &Path) -> std::io::Result<u64> {
         #[cfg(test)]
@@ -191,13 +214,9 @@ pub enum Prepared {
         facts: DirFacts,
     },
     /// Nothing left of it (but a directory not proven its own, kept), its
-    /// record (if any) `failed` with `reason`; `cause` (Git's words, an
-    /// error) for `runtime.log` only.
-    Failed {
-        id: String,
-        reason: &'static str,
-        cause: Option<String>,
-    },
+    /// record (if any) `failed` with `reason` (its `runtime.log` line, with
+    /// Git's words, written already).
+    Failed { reason: &'static str },
 }
 
 /// A step that failed: the reason (fixed), and the cause.
@@ -249,20 +268,37 @@ pub fn free_gb(dir: &Path) -> std::io::Result<u64> {
     Err(last.unwrap_or_else(|| std::io::Error::other("no directory to read")))
 }
 
-/// `plan` prepared ([`Prepared`]): every step in the module's order.
+/// `plan` prepared ([`Prepared`]): every step in the module's order, and
+/// one `runtime.log` line naming the workspace, its place, repo, ref and the
+/// principal that asked (designs/agent-workspaces.md §7, "Who did what").
 /// Blocking (the disk, Git and the records).
 pub fn run(plan: &CreatePlan) -> Prepared {
     match prepare(plan) {
-        Ok((at, facts)) => Prepared::Ready {
-            id: plan.id.clone(),
-            at,
-            facts,
-        },
-        Err(Failure { reason, cause }) => Prepared::Failed {
-            id: plan.id.clone(),
-            reason,
-            cause,
-        },
+        Ok((at, facts)) => {
+            eprintln!(
+                "atem runtime: workspace {} created for {}",
+                plan.described(),
+                super::one_line(&plan.created_by)
+            );
+            Prepared::Ready {
+                id: plan.id.clone(),
+                at,
+                facts,
+            }
+        }
+        Err(Failure { reason, cause }) => {
+            // Git's words (paths, a URL) for runtime.log only.
+            let why = cause
+                .as_ref()
+                .map(|cause| format!(" ({})", super::one_line(cause)))
+                .unwrap_or_default();
+            eprintln!(
+                "atem runtime: workspace {} couldn't be created for {}: {reason}{why}",
+                plan.described(),
+                super::one_line(&plan.created_by)
+            );
+            Prepared::Failed { reason }
+        }
     }
 }
 
@@ -281,7 +317,12 @@ fn prepare(plan: &CreatePlan) -> Result<(Resolved, DirFacts), Failure> {
         return Err(failed(NO_ROOM));
     }
     // 2. A Git workspace's clone and ref, and the commit its worktree
-    // starts from.
+    // starts from, the clone held through step 5 (no removal or pruning
+    // runs Git on it meanwhile).
+    let _held = plan
+        .kind
+        .repo()
+        .map(|repo| hold(&repos.join(bare_name(repo))));
     let (bare, start) = match &plan.kind {
         CreateKind::Empty => (None, None),
         CreateKind::Git { repo, r, branch } => {
@@ -648,6 +689,8 @@ pub fn settle(state: &Path, roots: &Roots, git: &Git) {
         };
         eprintln!("atem runtime: workspace {}: {INTERRUPTED}; {what}", row.id);
     }
+    // What a removal stopped half way left (its tombstones).
+    super::lifecycle::sweep(state, roots, &db);
 }
 
 /// A preparation under way: its launch request, its workspace's id, and
@@ -656,6 +699,10 @@ pub fn settle(state: &Path, roots: &Roots, git: &Git) {
 struct Running {
     request: String,
     id: String,
+    /// Its workspace for `runtime.log` ([`CreatePlan::described`]), and who
+    /// asked.
+    described: String,
+    created_by: String,
     job: Job<Prepared>,
     given_up: bool,
 }
@@ -709,6 +756,12 @@ impl Preparing {
     /// Whether the last run's are still to be settled (not started yet).
     pub fn settle_due(&self) -> bool {
         matches!(self.settle, Settle::Due)
+    }
+
+    /// Whether the last run's were settled (its tombstones swept too): the
+    /// daily expiry waits for it.
+    pub fn settled(&self) -> bool {
+        matches!(self.settle, Settle::Done)
     }
 
     /// The last run's settled now, in the background ([`settle`]), unless
@@ -782,13 +835,14 @@ impl Preparing {
                 // until its thread ends (a later poll says so).
                 Polled::Gone => {
                     running.given_up = true;
+                    eprintln!(
+                        "atem runtime: workspace {} couldn't be created for {}: {NOT_ENDED}",
+                        running.described,
+                        super::one_line(&running.created_by)
+                    );
                     out.push((
                         running.request.clone(),
-                        Prepared::Failed {
-                            id: running.id.clone(),
-                            reason: NOT_ENDED,
-                            cause: None,
-                        },
+                        Prepared::Failed { reason: NOT_ENDED },
                     ));
                     continue;
                 }
@@ -814,10 +868,11 @@ impl Preparing {
             let job_plan = plan.clone();
             match self.budget.spawn(move || run(&job_plan)) {
                 Some(job) => {
-                    let id = plan.id;
                     let running = Running {
                         request,
-                        id,
+                        described: plan.described(),
+                        created_by: plan.created_by,
+                        id: plan.id,
                         job,
                         given_up: false,
                     };

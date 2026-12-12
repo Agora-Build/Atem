@@ -5,8 +5,9 @@
 //! async pass.
 //!
 //! [`Git`] is what created workspaces do with Atem's bare clones
-//! (designs/agent-workspaces.md §3, "Where created workspaces go"): clone,
-//! fetch one ref, add and remove worktrees, delete a branch. Each of its
+//! (designs/agent-workspaces.md §3, "Where created workspaces go" and
+//! "Lifecycle"): clone, fetch one ref, add, list and remove worktrees,
+//! delete a branch; one job's Git on a clone at a time ([`hold`]). Each of its
 //! calls runs no hook (the clone's own, or the user's `core.hooksPath`) and
 //! no fsmonitor, and writes worktree links as absolute paths; a ref is named
 //! fully qualified (`refs/heads/…`, `refs/tags/…`), after `--` wherever Git
@@ -563,6 +564,18 @@ impl Git {
     /// (no `--force`: one holding changes or files Git doesn't ignore
     /// stays, locked again).
     pub fn worktree_remove(&self, bare: &Path, dir: &Path) -> Result<(), GitError> {
+        self.remove_worktree(bare, dir, false)
+    }
+
+    /// [`Git::worktree_remove`] with `--force`: its uncommitted changes and
+    /// the files Git doesn't ignore go too. Only for a `workspace_delete`
+    /// with `discard: true`, once what it discards was listed
+    /// (`lifecycle.rs`).
+    pub fn worktree_remove_discarding(&self, bare: &Path, dir: &Path) -> Result<(), GitError> {
+        self.remove_worktree(bare, dir, true)
+    }
+
+    fn remove_worktree(&self, bare: &Path, dir: &Path, force: bool) -> Result<(), GitError> {
         let unlock: [&OsStr; 4] = [
             "worktree".as_ref(),
             "unlock".as_ref(),
@@ -571,12 +584,11 @@ impl Git {
         ];
         // Not locked (any more): nothing to do.
         let _ = self.on(bare, &unlock, self.other);
-        let remove: [&OsStr; 4] = [
-            "worktree".as_ref(),
-            "remove".as_ref(),
-            "--".as_ref(),
-            dir.as_os_str(),
-        ];
+        let mut remove: Vec<&OsStr> = vec!["worktree".as_ref(), "remove".as_ref()];
+        if force {
+            remove.push("--force".as_ref());
+        }
+        remove.extend(["--".as_ref(), dir.as_os_str()]);
         let removed = self.on(bare, &remove, self.other).map(drop);
         if removed.is_err() {
             let lock: [&OsStr; 6] = [
@@ -622,23 +634,101 @@ impl Git {
         }
     }
 
-    /// The branch `bare`'s `origin` names as its default (its `HEAD`), as
-    /// the remote says now; none when it names none.
-    // Created workspaces' lifecycle (Stage 2): a remote's default branch.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn remote_default_branch(&self, bare: &Path) -> Result<Option<String>, GitError> {
-        let out = self.on(
-            bare,
-            &["ls-remote", "--symref", "origin", "HEAD"],
-            self.fetch,
-        )?;
-        Ok(out.lines().find_map(|line| {
-            let (target, name) = line.strip_prefix("ref: ")?.split_once('\t')?;
-            (name == "HEAD")
-                .then(|| target.strip_prefix("refs/heads/"))
-                .flatten()
-                .map(str::to_string)
-        }))
+    /// `bare`'s registry of worktrees, as `git worktree list --porcelain`
+    /// lists them (the bare clone itself left out): each one's path, its
+    /// `HEAD` commit, its branch and whether it is locked. One whose
+    /// directory is gone is listed while its metadata stays (a locked one's
+    /// always: neither Git's prune nor Atem's drops it).
+    pub fn worktrees(&self, bare: &Path) -> Result<Vec<Worktree>, GitError> {
+        let list = self.on(bare, &["worktree", "list", "--porcelain"], self.other)?;
+        let mut out = Vec::new();
+        for entry in list.split("\n\n") {
+            let mut wt = Worktree::default();
+            let mut is_bare = false;
+            for line in entry.lines() {
+                let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+                match key {
+                    "worktree" => wt.path = PathBuf::from(value),
+                    "HEAD" => wt.head = Some(value.to_string()),
+                    "branch" => wt.branch = value.strip_prefix("refs/heads/").map(str::to_string),
+                    "locked" => wt.locked = true,
+                    "bare" => is_bare = true,
+                    _ => {}
+                }
+            }
+            if !is_bare && !wt.path.as_os_str().is_empty() {
+                out.push(wt);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A worktree in a bare clone's registry ([`Git::worktrees`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Worktree {
+    /// Its directory, as Git recorded it (absolute).
+    pub path: PathBuf,
+    /// The commit its `HEAD` is at (none before its first).
+    pub head: Option<String>,
+    /// The branch it is on (none: detached).
+    pub branch: Option<String>,
+    pub locked: bool,
+}
+
+impl Worktree {
+    /// Whether it is the worktree at `dir`, either spelling of either path
+    /// (as given, or canonicalized).
+    pub fn is_at(&self, dir: &Path) -> bool {
+        let canonical = |p: &Path| std::fs::canonicalize(p).ok();
+        self.path == dir
+            || canonical(&self.path).is_some_and(|p| p == dir || Some(p) == canonical(dir))
+    }
+}
+
+/// The bare clones whose Git a job holds now (one job at a time per clone,
+/// process-wide: a preparation's clone, fetch and worktree add; a delete's
+/// or the expiry's fetch, checks and removal; the pruning of a clone), and
+/// what wakes one waiting for its clone.
+static HELD: (std::sync::Mutex<Vec<PathBuf>>, std::sync::Condvar) =
+    (std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new());
+
+/// A bare clone held ([`hold`]), let go when dropped.
+#[derive(Debug)]
+pub struct Held(PathBuf);
+
+/// `bare` held by this job, waiting while another holds it: at most one job
+/// runs Git on a clone at a time (designs/agent-workspaces.md §3, "At most
+/// one clone or fetch job per repo"), and none prunes a clone another uses.
+/// Known by its store's canonical path and its name (a worktree's `.git`
+/// may name the store by another spelling; the clone itself may not exist
+/// yet). Blocking.
+pub fn hold(bare: &Path) -> Held {
+    let key = match (bare.parent().map(std::fs::canonicalize), bare.file_name()) {
+        (Some(Ok(store)), Some(name)) => store.join(name),
+        _ => bare.to_path_buf(),
+    };
+    let (held, freed) = &HELD;
+    let mut list = held
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while list.contains(&key) {
+        list = freed
+            .wait(list)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    list.push(key.clone());
+    Held(key)
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let (held, freed) = &HELD;
+        let mut list = held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        list.retain(|b| *b != self.0);
+        freed.notify_all();
     }
 }
 

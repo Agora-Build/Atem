@@ -1756,6 +1756,7 @@ impl Server {
             clock: self.bridge.as_ref().and_then(HostBridge::clock_status),
             feeds: self.bridge.as_ref().and_then(HostBridge::feeds_status),
             delegated: self.bridge.as_ref().and_then(HostBridge::delegated_status),
+            workspaces: self.bridge.as_ref().and_then(HostBridge::workspaces_status),
             host_senders: self
                 .bridge
                 .as_ref()
@@ -1781,6 +1782,12 @@ impl Server {
                 .is_some_and(HostBridge::creating_workspaces)
         {
             Some("a session is starting")
+        } else if self
+            .bridge
+            .as_ref()
+            .is_some_and(HostBridge::removing_workspaces)
+        {
+            Some("a workspace is being deleted")
         } else {
             None
         };

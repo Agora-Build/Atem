@@ -39,6 +39,7 @@
 //! Refusals sent to a remote caller name no path: only fixed details
 //! ([`crate::runtime::workspaces::PathRefusal::detail`]'s and this
 //! module's).
+use super::workspace_lifecycle::BEING_DELETED;
 use super::*;
 use crate::runtime::collab::SendWorkspace;
 use crate::runtime::host_work::{Route, ref_allowed};
@@ -78,7 +79,7 @@ pub(in crate::runtime) const READING_PROJECT: &str = "reading the workspace's pr
 /// again shortly, it reads again.
 pub(in crate::runtime) const PROJECT_UNREAD: &str = "the workspace's project couldn't be read";
 /// A workspace id no live record has (or whose directory is gone).
-const NO_SUCH_WORKSPACE: &str = "no such workspace";
+const NO_SUCH_WORKSPACE: &str = crate::runtime::workspaces::lifecycle::NO_SUCH_WORKSPACE;
 /// A root itself, which is never a workspace (Atem's reading; the wire's
 /// `{root, path}` never names it, and a record of one, left by an earlier
 /// build, isn't launched).
@@ -88,7 +89,7 @@ const WORKSPACE_DELETED: &str = "the workspace was deleted";
 /// A created workspace whose preparation failed.
 const WORKSPACE_FAILED: &str = "the workspace failed to be prepared";
 /// A created workspace still being prepared.
-const WORKSPACE_PREPARING: &str = "the workspace is being prepared";
+const WORKSPACE_PREPARING: &str = crate::runtime::workspaces::lifecycle::PREPARING;
 /// The workspace records can't be read or written now.
 pub(in crate::runtime) const RECORDS_UNAVAILABLE: &str = "workspace records unavailable";
 /// A record that decides which workspace a directory is can't be checked
@@ -96,13 +97,14 @@ pub(in crate::runtime) const RECORDS_UNAVAILABLE: &str = "workspace records unav
 const RECORD_UNCHECKED: &str = "the workspace's record can't be checked";
 /// A recorded workspace whose directory can't be checked on disk now
 /// (`Validity::Unusable`): asked again later, it may be.
-const WORKSPACE_UNCHECKED: &str = "the workspace can't be checked now";
+const WORKSPACE_UNCHECKED: &str = crate::runtime::workspaces::lifecycle::UNCHECKED;
 /// The configured roots don't check on disk now.
 pub(in crate::runtime) const ROOTS_UNAVAILABLE: &str = "workspace roots unavailable";
 /// A scoped caller's `projects` don't hold the workspace's project.
 const OUT_OF_SCOPE: &str = "the workspace's project isn't in the caller's scope";
 /// A scoped caller's comparison with the workspace's project is pending.
-const SCOPE_PENDING: &str = "the workspace's project is being compared with the caller's scope";
+pub(in crate::runtime) const SCOPE_PENDING: &str =
+    "the workspace's project is being compared with the caller's scope";
 /// A send with `--launch` whose route needs a workspace it doesn't name.
 pub(in crate::runtime) const LAUNCH_NEEDS_WORKSPACE: &str =
     "--launch needs --workspace, --path or --create";
@@ -110,14 +112,23 @@ pub(in crate::runtime) const LAUNCH_NEEDS_WORKSPACE: &str =
 pub(in crate::runtime) fn forbidden(detail: &'static str) -> HostWorkError {
     HostWorkError {
         code: "forbidden",
-        detail: Some(detail),
+        detail: Some(detail.into()),
     }
 }
 
 pub(in crate::runtime) fn busy(detail: &'static str) -> HostWorkError {
     HostWorkError {
         code: "busy",
-        detail: Some(detail),
+        detail: Some(detail.into()),
+    }
+}
+
+/// `error`'s fixed detail (a refusal's own text, none made for it), else
+/// its code.
+fn static_detail(error: &HostWorkError) -> &'static str {
+    match error.detail {
+        Some(std::borrow::Cow::Borrowed(detail)) => detail,
+        _ => error.code,
     }
 }
 
@@ -179,10 +190,12 @@ impl From<HostWorkError> for LaunchWorkspaceError {
     /// the rest may clear. (The read of the project, which waits, is told
     /// apart where it is asked for: `local_launch_workspace`.)
     fn from(error: HostWorkError) -> Self {
-        let detail = error.detail.unwrap_or(error.code);
         match error.code {
-            "forbidden" => Self::Refused(format!("the launch's workspace: {detail}")),
-            _ => Self::Unavailable(detail),
+            "forbidden" => Self::Refused(format!(
+                "the launch's workspace: {}",
+                error.detail.as_deref().unwrap_or(error.code)
+            )),
+            _ => Self::Unavailable(static_detail(&error)),
         }
     }
 }
@@ -295,7 +308,7 @@ impl HostBridge {
 
     /// `at`'s facts (its project, the clones on its way down), read off the
     /// pass (ruling R7): none while they're being read.
-    fn dir_facts(&self, at: &Resolved) -> Option<DirFacts> {
+    pub(in crate::runtime) fn dir_facts(&self, at: &Resolved) -> Option<DirFacts> {
         self.work
             .facts
             .lock()
@@ -364,6 +377,11 @@ impl HostBridge {
             // `host_launch` takes it apart (`launch_create`).
             WorkspaceSpec::Create { .. } => return Err(forbidden(CREATE_ONLY_AT_LAUNCH)),
             WorkspaceSpec::Id { id } => {
+                // One a delete or the expiry is removing: never a session
+                // there.
+                if self.work.lifecycle.held(id) {
+                    return Err(busy(BEING_DELETED));
+                }
                 let validity = {
                     let db = self.workspace_db().ok_or(busy(RECORDS_UNAVAILABLE))?;
                     let store = db.store();
@@ -451,6 +469,10 @@ impl HostBridge {
                 StoreError::Root => forbidden(ROOT_ITSELF),
             })?;
         launchable(&row)?;
+        // One a delete or the expiry is removing: never a session there.
+        if self.work.lifecycle.held(&row.id) {
+            return Err(busy(BEING_DELETED));
+        }
         Ok(ResolvedWorkspace::of(
             at,
             row.id,
@@ -738,13 +760,14 @@ impl HostBridge {
                 return HostLaunchWorkspace::Refused(format!(
                     "route `{}`'s workspace: {}",
                     route.id,
-                    refusal.detail.unwrap_or(refusal.code)
+                    refusal.detail.as_deref().unwrap_or(refusal.code)
                 ));
             }
             Err(refusal) => {
-                return HostLaunchWorkspace::Unavailable(
-                    refusal.detail.unwrap_or(RECORDS_UNAVAILABLE),
-                );
+                return HostLaunchWorkspace::Unavailable(match refusal.detail {
+                    Some(std::borrow::Cow::Borrowed(detail)) => detail,
+                    _ => RECORDS_UNAVAILABLE,
+                });
             }
         };
         // The workspace whose record it is (a created one enclosing it,
@@ -1011,12 +1034,8 @@ impl HostBridge {
                         create.ready = Some((at, facts));
                     }
                 }
-                Prepared::Failed { id, reason, cause } => {
-                    // Git's words (paths, a URL) for runtime.log only.
-                    let cause = cause
-                        .map(|cause| format!(" ({})", one_line(&cause)))
-                        .unwrap_or_default();
-                    eprintln!("atem runtime: workspace {id} couldn't be created: {reason}{cause}");
+                // Its line (with Git's words) in runtime.log already.
+                Prepared::Failed { reason } => {
                     self.fail_create(
                         &request,
                         &format!("its workspace couldn't be created: {reason}"),
@@ -1159,18 +1178,4 @@ impl HostBridge {
             .as_ref()
             .is_some_and(|id| self.route_covers(route, id))
     }
-}
-
-/// `text` on one line for `runtime.log` (its control characters as spaces),
-/// at most 512 bytes of it.
-fn one_line(text: &str) -> String {
-    let mut line = String::new();
-    for c in text.trim().chars() {
-        if line.len() + c.len_utf8() > 512 {
-            line.push('…');
-            break;
-        }
-        line.push(if c.is_control() { ' ' } else { c });
-    }
-    line
 }

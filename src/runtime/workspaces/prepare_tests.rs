@@ -111,7 +111,7 @@ fn branch(name: &str) -> RefName {
 fn ready(prepared: Prepared) -> (String, Resolved, crate::runtime::workspace_launch::DirFacts) {
     match prepared {
         Prepared::Ready { id, at, facts } => (id, at, facts),
-        Prepared::Failed { reason, cause, .. } => panic!("failed: {reason} ({cause:?})"),
+        Prepared::Failed { reason } => panic!("failed: {reason}"),
     }
 }
 
@@ -249,10 +249,7 @@ fn refusals_before_anything_is_made() {
         repo.url = format!("file://{}", rig.fx.base.join("nowhere.git").display());
     }
     match run(&broken) {
-        Prepared::Failed { reason, cause, .. } => {
-            assert_eq!(reason, "the repo couldn't be cloned");
-            assert!(cause.is_some());
-        }
+        Prepared::Failed { reason } => assert_eq!(reason, "the repo couldn't be cloned"),
         Prepared::Ready { .. } => panic!("cloned nothing"),
     }
     assert!(rig.record(&broken.id).is_none());

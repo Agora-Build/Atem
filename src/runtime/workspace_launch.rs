@@ -112,7 +112,31 @@ impl GitWork {
         deadline: Instant,
         slots: Option<&Slots>,
     ) -> GitWork {
-        use super::workspaces::git::{GitError, run};
+        Self::read_into(at, per_call, deadline, slots, None)
+    }
+
+    /// [`GitWork::read`], with what the work is listed (a created
+    /// workspace's removal: what it would lose, `lifecycle.rs`): its
+    /// uncommitted entries and its unpushed commits, the first
+    /// [`MAX_LISTED`] of each, and how many there are. Nothing is listed
+    /// when Git couldn't tell. Blocking.
+    pub fn listed(at: &Resolved, per_call: Duration, deadline: Instant) -> (GitWork, WorkList) {
+        let mut list = WorkList::default();
+        let work = Self::read_into(at, per_call, deadline, None, Some(&mut list));
+        if work.unknown {
+            list = WorkList::default();
+        }
+        (work, list)
+    }
+
+    fn read_into(
+        at: &Resolved,
+        per_call: Duration,
+        deadline: Instant,
+        slots: Option<&Slots>,
+        mut list: Option<&mut WorkList>,
+    ) -> GitWork {
+        use super::workspaces::git::{GitError, MAX_OUTPUT, run};
         if !git_on_the_way(at) {
             return GitWork::default();
         }
@@ -141,7 +165,20 @@ impl GitWork {
             "--ignore-submodules=none",
         ];
         let dirty = match run(at.dir(), &status, left()) {
-            Ok(changes) => !changes.trim().is_empty(),
+            Ok(changes) => {
+                if let Some(list) = list.as_deref_mut() {
+                    let entries: Vec<&str> = changes.lines().filter(|l| !l.is_empty()).collect();
+                    list.file_count = entries.len();
+                    // Cut at the output's bound: a lower bound.
+                    list.files_cut = changes.len() >= MAX_OUTPUT;
+                    list.files = entries
+                        .iter()
+                        .take(MAX_LISTED)
+                        .map(|e| e.to_string())
+                        .collect();
+                }
+                !changes.trim().is_empty()
+            }
             Err(_) => return GitWork::UNKNOWN,
         };
         let head = ["rev-parse", "--verify", "--quiet", "HEAD"];
@@ -149,19 +186,94 @@ impl GitWork {
             // No commit yet.
             Err(GitError::Failed { .. }) => false,
             Err(_) => return GitWork::UNKNOWN,
-            Ok(_) => {
-                let commits = ["rev-list", "-n", "1", "HEAD", "--not", "--remotes"];
-                match run(at.dir(), &commits, left()) {
-                    Ok(commits) => !commits.trim().is_empty(),
-                    Err(_) => return GitWork::UNKNOWN,
+            Ok(_) => match list {
+                None => {
+                    let commits = ["rev-list", "-n", "1", "HEAD", "--not", "--remotes"];
+                    match run(at.dir(), &commits, left()) {
+                        Ok(commits) => !commits.trim().is_empty(),
+                        Err(_) => return GitWork::UNKNOWN,
+                    }
                 }
-            }
+                Some(list) => {
+                    let count = ["rev-list", "--count", "HEAD", "--not", "--remotes"];
+                    let Some(n) = run(at.dir(), &count, left())
+                        .ok()
+                        .and_then(|n| n.trim().parse::<usize>().ok())
+                    else {
+                        return GitWork::UNKNOWN;
+                    };
+                    if n > 0 {
+                        let max = MAX_LISTED.to_string();
+                        let commits = [
+                            "-c",
+                            "log.showSignature=false",
+                            "log",
+                            "--no-color",
+                            "--no-decorate",
+                            "--format=%h %s",
+                            "-n",
+                            &max,
+                            "HEAD",
+                            "--not",
+                            "--remotes",
+                        ];
+                        match run(at.dir(), &commits, left()) {
+                            Ok(out) => list.commits = out.lines().map(str::to_string).collect(),
+                            Err(_) => return GitWork::UNKNOWN,
+                        }
+                    }
+                    list.commit_count = n;
+                    n > 0
+                }
+            },
         };
         GitWork {
             dirty,
             unpushed,
             unknown: false,
         }
+    }
+}
+
+/// The most of a checkout's uncommitted entries, and of its unpushed
+/// commits, a [`WorkList`] names (`runtime.log` lists them so when they're
+/// discarded).
+pub const MAX_LISTED: usize = 32;
+
+/// A checkout's work, listed ([`GitWork::listed`]): its uncommitted entries
+/// (`git status --porcelain`'s lines: tracked changes and untracked files
+/// Git doesn't ignore, an untracked directory as one) and its unpushed
+/// commits (`<abbreviated id> <subject>`), the first [`MAX_LISTED`] of each,
+/// and how many there are (`files_cut`: the entries were more than Git's
+/// output bound holds, so their count is a lower bound).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkList {
+    pub files: Vec<String>,
+    pub file_count: usize,
+    pub files_cut: bool,
+    pub commits: Vec<String>,
+    pub commit_count: usize,
+}
+
+impl WorkList {
+    /// What a removal would lose, counted for people ("3 uncommitted files,
+    /// 2 unpushed commits"); none when nothing.
+    pub fn reason(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.file_count > 0 {
+            let more = if self.files_cut { "+" } else { "" };
+            parts.push(match self.file_count {
+                1 if !self.files_cut => "1 uncommitted file".to_string(),
+                n => format!("{n}{more} uncommitted files"),
+            });
+        }
+        if self.commit_count > 0 {
+            parts.push(match self.commit_count {
+                1 => "1 unpushed commit".to_string(),
+                n => format!("{n} unpushed commits"),
+            });
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
     }
 }
 

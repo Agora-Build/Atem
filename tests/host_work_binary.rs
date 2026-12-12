@@ -4472,3 +4472,137 @@ fn codex_is_refused_in_a_clone_and_a_failed_create_says_why() {
     );
     rig.sandbox.track();
 }
+
+/// `dev`'s `request` asked again until `done` takes its answer (a delete is
+/// `busy` while its job runs off the pass): the answer.
+fn asked_until(
+    dev: &mut Dev,
+    r: &mut Router,
+    request: &Value,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let answer = dev.request(r, request.clone());
+        if done(&answer) {
+            return answer;
+        }
+        assert!(Instant::now() < deadline, "{answer}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Agent workspaces (designs/agent-workspaces.md §3, "Explicit delete";
+/// §4, `workspace_delete`): a native creates a worktree of an allowed repo
+/// with its launch, and a commit is made there without pushing. Its delete
+/// is refused while the session runs, then, the session stopped, `busy`
+/// with the commit counted; with `discard: true` it goes (the directory
+/// gone), and runtime.log names the workspace, its repo, who deleted it,
+/// and the commit discarded.
+#[test]
+fn a_created_workspace_with_unpushed_work_goes_only_with_discard() {
+    let src = tempfile::tempdir().unwrap();
+    let url = fixture_repo(src.path());
+    let mut rig = Rig::prepared("claude", |_| {});
+    with_repos(
+        &rig,
+        &format!("[[repos]]\nrepo = \"example.com/fixture/repo\"\nurl = \"{url}\"\n"),
+    );
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
+    let rid = uuid();
+    let launch = json!({"op":"host_launch","host":host(),"request_id":rid,
+        "profile_id":"backend","profile_revision":1,
+        "expires_at":r9log::host_now().wall_ms + 120_000,
+        "workspace":{"create":{"repo":"example.com/fixture/repo","ref":{"branch":"main"}}}});
+    assert_eq!(
+        dev.request(&mut r, launch)["result"]["launch"]["state"],
+        "starting"
+    );
+    let launched = dev.launched(&mut r, &rid);
+    let sid = launched["session_id"].as_str().unwrap().to_string();
+    let record = rig
+        .sandbox
+        .records()
+        .into_iter()
+        .find(|w| w["session_id"] == launched["session_id"])
+        .unwrap();
+    let pid = record["agent_pid"].as_u64().unwrap();
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+    // The default spot: `<repo-slug>-<ws-id>`.
+    let ws_id = cwd
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("repo-")
+        .unwrap()
+        .to_string();
+    std::fs::write(cwd.join("work.txt"), "work\n").unwrap();
+    fixture_git(&cwd, &["add", "work.txt"]);
+    fixture_git(&cwd, &["commit", "-q", "-m", "unpushed work"]);
+    let delete = |request_id: &str, discard: bool| {
+        let mut request = json!({"op":"workspace_delete","host":host(),
+            "request_id":request_id,"workspace_id":ws_id});
+        if discard {
+            request["discard"] = json!(true);
+        }
+        request
+    };
+    let checking = |v: &Value| v["detail"] == "the workspace is being checked and deleted";
+    let live = asked_until(&mut dev, &mut r, &delete(&uuid(), false), |v| !checking(v));
+    assert_eq!(
+        (&live["code"], &live["detail"]),
+        (&json!("busy"), &json!("a session runs in it")),
+        "{live}"
+    );
+    let stopped = local_request(&rig, json!({"op":"stop","session_id":sid}), "stopped");
+    assert_eq!(stopped["op"], "stopped", "{stopped}");
+    // Asked again (a fresh request each time) until the session is gone.
+    let unpushed = loop {
+        let answer = asked_until(&mut dev, &mut r, &delete(&uuid(), false), |v| !checking(v));
+        if answer["detail"] != "a session runs in it" {
+            break answer;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        (&unpushed["code"], &unpushed["detail"]),
+        (&json!("busy"), &json!("1 unpushed commit")),
+        "{unpushed}"
+    );
+    assert!(cwd.exists());
+    let discard_id = uuid();
+    let deleted = asked_until(&mut dev, &mut r, &delete(&discard_id, true), |v| {
+        !checking(v)
+    });
+    assert_eq!(
+        deleted["result"],
+        json!({"kind":"workspace_deleted","request_id":discard_id,"workspace_id":ws_id}),
+        "{deleted}"
+    );
+    assert!(!cwd.exists());
+    within("the discard in runtime.log", || {
+        let log = runtime_log(&rig);
+        log.contains("discarded: unpushed: ") && log.contains(" unpushed work")
+    });
+    let log = runtime_log(&rig);
+    assert!(
+        log.lines()
+            .any(|l| l.contains(&format!("workspace {ws_id} at "))
+                && l.contains("created for member:")),
+        "{log}"
+    );
+    let line = log
+        .lines()
+        .find(|l| l.contains(&format!("workspace {ws_id} at ")) && l.contains("deleted"))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(
+        line.contains("repo example.com/fixture/repo, ref branch main")
+            && line.contains("its work discarded, by member:")
+            && line.contains("created by member:"),
+        "{line}"
+    );
+    rig.sandbox.track();
+}

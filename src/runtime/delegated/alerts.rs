@@ -144,7 +144,7 @@ impl PageRefused {
         match self {
             PageRefused::StaleCursor => HostWorkError {
                 code: "stale_target",
-                detail: Some(UNKNOWN_ALERT),
+                detail: Some(UNKNOWN_ALERT.into()),
             },
             PageRefused::InvalidLimit => "invalid_request".into(),
             PageRefused::Store => "busy".into(),

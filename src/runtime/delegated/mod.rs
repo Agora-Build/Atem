@@ -442,7 +442,7 @@ pub fn request(features: HostFeatures, req: &Request) -> Result<ResultBody, Host
         (req.feature() == DELEGATED_FEATURE && features.delegated).then_some(DELEGATED_NOT_SERVED);
     Err(HostWorkError {
         code: "busy",
-        detail,
+        detail: detail.map(Into::into),
     })
 }
 
@@ -894,7 +894,7 @@ mod tests {
                 request(both, req),
                 Err(HostWorkError {
                     code: "busy",
-                    detail: Some(DELEGATED_NOT_SERVED),
+                    detail: Some(DELEGATED_NOT_SERVED.into()),
                 }),
                 "{req:?}"
             );

@@ -109,7 +109,7 @@ fn ws_at(root: &Path, path: &str) -> WorkspaceSpec {
 fn ws_refused(code: &'static str, detail: &'static str) -> HostWorkError {
     HostWorkError {
         code,
-        detail: Some(detail),
+        detail: Some(detail.into()),
     }
 }
 
