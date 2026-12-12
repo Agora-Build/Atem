@@ -3152,7 +3152,7 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(hostWorkRequestValid(messageJson: "not json"), false)
             let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 65)
+            try eq(answers.count, 67)
             for c in answers {
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
             }
@@ -3311,6 +3311,7 @@ final class ConformanceTests: XCTestCase {
                 ("workspaces", "workspace_list", 73),
                 ("browse", "workspace_browse_subdirectory", 44),
                 ("workspace_deleted", "workspace_delete", 6),
+                ("launch", "recover_launch", 20),
             ] {
                 guard let c = a(requests["cases"]).map(o).first(where: { s($0["name"]) == name }) else {
                     throw Failure(description: "\(name) missing")

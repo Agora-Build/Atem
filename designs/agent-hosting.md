@@ -137,11 +137,15 @@ configuration only when every such clone on its way is of a repo listed
 with `agent_config = true`; the owner's own directories load theirs as
 usual. That decision is made at a launch and checked again at the spawn
 boundary; with it off, Claude Code is started with `--setting-sources user
---strict-mcp-config` (the user's settings only, and no MCP server: Claude
-Code 2.1.302's flags), while Codex gets no flag (its CLI, 0.173.0, has
-none that keeps a project's configuration out). A root itself is never a
-workspace: a session in a root itself belongs to no workspace, as one
-outside every root.
+--strict-mcp-config` (Claude Code 2.1.302's flags: the user's own
+configuration only, so also none of the repo's `CLAUDE.md`, `.claude/`,
+`CLAUDE.local.md` with Atem Memory's per-repo block, or an ancestor's
+`CLAUDE.md`, and no MCP server; Atem's `--settings` hooks still load),
+and Codex is refused (its CLI, 0.173.0, has no flag that keeps a
+project's configuration out: owner decision 2026-12-12; `forbidden`,
+naming `agent_config = true` as the way to allow it). A root itself is
+never a workspace: a session in a root itself belongs to no workspace, as
+one outside every root.
 
 A route (`id`, `revision`, `profile_id`, `principals`) names a profile and who
 may send work to sessions that match it; its `revision` follows the profile's

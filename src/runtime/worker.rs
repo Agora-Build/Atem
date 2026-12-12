@@ -302,8 +302,9 @@ fn launch_codex_home(env: Option<&[(OsString, OsString)]>) -> PathBuf {
 /// stable script `script` is refreshed here. With the spec's
 /// `no_repo_config` (a clone Atem made of a repo whose agent configuration
 /// stays out, designs/agent-workspaces.md §5), Claude Code loads only the
-/// user's settings and no MCP server ([`NO_REPO_CONFIG_CLAUDE`]); Codex gets
-/// no flag (its CLI has none that keeps a project's configuration out).
+/// user's settings and no MCP server ([`NO_REPO_CONFIG_CLAUDE`]); Codex is
+/// refused (its CLI has no flag that keeps a project's configuration out:
+/// owner decision 2026-12-12).
 /// Claude Code's flags for a clone whose own agent configuration stays out
 /// (Claude Code 2.1.302's `--help`): `--setting-sources user` loads the
 /// user's settings only, not the project's or the local ones (their hooks
@@ -356,6 +357,11 @@ fn agent_command(
                 approvals,
                 notice: None,
             }
+        }
+        // The last word at the spawn: Codex has no flag that keeps a
+        // project's configuration out (owner decision 2026-12-12).
+        Provider::Codex if spec.no_repo_config => {
+            bail!("{}", super::workspace_launch::CODEX_REPO_CONFIG_OFF)
         }
         Provider::Codex => {
             let client = env
@@ -1809,9 +1815,9 @@ mod approval_settings_tests {
 
     /// A clone whose agent configuration stays out: Claude Code gets
     /// `--setting-sources user --strict-mcp-config` after Atem's own
-    /// `--settings`, before the profile's arguments; Codex gets nothing
-    /// (no flag of its keeps a project's configuration out); without it,
-    /// neither.
+    /// `--settings`, before the profile's arguments; Codex isn't started
+    /// at all (no flag of its keeps a project's configuration out); without
+    /// it, neither changes.
     #[test]
     fn a_clone_without_its_agent_configuration_gets_the_flags() {
         let root = tempfile::tempdir().unwrap();
@@ -1837,9 +1843,16 @@ mod approval_settings_tests {
                 .any(|a| a == "--setting-sources" || a == "--strict-mcp-config")
         );
         let mut codex = spec("codex");
-        codex.no_repo_config = true;
         let launch = agent_command(&codex, Some(&[]), root.path(), true, None).unwrap();
         assert!(launch.args.is_empty(), "{:?}", launch.args);
+        codex.no_repo_config = true;
+        let refused = agent_command(&codex, Some(&[]), root.path(), true, None)
+            .err()
+            .expect("Codex refused");
+        assert_eq!(
+            refused.to_string(),
+            crate::runtime::workspace_launch::CODEX_REPO_CONFIG_OFF
+        );
     }
 
     /// Codex approvals off: no stable script, no session directory.

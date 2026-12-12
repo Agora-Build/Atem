@@ -726,12 +726,21 @@ impl HostBridge {
         if self.work.refused.len() >= 256 {
             self.work.refused.clear();
         }
-        self.work.refused.insert(request_id.to_string(), why);
+        self.work
+            .refused
+            .insert(request_id.to_string(), why.clone());
         self.start_view().forget_launch(request_id);
-        self.remote_launched(request_id, LaunchState::Failed);
+        self.remote_launched_with(request_id, LaunchState::Failed, Some(&why));
     }
 
     pub fn remote_launched(&mut self, request_id: &str, state: LaunchState) {
+        self.remote_launched_with(request_id, state, None);
+    }
+
+    /// Launch `request_id` reached `state`, its record saying so with
+    /// `detail` for a `failed` one (`host_launch_query` shows it: a fixed
+    /// text naming no path; one not of a detail's form is left out).
+    fn remote_launched_with(&mut self, request_id: &str, state: LaunchState, detail: Option<&str>) {
         if self.work.pending.remove(request_id).is_none() {
             // Fenced when the host's identity changed: its record went
             // aside with the old database (`work_store_ready`).
@@ -748,6 +757,9 @@ impl HostBridge {
                 .ok_or_else(|| anyhow::anyhow!("missing launch"))?;
             // A start failure can follow a delivered worker Start. Never retry it.
             record.status.state = state;
+            record.status.detail = detail
+                .filter(|d| state == LaunchState::Failed && hw::failure_detail_ok(d))
+                .map(str::to_string);
             store.save_launch(&record)
         })();
         if result.is_err() {
@@ -2332,6 +2344,7 @@ impl HostBridge {
                         session_id: SessionId::new().to_string(),
                         process_gen: uuid::Uuid::new_v4().to_string(),
                         state: LaunchState::Starting,
+                        detail: None,
                     },
                 };
                 // A workspace to create: its launch reserved now, handed to
@@ -2346,6 +2359,13 @@ impl HostBridge {
                 // written here, before the launch is reserved or refused:
                 // bookkeeping only.
                 let ws = self.resolve_workspace(&a, workspace)?;
+                // Codex in a clone whose repo's configuration is off (owner
+                // decision 2026-12-12): refused.
+                if crate::runtime::workspace_launch::codex_refused(&p.provider, ws.no_repo_config) {
+                    return Err(workspace_bridge::forbidden(
+                        crate::runtime::workspace_launch::CODEX_REPO_CONFIG_OFF,
+                    ));
+                }
                 let store = self.work.store.as_ref().ok_or("busy")?;
                 let permit = Arc::new(AtomicBool::new(true));
                 // A delegated sender's: checked at the spawn boundary
@@ -7239,6 +7259,7 @@ launch = "on_message"
                             session_id: SessionId::new().to_string(),
                             process_gen: uuid::Uuid::new_v4().to_string(),
                             state: LaunchState::Failed,
+                            detail: None,
                         },
                         workspace: None,
                     };

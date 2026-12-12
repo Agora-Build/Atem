@@ -2640,7 +2640,7 @@ fun main(args: Array<String>) {
         }
         eq(hostWorkRequestValid("not json"), false)
         val answers = requests["answers"].arr()
-        eq(answers.size, 65)
+        eq(answers.size, 67)
         for (c in answers) {
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), c["answers"] as Boolean, c["name"].s())
         }
@@ -2770,6 +2770,7 @@ fun main(args: Array<String>) {
             Triple("workspaces", "workspace_list", 73),
             Triple("browse", "workspace_browse_subdirectory", 44),
             Triple("workspace_deleted", "workspace_delete", 6),
+            Triple("launch", "recover_launch", 20),
         )) {
             val request = requests["cases"].arr().first { it["name"] == name }["message"]
             eq(hostWorkRequestValid(Json.write(request)), true, name)

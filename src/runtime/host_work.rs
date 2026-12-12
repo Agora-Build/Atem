@@ -3587,6 +3587,7 @@ mod tests {
                 session_id: crate::session::SessionId::new().to_string(),
                 process_gen: uuid::Uuid::new_v4().to_string(),
                 state: LaunchState::Starting,
+                detail: None,
             },
             workspace: None,
         }

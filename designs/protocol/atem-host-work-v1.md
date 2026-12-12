@@ -174,8 +174,20 @@ States: `starting` (request, session id and process generation reserved
 durably before this reply), `started` (the worker launched the agent; not chat
 readiness), `failed` (nothing was started) and `outcome_unknown` (it may have
 started; never retried). At a runtime restart, `starting` becomes `started`
-when a worker with the reserved process generation was adopted, else
-`outcome_unknown`.
+when a worker with the reserved process generation was adopted, `failed` when
+its workspace provably never got ready (a created workspace whose record never
+reached `ready`), else `outcome_unknown`.
+
+A `failed` launch may carry `detail`, why it failed, for people (agent
+workspaces, Stage 2: **Atem's reading, for Astation**): never blank, at most
+1024 bytes, no control or Cf character (a failed resolution's form), only on
+a `failed` launch, omitted otherwise, never `null`. The host writes a fixed
+text naming no path or URL (a workspace it couldn't create and why, a
+refusal at the spawn boundary, a limit), for example:
+
+```json
+{"kind":"launch","launch":{"request_id":"…","session_id":"ses-abcdefghijkl","process_gen":"…","state":"failed","detail":"its workspace couldn't be created: the repo couldn't be cloned"}}
+```
 
 `host_launch_query` returns the caller's own launch. An unknown id, another
 principal's launch, or a profile that was removed, changed revision or no
@@ -270,9 +282,12 @@ configuration; a launch whose workspace changed is not started (`failed`,
 or `outcome_unknown` past the spawn boundary). That decision (a clone's
 own agent configuration stays out unless its `[[repos]]` entry allows it)
 is made at the launch and checked again at the spawn; with it off, Claude
-Code is started with `--setting-sources user --strict-mcp-config`, and
-Codex with no flag (its CLI has none that keeps a project's configuration
-out).
+Code is started with `--setting-sources user --strict-mcp-config`, and a
+Codex launch is `forbidden`, "this repository's agent configuration is off;
+set agent_config = true for it in runtime.toml to run Codex there" (its CLI
+has no flag that keeps a project's configuration out: owner decision
+2026-12-12), by `{id}`, `{root, path}` and `{create}` (before anything is
+made), and refused again at the spawn.
 
 **Read off the host's pass (Atem's reading, for Astation).** A
 directory's project key and Git state are read with Git, bounded, never on

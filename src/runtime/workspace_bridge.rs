@@ -42,7 +42,9 @@
 use super::*;
 use crate::runtime::collab::SendWorkspace;
 use crate::runtime::host_work::{Route, ref_allowed};
-use crate::runtime::workspace_launch::{DirFacts, LaunchedWorkspace, locate_local};
+use crate::runtime::workspace_launch::{
+    CODEX_REPO_CONFIG_OFF, DirFacts, LaunchedWorkspace, codex_refused, locate_local,
+};
 use crate::runtime::workspaces::git::Git;
 use crate::runtime::workspaces::prepare::{CreateKind, CreatePlan, Prepared};
 use crate::runtime::workspaces::{
@@ -816,6 +818,13 @@ impl HostBridge {
     ) -> Result<ResultBody, HostWorkError> {
         let id = self.fresh_workspace_id()?;
         let plan = self.plan_create(&order.sender, create, &id)?;
+        // Codex in a clone of a repo whose configuration stays out (owner
+        // decision 2026-12-12): refused before anything is made.
+        if let CreateKind::Git { repo, .. } = &plan.kind
+            && codex_refused(&order.profile.provider, !repo.agent_config)
+        {
+            return Err(forbidden(CODEX_REPO_CONFIG_OFF));
+        }
         let store = self.work.store.as_ref().ok_or("busy")?;
         let workspace = LaunchedWorkspace {
             id: id.clone(),
@@ -996,12 +1005,14 @@ impl HostBridge {
                     }
                 }
                 Prepared::Failed { id, reason, cause } => {
+                    // Git's words (paths, a URL) for runtime.log only.
                     let cause = cause
                         .map(|cause| format!(" ({})", one_line(&cause)))
                         .unwrap_or_default();
+                    eprintln!("atem runtime: workspace {id} couldn't be created: {reason}{cause}");
                     self.fail_create(
                         &request,
-                        &format!("its workspace {id} couldn't be created: {reason}{cause}"),
+                        &format!("its workspace couldn't be created: {reason}"),
                     );
                 }
             }
@@ -1055,6 +1066,9 @@ impl HostBridge {
         if facts.project.is_none() && projects_scoped(&sender) {
             return self.fail_create(request, PROJECT_UNREAD);
         }
+        if codex_refused(&profile.provider, ws.no_repo_config) {
+            return self.fail_create(request, CODEX_REPO_CONFIG_OFF);
+        }
         match self.workspace_in_scope(&sender, facts.project.as_deref()) {
             Ok(()) => {}
             Err(refusal) if refusal.code == "forbidden" => {
@@ -1091,9 +1105,9 @@ impl HostBridge {
 
     /// Launch `request`, waiting for the workspace it creates, failed with
     /// `why` (nothing started; its preparation dropped if it hadn't begun,
-    /// one under way going on, what it makes kept): its record `failed`,
-    /// why in `runtime.log` (a launch's result has no detail; the
-    /// workspace's record keeps its own reason).
+    /// one under way going on, what it makes kept): its record `failed`
+    /// with `why` as its detail (`host_launch_query` shows it: a fixed text
+    /// naming no path), and in `runtime.log`.
     fn fail_create(&mut self, request: &str, why: &str) {
         if self.work.creates.remove(request).is_none() {
             return;
@@ -1110,6 +1124,7 @@ impl HostBridge {
                 .launch(request)?
                 .ok_or_else(|| anyhow::anyhow!("missing launch"))?;
             record.status.state = LaunchState::Failed;
+            record.status.detail = hw::failure_detail_ok(why).then(|| why.to_string());
             store.save_launch(&record)
         })();
         if result.is_err() {

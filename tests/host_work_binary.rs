@@ -4384,3 +4384,91 @@ fn a_launch_creates_a_worktree_of_an_allowed_repo_and_runs_there() {
     assert_eq!(dev.request(&mut r, request)["result"]["launch"], launch);
     rig.sandbox.track();
 }
+
+/// A bare fixture repo in `dir` (`main`): its `file://` URL.
+fn fixture_repo(dir: &Path) -> String {
+    let repo = dir.join("src");
+    std::fs::create_dir_all(&repo).unwrap();
+    fixture_git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a"), "a\n").unwrap();
+    fixture_git(&repo, &["add", "a"]);
+    fixture_git(&repo, &["commit", "-q", "-m", "main"]);
+    let bare = dir.join("fixture.git");
+    fixture_git(
+        dir,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            repo.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    format!("file://{}", bare.display())
+}
+
+/// The rig's `runtime.toml` with `repos` appended.
+fn with_repos(rig: &Rig, repos: &str) {
+    let toml = rig.sandbox.config().join("runtime.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    private(&toml, &format!("{text}{repos}"));
+}
+
+/// Review I1 (owner decision 2026-12-12): a native's Codex launch that
+/// would create a clone of a repo whose agent configuration is off is
+/// refused `forbidden`, the detail naming the opt-in, nothing made; and a
+/// create that fails (a repo with nothing at its URL) reads `failed` on
+/// `host_launch_query` with its detail (review M1), a text naming no path.
+#[test]
+fn codex_is_refused_in_a_clone_and_a_failed_create_says_why() {
+    let src = tempfile::tempdir().unwrap();
+    let url = fixture_repo(src.path());
+    let gone = format!("file://{}", src.path().join("nothing.git").display());
+    let mut rig = Rig::prepared("codex", |_| {});
+    with_repos(
+        &rig,
+        &format!(
+            "[[repos]]\nrepo = \"example.com/fixture/repo\"\nurl = \"{url}\"\n\
+             [[repos]]\nrepo = \"example.com/fixture/gone\"\nurl = \"{gone}\"\nagent_config = true\n"
+        ),
+    );
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
+    let launch = |repo: &str| {
+        json!({"op":"host_launch","host":host(),"request_id":uuid(),
+            "profile_id":"backend","profile_revision":1,
+            "expires_at":r9log::host_now().wall_ms + 120_000,
+            "workspace":{"create":{"repo":repo,"ref":{"branch":"main"}}}})
+    };
+    let refused = dev.request(&mut r, launch("example.com/fixture/repo"));
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+    assert_eq!(
+        refused["detail"],
+        "this repository's agent configuration is off; set agent_config = true for it in runtime.toml to run Codex there"
+    );
+    assert!(!rig.sandbox.config().join("runtime/repos").exists());
+    let request = launch("example.com/fixture/gone");
+    let rid = request["request_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        dev.request(&mut r, request)["result"]["launch"]["state"],
+        "starting"
+    );
+    let deadline = Instant::now() + WAIT;
+    let failed = loop {
+        let value = dev.request(
+            &mut r,
+            json!({"op":"host_launch_query","host":host(),"request_id":rid}),
+        );
+        if value["result"]["launch"]["state"] == "failed" {
+            break value["result"]["launch"].clone();
+        }
+        assert!(Instant::now() < deadline, "{value}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        failed["detail"], "its workspace couldn't be created: the repo couldn't be cloned",
+        "{failed}"
+    );
+    rig.sandbox.track();
+}

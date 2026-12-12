@@ -59,7 +59,8 @@ with Astation, #120 comment 7370905131), the workspace form's too
 (`host.workspaces`, designs/agent-workspaces.md §4): `host_launch` with its
 required `workspace`, `workspace_list`, `workspace_browse` and
 `workspace_delete`, their `workspaces`, `browse` and `workspace_deleted`
-results, and their correlation.
+results, a launch's status with a failed launch's `detail`, and their
+correlation.
 
 Usage: python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures
 
@@ -6948,7 +6949,7 @@ def check_host_work_routes(file, data, report):
         case.equal(
             len(answers)
             + sum(c["request"]["data"].get("op") in TASK_OPS for c in data["answers"])
-            + sum(c["request"]["data"].get("op") in WORKSPACE_OPS for c in data["answers"]),
+            + sum(c["request"]["data"].get("op") in WORKSPACE_OPS | {"host_launch_query"} for c in data["answers"]),
             len(data["answers"]),
             "every answers case checked",
         )
@@ -7140,6 +7141,28 @@ def workspace_request_ok(text):
     )
 
 
+def launch_query_ok(text):
+    """A whole `host_launch_query`: strict JSON, `{"type":"session",
+    "data":{...}}`, exactly v 1, a UUID v4 id, the host, the op and a UUID
+    v4 request_id (the launch it asks about)."""
+    try:
+        message = json.loads(text, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant)
+    except (ValueError, NotStrict):
+        return False
+    if not isinstance(message, dict) or sorted(message) != ["data", "type"] or message["type"] != "session":
+        return False
+    d = message["data"]
+    return (
+        isinstance(d, dict)
+        and sorted(d) == ["host", "id", "op", "request_id", "v"]
+        and d["op"] == "host_launch_query"
+        and d["v"] == 1 and type(d["v"]) is int
+        and is_uuid(d["id"], 4)
+        and host_target_ok(d["host"])
+        and is_uuid(d["request_id"], 4)
+    )
+
+
 def workspace_info_ok(w):
     """One workspace of a `workspaces` result: exactly its fields (ref,
     branch and reason omitted when absent, never null); a path under its
@@ -7265,18 +7288,22 @@ def deleted_result_ok(r):
 
 def launch_result_ok(r):
     """A `launch` result (§3): exactly request_id, session_id, process_gen
-    and state."""
+    and state, and a `detail` only on a `failed` launch, of a failed
+    resolution's form (`failed_detail_ok`), never `null` (agent
+    workspaces, Stage 2: Atem's reading, for Astation)."""
 
     def body_ok(b):
         launch = b.get("launch")
+        if sorted(b) != ["kind", "launch"] or not isinstance(launch, dict):
+            return False
+        keys = sorted(k for k in launch if k != "detail")
         return (
-            sorted(b) == ["kind", "launch"]
-            and isinstance(launch, dict)
-            and sorted(launch) == ["process_gen", "request_id", "session_id", "state"]
+            keys == ["process_gen", "request_id", "session_id", "state"]
             and is_uuid(launch["request_id"], 4)
             and isinstance(launch["session_id"], str) and re.fullmatch(SESSION_ID, launch["session_id"]) is not None
             and is_uuid(launch["process_gen"], 4)
             and launch["state"] in ("starting", "started", "failed", "outcome_unknown")
+            and ("detail" not in launch or (launch["state"] == "failed" and failed_detail_ok(launch["detail"])))
         )
 
     return host_result_ok(r, "launch", body_ok)
@@ -7301,7 +7328,7 @@ def workspace_answer(request, result):
         return body["root"] == d["root"] and body["path"] == d["path"]
     if op == "workspace_delete" and body["kind"] == "workspace_deleted":
         return body["request_id"] == d["request_id"] and body["workspace_id"] == d["workspace_id"]
-    if op == "host_launch" and body["kind"] == "launch":
+    if op in ("host_launch", "host_launch_query") and body["kind"] == "launch":
         return body["launch"]["request_id"] == d["request_id"]
     return False
 
@@ -7367,8 +7394,25 @@ def check_host_work_workspaces(file, data, report):
         for c in results:
             reader = readers[c["result"]["result"]["kind"]]
             case.equal(reader(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
+    with report.case(file, "launch results") as case:
+        launches = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "launch"]
+
+        def launch_of(c):
+            return c["result"]["result"].get("launch") if isinstance(c["result"]["result"].get("launch"), dict) else {}
+
+        detail = [c for c in launches if "detail" in launch_of(c)]
+        case.check(any(c["valid"] and launch_of(c).get("state") == "failed" and "detail" not in launch_of(c) for c in launches), "a failed launch without a detail read")
+        case.check(any(c["valid"] and launch_of(c).get("state") == "failed" for c in detail), "a failed launch with its detail read")
+        case.check(any(c["valid"] and isinstance(launch_of(c)["detail"], str) and len(launch_of(c)["detail"].encode()) == 1024 for c in detail), "a detail of 1024 bytes read")
+        case.check(any(not c["valid"] and isinstance(launch_of(c)["detail"], str) and len(launch_of(c)["detail"].encode()) == 1025 for c in detail), "a detail of 1025 bytes refused")
+        case.check(any(not c["valid"] and isinstance(launch_of(c)["detail"], str) and any(ord(ch) < 0x20 for ch in launch_of(c)["detail"]) for c in detail), "a detail with a control character refused")
+        case.check(any(not c["valid"] and launch_of(c)["detail"] is None for c in detail), "a null detail refused")
+        for state in ("starting", "started", "outcome_unknown"):
+            case.check(any(not c["valid"] and launch_of(c).get("state") == state for c in detail), f"a detail on a {state} launch refused")
+        for c in launches:
+            case.equal(launch_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
     with report.case(file, "workspace answers") as case:
-        answers = [c for c in data["answers"] if c["request"]["data"].get("op") in WORKSPACE_OPS]
+        answers = [c for c in data["answers"] if c["request"]["data"].get("op") in WORKSPACE_OPS | {"host_launch_query"}]
         case.check(
             any(c["answers"] and c["result"]["result"]["kind"] == "browse" and c["result"]["result"]["path"] == "" for c in answers),
             "a browse of a root itself answers",
@@ -7377,7 +7421,8 @@ def check_host_work_workspaces(file, data, report):
             case.check(any(c["answers"] and c["result"]["result"]["kind"] == kind for c in answers), f"a {kind} result answers")
             case.check(any(not c["answers"] and c["result"]["result"]["kind"] == kind for c in answers), f"a {kind} result that doesn't answer")
         for c in answers:
-            case.check(workspace_request_ok(json.dumps(c["request"], ensure_ascii=False)), f"{c['name']}: its request reads")
+            text = json.dumps(c["request"], ensure_ascii=False)
+            case.check(workspace_request_ok(text) or launch_query_ok(text), f"{c['name']}: its request reads")
             case.check(
                 any(reader(c["result"]) for reader in (workspaces_result_ok, browse_result_ok, deleted_result_ok, launch_result_ok)),
                 f"{c['name']}: its result reads",

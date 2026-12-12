@@ -207,7 +207,11 @@ impl HostBridge {
                 // agent configuration decision.
                 LaunchVerdict::Go
                     if config.profile(&start.profile.id) != Some(&start.profile)
-                        || !start.workspace.still(&config) =>
+                        || !start.workspace.still(&config)
+                        || crate::runtime::workspace_launch::codex_refused(
+                            &start.profile.provider,
+                            start.workspace.no_repo_config,
+                        ) =>
                 {
                     PreSpawn::Fail(details::ROUTE_CHANGED)
                 }
@@ -366,7 +370,7 @@ impl HostBridge {
         {
             self.work_fail();
         }
-        self.remote_launched(request_id, LaunchState::Failed);
+        self.remote_launched_with(request_id, LaunchState::Failed, Some(detail));
         if self.work.error {
             return;
         }

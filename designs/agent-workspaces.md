@@ -380,28 +380,30 @@ The ordinary reply is unchanged (§8).
   the workspace's, checked again at spawn. Service `projects` scopes and
   project grants keep working unchanged.
 - **A cloned repo's own agent configuration is not loaded** unless its
-  `[[repos]]` entry says `agent_config = true` **(owner)**:
-  - for Claude Code: project settings and their hooks, and the repo's
-    `.mcp.json` servers (`--setting-sources user`, MCP from user configuration
-    only);
-  - for Codex: the repo's project configuration.
-
-  `CLAUDE.md` and `AGENTS.md` instructions are still read, as from any repo,
-  and the agent's own tool approvals apply. The decision is made at the
-  launch and checked again at the spawn, and applied as flags, as their
-  `--help` names them:
-  - Claude Code (2.1.302): `--setting-sources user --strict-mcp-config`.
-    `--setting-sources user` loads the user's settings only, not the
-    project's or the local ones (their hooks and permissions with them);
-    `--strict-mcp-config` takes MCP servers only from `--mcp-config`, and
-    Atem gives none, so no MCP server starts at all, the user's included
-    (stricter than "from user configuration only"). Atem's own hooks still
-    load: they come with `--settings`, which no setting source governs.
-  - Codex (0.173.0): no flag. Its `--help` shows none that keeps a
-    project's configuration out of the interactive CLI Atem starts (only
-    `codex exec` has `--ignore-user-config`, the user's `config.toml`, and
-    `--ignore-rules`, the user's and the project's `.rules`), so a clone's
-    own Codex configuration isn't kept out: an open point for the owner.
+  `[[repos]]` entry says `agent_config = true` **(owner)**. The decision is
+  made at the launch and checked again at the spawn, and applied as the
+  agents' `--help` names their flags:
+  - **Claude Code** (2.1.302) is started with `--setting-sources user
+    --strict-mcp-config`. `--setting-sources user` loads the user's own
+    configuration only (`~/.claude`: its settings, `CLAUDE.md`, skills,
+    commands and agents), and with the project's and local sources it also
+    leaves out the repo's instructions: its `CLAUDE.md` and `.claude/`
+    (settings, hooks, permissions, skills, commands, agents),
+    `CLAUDE.local.md` (where Atem Memory writes its per-repo block) and the
+    `CLAUDE.md` of every directory above it. `--strict-mcp-config` takes
+    MCP servers only from `--mcp-config`, and Atem gives none, so no MCP
+    server starts, the user's included. Atem's own hooks still load: they
+    come with `--settings`, which no setting source governs. The agent's
+    own tool approvals apply.
+  - **Codex** (0.173.0) is refused **(owner, 2026-12-12)**: its `--help`
+    shows no flag that keeps a project's configuration out of the
+    interactive CLI Atem starts (only `codex exec` has
+    `--ignore-user-config`, the user's `config.toml`, and `--ignore-rules`,
+    the user's and the project's `.rules`). A Codex launch into such a
+    clone (a `host_launch` by `{id}`, `{root, path}` or `{create}`, or a
+    local `atem agent launch codex` there) is `forbidden`, "this
+    repository's agent configuration is off; set agent_config = true for it
+    in runtime.toml to run Codex there", and refused again at the spawn.
 - **Existing directories load their configuration as usual.** They're the
   owner's own, as today.
 - **Local launches.** `atem agent launch` from a directory keeps working. A

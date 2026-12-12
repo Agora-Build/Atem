@@ -2408,3 +2408,101 @@ fn ws_a_task_of_no_project_is_never_pending() {
         assert!(projects.key_of(&task_project_key("")).is_none());
     });
 }
+
+/// `a`'s (none: the runtime's own) `host_launch` of profile `profile` in
+/// `workspace`: its request id and the answer.
+fn ws_launch_profile(
+    rig: &mut LocalRig,
+    a: Option<&Authority>,
+    profile: &str,
+    workspace: WorkspaceSpec,
+) -> (String, Result<ResultBody, HostWorkError>) {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let req = hw::Request::Launch {
+        v: 1,
+        id: uuid::Uuid::new_v4().to_string(),
+        host: rig.bridge.work_host(),
+        request_id: request_id.clone(),
+        profile_id: profile.into(),
+        profile_revision: 1,
+        expires_at: host_now().wall_ms + 60_000,
+        workspace,
+    };
+    let (attachment, sender) = match a {
+        Some(a) => ("att-ws".to_string(), Sender::Remote(Box::new(a.clone()))),
+        None => (rig.bridge.local_attachment().to_string(), Sender::Local),
+    };
+    let answer = rig.bridge.work_request_as(
+        &attachment,
+        &req,
+        sender,
+        &mut Cx {
+            client: &rig.app.astation_client,
+            sessions: &mut rig.sessions,
+        },
+    );
+    (request_id, answer)
+}
+
+/// Review I1 (owner decision 2026-12-12): a Codex launch into a clone whose
+/// repo's agent configuration is off is refused `forbidden`, naming the
+/// opt-in, nothing reserved: by `{root, path}`, by `{id}` and by `{create}`
+/// (before anything is made); Claude Code goes ahead there, and Codex too
+/// once the repo is opted in. The spawn boundary refuses it again.
+#[test]
+fn ws_codex_is_refused_in_a_clone_whose_configuration_is_off() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        let codex = "[[profiles]]\nid = \"c\"\nrevision = 1\nlabel = \"c\"\n\
+                     provider = \"codex\"\nprincipals = [\"member:owner\", \"member:dev-phone\"]\n";
+        let config = |allowed: bool| {
+            format!(
+                "{codex}{}agent_config = {allowed}\n",
+                ws_repo(&url, "[\"*\"]")
+            )
+        };
+        ws_configure(&mut rig, &[], &config(false));
+        let repos = crate::runtime::workspaces::repos_dir(&root.join("runtime"));
+        let bare = crate::runtime::workspaces::bare_name("example.com/fixture/repo");
+        ws_fake_clone(&root.join("clone-c"), &repos, &bare);
+        let refusal = ws_refused(
+            "forbidden",
+            crate::runtime::workspace_launch::CODEX_REPO_CONFIG_OFF,
+        );
+        let (id, answer) = ws_launch_profile(&mut rig, None, "c", ws_at(root, "clone-c"));
+        assert_eq!(answer.unwrap_err(), refusal);
+        assert!(ws_record(&rig, &id).is_none());
+        let (_, claude) = ws_launch_profile(&mut rig, None, "p", ws_at(root, "clone-c"));
+        assert!(matches!(claude, Ok(ResultBody::Launch { .. })), "{claude:?}");
+        let handed = rig.bridge.take_remote_launches();
+        let ws_id = handed[0].workspace.id.clone();
+        assert!(handed[0].workspace.no_repo_config);
+        let (_, by_id) =
+            ws_launch_profile(&mut rig, None, "c", WorkspaceSpec::Id { id: ws_id.clone() });
+        assert_eq!(by_id.unwrap_err(), refusal);
+        let create = WorkspaceSpec::Create {
+            create: ws_clone("main", None),
+        };
+        let (id, created) = ws_launch_profile(&mut rig, None, "c", create.clone());
+        assert_eq!(created.unwrap_err(), refusal);
+        assert!(ws_record(&rig, &id).is_none());
+        assert!(rig.bridge.work.creates.is_empty());
+        assert!(!root.join("runtime/repos").exists(), "nothing cloned");
+        // The spawn boundary says so too, whatever the launch resolved.
+        let profile = rig.bridge.work.config.profile("c").unwrap().clone();
+        assert!(!crate::runtime::workspace_launch::still_approved(
+            root,
+            &profile,
+            None,
+            &handed[0].workspace
+        ));
+        // Opted in: Codex goes ahead.
+        ws_configure(&mut rig, &[], &config(true));
+        let (_, opted) = ws_launch_profile(&mut rig, None, "c", ws_at(root, "clone-c"));
+        assert!(matches!(opted, Ok(ResultBody::Launch { .. })), "{opted:?}");
+        let handed = rig.bridge.take_remote_launches();
+        assert!(!handed[0].workspace.no_repo_config);
+    });
+}

@@ -1248,6 +1248,19 @@ impl Server {
                     // clone's own configuration never loads for a check that
                     // failed.
                     let result = match local {
+                        // Codex in a clone whose repo's configuration is
+                        // off (owner decision 2026-12-12): refused.
+                        Ok(local)
+                            if super::workspace_launch::codex_refused(
+                                request.provider.as_str(),
+                                local.no_repo_config,
+                            ) =>
+                        {
+                            Err(anyhow::anyhow!(
+                                "{}",
+                                super::workspace_launch::CODEX_REPO_CONFIG_OFF
+                            ))
+                        }
                         Ok(local) => {
                             request.workspace = local
                                 .workspace

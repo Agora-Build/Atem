@@ -235,6 +235,20 @@ pub fn repo_config_off(config: &Config, at: &Resolved, repos_dir: &Path) -> bool
     clones_off(config, &clones_of(at, repos_dir))
 }
 
+/// The refusal of a Codex launch into a clone whose repo's own agent
+/// configuration stays out (owner decision 2026-12-12, review I1): Codex
+/// has no flag that keeps a project's configuration out, so it isn't run
+/// there until the owner opts the repo in.
+pub const CODEX_REPO_CONFIG_OFF: &str = "this repository's agent configuration is off; set agent_config = true for it in runtime.toml to run Codex there";
+
+/// Whether a launch of `provider` (a profile's) into a workspace whose
+/// `no_repo_config` is as given is refused ([`CODEX_REPO_CONFIG_OFF`]):
+/// Codex's, with the repo's configuration off.
+pub fn codex_refused(provider: &str, no_repo_config: bool) -> bool {
+    no_repo_config
+        && crate::session::Provider::from_alias(provider) == Some(crate::session::Provider::Codex)
+}
+
 /// How long a directory's facts are taken as read (ruling R7).
 pub const FACTS_TTL: Duration = Duration::from_secs(60);
 /// How long facts whose project couldn't be read are kept (ruling R10):
@@ -686,21 +700,23 @@ impl ResolvedWorkspace {
 
 /// A launch's approval at the spawn boundary (its guard): `runtime.toml` in
 /// `config_dir` as re-read now loads with hosting on, still approves
-/// `profile` (and `route`, a launch on message's) as they were, and its
-/// `workspace` still resolves as it did ([`ResolvedWorkspace::still`]).
-/// Blocking (the disk and Git).
+/// `profile` (and `route`, a launch on message's) as they were, its
+/// `workspace` still resolves as it did ([`ResolvedWorkspace::still`]), and
+/// the profile isn't Codex's in a clone whose repo's configuration is off
+/// ([`codex_refused`]). Blocking (the disk and Git).
 pub fn still_approved(
     config_dir: &Path,
     profile: &super::host_work::Profile,
     route: Option<&super::host_work::Route>,
     workspace: &ResolvedWorkspace,
 ) -> bool {
-    Config::load(config_dir).is_ok_and(|c| {
-        c.enabled
-            && c.profile(&profile.id) == Some(profile)
-            && route.is_none_or(|route| c.route(&route.id) == Some(route))
-            && workspace.still(&c)
-    })
+    !codex_refused(&profile.provider, workspace.no_repo_config)
+        && Config::load(config_dir).is_ok_and(|c| {
+            c.enabled
+                && c.profile(&profile.id) == Some(profile)
+                && route.is_none_or(|route| c.route(&route.id) == Some(route))
+                && workspace.still(&c)
+        })
 }
 
 /// The workspace a launch runs in, as its record keeps it: the workspace's

@@ -995,6 +995,7 @@ impl HostConn {
                                 session_id: "ses-cccccccccccc".into(),
                                 process_gen: uuid(0x9007),
                                 state: LaunchState::Starting,
+                                detail: None,
                             },
                         },
                         Request::WorkspaceList { root, project, .. } => {
