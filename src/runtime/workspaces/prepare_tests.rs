@@ -1,0 +1,493 @@
+//! Created workspaces prepared ([`prepare`]): an empty directory or a
+//! worktree of Atem's clone of the git fixture (`file://`), what a failure
+//! leaves, and what the next start settles.
+use super::git::Git;
+use super::git_tests::{fixture, fixture_git};
+use super::prepare::*;
+use super::tests::{Fx, rp};
+use super::*;
+use crate::runtime::host_work::RepoConfig;
+use atem_client::session::workspace::{RefName, WorkspaceKind, WorkspaceState};
+
+const REPO: &str = "example.com/fixture/repo";
+
+/// A root `r`, the runtime's state, and the git fixture's URL.
+struct Rig {
+    fx: Fx,
+    roots: Roots,
+    state: PathBuf,
+    url: String,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let fx = Fx::new();
+        let url = fixture(&fx.dir("src"));
+        let roots = fx.roots(&["r"]);
+        let state = fx.dir("state");
+        Rig {
+            fx,
+            roots,
+            state,
+            url,
+        }
+    }
+
+    fn root(&self) -> String {
+        self.fx.root("r")
+    }
+
+    /// A plan for `kind` at the default spot, a fresh id, no limit.
+    fn plan(&self, kind: CreateKind) -> CreatePlan {
+        CreatePlan {
+            id: new_workspace_id(),
+            roots: self.roots.clone(),
+            at: None,
+            name: None,
+            kind,
+            state: self.state.clone(),
+            created_by: "member:owner".into(),
+            max: 64,
+            min_free_gb: 0,
+            git: Git::default(),
+            free_gb: None,
+        }
+    }
+
+    /// The fixture's repo (its `refs` patterns, its agent configuration
+    /// off) at `r`, on a new `branch` if named.
+    fn git(&self, refs: &[&str], r: RefName, branch: Option<&str>) -> CreateKind {
+        CreateKind::Git {
+            repo: RepoConfig {
+                repo: REPO.into(),
+                url: self.url.clone(),
+                refs: refs.iter().map(|r| r.to_string()).collect(),
+                agent_config: false,
+            },
+            r,
+            branch: branch.map(str::to_string),
+        }
+    }
+
+    fn record(&self, id: &str) -> Option<WorkspaceRow> {
+        WorkspaceDb::open(&self.state)
+            .unwrap()
+            .store()
+            .by_id(id)
+            .unwrap()
+    }
+
+    fn repos(&self) -> PathBuf {
+        repos_dir(&self.state)
+    }
+
+    /// The bare clones in Atem's store.
+    fn clones(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.repos())
+            .map(|d| {
+                d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// What's under the root.
+    fn under_root(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.fx.base.join("r"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn branch(name: &str) -> RefName {
+    RefName::Branch(name.into())
+}
+
+fn ready(prepared: Prepared) -> (String, Resolved, crate::runtime::workspace_launch::DirFacts) {
+    match prepared {
+        Prepared::Ready { id, at, facts } => (id, at, facts),
+        Prepared::Failed { reason, cause, .. } => panic!("failed: {reason} ({cause:?})"),
+    }
+}
+
+fn reason(prepared: Prepared) -> &'static str {
+    match prepared {
+        Prepared::Failed { reason, .. } => reason,
+        Prepared::Ready { id, .. } => panic!("{id} was made"),
+    }
+}
+
+/// An empty directory: made at the default spot (its id), at a name, or
+/// where `{root, path}` says, holding its marker, its record `ready` with
+/// its project read (`local:<its name>`) and its creator.
+#[test]
+fn an_empty_directory_is_made_with_its_marker_and_record() {
+    let rig = Rig::new();
+    let plan = rig.plan(CreateKind::Empty);
+    let (id, at, facts) = ready(run(&plan));
+    assert_eq!(id, plan.id);
+    assert_eq!(at.dir(), rig.fx.base.join("r").join(&id));
+    assert_eq!(marker_id(at.dir()).as_deref(), Some(id.as_str()));
+    assert_eq!(facts.project, Some(format!("local:{id}")));
+    let row = rig.record(&id).unwrap();
+    assert_eq!(
+        (row.kind, row.state, row.path.as_str()),
+        (WorkspaceKind::Created, WorkspaceState::Ready, id.as_str())
+    );
+    assert_eq!(row.created_by.as_deref(), Some("member:owner"));
+    assert_eq!(row.project, format!("local:{id}"));
+    assert_eq!(row.dir_id, at.id());
+    assert!(row.agent_config && row.repo.is_none() && row.clone.is_none());
+
+    let mut named = rig.plan(CreateKind::Empty);
+    named.name = Some("proj".into());
+    let (_, at, _) = ready(run(&named));
+    assert_eq!(at.path(), "proj");
+    rig.fx.dir("r/a");
+    let mut placed = rig.plan(CreateKind::Empty);
+    placed.at = Some(rp(&rig.root(), "a/new"));
+    let (_, at, facts) = ready(run(&placed));
+    assert_eq!(at.dir(), rig.fx.base.join("r/a/new"));
+    assert_eq!(facts.project.as_deref(), Some("local:new"));
+}
+
+/// A Git workspace: Atem's clone of the repo made once (`<slug>-<hash>.git`
+/// in its store), the one ref fetched, a locked worktree at the default
+/// spot, detached at the ref or on a new branch from it; its record `ready`
+/// with its clone's names, its repo, ref and branch, its agent
+/// configuration as the repo says.
+#[test]
+fn a_worktree_of_an_allowed_repo_is_made_at_its_ref() {
+    let rig = Rig::new();
+    let plan = rig.plan(rig.git(&["main", "release/*"], branch("main"), None));
+    let (id, at, facts) = ready(run(&plan));
+    let bare = bare_name(REPO);
+    assert_eq!(rig.clones(), vec![bare.clone()]);
+    assert_eq!(at.path(), format!("repo-{id}"));
+    assert_eq!(
+        fixture_git(at.dir(), &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "HEAD"
+    );
+    let info = atem_clone_of(at.dir(), &rig.repos()).unwrap();
+    let row = rig.record(&id).unwrap();
+    assert_eq!(row.state, WorkspaceState::Ready);
+    assert_eq!(
+        row.clone,
+        Some(CloneName {
+            bare: bare.clone(),
+            worktree: info.worktree_name
+        })
+    );
+    assert_eq!(
+        (row.repo.as_deref(), row.git_ref.clone(), row.agent_config),
+        (Some(REPO), Some(branch("main")), false)
+    );
+    assert!(facts.repo_config_off(&crate::runtime::host_work::Config {
+        repos: vec![RepoConfig {
+            repo: REPO.into(),
+            url: rig.url.clone(),
+            refs: vec!["*".into()],
+            agent_config: false,
+        }],
+        ..Default::default()
+    }));
+    // On a new branch, sharing the clone.
+    let plan = rig.plan(rig.git(
+        &["main", "release/*"],
+        branch("release/1"),
+        Some("feature/x"),
+    ));
+    let (id, at, _) = ready(run(&plan));
+    assert_eq!(rig.clones(), vec![bare]);
+    assert_eq!(
+        fixture_git(at.dir(), &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "feature/x"
+    );
+    assert!(at.dir().join("r").exists());
+    assert_eq!(
+        rig.record(&id).unwrap().branch.as_deref(),
+        Some("feature/x")
+    );
+}
+
+/// A ref its repo's patterns refuse is never fetched (the clone isn't even
+/// made); a branch checked out in another workspace, or one that exists,
+/// is refused before anything is made; a clone that fails leaves nothing.
+#[test]
+fn refusals_before_anything_is_made() {
+    let rig = Rig::new();
+    let refused = rig.plan(rig.git(&["release/*"], branch("main"), None));
+    assert_eq!(reason(run(&refused)), REF_NOT_ALLOWED);
+    assert!(rig.clones().is_empty(), "nothing fetched");
+    assert!(rig.under_root().is_empty());
+
+    let first = rig.plan(rig.git(&["*"], branch("main"), Some("feature/x")));
+    let (first_id, _, _) = ready(run(&first));
+    let before = rig.under_root();
+    let again = rig.plan(rig.git(&["*"], branch("v2/x"), Some("feature/x")));
+    assert_eq!(
+        reason(run(&again)),
+        "the branch is checked out in another workspace"
+    );
+    assert_eq!(rig.under_root(), before);
+    assert!(rig.record(&again.id).is_none());
+    // A branch Atem's clone has, checked out nowhere.
+    let bare = rig.repos().join(bare_name(REPO));
+    fixture_git(&bare, &["branch", "kept", "refs/remotes/origin/main"]);
+    let kept = rig.plan(rig.git(&["*"], branch("main"), Some("kept")));
+    assert_eq!(reason(run(&kept)), "a branch of that name exists already");
+    assert!(rig.record(&first_id).is_some());
+
+    let mut broken = rig.plan(rig.git(&["*"], branch("main"), None));
+    if let CreateKind::Git { repo, .. } = &mut broken.kind {
+        repo.repo = "example.com/fixture/gone".into();
+        repo.url = format!("file://{}", rig.fx.base.join("nowhere.git").display());
+    }
+    match run(&broken) {
+        Prepared::Failed { reason, cause, .. } => {
+            assert_eq!(reason, "the repo couldn't be cloned");
+            assert!(cause.is_some());
+        }
+        Prepared::Ready { .. } => panic!("cloned nothing"),
+    }
+    assert!(rig.record(&broken.id).is_none());
+    assert_eq!(rig.clones(), vec![bare_name(REPO)], "no partial clone left");
+    assert_eq!(rig.under_root(), before);
+}
+
+/// A worktree's add that fails after the directory was made (its checkout:
+/// a required filter that fails) leaves nothing of it: the directory, the
+/// branch its add made and Git's metadata gone, the record `failed` with
+/// its reason.
+#[test]
+fn a_failed_worktree_removes_what_was_made() {
+    let rig = Rig::new();
+    ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
+    // A branch whose checkout runs a filter, and a clone whose filter fails.
+    let src = rig.fx.base.join("src/fixture-src");
+    fixture_git(&src, &["checkout", "-q", "-b", "filtered"]);
+    std::fs::write(src.join(".gitattributes"), "a filter=fail\n").unwrap();
+    fixture_git(&src, &["add", ".gitattributes"]);
+    fixture_git(&src, &["commit", "-q", "-m", "filtered"]);
+    let fixture_bare = rig.fx.base.join("src/fixture.git");
+    fixture_git(
+        &src,
+        &["push", "-q", fixture_bare.to_str().unwrap(), "filtered"],
+    );
+    let bare = rig.repos().join(bare_name(REPO));
+    fixture_git(&bare, &["config", "filter.fail.smudge", "false"]);
+    fixture_git(&bare, &["config", "filter.fail.required", "true"]);
+    let before = rig.under_root();
+    let plan = rig.plan(rig.git(&["*"], branch("filtered"), Some("b-fail")));
+    assert_eq!(reason(run(&plan)), "the worktree couldn't be added");
+    assert_eq!(rig.under_root(), before, "the directory removed");
+    let row = rig.record(&plan.id).unwrap();
+    assert_eq!(row.state, WorkspaceState::Failed);
+    assert_eq!(
+        row.reason.as_deref(),
+        Some("the worktree couldn't be added")
+    );
+    let git = Git::default();
+    assert!(!git.has_branch(&bare, "b-fail").unwrap(), "its branch gone");
+    let list = fixture_git(&bare, &["worktree", "list", "--porcelain"]);
+    assert_eq!(list.matches("worktree ").count(), 2, "{list}");
+}
+
+/// Nothing is made inside a Git checkout, nor inside a workspace Atem
+/// created (its marker on the way, or its record), nor at a path that
+/// exists.
+#[test]
+fn no_workspace_is_made_inside_another_or_over_a_path() {
+    let rig = Rig::new();
+    let checkout = rig.fx.dir("r/checkout");
+    fixture_git(&checkout, &["init", "-q"]);
+    rig.fx.dir("r/checkout/sub");
+    let (id, _, _) = ready(run(&{
+        let mut p = rig.plan(CreateKind::Empty);
+        p.name = Some("made".into());
+        p
+    }));
+    rig.fx.dir("r/made/sub");
+    rig.fx.dir("r/taken");
+    for (path, refusal) in [
+        ("checkout/new", PathRefusal::InsideCheckout),
+        ("checkout/sub/new", PathRefusal::InsideCheckout),
+        ("made/new", PathRefusal::InsideWorkspace),
+        ("made/sub/new", PathRefusal::InsideWorkspace),
+        ("taken", PathRefusal::Exists),
+        ("nope/new", PathRefusal::ParentMissing),
+    ] {
+        let mut plan = rig.plan(CreateKind::Empty);
+        plan.at = Some(rp(&rig.root(), path));
+        assert_eq!(reason(run(&plan)), refusal.detail(), "{path}");
+        assert!(rig.record(&plan.id).is_none());
+    }
+    assert!(!rig.fx.base.join("r/checkout/new").exists());
+    assert!(!rig.fx.base.join("r/made/new").exists());
+    // Its marker gone, its record still names it.
+    std::fs::remove_file(rig.fx.base.join("r/made").join(MARKER)).unwrap();
+    let mut plan = rig.plan(CreateKind::Empty);
+    plan.at = Some(rp(&rig.root(), "made/sub/new"));
+    assert_eq!(reason(run(&plan)), PathRefusal::InsideWorkspace.detail());
+    assert!(!rig.fx.base.join("r/made/sub/new").exists());
+    assert!(rig.record(&id).is_some());
+}
+
+/// `[workspaces] max`: the record refused at its limit, the directory made
+/// for it removed; `min_free_gb` (the free-space seam): refused before
+/// anything is made.
+#[test]
+fn the_limits_refuse_a_new_workspace() {
+    let rig = Rig::new();
+    ready(run(&rig.plan(CreateKind::Empty)));
+    let before = rig.under_root();
+    let mut full = rig.plan(CreateKind::Empty);
+    full.max = 1;
+    assert_eq!(reason(run(&full)), FULL);
+    assert_eq!(rig.under_root(), before);
+    assert!(rig.record(&full.id).is_none());
+    let mut low = rig.plan(CreateKind::Empty);
+    low.min_free_gb = 10;
+    low.free_gb = Some(9);
+    assert_eq!(reason(run(&low)), NO_ROOM);
+    low.free_gb = Some(10);
+    ready(run(&low));
+    // The disk's own reading: a positive count of GiB on the temp dir.
+    assert!(free_gb(&rig.fx.base.join("r/not/yet")).is_ok());
+}
+
+/// Two creates of one repo queue behind one job and share its clone; an
+/// empty directory's runs beside them; none before the last run's are
+/// settled.
+#[test]
+fn creates_of_a_repo_queue_behind_one_job() {
+    let rig = Rig::new();
+    let mut preparing = Preparing::default();
+    let a = rig.plan(rig.git(&["*"], branch("main"), None));
+    let b = rig.plan(rig.git(&["*"], branch("v2/x"), None));
+    let e = rig.plan(CreateKind::Empty);
+    preparing.add("a".into(), a.clone());
+    preparing.add("b".into(), b.clone());
+    preparing.add("e".into(), e.clone());
+    assert!(preparing.pass().is_empty());
+    assert_eq!(preparing.counts(), (0, 3), "waits for the settling");
+    assert_eq!(preparing.ids().len(), 3);
+    preparing.start_settle(rig.state.clone(), rig.roots.clone(), Git::default());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut ended = Vec::new();
+    let mut most = 0;
+    while ended.len() < 3 {
+        assert!(std::time::Instant::now() < deadline, "{ended:?}");
+        ended.extend(preparing.pass());
+        let (running, _) = preparing.counts();
+        most = most.max(running);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(most <= 2, "one per repo, and the empty one: {most}");
+    let mut requests: Vec<&str> = ended.iter().map(|(r, _)| r.as_str()).collect();
+    requests.sort();
+    assert_eq!(requests, ["a", "b", "e"]);
+    let order: Vec<&str> = ended
+        .iter()
+        .map(|(r, _)| r.as_str())
+        .filter(|r| *r != "e")
+        .collect();
+    assert_eq!(order, ["a", "b"], "the repo's in order");
+    for (_, prepared) in ended {
+        ready(prepared);
+    }
+    assert_eq!(rig.clones(), vec![bare_name(REPO)], "one clone");
+    assert!(preparing.ids().is_empty());
+}
+
+/// A launch's preparation dropped before it started makes nothing.
+#[test]
+fn a_cancelled_preparation_makes_nothing() {
+    let rig = Rig::new();
+    let mut preparing = Preparing::default();
+    let plan = rig.plan(CreateKind::Empty);
+    preparing.add("x".into(), plan.clone());
+    preparing.cancel("x");
+    preparing.start_settle(rig.state.clone(), rig.roots.clone(), Git::default());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while preparing.settle_due() || preparing.counts() != (0, 0) || !preparing.pass().is_empty() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(rig.under_root().is_empty());
+    assert!(rig.record(&plan.id).is_none());
+}
+
+/// At a start, the records a stopped run left `preparing` become `failed`;
+/// what their preparation made goes only while it is still the directory
+/// recorded and holds nothing else: an empty directory (its marker
+/// included), a worktree of Atem's clone with the branch its add made. One
+/// holding other content, or gone, is only marked.
+#[test]
+fn the_last_runs_preparations_are_settled_at_a_start() {
+    let rig = Rig::new();
+    let db = WorkspaceDb::open(&rig.state).unwrap();
+    let store = db.store();
+    let preparing = |id: &str| {
+        store
+            .set_state(id, WorkspaceState::Preparing, None)
+            .unwrap()
+    };
+    let (empty, empty_at, _) = ready(run(&rig.plan(CreateKind::Empty)));
+    preparing(&empty);
+    let (unmarked, unmarked_at, _) = ready(run(&rig.plan(CreateKind::Empty)));
+    std::fs::remove_file(unmarked_at.dir().join(MARKER)).unwrap();
+    preparing(&unmarked);
+    let (tree, tree_at, _) = ready(run(&rig.plan(rig.git(
+        &["*"],
+        branch("main"),
+        Some("feature/s"),
+    ))));
+    preparing(&tree);
+    let (worked, worked_at, _) = ready(run(&rig.plan(CreateKind::Empty)));
+    std::fs::write(worked_at.dir().join("work.txt"), "x").unwrap();
+    preparing(&worked);
+    // Made last: no later directory takes its inode.
+    let (kept, _, _) = ready(run(&rig.plan(CreateKind::Empty)));
+    let (gone, gone_at, _) = ready(run(&rig.plan(CreateKind::Empty)));
+    std::fs::remove_file(gone_at.dir().join(MARKER)).unwrap();
+    std::fs::remove_dir(gone_at.dir()).unwrap();
+    preparing(&gone);
+
+    settle(&rig.state, &rig.roots, &Git::default());
+    for id in [&empty, &unmarked, &tree, &worked, &gone] {
+        let row = rig.record(id).unwrap();
+        assert_eq!(row.state, WorkspaceState::Failed, "{id}");
+        assert_eq!(row.reason.as_deref(), Some(INTERRUPTED));
+    }
+    assert_eq!(rig.record(&kept).unwrap().state, WorkspaceState::Ready);
+    assert!(!empty_at.dir().exists() && !unmarked_at.dir().exists());
+    assert!(!tree_at.dir().exists());
+    let bare = rig.repos().join(bare_name(REPO));
+    assert!(!Git::default().has_branch(&bare, "feature/s").unwrap());
+    assert!(worked_at.dir().join("work.txt").exists(), "kept");
+}
+
+/// One clone per repo: two repos sharing a last segment have clones of
+/// their own, each named `<slug>-<8 hex>.git`.
+#[test]
+fn bare_clones_are_one_per_repo() {
+    let (a, b) = (
+        bare_name("example.com/x/shared"),
+        bare_name("example.com/y/shared"),
+    );
+    assert_ne!(a, b);
+    for name in [&a, &b] {
+        let hex = name
+            .strip_prefix("shared-")
+            .and_then(|r| r.strip_suffix(".git"))
+            .unwrap();
+        assert!(hex.len() == 8 && hex.bytes().all(|c| c.is_ascii_hexdigit()));
+    }
+    assert_eq!(a, bare_name("example.com/x/shared"), "stable");
+}

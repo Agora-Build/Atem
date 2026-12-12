@@ -1,0 +1,316 @@
+//! Git on Atem's bare clones ([`Git`]), against a local bare repo made in a
+//! temp directory (`file://` URLs, never the network).
+use super::git::{Git, GitError, checked_ref};
+use super::tests::Fx;
+use crate::runtime::workspace_launch::GitWork;
+use atem_client::session::workspace::RefName;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// `git -C <dir> <args…>` for a fixture, steered by nothing of the user's
+/// (no global or system configuration), with an author; panics on failure.
+pub(crate) fn fixture_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// A bare repo `<dir>/fixture.git` to clone: branch `main` (a file `a`
+/// and a `.gitignore` naming `ignored.txt`), `release/1` (and its file
+/// `r`), `v2/x`, the tag `v1.0`, and a `post-checkout` hook of its own
+/// (a clone never takes it). Its `file://` URL.
+pub(crate) fn fixture(dir: &Path) -> String {
+    let src = dir.join("fixture-src");
+    std::fs::create_dir_all(&src).unwrap();
+    fixture_git(&src, &["init", "-q"]);
+    std::fs::write(src.join("a"), "a\n").unwrap();
+    std::fs::write(src.join(".gitignore"), "ignored.txt\n").unwrap();
+    fixture_git(&src, &["add", "."]);
+    fixture_git(&src, &["commit", "-q", "-m", "main"]);
+    fixture_git(&src, &["branch", "v2/x"]);
+    fixture_git(&src, &["tag", "v1.0"]);
+    fixture_git(&src, &["checkout", "-q", "-b", "release/1"]);
+    std::fs::write(src.join("r"), "r\n").unwrap();
+    fixture_git(&src, &["add", "r"]);
+    fixture_git(&src, &["commit", "-q", "-m", "release"]);
+    fixture_git(&src, &["checkout", "-q", "main"]);
+    let bare = dir.join("fixture.git");
+    fixture_git(
+        dir,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            src.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    let marker = dir.join("fixture-hook-ran");
+    hook(&bare.join("hooks"), "post-checkout", &marker);
+    format!("file://{}", bare.display())
+}
+
+/// An executable hook `name` in `hooks` that creates `marker`.
+pub(crate) fn hook(hooks: &Path, name: &str, marker: &Path) {
+    std::fs::create_dir_all(hooks).unwrap();
+    let path = hooks.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// What `dir`'s checkout is on: a branch's name, or `HEAD` (detached).
+fn on(dir: &Path) -> String {
+    fixture_git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .trim()
+        .to_string()
+}
+
+fn branch(name: &str) -> RefName {
+    RefName::Branch(name.into())
+}
+
+/// A clone of the fixture in `<fx>/repos/fixture.git`, as Atem makes one.
+fn cloned(fx: &Fx) -> (Git, PathBuf) {
+    let url = fixture(&fx.dir("src"));
+    let repos = fx.dir("repos");
+    let bare = repos.join("fixture.git");
+    let git = Git::default();
+    git.clone_bare(&url, &bare).unwrap();
+    (git, bare)
+}
+
+/// A bare clone keeps every branch as `refs/remotes/origin/…`, no tag and
+/// no template (no hook), and is made whole or not at all
+/// (`<dest>.partial`, renamed); one ref is fetched at a time; a worktree is
+/// added locked, detached at the ref, or on a new branch from it.
+#[test]
+fn a_clone_a_fetch_and_worktrees_at_a_ref() {
+    let fx = Fx::new();
+    let (git, bare) = cloned(&fx);
+    let refs = fixture_git(&bare, &["for-each-ref", "--format=%(refname)"]);
+    let refs: Vec<&str> = refs.lines().collect();
+    assert_eq!(
+        refs,
+        [
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/release/1",
+            "refs/remotes/origin/v2/x"
+        ]
+    );
+    assert!(!bare.with_extension("git.partial").exists());
+    assert!(
+        std::fs::read_dir(bare.join("hooks"))
+            .map(|d| d.count() == 0)
+            .unwrap_or(true),
+        "no template"
+    );
+    assert_eq!(
+        git.remote_default_branch(&bare).unwrap().as_deref(),
+        Some("main")
+    );
+
+    // Detached at `main`.
+    git.fetch_ref(&bare, &branch("main")).unwrap();
+    let one = fx.dir("ws/one");
+    git.worktree_add(&bare, &one, &branch("main"), None)
+        .unwrap();
+    assert_eq!(on(&one), "HEAD");
+    assert!(one.join("a").exists() && !one.join("r").exists());
+    // On a new branch from `release/1`.
+    git.fetch_ref(&bare, &branch("release/1")).unwrap();
+    let two = fx.dir("ws/two");
+    git.worktree_add(&bare, &two, &branch("release/1"), Some("feature/x"))
+        .unwrap();
+    assert_eq!(on(&two), "feature/x");
+    assert!(two.join("r").exists());
+    assert!(git.branch_checked_out(&bare, "feature/x").unwrap());
+    assert!(git.has_branch(&bare, "feature/x").unwrap());
+    assert!(!git.branch_checked_out(&bare, "main").unwrap());
+    // At a tag.
+    let tag = RefName::Tag("v1.0".into());
+    git.fetch_ref(&bare, &tag).unwrap();
+    let three = fx.dir("ws/three");
+    git.worktree_add(&bare, &three, &tag, None).unwrap();
+    assert_eq!(on(&three), "HEAD");
+    // Each locked, its link absolute.
+    let list = fixture_git(&bare, &["worktree", "list", "--porcelain"]);
+    assert_eq!(
+        list.matches("locked an Atem workspace").count(),
+        3,
+        "{list}"
+    );
+    let link = std::fs::read_to_string(one.join(".git")).unwrap();
+    assert_eq!(
+        link.trim(),
+        format!("gitdir: {}", bare.join("worktrees/one").display())
+    );
+    // A branch that is no ref, and a directory that isn't empty, refused.
+    assert!(git.fetch_ref(&bare, &branch("nope")).is_err());
+    std::fs::write(fx.dir("ws/full").join("x"), "x").unwrap();
+    assert!(
+        git.worktree_add(&bare, &fx.base.join("ws/full"), &branch("main"), None)
+            .is_err()
+    );
+    // Removed, locked or not; then the branch deleted.
+    git.worktree_remove(&bare, &two).unwrap();
+    assert!(!two.exists());
+    assert!(!git.branch_checked_out(&bare, "feature/x").unwrap());
+    git.branch_delete(&bare, "feature/x").unwrap();
+    assert!(!git.has_branch(&bare, "feature/x").unwrap());
+    // A clone that exists is never cloned over.
+    assert!(git.clone_bare("file:///nowhere", &bare).is_err());
+}
+
+/// A ref or branch Git could read as an option, or that `git
+/// check-ref-format` refuses, never reaches a fetch or an add; nor does a
+/// URL beginning with `-`.
+#[test]
+fn a_name_git_could_misread_never_reaches_it() {
+    let fx = Fx::new();
+    let (git, bare) = cloned(&fx);
+    for name in ["--upload-pack=touch x", "-x", "a..b", "a b", "a~1", ""] {
+        assert!(checked_ref(name).is_err(), "{name:?}");
+        assert!(matches!(
+            git.fetch_ref(&bare, &branch(name)),
+            Err(GitError::Refused(_))
+        ));
+        assert!(matches!(
+            git.worktree_add(&bare, &fx.base.join("x"), &branch("main"), Some(name)),
+            Err(GitError::Refused(_))
+        ));
+    }
+    assert!(git.ref_format_ok(&bare, &branch("release/1")).unwrap());
+    assert!(matches!(
+        git.clone_bare("--upload-pack=touch x", &fx.base.join("repos/y.git")),
+        Err(GitError::Refused(_))
+    ));
+    assert!(!fx.base.join("x").exists());
+}
+
+/// No hook runs in Atem's Git calls: neither the clone's own (one put in
+/// its `hooks`) nor one `core.hooksPath` names in its configuration; the
+/// fixture's own never comes with a clone.
+#[test]
+fn no_repo_hook_runs() {
+    let fx = Fx::new();
+    let (git, bare) = cloned(&fx);
+    let ran = fx.base.join("hook-ran");
+    hook(&bare.join("hooks"), "post-checkout", &ran);
+    let elsewhere = fx.dir("hooks-elsewhere");
+    hook(&elsewhere, "post-checkout", &ran);
+    hook(&elsewhere, "reference-transaction", &ran);
+    fixture_git(
+        &bare,
+        &["config", "core.hooksPath", elsewhere.to_str().unwrap()],
+    );
+    git.fetch_ref(&bare, &branch("main")).unwrap();
+    git.worktree_add(&bare, &fx.dir("ws/one"), &branch("main"), Some("b"))
+        .unwrap();
+    assert!(!ran.exists(), "a hook ran");
+    assert!(!fx.base.join("src/fixture-hook-ran").exists());
+}
+
+/// What a list shows of a worktree's work (`GitWork::read`, which created
+/// workspaces share): an untracked file is uncommitted work, an ignored one
+/// isn't; a new commit is unpushed until it is pushed to the fixture.
+#[test]
+fn a_worktrees_work_is_seen_until_it_is_saved() {
+    let fx = Fx::new();
+    let (git, bare) = cloned(&fx);
+    git.fetch_ref(&bare, &branch("main")).unwrap();
+    let roots = fx.roots(&["ws"]);
+    let dir = fx.base.join("ws/one");
+    git.worktree_add(&bare, &dir, &branch("main"), Some("feature/y"))
+        .unwrap();
+    let at = roots
+        .existing(&super::tests::rp(&fx.root("ws"), "one"))
+        .unwrap();
+    let read = || {
+        GitWork::read(
+            &at,
+            Duration::from_secs(10),
+            Instant::now() + Duration::from_secs(30),
+            None,
+        )
+    };
+    assert_eq!(read(), GitWork::default(), "fresh");
+    std::fs::write(dir.join("ignored.txt"), "x").unwrap();
+    assert!(!read().dirty, "ignored");
+    std::fs::write(dir.join("new.txt"), "x").unwrap();
+    assert!(read().dirty, "untracked");
+    fixture_git(&dir, &["add", "new.txt"]);
+    fixture_git(&dir, &["commit", "-q", "-m", "new"]);
+    let work = read();
+    assert!(!work.dirty && work.unpushed, "{work:?}");
+    fixture_git(&dir, &["push", "-q", "origin", "HEAD:refs/heads/feature/y"]);
+    assert_eq!(read(), GitWork::default(), "pushed");
+}
+
+/// A Git call past its timeout is killed with what it started: a fetch
+/// whose transport (the clone's `core.sshCommand`, a script that sleeps)
+/// never answers ends `Timeout`, and the script is gone.
+#[test]
+fn a_timeout_kills_the_child() {
+    let fx = Fx::new();
+    let (_, bare) = cloned(&fx);
+    let pid = fx.base.join("ssh.pid");
+    let script = fx.base.join("ssh.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", pid.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fixture_git(
+        &bare,
+        &["config", "core.sshCommand", script.to_str().unwrap()],
+    );
+    fixture_git(&bare, &["config", "ssh.variant", "ssh"]);
+    let git = Git {
+        fetch: Duration::from_millis(1500),
+        ..Git::default()
+    };
+    git.set_origin(&bare, "ssh://example.invalid/x.git")
+        .unwrap();
+    let started = Instant::now();
+    assert!(matches!(
+        git.fetch_ref(&bare, &branch("main")),
+        Err(GitError::Timeout)
+    ));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let pid: i32 = std::fs::read_to_string(&pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(Instant::now() < deadline, "the transport still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

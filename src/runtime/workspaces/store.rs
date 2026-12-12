@@ -13,11 +13,15 @@
 //!
 //! A record holding an identity another directory has now gives it up
 //! (re-stamped where its own path proves it, else retired, with a
-//! `runtime.log` line: [`WorkspaceStore::displace`]), so no directory waits
-//! on a record that can't be its own. Only a record whose directory can't
-//! be told from the one asked about (no birth time to compare, its own
-//! path refused now) makes a lookup wait ([`StoreError::Busy`]). Retiring a
-//! record changes nothing on disk: Atem stops managing that directory.
+//! `runtime.log` line once the retirement commits:
+//! [`WorkspaceStore::displace`]), and a record whose content is found in a
+//! directory of another identity never claims it
+//! ([`WorkspaceStore::claim`]), so no directory waits on a record that
+//! can't be its own (ruling R9). Only a record whose directory can't be
+//! told from the one asked about (the same device and inode, no birth time
+//! to compare, its own path refused now) makes a lookup wait
+//! ([`StoreError::Busy`]). Retiring a record changes nothing on disk: Atem
+//! stops managing that directory.
 use anyhow::{Result, bail};
 use atem_client::session::workspace::{
     RefName, WorkspaceKind, WorkspaceState, is_project_key, is_repo_key, is_workspace_id,
@@ -110,6 +114,8 @@ pub enum StoreError {
     Busy,
     /// A root itself, which is never a workspace: nothing was recorded.
     Root,
+    /// `[workspaces] max` created workspaces exist: nothing was recorded.
+    Full,
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -124,6 +130,7 @@ impl std::fmt::Display for StoreError {
             Self::Db(e) => write!(f, "workspace records: {e}"),
             Self::Busy => f.write_str("the workspace's record can't be checked"),
             Self::Root => f.write_str("a workspace root itself is no workspace"),
+            Self::Full => f.write_str("the most workspaces Atem may create exist"),
         }
     }
 }
@@ -381,6 +388,11 @@ fn first_line(kind: &'static str, id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Tests: the records whose retirement `runtime.log` was told of, in order.
+#[cfg(test)]
+pub(super) static RETIREMENTS_LOGGED: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// One `runtime.log` line per unreadable record id, in this process.
 fn log_unreadable(id: &str) {
     if first_line("unreadable", id) {
@@ -423,12 +435,6 @@ fn born_proven(old: &DirId, new: &DirId) -> bool {
     cfg!(target_os = "linux") && old.born.is_some() && old.same(new) && old.born == new.born
 }
 
-/// Whether `a` and `b` name the same device and inode (the slot one live
-/// record holds), whatever their birth times.
-fn same_slot(a: &DirId, b: &DirId) -> bool {
-    a.dev == b.dev && a.ino == b.ino
-}
-
 /// The live record holding a directory, checked ([`WorkspaceStore::holder`]).
 enum Held {
     No,
@@ -452,6 +458,10 @@ pub struct WorkspaceStore<'a> {
     db: &'a Connection,
     repos: &'a Path,
     disk: RefCell<Probed>,
+    /// The records this operation retired with a reason (`retire_logged`):
+    /// their `runtime.log` lines, written once its transaction commits
+    /// ([`WorkspaceStore::commit`]), never for a retirement rolled back.
+    retired: RefCell<Vec<(String, String)>>,
 }
 
 /// What the disk said about the paths one operation looks at, read before
@@ -495,6 +505,7 @@ impl<'a> WorkspaceStore<'a> {
             db,
             repos: repos_dir,
             disk: RefCell::new(Probed::default()),
+            retired: RefCell::new(Vec::new()),
         }
     }
 
@@ -504,10 +515,33 @@ impl<'a> WorkspaceStore<'a> {
         self.disk.borrow_mut().hook = Some(std::rc::Rc::new(hook));
     }
 
-    /// An operation's facts start being kept (until its scope ends).
+    /// An operation's facts start being kept (until its scope ends); no
+    /// retirement of an earlier one that didn't commit is logged.
     fn probing(&self) -> ProbeScope<'_, 'a> {
         self.disk.borrow_mut().keeping = true;
+        self.retired.borrow_mut().clear();
         ProbeScope(self)
+    }
+
+    /// `tx` (the operation's own, if it opened one) committed, then each
+    /// retirement it holds logged ([`WorkspaceStore::retire_logged`]). In a
+    /// transaction of the caller's (none here), they are logged now: the
+    /// caller's to keep short and to commit.
+    fn commit(&self, tx: Option<Transaction<'_>>) -> rusqlite::Result<()> {
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        for (id, why) in self.retired.borrow_mut().drain(..) {
+            if first_line("retired", &id) {
+                eprintln!("atem runtime: workspaces: record {id:?} retired: {why}");
+                #[cfg(test)]
+                RETIREMENTS_LOGGED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(id);
+            }
+        }
+        Ok(())
     }
 
     /// What is read from now on isn't kept: the transaction is open.
@@ -705,14 +739,21 @@ impl<'a> WorkspaceStore<'a> {
             let _scope = self.probing();
             self.prefetch_row(roots, &row, 0)?;
             self.probed();
-            let Some(tx) = self.begin()? else {
-                // The caller's transaction is open: its own to keep short.
-                return self.check(roots, &row, None);
-            };
+            let tx = self.begin()?;
+            // Read again inside the transaction: the caller's copy is never
+            // the one decided on.
             let now = self.by_id(&row.id)?;
             if now.as_ref() == Some(&row) {
                 let validity = self.check(roots, &row, None)?;
-                tx.commit()?;
+                self.commit(tx)?;
+                return Ok(validity);
+            }
+            if tx.is_none() {
+                // The caller's transaction (its own to keep short): the row
+                // as it is in it.
+                let Some(now) = now else { break };
+                let validity = self.check(roots, &now, None)?;
+                self.commit(None)?;
                 return Ok(validity);
             }
             drop(tx);
@@ -819,8 +860,6 @@ impl<'a> WorkspaceStore<'a> {
     ///    ([`WorkspaceStore::holder`]).
     ///
     /// `Busy` when a record that decides the answer can't be checked now.
-    // Created workspaces (Stage 2, agent-workspaces.md §8): no workspace created inside another.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn enclosing(
         &self,
         roots: &Roots,
@@ -831,9 +870,7 @@ impl<'a> WorkspaceStore<'a> {
         self.probed();
         let tx = self.begin()?;
         let row = self.enclosing_in(roots, at)?;
-        if let Some(tx) = tx {
-            tx.commit()?;
-        }
+        self.commit(tx)?;
         Ok(row)
     }
 
@@ -918,41 +955,49 @@ impl<'a> WorkspaceStore<'a> {
                 }
             },
         };
-        if let Some(tx) = tx {
-            tx.commit()?;
-        }
+        self.commit(tx)?;
         Ok(row)
     }
 
-    /// Records a workspace Atem creates, as given: a live record holding
-    /// its device and inode with another birth time gives them up first
+    /// Records a workspace Atem creates, as given, its directory just made
+    /// (`mkdir`). A live record holding that device and inode gives them up
+    /// first: one with another birth time at once
     /// ([`WorkspaceStore::displace`]: re-stamped where its own path proves
-    /// it, else retired); an error when its id is taken, or a live record
-    /// holds its directory or its clone.
-    // Created workspaces (Stage 2, agent-workspaces.md §8): a workspace Atem creates, recorded.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn insert_created(&self, roots: &Roots, row: &WorkspaceRow) -> Result<(), StoreError> {
+    /// it, else retired); one with no birth time to compare is checked by
+    /// its own path (review N5: a stale one whose directory is gone, or
+    /// whose path holds another, retired or re-stamped,
+    /// [`WorkspaceStore::check`]). `Full` (nothing recorded) when `max`
+    /// created workspaces exist ([`WorkspaceStore::created_count`]); an
+    /// error when its id is taken, or a live record holds its directory (as
+    /// its own path proves) or its clone.
+    pub fn insert_created(
+        &self,
+        roots: &Roots,
+        row: &WorkspaceRow,
+        max: usize,
+    ) -> Result<(), StoreError> {
         let _scope = self.probing();
         if let Some(holder) = self.by_dir(row.dir_id)? {
             self.prefetch_row(roots, &holder, 0)?;
         }
         self.probed();
         let tx = self.begin()?;
-        if let Some(holder) = self.by_dir(row.dir_id)?
-            && !holder.dir_id.same(&row.dir_id)
-        {
-            self.displace(roots, &holder, &mut Vec::new())?;
+        if self.created_count()? >= max {
+            return Err(StoreError::Full);
+        }
+        if let Some(holder) = self.by_dir(row.dir_id)? {
+            if !holder.dir_id.same(&row.dir_id) {
+                self.displace(roots, &holder, &mut Vec::new())?;
+            } else if !born_proven(&holder.dir_id, &row.dir_id) {
+                self.check(roots, &holder, None)?;
+            }
         }
         self.insert(row, "")?;
-        if let Some(tx) = tx {
-            tx.commit()?;
-        }
+        self.commit(tx)?;
         Ok(())
     }
 
     /// Sets `id`'s state and reason (an error when there's no such record).
-    // Created workspaces (Stage 2, agent-workspaces.md §8): one prepared, failed or deleted.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_state(
         &self,
         id: &str,
@@ -962,6 +1007,26 @@ impl<'a> WorkspaceStore<'a> {
         let n = self.db.execute(
             "UPDATE workspaces SET state=?2, reason=?3 WHERE id=?1",
             params![id, state_text(state), reason],
+        )?;
+        if n == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
+    /// Created workspace `id`, still `preparing`, is `ready`, with what its
+    /// content proves (its clone's names, for one with a repo): an error
+    /// when no such record is preparing (retired meanwhile), or a live
+    /// record holds that clone.
+    pub fn prepared(&self, id: &str, clone: Option<&CloneName>) -> rusqlite::Result<()> {
+        let n = self.db.execute(
+            "UPDATE workspaces SET state='ready', reason=NULL, clone_bare=?2, clone_worktree=?3
+            WHERE id=?1 AND state='preparing' AND kind='created'",
+            params![
+                id,
+                clone.map(|c| c.bare.as_str()),
+                clone.map(|c| c.worktree.as_str())
+            ],
         )?;
         if n == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -1024,15 +1089,25 @@ impl<'a> WorkspaceStore<'a> {
         Ok(rows)
     }
 
-    /// The created workspaces not deleted (`[workspaces] max` counts them).
-    // Created workspaces (Stage 2, agent-workspaces.md §8): `[workspaces] max`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The created workspaces being prepared or ready (`[workspaces] max`
+    /// counts them): not a failed one (its directory removed, or kept as
+    /// the owner's, unmanaged), nor a deleted one.
     pub fn created_count(&self) -> rusqlite::Result<usize> {
         self.db.query_row(
-            "SELECT count(*) FROM workspaces WHERE kind='created' AND state!='deleted'",
+            "SELECT count(*) FROM workspaces WHERE kind='created'
+                AND state IN ('preparing','ready')",
             [],
             |r| r.get(0),
         )
+    }
+
+    /// The ids of the records [`WorkspaceStore::created_count`] counts.
+    pub fn created_ids(&self) -> rusqlite::Result<std::collections::HashSet<String>> {
+        let mut q = self.db.prepare(
+            "SELECT id FROM workspaces WHERE kind='created' AND state IN ('preparing','ready')",
+        )?;
+        let ids = q.query_map([], |r| r.get::<_, String>(0))?;
+        ids.collect()
     }
 
     /// Whether `dir`'s content proves it is created workspace `row`: its
@@ -1094,8 +1169,11 @@ impl<'a> WorkspaceStore<'a> {
     ///   isn't moved by content alone (one holding `spot`'s device and inode
     ///   with another birth time gives them up by identity,
     ///   [`WorkspaceStore::holder`]);
-    /// - its own path refused otherwise: `Busy` (a copy can't be told from
-    ///   a move now).
+    /// - its own path refused and `spot` of another identity (another device
+    ///   and inode, or another birth time): none, `spot` proven not its
+    ///   directory (ruling R9);
+    /// - its own path refused and `spot` of its identity with no birth time
+    ///   to compare: `Busy` (a copy can't be told from a move now).
     fn claim(
         &self,
         roots: &Roots,
@@ -1124,11 +1202,10 @@ impl<'a> WorkspaceStore<'a> {
                 self.follow(roots, &row, spot)
             }
             Err(_) if born_proven(&row.dir_id, &spot.id()) => self.follow(roots, &row, spot),
-            // Its device and inode with another birth time: not `spot`'s
-            // record, whatever its path holds.
-            Err(_) if same_slot(&row.dir_id, &spot.id()) && !row.dir_id.same(&spot.id()) => {
-                Ok(None)
-            }
+            // Another device and inode, or its own with another birth time:
+            // `spot` is proven another directory (a copy or a restore), not
+            // this record's, whatever its path holds (ruling R9).
+            Err(_) if !row.dir_id.same(&spot.id()) => Ok(None),
             Err(_) => Err(StoreError::Busy),
         }
     }
@@ -1265,7 +1342,9 @@ impl<'a> WorkspaceStore<'a> {
     /// - one of the same directory (the same birth time, or none to
     ///   compare; or re-stamped onto it, its own path leading there) is
     ///   retired when `wins` (`row` a created workspace its content proves
-    ///   there: the content decides), else `row` can't.
+    ///   there: the content decides), else `row` can't;
+    /// - one this build can't read (its raw row): `row` can't (its stamp
+    ///   would break the one live record per directory).
     fn free_for(
         &self,
         roots: &Roots,
@@ -1277,7 +1356,8 @@ impl<'a> WorkspaceStore<'a> {
         let mut displaced = false;
         loop {
             let Some(holder) = self.by_dir(dir)? else {
-                return Ok(true);
+                // None readable: free only if no raw row holds it either.
+                return Ok(!self.slot_held(dir)?);
             };
             if holder.id == row.id {
                 return Ok(true);
@@ -1302,6 +1382,16 @@ impl<'a> WorkspaceStore<'a> {
         }
     }
 
+    /// Whether a live row, readable or not, holds `dir`'s device and inode.
+    fn slot_held(&self, dir: DirId) -> rusqlite::Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspaces
+                WHERE dev=?1 AND ino=?2 AND state!='deleted')",
+            params![dir.dev as i64, dir.ino as i64],
+            |r| r.get(0),
+        )
+    }
+
     /// `id`'s record becomes `deleted` ("directory gone"): whether it was
     /// live.
     fn retire(&self, id: &str) -> rusqlite::Result<bool> {
@@ -1313,10 +1403,13 @@ impl<'a> WorkspaceStore<'a> {
     }
 
     /// [`WorkspaceStore::retire`], with a `runtime.log` line saying why
-    /// (once per record, in this process).
+    /// once its transaction commits (once per record, in this process:
+    /// [`WorkspaceStore::commit`]).
     fn retire_logged(&self, id: &str, why: &str) -> rusqlite::Result<()> {
-        if self.retire(id)? && first_line("retired", id) {
-            eprintln!("atem runtime: workspaces: record {id:?} retired: {why}");
+        if self.retire(id)? {
+            self.retired
+                .borrow_mut()
+                .push((id.to_string(), why.to_string()));
         }
         Ok(())
     }
@@ -1349,7 +1442,8 @@ impl<'a> WorkspaceStore<'a> {
     /// first ([`WorkspaceStore::free_for`]: one of the same directory
     /// retired). A created record never moves onto a root itself (deleting
     /// the workspace would take the root) nor onto a directory holding
-    /// another live created record: it is retired instead (logged; Atem
+    /// another live created record, and no record onto a directory a record
+    /// this build can't read holds: it is retired instead (logged; Atem
     /// stops managing it, nothing on disk changes), false. False too when
     /// it is no longer live.
     fn relocate(
@@ -1371,7 +1465,14 @@ impl<'a> WorkspaceStore<'a> {
                 return Ok(false);
             }
         }
-        self.free_for(roots, row, spot.id(), true, &mut vec![row.id.clone()])?;
+        if !self.free_for(roots, row, spot.id(), true, &mut vec![row.id.clone()])? {
+            // A record this build can't read holds its directory.
+            self.retire_logged(
+                &row.id,
+                "a record this build can't read holds its directory",
+            )?;
+            return Ok(false);
+        }
         let dir = spot.id();
         let n = self.db.execute(
             "UPDATE workspaces SET root=?2, path=?3, dev=?4, ino=?5, born=?6

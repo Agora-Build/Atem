@@ -2938,7 +2938,7 @@ fn a_launch_on_message_runs_in_the_workspace_the_send_names() {
         create["stderr"]
             .as_str()
             .unwrap()
-            .contains("creating workspaces isn't available yet"),
+            .contains("--create isn't available for a launch on message yet"),
         "{create}"
     );
     assert_eq!(rig.sessions(), 1, "nothing launched");

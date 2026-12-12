@@ -16,6 +16,7 @@ use atem_client::session::framing;
 use atem_client::session::host_work::{
     self as hw, HostTarget, LaunchState, LaunchStatus, ResultBody, WorkState, WorkStatus,
 };
+use atem_client::session::workspace::WorkspaceSpec;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
@@ -148,6 +149,41 @@ pub struct RemoteLaunch {
     pub check: Option<super::super::adopt::PreSpawnCheck>,
 }
 
+/// A remote launch accepted, as its record is reserved and as it is handed
+/// to the launcher once its workspace is resolved
+/// ([`HostBridge::hand_launch`]): at once for a workspace that exists, once
+/// it is ready for one being created (`workspace_bridge.rs`).
+#[derive(Clone)]
+pub(super) struct LaunchOrder {
+    request_id: String,
+    /// The attachment it came on, and its sender then.
+    attachment: String,
+    principal: String,
+    sender: Sender,
+    profile: Profile,
+    expires_at: u64,
+    digest: String,
+    status: LaunchStatus,
+}
+
+impl LaunchOrder {
+    /// Its record, `starting`, its workspace as it is known now.
+    fn record(
+        &self,
+        workspace: Option<crate::runtime::workspace_launch::LaunchedWorkspace>,
+    ) -> LaunchRecord {
+        LaunchRecord {
+            principal: self.principal.clone(),
+            profile_id: self.profile.id.clone(),
+            profile_revision: self.profile.revision,
+            expires_at: self.expires_at,
+            digest: self.digest.clone(),
+            status: self.status.clone(),
+            workspace,
+        }
+    }
+}
+
 struct PendingLaunch {
     attachment: String,
     principal: String,
@@ -244,6 +280,17 @@ pub(super) struct State {
     /// disk, with the configured spellings they were checked for
     /// (`work_roots`).
     roots: std::sync::Mutex<Option<(Vec<String>, crate::runtime::workspaces::Roots)>>,
+    /// The workspaces being created, prepared off the pass (one job per
+    /// repo at a time; the last run's settled first).
+    preparing: crate::runtime::workspaces::prepare::Preparing,
+    /// The launches whose workspace is being created, by request id:
+    /// reserved `starting`, handed to the launcher once it is ready
+    /// (`hand_create`).
+    creates: HashMap<String, workspace_bridge::CreateLaunch>,
+    /// Tests: the free disk space a created workspace's checks read, in
+    /// place of the disk's (`[workspaces] min_free_gb`).
+    #[cfg(test)]
+    free_gb: Option<u64>,
     /// The task and launch projects kept hashed, and the launches' and
     /// lists' probes, bounded (`KeptProjects`).
     kept_projects: KeptProjects,
@@ -444,6 +491,10 @@ impl State {
             browses: workspace_requests::BrowseCache::new(budget.clone()),
             lists: workspace_requests::ListReads::new(budget),
             roots: std::sync::Mutex::new(None),
+            preparing: Default::default(),
+            creates: HashMap::new(),
+            #[cfg(test)]
+            free_gb: None,
             kept_projects: KeptProjects::default(),
             refresh: Instant::now(),
             scheduled: Instant::now(),
@@ -595,6 +646,77 @@ impl HostBridge {
             self.launch_failed_before_spawn(&id, detail);
         }
         ready
+    }
+
+    /// Launch `order`, its record reserved, handed to the launcher in its
+    /// workspace `ws` (its permit `permit`; `delegated`, a delegated
+    /// sender's record, guard and check: [`HostBridge::delegated_launch`]):
+    /// a scoped caller's keeps its workspace's project hashed (its check at
+    /// the spawn boundary compares it); every other launch gets the guard
+    /// that checks, at the spawn, the profile as approved and its workspace
+    /// still the same directory at the same place, of the same project and
+    /// agent configuration decision.
+    fn hand_launch(
+        &mut self,
+        order: LaunchOrder,
+        ws: ResolvedWorkspace,
+        delegated: Option<(
+            crate::runtime::delegated::start::StartLaunch,
+            super::super::adopt::SpawnGuard,
+            super::super::adopt::PreSpawnCheck,
+        )>,
+        permit: Arc<AtomicBool>,
+    ) {
+        // (A scoped caller's launch whose project couldn't be read never
+        // gets here: `resolve_workspace`, and a created workspace's
+        // `hand_create`, refused or held it.)
+        if let (true, Some(project)) = (projects_scoped(&order.sender), &ws.project) {
+            keep_project(&mut self.projects, &mut self.work.kept_projects, project);
+        }
+        let (guard, check, delegated) = match delegated {
+            Some((launch, guard, check)) => (guard, Some(check), Some(launch)),
+            None => {
+                let (flag, approved, at, dir, deadline) = (
+                    permit.clone(),
+                    order.profile.clone(),
+                    ws.clone(),
+                    self.work.dir.clone(),
+                    order.expires_at,
+                );
+                let guard: super::super::adopt::SpawnGuard = Arc::new(move || {
+                    flag.load(Ordering::SeqCst)
+                        && host_now().wall_ms < deadline
+                        && crate::runtime::workspace_launch::still_approved(
+                            &dir, &approved, None, &at,
+                        )
+                });
+                (guard, None, None)
+            }
+        };
+        let launch = RemoteLaunch {
+            request_id: order.request_id.clone(),
+            profile: order.profile.clone(),
+            workspace: ws.clone(),
+            session_id: order.status.session_id.clone(),
+            process_gen: order.status.process_gen.clone(),
+            guard,
+            check,
+        };
+        self.work.pending.insert(
+            order.request_id.clone(),
+            PendingLaunch {
+                attachment: order.attachment,
+                control_gen: self.host.control_gen(&order.principal),
+                principal: order.principal,
+                profile: order.profile,
+                workspace: ws,
+                expires_at: order.expires_at,
+                permit,
+                local_route: None,
+                delegated: delegated.map(|d| Self::delegated_pending(d, &launch)),
+            },
+        );
+        self.work.launches.push_back(launch);
     }
 
     /// The runtime refused to start launch `request_id` (`why`: the
@@ -1258,7 +1380,11 @@ impl HostBridge {
     }
 
     /// [`HostBridge::route_target_in_scope`]; with `pending`, a comparison
-    /// whose hashes aren't made yet taken as a match.
+    /// whose hashes aren't made yet taken as a match. A task recorded with
+    /// `""` (its project couldn't be read) has no hash to wait for: with
+    /// its session's hash not made (or the session gone), it is out of
+    /// scope, never pending (review m2: else a scoped sender's task
+    /// narrowed out of its scope would be `busy` for good).
     fn route_target_scope(
         &self,
         a: &Sender,
@@ -1276,10 +1402,10 @@ impl HostBridge {
                 .projects
                 .matches(session_id, e)
                 .or_else(|| self.projects.matches(task.as_deref()?, e));
-            if pending {
-                matched.or(Some(true))
-            } else {
-                matched
+            match (pending, &task) {
+                (true, Some(_)) => matched.or(Some(true)),
+                (true, None) => matched.or(Some(false)),
+                (false, _) => matched,
             }
         })
     }
@@ -1610,6 +1736,9 @@ impl HostBridge {
         // the lists under way.
         self.dir_facts_pass();
         self.list_reads_pass();
+        // The workspaces being created: what ended, the launches waiting
+        // for them handed on or failed.
+        self.prepare_pass();
         if Instant::now() >= self.work.read_due {
             self.take_reading();
         }
@@ -1892,6 +2021,11 @@ impl HostBridge {
             p.permit.store(false, Ordering::SeqCst);
         }
         self.work.launches.clear();
+        // Launches waiting for a workspace being created went aside with
+        // their records: what isn't started isn't, what is goes on (its
+        // workspace kept, as any created one).
+        self.work.creates.clear();
+        self.work.preparing.cancel_all();
         self.work.context_jobs.clear();
         self.work.recovered = false;
         // The next store's own, loaded before its recovery; nothing of this
@@ -2175,10 +2309,33 @@ impl HostBridge {
                 if *expires_at <= wall || *expires_at > wall.saturating_add(hw::MAX_LIFETIME_MS) {
                     return Err("invalid_request".into());
                 }
-                if cx.sessions.values().filter(|s| s.is_live()).count() + self.work.pending.len()
+                if cx.sessions.values().filter(|s| s.is_live()).count()
+                    + self.work.pending.len()
+                    + self.work.creates.len()
                     >= crate::session::MAX_LIVE
                 {
                     return Err("busy".into());
+                }
+                let order = LaunchOrder {
+                    request_id: request_id.clone(),
+                    attachment: attachment.to_string(),
+                    principal: principal.clone(),
+                    sender: a.clone(),
+                    profile: p.clone(),
+                    expires_at: *expires_at,
+                    digest,
+                    status: LaunchStatus {
+                        request_id: request_id.clone(),
+                        session_id: SessionId::new().to_string(),
+                        process_gen: uuid::Uuid::new_v4().to_string(),
+                        state: LaunchState::Starting,
+                    },
+                };
+                // A workspace to create: its launch reserved now, handed to
+                // the launcher once the workspace is ready
+                // (designs/agent-workspaces.md §4; `workspace_bridge.rs`).
+                if let WorkspaceSpec::Create { create } = workspace {
+                    return self.launch_create(order, create);
                 }
                 // Where it runs (designs/agent-workspaces.md §4, §5):
                 // checked on disk, its project (read off the pass) in the
@@ -2193,77 +2350,11 @@ impl HostBridge {
                 // class can't be decided now (ruling T32b), before the
                 // launch is stored.
                 let delegated = self.delegated_launch(&a, &p, &ws, *expires_at, &permit)?;
-                let status = LaunchStatus {
-                    request_id: request_id.clone(),
-                    session_id: SessionId::new().to_string(),
-                    process_gen: uuid::Uuid::new_v4().to_string(),
-                    state: LaunchState::Starting,
-                };
                 store
-                    .reserve_launch(&LaunchRecord {
-                        principal: principal.clone(),
-                        profile_id: profile_id.clone(),
-                        profile_revision: *profile_revision,
-                        expires_at: *expires_at,
-                        digest,
-                        status: status.clone(),
-                        workspace: Some(ws.launched()),
-                    })
+                    .reserve_launch(&order.record(Some(ws.launched())))
                     .map_err(|_| "busy")?;
-                // A scoped caller's launch keeps its workspace's project
-                // hashed (its check at the spawn boundary compares it).
-                // (A scoped caller's launch whose project couldn't be read
-                // never gets here: `resolve_workspace` refused it.)
-                if let (true, Some(project)) = (projects_scoped(&a), &ws.project) {
-                    keep_project(&mut self.projects, &mut self.work.kept_projects, project);
-                }
-                let (guard, check, delegated) = match delegated {
-                    Some((launch, guard, check)) => (guard, Some(check), Some(launch)),
-                    None => {
-                        let (flag, approved, at, dir, deadline) = (
-                            permit.clone(),
-                            p.clone(),
-                            ws.clone(),
-                            self.work.dir.clone(),
-                            *expires_at,
-                        );
-                        // The profile as approved, and its workspace still
-                        // the same directory at the same place, of the
-                        // same project and agent configuration decision.
-                        let guard: super::super::adopt::SpawnGuard = Arc::new(move || {
-                            flag.load(Ordering::SeqCst)
-                                && host_now().wall_ms < deadline
-                                && crate::runtime::workspace_launch::still_approved(
-                                    &dir, &approved, None, &at,
-                                )
-                        });
-                        (guard, None, None)
-                    }
-                };
-                let launch = RemoteLaunch {
-                    request_id: request_id.clone(),
-                    profile: p.clone(),
-                    workspace: ws.clone(),
-                    session_id: status.session_id.clone(),
-                    process_gen: status.process_gen.clone(),
-                    guard,
-                    check,
-                };
-                self.work.pending.insert(
-                    request_id.clone(),
-                    PendingLaunch {
-                        attachment: attachment.to_string(),
-                        principal: principal.clone(),
-                        control_gen: self.host.control_gen(&principal),
-                        profile: p,
-                        workspace: ws,
-                        expires_at: *expires_at,
-                        permit,
-                        local_route: None,
-                        delegated: delegated.map(|d| Self::delegated_pending(d, &launch)),
-                    },
-                );
-                self.work.launches.push_back(launch);
+                let status = order.status.clone();
+                self.hand_launch(order, ws, delegated, permit);
                 Ok(ResultBody::Launch { launch: status })
             }
             Request::LaunchQuery { request_id, .. } => {
@@ -2546,7 +2637,7 @@ impl HostBridge {
             Request::WorkspaceBrowse { root, path, .. } => {
                 self.workspace_browse(&a, root, path, cx.sessions)
             }
-            // Created workspaces aren't built yet (Stage 2).
+            // Deleting a created workspace isn't built yet.
             Request::WorkspaceDelete { .. } => {
                 Err(workspace_bridge::busy(workspace_requests::DELETE_NOT_YET))
             }
@@ -3616,8 +3707,13 @@ pub(super) struct KeptProjects {
 }
 
 impl KeptProjects {
-    /// `project` kept for work (registered with `projects` if it isn't).
+    /// `project` kept for work (registered with `projects` if it isn't);
+    /// `""`, a project that couldn't be read, never (it is in no `projects`
+    /// scope: never hashed).
     fn keep(&mut self, projects: &mut ProjectScopes, project: &str) {
+        if project.is_empty() {
+            return;
+        }
         let key = Self::register(projects, project);
         if self.listed_keys.remove(&key) {
             self.listed.retain(|k| *k != key);
@@ -3633,8 +3729,11 @@ impl KeptProjects {
     }
 
     /// `project` compared for a launch not accepted yet: hashed, unless kept
-    /// for work already.
+    /// for work already (`""` never).
     fn probe(&mut self, projects: &mut ProjectScopes, project: &str) {
+        if project.is_empty() {
+            return;
+        }
         let key = Self::register(projects, project);
         if self.kept.contains(&key) {
             return;
@@ -3649,8 +3748,11 @@ impl KeptProjects {
     }
 
     /// `project` compared for a list or a browse: hashed (kept for work
-    /// already, or listed already: as it is).
+    /// already, or listed already: as it is; `""` never).
     pub(super) fn listed(&mut self, projects: &mut ProjectScopes, project: &str) {
+        if project.is_empty() {
+            return;
+        }
         let key = crate::runtime::project_scope::task_project_key(project);
         if self.listed_keys.contains(&key) {
             return;

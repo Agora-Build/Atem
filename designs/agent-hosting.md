@@ -135,11 +135,13 @@ loads (default `false`). A directory inside one of Atem's clones (its `.git`
 naming a worktree of Atem's bare clones, `runtime/repos/`) is to load that
 configuration only when every such clone on its way is of a repo listed
 with `agent_config = true`; the owner's own directories load theirs as
-usual. Stage 1 makes that decision at a launch and checks it again at the
-spawn boundary; applying it to the agent (Claude Code's and Codex's flags)
-comes with created workspaces (Stage 2), since Stage 1 clones nothing. A
-root itself is never a workspace: a session in a root itself belongs to no
-workspace, as one outside every root.
+usual. That decision is made at a launch and checked again at the spawn
+boundary; with it off, Claude Code is started with `--setting-sources user
+--strict-mcp-config` (the user's settings only, and no MCP server: Claude
+Code 2.1.302's flags), while Codex gets no flag (its CLI, 0.173.0, has
+none that keeps a project's configuration out). A root itself is never a
+workspace: a session in a root itself belongs to no workspace, as one
+outside every root.
 
 A route (`id`, `revision`, `profile_id`, `principals`) names a profile and who
 may send work to sessions that match it; its `revision` follows the profile's

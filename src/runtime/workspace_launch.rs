@@ -22,8 +22,8 @@
 use super::host_work::Config;
 use super::workspaces::git::Slots;
 use super::workspaces::{
-    DirId, KeyRead, PROJECT_KEY_TIMEOUT, Resolved, Roots, created_clones_on, git_on_the_way,
-    project_key, project_key_in, repo_slug,
+    DirId, KeyRead, PROJECT_KEY_TIMEOUT, Resolved, Roots, bare_name, created_clones_on,
+    git_on_the_way, project_key, project_key_in,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -207,20 +207,18 @@ fn clones_of(at: &Resolved, repos_dir: &Path) -> Vec<Option<String>> {
 
 /// The repo's own agent configuration stays out under `config` unless
 /// every clone in `clones` is of a repo `config` lists with `agent_config =
-/// true`: off for another user's `.git` (none), a clone of no listed repo,
-/// or one whose `<slug>.git` several listed repos share with at least one
-/// of them without it.
+/// true`, each told by its bare clone's name ([`bare_name`], the one
+/// definition its clone was made under): off for another user's `.git`
+/// (none), or a clone of no listed repo.
 fn clones_off(config: &Config, clones: &[Option<String>]) -> bool {
     clones.iter().any(|clone| {
         let Some(bare) = clone else {
             return true;
         };
-        let mut repos = config
+        !config
             .repos
             .iter()
-            .filter(|r| format!("{}.git", repo_slug(&r.repo)) == *bare)
-            .peekable();
-        repos.peek().is_none() || repos.any(|r| !r.agent_config)
+            .any(|r| bare_name(&r.repo) == *bare && r.agent_config)
     })
 }
 
@@ -229,11 +227,10 @@ fn clones_off(config: &Config, clones: &[Option<String>]) -> bool {
 /// a record. Every directory from `/` down to `at` is looked at
 /// ([`created_clones_on`](super::workspaces::created_clones_on)): the
 /// configuration loads only if each of Atem's clones found there is of a
-/// repo `config` lists with `agent_config = true`. Off for a clone of no
-/// listed repo, one whose `<slug>.git` several repos share with at least
-/// one of them without it, and a `.git` file another user owns (its repo
-/// can't be told). Blocking (the disk): at the spawn boundary, and off the
-/// pass ([`DirFacts`]).
+/// repo `config` lists with `agent_config = true` (told by its bare
+/// clone's name, [`bare_name`]). Off for a clone of no listed repo and a
+/// `.git` file another user owns (its repo can't be told). Blocking (the
+/// disk): at the spawn boundary, and off the pass ([`DirFacts`]).
 pub fn repo_config_off(config: &Config, at: &Resolved, repos_dir: &Path) -> bool {
     clones_off(config, &clones_of(at, repos_dir))
 }
@@ -337,6 +334,17 @@ impl JobBudget {
             state,
             budget: self.clone(),
         })
+    }
+
+    /// A budget of its own whose jobs are given up only after `deadline`
+    /// (a workspace's preparation, which clones), at most
+    /// [`MAX_ABANDONED`] of them given up while their threads still run.
+    pub fn lasting(deadline: Duration) -> Self {
+        Self {
+            abandoned: Default::default(),
+            deadline,
+            max: MAX_ABANDONED,
+        }
     }
 
     /// A budget whose reads are given up after `deadline`, at most `max`
@@ -861,42 +869,44 @@ mod tests {
 
     /// Ruling R6 on a directory's facts: the repo's configuration loads
     /// only when every clone on the way down is of a listed repo that
-    /// allows it; a clone of no listed repo, another user's `.git`, and a
-    /// `<slug>.git` two listed repos share with one of them not allowing it
-    /// keep it out. A directory with no clone loads its own, as the owner's
-    /// own directories do.
+    /// allows it, each told by its bare clone's name (`bare_name`: two
+    /// repos sharing a last segment have clones of their own); a clone of
+    /// no listed repo, one named by the slug alone (an earlier build's) and
+    /// another user's `.git` keep it out. A directory with no clone loads
+    /// its own, as the owner's own directories do.
     #[test]
     fn the_repo_configuration_loads_only_where_every_clone_allows_it() {
+        use crate::runtime::workspaces::bare_name;
         let config = Config {
             repos: vec![
                 repo("example.com/a/allowed", true),
                 repo("example.com/a/denied", false),
                 repo("example.com/x/shared", true),
                 repo("example.com/y/shared", false),
-                repo("example.com/z/both", true),
-                repo("example.org/z/both", true),
             ],
             ..Default::default()
         };
+        let name = |key: &str| bare_name(key);
+        let (allowed, denied) = (name("example.com/a/allowed"), name("example.com/a/denied"));
+        let (x, y) = (name("example.com/x/shared"), name("example.com/y/shared"));
+        assert_ne!(x, y, "a clone per repo");
         let off = |clones: &[Option<&str>]| DirFacts::of("p", clones).repo_config_off(&config);
         assert!(!off(&[]), "no clone: the owner's own directory");
-        assert!(!off(&[Some("allowed.git")]));
+        assert!(!off(&[Some(&allowed)]));
+        assert!(off(&[Some(&denied)]));
+        assert!(!off(&[Some(&x)]), "its own repo allows it");
+        assert!(off(&[Some(&y)]), "its own repo doesn't");
         assert!(
-            !off(&[Some("both.git")]),
-            "every repo of the slug allows it"
+            off(&[Some(&name("example.com/a/unlisted"))]),
+            "a clone of no listed repo"
         );
-        assert!(off(&[Some("denied.git")]));
-        assert!(off(&[Some("unlisted.git")]), "a clone of no listed repo");
+        assert!(off(&[Some("allowed.git")]), "the slug alone names no repo");
         assert!(off(&[None]), "another user's .git");
         assert!(
-            off(&[Some("shared.git")]),
-            "one repo of the slug doesn't allow it"
-        );
-        assert!(
-            off(&[Some("allowed.git"), Some("denied.git")]),
+            off(&[Some(&allowed), Some(&denied)]),
             "a denied clone inside an allowed one"
         );
-        assert!(off(&[Some("denied.git"), Some("allowed.git")]));
+        assert!(off(&[Some(&denied), Some(&allowed)]));
     }
 
     /// A `.git` file another user owns reads as a clone no one can name
@@ -910,11 +920,12 @@ mod tests {
         let ws = tmp.path().join("ws");
         std::fs::create_dir(&ws).unwrap();
         let repos = tmp.path().join("state/repos");
+        let bare = crate::runtime::workspaces::bare_name("example.com/a/allowed");
         std::fs::write(
             ws.join(".git"),
             format!(
                 "gitdir: {}\n",
-                repos.join("allowed.git/worktrees/ws").display()
+                repos.join(&bare).join("worktrees/ws").display()
             ),
         )
         .unwrap();
@@ -942,7 +953,7 @@ mod tests {
         };
         // This user's: a clone of a repo that allows it.
         let own = names(&|meta: &std::fs::Metadata| meta.uid());
-        assert_eq!(own, vec![Some("allowed.git".to_string())]);
+        assert_eq!(own, vec![Some(bare.clone())]);
         assert!(!off(&own));
         // Another user's: unknown, out.
         let theirs = names(&owner);

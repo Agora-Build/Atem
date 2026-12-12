@@ -4254,3 +4254,133 @@ fn atem_status_names_the_clock_fix_on_the_hooks_readings() {
         "{log}"
     );
 }
+
+/// `git -C <dir> <args…>` for a fixture, steered by nothing of the user's
+/// (no global or system configuration), with an author.
+fn fixture_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Agent workspaces (designs/agent-workspaces.md §3, §4): a native's
+/// `host_launch` with `{create:{repo, ref, branch}}` of an allowed repo (a
+/// `file://` fixture) reads `starting` while Atem clones the repo into its
+/// store and adds the worktree, then `started`: the agent runs in the
+/// worktree on that branch, a worktree of Atem's clone, with Claude Code's
+/// flags that keep the repo's own agent configuration out (`agent_config`
+/// is off by default). A retry is answered from the launch's record.
+#[test]
+fn a_launch_creates_a_worktree_of_an_allowed_repo_and_runs_there() {
+    let src = tempfile::tempdir().unwrap();
+    let repo = src.path().join("src");
+    std::fs::create_dir_all(&repo).unwrap();
+    fixture_git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a"), "a\n").unwrap();
+    fixture_git(&repo, &["add", "a"]);
+    fixture_git(&repo, &["commit", "-q", "-m", "main"]);
+    fixture_git(&repo, &["checkout", "-q", "-b", "release/1"]);
+    std::fs::write(repo.join("r"), "r\n").unwrap();
+    fixture_git(&repo, &["add", "r"]);
+    fixture_git(&repo, &["commit", "-q", "-m", "release"]);
+    let bare = src.path().join("fixture.git");
+    fixture_git(
+        src.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            repo.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    let mut rig = Rig::prepared("claude", |_| {});
+    let toml = rig.sandbox.config().join("runtime.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    private(
+        &toml,
+        &format!(
+            "{text}[[repos]]\nrepo = \"example.com/fixture/repo\"\nurl = \"file://{}\"\n\
+             refs = [\"main\", \"release/*\"]\n",
+            bare.display()
+        ),
+    );
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
+    let rid = uuid();
+    let request = json!({"op":"host_launch","host":host(),"request_id":rid,
+        "profile_id":"backend","profile_revision":1,
+        "expires_at":r9log::host_now().wall_ms + 120_000,
+        "workspace":{"create":{"repo":"example.com/fixture/repo",
+            "ref":{"branch":"release/1"},"branch":"feature/x"}}});
+    let first = dev.request(&mut r, request.clone());
+    assert_eq!(first["result"]["launch"]["state"], "starting", "{first}");
+    let launch = dev.launched(&mut r, &rid);
+    let record = rig
+        .sandbox
+        .records()
+        .into_iter()
+        .find(|w| w["session_id"] == launch["session_id"])
+        .unwrap();
+    let pid = record["agent_pid"].as_u64().unwrap();
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+    let root = PathBuf::from(support::workspace_root(&rig.sandbox.home));
+    assert_eq!(cwd.parent(), Some(root.as_path()), "{}", cwd.display());
+    assert!(
+        cwd.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("repo-ws-"),
+        "{}",
+        cwd.display()
+    );
+    assert_eq!(
+        fixture_git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "feature/x"
+    );
+    assert!(cwd.join("r").exists(), "release/1's file");
+    let link = std::fs::read_to_string(cwd.join(".git")).unwrap();
+    let repos = rig.sandbox.config().join("runtime/repos");
+    assert!(
+        link.trim()
+            .strip_prefix("gitdir: ")
+            .is_some_and(|gitdir| Path::new(gitdir).starts_with(&repos)),
+        "{link}"
+    );
+    let argv = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    let argv: Vec<&[u8]> = argv.split(|b| *b == 0).collect();
+    assert!(
+        argv.windows(3).any(|w| w
+            == [
+                b"--setting-sources".as_slice(),
+                b"user".as_slice(),
+                b"--strict-mcp-config".as_slice()
+            ]),
+        "{argv:?}"
+    );
+    assert_eq!(dev.request(&mut r, request)["result"]["launch"], launch);
+    rig.sandbox.track();
+}

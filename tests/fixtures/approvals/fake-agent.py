@@ -25,7 +25,8 @@
 #                       arriving that the shared fixtures name (event
 #                       "transcribed <n>")
 #   run-<n>.json        {argv}: run as its own child, to its end (run-<n>.out)
-# What it saw, in $FAKE_DIR: input (every byte its terminal delivered),
+# What it saw, in $FAKE_DIR: argv (its arguments, a JSON list), input (every
+# byte its terminal delivered),
 # events (one line per thing it did: "started", "input <bytes>", "asked <n>", "answer <n>
 # <allow|deny|none> <message>", "ran <n>", "refused <n>", "completed <turn>", "interrupted <turn>",
 # "winch", "signal <n> worker_alive=<bool>"), answer-<n>.json (the hook's raw
@@ -46,6 +47,8 @@ while i < len(args):
     i += 1
 ctl = os.environ["FAKE_DIR"]
 os.makedirs(ctl, exist_ok=True)
+with open(os.path.join(ctl, "argv"), "w") as f:
+    json.dump(args, f)
 log_in = open(os.path.join(ctl, "input"), "ab", buffering=0)
 events = open(os.path.join(ctl, "events"), "a", buffering=1)
 parent = os.getppid()

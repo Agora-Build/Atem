@@ -1,12 +1,25 @@
 //! Git for workspaces, bounded: every call has a timeout that kills it
 //! (and anything it started), its output is bounded, and nothing of the
 //! runtime's own environment steers it (`GIT_*` removed, no prompt, no
-//! optional locks, no stdin). Blocking: callers run it off the async pass.
-use std::ffi::OsStr;
+//! askpass, no optional locks, no stdin). Blocking: callers run it off the
+//! async pass.
+//!
+//! [`Git`] is what created workspaces do with Atem's bare clones
+//! (designs/agent-workspaces.md §3, "Where created workspaces go"): clone,
+//! fetch one ref, add and remove worktrees, delete a branch. Each of its
+//! calls runs no hook (the clone's own, or the user's `core.hooksPath`) and
+//! no fsmonitor, and writes worktree links as absolute paths; a ref is named
+//! fully qualified (`refs/heads/…`, `refs/tags/…`), after `--` wherever Git
+//! takes one, and only once it passed [`checked_ref`]. A clone's URL comes
+//! from `[[repos]]` only, and Git runs with the host's own credentials (its
+//! SSH keys, its credential helper). The uncommitted and unpushed work of a
+//! checkout is `GitWork::read`'s (`workspace_launch.rs`).
+use atem_client::session::workspace::{RefName, ref_name_ok};
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -26,6 +39,9 @@ pub enum GitError {
     Failed { code: Option<i32>, stderr: String },
     /// Its stdout wasn't UTF-8.
     NotUtf8,
+    /// Never given to Git (a ref name it could misread, a URL it could
+    /// read as an option): why.
+    Refused(&'static str),
 }
 
 impl std::fmt::Display for GitError {
@@ -33,6 +49,7 @@ impl std::fmt::Display for GitError {
         match self {
             Self::Spawn(e) => write!(f, "git couldn't run: {e}"),
             Self::Timeout => f.write_str("git timed out"),
+            Self::Refused(why) => f.write_str(why),
             Self::Failed { code, stderr } => {
                 match code {
                     Some(code) => write!(f, "git exited with {code}")?,
@@ -60,10 +77,12 @@ enum Event {
 
 /// `git -C <dir> <args…>`, its stdout on success. In its own process
 /// group, so a timeout kills it with anything it started; inherited
-/// `GIT_*` variables removed, then `GIT_TERMINAL_PROMPT=0` and
-/// `GIT_OPTIONAL_LOCKS=0`; stdin null; stdout and stderr bounded
-/// ([`MAX_OUTPUT`]).
-pub fn run(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, GitError> {
+/// `GIT_*` variables removed, then `GIT_TERMINAL_PROMPT=0`,
+/// `GIT_OPTIONAL_LOCKS=0` and an empty `GIT_ASKPASS` (Git then asks no
+/// askpass program, `core.askPass` and `SSH_ASKPASS` included), with
+/// `SSH_ASKPASS` removed and `SSH_ASKPASS_REQUIRE=never` for SSH itself;
+/// stdin null; stdout and stderr bounded ([`MAX_OUTPUT`]).
+pub fn run<S: AsRef<OsStr>>(dir: &Path, args: &[S], timeout: Duration) -> Result<String, GitError> {
     let deadline = Instant::now() + timeout;
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
@@ -74,6 +93,9 @@ pub fn run(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, GitEr
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_ASKPASS", "")
+        .env_remove("SSH_ASKPASS")
+        .env("SSH_ASKPASS_REQUIRE", "never")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -150,6 +172,280 @@ pub(super) fn folder_name(dir: &Path) -> String {
         .map(OsStr::to_string_lossy)
         .map(|name| name.into_owned())
         .unwrap_or_else(|| "root".into())
+}
+
+/// What every call on one of Atem's clones runs with: no hook (its own, or
+/// a `core.hooksPath` of the user's), no fsmonitor, and worktree links
+/// written as absolute paths (`worktree.useRelativePaths`, pinned: what
+/// tells a worktree as Atem's, `created.rs`, reads either).
+const CLONE_CONFIG: [&str; 6] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "worktree.useRelativePaths=false",
+];
+
+/// Why a worktree is locked (`git worktree list` shows it): so neither
+/// Git's own prune nor anyone else's drops one whose disk isn't mounted.
+const LOCK_REASON: &str = "an Atem workspace";
+
+/// `name` (a branch's or a tag's) as one Git may see: no leading `-` (no
+/// option), the wire's rules ([`ref_name_ok`]: `git check-ref-format`'s,
+/// checked again by Git itself where a ref is fetched,
+/// [`Git::ref_format_ok`]).
+pub fn checked_ref(name: &str) -> Result<(), GitError> {
+    if name.starts_with('-') || !ref_name_ok(name) {
+        return Err(GitError::Refused("not a branch or tag name"));
+    }
+    Ok(())
+}
+
+/// `r` fully qualified, as the remote names it.
+fn remote_ref(r: &RefName) -> String {
+    match r {
+        RefName::Branch(name) => format!("refs/heads/{name}"),
+        RefName::Tag(name) => format!("refs/tags/{name}"),
+    }
+}
+
+/// `r` as one of Atem's clones keeps it once fetched (a branch as
+/// `refs/remotes/origin/<name>`, so `--remotes` names what the remote
+/// holds; a tag as itself).
+fn kept_ref(r: &RefName) -> String {
+    match r {
+        RefName::Branch(name) => format!("refs/remotes/origin/{name}"),
+        RefName::Tag(name) => format!("refs/tags/{name}"),
+    }
+}
+
+/// Git on Atem's bare clones (designs/agent-workspaces.md §3), each call
+/// bounded by its kind's timeout. Blocking.
+#[derive(Clone, Debug)]
+pub struct Git {
+    /// A clone (every branch of the remote fetched).
+    pub clone: Duration,
+    /// A fetch of one ref, or the checkout a worktree's add writes (a whole
+    /// tree).
+    pub fetch: Duration,
+    /// Anything else.
+    pub other: Duration,
+}
+
+impl Default for Git {
+    fn default() -> Self {
+        Self {
+            clone: Duration::from_secs(10 * 60),
+            fetch: Duration::from_secs(2 * 60),
+            other: Duration::from_secs(30),
+        }
+    }
+}
+
+impl Git {
+    /// [`run`] on a clone (or in `dir`) with [`CLONE_CONFIG`].
+    fn on<S: AsRef<OsStr>>(
+        &self,
+        dir: &Path,
+        args: &[S],
+        timeout: Duration,
+    ) -> Result<String, GitError> {
+        let mut all: Vec<OsString> = CLONE_CONFIG.iter().map(OsString::from).collect();
+        all.extend(args.iter().map(|a| a.as_ref().to_os_string()));
+        run(dir, &all, timeout)
+    }
+
+    /// A bare clone of `url` at `dest` (which mustn't exist; its parent
+    /// must): made as `<dest>.partial` (one left by a run that stopped
+    /// removed first: Atem's own), with no template (no sample hook), its
+    /// `origin` `url` and every branch fetched as
+    /// `refs/remotes/origin/<name>`, no tag; then renamed into place, so
+    /// `dest` is only ever a whole clone. A URL beginning with `-` never
+    /// reaches Git.
+    pub fn clone_bare(&self, url: &str, dest: &Path) -> Result<(), GitError> {
+        if url.starts_with('-') {
+            return Err(GitError::Refused("a URL beginning with `-`"));
+        }
+        let parent = dest
+            .parent()
+            .ok_or(GitError::Refused("a clone with no parent directory"))?;
+        let mut partial = dest.as_os_str().to_os_string();
+        partial.push(".partial");
+        let partial = PathBuf::from(partial);
+        match std::fs::remove_dir_all(&partial) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(GitError::Spawn(e)),
+        }
+        let init: [&OsStr; 6] = [
+            "init".as_ref(),
+            "--bare".as_ref(),
+            "-q".as_ref(),
+            "--template=".as_ref(),
+            "--".as_ref(),
+            partial.as_os_str(),
+        ];
+        let made = (|| {
+            self.on(parent, &init, self.other)?;
+            self.on(
+                &partial,
+                &["config", "--", "remote.origin.url", url],
+                self.other,
+            )?;
+            self.on(
+                &partial,
+                &[
+                    "config",
+                    "--",
+                    "remote.origin.fetch",
+                    "+refs/heads/*:refs/remotes/origin/*",
+                ],
+                self.other,
+            )?;
+            self.on(
+                &partial,
+                &["fetch", "-q", "--no-tags", "origin"],
+                self.clone,
+            )?;
+            std::fs::rename(&partial, dest).map_err(GitError::Spawn)
+        })();
+        if made.is_err() {
+            let _ = std::fs::remove_dir_all(&partial);
+        }
+        made
+    }
+
+    /// `bare`'s `origin` set to `url` (as `[[repos]]` names it now: the
+    /// owner may have changed it since the clone was made).
+    pub fn set_origin(&self, bare: &Path, url: &str) -> Result<(), GitError> {
+        if url.starts_with('-') {
+            return Err(GitError::Refused("a URL beginning with `-`"));
+        }
+        self.on(
+            bare,
+            &["config", "--", "remote.origin.url", url],
+            self.other,
+        )
+        .map(drop)
+    }
+
+    /// `r` fetched from `bare`'s `origin` into the clone (a branch as
+    /// `refs/remotes/origin/<name>`, a tag as itself; moved upstream, it
+    /// follows), its name checked first ([`checked_ref`]).
+    pub fn fetch_ref(&self, bare: &Path, r: &RefName) -> Result<(), GitError> {
+        checked_ref(r.name())?;
+        let spec = format!("+{}:{}", remote_ref(r), kept_ref(r));
+        self.on(
+            bare,
+            &["fetch", "-q", "--no-tags", "origin", "--", &spec],
+            self.fetch,
+        )
+        .map(drop)
+    }
+
+    /// Whether `r` passes `git check-ref-format`, fully qualified.
+    pub fn ref_format_ok(&self, dir: &Path, r: &RefName) -> Result<bool, GitError> {
+        checked_ref(r.name())?;
+        match run(dir, &["check-ref-format", &remote_ref(r)], self.other) {
+            Ok(_) => Ok(true),
+            Err(GitError::Failed { code: Some(1), .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A worktree of `bare` added at `dir` (an empty directory, or none
+    /// yet) from `r` as fetched ([`Git::fetch_ref`]), locked: detached at
+    /// it, or on a new `branch` from it (no upstream set). Git refuses a
+    /// `dir` that isn't empty, and a `branch` that already exists.
+    pub fn worktree_add(
+        &self,
+        bare: &Path,
+        dir: &Path,
+        r: &RefName,
+        branch: Option<&str>,
+    ) -> Result<(), GitError> {
+        checked_ref(r.name())?;
+        let mut args: Vec<OsString> = ["worktree", "add", "-q", "--lock", "--reason", LOCK_REASON]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        match branch {
+            Some(branch) => {
+                checked_ref(branch)?;
+                args.extend(["--no-track", "-b", branch].map(OsString::from));
+            }
+            None => args.push("--detach".into()),
+        }
+        args.push("--".into());
+        args.push(dir.as_os_str().to_os_string());
+        args.push(kept_ref(r).into());
+        self.on(bare, &args, self.fetch).map(drop)
+    }
+
+    /// The worktree at `dir` removed from `bare` (its directory and its
+    /// metadata), locked or not, whatever is in it: only for a workspace
+    /// Atem made.
+    pub fn worktree_remove(&self, bare: &Path, dir: &Path) -> Result<(), GitError> {
+        let args: [&OsStr; 6] = [
+            "worktree".as_ref(),
+            "remove".as_ref(),
+            "--force".as_ref(),
+            "--force".as_ref(),
+            "--".as_ref(),
+            dir.as_os_str(),
+        ];
+        self.on(bare, &args, self.other).map(drop)
+    }
+
+    /// `branch` deleted from `bare`, merged or not.
+    pub fn branch_delete(&self, bare: &Path, branch: &str) -> Result<(), GitError> {
+        checked_ref(branch)?;
+        self.on(bare, &["branch", "-q", "-D", "--", branch], self.other)
+            .map(drop)
+    }
+
+    /// Whether `branch` is checked out in one of `bare`'s worktrees.
+    pub fn branch_checked_out(&self, bare: &Path, branch: &str) -> Result<bool, GitError> {
+        checked_ref(branch)?;
+        let list = self.on(bare, &["worktree", "list", "--porcelain"], self.other)?;
+        let line = format!("branch refs/heads/{branch}");
+        Ok(list.lines().any(|l| l == line))
+    }
+
+    /// Whether `bare` has a branch `branch` (a worktree's, made with `-b`).
+    pub fn has_branch(&self, bare: &Path, branch: &str) -> Result<bool, GitError> {
+        checked_ref(branch)?;
+        let name = format!("refs/heads/{branch}");
+        match self.on(
+            bare,
+            &["show-ref", "--verify", "--quiet", &name],
+            self.other,
+        ) {
+            Ok(_) => Ok(true),
+            Err(GitError::Failed { code: Some(1), .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The branch `bare`'s `origin` names as its default (its `HEAD`), as
+    /// the remote says now; none when it names none.
+    // Created workspaces' lifecycle (Stage 2): a remote's default branch.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn remote_default_branch(&self, bare: &Path) -> Result<Option<String>, GitError> {
+        let out = self.on(
+            bare,
+            &["ls-remote", "--symref", "origin", "HEAD"],
+            self.fetch,
+        )?;
+        Ok(out.lines().find_map(|line| {
+            let (target, name) = line.strip_prefix("ref: ")?.split_once('\t')?;
+            (name == "HEAD")
+                .then(|| target.strip_prefix("refs/heads/"))
+                .flatten()
+                .map(str::to_string)
+        }))
+    }
 }
 
 /// A bound on how many reads run Git at once, shared by every reader that

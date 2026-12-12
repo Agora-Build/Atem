@@ -269,9 +269,10 @@ the same project, with the same decision on the repo's own agent
 configuration; a launch whose workspace changed is not started (`failed`,
 or `outcome_unknown` past the spawn boundary). That decision (a clone's
 own agent configuration stays out unless its `[[repos]]` entry allows it)
-is made at the launch and checked again at the spawn; applying it to the
-agent (Claude Code's and Codex's flags) comes with created workspaces
-(Stage 2), the first clones Atem makes.
+is made at the launch and checked again at the spawn; with it off, Claude
+Code is started with `--setting-sources user --strict-mcp-config`, and
+Codex with no flag (its CLI has none that keeps a project's configuration
+out).
 
 **Read off the host's pass (Atem's reading, for Astation).** A
 directory's project key and Git state are read with Git, bounded, never on

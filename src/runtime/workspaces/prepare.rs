@@ -1,0 +1,727 @@
+//! Created workspaces (designs/agent-workspaces.md §3, "Where created
+//! workspaces go", "Lifecycle" and "Limits"; §4, `{create}`): an empty
+//! directory, or a worktree of Atem's bare clone of an allowed repo, made
+//! off the async pass for a `host_launch` that asks for one.
+//!
+//! One preparation ([`run`]) goes in this order, each step only once the
+//! one before held:
+//!
+//! 1. where: the spot checked on disk ([`Roots::spot`]: its parent under
+//!    its root, the path free), no `.git` and no created workspace on its
+//!    way (by content, [`nesting`], and by record,
+//!    `WorkspaceStore::enclosing`), at least `min_free_gb` free there
+//!    ([`free_gb`]);
+//! 2. a Git workspace's clone and ref: the ref still one its repo's
+//!    patterns allow, its name and the branch's taken by
+//!    `git check-ref-format`, the repo's bare clone made if missing
+//!    ([`Git::clone_bare`], `<state>/repos/<bare_name>`), its `origin` the
+//!    configured URL, the one ref fetched ([`Git::fetch_ref`]), a named
+//!    branch neither checked out in another worktree nor existing;
+//! 3. the directory, made with one `mkdir` in its parent ([`make_dir`])
+//!    and found again from the root as the same directory;
+//! 4. its record `preparing` (`WorkspaceStore::insert_created`, within
+//!    `[workspaces] max`);
+//! 5. its content: the marker naming its record (an empty directory,
+//!    [`write_marker`]) or a locked worktree ([`Git::worktree_add`]),
+//!    detached at the ref or on the new branch;
+//! 6. its record `ready` with what its content proves (a clone's names),
+//!    and its facts read for the launch (its project, the clones on its
+//!    way down: [`DirFacts`]).
+//!
+//! A step after 3 that fails removes what this preparation made (the
+//! worktree and a branch it added, the marker, the directory: only while it
+//! is still the directory made, [`remove_made`]) and leaves the record
+//! `failed`. Every reason is a fixed text that names no path or URL (it is
+//! shown to remote callers with the record); Git's own words go to
+//! `runtime.log` only.
+//!
+//! The launch's record (`host-work.sqlite`) is reserved before any of this,
+//! when the request is accepted: `starting` while its workspace is
+//! prepared, so a retry of the request is answered from that record and
+//! never prepares another. A stop between 3 and 4 leaves an empty directory
+//! no record names (the owner's then, as any); one after 4 leaves a record
+//! `preparing` whose preparation is gone, settled at the next start
+//! ([`settle`]).
+//!
+//! [`Preparing`] runs the preparations as jobs: one at a time per repo, so
+//! a repo's clone and fetch run once at a time and the creates behind it
+//! share its clone; an empty directory's at once; none before [`settle`]
+//! ended. Blocking work all of it, never on the async pass.
+use super::git::Git;
+use super::{
+    CloneName, MARKER, NewSpot, PathRefusal, Resolved, Roots, StoreError, UNREAD_PROJECT,
+    WorkspaceDb, WorkspaceRow, atem_clone_of, bare_name, make_dir, marker_id, nesting, repos_dir,
+    write_marker,
+};
+use crate::runtime::host_work::{RepoConfig, ref_allowed};
+use crate::runtime::workspace_launch::{DirFacts, Job, JobBudget, Polled};
+use atem_client::session::workspace::{RefName, RootPath, WorkspaceKind, WorkspaceState};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// How long a preparation may run before the pass gives it up: past every
+/// Git call's own timeout together (a clone, a fetch, a worktree's
+/// checkout and the checks beside them).
+pub const PREPARE_DEADLINE: Duration = Duration::from_secs(20 * 60);
+
+/// The records can't be opened or written.
+pub const RECORDS_FAILED: &str = "the workspace records are unavailable";
+/// A record that decides whether the place is inside a created workspace
+/// can't be checked on disk now.
+const RECORD_UNCHECKED: &str = "the workspace's record can't be checked";
+/// `[workspaces] max` created workspaces exist.
+pub const FULL: &str = "the most workspaces Atem may create exist";
+/// Less than `[workspaces] min_free_gb` free where it would go.
+pub const NO_ROOM: &str = "too little free disk space for a new workspace";
+/// The free disk space there couldn't be read.
+const ROOM_UNREAD: &str = "the free disk space couldn't be read";
+/// The ref is no longer one its repo's patterns allow.
+pub const REF_NOT_ALLOWED: &str = "the ref isn't one its repo's patterns allow";
+/// Git doesn't take the ref's or the branch's name.
+const BAD_REF: &str = "not a branch or tag name Git takes";
+/// Atem's store of bare clones can't be made or read.
+const STORE_FAILED: &str = "Atem's clones can't be kept";
+/// The repo couldn't be cloned.
+const CLONE_FAILED: &str = "the repo couldn't be cloned";
+/// The ref couldn't be fetched.
+const FETCH_FAILED: &str = "the ref couldn't be fetched";
+/// The branch is checked out in another worktree.
+const BRANCH_CHECKED_OUT: &str = "the branch is checked out in another workspace";
+/// A branch of that name exists in Atem's clone.
+const BRANCH_EXISTS: &str = "a branch of that name exists already";
+/// The directory couldn't be made.
+const MKDIR_FAILED: &str = "the directory couldn't be made";
+/// The directory, or its parent, changed while it was prepared.
+const CHANGED: &str = "the directory changed while it was prepared";
+/// The worktree couldn't be added.
+const WORKTREE_FAILED: &str = "the worktree couldn't be added";
+/// The marker couldn't be written.
+const MARKER_FAILED: &str = "the workspace's marker couldn't be written";
+/// A record `preparing` whose preparation stopped with its run.
+pub const INTERRUPTED: &str = "its preparation was interrupted";
+/// A preparation the pass gave up (past [`PREPARE_DEADLINE`]), or whose
+/// job went away.
+pub const NOT_ENDED: &str = "its preparation didn't end";
+
+/// What to create, as the launch named it.
+#[derive(Clone, Debug)]
+pub enum CreateKind {
+    /// An empty directory.
+    Empty,
+    /// A worktree of `repo` (as `[[repos]]` named it when the launch was
+    /// accepted) at `r`, detached, or on a new `branch`.
+    Git {
+        repo: RepoConfig,
+        r: RefName,
+        branch: Option<String>,
+    },
+}
+
+impl CreateKind {
+    /// The repo's key, for a Git workspace.
+    pub fn repo(&self) -> Option<&str> {
+        match self {
+            Self::Empty => None,
+            Self::Git { repo, .. } => Some(&repo.repo),
+        }
+    }
+}
+
+/// One workspace to create, as the request named it and the bridge
+/// checked it ([`run`]).
+#[derive(Clone, Debug)]
+pub struct CreatePlan {
+    /// Its id (`ws-…`), drawn when the launch was accepted.
+    pub id: String,
+    /// The roots as configured then, checked on disk.
+    pub roots: Roots,
+    /// Where the request put it, if it did.
+    pub at: Option<RootPath>,
+    /// Its name at the default spot, if the request gave one.
+    pub name: Option<String>,
+    pub kind: CreateKind,
+    /// The runtime's state directory (`<config>/runtime`): the records and
+    /// the bare clones.
+    pub state: PathBuf,
+    /// The principal whose launch asked for it.
+    pub created_by: String,
+    /// `[workspaces] max` and `min_free_gb`.
+    pub max: usize,
+    pub min_free_gb: u64,
+    pub git: Git,
+    /// Tests: the free space read, in place of the disk's.
+    #[cfg(test)]
+    pub free_gb: Option<u64>,
+}
+
+impl CreatePlan {
+    /// The jobs it waits behind: its repo's, or its own (an empty
+    /// directory's runs at once).
+    fn queue(&self) -> String {
+        match self.kind.repo() {
+            Some(repo) => format!("repo:{repo}"),
+            None => format!("ws:{}", self.id),
+        }
+    }
+
+    /// The free space where `dir` would go ([`free_gb`]).
+    fn free(&self, dir: &Path) -> std::io::Result<u64> {
+        #[cfg(test)]
+        if let Some(free) = self.free_gb {
+            return Ok(free);
+        }
+        free_gb(dir)
+    }
+}
+
+/// What became of a preparation.
+// One per preparation, handed to the pass once: the size is no cost.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum Prepared {
+    /// Its record `ready`: the directory as checked, and its facts.
+    Ready {
+        id: String,
+        at: Resolved,
+        facts: DirFacts,
+    },
+    /// Nothing left of it (but a directory not proven its own, kept), its
+    /// record (if any) `failed` with `reason`; `cause` (Git's words, an
+    /// error) for `runtime.log` only.
+    Failed {
+        id: String,
+        reason: &'static str,
+        cause: Option<String>,
+    },
+}
+
+/// A step that failed: the reason (fixed), and the cause.
+struct Failure {
+    reason: &'static str,
+    cause: Option<String>,
+}
+
+fn failed(reason: &'static str) -> Failure {
+    Failure {
+        reason,
+        cause: None,
+    }
+}
+
+/// A failure for `reason`, its cause `e`'s text.
+fn because<E: std::fmt::Display>(reason: &'static str) -> impl FnOnce(E) -> Failure {
+    move |e| Failure {
+        reason,
+        cause: Some(e.to_string()),
+    }
+}
+
+fn refused(refusal: PathRefusal) -> Failure {
+    failed(refusal.detail())
+}
+
+/// Free space, in whole GiB, on the filesystem `dir` would be on:
+/// `statvfs` of its nearest existing ancestor (the space an unprivileged
+/// user may take).
+pub fn free_gb(dir: &Path) -> std::io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut last = None;
+    for at in dir.ancestors() {
+        let path = std::ffi::CString::new(at.as_os_str().as_bytes())?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(path.as_ptr(), &mut st) } == 0 {
+            // Their widths differ by platform.
+            #[allow(clippy::unnecessary_cast)]
+            let bytes = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
+            return Ok(bytes >> 30);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ENOENT) {
+            return Err(e);
+        }
+        last = Some(e);
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no directory to read")))
+}
+
+/// `plan` prepared ([`Prepared`]): every step in the module's order.
+/// Blocking (the disk, Git and the records).
+pub fn run(plan: &CreatePlan) -> Prepared {
+    match prepare(plan) {
+        Ok((at, facts)) => Prepared::Ready {
+            id: plan.id.clone(),
+            at,
+            facts,
+        },
+        Err(Failure { reason, cause }) => Prepared::Failed {
+            id: plan.id.clone(),
+            reason,
+            cause,
+        },
+    }
+}
+
+fn prepare(plan: &CreatePlan) -> Result<(Resolved, DirFacts), Failure> {
+    let repos = repos_dir(&plan.state);
+    // 1. Where.
+    let spot = plan
+        .roots
+        .spot(
+            plan.at.as_ref(),
+            plan.name.as_deref(),
+            plan.kind.repo(),
+            &plan.id,
+        )
+        .map_err(refused)?;
+    nesting(&spot.parent).map_err(refused)?;
+    let db = WorkspaceDb::open(&plan.state).map_err(because(RECORDS_FAILED))?;
+    // Nor inside a created workspace its records name (its content gone).
+    match db.store().enclosing(&plan.roots, &spot.parent) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(refused(PathRefusal::InsideWorkspace)),
+        Err(StoreError::Busy) => return Err(failed(RECORD_UNCHECKED)),
+        Err(e) => return Err(because(RECORDS_FAILED)(e)),
+    }
+    if plan.free(&spot.dir).map_err(because(ROOM_UNREAD))? < plan.min_free_gb {
+        return Err(failed(NO_ROOM));
+    }
+    // 2. A Git workspace's clone and ref.
+    let bare = match &plan.kind {
+        CreateKind::Empty => None,
+        CreateKind::Git { repo, r, branch } => Some(clone_and_fetch(
+            &plan.git,
+            &repos,
+            repo,
+            r,
+            branch.as_deref(),
+        )?),
+    };
+    // 3. The directory.
+    let at = make(plan, &spot)?;
+    // 4. Its record.
+    let (git_ref, branch, repo, agent_config) = match &plan.kind {
+        CreateKind::Empty => (None, None, None, true),
+        CreateKind::Git { repo, r, branch } => (
+            Some(r.clone()),
+            branch.clone(),
+            Some(repo.repo.clone()),
+            repo.agent_config,
+        ),
+    };
+    let now = crate::session_protocol::membership::host_now().wall_ms;
+    let row = WorkspaceRow {
+        id: plan.id.clone(),
+        root: spot.root.clone(),
+        path: spot.path.clone(),
+        dir_id: at.id(),
+        kind: WorkspaceKind::Created,
+        // Read from the directory once it holds its content (step 6).
+        project: UNREAD_PROJECT.to_string(),
+        state: WorkspaceState::Preparing,
+        git_ref,
+        branch: branch.clone(),
+        repo: repo.clone(),
+        clone: None,
+        created_by: Some(plan.created_by.clone()),
+        created_at: now,
+        last_used: now,
+        reason: None,
+        agent_config,
+    };
+    let store = db.store();
+    if let Err(e) = store.insert_created(&plan.roots, &row, plan.max) {
+        remove_made(&plan.git, &repos, &at, &plan.id, None, None, false);
+        return Err(match e {
+            StoreError::Full => failed(FULL),
+            e => because(RECORDS_FAILED)(e),
+        });
+    }
+    // From here on a failure leaves the record `failed`.
+    let fail = |f: Failure| {
+        remove_made(
+            &plan.git,
+            &repos,
+            &at,
+            &plan.id,
+            repo.as_deref(),
+            branch.as_deref(),
+            true,
+        );
+        let _ = store.set_state(&plan.id, WorkspaceState::Failed, Some(f.reason));
+        f
+    };
+    // 5. Its content.
+    let clone = match (&plan.kind, &bare) {
+        (CreateKind::Git { r, branch, .. }, Some(bare)) => {
+            plan.git
+                .worktree_add(bare, at.dir(), r, branch.as_deref())
+                .map_err(|e| fail(because(WORKTREE_FAILED)(e)))?;
+            match atem_clone_of(at.dir(), &repos) {
+                Some(info) if info.bare_name == bare_name(repo.as_deref().unwrap_or_default()) => {
+                    Some(CloneName {
+                        bare: info.bare_name,
+                        worktree: info.worktree_name,
+                    })
+                }
+                _ => return Err(fail(failed(WORKTREE_FAILED))),
+            }
+        }
+        _ => {
+            write_marker(at.dir(), &plan.id).map_err(|e| fail(because(MARKER_FAILED)(e)))?;
+            None
+        }
+    };
+    // Still the directory made (Git fills the one it is given).
+    match plan.roots.recorded(&spot.root, &spot.path) {
+        Ok(now) if now.id().same(&at.id()) => {}
+        _ => return Err(fail(failed(CHANGED))),
+    }
+    // 6. Ready.
+    store
+        .prepared(&plan.id, clone.as_ref())
+        .map_err(|e| fail(because(RECORDS_FAILED)(e)))?;
+    let facts = DirFacts::read(&at, &repos);
+    if let Some(project) = &facts.project {
+        let _ = store.set_project(at.id(), project);
+    }
+    Ok((at, facts))
+}
+
+/// Step 2: `repo`'s bare clone (made if missing, its `origin` the URL
+/// configured now) with `r` fetched, `branch` free to be made there.
+fn clone_and_fetch(
+    git: &Git,
+    repos: &Path,
+    repo: &RepoConfig,
+    r: &RefName,
+    branch: Option<&str>,
+) -> Result<PathBuf, Failure> {
+    if !ref_allowed(&repo.refs, r.name()) {
+        return Err(failed(REF_NOT_ALLOWED));
+    }
+    crate::runtime::worker::private_dir(repos).map_err(because(STORE_FAILED))?;
+    let names = std::iter::once(r.clone()).chain(branch.map(|b| RefName::Branch(b.to_string())));
+    for name in names {
+        if !git.ref_format_ok(repos, &name).map_err(because(BAD_REF))? {
+            return Err(failed(BAD_REF));
+        }
+    }
+    let bare = repos.join(bare_name(&repo.repo));
+    match std::fs::symlink_metadata(&bare) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            git.set_origin(&bare, &repo.url)
+                .map_err(because(FETCH_FAILED))?;
+        }
+        Ok(_) => return Err(failed(STORE_FAILED)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            git.clone_bare(&repo.url, &bare)
+                .map_err(because(CLONE_FAILED))?;
+        }
+        Err(e) => return Err(because(STORE_FAILED)(e)),
+    }
+    git.fetch_ref(&bare, r).map_err(because(FETCH_FAILED))?;
+    if let Some(branch) = branch {
+        if git
+            .branch_checked_out(&bare, branch)
+            .map_err(because(FETCH_FAILED))?
+        {
+            return Err(failed(BRANCH_CHECKED_OUT));
+        }
+        if git
+            .has_branch(&bare, branch)
+            .map_err(because(FETCH_FAILED))?
+        {
+            return Err(failed(BRANCH_EXISTS));
+        }
+    }
+    Ok(bare)
+}
+
+/// Step 3: `spot`'s directory made and found again from its root as that
+/// directory (its walk's identity, the birth time with it).
+fn make(plan: &CreatePlan, spot: &NewSpot) -> Result<Resolved, Failure> {
+    let made = make_dir(spot).map_err(|e| match e.raw_os_error() {
+        Some(libc::EEXIST) => refused(PathRefusal::Exists),
+        _ => because(MKDIR_FAILED)(e),
+    })?;
+    match plan.roots.recorded(&spot.root, &spot.path) {
+        Ok(at) if (at.id().dev, at.id().ino) == made => Ok(at),
+        _ => Err(failed(CHANGED)),
+    }
+}
+
+/// What a preparation of record `id` made at `at` removed, while `at` is
+/// still that directory (its identity as checked): a worktree of Atem's
+/// clone of `repo` (with `branch`, the new branch its add made); else the
+/// marker naming `id` and the directory, only if nothing else is in it.
+/// With `branch_made` (the preparation found no such branch before its add,
+/// one preparation of a repo at a time), the branch goes too when no
+/// worktree is left with it: a worktree's add that failed after making it
+/// (Git makes the branch, then checks it out). Never a remote's branch (the
+/// clone keeps those as `refs/remotes/…`). Whether the directory is gone.
+fn remove_made(
+    git: &Git,
+    repos: &Path,
+    at: &Resolved,
+    id: &str,
+    repo: Option<&str>,
+    branch: Option<&str>,
+    branch_made: bool,
+) -> bool {
+    let still = std::fs::symlink_metadata(at.dir()).is_ok_and(|meta| {
+        meta.is_dir() && !meta.file_type().is_symlink() && super::DirId::of(&meta).same(&at.id())
+    });
+    let clone = repo.filter(|_| still).and_then(|repo| {
+        atem_clone_of(at.dir(), repos).filter(|info| info.bare_name == bare_name(repo))
+    });
+    let (removed, branch_ours) = match clone {
+        Some(info) => match git.worktree_remove(&info.bare, at.dir()) {
+            Ok(()) => (true, true),
+            Err(_) => (false, false),
+        },
+        None if still => {
+            // Nothing in it but (maybe) its marker: never a directory kept
+            // touched.
+            let only_marker = std::fs::read_dir(at.dir())
+                .is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| e.file_name() == MARKER)));
+            let marked = marker_id(at.dir()).as_deref() == Some(id);
+            let removed = only_marker
+                && (!marked || std::fs::remove_file(at.dir().join(MARKER)).is_ok())
+                && std::fs::remove_dir(at.dir()).is_ok();
+            (removed, branch_made)
+        }
+        None => (false, branch_made),
+    };
+    if let (Some(repo), Some(branch), true) = (repo, branch, branch_ours) {
+        let bare = repos.join(bare_name(repo));
+        if git.has_branch(&bare, branch).unwrap_or(false)
+            && !git.branch_checked_out(&bare, branch).unwrap_or(true)
+        {
+            let _ = git.branch_delete(&bare, branch);
+        }
+    }
+    removed
+}
+
+/// At a start, before any preparation of this run: each record a stopped
+/// run left `preparing` (its preparation went with it; a launch waits for
+/// `ready`, so none ran there) becomes `failed` ([`INTERRUPTED`]). Its
+/// directory is removed only while it is still the directory recorded (its
+/// identity at its path) and its content shows this preparation made it
+/// and nothing else is there: empty (or holding only its marker), or a
+/// worktree of Atem's clone of its repo (with the branch the request
+/// named, if Git made it); otherwise it is kept, Atem no longer managing
+/// it. One `runtime.log` line per record. Blocking.
+pub fn settle(state: &Path, roots: &Roots, git: &Git) {
+    // No records yet: nothing was ever prepared (none made here either).
+    if std::fs::symlink_metadata(state.join(super::store::DB_FILE)).is_err() {
+        return;
+    }
+    let db = match WorkspaceDb::open(state) {
+        Ok(db) => db,
+        Err(error) => {
+            eprintln!(
+                "atem runtime: workspaces left preparing by the last run can't be settled: {error:#}"
+            );
+            return;
+        }
+    };
+    let store = db.store();
+    let rows = match store.list() {
+        Ok(rows) => rows,
+        Err(error) => {
+            eprintln!(
+                "atem runtime: workspaces left preparing by the last run can't be settled: {error}"
+            );
+            return;
+        }
+    };
+    let repos = repos_dir(state);
+    for row in rows
+        .into_iter()
+        .filter(|r| r.state == WorkspaceState::Preparing && r.kind == WorkspaceKind::Created)
+    {
+        let removed = match roots.recorded(&row.root, &row.path) {
+            // Its branch only with its worktree: whose branch one found
+            // alone is can't be told now.
+            Ok(at) if at.id().same(&row.dir_id) => remove_made(
+                git,
+                &repos,
+                &at,
+                &row.id,
+                row.repo.as_deref(),
+                row.branch.as_deref(),
+                false,
+            ),
+            _ => false,
+        };
+        if store
+            .set_state(&row.id, WorkspaceState::Failed, Some(INTERRUPTED))
+            .is_err()
+        {
+            eprintln!(
+                "atem runtime: workspace {}: {INTERRUPTED}; its record couldn't be marked failed",
+                row.id
+            );
+            continue;
+        }
+        let what = if removed {
+            "what it made removed"
+        } else {
+            "its directory kept, no longer managed"
+        };
+        eprintln!("atem runtime: workspace {}: {INTERRUPTED}; {what}", row.id);
+    }
+}
+
+/// A preparation under way: its launch request, its workspace's id.
+struct Running {
+    request: String,
+    id: String,
+    job: Job<Prepared>,
+}
+
+/// The settling of what the last run left ([`settle`]).
+enum Settle {
+    Due,
+    Running(Job<()>),
+    Done,
+}
+
+/// The preparations of the launches that create their workspace, each a
+/// job of its own (given up only past [`PREPARE_DEADLINE`]): at most one at
+/// a time per repo (its clone and fetch run once at a time, and the creates
+/// queued behind it share the clone), an empty directory's at once; none
+/// before the last run's are settled ([`settle`]). The pass hands them in
+/// and collects what became of them ([`Preparing::pass`]).
+pub struct Preparing {
+    budget: JobBudget,
+    /// By queue ([`CreatePlan::queue`]).
+    running: HashMap<String, Running>,
+    /// Waiting for their queue, in order.
+    queued: VecDeque<(String, CreatePlan)>,
+    settle: Settle,
+}
+
+impl Default for Preparing {
+    fn default() -> Self {
+        Self {
+            budget: JobBudget::lasting(PREPARE_DEADLINE),
+            running: HashMap::new(),
+            queued: VecDeque::new(),
+            settle: Settle::Due,
+        }
+    }
+}
+
+impl Preparing {
+    /// Whether the last run's are still to be settled (not started yet).
+    pub fn settle_due(&self) -> bool {
+        matches!(self.settle, Settle::Due)
+    }
+
+    /// The last run's settled now, in the background ([`settle`]), unless
+    /// started already.
+    pub fn start_settle(&mut self, state: PathBuf, roots: Roots, git: Git) {
+        if !self.settle_due() {
+            return;
+        }
+        if let Some(job) = self.budget.spawn(move || settle(&state, &roots, &git)) {
+            self.settle = Settle::Running(job);
+        }
+    }
+
+    /// `plan`, the preparation of launch `request`'s workspace, queued.
+    pub fn add(&mut self, request: String, plan: CreatePlan) {
+        self.queued.push_back((request, plan));
+    }
+
+    /// Launch `request`'s preparation dropped if it hasn't started (nothing
+    /// was made); one under way goes on, what it makes kept.
+    pub fn cancel(&mut self, request: &str) {
+        self.queued.retain(|(r, _)| r != request);
+    }
+
+    /// Every preparation not started dropped (the host's identity changed:
+    /// their launches went aside with the old records).
+    pub fn cancel_all(&mut self) {
+        self.queued.clear();
+    }
+
+    /// The ids of the workspaces being prepared, or waiting to be.
+    pub fn ids(&self) -> HashSet<String> {
+        let queued = self.queued.iter().map(|(_, plan)| plan.id.clone());
+        let running = self.running.values().map(|r| r.id.clone());
+        queued.chain(running).collect()
+    }
+
+    /// What ended since the last pass, by launch request: a preparation
+    /// given up past its deadline, or whose job went away, as
+    /// [`NOT_ENDED`] (its record left as it is: `preparing`, settled at the
+    /// next start, if its thread never ends). Then the next of each queue
+    /// started, once the last run's are settled.
+    pub fn pass(&mut self) -> Vec<(String, Prepared)> {
+        if let Settle::Running(job) = &mut self.settle
+            && !matches!(job.poll(), Polled::Running)
+        {
+            self.settle = Settle::Done;
+        }
+        let mut out = Vec::new();
+        let queues: Vec<String> = self.running.keys().cloned().collect();
+        for queue in queues {
+            let running = self.running.get_mut(&queue).expect("listed");
+            let ended = match running.job.poll() {
+                Polled::Running => continue,
+                Polled::Ready(prepared) => prepared,
+                Polled::Gone => Prepared::Failed {
+                    id: running.id.clone(),
+                    reason: NOT_ENDED,
+                    cause: None,
+                },
+            };
+            let running = self.running.remove(&queue).expect("listed");
+            out.push((running.request, ended));
+        }
+        if matches!(self.settle, Settle::Done) {
+            self.start_queued();
+        }
+        out
+    }
+
+    /// The first waiting of each queue with none running, started.
+    fn start_queued(&mut self) {
+        let mut waiting = VecDeque::new();
+        while let Some((request, plan)) = self.queued.pop_front() {
+            let queue = plan.queue();
+            if self.running.contains_key(&queue) {
+                waiting.push_back((request, plan));
+                continue;
+            }
+            let job_plan = plan.clone();
+            match self.budget.spawn(move || run(&job_plan)) {
+                Some(job) => {
+                    let id = plan.id;
+                    self.running.insert(queue, Running { request, id, job });
+                }
+                // Too many given up still run: tried again next pass.
+                None => waiting.push_back((request, plan)),
+            }
+        }
+        self.queued = waiting;
+    }
+
+    /// Whether a preparation runs or waits (a runtime asked to restart
+    /// waits for it, as for a session starting: Git it started would
+    /// outlive it). Not the settling of the last run's: what a restart cuts
+    /// short there, the next start settles again.
+    pub fn busy(&self) -> bool {
+        !self.running.is_empty() || !self.queued.is_empty()
+    }
+
+    /// How many run, and how many wait (tests).
+    #[cfg(test)]
+    pub fn counts(&self) -> (usize, usize) {
+        (self.running.len(), self.queued.len())
+    }
+}

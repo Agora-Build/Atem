@@ -1754,12 +1754,19 @@ impl Server {
     /// `restart`: the runtime exits after this pass so the client can start
     /// its own build (the workers keep running; the next runtime adopts
     /// them). Never while an Astation operation runs (its link would go) or
-    /// a session is starting (its launch would be cut off). The other
-    /// frontends get `restarting` too: they reattach to the next runtime.
+    /// a session is starting (its launch would be cut off; a workspace a
+    /// launch creates included, whose Git would outlive the runtime). The
+    /// other frontends get `restarting` too: they reattach to the next
+    /// runtime.
     fn restart_for(&mut self, id: u64) {
         let busy = if self.op.is_some() || self.op_waiting.is_some() {
             Some("an Astation operation is running")
-        } else if self.launching > 0 {
+        } else if self.launching > 0
+            || self
+                .bridge
+                .as_ref()
+                .is_some_and(HostBridge::creating_workspaces)
+        {
             Some("a session is starting")
         } else {
             None

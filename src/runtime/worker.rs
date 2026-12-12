@@ -299,9 +299,20 @@ fn launch_codex_home(env: Option<&[(OsString, OsString)]>) -> PathBuf {
 /// Codex session gets the Codex chat adapter and its session directory
 /// (`approvals/` for the PermissionRequest hook, `events/` for the other
 /// events) for the hooks in `~/.codex/hooks.json` (`chat::codex`), whose
-/// stable script `script` is refreshed here. The spec's `no_repo_config`
-/// adds no flag yet: that comes with created workspaces (Stage 2,
-/// designs/agent-workspaces.md §8).
+/// stable script `script` is refreshed here. With the spec's
+/// `no_repo_config` (a clone Atem made of a repo whose agent configuration
+/// stays out, designs/agent-workspaces.md §5), Claude Code loads only the
+/// user's settings and no MCP server ([`NO_REPO_CONFIG_CLAUDE`]); Codex gets
+/// no flag (its CLI has none that keeps a project's configuration out).
+/// Claude Code's flags for a clone whose own agent configuration stays out
+/// (Claude Code 2.1.302's `--help`): `--setting-sources user` loads the
+/// user's settings only, not the project's or the local ones (their hooks
+/// and permissions with them); `--strict-mcp-config` takes MCP servers
+/// only from `--mcp-config`, none given, so neither the repo's `.mcp.json`
+/// nor any other source starts one. Atem's own hooks still load: they come
+/// with `--settings`, which no setting source governs.
+pub const NO_REPO_CONFIG_CLAUDE: [&str; 3] = ["--setting-sources", "user", "--strict-mcp-config"];
+
 fn agent_command(
     spec: &WorkerSpec,
     env: Option<&[(OsString, OsString)]>,
@@ -333,9 +344,14 @@ fn agent_command(
                 .filter(|_| claude_approvals)
                 .and_then(|a| a.dir())
                 .map(|d| (d.to_path_buf(), Agent::Claude));
+            let repo_config: Vec<String> = if spec.no_repo_config {
+                NO_REPO_CONFIG_CLAUDE.map(str::to_string).to_vec()
+            } else {
+                Vec::new()
+            };
             Launch {
                 binary: client.binary().to_string(),
-                args: [chat_args, launch_args].concat(),
+                args: [chat_args, repo_config, launch_args].concat(),
                 adapter: adapter.map(|a| ChatAdapter::Claude(Box::new(a))),
                 approvals,
                 notice: None,
@@ -1789,6 +1805,41 @@ mod approval_settings_tests {
             assert_eq!(launch.approvals.is_some(), on);
             assert!(v["hooks"].get("Stop").is_some());
         }
+    }
+
+    /// A clone whose agent configuration stays out: Claude Code gets
+    /// `--setting-sources user --strict-mcp-config` after Atem's own
+    /// `--settings`, before the profile's arguments; Codex gets nothing
+    /// (no flag of its keeps a project's configuration out); without it,
+    /// neither.
+    #[test]
+    fn a_clone_without_its_agent_configuration_gets_the_flags() {
+        let root = tempfile::tempdir().unwrap();
+        let mut off = spec("claude");
+        off.no_repo_config = true;
+        off.args = vec!["--model".into(), "x".into()];
+        let launch = agent_command(&off, Some(&[]), root.path(), true, None).unwrap();
+        let at = launch
+            .args
+            .iter()
+            .position(|a| a == "--setting-sources")
+            .expect("the flags");
+        assert_eq!(
+            launch.args[at..at + 3],
+            ["--setting-sources", "user", "--strict-mcp-config"]
+        );
+        assert!(at > launch.args.iter().position(|a| a == "--settings").unwrap());
+        assert!(at < launch.args.iter().position(|a| a == "--model").unwrap());
+        let on = agent_command(&spec("claude"), Some(&[]), root.path(), true, None).unwrap();
+        assert!(
+            !on.args
+                .iter()
+                .any(|a| a == "--setting-sources" || a == "--strict-mcp-config")
+        );
+        let mut codex = spec("codex");
+        codex.no_repo_config = true;
+        let launch = agent_command(&codex, Some(&[]), root.path(), true, None).unwrap();
+        assert!(launch.args.is_empty(), "{:?}", launch.args);
     }
 
     /// Codex approvals off: no stable script, no session directory.

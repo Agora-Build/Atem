@@ -129,8 +129,6 @@ fn every_ref() -> Vec<String> {
 /// Whether a branch or tag named `name` is one `patterns` allow
 /// (`[[repos]].refs`): an exact name; `prefix/*`, any name under the
 /// prefix at any depth (not the prefix itself); `*`, every name.
-// Created workspaces (Stage 2, agent-workspaces.md §8): a `{create}`'s ref is checked with it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn ref_allowed(patterns: &[String], name: &str) -> bool {
     patterns.iter().any(|pattern| {
         pattern == "*"
@@ -3451,9 +3449,9 @@ fn route_lines(route: &Route, named: &dyn Fn(&[String]) -> String) -> Vec<String
 
 /// What `atem runtime check` prints of the owner's bounds: the workspace
 /// roots (and, while hosting is off, why they wouldn't do once it is on),
-/// the limits, and the repos Atem may clone with their ref patterns; the
-/// limits and the repos marked as not used before created workspaces
-/// (Stage 2, designs/agent-workspaces.md §8).
+/// the limits on created workspaces (`idle_days` marked as not used yet:
+/// no expiry is built), and the repos Atem may clone with their ref
+/// patterns.
 fn bounds_lines(config: &Config) -> Vec<String> {
     let w = &config.workspaces;
     let mut lines = vec![format!("Workspace roots: {}", w.roots.join(", "))];
@@ -3463,14 +3461,10 @@ fn bounds_lines(config: &Config) -> Vec<String> {
         lines.push(format!("  not usable once hosting is on: {error:#}"));
     }
     lines.push(format!(
-        "Created workspaces' limits (not used before created workspaces, Stage 2): \
-         idle_days = {}; max = {}; min_free_gb = {}",
-        w.idle_days, w.max, w.min_free_gb
+        "Created workspaces' limits: max = {}; min_free_gb = {}; idle_days = {} (no expiry yet)",
+        w.max, w.min_free_gb, w.idle_days
     ));
-    lines.push(format!(
-        "{} repo(s) Atem may clone (not used before created workspaces, Stage 2).",
-        config.repos.len()
-    ));
+    lines.push(format!("{} repo(s) Atem may clone.", config.repos.len()));
     for r in &config.repos {
         lines.push(format!(
             "  {}: refs {}; agent_config = {}",
@@ -6617,18 +6611,13 @@ profile_id = "backend-codex"
             "{:?}",
             bounds_lines(&config)
         );
-        // The limits and the repos act only once created workspaces are
-        // built (Stage 2): said so.
+        // The limits on created workspaces and the repos; no expiry yet.
         let lines = bounds_lines(&config);
         for what in [
-            "idle_days = 14; max = 64; min_free_gb = 10",
-            "repo(s) Atem may clone",
+            "max = 64; min_free_gb = 10; idle_days = 14 (no expiry yet)",
+            "0 repo(s) Atem may clone.",
         ] {
-            assert!(
-                lines.iter().any(|line| line.contains(what)
-                    && line.contains("not used before created workspaces, Stage 2")),
-                "{lines:?}"
-            );
+            assert!(lines.iter().any(|line| line.contains(what)), "{lines:?}");
         }
     }
 

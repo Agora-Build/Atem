@@ -387,11 +387,21 @@ The ordinary reply is unchanged (§8).
   - for Codex: the repo's project configuration.
 
   `CLAUDE.md` and `AGENTS.md` instructions are still read, as from any repo,
-  and the agent's own tool approvals apply. The exact flags are verified
-  against Claude Code and Codex when this is built. Stage 1 makes the
-  decision at the launch and checks it again at the spawn; applying it to
-  the agent (the flags) comes with created workspaces in Stage 2, the
-  first clones Atem makes.
+  and the agent's own tool approvals apply. The decision is made at the
+  launch and checked again at the spawn, and applied as flags, as their
+  `--help` names them:
+  - Claude Code (2.1.302): `--setting-sources user --strict-mcp-config`.
+    `--setting-sources user` loads the user's settings only, not the
+    project's or the local ones (their hooks and permissions with them);
+    `--strict-mcp-config` takes MCP servers only from `--mcp-config`, and
+    Atem gives none, so no MCP server starts at all, the user's included
+    (stricter than "from user configuration only"). Atem's own hooks still
+    load: they come with `--settings`, which no setting source governs.
+  - Codex (0.173.0): no flag. Its `--help` shows none that keeps a
+    project's configuration out of the interactive CLI Atem starts (only
+    `codex exec` has `--ignore-user-config`, the user's `config.toml`, and
+    `--ignore-rules`, the user's and the project's `.rules`), so a clone's
+    own Codex configuration isn't kept out: an open point for the owner.
 - **Existing directories load their configuration as usual.** They're the
   owner's own, as today.
 - **Local launches.** `atem agent launch` from a directory keeps working. A

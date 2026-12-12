@@ -3,15 +3,23 @@
 //!
 //! - a launch names its workspace ([`WorkspaceSpec`]): a recorded one by
 //!   its id, or an existing directory under a root as `{root, path}`
-//!   (recorded the first time it is used); `{create}` waits for created
-//!   workspaces. It is checked on disk now, its project read from the
-//!   directory off the pass (ruling R7:
+//!   (recorded the first time it is used). It is checked on disk now, its
+//!   project read from the directory off the pass (ruling R7:
 //!   [`DirFactsCache`](crate::runtime::workspace_launch::DirFactsCache);
 //!   `busy` while
 //!   it's being read), and a scoped caller's `projects` scope must hold
 //!   that project; its guard and its worker check it again at the spawn
 //!   boundary from fresh content ([`ResolvedWorkspace::still`], the
 //!   worker's identity check);
+//! - or it asks for one to be created (`{create}`: [`HostBridge::launch_create`]):
+//!   what needs no disk is checked at once (the repo `[[repos]]` lists, a
+//!   ref its patterns allow, the place's form, the caller's scope over the
+//!   new workspace's project, `[workspaces] max`), with one look at the
+//!   place and at the free space there; the launch is reserved `starting`
+//!   and the workspace prepared off the pass
+//!   ([`prepare`](crate::runtime::workspaces::prepare)), then the launch is
+//!   handed to the launcher as any other once its workspace is `ready`, its
+//!   facts read from it, or fails with the reason;
 //! - a session's workspace is its record's id (`BrokerSession::workspace_id`,
 //!   from its worker's spec and record); a route reaches a session of its
 //!   profile's provider whose workspace is under a configured root, and,
@@ -33,15 +41,31 @@
 //! module's).
 use super::*;
 use crate::runtime::collab::SendWorkspace;
-use crate::runtime::host_work::Route;
-use crate::runtime::workspace_launch::{DirFacts, locate_local};
+use crate::runtime::host_work::{Route, ref_allowed};
+use crate::runtime::workspace_launch::{DirFacts, LaunchedWorkspace, locate_local};
+use crate::runtime::workspaces::git::Git;
+use crate::runtime::workspaces::prepare::{CreateKind, CreatePlan, Prepared};
 use crate::runtime::workspaces::{
-    Resolved, Roots, StoreError, Validity, WorkspaceDb, WorkspaceRow, repos_dir,
+    PathRefusal, Resolved, Roots, StoreError, Validity, WorkspaceDb, WorkspaceRow,
+    new_workspace_id, repos_dir,
 };
-use atem_client::session::workspace::{RootPath, WorkspaceSpec, WorkspaceState};
+use atem_client::session::workspace::{CreateSpec, RootPath, WorkspaceState};
 
-/// `{create}`, until created workspaces are built.
-pub(in crate::runtime) const CREATE_NOT_YET: &str = "creating workspaces isn't available yet";
+/// `atem message send --launch --create`: a local launch on message creates
+/// no workspace yet (a remote `host_launch` does).
+pub(in crate::runtime) const LOCAL_CREATE_NOT_YET: &str =
+    "--create isn't available for a launch on message yet";
+/// A workspace to create named where an existing one is looked for (only
+/// `host_launch` creates one: `launch_create`).
+const CREATE_ONLY_AT_LAUNCH: &str = "a workspace is created only by a launch";
+/// A `{create}` naming a repo `[[repos]]` doesn't list.
+const REPO_NOT_LISTED: &str = "not a repo this host may clone";
+/// A `{create}` whose ref its repo's patterns don't allow.
+const REF_NOT_ALLOWED: &str = crate::runtime::workspaces::prepare::REF_NOT_ALLOWED;
+/// `[workspaces] max` created workspaces exist (or are being prepared).
+const CREATED_FULL: &str = crate::runtime::workspaces::prepare::FULL;
+/// Less than `[workspaces] min_free_gb` free where a new workspace goes.
+const NO_ROOM: &str = crate::runtime::workspaces::prepare::NO_ROOM;
 /// A workspace whose directory's project is being read off the pass
 /// (ruling R7): asked again shortly, it answers.
 pub(in crate::runtime) const READING_PROJECT: &str = "reading the workspace's project";
@@ -175,6 +199,16 @@ pub(in crate::runtime) enum HostLaunchWorkspace {
     /// no root, a workspace the route doesn't reach, one deleted or failed):
     /// the recipient is refused `forbidden`, why in `runtime.log`.
     Refused(String),
+}
+
+/// A launch whose workspace is being created ([`HostBridge::launch_create`]):
+/// its order, its workspace's id, and, once that is ready, the directory and
+/// its facts, while what can clear holds the launch (its caller's scope
+/// compared, its class decided: [`HostBridge::hand_create`]).
+pub(in crate::runtime) struct CreateLaunch {
+    order: LaunchOrder,
+    id: String,
+    ready: Option<(Resolved, DirFacts)>,
 }
 
 /// Why a route has no directory for a launch ([`HostBridge::route_spot`]).
@@ -315,14 +349,16 @@ impl HostBridge {
     ///   (`WorkspaceStore::validated`), its spot noted;
     /// - `{root, path}`: an existing directory under that root
     ///   ([`Roots::existing`]);
-    /// - `{create}`: `busy` until created workspaces are built.
+    /// - `{create}`: never here (`host_launch` creates it,
+    ///   [`HostBridge::launch_create`]).
     fn locate_workspace(
         &mut self,
         spec: &WorkspaceSpec,
     ) -> Result<(Roots, Resolved, Option<String>), HostWorkError> {
         let roots = self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
         let (at, recorded) = match spec {
-            WorkspaceSpec::Create { .. } => return Err(busy(CREATE_NOT_YET)),
+            // `host_launch` takes it apart (`launch_create`).
+            WorkspaceSpec::Create { .. } => return Err(forbidden(CREATE_ONLY_AT_LAUNCH)),
             WorkspaceSpec::Id { id } => {
                 let validity = {
                     let db = self.workspace_db().ok_or(busy(RECORDS_UNAVAILABLE))?;
@@ -407,7 +443,7 @@ impl HostBridge {
             .record_existing(roots, at, facts.project.as_deref(), host_now().wall_ms)
             .map_err(|error| match error {
                 StoreError::Busy => busy(RECORD_UNCHECKED),
-                StoreError::Db(_) => busy(RECORDS_UNAVAILABLE),
+                StoreError::Db(_) | StoreError::Full => busy(RECORDS_UNAVAILABLE),
                 StoreError::Root => forbidden(ROOT_ITSELF),
             })?;
         launchable(&row)?;
@@ -577,7 +613,7 @@ impl HostBridge {
                     &facts,
                 )?);
             }
-            Some(SendWorkspace::Create { .. }) => return Err(Refused(CREATE_NOT_YET.into())),
+            Some(SendWorkspace::Create { .. }) => return Err(Refused(LOCAL_CREATE_NOT_YET.into())),
             Some(SendWorkspace::Path(path)) => {
                 let roots = self
                     .work_roots()
@@ -765,6 +801,322 @@ impl HostBridge {
         }
     }
 
+    /// `order`'s launch into the workspace `create` asks for
+    /// (designs/agent-workspaces.md §4): checked as
+    /// [`HostBridge::plan_create`] says, nothing made yet; then its record
+    /// reserved `starting` (its workspace's id known, its project once read
+    /// from the directory) and the workspace's preparation queued. A retry
+    /// of the request is answered from that record. The launch goes to the
+    /// launcher once its workspace is ready, or fails with the reason
+    /// ([`HostBridge::prepare_pass`]).
+    pub(super) fn launch_create(
+        &mut self,
+        order: LaunchOrder,
+        create: &CreateSpec,
+    ) -> Result<ResultBody, HostWorkError> {
+        let id = self.fresh_workspace_id()?;
+        let plan = self.plan_create(&order.sender, create, &id)?;
+        let store = self.work.store.as_ref().ok_or("busy")?;
+        let workspace = LaunchedWorkspace {
+            id: id.clone(),
+            project: None,
+        };
+        store
+            .reserve_launch(&order.record(Some(workspace)))
+            .map_err(|_| "busy")?;
+        let status = order.status.clone();
+        self.work.preparing.add(order.request_id.clone(), plan);
+        self.work.creates.insert(
+            order.request_id.clone(),
+            CreateLaunch {
+                order,
+                id,
+                ready: None,
+            },
+        );
+        Ok(ResultBody::Launch { launch: status })
+    }
+
+    /// A workspace id no record has had and no preparation holds.
+    fn fresh_workspace_id(&mut self) -> Result<String, HostWorkError> {
+        let preparing = self.work.preparing.ids();
+        let db = self.workspace_db().ok_or(busy(RECORDS_UNAVAILABLE))?;
+        loop {
+            let id = new_workspace_id();
+            let taken = db
+                .store()
+                .by_id(&id)
+                .map_err(|_| busy(RECORDS_UNAVAILABLE))?
+                .is_some();
+            if !taken && !preparing.contains(&id) {
+                return Ok(id);
+            }
+        }
+    }
+
+    /// What workspace `id`, which `create` asks for `a`'s launch, will be
+    /// (its preparation's plan), checked with no walk of the disk:
+    ///
+    /// - what: a repo `[[repos]]` lists (`forbidden` else), at a ref its
+    ///   patterns allow (`forbidden` else), on a new `branch` if named (its
+    ///   form is the wire's); else an empty directory;
+    /// - where: `{root, path}` (a configured root, a path a request may
+    ///   name) or the default spot ([`Roots::spot_of`]: `forbidden` with its
+    ///   fixed detail);
+    /// - `a`'s scope over its project, before anything is made: the repo's
+    ///   key, or an empty directory's `local:<its name>` (one the default
+    ///   spot names by its new id is in no `projects` scope); read again
+    ///   from the directory once made ([`HostBridge::hand_create`]);
+    /// - one look at the place (`forbidden`, "the path already exists"),
+    ///   and at the free space there (`busy` below `[workspaces]
+    ///   min_free_gb`; one that can't be read is the preparation's to
+    ///   read);
+    /// - `busy` when `[workspaces] max` created workspaces exist or are
+    ///   being prepared.
+    ///
+    /// The preparation checks the place again, walking it from its root.
+    fn plan_create(
+        &mut self,
+        a: &Sender,
+        create: &CreateSpec,
+        id: &str,
+    ) -> Result<CreatePlan, HostWorkError> {
+        let roots = self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
+        let kind = match (&create.repo, &create.git_ref) {
+            (Some(repo), Some(r)) => {
+                let listed = self
+                    .work
+                    .config
+                    .repos
+                    .iter()
+                    .find(|listed| listed.repo == *repo)
+                    .ok_or(forbidden(REPO_NOT_LISTED))?;
+                if !ref_allowed(&listed.refs, r.name()) {
+                    return Err(forbidden(REF_NOT_ALLOWED));
+                }
+                CreateKind::Git {
+                    repo: listed.clone(),
+                    r: r.clone(),
+                    branch: create.branch.clone(),
+                }
+            }
+            _ => CreateKind::Empty,
+        };
+        let at = create
+            .root
+            .clone()
+            .zip(create.path.clone())
+            .map(|(root, path)| RootPath { root, path });
+        let (_, path, dir) = roots
+            .spot_of(at.as_ref(), create.name.as_deref(), kind.repo(), id)
+            .map_err(|refusal| forbidden(refusal.detail()))?;
+        let project = match &kind {
+            CreateKind::Git { repo, .. } => repo.repo.clone(),
+            // Named by its new id: in no `projects` scope.
+            CreateKind::Empty if at.is_none() && create.name.is_none() && projects_scoped(a) => {
+                return Err(forbidden(OUT_OF_SCOPE));
+            }
+            CreateKind::Empty => {
+                atem_client::project::local_project_key(path.rsplit('/').next().unwrap_or(&path))
+            }
+        };
+        self.workspace_in_scope(a, Some(&project))?;
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            return Err(forbidden(PathRefusal::Exists.detail()));
+        }
+        let max = self.work.config.workspaces.max as usize;
+        let mut ids = self
+            .workspace_db()
+            .ok_or(busy(RECORDS_UNAVAILABLE))?
+            .store()
+            .created_ids()
+            .map_err(|_| busy(RECORDS_UNAVAILABLE))?;
+        ids.extend(self.work.preparing.ids());
+        if ids.len() >= max {
+            return Err(busy(CREATED_FULL));
+        }
+        let min_free_gb = u64::from(self.work.config.workspaces.min_free_gb);
+        if self.free_gb(&dir).is_ok_and(|free| free < min_free_gb) {
+            return Err(busy(NO_ROOM));
+        }
+        Ok(CreatePlan {
+            id: id.to_string(),
+            roots,
+            at,
+            name: create.name.clone(),
+            kind,
+            state: self.workspace_state(),
+            created_by: a.name(),
+            max,
+            min_free_gb,
+            git: Git::default(),
+            #[cfg(test)]
+            free_gb: self.work.free_gb,
+        })
+    }
+
+    /// The free space where `dir` would go
+    /// ([`free_gb`](crate::runtime::workspaces::prepare::free_gb); tests:
+    /// the seam's).
+    fn free_gb(&self, dir: &Path) -> std::io::Result<u64> {
+        #[cfg(test)]
+        if let Some(free) = self.work.free_gb {
+            return Ok(free);
+        }
+        crate::runtime::workspaces::prepare::free_gb(dir)
+    }
+
+    /// The workspaces being created, each pass: the last run's left
+    /// `preparing` settled first (once hosting is on and its roots read:
+    /// none prepared before), what ended since collected (a ready one's directory and
+    /// facts kept for its launch, a failed one's launch failed with the
+    /// reason), and the launches whose workspace is ready handed on
+    /// ([`HostBridge::hand_create`]), those past their expiry failed.
+    pub(in crate::runtime) fn prepare_pass(&mut self) {
+        // With hosting on, the roots as the configuration's load checked
+        // them (no check of the disk here).
+        if self.work.preparing.settle_due()
+            && self.hosting_enabled()
+            && let Ok(roots) = self.work_roots()
+        {
+            let state = self.workspace_state();
+            self.work
+                .preparing
+                .start_settle(state, roots, Git::default());
+        }
+        for (request, prepared) in self.work.preparing.pass() {
+            self.work.lists.records_changed();
+            match prepared {
+                Prepared::Ready { id, at, facts } => {
+                    if self.workspace_db().is_some() {
+                        self.refresh_spot(&id);
+                    }
+                    if let Some(create) = self.work.creates.get_mut(&request) {
+                        create.ready = Some((at, facts));
+                    }
+                }
+                Prepared::Failed { id, reason, cause } => {
+                    let cause = cause
+                        .map(|cause| format!(" ({})", one_line(&cause)))
+                        .unwrap_or_default();
+                    self.fail_create(
+                        &request,
+                        &format!("its workspace {id} couldn't be created: {reason}{cause}"),
+                    );
+                }
+            }
+        }
+        if self.work.creates.is_empty() {
+            return;
+        }
+        let now = host_now().wall_ms;
+        let due: Vec<String> = self
+            .work
+            .creates
+            .iter()
+            .filter(|(_, c)| c.ready.is_some() || now >= c.order.expires_at)
+            .map(|(request, _)| request.clone())
+            .collect();
+        for request in due {
+            self.hand_create(&request, now);
+        }
+    }
+
+    /// Launch `request`, its workspace ready, handed to the launcher as any
+    /// launch is ([`HostBridge::hand_launch`]), its record naming the
+    /// project read from the workspace, once its caller's scope holds that
+    /// project (a comparison pending waits; one the scope doesn't hold, or
+    /// a project that couldn't be read for a caller scoped to `projects`,
+    /// fails it) and its class is decided (waits while it can't be: never a
+    /// v1 launch in its place). Past its expiry, still waiting, it fails;
+    /// its workspace stays, as any created one.
+    fn hand_create(&mut self, request: &str, now: u64) {
+        let Some(create) = self.work.creates.get(request) else {
+            return;
+        };
+        if now >= create.order.expires_at {
+            return self.fail_create(request, "it expired before its workspace was ready");
+        }
+        let Some((at, facts)) = create.ready.clone() else {
+            return;
+        };
+        let (sender, profile, expires_at) = (
+            create.order.sender.clone(),
+            create.order.profile.clone(),
+            create.order.expires_at,
+        );
+        let ws = ResolvedWorkspace::of(
+            &at,
+            create.id.clone(),
+            &facts,
+            &self.work.config,
+            &self.repos_dir(),
+        );
+        if facts.project.is_none() && projects_scoped(&sender) {
+            return self.fail_create(request, PROJECT_UNREAD);
+        }
+        match self.workspace_in_scope(&sender, facts.project.as_deref()) {
+            Ok(()) => {}
+            Err(refusal) if refusal.code == "forbidden" => {
+                return self.fail_create(request, OUT_OF_SCOPE);
+            }
+            // Compared once the hash is made.
+            Err(_) => return,
+        }
+        let permit = Arc::new(AtomicBool::new(true));
+        let Ok(delegated) = self.delegated_launch(&sender, &profile, &ws, expires_at, &permit)
+        else {
+            return;
+        };
+        let Some(store) = self.work.store.as_ref() else {
+            return;
+        };
+        let create = self.work.creates.remove(request).expect("checked above");
+        if store
+            .save_launch(&create.order.record(Some(ws.launched())))
+            .is_err()
+        {
+            self.work_fail();
+            return;
+        }
+        self.hand_launch(create.order, ws, delegated, permit);
+    }
+
+    /// Whether a workspace is being created (or one a launch waits for is
+    /// ready, its launch not handed on yet): a restart waits, as for a
+    /// session starting.
+    pub(in crate::runtime) fn creating_workspaces(&self) -> bool {
+        !self.work.creates.is_empty() || self.work.preparing.busy()
+    }
+
+    /// Launch `request`, waiting for the workspace it creates, failed with
+    /// `why` (nothing started; its preparation dropped if it hadn't begun,
+    /// one under way going on, what it makes kept): its record `failed`,
+    /// why in `runtime.log` (a launch's result has no detail; the
+    /// workspace's record keeps its own reason).
+    fn fail_create(&mut self, request: &str, why: &str) {
+        if self.work.creates.remove(request).is_none() {
+            return;
+        }
+        self.work.preparing.cancel(request);
+        eprintln!("atem runtime: launch {request} failed: {why}");
+        let result = (|| -> anyhow::Result<()> {
+            let store = self
+                .work
+                .store
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no work store"))?;
+            let mut record = store
+                .launch(request)?
+                .ok_or_else(|| anyhow::anyhow!("missing launch"))?;
+            record.status.state = LaunchState::Failed;
+            store.save_launch(&record)
+        })();
+        if result.is_err() {
+            self.work_fail();
+        }
+    }
+
     /// Whether `session` runs in a workspace `route` covers: its workspace
     /// (as recorded) is under a root configured now and, with the route's
     /// `paths`, at or under one of them. A session with no workspace (a
@@ -780,4 +1132,18 @@ impl HostBridge {
             .as_ref()
             .is_some_and(|id| self.route_covers(route, id))
     }
+}
+
+/// `text` on one line for `runtime.log` (its control characters as spaces),
+/// at most 512 bytes of it.
+fn one_line(text: &str) -> String {
+    let mut line = String::new();
+    for c in text.trim().chars() {
+        if line.len() + c.len_utf8() > 512 {
+            line.push('…');
+            break;
+        }
+        line.push(if c.is_control() { ' ' } else { c });
+    }
+    line
 }

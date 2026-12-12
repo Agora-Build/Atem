@@ -156,7 +156,8 @@ fn a_select_with_launch_reserves_its_launch_with_its_admission() {
 /// running agents only (none on these routes: `no_match`): no `launch`;
 /// no selector naming the launch route (another route named); the route
 /// not launching on message; a project without `launch`; a route not
-/// consenting to the sender.
+/// consenting to the sender. No route the sender can't launch on has its
+/// workspace recorded (review m3).
 #[test]
 fn without_every_condition_a_select_launches_nothing() {
     local_test(async |root| {
@@ -191,6 +192,11 @@ fn without_every_condition_a_select_launches_nothing() {
         route(&mut rig).principals = vec!["project:pl".into()];
         hl_project(&mut rig, &mut host, false);
         no_launch(&mut rig, &["atem:host/rl"], true);
+        let records = rig.bridge.workspace_db().unwrap().store().list().unwrap();
+        assert!(
+            records.iter().all(|r| r.path != "launched"),
+            "{records:?}"
+        );
     });
 }
 

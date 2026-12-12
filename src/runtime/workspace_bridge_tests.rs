@@ -201,9 +201,8 @@ async fn ws_session(rig: &mut LocalRig, cwd: &Path) -> SessionId {
 /// Spec §4, §5: a `host_launch` with `{root, path}` runs in that directory
 /// (recorded as a workspace the first time), its session's project read
 /// from it; `{id}` of that record launches there again. An unknown id, a
-/// root that isn't configured, a symlinked or missing path and `{create}`
-/// (not built yet) are refused, each with its own fixed detail, nothing
-/// reserved.
+/// root that isn't configured and a symlinked or missing path are refused,
+/// each with its own fixed detail, nothing reserved.
 #[test]
 fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
     local_test(async |root| {
@@ -289,12 +288,6 @@ fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
             (
                 ws_at(root, "missing"),
                 ws_refused("forbidden", "no such directory"),
-            ),
-            (
-                WorkspaceSpec::Create {
-                    create: CreateSpec::default(),
-                },
-                ws_refused("busy", "creating workspaces isn't available yet"),
             ),
         ] {
             let (id, answer) = ws_launch(&mut rig, &phone, workspace.clone());
@@ -759,7 +752,10 @@ fn ws_a_launch_on_message_needs_a_workspace() {
             }),
         )
         .unwrap_err();
-        assert_eq!(error.to_string(), "creating workspaces isn't available yet");
+        assert_eq!(
+            error.to_string(),
+            "--create isn't available for a launch on message yet"
+        );
         refused(&error);
         // One `paths` entry that is no directory: refused, naming it.
         let config = std::fs::read_to_string(root.join("runtime.toml")).unwrap();
@@ -818,7 +814,7 @@ fn ws_a_send_checks_its_workspace_flags() {
         });
         assert_eq!(
             send(&mut rig, request),
-            "creating workspaces isn't available yet"
+            "--create isn't available for a launch on message yet"
         );
     });
 }
@@ -1012,7 +1008,8 @@ fn ws_the_repo_configuration_decision_is_checked_again_at_spawn() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let repos = crate::runtime::workspaces::repos_dir(&root.join("runtime"));
-        ws_fake_clone(&root.join("clone-a"), &repos, "repo.git");
+        let bare = crate::runtime::workspaces::bare_name("example.com/a/repo");
+        ws_fake_clone(&root.join("clone-a"), &repos, &bare);
         let repo = |allowed: bool| {
             format!(
                 "[[repos]]\nrepo = \"example.com/a/repo\"\nurl = \"file:///nowhere\"\n\
@@ -1322,6 +1319,7 @@ fn ws_a_sessions_spot_follows_its_record() {
                     reason: None,
                     agent_config: true,
                 },
+                usize::MAX,
             )
             .unwrap();
         let sid = ws_session(&mut rig, &ws).await;
@@ -1357,7 +1355,8 @@ fn ws_a_local_launch_decides_a_clones_configuration_without_a_record() {
         std::fs::create_dir_all(state.join(crate::runtime::workspaces::DB_FILE)).unwrap();
         let repos = crate::runtime::workspaces::repos_dir(&state);
         let clone = root.join("clone-b");
-        ws_fake_clone(&clone, &repos, "repo.git");
+        let bare = crate::runtime::workspaces::bare_name("example.com/a/repo");
+        ws_fake_clone(&clone, &repos, &bare);
         let plain = root.join("plain-b");
         std::fs::create_dir_all(&plain).unwrap();
         let launch = |cwd: &Path| crate::runtime::workspace_launch::local_launch(root, &state, cwd);
@@ -1981,5 +1980,431 @@ fn ws_an_origin_whose_spot_isnt_noted_waits() {
         rig.bridge.note_workspaces(&rig.sessions);
         assert!(!rig.bridge.origin_unchecked(&origin, &rig.sessions));
         assert!(rig.bridge.collab_origin_live(&origin, &rig.sessions));
+    });
+}
+
+// --- created workspaces (designs/agent-workspaces.md §3, §4) ---
+
+/// The fixture repo's `[[repos]]` entry: `refs`, and its own agent
+/// configuration off.
+fn ws_repo(url: &str, refs: &str) -> String {
+    format!(
+        "[[repos]]\nrepo = \"example.com/fixture/repo\"\nurl = \"{url}\"\nrefs = {refs}\n"
+    )
+}
+
+/// `{create}` for the fixture repo at `r` (a branch), on `branch` if named.
+fn ws_clone(r: &str, branch: Option<&str>) -> CreateSpec {
+    CreateSpec {
+        repo: Some("example.com/fixture/repo".into()),
+        git_ref: Some(atem_client::session::workspace::RefName::Branch(r.into())),
+        branch: branch.map(str::to_string),
+        ..CreateSpec::default()
+    }
+}
+
+/// `a`'s (none: the runtime's own) `host_launch` creating its workspace as
+/// `create` asks.
+fn ws_create(
+    rig: &mut LocalRig,
+    a: Option<&Authority>,
+    create: CreateSpec,
+) -> (String, Result<ResultBody, HostWorkError>) {
+    ws_launch_as(rig, a, WorkspaceSpec::Create { create })
+}
+
+/// Passes until launch `id` no longer waits for its workspace (handed to
+/// the launcher, or failed).
+async fn ws_created(rig: &mut LocalRig, id: &str) {
+    let id = id.to_string();
+    rig.until(|r| !r.bridge.work.creates.contains_key(&id)).await;
+}
+
+/// Launch `id`'s record.
+fn ws_record(rig: &LocalRig, id: &str) -> Option<LaunchRecord> {
+    rig.bridge.work.store.as_ref().unwrap().launch(id).unwrap()
+}
+
+/// The workspace record `id`.
+fn ws_row(rig: &mut LocalRig, id: &str) -> crate::runtime::workspaces::WorkspaceRow {
+    rig.bridge
+        .workspace_db()
+        .unwrap()
+        .store()
+        .by_id(id)
+        .unwrap()
+        .unwrap()
+}
+
+/// Spec §3, §4: `{create:{}}` makes an empty directory at the first root's
+/// default spot (its id), its marker in it, and launches there once it is
+/// ready, its record `starting` meanwhile and naming the workspace (its
+/// project once read); with a name, or `{root, path}`, there. A path that
+/// exists is refused `forbidden` with its detail, nothing reserved.
+#[test]
+fn ws_a_create_makes_an_empty_directory_and_launches_there() {
+    use atem_client::session::workspace::{WorkspaceKind, WorkspaceState};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let (id, answer) = ws_create(&mut rig, None, CreateSpec::default());
+        let ResultBody::Launch { launch } = answer.unwrap() else {
+            panic!("a launch result");
+        };
+        assert_eq!(launch.state, LaunchState::Starting);
+        let record = ws_record(&rig, &id).unwrap();
+        let ws_id = record.workspace.as_ref().unwrap().id.clone();
+        assert_eq!(record.workspace.as_ref().unwrap().project, None);
+        assert!(rig.bridge.take_remote_launches().is_empty(), "not yet");
+        ws_created(&mut rig, &id).await;
+        let handed = rig.bridge.take_remote_launches();
+        assert_eq!(handed.len(), 1);
+        let ws = handed[0].workspace.clone();
+        assert_eq!((ws.id.as_str(), ws.path.as_str()), (ws_id.as_str(), ws_id.as_str()));
+        assert_eq!(ws.dir, root.join(&ws_id));
+        assert_eq!(ws.project, Some(format!("local:{ws_id}")));
+        assert!(!ws.no_repo_config);
+        assert_eq!(
+            crate::runtime::workspaces::marker_id(&ws.dir).as_deref(),
+            Some(ws_id.as_str())
+        );
+        let row = ws_row(&mut rig, &ws_id);
+        assert_eq!(
+            (row.kind, row.state, row.created_by.as_deref()),
+            (WorkspaceKind::Created, WorkspaceState::Ready, Some("local"))
+        );
+        assert_eq!(
+            ws_record(&rig, &id).unwrap().workspace.unwrap().project,
+            Some(format!("local:{ws_id}"))
+        );
+        let sid = ws_spawn(&mut rig, &handed[0]).await.unwrap();
+        assert_eq!(rig.sessions[&sid].cwd, ws.dir);
+        assert_eq!(
+            rig.sessions[&sid].workspace_id.as_deref(),
+            Some(ws_id.as_str())
+        );
+
+        let named = CreateSpec {
+            name: Some("named".into()),
+            ..CreateSpec::default()
+        };
+        let (id, _) = ws_create(&mut rig, None, named);
+        ws_created(&mut rig, &id).await;
+        let placed = CreateSpec {
+            root: Some(root.to_str().unwrap().into()),
+            path: Some("sub/new".into()),
+            ..CreateSpec::default()
+        };
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let (id, _) = ws_create(&mut rig, None, placed);
+        ws_created(&mut rig, &id).await;
+        let dirs: Vec<PathBuf> = rig
+            .bridge
+            .take_remote_launches()
+            .iter()
+            .map(|l| l.workspace.dir.clone())
+            .collect();
+        assert_eq!(dirs, [root.join("named"), root.join("sub/new")]);
+
+        std::fs::create_dir_all(root.join("taken")).unwrap();
+        let taken = CreateSpec {
+            root: Some(root.to_str().unwrap().into()),
+            path: Some("taken".into()),
+            ..CreateSpec::default()
+        };
+        let (id, answer) = ws_create(&mut rig, None, taken);
+        assert_eq!(
+            answer.unwrap_err(),
+            ws_refused("forbidden", "the path already exists")
+        );
+        assert!(ws_record(&rig, &id).is_none());
+    });
+}
+
+/// Spec §3, §4: `{create:{repo, ref, branch}}` clones the allowed repo (a
+/// `file://` fixture) into Atem's store, adds a worktree on the new branch,
+/// and launches there when it is ready: `host_launch_query` reads
+/// `starting` meanwhile. The repo's own agent configuration is off
+/// (`agent_config = false`), so the agent is spawned with Claude Code's
+/// flags that keep it out.
+#[test]
+fn ws_a_create_of_a_repo_launches_in_its_worktree_when_ready() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"main\", \"release/*\"]"));
+        let phone = ws_phone();
+        let (id, answer) = ws_create(&mut rig, Some(&phone), ws_clone("release/1", Some("feature/x")));
+        assert!(matches!(answer, Ok(ResultBody::Launch { .. })), "{answer:?}");
+        let query = |rig: &mut LocalRig| {
+            let req = hw::Request::LaunchQuery {
+                v: 1,
+                id: uuid::Uuid::new_v4().to_string(),
+                host: rig.bridge.work_host(),
+                request_id: id.clone(),
+            };
+            match rig.bridge.work_request_as(
+                "att-ws",
+                &req,
+                Sender::Remote(Box::new(phone.clone())),
+                &mut Cx {
+                    client: &rig.app.astation_client,
+                    sessions: &mut rig.sessions,
+                },
+            ) {
+                Ok(ResultBody::Launch { launch }) => launch.state,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(query(&mut rig), LaunchState::Starting);
+        ws_created(&mut rig, &id).await;
+        assert_eq!(query(&mut rig), LaunchState::Starting, "not spawned yet");
+        let handed = rig.bridge.take_remote_launches();
+        let ws = &handed[0].workspace;
+        assert!(ws.no_repo_config, "agent_config = false");
+        let head = crate::runtime::workspaces::git_tests::fixture_git(
+            &ws.dir,
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+        );
+        assert_eq!(head.trim(), "feature/x");
+        assert!(ws.dir.join("r").exists(), "release/1's file");
+        let row = ws_row(&mut rig, &ws.id);
+        assert_eq!(row.branch.as_deref(), Some("feature/x"));
+        assert!(row.clone.is_some() && !row.agent_config);
+
+        // The runtime's own launch of a clone: spawned with the flags.
+        let (id, _) = ws_create(&mut rig, None, ws_clone("main", None));
+        ws_created(&mut rig, &id).await;
+        let handed = rig.bridge.take_remote_launches();
+        assert_eq!(handed.len(), 1);
+        let sid = ws_spawn(&mut rig, &handed[0]).await.unwrap();
+        let argv = root.join(format!("fake-{sid}/argv"));
+        rig.until(|_| argv.exists()).await;
+        let argv: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&argv).unwrap()).unwrap();
+        let at = argv.iter().position(|a| a == "--setting-sources").unwrap();
+        assert_eq!(argv[at..at + 3], ["--setting-sources", "user", "--strict-mcp-config"]);
+        // An existing directory loads its own configuration: no flag.
+        std::fs::create_dir_all(root.join("own")).unwrap();
+        let (_, _) = ws_launch_as(&mut rig, None, ws_at(root, "own"));
+        let handed = rig.bridge.take_remote_launches();
+        let sid = ws_spawn(&mut rig, &handed[0]).await.unwrap();
+        let argv = root.join(format!("fake-{sid}/argv"));
+        rig.until(|_| argv.exists()).await;
+        let argv = std::fs::read_to_string(&argv).unwrap();
+        assert!(!argv.contains("--setting-sources") && !argv.contains("--strict-mcp-config"));
+    });
+}
+
+/// Spec §2, §3: what can be told without the disk is refused at once,
+/// nothing reserved: a repo `[[repos]]` doesn't list, a ref its patterns
+/// don't allow, a root that isn't configured (`forbidden`, each with its
+/// detail); `[workspaces] max` created workspaces made or being prepared,
+/// and less than `min_free_gb` free there (`busy`, with its reason).
+#[test]
+fn ws_a_create_is_refused_before_anything_is_made() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"release/*\"]"));
+        let other = tempfile::tempdir().unwrap();
+        let unlisted = CreateSpec {
+            repo: Some("example.com/fixture/other".into()),
+            ..ws_clone("release/1", None)
+        };
+        for (create, refusal) in [
+            (
+                unlisted,
+                ws_refused("forbidden", "not a repo this host may clone"),
+            ),
+            (
+                ws_clone("main", None),
+                ws_refused("forbidden", "the ref isn't one its repo's patterns allow"),
+            ),
+            (
+                CreateSpec {
+                    root: Some(other.path().to_str().unwrap().into()),
+                    path: Some("new".into()),
+                    ..CreateSpec::default()
+                },
+                ws_refused("forbidden", "not a workspace root"),
+            ),
+        ] {
+            let (id, answer) = ws_create(&mut rig, None, create.clone());
+            assert_eq!(answer.unwrap_err(), refusal, "{create:?}");
+            assert!(ws_record(&rig, &id).is_none());
+        }
+        assert!(!root.join("runtime/repos").exists(), "nothing cloned");
+
+        // `max`: one made and one being prepared count.
+        let head = rig_toml_head(root);
+        let limited = |max: u32, min_free_gb: u32| {
+            head.replace(
+                "[workspaces]\n",
+                &format!("[workspaces]\nmax = {max}\nmin_free_gb = {min_free_gb}\n"),
+            )
+        };
+        let mut config = std::fs::read_to_string(root.join("runtime.toml")).unwrap();
+        config = config.replace(&head, &limited(2, 0));
+        std::fs::write(root.join("runtime.toml"), &config).unwrap();
+        rig.bridge.work.config = Config::load(root).unwrap();
+        let (first, _) = ws_create(&mut rig, None, CreateSpec::default());
+        ws_created(&mut rig, &first).await;
+        let (_, second) = ws_create(&mut rig, None, CreateSpec::default());
+        assert!(second.is_ok(), "{second:?}");
+        let (id, full) = ws_create(&mut rig, None, CreateSpec::default());
+        assert_eq!(
+            full.unwrap_err(),
+            ws_refused("busy", "the most workspaces Atem may create exist")
+        );
+        assert!(ws_record(&rig, &id).is_none());
+
+        // `min_free_gb` above the free space (the seam).
+        std::fs::write(
+            root.join("runtime.toml"),
+            config.replace(&limited(2, 0), &limited(64, 10)),
+        )
+        .unwrap();
+        rig.bridge.work.config = Config::load(root).unwrap();
+        rig.bridge.work.free_gb = Some(9);
+        let (id, low) = ws_create(&mut rig, None, CreateSpec::default());
+        assert_eq!(
+            low.unwrap_err(),
+            ws_refused("busy", "too little free disk space for a new workspace")
+        );
+        assert!(ws_record(&rig, &id).is_none());
+    });
+}
+
+/// Spec §4: a preparation that fails (the clone: a URL with no repo) fails
+/// its launch, its record `failed`, nothing spawned and nothing left under
+/// the root.
+#[test]
+fn ws_a_failed_preparation_fails_its_launch() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let gone = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", gone.path().join("nothing.git").display());
+        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
+        let before: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let (id, answer) = ws_create(&mut rig, None, ws_clone("main", None));
+        assert!(answer.is_ok(), "{answer:?}");
+        ws_created(&mut rig, &id).await;
+        assert_eq!(ws_record(&rig, &id).unwrap().status.state, LaunchState::Failed);
+        assert!(rig.bridge.take_remote_launches().is_empty());
+        let after: Vec<_> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(after.len(), before.len(), "nothing left under the root");
+        assert!(rig.bridge.work.pending.is_empty());
+    });
+}
+
+/// Spec §3: two creates of one repo queue behind one job and share its one
+/// bare clone; both launch.
+#[test]
+fn ws_two_creates_of_a_repo_share_one_clone() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
+        let (a, _) = ws_create(&mut rig, None, ws_clone("main", None));
+        let (b, _) = ws_create(&mut rig, None, ws_clone("v2/x", None));
+        assert_eq!(rig.bridge.work.preparing.ids().len(), 2);
+        ws_created(&mut rig, &a).await;
+        ws_created(&mut rig, &b).await;
+        let handed = rig.bridge.take_remote_launches();
+        assert_eq!(handed.len(), 2);
+        let clones: Vec<_> = std::fs::read_dir(root.join("runtime/repos"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            clones,
+            [crate::runtime::workspaces::bare_name("example.com/fixture/repo")]
+        );
+    });
+}
+
+/// Spec §2, "An integration": a service scoped to `projects` creates only a
+/// workspace whose project its scope holds, compared before anything is
+/// made (`busy` while pending): an empty directory's key is
+/// `local:<name>` (one named by its new id is in no scope), a clone's its
+/// repo's.
+#[test]
+fn ws_a_scoped_create_needs_its_project_in_scope() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &["service:svc-proj"], &ws_repo(&url, "[\"*\"]"));
+        let service = ws_scoped_service(&mut rig, &["launch", "view"]);
+        let named = |name: &str| CreateSpec {
+            name: Some(name.into()),
+            ..CreateSpec::default()
+        };
+        let out = ws_refused(
+            "forbidden",
+            "the workspace's project isn't in the caller's scope",
+        );
+        let (_, unnamed) = ws_create(&mut rig, Some(&service), CreateSpec::default());
+        assert_eq!(unnamed.unwrap_err(), out);
+        for (name, entry) in [("proj-b", WS_OTHER), ("proj-a", WS_PROJECT)] {
+            let (_, first) = ws_create(&mut rig, Some(&service), named(name));
+            assert_eq!(
+                first.unwrap_err(),
+                ws_refused(
+                    "busy",
+                    "the workspace's project is being compared with the caller's scope"
+                ),
+                "{name}"
+            );
+            let key = crate::runtime::project_scope::task_project_key(&format!("local:{name}"));
+            rig.until(|r| r.bridge.projects.matches(&key, entry).is_some())
+                .await;
+        }
+        let (id, proj_b) = ws_create(&mut rig, Some(&service), named("proj-b"));
+        assert_eq!(proj_b.unwrap_err(), out);
+        assert!(ws_record(&rig, &id).is_none());
+        assert!(!root.join("proj-b").exists());
+        let (id, proj_a) = ws_create(&mut rig, Some(&service), named("proj-a"));
+        assert!(matches!(proj_a, Ok(ResultBody::Launch { .. })), "{proj_a:?}");
+        ws_created(&mut rig, &id).await;
+        let handed = rig.bridge.take_remote_launches();
+        assert_eq!(handed[0].workspace.project.as_deref(), Some("local:proj-a"));
+        // A clone's project is its repo's, which the scope doesn't hold.
+        let (_, repo) = ws_create(&mut rig, Some(&service), ws_clone("main", None));
+        assert!(repo.is_err(), "{repo:?}");
+    });
+}
+
+/// Review m2: a task recorded with no project (`""`: its workspace's
+/// couldn't be read) is out of a `projects` scope, never pending, once its
+/// session's hash isn't there; `""` is never hashed.
+#[test]
+fn ws_a_task_of_no_project_is_never_pending() {
+    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, task_project_key};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &["service:svc-proj"], "");
+        let service = Sender::Remote(Box::new(ws_scoped_service(&mut rig, &["view"])));
+        let host = rig.bridge.work_host().atem_device_id;
+        assert!(!rig.bridge.route_target_scope(&service, &host, "ses-gone", "", true));
+        assert!(
+            rig.bridge
+                .route_target_scope(&service, &host, "ses-gone", "local:proj-a", true),
+            "a project whose hash isn't made yet is pending"
+        );
+        let mut projects = ProjectScopes::new(Arc::new(CredAgentHasher {
+            agent: ws_table(),
+            astation_id: "astation-test".into(),
+        }));
+        let mut kept = KeptProjects::default();
+        kept.keep(&mut projects, "");
+        kept.probe(&mut projects, "");
+        kept.listed(&mut projects, "");
+        assert_eq!(kept.counts(), (0, 0, 0));
+        assert!(projects.key_of(&task_project_key("")).is_none());
     });
 }
