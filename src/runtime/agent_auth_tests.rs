@@ -65,6 +65,48 @@ fn env(pairs: &[(&str, &str)]) -> LaunchEnv {
     )
 }
 
+/// `pairs` over the base a launch's environment takes from the runtime's
+/// (`Profile::env`), here the test's own, never its `HOME` or `XDG_*`: a
+/// provider CLI the checks start with a bare environment is no launch's
+/// (the Python fakes read `not_checked` so on the Intel macOS runner).
+fn base_env(pairs: &[(&str, &str)]) -> LaunchEnv {
+    let base = [
+        "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR",
+    ];
+    let mut out: Vec<(String, String)> = base
+        .iter()
+        .filter(|name| !pairs.iter().any(|(k, _)| k == *name))
+        .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
+        .collect();
+    out.extend(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    LaunchEnv(out)
+}
+
+/// What `bin` says to the status check's arguments, run as `run` runs it
+/// (only `env`, in `cwd`): for an assertion's message, so a check that
+/// reads `not_checked` on a runner shows why.
+fn cli_says(provider: Provider, bin: &Path, env: &LaunchEnv, cwd: &Path) -> String {
+    let args: &[&str] = match provider {
+        Provider::Claude => &["auth", "status", "--json"],
+        Provider::Codex => &["login", "status"],
+    };
+    match std::process::Command::new(bin)
+        .args(args)
+        .env_clear()
+        .envs(env.0.iter().map(|(k, v)| (k, v)))
+        .current_dir(cwd)
+        .output()
+    {
+        Ok(out) => format!(
+            "exit {:?}; stdout {:?}; stderr {:?}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(error) => format!("not started: {error}"),
+    }
+}
+
 /// The settings check with no managed settings: the host's own aren't the
 /// test's.
 fn settings_key(env: &LaunchEnv, workspace: &Path, repo_config_loads: bool) -> bool {
@@ -1017,7 +1059,7 @@ fn the_fake_clis_answer_the_status_check() {
             ("key", Check::SettingsKey),
             ("third_party", Check::SettingsKey),
         ] {
-            let agent = env(&[
+            let agent = base_env(&[
                 ("HOME", home.to_str().unwrap()),
                 (var, fake.to_str().unwrap()),
                 ("FAKE_AUTH_STATUS", state),
@@ -1030,8 +1072,9 @@ fn the_fake_clis_answer_the_status_check() {
                     STATUS_TIMEOUT
                 ),
                 want,
-                "{} {state}",
-                fake.display()
+                "{} {state}: {}",
+                fake.display(),
+                cli_says(provider, &fake, &agent, &workspace)
             );
         }
     }
@@ -1246,7 +1289,7 @@ fn the_fake_clis_sign_in() {
                 SignInProvider::Claude => "CLAUDE_CLI_BIN",
                 SignInProvider::Codex => "CODEX_CLI_BIN",
             };
-            let agent = env(&[
+            let agent = base_env(&[
                 ("PATH", "/usr/bin:/bin"),
                 ("HOME", home.to_str().unwrap()),
                 (var, bin.to_str().unwrap()),
@@ -1262,7 +1305,9 @@ fn the_fake_clis_sign_in() {
             };
             assert_eq!(
                 oauth_check(p, &agent, place(&workspace, true, &private), STATUS_TIMEOUT),
-                Check::SignedOut
+                Check::SignedOut,
+                "{fake}: {}",
+                cli_says(p, &bin, &agent, &workspace)
             );
             // A Codex sign-in nobody approves ends at its expiry.
             let expiry = match (provider, right) {
