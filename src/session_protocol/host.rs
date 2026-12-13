@@ -92,8 +92,8 @@
 //! like other work.
 //!
 //! Delegated host work (session-v1 R9.14; only with the runtime's
-//! `host.delegated`: the `[host_senders]` opt-in, or the debug-only hook):
-//! the host-local `host-work` principal has one
+//! `host.delegated`: the `[delegated]` or `[host_senders]` opt-in, or the
+//! debug-only hook): the host-local `host-work` principal has one
 //! internal attachment, connected and welcomed by the runtime (`welcome_r9`;
 //! a `hello` on it is `unauthorized`) with `view` and `control`. It is no
 //! remote principal and is never fenced: its `control_gen` stays 1 through

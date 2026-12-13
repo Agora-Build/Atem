@@ -166,15 +166,16 @@
 
 /// The delegated features this runtime runs (session-v1 R9.14,
 /// host-work-v1 §11.6), decided once at its start
-/// (`host_work::startup_features`): the private config's opt-in, the debug
+/// (`host_work::startup_features`): the private config's opt-ins, the debug
 /// hook, and what the host-work store keeps. `alerts` and `senders`
 /// require `delegated`, and `delegated` requires `controls`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HostFeatures {
-    /// `host.delegated`, only on a host that opted in (`[host_senders]` or
-    /// the debug hook): the feature in the welcome and its ops, new tasks
-    /// of native members and covered services delegated, the host-work
-    /// principal's attempts, and the control tables made.
+    /// `host.delegated`, only on a host that opted in (`[delegated]`,
+    /// `[host_senders]` or the debug hook): the feature in the welcome and
+    /// its ops, new tasks of native members and covered services
+    /// delegated, the host-work principal's attempts, and the control
+    /// tables made.
     pub delegated: bool,
     /// `host.alerts`: owner alerts (`alert_list`).
     pub alerts: bool,

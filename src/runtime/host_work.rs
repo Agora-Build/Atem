@@ -68,6 +68,8 @@ pub struct Config {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
+    pub delegated: Delegated,
+    #[serde(default)]
     pub host_senders: HostSenders,
     #[serde(default)]
     pub instance: Instance,
@@ -147,6 +149,17 @@ pub fn ref_allowed(patterns: &[String], name: &str) -> bool {
                 None => pattern == name,
             }
     })
+}
+
+/// `[delegated]`: the opt-in for delegated host work alone (design Part
+/// I), without host senders (the owner's decision, 2026-12-13); default
+/// off, read only at a runtime's start ([`startup`]).
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Delegated {
+    /// As written: `[host_senders] enabled = true` implies it, so an
+    /// explicit `false` beside that is refused, an absent key isn't.
+    pub enabled: Option<bool>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
@@ -669,6 +682,13 @@ impl Config {
         if duration_ms(&self.collab.result_timeout).is_none() {
             bail!("[collab]: result_timeout must be 1s-24h, using s, m or h");
         }
+        if self.delegated.enabled == Some(false) && self.host_senders.enabled {
+            bail!(
+                "[delegated] enabled = false contradicts [host_senders] enabled = true: host \
+                 senders need delegated host work; set [delegated] enabled = true or remove it, \
+                 or set [host_senders] enabled = false"
+            );
+        }
         let mut profiles = BTreeSet::new();
         for p in &self.profiles {
             let problem = if !is_opaque_id(&p.id) {
@@ -733,6 +753,19 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// The setting that opts in to delegated host work, as the start's line
+    /// names it: `[delegated] enabled = true`, or `[host_senders] enabled =
+    /// true`, which needs it (named where both are set, the wider one).
+    fn opted_in_by(&self) -> Option<&'static str> {
+        if self.host_senders.enabled {
+            Some("runtime.toml [host_senders] enabled = true")
+        } else if self.delegated.enabled == Some(true) {
+            Some("runtime.toml [delegated] enabled = true")
+        } else {
+            None
+        }
     }
 
     pub fn profile(&self, id: &str) -> Option<&Profile> {
@@ -3066,14 +3099,14 @@ fn startup_logged(dir: &Path) -> (HostFeatures, HostMode, String) {
 
 /// The start's `runtime.log` line: the mode and why
 /// ([`HostMode::log_line`]), and, when `runtime.toml` didn't load
-/// (`unloaded`, why), that its `[host_senders]` opt-in wasn't read: it
-/// counts as off for this whole run, even once the file is fixed (the
-/// opt-in is read only at a start).
+/// (`unloaded`, why), that its `[delegated]` and `[host_senders]` opt-ins
+/// weren't read: they count as off for this whole run, even once the file
+/// is fixed (the opt-ins are read only at a start).
 fn startup_line(mode: &HostMode, unloaded: Option<&str>) -> String {
     let mut line = mode.log_line();
     if let Some(error) = unloaded {
         line.push_str(&format!(
-            "; runtime.toml doesn't load ({error}), so its [host_senders] opt-in wasn't read and counts as off for this whole run, even once the file is fixed; fix it, run `atem runtime check`, then `atem runtime restart`"
+            "; runtime.toml doesn't load ({error}), so its [delegated] and [host_senders] opt-ins weren't read and count as off for this whole run, even once the file is fixed; fix it, run `atem runtime check`, then `atem runtime restart`"
         ));
     }
     line
@@ -3133,18 +3166,20 @@ impl Kept {
 /// once at its start ([`startup`]) and not again until the next start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostMode {
-    /// Opted in (`[host_senders] enabled = true`, or the debug hook's
+    /// Opted in (`[delegated] enabled = true` or `[host_senders] enabled =
+    /// true` ([`Config::opted_in_by`]), or the debug hook's
     /// `host.delegated`, named by `by`): `host.delegated` in the welcome,
     /// new tasks of native members and covered services delegated, the
-    /// control feeds read and enforced.
+    /// control feeds read and enforced; `host.senders` only with
+    /// `[host_senders]` (or the hook's).
     On { by: &'static str },
-    /// Not opted in, with something kept from an earlier opt-in
-    /// ([`Kept::any`]), or a store that can't be read at the start (`Err`,
-    /// why): only the control feeds' enforcement for services (the
-    /// Station's feed read, services refused while unchecked, revoked or
-    /// held); delegated tasks already admitted finish or expire under
-    /// their rules; no `host.delegated`, new tasks v1, and no store
-    /// without a control state made into one with.
+    /// Not opted in (neither setting), with something kept from an
+    /// earlier opt-in ([`Kept::any`]), or a store that can't be read at
+    /// the start (`Err`, why): only the control feeds' enforcement for
+    /// services (the Station's feed read, services refused while
+    /// unchecked, revoked or held); delegated tasks already admitted
+    /// finish or expire under their rules; no `host.delegated`, new tasks
+    /// v1, and no store without a control state made into one with.
     ControlsOnly(std::result::Result<Kept, String>),
     /// Not opted in and nothing kept: host work v1, no Station control
     /// call (as without delegated host work).
@@ -3152,14 +3187,14 @@ pub enum HostMode {
 }
 
 impl HostMode {
-    /// The features the mode runs, the debug hook's `host.alerts` with
-    /// `host.delegated`.
-    fn features(&self, configured: bool, hook: HostFeatures) -> HostFeatures {
+    /// The features the mode runs (`host_senders`: `[host_senders] enabled
+    /// = true`), the debug hook's `host.alerts` with `host.delegated`.
+    fn features(&self, host_senders: bool, hook: HostFeatures) -> HostFeatures {
         match self {
             HostMode::On { .. } => HostFeatures {
                 delegated: true,
                 alerts: hook.alerts,
-                senders: configured || hook.senders,
+                senders: host_senders || hook.senders,
                 controls: true,
             },
             HostMode::ControlsOnly(_) => HostFeatures {
@@ -3241,19 +3276,22 @@ impl HostMode {
 
     /// The `runtime.log` line at the start: the mode and why.
     pub fn log_line(&self) -> String {
+        format!("delegated host work: {}", self.text())
+    }
+
+    /// The mode and why, as the start's line and `atem runtime check`'s
+    /// `Delegated tasks after runtime restart:` say it.
+    fn text(&self) -> String {
         match self {
-            HostMode::On { by } => format!("delegated host work: on (opted in: {by})"),
+            HostMode::On { by } => format!("on (opted in: {by})"),
             HostMode::ControlsOnly(Ok(kept)) => format!(
-                "delegated host work: controls only (not opted in; kept from an earlier opt-in: {})",
+                "controls only (not opted in; kept from an earlier opt-in: {})",
                 Self::kept(kept)
             ),
             HostMode::ControlsOnly(Err(error)) => format!(
-                "delegated host work: controls only (not opted in; the host-work store can't be read at the start ({error}): for this run the Station link (its messages and device-list fetch), the proxied route proof on Astation's local link and the delegated clock run; services are refused (busy) while the runtime's own open can't read the store, and follow what it finds once it can; nothing delegated is admitted or advertised)"
+                "controls only (not opted in; the host-work store can't be read at the start ({error}): for this run the Station link (its messages and device-list fetch), the proxied route proof on Astation's local link and the delegated clock run; services are refused (busy) while the runtime's own open can't read the store, and follow what it finds once it can; nothing delegated is admitted or advertised)"
             ),
-            HostMode::Off => {
-                "delegated host work: off (not opted in; nothing kept from an earlier opt-in)"
-                    .into()
-            }
+            HostMode::Off => "off (not opted in; nothing kept from an earlier opt-in)".into(),
         }
     }
 
@@ -3261,11 +3299,13 @@ impl HostMode {
     /// `senders`: `host.senders` on): what is kept and what ends it (moving
     /// the store aside is no way out: it discards evidence; Astation, #120
     /// 7450924202). A store that can't be read (`store`: its path) says
-    /// why when `Err` holds a reason, and how to recover it.
+    /// why when `Err` holds a reason, and how to recover it. Delegated
+    /// host work on without host senders (`[delegated]` alone) is
+    /// `disabled`: `Delegated tasks after runtime restart:` says it.
     pub fn senders_line(&self, senders: bool, store: &Path) -> String {
         match self {
             HostMode::On { .. } if senders => "enabled".into(),
-            HostMode::On { by } => format!("disabled; delegated host work on ({by})"),
+            HostMode::On { .. } => "disabled".into(),
             HostMode::ControlsOnly(Ok(kept)) => {
                 let ends = Self::ends(kept);
                 format!(
@@ -3293,10 +3333,11 @@ impl HostMode {
 }
 
 /// What this runtime runs of delegated host work (`startup_features`), from
-/// `runtime.toml`'s opt-in, the debug hook and the host-work store in
+/// `runtime.toml`'s opt-ins, the debug hook and the host-work store in
 /// `<dir>/runtime`, read once (a hot journal rolled back first):
 ///
-/// - opted in: [`HostMode::On`];
+/// - opted in (`[delegated]` or `[host_senders]`, [`Config::opted_in_by`],
+///   or the hook): [`HostMode::On`];
 /// - not opted in, and the store keeps something ([`Kept::any`]: a service
 ///   revoked or held in the committed standings, a control state not
 ///   settled, a delegated task open): [`HostMode::ControlsOnly`];
@@ -3317,17 +3358,15 @@ pub(in crate::runtime) fn startup(dir: &Path) -> (HostFeatures, HostMode) {
 }
 
 /// [`startup`], and why `runtime.toml` didn't load, if it didn't (its
-/// opt-in then reads as off).
+/// opt-ins then read as off).
 fn startup_read(dir: &Path) -> (HostFeatures, HostMode, Option<String>) {
-    let (configured, unloaded) = match Config::load(dir) {
-        Ok(config) => (config.host_senders.enabled, None),
-        Err(error) => (false, Some(format!("{error:#}"))),
+    let (by, host_senders, unloaded) = match Config::load(dir) {
+        Ok(config) => (config.opted_in_by(), config.host_senders.enabled, None),
+        Err(error) => (None, false, Some(format!("{error:#}"))),
     };
     let hook = super::test_hooks::host_features();
-    let mode = if configured {
-        HostMode::On {
-            by: "runtime.toml [host_senders] enabled = true",
-        }
+    let mode = if let Some(by) = by {
+        HostMode::On { by }
     } else if hook.delegated {
         HostMode::On {
             by: "the debug hook ATEM_TEST_HOST_FEATURES",
@@ -3347,7 +3386,7 @@ fn startup_read(dir: &Path) -> (HostFeatures, HostMode, Option<String>) {
             Err(error) => HostMode::ControlsOnly(Err(format!("{error:#}"))),
         }
     };
-    (mode.features(configured, hook), mode, unloaded)
+    (mode.features(host_senders, hook), mode, unloaded)
 }
 
 /// Create the disabled configuration once, without replacing existing approvals.
@@ -3390,6 +3429,19 @@ fn senders_after_restart(dir: &Path, config: &Config) -> String {
             "paused (opted in, but agent hosting is disabled: set `enabled = true` for the host to offer host senders)".into()
         }
         _ => mode.senders_line(features.senders, &super::state_dir(dir).join(STORE_FILE)),
+    }
+}
+
+/// `atem runtime check`'s `Delegated tasks after runtime restart:` text:
+/// what a start would decide ([`startup`], [`HostMode::text`]), and
+/// `paused` where it would run delegated host work with agent hosting
+/// disabled in `config`.
+fn delegated_after_restart(dir: &Path, config: &Config) -> String {
+    match startup(dir).1 {
+        HostMode::On { by } if !config.enabled => format!(
+            "paused (opted in: {by}, but agent hosting is disabled: set `enabled = true` for the host to run delegated tasks)"
+        ),
+        mode => mode.text(),
     }
 }
 
@@ -3519,6 +3571,10 @@ fn bounds_lines(config: &Config) -> Vec<String> {
 pub fn check(dir: &Path) -> Result<()> {
     let paired = paired_member(dir);
     let config = validate(dir)?;
+    println!(
+        "Delegated tasks after runtime restart: {}",
+        delegated_after_restart(dir, &config)
+    );
     println!(
         "Host senders after runtime restart: {}",
         senders_after_restart(dir, &config)
@@ -6207,6 +6263,10 @@ mod tests {
     const SENDERS_ON: &str =
         "version = 2\n[workspaces]\nroots = [\"~\"]\n[host_senders]\nenabled = true\n";
 
+    /// A version 2 file with only the `[delegated]` opt-in (hosting off).
+    const DELEGATED_ON: &str =
+        "version = 2\n[workspaces]\nroots = [\"~\"]\n[delegated]\nenabled = true\n";
+
     /// A version 2 file: hosting on, this user's home as the one
     /// workspace root (it exists wherever the tests run), a Codex profile
     /// and its route.
@@ -6705,6 +6765,9 @@ profile_id = "backend-codex"
         assert!(!config.enabled);
         assert_eq!(config.workspaces.roots, ["~/Dev"]);
         assert!(config.profiles.is_empty() && config.routes.is_empty());
+        // Both opt-ins shown, off.
+        assert_eq!(config.delegated.enabled, Some(false));
+        assert!(!config.host_senders.enabled && config.opted_in_by().is_none());
     }
 
     #[test]
@@ -6924,12 +6987,163 @@ profile_id = "backend-codex"
         );
     }
 
-    /// A `runtime.toml` that doesn't load at the start leaves its opt-in
+    /// The owner's decision, 2026-12-13: `[delegated] enabled = true` opts
+    /// in to delegated host work alone; `[host_senders] enabled = true`
+    /// implies it (host senders need `host.delegated`), so an explicit
+    /// `[delegated] enabled = false` beside it doesn't load, naming both
+    /// fields. The table's unknown keys are refused, as every table's.
+    #[test]
+    fn the_delegated_opt_in_loads_alone_and_host_senders_imply_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |text: &str| {
+            write_config(dir.path(), text);
+            Config::load(dir.path()).unwrap()
+        };
+        let delegated = Some("runtime.toml [delegated] enabled = true");
+        let senders = Some("runtime.toml [host_senders] enabled = true");
+        let alone = load(DELEGATED_ON);
+        assert_eq!(alone.delegated.enabled, Some(true));
+        assert!(!alone.host_senders.enabled);
+        assert_eq!(alone.opted_in_by(), delegated);
+        let implied = load(SENDERS_ON);
+        assert_eq!(implied.delegated.enabled, None);
+        assert_eq!(implied.opted_in_by(), senders);
+        let both = load(&format!("{SENDERS_ON}[delegated]\nenabled = true\n"));
+        assert_eq!(both.opted_in_by(), senders);
+        let off = load(&DELEGATED_ON.replace("true", "false"));
+        assert_eq!(off.delegated.enabled, Some(false));
+        assert_eq!(off.opted_in_by(), None);
+        assert_eq!(Config::default().opted_in_by(), None);
+        write_config(
+            dir.path(),
+            &format!("{SENDERS_ON}[delegated]\nenabled = false\n"),
+        );
+        assert_eq!(
+            load_error(dir.path()),
+            "[delegated] enabled = false contradicts [host_senders] enabled = true: host senders need delegated host work; set [delegated] enabled = true or remove it, or set [host_senders] enabled = false"
+        );
+        write_config(dir.path(), &format!("{DELEGATED_ON}tasks = true\n"));
+        let error = load_error(dir.path());
+        assert!(error.contains("unknown field `tasks`"), "{error}");
+    }
+
+    /// The start for each opt-in (the owner's decision, 2026-12-13):
+    /// `[delegated]` alone runs delegated host work without host senders;
+    /// `[host_senders]` runs both, and is the setting named when both are
+    /// set (the wider one); `[delegated] enabled = false` alone is not
+    /// opted in. The start's runtime.log line names the setting.
+    #[test]
+    fn the_start_names_the_opt_in_that_turned_delegated_host_work_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |text: &str| {
+            write_config(dir.path(), text);
+            startup_logged(dir.path())
+        };
+        let delegated = HostFeatures {
+            delegated: true,
+            controls: true,
+            ..HostFeatures::default()
+        };
+        let senders = HostFeatures {
+            senders: true,
+            ..delegated
+        };
+        let both = format!("{SENDERS_ON}[delegated]\nenabled = true\n");
+        for (text, features, by) in [
+            (
+                DELEGATED_ON,
+                delegated,
+                "runtime.toml [delegated] enabled = true",
+            ),
+            (
+                SENDERS_ON,
+                senders,
+                "runtime.toml [host_senders] enabled = true",
+            ),
+            (
+                both.as_str(),
+                senders,
+                "runtime.toml [host_senders] enabled = true",
+            ),
+        ] {
+            let (read, mode, line) = read(text);
+            assert_eq!((read, &mode), (features, &HostMode::On { by }), "{text}");
+            assert_eq!(line, format!("delegated host work: on (opted in: {by})"));
+        }
+        let (read, mode, line) = read(&DELEGATED_ON.replace("true", "false"));
+        assert_eq!((read, &mode), (HostFeatures::default(), &HostMode::Off));
+        assert_eq!(
+            line,
+            "delegated host work: off (not opted in; nothing kept from an earlier opt-in)"
+        );
+    }
+
+    /// `atem runtime check`'s `Delegated tasks after runtime restart:` (the
+    /// owner's decision, 2026-12-13): on and by what, `paused` opted in
+    /// with agent hosting disabled, controls only as the start's line says
+    /// it, or off. `Host senders after runtime restart:` stays about host
+    /// senders: `disabled` with `[delegated]` alone, hosting on or off.
+    #[test]
+    fn runtime_check_says_what_runs_of_delegated_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = |text: &str| {
+            write_config(dir.path(), text);
+            let config = Config::load(dir.path()).unwrap();
+            (
+                delegated_after_restart(dir.path(), &config),
+                senders_after_restart(dir.path(), &config),
+            )
+        };
+        let base = PROFILE.replace(
+            "provider = \"codex\"\n",
+            "provider = \"codex\"\nprincipals = [\"member:owner\"]\n",
+        );
+        let base = format!("{base}principals = [\"member:owner\"]\n");
+        let on = format!("{base}\n[delegated]\nenabled = true\n");
+        let disabled = String::from("disabled");
+        assert_eq!(
+            lines(&on),
+            (
+                "on (opted in: runtime.toml [delegated] enabled = true)".into(),
+                disabled.clone()
+            )
+        );
+        assert_eq!(
+            lines(&on.replacen("enabled = true", "enabled = false", 1)),
+            (
+                "paused (opted in: runtime.toml [delegated] enabled = true, but agent hosting is disabled: set `enabled = true` for the host to run delegated tasks)".into(),
+                disabled.clone()
+            )
+        );
+        assert_eq!(
+            lines(&format!("{base}\n[host_senders]\nenabled = true\n")),
+            (
+                "on (opted in: runtime.toml [host_senders] enabled = true)".into(),
+                "enabled".into()
+            )
+        );
+        assert_eq!(
+            lines(&base),
+            (
+                "off (not opted in; nothing kept from an earlier opt-in)".into(),
+                disabled.clone()
+            )
+        );
+        // Controls only: a control state never read in full.
+        let store = Store::open(&crate::runtime::state_dir(dir.path())).unwrap();
+        super::super::delegated::feeds::FeedStore::prepare(&store).unwrap();
+        assert_eq!(
+            lines(&base).0,
+            "controls only (not opted in; kept from an earlier opt-in: control-feed enforcement for 0 revoked/held services (its stored control state still to be read in full), 0 delegated tasks finishing)"
+        );
+    }
+
+    /// A `runtime.toml` that doesn't load at the start leaves its opt-ins
     /// unread for the whole run: the start's runtime.log line says so and
     /// how to apply a fixed file (#227 review); a file that loads adds
     /// nothing.
     #[test]
-    fn the_start_line_says_an_unloaded_file_leaves_host_senders_off() {
+    fn the_start_line_says_an_unloaded_file_leaves_its_opt_ins_off() {
         let dir = tempfile::tempdir().unwrap();
         write_config(
             dir.path(),
@@ -6943,7 +7157,7 @@ profile_id = "backend-codex"
         );
         assert!(
             line.ends_with(
-                "so its [host_senders] opt-in wasn't read and counts as off for this whole run, even once the file is fixed; fix it, run `atem runtime check`, then `atem runtime restart`"
+                "so its [delegated] and [host_senders] opt-ins weren't read and count as off for this whole run, even once the file is fixed; fix it, run `atem runtime check`, then `atem runtime restart`"
             ),
             "{line}"
         );
