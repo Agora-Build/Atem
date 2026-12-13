@@ -746,6 +746,19 @@ impl HostBridge {
         }
     }
 
+    /// Launch `p`'s own deadline as the wall clock reads it: a delegated
+    /// sender's is on the delegated clock, so it is now plus what remains
+    /// there (with no reading of it, as sent).
+    fn launch_deadline(&self, p: &PendingLaunch) -> u64 {
+        let now_d = self.start_view().now_d_ms;
+        match (&p.delegated, now_d) {
+            (Some(d), Some(now_d)) => host_now()
+                .wall_ms
+                .saturating_add(d.launch.expires_at.saturating_sub(now_d)),
+            _ => p.expires_at,
+        }
+    }
+
     fn report_result(
         &self,
         record: &LaunchRecord,
@@ -758,7 +771,7 @@ impl HostBridge {
             .flatten()
             .map(|mut sign_in| {
                 if let Some(p) = self.work.pending.get(id) {
-                    sign_in.expires_at = sign_in.expires_at.min(p.expires_at);
+                    sign_in.expires_at = sign_in.expires_at.min(self.launch_deadline(p));
                 }
                 sign_in
             });
@@ -1254,14 +1267,15 @@ impl HostBridge {
 
     /// Each pass: launches waiting on a sign-in (or let through and held)
     /// past their own `expires_at` are `sign_in_expired` (the fence also
-    /// stops them, so this comes first), those whose sender's control
-    /// changed `sign_in_canceled` at once ("its sender's control changed"),
-    /// those otherwise fenced (`permit`) `sign_in_canceled`; a sign-in that
-    /// ended lets its launches through (a login that exited 0), or refuses
-    /// them; a Claude code turned down waits for a new `start`. A sign-in
-    /// nobody waits on any more ends, and the next identity's starts. A
-    /// launch let through is handed on to its status check again once a
-    /// channel of its principal is open.
+    /// stops them, so this comes first; a delegated sender's only by the
+    /// delegated launch rules, on the delegated clock), those whose
+    /// sender's control changed `sign_in_canceled` at once ("its sender's
+    /// control changed"), those otherwise fenced (`permit`)
+    /// `sign_in_canceled`; a sign-in that ended lets its launches through (a
+    /// login that exited 0), or refuses them; a Claude code turned down
+    /// waits for a new `start`. A sign-in nobody waits on any more ends, and
+    /// the next identity's starts. A launch let through is handed on to its
+    /// status check again once a channel of its principal is open.
     pub(super) fn sign_in_pass(&mut self) {
         {
             let pending = &self.work.pending;
@@ -1304,7 +1318,9 @@ impl HostBridge {
                 let Some(p) = pending.get(id) else {
                     return Some(Stop::Gone);
                 };
-                if wall >= p.expires_at {
+                // A delegated sender's expires on the delegated clock only,
+                // through its check (`expired before the spawn`).
+                if p.delegated.is_none() && wall >= p.expires_at {
                     Some(Stop::Refused(Refusal::SignInExpired, None))
                 } else if let Some(Standing::Fenced(refusal, detail)) = delegated.get(id) {
                     Some(Stop::Refused(*refusal, *detail))

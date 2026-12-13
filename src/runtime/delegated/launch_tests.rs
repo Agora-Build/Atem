@@ -879,6 +879,38 @@ impl agent_auth_bridge::Terminal for ScriptedLogin {
     }
 }
 
+/// Sign-ins on the rig run `ScriptedLogin`: the state the test sets, which
+/// starts `opening`.
+fn scripted_login(
+    rig: &mut LocalRig,
+) -> Arc<std::sync::Mutex<crate::runtime::sign_in::SignInState>> {
+    let login = Arc::new(std::sync::Mutex::new(
+        crate::runtime::sign_in::SignInState::Opening,
+    ));
+    let shared = login.clone();
+    rig.bridge.work.sign_ins.starter = Some(Arc::new(move |_: &agent_auth_bridge::Login| {
+        Ok(Box::new(ScriptedLogin(shared.clone())) as Box<dyn agent_auth_bridge::Terminal>)
+    }));
+    login
+}
+
+/// Launch `id`, handed out, finds its CLI signed out (its preparation's
+/// answer).
+fn signs_in(rig: &mut LocalRig, id: &str) {
+    let launch = handed(rig)
+        .into_iter()
+        .find(|l| l.request_id == id)
+        .expect("handed out");
+    assert!(rig.bridge.launch_prepared(
+        id,
+        Prepared::SignIn(Box::new(SignInWait {
+            launch,
+            env: LaunchEnv(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+            bin: Some("/fake/claude".into()),
+        })),
+    ));
+}
+
 /// The phone's report of launch `id` (`host_launch_report`).
 fn phone_report(
     rig: &mut LocalRig,
@@ -916,25 +948,7 @@ fn a_delegated_launch_over_a_channel_signs_in() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let (phone, _) = launch_host(&mut rig, root, &os, true);
-        let login = Arc::new(std::sync::Mutex::new(SignInState::Opening));
-        let shared = login.clone();
-        rig.bridge.work.sign_ins.starter = Some(Arc::new(move |_: &agent_auth_bridge::Login| {
-            Ok(Box::new(ScriptedLogin(shared.clone())) as Box<dyn agent_auth_bridge::Terminal>)
-        }));
-        let signs_in = |rig: &mut LocalRig, id: &str| {
-            let launch = handed(rig)
-                .into_iter()
-                .find(|l| l.request_id == id)
-                .expect("handed out");
-            assert!(rig.bridge.launch_prepared(
-                id,
-                Prepared::SignIn(Box::new(SignInWait {
-                    launch,
-                    env: LaunchEnv(vec![("PATH".into(), "/usr/bin:/bin".into())]),
-                    bin: Some("/fake/claude".into()),
-                })),
-            ));
-        };
+        let login = scripted_login(&mut rig);
         let id = phone_launch(&mut rig, &phone, HOUR_MS);
         assert!(rig.bridge.work.pending[&id].delegated.is_some());
         assert_eq!(rig.bridge.work.pending[&id].attachment, "att-phone");
@@ -1008,6 +1022,52 @@ fn a_delegated_launch_over_a_channel_signs_in() {
             record.report.unwrap().refusal,
             Some(Refusal::SignInCanceled)
         );
+    });
+}
+
+/// m-1 (designs/agent-auth.md §4): a delegated sender's launch waiting on
+/// its sign-in expires only by the delegated launch rules, on the delegated
+/// clock. With `D` an hour behind the wall clock (deadlines held back), one
+/// past its `expires_at` on the wall clock but not on `D` keeps waiting, its
+/// report's `sign_in.expires_at` that deadline as the wall clock reads it;
+/// once `D` reaches it, `sign_in_expired`. Nothing spawned.
+#[test]
+fn a_delegated_launch_signing_in_expires_on_the_delegated_clock() {
+    use atem_client::session::agent_options::{AuthCheck, Refusal};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        // The manual OS an hour behind the host's wall clock.
+        let os = ManualOs::at(host_now().wall_ms - HOUR_MS);
+        let (phone, _) = launch_host(&mut rig, root, &os, true);
+        let _login = scripted_login(&mut rig);
+        let id = phone_launch(&mut rig, &phone, HOUR_MS);
+        signs_in(&mut rig, &id);
+        // Its expiry ten minutes ahead on `D`, fifty minutes past on the
+        // wall clock.
+        let deadline = os.0.lock().unwrap().wall_ms + 600_000;
+        assert!(host_now().wall_ms > deadline);
+        {
+            let p = rig.bridge.work.pending.get_mut(&id).unwrap();
+            p.expires_at = deadline;
+            p.delegated.as_mut().unwrap().launch.expires_at = deadline;
+        }
+        passes(&mut rig, 3);
+        assert_eq!(launch_state(&rig, &id), LaunchState::Starting);
+        let report = phone_report(&mut rig, &phone, &id);
+        assert_eq!(report.auth.check, AuthCheck::SigningIn);
+        let shown = report.sign_in.unwrap().expires_at;
+        let now = host_now().wall_ms;
+        assert!(
+            shown > now && shown <= now + 600_000,
+            "its deadline as the wall clock reads it"
+        );
+        // `D` reaches it.
+        os.pass(600_000);
+        passes(&mut rig, 1);
+        assert_eq!(launch_state(&rig, &id), LaunchState::Failed);
+        let record = store_launch(&rig, &id);
+        assert_eq!(record.report.unwrap().refusal, Some(Refusal::SignInExpired));
+        assert_eq!(rig.sessions.len(), 1, "nothing spawned");
     });
 }
 

@@ -425,6 +425,56 @@ fn a_launch_refused_at_its_spawn_check_fails_its_tasks_with_why() {
     });
 }
 
+/// designs/agent-auth.md §4 (I4', r3 m-2): a host sender's launch on message
+/// has no channel behind it (no attachment; `host:<id>` never holds one), so
+/// one whose CLI is signed out fails at once, `sign_in_failed`, with how to
+/// sign in on the host: no sign-in opens for it, and its tasks fail with
+/// the launch.
+#[test]
+fn hl_a_signed_out_launch_on_message_fails_at_once() {
+    use atem_client::session::agent_options::Refusal;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let _host = hl_host(&mut rig, root, &os);
+        let opened = Arc::new(AtomicBool::new(false));
+        let flag = opened.clone();
+        rig.bridge.work.sign_ins.starter = Some(Arc::new(move |_: &agent_auth_bridge::Login| {
+            flag.store(true, Ordering::SeqCst);
+            anyhow::bail!("no sign-in opens for a launch on message")
+        }));
+        let message = hl_message(&rig, &["atem:host/rl"], true);
+        hl_admit(&mut rig, &message);
+        let launch = rig.bridge.work.launches.pop_back().unwrap();
+        let id = launch.request_id.clone();
+        let p = &rig.bridge.work.pending[&id];
+        assert!(p.attachment.is_empty(), "no channel behind it");
+        assert_eq!(p.principal, "host:host-b");
+        assert!(p.delegated.is_some());
+        assert!(rig.bridge.launch_prepared(
+            &id,
+            Prepared::SignIn(Box::new(SignInWait {
+                launch,
+                env: LaunchEnv(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+                bin: Some("/fake/claude".into()),
+            })),
+        ));
+        assert_eq!(launch_state(&rig, &id), LaunchState::Failed);
+        let record = store_launch(&rig, &id);
+        assert_eq!(
+            record.status.detail.as_deref(),
+            Some(agent_auth_bridge::SIGNED_OUT_UNATTENDED)
+        );
+        assert_eq!(record.report.unwrap().refusal, Some(Refusal::SignInFailed));
+        assert!(!rig.bridge.work.pending.contains_key(&id));
+        passes(&mut rig, 2);
+        assert!(rig.bridge.work.sign_ins.is_empty());
+        assert!(!opened.load(Ordering::SeqCst), "no sign-in opened");
+        rig.until(|r| ad_tasks(r, &message)[0].status.state == WorkState::Failed)
+            .await;
+    });
+}
+
 /// Review L6: a launch under way is shared as stage 1 shares one, and only
 /// a launch of the same sender: (a) a started launch only while its
 /// session's launch project isn't known yet; (b) one launch per profile
