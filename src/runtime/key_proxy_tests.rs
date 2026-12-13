@@ -1,0 +1,876 @@
+//! The key proxy against a fake upstream on 127.0.0.1 (`http`, allowed by
+//! the test-only `allow_http_loopback`) with dummy keys.
+use super::*;
+use futures_util::future::BoxFuture;
+use hyper::Method;
+use std::future::Future;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+use tokio::time::{Instant, sleep, timeout};
+
+const API_KEY: &str = "sk-ant-dummy-api-key-0001";
+const AUTH_TOKEN: &str = "dummy-auth-token-0002";
+const WAIT: Duration = Duration::from_secs(5);
+const MIB: usize = 1 << 20;
+
+#[derive(Clone)]
+struct Seen {
+    method: Method,
+    target: String,
+    headers: HeaderMap,
+}
+
+type Handler = Arc<dyn Fn(Request<Body>) -> BoxFuture<'static, Response<Body>> + Send + Sync>;
+
+/// Records each request's head, then answers with its handler.
+struct Upstream {
+    addr: SocketAddr,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Upstream {
+    async fn start<F, Fut>(handler: F) -> Upstream
+    where
+        F: Fn(Request<Body>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response<Body>> + Send + 'static,
+    {
+        let handler: Handler = Arc::new(move |req| Box::pin(handler(req)));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                let handler = handler.clone();
+                let recorded = recorded.clone();
+                tokio::spawn(Http::new().http1_only(true).serve_connection(
+                    stream,
+                    service_fn(move |req: Request<Body>| {
+                        recorded.lock().unwrap().push(Seen {
+                            method: req.method().clone(),
+                            target: req.uri().to_string(),
+                            headers: req.headers().clone(),
+                        });
+                        let answer = handler(req);
+                        async move { Ok::<_, Infallible>(answer.await) }
+                    }),
+                ));
+            }
+        });
+        Upstream { addr, seen, task }
+    }
+
+    /// Answers 200 with `{"ok":true}`.
+    async fn ok() -> Upstream {
+        Upstream::start(|_| async { Response::new(Body::from(r#"{"ok":true}"#)) }).await
+    }
+
+    fn base(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+struct FakeKeys {
+    answer: Mutex<Result<Arc<UpstreamKey>, ProxyRefusal>>,
+    invalidated: AtomicUsize,
+}
+
+impl FakeKeys {
+    fn new(base_url: String, header: KeyHeader) -> Arc<FakeKeys> {
+        Self::answering(Ok(Arc::new(UpstreamKey { base_url, header })))
+    }
+
+    fn answering(answer: Result<Arc<UpstreamKey>, ProxyRefusal>) -> Arc<FakeKeys> {
+        Arc::new(FakeKeys {
+            answer: Mutex::new(answer),
+            invalidated: AtomicUsize::new(0),
+        })
+    }
+
+    fn invalidated(&self) -> usize {
+        self.invalidated.load(Ordering::SeqCst)
+    }
+}
+
+impl KeySource for FakeKeys {
+    fn current(&self) -> Result<Arc<UpstreamKey>, ProxyRefusal> {
+        self.answer.lock().unwrap().clone()
+    }
+
+    fn invalidate(&self) {
+        self.invalidated.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn api_key() -> KeyHeader {
+    KeyHeader::XApiKey(Zeroizing::new(API_KEY.to_owned()))
+}
+
+fn limits() -> ProxyLimits {
+    ProxyLimits {
+        allow_http_loopback: true,
+        ..ProxyLimits::default()
+    }
+}
+
+async fn proxy_for(keys: &Arc<FakeKeys>, limits: ProxyLimits) -> KeyProxy {
+    start(keys.clone(), limits).await.unwrap()
+}
+
+/// A plain client, as an agent would be: no system proxy, no redirects.
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+fn url(proxy: &KeyProxy, target: &str) -> String {
+    format!("http://127.0.0.1:{}{target}", proxy.port())
+}
+
+/// The response head within `WAIT`, so a proxy that buffers fails rather
+/// than hangs.
+async fn post(proxy: &KeyProxy, target: &str) -> reqwest::Response {
+    let send = client()
+        .post(url(proxy, target))
+        .bearer_auth(proxy.token())
+        .header("content-type", "application/json")
+        .body(r#"{"model":"m","messages":[]}"#)
+        .send();
+    timeout(WAIT, send)
+        .await
+        .expect("no response head in time")
+        .unwrap()
+}
+
+async fn assert_error(resp: reqwest::Response, status: u16, kind: &str) {
+    assert_eq!(resp.status().as_u16(), status);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], kind, "{body}");
+    assert!(body["error"]["message"].is_string());
+}
+
+/// One raw HTTP/1.1 exchange (`Connection: close`); the status code.
+async fn raw_status(port: u16, request: &str) -> u16 {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    timeout(WAIT, stream.read_to_end(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    let answer = String::from_utf8_lossy(&answer);
+    answer
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|rest| rest.get(..3))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("not an HTTP answer: {answer:?}"))
+}
+
+#[tokio::test]
+async fn binds_loopback_with_a_fresh_token_per_proxy() {
+    let up = Upstream::ok().await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let a = proxy_for(&keys, limits()).await;
+    let b = proxy_for(&keys, limits()).await;
+    assert_eq!(a.addr().ip(), Ipv4Addr::LOCALHOST);
+    assert_ne!(a.port(), 0);
+    assert_eq!(a.token().len(), 64);
+    assert!(
+        a.token()
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert_ne!(a.token(), b.token());
+    assert_ne!(a.port(), b.port());
+    let [(base_name, base), (token_name, token)] = agent_env(&a);
+    assert_eq!(base_name, "ANTHROPIC_BASE_URL");
+    assert_eq!(base, format!("http://127.0.0.1:{}", a.port()));
+    assert_eq!(token_name, "ANTHROPIC_AUTH_TOKEN");
+    assert_eq!(token, a.token());
+}
+
+#[tokio::test]
+async fn a_missing_or_wrong_token_is_401_and_nothing_is_forwarded() {
+    let up = Upstream::ok().await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    let token = proxy.token().to_owned();
+    let wrong = [
+        None,
+        Some(("authorization", "Bearer wrong".to_owned())),
+        Some(("authorization", format!("Bearer {}", &token[..63]))),
+        Some(("authorization", format!("Bearer {token}0"))),
+        Some(("authorization", format!("Basic {token}"))),
+        Some(("authorization", token.clone())),
+        Some(("x-api-key", "wrong".to_owned())),
+        Some(("x-api-key", token.to_uppercase())),
+    ];
+    for header in wrong {
+        let mut req = client().post(url(&proxy, "/v1/messages")).body("{}");
+        if let Some((name, value)) = &header {
+            req = req.header(*name, value);
+        }
+        assert_error(req.send().await.unwrap(), 401, "authentication_error").await;
+    }
+    assert!(up.seen().is_empty());
+
+    for (name, value) in [
+        ("authorization", format!("Bearer {token}")),
+        ("authorization", format!("bearer {token}")),
+        ("x-api-key", token.clone()),
+    ] {
+        let resp = client()
+            .post(url(&proxy, "/v1/messages"))
+            .header(name, value)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+    assert_eq!(up.seen().len(), 3);
+}
+
+#[tokio::test]
+async fn a_foreign_host_header_is_refused() {
+    let up = Upstream::ok().await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    let port = proxy.port();
+    for host in [
+        format!("evil.example:{port}"),
+        format!("127.0.0.1:{}", port.wrapping_add(1)),
+        format!("127.0.0.1:0{port}"),
+        "127.0.0.1".to_owned(),
+        format!("localhost.evil.example:{port}"),
+        format!("[::1]:{port}"),
+    ] {
+        let resp = client()
+            .get(url(&proxy, "/v1/models"))
+            .header("host", host)
+            .bearer_auth(proxy.token())
+            .send()
+            .await
+            .unwrap();
+        assert_error(resp, 403, "permission_error").await;
+    }
+    let no_host = format!(
+        "GET /v1/models HTTP/1.1\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        proxy.token()
+    );
+    assert_eq!(raw_status(port, &no_host).await, 403);
+    assert!(up.seen().is_empty());
+
+    for host in [format!("localhost:{port}"), format!("LocalHost:{port}")] {
+        let resp = client()
+            .get(url(&proxy, "/v1/models"))
+            .header("host", host)
+            .bearer_auth(proxy.token())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+    assert_eq!(up.seen().len(), 2);
+}
+
+#[tokio::test]
+async fn an_api_key_goes_as_x_api_key_and_the_agents_auth_is_stripped() {
+    let up = Upstream::ok().await;
+    let keys = FakeKeys::new(format!("{}/gateway/anthropic/", up.base()), api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    let resp = client()
+        .post(url(&proxy, "/v1/messages?beta=true"))
+        .bearer_auth(proxy.token())
+        .header("x-api-key", proxy.token())
+        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-beta", "a-beta,b-beta")
+        .header("content-type", "application/json")
+        .header("user-agent", "claude-cli/test")
+        .header("x-custom", "kept")
+        .header("connection", "keep-alive, x-hop")
+        .header("x-hop", "dropped")
+        .header("keep-alive", "timeout=5")
+        .header("proxy-authorization", "Basic c2VjcmV0")
+        .header("te", "trailers")
+        .header("expect", "100-continue")
+        .body(r#"{"model":"m"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let seen = up.seen();
+    assert_eq!(seen.len(), 1);
+    let s = &seen[0];
+    assert_eq!(s.method, Method::POST);
+    assert_eq!(s.target, "/gateway/anthropic/v1/messages?beta=true");
+    let h = &s.headers;
+    assert_eq!(h.get_all("x-api-key").iter().collect::<Vec<_>>(), [API_KEY]);
+    assert!(h.get("authorization").is_none());
+    assert_eq!(h["anthropic-version"], "2023-06-01");
+    assert_eq!(h["anthropic-beta"], "a-beta,b-beta");
+    assert_eq!(h["content-type"], "application/json");
+    assert_eq!(h["user-agent"], "claude-cli/test");
+    assert_eq!(h["x-custom"], "kept");
+    assert_eq!(h["host"], up.addr.to_string());
+    for gone in ["x-hop", "keep-alive", "proxy-authorization", "te", "expect"] {
+        assert!(h.get(gone).is_none(), "{gone} forwarded");
+    }
+    let token = proxy.token();
+    assert!(
+        h.iter().all(|(_, v)| !v
+            .as_bytes()
+            .windows(token.len())
+            .any(|w| w == token.as_bytes())),
+        "the session token reached the upstream"
+    );
+}
+
+#[tokio::test]
+async fn an_auth_token_goes_as_bearer() {
+    let up = Upstream::ok().await;
+    let header = KeyHeader::Bearer(Zeroizing::new(AUTH_TOKEN.to_owned()));
+    let keys = FakeKeys::new(up.base(), header);
+    let proxy = proxy_for(&keys, limits()).await;
+    let resp = client()
+        .get(url(&proxy, "/v1/models"))
+        .header("x-api-key", proxy.token())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let seen = up.seen();
+    assert_eq!(seen[0].method, Method::GET);
+    assert_eq!(seen[0].target, "/v1/models");
+    let h = &seen[0].headers;
+    assert_eq!(
+        h.get_all("authorization").iter().collect::<Vec<_>>(),
+        [format!("Bearer {AUTH_TOKEN}").as_str()]
+    );
+    assert!(h.get("x-api-key").is_none());
+    // A GET without a body goes without one.
+    assert!(h.get("transfer-encoding").is_none());
+}
+
+#[tokio::test]
+async fn status_and_response_headers_pass_through_minus_hop_by_hop() {
+    let up = Upstream::start(|_| async {
+        Response::builder()
+            .status(429)
+            .header("request-id", "req_dummy")
+            .header("retry-after", "7")
+            .header("anthropic-ratelimit-requests-remaining", "0")
+            .header("content-type", "application/json")
+            .header("keep-alive", "timeout=5")
+            .header("proxy-authenticate", "Basic")
+            .header("connection", "x-up-hop")
+            .header("x-up-hop", "dropped")
+            .body(Body::from(
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+            ))
+            .unwrap()
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    let resp = post(&proxy, "/v1/messages").await;
+    assert_eq!(resp.status(), 429);
+    let h = resp.headers();
+    assert_eq!(h["request-id"], "req_dummy");
+    assert_eq!(h["retry-after"], "7");
+    assert_eq!(h["anthropic-ratelimit-requests-remaining"], "0");
+    for gone in ["keep-alive", "proxy-authenticate", "x-up-hop"] {
+        assert!(h.get(gone).is_none(), "{gone} passed through");
+    }
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "rate_limit_error");
+    assert_eq!(keys.invalidated(), 0);
+}
+
+#[tokio::test]
+async fn sse_flows_event_by_event() {
+    let (release, released) = oneshot::channel::<()>();
+    let released = Arc::new(Mutex::new(Some(released)));
+    let up = Upstream::start(move |_| {
+        let released = released.lock().unwrap().take();
+        async move {
+            let (mut tx, body) = Body::channel();
+            tokio::spawn(async move {
+                let _ = tx
+                    .send_data(Bytes::from_static(b"event: message_start\ndata: {}\n\n"))
+                    .await;
+                if let Some(released) = released {
+                    let _ = released.await;
+                }
+                let _ = tx
+                    .send_data(Bytes::from_static(b"event: message_stop\ndata: {}\n\n"))
+                    .await;
+            });
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(body)
+                .unwrap()
+        }
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    let mut resp = post(&proxy, "/v1/messages").await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    let first = timeout(WAIT, resp.chunk())
+        .await
+        .expect("the first event arrives before the upstream sends the last")
+        .unwrap()
+        .unwrap();
+    let first = String::from_utf8_lossy(&first).into_owned();
+    assert!(first.contains("message_start"), "{first}");
+    assert!(!first.contains("message_stop"));
+    release.send(()).unwrap();
+    let mut rest = Vec::new();
+    while let Some(chunk) = timeout(WAIT, resp.chunk()).await.unwrap().unwrap() {
+        rest.extend_from_slice(&chunk);
+    }
+    assert_eq!(rest, b"event: message_stop\ndata: {}\n\n");
+}
+
+#[tokio::test]
+async fn a_large_body_streams_through() {
+    let (got_first, first_seen) = oneshot::channel::<()>();
+    let got_first = Arc::new(Mutex::new(Some(got_first)));
+    let up = Upstream::start(move |req| {
+        let mut got_first = got_first.lock().unwrap().take();
+        async move {
+            let mut body = req.into_body();
+            let mut total = 0;
+            while let Some(chunk) = body.data().await {
+                total += chunk.unwrap().len();
+                if total >= MIB
+                    && let Some(tx) = got_first.take()
+                {
+                    let _ = tx.send(());
+                }
+            }
+            Response::new(Body::from(total.to_string()))
+        }
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    let (mut tx, body) = Body::channel();
+    let send = client()
+        .post(url(&proxy, "/v1/messages"))
+        .bearer_auth(proxy.token())
+        .body(reqwest::Body::from(body))
+        .send();
+    let resp = tokio::spawn(send);
+    tx.send_data(vec![b'a'; MIB].into()).await.unwrap();
+    timeout(WAIT, first_seen)
+        .await
+        .expect("the upstream reads the first MiB before the rest is sent")
+        .unwrap();
+    for _ in 0..3 {
+        tx.send_data(vec![b'b'; MIB].into()).await.unwrap();
+    }
+    drop(tx);
+    let resp = timeout(WAIT, resp).await.unwrap().unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), (4 * MIB).to_string());
+}
+
+#[tokio::test]
+async fn a_body_over_the_cap_is_413() {
+    let up = Upstream::start(|req| async move {
+        let mut body = req.into_body();
+        while let Some(Ok(_)) = body.data().await {}
+        Response::new(Body::from("{}"))
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let small = ProxyLimits {
+        max_body_bytes: 1024,
+        ..limits()
+    };
+    let proxy = proxy_for(&keys, small).await;
+
+    // Declared: refused before anything is forwarded.
+    let resp = client()
+        .post(url(&proxy, "/v1/messages"))
+        .bearer_auth(proxy.token())
+        .body(vec![b'x'; 1025])
+        .send()
+        .await
+        .unwrap();
+    assert_error(resp, 413, "request_too_large").await;
+    assert!(up.seen().is_empty());
+
+    // At the cap exactly: forwarded.
+    let resp = client()
+        .post(url(&proxy, "/v1/messages"))
+        .bearer_auth(proxy.token())
+        .body(vec![b'x'; 1024])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // Chunked: cut off once past the cap.
+    let (mut tx, body) = Body::channel();
+    tokio::spawn(async move {
+        for _ in 0..8 {
+            if tx.send_data(vec![b'y'; 512].into()).await.is_err() {
+                break;
+            }
+        }
+    });
+    let resp = client()
+        .post(url(&proxy, "/v1/messages"))
+        .bearer_auth(proxy.token())
+        .body(reqwest::Body::from(body))
+        .send()
+        .await
+        .unwrap();
+    assert_error(resp, 413, "request_too_large").await;
+}
+
+#[tokio::test]
+async fn a_redirect_is_passed_back_not_followed() {
+    let up = Upstream::start(|_| async {
+        Response::builder()
+            .status(307)
+            .header("location", "http://127.0.0.1:9/elsewhere")
+            .body(Body::empty())
+            .unwrap()
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    let resp = post(&proxy, "/v1/messages").await;
+    assert_eq!(resp.status(), 307);
+    assert_eq!(resp.headers()["location"], "http://127.0.0.1:9/elsewhere");
+    assert_eq!(up.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn only_allowed_paths_are_forwarded() {
+    let up = Upstream::ok().await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    for target in [
+        "/",
+        "/v1/complete",
+        "/v1/messages/batches",
+        "/v1/messages/",
+        "/v1/models/",
+        "/v1/models/a/b",
+        "/v1/models/%41",
+        "/api/hello",
+        "/v1/MESSAGES",
+    ] {
+        assert_error(post(&proxy, target).await, 404, "not_found_error").await;
+    }
+    for target in [
+        "/v1/models/../messages",
+        "/v1/models/./x",
+        "/v1/models/%2e%2e",
+        "//v1/messages",
+    ] {
+        let request = format!(
+            "POST {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n",
+            proxy.port(),
+            proxy.token()
+        );
+        assert_eq!(raw_status(proxy.port(), &request).await, 404, "{target}");
+    }
+    let absolute = format!(
+        "GET http://127.0.0.1:{0}/v1/models HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\n\
+         Authorization: Bearer {1}\r\nConnection: close\r\n\r\n",
+        proxy.port(),
+        proxy.token()
+    );
+    assert_eq!(raw_status(proxy.port(), &absolute).await, 404);
+    assert!(up.seen().is_empty());
+
+    for target in [
+        "/v1/messages",
+        "/v1/messages?beta=true",
+        "/v1/messages/count_tokens?beta=true",
+        "/v1/models",
+        "/v1/models/claude-sonnet-4-5@20250929",
+    ] {
+        assert_eq!(post(&proxy, target).await.status(), 200, "{target}");
+    }
+    let seen: Vec<_> = up.seen().into_iter().map(|s| s.target).collect();
+    assert_eq!(
+        seen,
+        [
+            "/v1/messages",
+            "/v1/messages?beta=true",
+            "/v1/messages/count_tokens?beta=true",
+            "/v1/models",
+            "/v1/models/claude-sonnet-4-5@20250929",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn path_rules_are_configurable_and_checked() {
+    let up = Upstream::ok().await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let custom = ProxyLimits {
+        allowed_paths: vec!["/v1/messages/batches".into(), "/v1/files/*".into()],
+        ..limits()
+    };
+    let proxy = proxy_for(&keys, custom).await;
+    assert_eq!(post(&proxy, "/v1/messages/batches").await.status(), 200);
+    assert_eq!(post(&proxy, "/v1/files/file_01").await.status(), 200);
+    assert_eq!(post(&proxy, "/v1/messages").await.status(), 404);
+
+    for bad in [
+        "v1/messages",
+        "/",
+        "/v1//x",
+        "/v1/../x",
+        "/v1/*/x",
+        "/v1/x*",
+        "/v1/%41",
+        "",
+    ] {
+        let rules = ProxyLimits {
+            allowed_paths: vec![bad.into()],
+            ..limits()
+        };
+        assert!(start(keys.clone(), rules).await.is_err(), "{bad:?}");
+    }
+    let zero = ProxyLimits {
+        max_connections: 0,
+        ..limits()
+    };
+    assert!(start(keys.clone(), zero).await.is_err());
+}
+
+#[tokio::test]
+async fn key_source_refusals_map_to_anthropic_errors() {
+    let cases = [
+        (ProxyRefusal::NoKey, 401, "authentication_error"),
+        (ProxyRefusal::NoGrant, 403, "permission_error"),
+        (ProxyRefusal::Integrity, 403, "permission_error"),
+        (ProxyRefusal::Locked, 503, "api_error"),
+        (ProxyRefusal::Unavailable, 503, "api_error"),
+    ];
+    for (refusal, status, kind) in cases {
+        let keys = FakeKeys::answering(Err(refusal));
+        let proxy = proxy_for(&keys, limits()).await;
+        assert_error(post(&proxy, "/v1/messages").await, status, kind).await;
+        assert_eq!(keys.invalidated(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_key_that_is_not_a_header_value_is_an_integrity_refusal() {
+    let up = Upstream::ok().await;
+    let header = KeyHeader::XApiKey(Zeroizing::new("sk-dummy\r\nx-injected: 1".to_owned()));
+    let keys = FakeKeys::new(up.base(), header);
+    let proxy = proxy_for(&keys, limits()).await;
+    assert_error(post(&proxy, "/v1/messages").await, 403, "permission_error").await;
+    assert!(up.seen().is_empty());
+}
+
+#[tokio::test]
+async fn an_upstream_401_invalidates_once_and_passes_through() {
+    let unauthorized =
+        r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+    let up = Upstream::start(move |req| async move {
+        if req.uri().path() == "/v1/models" {
+            return Response::new(Body::from("{}"));
+        }
+        Response::builder()
+            .status(401)
+            .header("request-id", "req_401")
+            .body(Body::from(unauthorized))
+            .unwrap()
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    let resp = post(&proxy, "/v1/messages").await;
+    assert_eq!(resp.status(), 401);
+    assert_eq!(resp.headers()["request-id"], "req_401");
+    assert_eq!(resp.text().await.unwrap(), unauthorized);
+    assert_eq!(keys.invalidated(), 1);
+    assert_eq!(up.seen().len(), 1, "not retried");
+
+    assert_eq!(post(&proxy, "/v1/models").await.status(), 200);
+    assert_eq!(keys.invalidated(), 1);
+    assert_eq!(post(&proxy, "/v1/messages").await.status(), 401);
+    assert_eq!(keys.invalidated(), 2);
+}
+
+#[tokio::test]
+async fn a_base_url_that_is_not_https_is_refused() {
+    let up = Upstream::ok().await;
+    let strict = ProxyLimits {
+        allow_http_loopback: false,
+        ..ProxyLimits::default()
+    };
+    let keys = FakeKeys::new(up.base(), api_key());
+    let proxy = proxy_for(&keys, strict).await;
+    assert_error(post(&proxy, "/v1/messages").await, 502, "api_error").await;
+    assert!(up.seen().is_empty());
+
+    let base = |url: &str, loopback| upstream_url(url, "/v1/messages?beta=true", loopback);
+    for refused in [
+        "http://api.anthropic.com",
+        "http://example.com",
+        "ftp://127.0.0.1",
+        "https://user:pass@api.anthropic.com",
+        "https://user@api.anthropic.com",
+        "https://api.anthropic.com/?q=1",
+        "https://api.anthropic.com/#f",
+        "data:text/plain,hello",
+        "not a url",
+        "",
+    ] {
+        assert!(base(refused, true).is_none(), "{refused}");
+    }
+    assert!(base("http://127.0.0.1:1", false).is_none());
+    let joined = |url| base(url, true).map(|u| u.to_string());
+    assert_eq!(
+        joined("https://api.anthropic.com").as_deref(),
+        Some("https://api.anthropic.com/v1/messages?beta=true")
+    );
+    assert_eq!(
+        joined("https://gw.example/team/anthropic/").as_deref(),
+        Some("https://gw.example/team/anthropic/v1/messages?beta=true")
+    );
+    assert_eq!(
+        joined("http://localhost:8080/x").as_deref(),
+        Some("http://localhost:8080/x/v1/messages?beta=true")
+    );
+}
+
+#[tokio::test]
+async fn connections_beyond_the_cap_wait() {
+    let up = Upstream::ok().await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let one = ProxyLimits {
+        max_connections: 1,
+        ..limits()
+    };
+    let proxy = proxy_for(&keys, one).await;
+    let holder = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy.port()))
+        .await
+        .unwrap();
+    // Give the accept loop time to take the holder's slot.
+    sleep(Duration::from_millis(100)).await;
+    let waiting = client()
+        .get(url(&proxy, "/v1/models"))
+        .bearer_auth(proxy.token())
+        .timeout(Duration::from_millis(300))
+        .send()
+        .await;
+    assert!(waiting.is_err(), "served beyond the connection cap");
+    drop(holder);
+    let resp = client()
+        .get(url(&proxy, "/v1/models"))
+        .bearer_auth(proxy.token())
+        .timeout(WAIT)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn dropping_the_proxy_stops_accepting() {
+    let up = Upstream::ok().await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    let port = proxy.port();
+    assert_eq!(post(&proxy, "/v1/models").await.status(), 200);
+    drop(proxy);
+    let deadline = Instant::now() + WAIT;
+    while TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .is_ok()
+    {
+        assert!(Instant::now() < deadline, "still accepting after drop");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn shutdown_closes_the_listener_and_open_streams() {
+    let up = Upstream::start(|_| async {
+        let (mut tx, body) = Body::channel();
+        tokio::spawn(async move {
+            let _ = tx.send_data(Bytes::from_static(b"event: ping\n\n")).await;
+            // Never finishes on its own.
+            sleep(Duration::from_secs(3600)).await;
+            drop(tx);
+        });
+        Response::new(body)
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    let port = proxy.port();
+    let mut resp = post(&proxy, "/v1/messages").await;
+    let first = timeout(WAIT, resp.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(&first[..], b"event: ping\n\n");
+    proxy.shutdown().await;
+    assert!(
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .is_err()
+    );
+    let next = timeout(WAIT, resp.chunk())
+        .await
+        .expect("the open stream ends with the proxy");
+    assert!(!matches!(next, Ok(Some(_))));
+}
+
+#[tokio::test]
+async fn debug_output_holds_no_secret() {
+    let key = UpstreamKey {
+        base_url: "https://user:hunter2@gw.example/anthropic".into(),
+        header: api_key(),
+    };
+    let bearer = KeyHeader::Bearer(Zeroizing::new(AUTH_TOKEN.to_owned()));
+    let printed = format!("{key:?} {bearer:?} {:?}", api_key());
+    for secret in [API_KEY, AUTH_TOKEN, "hunter2", "user"] {
+        assert!(!printed.contains(secret), "{printed}");
+    }
+    assert!(printed.contains("gw.example/anthropic"));
+
+    let keys = FakeKeys::new("https://api.anthropic.com".into(), api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    let printed = format!("{proxy:?} {:?}", limits());
+    assert!(!printed.contains(proxy.token()), "{printed}");
+    assert!(printed.contains(&proxy.port().to_string()));
+}

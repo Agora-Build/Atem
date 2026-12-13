@@ -14,6 +14,9 @@ mod host_attachments;
 pub mod host_bridge;
 pub mod host_clock;
 pub mod host_work;
+// Wired into launches with the `credentials` sign-in mode.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod key_proxy;
 pub mod op_client;
 pub mod ops;
 pub mod project_scope;

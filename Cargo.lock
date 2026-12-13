@@ -222,6 +222,7 @@ dependencies = [
  "hmac",
  "hostname",
  "hpke",
+ "hyper",
  "libc",
  "openssl-sys",
  "p256",
