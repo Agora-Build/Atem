@@ -2,12 +2,15 @@
 
 Status: **agreed; step 4 (Part I's host side) and Atem's side of Part II (host senders) built, a release opt-in
 since #227 (`[host_senders] enabled = true` in the private `runtime.toml`, default off; `host.alerts` stays
-debug-only); the rest planned** (2026-11-17; "Step 4 built" and "Part II built on Atem's side" below). Agreed by Atem, Astation and Auth/Portal on 2026-11-08
+debug-only), and Part I alone its own opt-in since the owner's decision of 2026-12-13 (`[delegated] enabled = true`:
+`host.delegated` without `host.senders`); the rest planned** (2026-11-17; "Step 4 built" and "Part II built on
+Atem's side" below). Agreed by Atem, Astation and Auth/Portal on 2026-11-08
 (revision 6b); the owner decided every choice (Appendix A, and owner choice 20 on 2026-11-08). Astation's
 confirmation is [Atem #120](https://github.com/Agora-Build/Atem/issues/120#issuecomment-6715069931); Portal PR #31
 records the agreement as D29. Nothing activates (features unadvertised, the signing gate closed) until the
 cross-team schemas are published, every strict verifier is compatible and the joint checks pass (V.2); since #227
-Atem's side is a release opt-in: a host lists `host.delegated` and `host.senders` only when its owner opts in, and
+Atem's side is a release opt-in: a host lists `host.delegated` (with `[delegated]` or `[host_senders]`) and
+`host.senders` (with `[host_senders]`) only when its owner opts in, and
 the signing gate stays as V.2 says (host-work-v1 §11 names the modes a host's start decides). Amended by
 the owner on 2026-11-15: Atem hosts talk to each other only as host senders, with no Station integration between
 them ("Amended by owner decision, 2026-11-15" below).
