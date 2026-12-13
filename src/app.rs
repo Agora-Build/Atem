@@ -651,6 +651,8 @@ impl App {
                     // Astation authenticated the link (r9 traffic only).
                     self.astation_connect_rx = None;
                     self.astation_reconnect_at = None;
+                    // Nothing of a replaced client's window outlives it.
+                    self.astation_reauth = None;
                     self.astation_client = client;
                     self.astation_routed = true;
                     self.astation_routed_at = Some(Instant::now());
@@ -682,6 +684,8 @@ impl App {
                 Ok(Ok((client, code))) => {
                     self.astation_connect_rx = None;
                     self.astation_reconnect_at = None; // Clear any pending retry
+                    // Nothing of a replaced client's window outlives it.
+                    self.astation_reauth = None;
                     self.astation_client = client;
                     self.astation_connected = true;
                     self.astation_connected_at = Some(Instant::now());
@@ -1082,8 +1086,9 @@ impl App {
     /// This means the retry timer only counts awake time — no battery drain while
     /// the device is suspended, and no OS wake lock is held.
     pub fn check_astation_reconnect(&mut self) {
-        if self.astation_connected || self.astation_routed || self.astation_connect_rx.is_some() {
-            // Already connected or a connect attempt is already in flight — clear retry
+        if self.astation_link_live() || self.astation_connect_rx.is_some() {
+            // Already connected (Astation authenticating the link again
+            // included) or a connect attempt is already in flight — clear retry
             self.astation_reconnect_at = None;
             return;
         }

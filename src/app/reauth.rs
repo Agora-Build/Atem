@@ -202,7 +202,11 @@ impl App {
         let upgraded = std::mem::take(&mut self.astation_routed);
         self.astation_connected = true;
         self.astation_connected_at = Some(Instant::now());
+        let previous = self.astation_link_gen;
         self.astation_link_gen += 1;
+        // A relay-only drop of this link (scheduled before or during the
+        // re-authentication) still applies to it.
+        self.carry_relay_only_drop(previous);
         if upgraded {
             self.astation_connect_error = None;
             eprintln!("atem runtime: r9: Astation authenticated the routed relay link");
@@ -926,6 +930,66 @@ mod tests {
         assert_eq!(app.r9_channel_gen, channels);
         peer.raw.send(envelope("ph-1")).unwrap();
         assert_eq!(channel_gens(&mut app, 3).await, [channels; 3]);
+    }
+
+    /// While Astation authenticates the link again it is still the live
+    /// link: a `reload` (`atem logout`, say) keeps it and starts no
+    /// parallel connect over it, nor does a reconnect already due; the
+    /// window then ends as usual, the channels' generation kept.
+    #[tokio::test]
+    async fn a_reload_in_the_window_keeps_the_link_and_starts_no_connect() {
+        let (mut app, mut peer) = connected_app().await;
+        let channels = app.r9_channel_gen;
+        peer.send
+            .send(auth_required(ASTATION, &"b".repeat(64)))
+            .unwrap();
+        next_auth(&mut app, &mut peer).await;
+        app.reload_link();
+        assert!(app.astation_reconnect_at.is_none(), "no reconnect over it");
+        app.astation_reconnect_at = Some(Instant::now());
+        app.check_astation_reconnect();
+        assert!(app.astation_connect_rx.is_none(), "no parallel connect");
+        assert!(app.astation_reconnect_at.is_none());
+        assert!(app.astation_reauth.is_some() && app.r9_channels_up());
+        peer.send
+            .send(status("authenticated", &[("method", "session_proof")]))
+            .unwrap();
+        pump(&mut app, &mut peer).await;
+        assert!(app.astation_connected);
+        assert_eq!(app.r9_channel_gen, channels);
+    }
+
+    /// An unpair while Astation authenticates the link again: its `reload`
+    /// (or the 5 s pairing check) drops the link, and the window with it:
+    /// no deadline is left to act on a later link.
+    #[tokio::test]
+    async fn an_unpair_in_the_window_drops_the_link_and_ends_the_window() {
+        let (mut app, mut peer) = connected_app().await;
+        peer.send
+            .send(auth_required(ASTATION, &"b".repeat(64)))
+            .unwrap();
+        next_auth(&mut app, &mut peer).await;
+        crate::pairing::unpair(&crate::profile::Sources::in_dir(peer._state.path())).unwrap();
+        app.reload_link();
+        until_closed(&mut app, &mut peer).await;
+        assert!(app.astation_reauth.is_none(), "the window ended with it");
+        assert!(!app.r9_channels_up());
+        assert!(app.astation_reconnect_at.is_some(), "the normal reconnect");
+    }
+
+    /// A link dropped in the window (relay only, a pairing change) takes
+    /// the window with it: a later client starts with none.
+    #[tokio::test]
+    async fn a_link_dropped_in_the_window_ends_it() {
+        let (mut app, mut peer) = connected_app().await;
+        peer.send
+            .send(auth_required(ASTATION, &"b".repeat(64)))
+            .unwrap();
+        next_auth(&mut app, &mut peer).await;
+        app.drop_astation_link("dropped".into());
+        assert!(app.astation_reauth.is_none());
+        assert!(!app.r9_channels_up() && !app.astation_link_live());
+        until_closed(&mut app, &mut peer).await;
     }
 
     /// A new socket's link is a new channel generation (R9.7a, "Scope of a

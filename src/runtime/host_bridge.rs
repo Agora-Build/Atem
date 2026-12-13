@@ -2044,15 +2044,8 @@ impl HostBridge {
             self.capture_checked = Instant::now();
             // `atem unpair` (or a new pairing) changed the pairing this link
             // authenticated under, even if no `reload` reached the runtime:
-            // drop the link.
-            let stale = (app.astation_connected || app.astation_routed)
-                && app
-                    .astation_client
-                    .capture()
-                    .is_some_and(|capture| capture.check().is_err());
-            if stale {
-                app.drop_astation_link("The Astation pairing changed; the link was dropped".into());
-            }
+            // drop the link (Astation authenticating it again included).
+            app.drop_link_if_pairing_changed();
         }
         // III.5: the Station's suspension the App read is applied to the
         // Station link on its socket before this pass dispatches anything
@@ -2417,7 +2410,7 @@ impl HostBridge {
         let live = self.channel_link.is_some()
             && !cx.client.is_ws_closed()
             && cx.client.socket_id() == self.channel_socket;
-        if !same && live {
+        if !same && live && self.r9.status().channels > 0 {
             eprintln!(
                 "atem runtime: r9: the link was authenticated again under another host identity; its channels end"
             );

@@ -1042,10 +1042,16 @@ fn the_macs_re_check_keeps_a_phones_channel_its_lease_and_its_stream() {
     re_check(&router, ASTATION, 'c');
     let proof = link_message(&mut router, is_auth);
     assert!(proof["data"]["data"]["proof"].is_string(), "{proof}");
-    // Astation's own traffic waits (`atem status`: not authorized).
-    within("the link to wait for Astation", || {
+    // `atem status`: Astation authenticates the link again, the link up.
+    let line = |out: &str, row: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix(row).map(|v| v.trim().to_string()))
+            .unwrap_or_default()
+    };
+    within("the status to show the re-authentication", || {
         let (out, _, _) = rig.sandbox.atem(&["status"]);
-        out.contains("not authorized (")
+        line(&out, "Authorization:") == "not authorized (Astation is authenticating the link again)"
+            && line(&out, "Relay:") == "connected locally"
     });
     // The window: the phone's prompt is accepted under its lease, and its
     // input written.
@@ -1073,7 +1079,9 @@ fn the_macs_re_check_keeps_a_phones_channel_its_lease_and_its_stream() {
     router.send_raw(authenticated().to_string());
     within("Astation back", || {
         let (out, _, _) = rig.sandbox.atem(&["status"]);
-        out.contains("r9 only (")
+        line(&out, "Authorization:")
+            == "r9 only (each client's channel is authorized by the device list)"
+            && line(&out, "Relay:") == "connected locally"
     });
     let r = rid.clone();
     p.wait(&mut router, move |v| {

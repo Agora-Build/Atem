@@ -76,13 +76,16 @@ impl App {
     /// and it closes once the result was written ([`App::relay_only_receipt`])
     /// and no operation runs on it, at most 5 s later. `false` cancels a
     /// drop still waiting. Never waits itself (`check_relay_only_drop`).
+    /// The link's channels are served while Astation authenticates it again
+    /// (session-v1 R9.7a item 6), so a commit then counts as on the
+    /// authenticated link (`App::r9_channels_up`).
     pub(crate) fn host_policy_changed(&mut self, relay_only: bool) {
         self.station_policy_changed(relay_only);
         if !relay_only {
             self.relay_only_drop = None;
             return;
         }
-        if !self.astation_connected || self.astation_client.via() != Some(&LinkVia::Local) {
+        if !self.r9_channels_up() || self.astation_client.via() != Some(&LinkVia::Local) {
             return;
         }
         match &mut self.relay_only_drop {
@@ -119,9 +122,10 @@ impl App {
     }
 
     /// Whether relay only is about to drop the current link: no Astation
-    /// operation or r9 channel is handed this link (they wait for the next).
+    /// operation or r9 channel is handed this link (they wait for the next),
+    /// while Astation authenticates it again too.
     pub(crate) fn relay_only_drop_pending(&self) -> bool {
-        self.astation_connected && (self.drop_waits() || self.station_direct_blocked())
+        self.r9_channels_up() && (self.drop_waits() || self.station_direct_blocked())
     }
 
     /// A local link that (re)authenticated while the host policy says relay
@@ -136,6 +140,18 @@ impl App {
                 barrier: Barrier::None,
                 due: None,
             });
+        }
+    }
+
+    /// Astation authenticated the link again (`app/reauth.rs`), its link
+    /// generation moving on from `from`: a drop waiting for that link
+    /// (scheduled before or during the re-authentication) is the same
+    /// link's still, its barrier kept.
+    pub(super) fn carry_relay_only_drop(&mut self, from: u64) {
+        if let Some(pending) = self.relay_only_drop.as_mut()
+            && pending.link_gen == from
+        {
+            pending.link_gen = self.astation_link_gen;
         }
     }
 
@@ -154,7 +170,7 @@ impl App {
         if self.relay_only_drop.is_none() {
             return;
         }
-        if !self.astation_connected || !self.drop_waits() {
+        if !self.r9_channels_up() || !self.drop_waits() {
             self.relay_only_drop = None;
             return;
         }

@@ -276,8 +276,44 @@ impl App {
     /// 6 at Astation's request, #120 7669966860). A failed one closes the
     /// socket, and the channels end with it.
     pub(crate) fn r9_channels_up(&self) -> bool {
-        (self.astation_connected || self.astation_routed || self.astation_reauth.is_some())
-            && !self.astation_client.is_ws_closed()
+        self.astation_link_live() && !self.astation_client.is_ws_closed()
+    }
+
+    /// The App holds a link: Astation's authenticated link, a routed one
+    /// (§R9.7b), or one Astation authenticates again over its open socket
+    /// (`app/reauth.rs`), which is still the live link: no reconnect is
+    /// started over it, and a pairing change drops it as it drops any.
+    pub fn astation_link_live(&self) -> bool {
+        self.astation_connected || self.astation_routed || self.astation_reauth.is_some()
+    }
+
+    /// The link authenticated under a pairing since replaced (`atem
+    /// unpair`, a new pairing): dropped with its attachments, Astation
+    /// re-authenticating it included (the device list's removal has
+    /// ended its channels by then, or does at the next pass). True when
+    /// it was.
+    pub fn drop_link_if_pairing_changed(&mut self) -> bool {
+        let stale = self.astation_link_live()
+            && self
+                .astation_client
+                .capture()
+                .is_some_and(|capture| capture.check().is_err());
+        if stale {
+            self.drop_astation_link("The Astation pairing changed; the link was dropped".into());
+        }
+        stale
+    }
+
+    /// The runtime's `reload` (`atem unpair`, `atem logout`): a link whose
+    /// pairing changed is dropped; with no link at all, a connect is tried
+    /// now (credentials or the pairing may have changed). A live link, the
+    /// one Astation authenticates again included, is kept: no parallel
+    /// connect replaces it.
+    pub fn reload_link(&mut self) {
+        self.drop_link_if_pairing_changed();
+        if !self.astation_link_live() {
+            self.astation_reconnect_at = Some(Instant::now());
+        }
     }
 
     /// §R9.7b, after a device list was pinned or a held one reconciled
@@ -388,8 +424,11 @@ impl App {
     /// Drops the Astation link (closing its socket) and schedules the
     /// normal reconnect, which authenticates it again.
     pub fn drop_astation_link(&mut self, reason: String) {
-        let was_connected = self.astation_connected;
+        // A link Astation was authenticating again was Astation's: its
+        // window ends with it, and nothing of it outlives the client.
+        let reauth = self.astation_reauth.take().is_some();
         let was_routed = self.astation_routed;
+        let was_connected = self.astation_connected || (reauth && !was_routed);
         self.astation_connected = false;
         self.astation_routed = false;
         // A routed link was never Astation's: its drop starts no grace.
