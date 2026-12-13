@@ -1591,7 +1591,8 @@ fn an_oversize_inner_frame_is_too_large() {
 }
 
 /// Restarting the channels on a live socket (a re-pin, an unpair, a
-/// re-authentication) gives each live handle a close{closed}.
+/// re-authentication under another host identity) gives each live handle
+/// a close{closed}.
 #[test]
 fn a_restart_closes_every_live_handle() {
     let mut rig = Rig::new();

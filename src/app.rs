@@ -96,6 +96,16 @@ pub struct App {
     /// Counts the times the Astation link became authenticated (a connect or
     /// a re-authentication): the session host gives each one its own attachment.
     pub astation_link_gen: u64,
+    /// The r9 channel layer's link generation (session-v1 R9.7a, "Scope of
+    /// a handle": channels are keyed by it and their handle). It moves with
+    /// every new socket's link (a connect, a routed connect, a pairing's
+    /// link), never at a re-authentication over the same socket: an
+    /// unchanged one keeps the link's channels, which end only when it
+    /// fails (the socket closes) or comes with another host identity
+    /// (`HostBridge::sync_identity`). Atem's amendment of R9.7a item 6 at
+    /// Astation's request (#120 7669966860). The Station link and
+    /// Astation's own traffic keep `astation_link_gen`.
+    pub r9_channel_gen: u64,
     /// Reconnect after the link drops (tests turn it off: they never reach a real Astation).
     pub astation_reconnect: bool,
     /// Inside `atem runtime`: the broker's sessions and the session-family
@@ -214,6 +224,7 @@ impl App {
             astation_routed: false,
             astation_routed_at: None,
             astation_link_gen: 0,
+            r9_channel_gen: 0,
             astation_reconnect: true,
             hosted: None,
             host_route: crate::session_protocol::r9::route::new_handle(),
@@ -644,6 +655,7 @@ impl App {
                     self.astation_routed = true;
                     self.astation_routed_at = Some(Instant::now());
                     self.astation_link_gen += 1;
+                    self.r9_channel_gen += 1;
                     self.astation_connect_error = None;
                     // `host_route_ok` on a relay link (III.5).
                     self.suspension_lifted();
@@ -674,6 +686,7 @@ impl App {
                     self.astation_connected = true;
                     self.astation_connected_at = Some(Instant::now());
                     self.astation_link_gen += 1;
+                    self.r9_channel_gen += 1;
                     self.astation_connect_error = None;
                     self.pairing_unreadable = None;
                     // Astation authenticated a relay link: a suspension is
@@ -753,6 +766,21 @@ impl App {
     }
 
     pub async fn handle_astation_message(&mut self, message: AstationMessage) {
+        // §R9.7a item 7: a channel envelope is demultiplexed before any other
+        // handling of the link's messages. Its authority is `atem-ch1`'s and
+        // the device list's, never Astation's: it is served on a routed link
+        // and while Astation authenticates the link again too.
+        let message = match message {
+            AstationMessage::Channel(text) => {
+                self.channel_envelope(text);
+                return;
+            }
+            AstationMessage::ChannelTooLarge(handle) => {
+                self.channel_refused(handle, crate::session_protocol::r9::envelope::reason::TOO_LARGE);
+                return;
+            }
+            message => message,
+        };
         // The Station's suspension of this host's service (III.5), on any
         // link, re-authenticating or not: recorded, never an operation's.
         let message = match message {
@@ -776,18 +804,13 @@ impl App {
         if self.intercept_astation_reauth(&message).await {
             return;
         }
-        // §R9.7b: a link routed for r9 only serves channel envelopes and
-        // push relay messages; nothing of Astation's (operations,
+        // §R9.7b: a link routed for r9 only serves channel envelopes (above)
+        // and push relay messages; nothing of Astation's (operations,
         // credentials, encryption, mark tasks, r8 session messages).
         if self.astation_routed && !self.astation_connected {
             match message {
-                AstationMessage::Channel(text) => self.channel_envelope(text),
                 AstationMessage::Relay(text) => self.relay_message(text),
                 AstationMessage::RelayTooLarge(bytes) => self.relay_dropped(bytes),
-                AstationMessage::ChannelTooLarge(handle) => self.channel_refused(
-                    handle,
-                    crate::session_protocol::r9::envelope::reason::TOO_LARGE,
-                ),
                 AstationMessage::HostRouteRefused(code) => {
                     self.drop_astation_link(format!("The relay refused this host's route ({code}); reconnecting"));
                 }
@@ -888,9 +911,6 @@ impl App {
             AstationMessage::SessionWire(text) => {
                 self.session_wire(text);
             }
-            AstationMessage::Channel(text) => {
-                self.channel_envelope(text);
-            }
             AstationMessage::Relay(text) => {
                 self.relay_message(text);
             }
@@ -899,9 +919,6 @@ impl App {
             }
             AstationMessage::RelayTooLarge(bytes) => {
                 self.relay_dropped(bytes);
-            }
-            AstationMessage::ChannelTooLarge(handle) => {
-                self.channel_refused(handle, crate::session_protocol::r9::envelope::reason::TOO_LARGE);
             }
             AstationMessage::SessionOversize { id, family } => {
                 self.session_oversize(id, &family);

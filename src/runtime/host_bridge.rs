@@ -667,9 +667,17 @@ pub struct HostBridge {
     membership_effects: Vec<Effect>,
     /// r9 admission over the link's channel envelopes (§R9.7a).
     r9: R9Host,
-    /// The link generation the r9 host runs on, and the socket it runs on.
+    /// The App's link generation r9's relay traffic runs on (the Station
+    /// link, the relay's messages and the push hints' flush): authenticated
+    /// by Astation, or routed (§R9.7b); none while Astation authenticates
+    /// an authenticated link again.
     r9_link: Option<u64>,
-    r9_socket: u64,
+    /// The channel layer's generation the r9 host's channels run on
+    /// (§R9.7a, "Scope of a handle"; `App::r9_channel_gen`, which an
+    /// unchanged re-authentication doesn't move), and the socket it runs
+    /// on (`AstationClient::socket_id`).
+    channel_link: Option<u64>,
+    channel_socket: u64,
     /// The host's Station link (its calls and the Station's messages,
     /// host-work-v1 §11.4): only with the control feeds on (Decision 11).
     station: Option<Station>,
@@ -952,7 +960,8 @@ impl HostBridge {
                 r9
             },
             r9_link: None,
-            r9_socket: 0,
+            channel_link: None,
+            channel_socket: 0,
             station: None,
             suspension: None,
             suspension_applied: 0,
@@ -1167,9 +1176,9 @@ impl HostBridge {
 
     // ── r9 (§R9.7a) ──
 
-    /// An envelope of another link generation (it arrived while the link
-    /// was re-authenticated or replaced): its channel ended with that
-    /// generation; dropped, counted in runtime.log.
+    /// An envelope of another channel generation (it arrived on a link
+    /// since replaced): its channel ended with that generation; dropped,
+    /// counted in runtime.log.
     fn stale_envelope(&mut self, link_gen: u64) {
         self.stale_envelopes += 1;
         if self.stale_envelopes.is_power_of_two() {
@@ -1180,8 +1189,9 @@ impl HostBridge {
         }
     }
 
-    /// Every channel ends while the socket stays up (a re-pin or unpair):
-    /// each live handle gets `close{closed}` on the link, the link
+    /// Every channel ends while the socket stays up (a re-pin or unpair, or
+    /// a re-authentication under another host identity: `sync_identity`):
+    /// each live handle gets `close{closed}` on the link, the channel
     /// generation goes on (envelopes of this pass are still served).
     fn restart_channels(&mut self, cx: &mut Cx) {
         // The old pin's approvals and their hints go with it (§R9.9: a
@@ -1194,7 +1204,7 @@ impl HostBridge {
         for gone in &before {
             self.forget_r9(gone);
         }
-        if let Some(link_gen) = self.r9_link {
+        if let Some(link_gen) = self.channel_link {
             let up = self.r9_call(|r9, parts| r9.link_up(link_gen, parts));
             self.r9_exec(up, cx);
         }
@@ -1463,21 +1473,29 @@ impl HostBridge {
         }
     }
 
-    /// Channels run on the authenticated link: a new link generation
-    /// starts a new set (the old one's channels all closed, §R9.7a 6).
-    fn sync_r9_link(&mut self, want: Option<u64>, cx: &mut Cx) {
-        if want == self.r9_link {
+    /// Channels run on the channel layer's generation of the link: a new
+    /// one (a new socket's link) starts a new set (the old one's channels
+    /// all closed, §R9.7a 6). An unchanged re-authentication over the same
+    /// socket keeps the generation, and so the channels (Atem's amendment
+    /// of item 6 at Astation's request, #120 7669966860).
+    fn sync_channel_link(&mut self, want: Option<u64>, cx: &mut Cx) {
+        // A generation is one socket's: another socket under the same
+        // number is a new one too.
+        if want == self.channel_link
+            && (want.is_none() || cx.client.socket_id() == self.channel_socket)
+        {
             return;
         }
-        // A re-authentication (or a new generation) on a socket that is
-        // still up: the router learns each channel ended (§R9.7a 6), the
-        // closes handed to that socket now, before anything of the new
-        // generation; what it can't take now is dropped and counted (N9).
-        // A socket that is gone takes everything with it.
+        // The link no longer carries channels on a socket that is still up
+        // (a Station switch's block), or a new generation: the router
+        // learns each channel ended (§R9.7a 6), the closes handed to that
+        // socket now, before anything of the new generation; what it can't
+        // take now is dropped and counted (N9). A socket that is gone takes
+        // everything with it.
         let before = self.r9_attachments();
         // Live: the generation's own socket is still up (a reconnect made a
         // new socket, and the old generation's closes never go on it).
-        let live = !cx.client.is_ws_closed() && cx.client.socket_gen() == self.r9_socket;
+        let live = !cx.client.is_ws_closed() && cx.client.socket_id() == self.channel_socket;
         let client = cx.client;
         let mut effects = self.r9_call(|r9, parts| {
             if live {
@@ -1492,8 +1510,8 @@ impl HostBridge {
         if let Some(link_gen) = want {
             effects.extend(self.r9_call(|r9, parts| r9.link_up(link_gen, parts)));
         }
-        self.r9_link = want;
-        self.r9_socket = cx.client.socket_gen();
+        self.channel_link = want;
+        self.channel_socket = cx.client.socket_id();
         self.r9_exec(effects, cx);
     }
 
@@ -2064,7 +2082,11 @@ impl HostBridge {
             #[cfg(debug_assertions)]
             self.drive_pass(&mut cx);
         }
-        self.sync_r9_link(r9_app_link(app), &mut cx);
+        // The App's link for r9's relay traffic and the Station link
+        // (a re-authentication moves it, as before), then the channels'
+        // own generation (an unchanged re-authentication keeps it).
+        self.r9_link = r9_app_link(app);
+        self.sync_channel_link(r9_channel_link(app), &mut cx);
         self.sync_station_link(app);
         // A notice for a link this pass just synced (installed or
         // authenticated again in the notice's tick): applied before the
@@ -2101,7 +2123,7 @@ impl HostBridge {
                 if super::test_hooks::no_init_limit() {
                     self.r9.reset_init_limiter();
                 }
-                if Some(link_gen) == self.r9_link {
+                if Some(link_gen) == self.channel_link {
                     let effects = self.r9_call(|r9, parts| r9.on_envelope(&text, parts));
                     self.r9_exec(effects, &mut cx);
                 } else {
@@ -2122,7 +2144,7 @@ impl HostBridge {
             self.station_resumed();
             self.lift_suspension(&mut app.service_suspension);
             for (link_gen, handle, why) in overflow {
-                if Some(link_gen) == self.r9_link {
+                if Some(link_gen) == self.channel_link {
                     let effects = self.r9_call(|r9, parts| r9.refuse_unread(&handle, why, parts));
                     self.r9_exec(effects, &mut cx);
                 } else {
@@ -2358,10 +2380,11 @@ impl HostBridge {
 
     // ── The link ──
 
-    /// A new authenticated link (generation `want`): its verified pairing
-    /// names the host's identity (`adopt_identity`: a later trust
-    /// generation, another account or device). The link itself gets no
-    /// session attachment (session-v1 "No r8 admission").
+    /// A new authenticated link (generation `want`: a connect, or a
+    /// re-authentication over the open socket): its verified pairing names
+    /// the host's identity (`adopt_identity`: a later trust generation,
+    /// another account or device). The link itself gets no session
+    /// attachment (session-v1 "No r8 admission").
     fn sync_identity(&mut self, want: Option<u64>, cx: &mut Cx) {
         if want == self.considered {
             return;
@@ -2371,7 +2394,34 @@ impl HostBridge {
             return;
         }
         if let Some(identity) = link_identity(cx.client) {
+            self.link_identity_moves(&identity, cx);
             self.adopt_identity(&identity, cx);
+        }
+    }
+
+    /// The link names `identity`: when it isn't the one the host runs
+    /// under (another account, device or trust generation: a rerun's
+    /// rebind the link adopted, say), the channels the link carries were
+    /// admitted under the host's identity and end before it moves, each
+    /// live handle's `close{closed}` on this socket (session-v1 R9.7a item
+    /// 6: a re-authentication with a changed host identity; Atem's
+    /// amendment at Astation's request, #120 7669966860). An unchanged
+    /// identity keeps them. A new socket's link ends the old socket's
+    /// channels anyway (`sync_channel_link`), with nothing sent on the new
+    /// one.
+    fn link_identity_moves(&mut self, identity: &Identity, cx: &mut Cx) {
+        let ctx = self.host.context();
+        let same = identity.account_id == ctx.account_id
+            && identity.atem_device_id == ctx.atem_device_id
+            && identity.host_trust_gen == ctx.host_trust_gen;
+        let live = self.channel_link.is_some()
+            && !cx.client.is_ws_closed()
+            && cx.client.socket_id() == self.channel_socket;
+        if !same && live {
+            eprintln!(
+                "atem runtime: r9: the link was authenticated again under another host identity; its channels end"
+            );
+            self.restart_channels(cx);
         }
     }
 
@@ -5070,7 +5120,8 @@ impl ProjectHasher for NoHasher {
     }
 }
 
-/// The link generation r9 traffic runs on: authenticated by Astation, or
+/// The link generation r9's relay traffic runs on (the Station link, the
+/// relay's messages, the push hints' flush): authenticated by Astation, or
 /// routed for r9 only on a host route proof (§R9.7b). Never while Astation
 /// is authenticating an authenticated link again (a routed one keeps it).
 fn r9_app_link(app: &App) -> Option<u64> {
@@ -5079,6 +5130,16 @@ fn r9_app_link(app: &App) -> Option<u64> {
         && !app.station_direct_blocked()
         && (app.astation_reauth.is_none() || app.astation_routed))
         .then_some(app.astation_link_gen)
+}
+
+/// The channel layer's generation r9's channels run on (§R9.7a, "Scope of
+/// a handle"; `App::r9_channel_gen`): while the link carries channels
+/// (`App::r9_channels_up`), Astation authenticating it again included, so
+/// an unchanged re-authentication keeps them and serves them throughout
+/// (Atem's amendment of R9.7a item 6 at Astation's request, #120
+/// 7669966860).
+fn r9_channel_link(app: &App) -> Option<u64> {
+    (app.r9_channels_up() && !app.station_direct_blocked()).then_some(app.r9_channel_gen)
 }
 
 /// How the App's link reaches the Station: routed on the host's route

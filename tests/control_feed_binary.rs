@@ -2737,9 +2737,10 @@ fn a_reauthentication_mid_read_never_reads_past_a_revoke() {
         let t = task(IDS, &launch, "PAST_THE_ROLLBACK", HOUR);
         enqueue(&mut svc, &mut r, &t);
         wait_stored(&rig, &t["task_id"], "blocked", GATE_CLOSED);
-        // The Station rolls back to 1; re-authenticated (the service's
-        // channel ends with its link generation); the rollback found and
-        // read from 0 at once.
+        // The Station rolls back to 1; re-authenticated (a new link
+        // generation for the Station link; the service's channel, its
+        // host identity unchanged, is kept: session-v1 R9.7a lifecycle
+        // 6); the rollback found and read from 0 at once.
         rig.station().truncate(1);
         reauthenticate(&rig, 0xe);
         rig.clock.add_mono(1_000);

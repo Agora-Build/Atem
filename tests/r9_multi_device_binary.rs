@@ -17,7 +17,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use support::astation::{FakeAstation, write_verified_pairing};
+use support::astation::{
+    ASTATION, AuthReply, Ceremony, FakeAstation, authenticated, write_unverified_trust,
+    write_verified_pairing, write_verified_trust,
+};
 use support::r9::{Out, Router, client_ms, write_pin};
 use support::r9log::{self, MAC, TestLog, auth, secret};
 use support::{Sandbox, within};
@@ -975,4 +978,242 @@ fn a_project_scope_learns_its_hash_once_the_key_is_there() {
         sid.as_str(),
         "{sessions}"
     );
+}
+
+// ── Astation's re-authentication of the link (R9.7a item 6) ──
+
+/// Astation `astation_id` challenges the runtime's open link again, with a
+/// fresh challenge of `c`s (one answered is spent), as Astation does when
+/// a manager re-checks the host.
+fn re_check(router: &Router, astation_id: &str, c: char) {
+    router.send_raw(
+        json!({"type": "statusUpdate", "data": {"status": "auth_required",
+            "data": {"astation_id": astation_id, "challenge": c.to_string().repeat(64),
+                     "transport": "lan", "protocol": "2"}}})
+        .to_string(),
+    );
+}
+
+/// The next message on the link itself (not in a channel) `pred`
+/// accepts; others are skipped.
+fn link_message(router: &mut Router, pred: impl Fn(&Value) -> bool) -> Value {
+    loop {
+        let v = router.next_other();
+        if pred(&v) {
+            return v;
+        }
+    }
+}
+
+/// Atem's answer to a challenge: its `auth`.
+fn is_auth(v: &Value) -> bool {
+    v["type"] == "statusUpdate" && v["data"]["status"] == "auth"
+}
+
+/// Session-v1 R9.7a item 6 as amended (Atem's amendment at Astation's
+/// request, #120 7669966860; first in the owner's order of work,
+/// 2026-12-13): the Mac's Astation re-checks the host (`auth_required` on
+/// the open socket) and takes its time to accept the proof. The phone's
+/// channel, opened before, is kept with its lease, its terminal stream and
+/// its chat: no close, no fence. In the window its input under the lease
+/// is written and its prompt accepted; once Astation accepts, the same
+/// channel goes on (the lease renews, the prompt's turn completes), and so
+/// does the Mac's.
+#[test]
+fn the_macs_re_check_keeps_a_phones_channel_its_lease_and_its_stream() {
+    let rig = Rig::new();
+    let (sid, fake) = rig.agent();
+    let mut router = Router::new(&rig.astation);
+    let log = &rig.log;
+    let mut m = Dev::connect(&mut router, "mac", "direct", log, &mac());
+    next_init();
+    let mut p = Dev::connect(&mut router, "phone", "relay", log, &phone());
+    m.list(&mut router, &sid);
+    p.list(&mut router, &sid);
+    let pg = pg_of(&p, &sid);
+    p.open_chat(&mut router, &sid);
+    let lease = p.acquire(&mut router, &sid, None);
+    assert_eq!(lease["op"], "lease", "{lease}");
+    let epoch = lease["binding"]["lease_epoch"].as_u64().unwrap();
+    let stream = p.subscribe(&mut router, &sid, &pg);
+
+    // The Mac's Astation re-checks the host, its answer held.
+    *rig.astation.auth.lock().unwrap() = AuthReply::Withhold;
+    re_check(&router, ASTATION, 'c');
+    let proof = link_message(&mut router, is_auth);
+    assert!(proof["data"]["data"]["proof"].is_string(), "{proof}");
+    // Astation's own traffic waits (`atem status`: not authorized).
+    within("the link to wait for Astation", || {
+        let (out, _, _) = rig.sandbox.atem(&["status"]);
+        out.contains("not authorized (")
+    });
+    // The window: the phone's prompt is accepted under its lease, and its
+    // input written.
+    let rid = uuid();
+    p.send(
+        &mut router,
+        json!({"type": "session", "data": {"v": 1, "op": "submit", "id": uuid(),
+            "binding": p.lease(&sid, epoch), "kind": "prompt", "request_id": rid,
+            "payload": {"text": "sent during the re-check"}}}),
+    );
+    let r = rid.clone();
+    let accepted = p.wait(&mut router, move |v| {
+        v["op"] == "receipt" && v["request_id"] == r.as_str() && v["state"] != "queued"
+    });
+    assert_eq!(accepted["state"], "accepted", "{accepted}");
+    p.input(&mut router, &sid, &pg, &stream, epoch, b"IN-THE-WINDOW\r");
+    let written = p.wait(&mut router, |v| {
+        v["__type"] == "terminal" && v["op"] == "written"
+    });
+    assert_eq!(written["error"], Value::Null, "{written}");
+    agent_input(&fake, "IN-THE-WINDOW");
+
+    // Astation accepts the proof: the same channels go on.
+    *rig.astation.auth.lock().unwrap() = AuthReply::Authenticated;
+    router.send_raw(authenticated().to_string());
+    within("Astation back", || {
+        let (out, _, _) = rig.sandbox.atem(&["status"]);
+        out.contains("r9 only (")
+    });
+    let r = rid.clone();
+    p.wait(&mut router, move |v| {
+        v["op"] == "receipt" && v["request_id"] == r.as_str() && v["state"] == "executing"
+    });
+    std::fs::write(fake.join("complete"), "").unwrap();
+    let r = rid.clone();
+    let done = p.wait(&mut router, move |v| {
+        v["op"] == "receipt" && v["request_id"] == r.as_str() && v["state"] == "completed"
+    });
+    assert_eq!(done["detail"], "done", "{done}");
+    p.send(
+        &mut router,
+        json!({"type": "session", "data": {"v": 1, "op": "renew", "id": uuid(),
+            "binding": p.lease(&sid, epoch)}}),
+    );
+    let renewed = p.wait(&mut router, |v| v["op"] == "lease" || v["op"] == "error");
+    assert_eq!(renewed["op"], "lease", "{renewed}");
+    assert_eq!(renewed["binding"]["lease_epoch"], epoch, "{renewed}");
+    p.input(
+        &mut router,
+        &sid,
+        &pg,
+        &stream,
+        epoch,
+        b"AFTER-THE-RE-CHECK\r",
+    );
+    p.wait(&mut router, |v| {
+        v["__type"] == "terminal" && v["op"] == "written"
+    });
+    agent_input(&fake, "AFTER-THE-RE-CHECK");
+    m.list(&mut router, &sid);
+    p.list(&mut router, &sid);
+    let rt = rig.runtime_log();
+    assert!(!rt.contains("every channel ended"), "{rt}");
+    assert!(!rt.contains("the link dropped"), "{rt}");
+}
+
+/// A re-check that fails ends the phone's channel with the link (link
+/// loss, R9.7a item 6): Astation's denial, and a challenge from another
+/// Astation than the pinned one (never answered), close the socket. On
+/// the runtime's next link the old handle is unknown.
+#[test]
+fn a_denied_or_foreign_re_check_ends_the_phones_channel_with_the_link() {
+    for foreign in [false, true] {
+        let rig = Rig::new();
+        let mut router = Router::new(&rig.astation);
+        let link = router.link;
+        let mut p = Dev::connect(&mut router, "phone", "relay", &rig.log, &phone());
+        p.send(
+            &mut router,
+            json!({"type": "session", "data": {"v": 1, "op": "list", "id": uuid()}}),
+        );
+        p.wait(&mut router, |v| v["op"] == "sessions");
+        if foreign {
+            re_check(&router, "astation-impostor", 'c');
+        } else {
+            *rig.astation.auth.lock().unwrap() = AuthReply::Withhold;
+            re_check(&router, ASTATION, 'c');
+            link_message(&mut router, is_auth);
+            // The runtime's next link is authenticated as usual.
+            *rig.astation.auth.lock().unwrap() = AuthReply::Authenticated;
+            router.send_raw(
+                json!({"type": "statusUpdate", "data": {"status": "auth",
+                    "data": {"status": "denied", "message": "revoked"}}})
+                .to_string(),
+            );
+        }
+        let ended = rig.astation.sender();
+        within("the link to close", || ended.ended(link));
+        drop(router);
+        let mut router = Router::new(&rig.astation);
+        assert!(router.link > link, "foreign {foreign}");
+        let (_, stale) = p.a.list(client_ms()).unwrap();
+        router.frame("phone", &stale);
+        assert!(
+            matches!(router.next("phone"), Out::Close(Some(r)) if r == "unknown_channel"),
+            "foreign {foreign}"
+        );
+        let rt = rig.runtime_log();
+        assert!(
+            rt.contains("the link dropped; every channel on it closed"),
+            "foreign {foreign}: {rt}"
+        );
+    }
+}
+
+/// A re-check under another host identity ends the phone's channel, the
+/// link kept. `atem pair verify` on the live link moves the pairing to the
+/// next host trust generation before its `verifyCommit` (`OpCall::Rebind`,
+/// the link adopting it); the safety code is refused, so no new list is
+/// pinned and the host goes on under trust generation 1, the phone's
+/// channel with it. Then the Mac's Astation re-checks the host: the link,
+/// authenticated again, names trust generation 2, so the phone's channel
+/// gets `close{closed}` on the same socket.
+#[test]
+fn a_re_check_under_another_trust_generation_ends_the_phones_channel() {
+    let rig = Rig::new();
+    let mut router = Router::new(&rig.astation);
+    let link = router.link;
+    let mut p = Dev::connect(&mut router, "phone", "relay", &rig.log, &phone());
+    let list = |p: &mut Dev, router: &mut Router| {
+        p.send(
+            router,
+            json!({"type": "session", "data": {"v": 1, "op": "list", "id": uuid()}}),
+        );
+        p.wait(router, |v| v["op"] == "sessions");
+    };
+    list(&mut p, &mut router);
+    // The rerun, refused at the safety code.
+    write_unverified_trust(&rig.sandbox.config());
+    let mut cli = rig
+        .sandbox
+        .spawn(&["pair", "verify"], &rig.sandbox.home, &[]);
+    let commit = link_message(&mut router, |v| v["type"] == "verifyCommit");
+    assert_eq!(commit["data"]["host_trust_gen"], 2, "{commit}");
+    let mut ceremony = Ceremony::new(ACCOUNT);
+    router.send_raw(ceremony.verify_keys(&commit["data"]).to_string());
+    link_message(&mut router, |v| v["type"] == "verifyReveal");
+    cli.shows("Does the code on your Mac match?");
+    cli.send(b"n\r");
+    link_message(&mut router, |v| v["type"] == "verifyAbort");
+    assert!(!cli.exits(), "a refused code fails the command");
+    // Verified as before; the host still runs under trust generation 1.
+    write_verified_trust(&rig.sandbox.config(), ACCOUNT, HOST);
+    list(&mut p, &mut router);
+    // The Mac's Astation re-checks the host.
+    re_check(&router, ASTATION, 'c');
+    loop {
+        match router.next("phone") {
+            Out::Frame(_) => {}
+            Out::Close(reason) => {
+                assert_eq!(reason.as_deref(), Some("closed"));
+                break;
+            }
+        }
+    }
+    assert!(!rig.astation.sender().ended(link), "the link stays up");
+    within("the runtime to log why", || {
+        rig.runtime_log()
+            .contains("authenticated again under another host identity")
+    });
 }

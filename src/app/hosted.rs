@@ -54,14 +54,15 @@ pub struct Hosted {
     /// Refusals answered here (oversize, a full inbox): (link generation,
     /// runtime.log line), written by the broker under its rate limit.
     pub refused: Vec<(u64, String)>,
-    /// r9 channel envelopes from the link (§R9.7a), with the link
-    /// generation they arrived on, in order.
+    /// r9 channel envelopes from the link (§R9.7a), with the channel
+    /// layer's generation they arrived on (`App::r9_channel_gen`), in
+    /// order.
     pub channels: VecDeque<(u64, String)>,
     /// Their bytes.
     pub channel_bytes: usize,
-    /// Channels whose envelope was refused unread: (link generation,
-    /// handle, close reason): `busy` when it didn't fit the inbox,
-    /// `too_large` over the envelope bound.
+    /// Channels whose envelope was refused unread: (the channel layer's
+    /// generation, handle, close reason): `busy` when it didn't fit the
+    /// inbox, `too_large` over the envelope bound.
     pub channel_overflow: Vec<(u64, String, &'static str)>,
     /// Relay messages from the link (§R9.9: `push_ack`), with the link
     /// generation they arrived on, in order (at most `RELAY_LIMIT`).
@@ -103,12 +104,13 @@ impl App {
     }
 
     /// An r9 channel envelope for the broker's r9 host (§R9.7a), while the
-    /// link is authenticated.
+    /// link carries channels ([`App::r9_channels_up`]: Astation
+    /// re-authenticating it included).
     pub(super) fn channel_envelope(&mut self, text: String) {
-        if !self.r9_link_up() {
+        if !self.r9_channels_up() {
             return;
         }
-        let link = self.astation_link_gen;
+        let link = self.r9_channel_gen;
         let Some(hosted) = self.hosted.as_mut() else {
             return;
         };
@@ -217,10 +219,10 @@ impl App {
     /// An r9 channel envelope refused unread (over its bound): its channel
     /// is closed with `why` by the broker.
     pub(super) fn channel_refused(&mut self, handle: String, why: &'static str) {
-        if !self.r9_link_up() {
+        if !self.r9_channels_up() {
             return;
         }
-        let link = self.astation_link_gen;
+        let link = self.r9_channel_gen;
         if let Some(hosted) = self.hosted.as_mut()
             && hosted.channel_overflow.len() < INBOX_LIMIT
         {
@@ -263,6 +265,19 @@ impl App {
     /// for r9 only on a host route proof (§R9.7b); open either way.
     pub(crate) fn r9_link_up(&self) -> bool {
         (self.astation_connected || self.astation_routed) && !self.astation_client.is_ws_closed()
+    }
+
+    /// The link carries r9 channels (§R9.7a): as [`App::r9_link_up`], and
+    /// also while Astation authenticates an authenticated link again over
+    /// the open socket (`app/reauth.rs`). A channel's authority is
+    /// `atem-ch1`'s and the device list's (R9.6, R9.7), never Astation's
+    /// authentication of the link: an unchanged re-authentication keeps the
+    /// link's channels, served throughout (Atem's amendment of R9.7a item
+    /// 6 at Astation's request, #120 7669966860). A failed one closes the
+    /// socket, and the channels end with it.
+    pub(crate) fn r9_channels_up(&self) -> bool {
+        (self.astation_connected || self.astation_routed || self.astation_reauth.is_some())
+            && !self.astation_client.is_ws_closed()
     }
 
     /// §R9.7b, after a device list was pinned or a held one reconciled
