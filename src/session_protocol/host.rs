@@ -3353,6 +3353,9 @@ impl<J: Journal> SessionHost<J> {
             model: s.spec.model.clone(),
             models: s.spec.models.clone(),
             sign_in: s.spec.sign_in.then(|| wire::SIGN_IN_NEEDED.to_string()),
+            // Per viewer, from the runtime's chat history: filled in as each
+            // attachment's copy is sent (`session.last_message`).
+            last_message: None,
         }
     }
 

@@ -1,0 +1,831 @@
+{
+  "base": {
+    "activity": "ready",
+    "activity_since": 1765583000000,
+    "capabilities": [
+      "terminal-v1",
+      "chat-v1"
+    ],
+    "controller": null,
+    "created_at": 1765582000000,
+    "cwd_label": "work",
+    "process_gen": "11111111-1111-4111-8111-111111111111",
+    "provider": "claude",
+    "session_id": "ses-abcdefgh2345",
+    "state": "running"
+  },
+  "cases": [
+    {
+      "name": "plain",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {},
+      "valid": true
+    },
+    {
+      "name": "model_models_sign_in",
+      "read": {
+        "last_message": null,
+        "model": "opus[1m]",
+        "models": [
+          "sonnet",
+          "opus[1m]"
+        ],
+        "sign_in": "needed"
+      },
+      "set": {
+        "model": "opus[1m]",
+        "models": [
+          "sonnet",
+          "opus[1m]"
+        ],
+        "sign_in": "needed"
+      },
+      "valid": true
+    },
+    {
+      "name": "model_null",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "model": null
+      },
+      "valid": true
+    },
+    {
+      "name": "model_not_a_name",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "model": "a b"
+      },
+      "valid": true
+    },
+    {
+      "name": "models_repeated",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "models": [
+          "a",
+          "a"
+        ]
+      },
+      "valid": true
+    },
+    {
+      "name": "models_not_a_list",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "models": "opus"
+      },
+      "valid": true
+    },
+    {
+      "name": "sign_in_unknown",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "sign_in": "maybe"
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_user",
+      "read": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        },
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_assistant",
+      "read": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "assistant"
+        },
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "assistant"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_tool",
+      "read": {
+        "last_message": {
+          "at": 1765584100000,
+          "message_id": "msg_01ABC",
+          "preview": "Bash: cargo test --release",
+          "role": "assistant"
+        },
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584100000,
+          "message_id": "msg_01ABC",
+          "preview": "Bash: cargo test --release",
+          "role": "assistant"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_unknown_field_left_out",
+      "read": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        },
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "user",
+          "turn_id": "turn-1"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_at_zero",
+      "read": {
+        "last_message": {
+          "at": 0,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        },
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 0,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_at_max_safe",
+      "read": {
+        "last_message": {
+          "at": 9007199254740991,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        },
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 9007199254740991,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_preview_160_scalars",
+      "read": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "role": "user"
+        },
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_preview_emoji_sequences",
+      "read": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧",
+          "role": "user"
+        },
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_preview_masked_tag",
+      "read": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "[atem ****-****-****] Atem task 3f2a from service:svc-work",
+          "role": "user"
+        },
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "[atem ****-****-****] Atem task 3f2a from service:svc-work",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_null_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": null
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_a_string_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": "Run the relay tests again"
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_an_array_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": [
+          {
+            "at": 1765584000000,
+            "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+            "preview": "Run the relay tests again",
+            "role": "user"
+          }
+        ]
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_no_message_id_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "preview": "Run the relay tests again",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_no_role_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_no_at_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_no_preview_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_message_id_empty_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_message_id_with_a_space_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "u 1",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_message_id_with_a_slash_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "u/1",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_message_id_of_129_bytes_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_role_system_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "system"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_role_capitalized_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "User"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_at_negative_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": -1,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_at_a_string_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": "1765584000000",
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_preview_empty_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_preview_161_scalars_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_preview_newline_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run\nthe relay tests",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_preview_tab_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run\tthe relay tests",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_preview_line_separator_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_preview_no_break_space_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_preview_control_character_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run\u001b[0m the relay tests",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_preview_leading_space_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": " Run",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_preview_trailing_space_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run ",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_preview_two_spaces_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run  the relay tests",
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_preview_a_number_reads_as_absent",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": 4,
+          "role": "user"
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "last_message_at_a_fraction_reads_as_absent",
+      "raw": "{\"activity\":\"ready\",\"activity_since\":1765583000000,\"capabilities\":[\"terminal-v1\",\"chat-v1\"],\"controller\":null,\"created_at\":1765582000000,\"cwd_label\":\"work\",\"process_gen\":\"11111111-1111-4111-8111-111111111111\",\"provider\":\"claude\",\"session_id\":\"ses-abcdefgh2345\",\"state\":\"running\",\"last_message\":{\"message_id\":\"u-1\",\"role\":\"user\",\"at\":1.5,\"preview\":\"Run\"}}",
+      "read": {
+        "last_message": null,
+        "model": null,
+        "models": [],
+        "sign_in": null
+      },
+      "valid": true
+    },
+    {
+      "name": "a_broken_v1_field_refuses_the_descriptor",
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        },
+        "process_gen": "not-a-uuid"
+      },
+      "valid": false
+    },
+    {
+      "name": "a_missing_v1_field_refuses_the_descriptor",
+      "set": {
+        "last_message": {
+          "at": 1765584000000,
+          "message_id": "a1b2c3d4-0000-4000-8000-000000000001",
+          "preview": "Run the relay tests again",
+          "role": "user"
+        }
+      },
+      "unset": [
+        "created_at"
+      ],
+      "valid": false
+    },
+    {
+      "name": "a_duplicate_key_refuses_the_descriptor",
+      "raw": "{\"activity\":\"ready\",\"activity_since\":1765583000000,\"capabilities\":[\"terminal-v1\",\"chat-v1\"],\"controller\":null,\"created_at\":1765582000000,\"cwd_label\":\"work\",\"process_gen\":\"11111111-1111-4111-8111-111111111111\",\"provider\":\"claude\",\"session_id\":\"ses-abcdefgh2345\",\"state\":\"running\",\"created_at\":2}",
+      "valid": false
+    }
+  ],
+  "kind": "vectors",
+  "name": "session/descriptors-v1",
+  "note": "Session descriptors as a sessions or session_changed message carries them (session-v1 §4), and what a client core reads from each: valid false when a v1 field is broken (the descriptor is refused as a whole), else read: its optional fields as read. A reader takes any value of model, models, sign_in or last_message it doesn't know as absent (read null, models []) and never refuses the descriptor for it; a last_message reads only as a host may write it (its unknown fields left out): message_id an opaque id (1-128 bytes of [A-Za-z0-9._:-]), role user or assistant, at an integer 0 to 2^53-1, preview 1-160 Unicode scalar values on one line (words one space apart, no other white space, none at either end, no control character). A case's descriptor is the base with the fields in set set and those in unset removed; raw, when present, is the exact text instead (a fraction, a duplicate key).",
+  "requires": "session.last_message"
+}

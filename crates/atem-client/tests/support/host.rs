@@ -375,6 +375,7 @@ impl HostCore {
             model: None,
             models: vec![],
             sign_in: None,
+            last_message: None,
         }
     }
 

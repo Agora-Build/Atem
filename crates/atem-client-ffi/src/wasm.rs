@@ -974,6 +974,15 @@ pub fn host_work_result_id(task_id: String) -> String {
     crate::host_work::host_work_result_id(task_id)
 }
 
+/// One session descriptor (session-v1 §4) as the registry reads it:
+/// `null` when a v1 field is broken, else its `SessionInfo`, the optional
+/// fields (`model`, `models`, `signIn`, `lastMessage`) as read, a value the
+/// core doesn't know read as absent.
+#[wasm_bindgen(js_name = sessionDescriptorRead)]
+pub fn session_descriptor_read(descriptor_json: String) -> JsResult<JsValue> {
+    to_js(&crate::connection::session_descriptor_read(descriptor_json))
+}
+
 /// Whether the shared core's strict reader takes a whole host-work request
 /// (what `sendJson` seals): the owner's `work_query`, `reply_query`,
 /// `work_interrupt` and `work_resolve` may name a host sender's selector

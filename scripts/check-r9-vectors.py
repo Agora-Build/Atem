@@ -63,7 +63,11 @@ results, a launch's status with a failed launch's `detail`, and their
 correlation; and of agent sign-in modes and models (`host.agent_options`,
 designs/agent-auth.md §3, §4): `host_launch`'s optional `auth` and `model`,
 `host_agent_options`, `host_launch_report` and `host_launch_sign_in`, their
-`agent_options` and `launch_report` results, and their correlation.
+`agent_options` and `launch_report` results, and their correlation. And
+session/descriptors-v1 (session-v1 §4): each descriptor refused, or its
+optional fields as a client reads them (`model`, `models`, `sign_in`, and
+`last_message`, feature `session.last_message`), a value the reader doesn't
+know read as absent.
 
 Usage: python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures
 
@@ -7700,6 +7704,133 @@ def check_host_work_agent_options(file, data, report):
             case.equal(agent_options_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
 
 
+# ------------------------------------------------- session/descriptors-v1
+
+# SESSION_ID, OPAQUE_ID, WHITE_SPACE and safe_int are the ones above.
+SESSION_STATES = ("running", "exited", "interrupted", "recovery_required", "closed", "removed")
+ACTIVITIES = ("ready", "working", "waiting", "unknown")
+MAX_PREVIEW_CHARS = 160
+
+
+def _safe_literal(text):
+    """An integer literal a session message may carry: within ±(2^53 − 1)."""
+    n = int(text)
+    if abs(n) > MAX_SAFE_INTEGER:
+        raise NotStrict(f"unsafe integer: {text}")
+    return n
+
+
+def preview_ok(p):
+    """A last_message preview: 1–160 scalar values on one line, words one
+    space apart (no other white space, none at either end), no Cc."""
+    return (
+        isinstance(p, str)
+        and 1 <= len(p) <= MAX_PREVIEW_CHARS
+        and not p.startswith(" ")
+        and not p.endswith(" ")
+        and "  " not in p
+        and all(unicodedata.category(c) != "Cc" and (c == " " or c not in WHITE_SPACE) for c in p)
+    )
+
+
+def last_message_read(v):
+    """A descriptor's last_message as a client reads it: its four fields when
+    each holds what a host may write (unknown fields left out), else None."""
+    if not isinstance(v, dict):
+        return None
+    ok = (
+        isinstance(v.get("message_id"), str)
+        and re.fullmatch(OPAQUE_ID, v["message_id"]) is not None
+        and isinstance(v.get("role"), str)
+        and v["role"] in ("user", "assistant")
+        and safe_int(v.get("at"))
+        and preview_ok(v.get("preview"))
+    )
+    return {k: v[k] for k in ("message_id", "role", "at", "preview")} if ok else None
+
+
+def descriptor_read(text):
+    """A descriptor's text as a client reads it: None when it is refused (not
+    strict JSON, a v1 field missing or broken), else its optional fields as
+    read, a value the reader doesn't know read as absent."""
+    try:
+        d = json.loads(text, object_pairs_hook=_no_duplicates, parse_int=_safe_literal, parse_constant=_no_constant)
+    except (ValueError, NotStrict):
+        return None
+    required = ("session_id", "process_gen", "provider", "cwd_label", "state", "activity", "activity_since", "controller", "capabilities", "created_at")
+    if not isinstance(d, dict) or any(k not in d for k in required):
+        return None
+    controller = d["controller"]
+    ok = (
+        isinstance(d["session_id"], str)
+        and re.fullmatch(SESSION_ID, d["session_id"]) is not None
+        and isinstance(d["process_gen"], str)
+        and re.fullmatch(UUID_V4, d["process_gen"]) is not None
+        and isinstance(d["provider"], str)
+        and isinstance(d["cwd_label"], str)
+        and isinstance(d["state"], str)
+        and d["state"] in SESSION_STATES
+        and isinstance(d["activity"], str)
+        and d["activity"] in ACTIVITIES
+        and safe_int(d["activity_since"])
+        and safe_int(d["created_at"])
+        and (
+            controller is None
+            or (
+                isinstance(controller, dict)
+                and isinstance(controller.get("controller_session"), str)
+                and re.fullmatch(UUID_V4, controller["controller_session"]) is not None
+                and safe_int(controller.get("lease_epoch"))
+            )
+        )
+        and isinstance(d["capabilities"], list)
+        and all(isinstance(c, str) for c in d["capabilities"])
+    )
+    if not ok:
+        return None
+    models = d.get("models")
+    return {
+        "model": d["model"] if model_name_ok(d.get("model")) else None,
+        "models": models if distinct_strings(models, model_name_ok) and len(models) <= MAX_MODELS else [],
+        "sign_in": "needed" if d.get("sign_in") == "needed" else None,
+        "last_message": last_message_read(d.get("last_message")),
+    }
+
+
+def check_session_descriptors(file, data, report):
+    """session/descriptors-v1: every case read with the readers above
+    (refused, or its optional fields as read), and what the cases cover."""
+    with report.case(file, "file") as case:
+        case.equal((data.get("name"), data.get("kind"), data.get("requires")), (file, "vectors", "session.last_message"), "name, kind, requires")
+    with report.case(file, "descriptors") as case:
+        cases = data["cases"]
+
+        def text_of(c):
+            if "raw" in c:
+                return c["raw"]
+            d = dict(data["base"], **c["set"])
+            for k in c.get("unset", []):
+                d.pop(k)
+            return json.dumps(d, ensure_ascii=False)
+
+        reads = {c["name"]: descriptor_read(text_of(c)) for c in cases}
+        for c in cases:
+            got = reads[c["name"]]
+            case.equal(got is not None, c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
+            if c["valid"] and got is not None:
+                case.equal(got, c["read"], f"{c['name']}: as read")
+        kept = [c for c in cases if c["valid"] and c["read"]["last_message"] is not None]
+        for role in ("user", "assistant"):
+            case.check(any(c["read"]["last_message"]["role"] == role for c in kept), f"a {role} last_message read")
+        case.check(any(len(c["read"]["last_message"]["preview"]) == MAX_PREVIEW_CHARS for c in kept), "a preview of 160 scalars read")
+        absent = [c for c in cases if c["valid"] and "last_message" in c.get("set", {}) and c["read"]["last_message"] is None]
+        for field in ("message_id", "role", "at", "preview"):
+            case.check(any(isinstance(c["set"]["last_message"], dict) and field not in c["set"]["last_message"] for c in absent), f"no {field}: absent")
+        case.check(any(c["set"]["last_message"] is None for c in absent), "null: absent")
+        case.check(any("raw" in c and c["valid"] for c in cases), "a fraction at: absent")
+        case.check(any(not c["valid"] for c in cases), "a broken v1 field refused")
+
+
 # ---------------------------------------------------------------------- main
 
 # In order: a checker may use what an earlier one recorded in `context`.
@@ -7752,6 +7883,8 @@ def main(argv):
     check_host_work_routes(requests, requests_data, report)
     check_host_work_workspaces(requests, requests_data, report)
     check_host_work_agent_options(requests, requests_data, report)
+    descriptors = "session/descriptors-v1"
+    check_session_descriptors(descriptors, load_strict(fixtures / f"{descriptors}.json"), report)
     print(f"{report.cases} cases, {report.failures} failed")
     return 1 if report.failures else 0
 
