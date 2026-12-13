@@ -3491,10 +3491,11 @@ never trusts it. `reason`: 1–32 characters of `[a-z_]`. `frame` is the
 accepted; every bound below applies to the bytes as received.
 
 **Scope of a handle.** A handle is valid only within one generation of
-Atem's link (one authenticated WebSocket connection): Atem keys channels
-by (link generation, handle). The router never reuses a handle while
-that link lives; a stale handle, or a delayed callback of an earlier
-link, never binds to a channel of a new link. The handle is a routing
+Atem's link (one authenticated WebSocket connection; an unchanged
+re-authentication over it keeps the generation, lifecycle 6): Atem keys
+channels by (link generation, handle). The router never reuses a handle
+while that link lives; a stale handle, or a delayed callback of an
+earlier link, never binds to a channel of a new link. The handle is a routing
 id only, distinct from the cryptographic `channel_id = hex(th4[0..16])`
 (R9.7); neither stands in for the other, and authentication is entirely
 `atem-ch1` (R9.7) and the principal checks (R9.6).
@@ -3523,12 +3524,39 @@ id only, distinct from the cryptographic `channel_id = hex(th4[0..16])`
    closes that channel only.
 6. **Link loss closes every channel** on it and fences their
    attachments. When Atem ends every channel while its socket stays up
-   (its device list was pinned again or removed, or the link is
-   re-authenticated, a new generation), it first sends `close{closed}`
-   for each live handle. A reconnect is a new link generation: clients open new
-   channels, run full handshakes and catch up authoritatively (`sessions`
-   snapshot, history pages, `receipt_query`); no lease is restored and
-   no prompt is replayed.
+   (its device list was pinned again or removed, or a re-authentication
+   comes with a changed host identity, below), it first sends
+   `close{closed}` for each live handle. A reconnect is a new link
+   generation: clients open new channels, run full handshakes and catch
+   up authoritatively (`sessions` snapshot, history pages,
+   `receipt_query`); no lease is restored and no prompt is replayed.
+   **A re-authentication keeps the channels** (**Atem's amendment at
+   Astation's request, #120 7669966860**; first in the owner's order of
+   work, 2026-12-13). A channel's authority is its own (`atem-ch1`, R9.7,
+   and the device list's principal checks, R9.6), never Astation's
+   authentication of the link. When Astation authenticates an
+   authenticated link again over its open socket (`auth_required`, e.g.
+   a manager re-checking the host), or authenticates a routed link
+   (R9.7b), and that succeeds for the same pinned Astation (the same
+   `astation_id`), with the pairing (binding, host trust generation) and
+   the host's identity (account, device, trust generation, genesis,
+   `host_channel_key`) unchanged, every channel on the link stays: its
+   handle, `atem-ch1` state, attachment, lease, queued and in-flight
+   work, approvals and subscriptions. So does the link generation its
+   handles are scoped to, and clients see nothing (no `close`, no
+   fence). Meanwhile its envelopes are served as before, demultiplexed
+   first (item 7). The channels end only when the re-authentication
+   fails (denied, expired, no answer within 15 s, or a challenge from
+   another `astation_id`: the socket closes, link loss), when the pairing
+   changed meanwhile (an unpair or a new pairing, Atem's 5 s check
+   included: the socket closes), or when the identity the link names
+   then isn't the one the host runs under (a re-verify, a new trust
+   generation, account, genesis or `host_channel_key`, also one that
+   moved while Astation authenticated the link: each live handle's
+   `close{closed}`, then the fences, the socket kept). What else keys on
+   the link generation (Astation's operations, the Station calls of
+   host-work-v1 §11.4 and §11.5, the route proof and `host_features`)
+   takes the re-authentication as a new generation, as before.
 7. Dispatch order on Atem: an incoming message whose `type` is
    `channel` is demultiplexed before any other handling of the link's
    messages. Once a device list exists (R9.3), r8 admission is refused
@@ -3809,9 +3837,11 @@ answered with the connect path's semantics (the pairing's saved session,
 pinned to the pairing's Astation = the room; a granted session is saved;
 the connect path's session advice and its 300 s completion bound); the
 r9 carrier runs on meanwhile. Once accepted, the link is an authenticated
-Astation link (a new link generation: the channels opened while it was
-routed are closed, clients connect again). If Astation denies or expires
-the session, or doesn't finish in time, the link **stays routed** (an
+Astation link (a new link generation for Astation's traffic and the
+Station calls; the channels opened while it was routed stay, R9.7a
+lifecycle 6 as amended, unless the host identity it names isn't the one
+the host runs under, which ends them with `close{closed}`). If Astation
+denies or expires the session, or doesn't finish in time, the link **stays routed** (an
 Astation-only reason never drops the r9 carrier): the session advice
 ("expired or was refused …") goes to runtime.log, the notices and any
 waiting Astation operation, and nothing is retried until Astation sends
