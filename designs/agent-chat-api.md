@@ -99,10 +99,12 @@ Unknown fields are ignorable everywhere; new fields are always optional.
 A host listing `session.last_message` adds the session's newest message as
 your chat history shows it (omitted while there is none):
 `"last_message":{"message_id":"…","role":"assistant","at":1760500100000,"preview":"All 42 tests pass."}`.
-`preview` is one line of plain text, at most 160 Unicode scalar values (add
-your own ellipsis); a message of tool use only reads `<title>: <summary>`
-(`Bash: echo hi`). It is per viewer: approval cards only with `control`, a
-prompt's framing tags masked without it, credentials redacted. It changes
+`preview` is one line of plain text, at most 160 Unicode scalar values cut
+back to a whole character (add your own ellipsis); a message of tool use
+only reads `<title>: <summary>` (`Bash: echo hi`), and a remote prompt its
+sender's text (Atem's framing lines left out). It is per viewer: approval cards only with `control`
+and, for a scoped principal, the `approval` op; a prompt's framing tags
+masked without `control`; credentials redacted. It changes
 only when a message is final, so it never streams. Key unread state by
 `(session_id, process_gen, message_id)`: `message_id` is the id chat history
 gives the message, and ids start afresh with a new `process_gen`
