@@ -20,7 +20,7 @@ use support::{fixtures_dir, load};
 
 const FILE: &str = "session/descriptors-v1";
 
-const NOTE: &str = "Session descriptors as a sessions or session_changed message carries them (session-v1 §4), and what a client core reads from each: valid false when a v1 field is broken (the descriptor is refused as a whole), else read: its optional fields as read. A reader takes any value of model, models, sign_in or last_message it doesn't know as absent (read null, models []) and never refuses the descriptor for it; a last_message reads only as a host may write it (its unknown fields left out): message_id an opaque id (1-128 bytes of [A-Za-z0-9._:-]), role user or assistant, at an integer 0 to 2^53-1, preview 1-160 Unicode scalar values on one line (words one space apart, no other white space, none at either end, no control character). A case's descriptor is the base with the fields in set set and those in unset removed; raw, when present, is the exact text instead (a fraction, a duplicate key).";
+const NOTE: &str = "Session descriptors as a sessions or session_changed message carries them (session-v1 §4), and what a client core reads from each: valid false when the text isn't strict JSON (a duplicate key, a lone surrogate or an integer literal past 2^53-1, anywhere, last_message included: checked first, as for any session message) or a v1 field is broken (the descriptor is refused as a whole), else read: its optional fields as read. A reader takes any value of model, models, sign_in or last_message it doesn't know as absent (read null, models []) and never refuses the descriptor for it; a last_message reads only as a host may write it (its unknown fields left out): message_id an opaque id (1-128 bytes of [A-Za-z0-9._:-]), role user or assistant, at an integer 0 to 2^53-1, preview 1-160 Unicode scalar values on one line (words one space apart, no other white space, none at either end, no control character). A case's descriptor is the base with the fields in set set and those in unset removed; raw, when present, is the exact text instead (a fraction, a duplicate key, a lone surrogate, an unsafe integer).";
 
 /// The base descriptor: every v1 field, no optional one.
 fn base() -> Value {
@@ -273,6 +273,29 @@ fn descriptor_vectors() -> Value {
     cases.push(raw(
         "a_duplicate_key_refuses_the_descriptor",
         base_text_with(r#""created_at":2"#),
+        None,
+    ));
+    // Strict JSON comes first, as for any session message: inside a
+    // `last_message` too, it refuses the whole descriptor.
+    cases.push(raw(
+        "a_lone_surrogate_in_last_message_refuses_the_descriptor",
+        base_text_with(
+            r#""last_message":{"message_id":"u-1","role":"user","at":1,"preview":"Run \ud800 now"}"#,
+        ),
+        None,
+    ));
+    cases.push(raw(
+        "a_duplicate_key_in_last_message_refuses_the_descriptor",
+        base_text_with(
+            r#""last_message":{"message_id":"u-1","role":"user","at":1,"preview":"Run","preview":"Walk"}"#,
+        ),
+        None,
+    ));
+    cases.push(raw(
+        "an_at_of_2_pow_53_refuses_the_descriptor",
+        base_text_with(
+            r#""last_message":{"message_id":"u-1","role":"user","at":9007199254740992,"preview":"Run"}"#,
+        ),
         None,
     ));
     json!({

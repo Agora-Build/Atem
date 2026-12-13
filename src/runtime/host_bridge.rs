@@ -611,7 +611,7 @@ pub struct HostBridge {
     prompt_tags: super::prompt_tags::PromptTags,
     /// Each session's `last_message` per kind of viewer
     /// (`session.last_message`, `last_message_bridge`).
-    last_messages: HashMap<String, last_message_bridge::Views>,
+    last_messages: last_message_bridge::LastMessages,
     /// Sessions whose terminal frames are held from attachments without
     /// `control` while a framed prompt's turn runs (`view_pause_pass`), as
     /// kept in each session's pause file.
@@ -997,7 +997,7 @@ impl HostBridge {
             submitters: HashMap::new(),
             prompts: HashMap::new(),
             prompt_tags: Default::default(),
-            last_messages: HashMap::new(),
+            last_messages: Default::default(),
             view_pauses: Default::default(),
             pauses_loaded: HashSet::new(),
             pauses_dirty: HashSet::new(),
@@ -1471,6 +1471,7 @@ impl HostBridge {
     /// conversations and remote writes go.
     fn forget_r9(&mut self, attachment: &str) {
         self.streams.retain(|(att, _), _| att != attachment);
+        self.last_messages.forget_attachment(attachment);
         for chats in self.chats.values_mut() {
             chats.map.retain(|_, c| c.attachment != attachment);
         }
@@ -2826,7 +2827,7 @@ impl HostBridge {
                             })
                     });
                     // Each viewer's own newest message (`session.last_message`).
-                    self.fill_last_messages(&attachment, &mut message);
+                    self.fill_last_messages(&attachment, &mut message, cx);
                     self.send(&attachment, &message)
                 }
                 // A fenced attachment: an r9 channel's closes (also with no
@@ -3500,7 +3501,7 @@ impl HostBridge {
         for sid in gone {
             self.projects.forget(&sid);
             self.project_unread.remove(&sid);
-            self.last_messages.remove(&sid);
+            self.last_messages.forget_session(&sid);
             self.approvals.retain(|_, a| a.sid != sid);
             let registered = self.per.remove(&sid).is_some_and(|p| p.registered);
             if registered {

@@ -3406,7 +3406,7 @@ final class ConformanceTests: XCTestCase {
         let descriptors = o(try decodeVectors(Data(contentsOf: dir.appendingPathComponent("session").appendingPathComponent("descriptors-v1.json"))))
         check("session descriptors: each read as the vectors say") {
             let cases = a(descriptors["cases"]).map(o)
-            try eq(cases.count, 46)
+            try eq(cases.count, 49)
             for c in cases {
                 let name = s(c["name"])
                 let text: String

@@ -352,23 +352,34 @@ pub const MAX_PREVIEW_CHARS: usize = 160;
 /// session's newest message among those the viewer's chat history shows
 /// it (approval cards only to a viewer shown cards, a prompt's framing tags
 /// masked for one without `control`), for a chat list's preview and unread
-/// state. Built only through [`LastMessage::new`]; a reader keeps unknown
-/// fields out and reads one that `new` would refuse as absent.
+/// state. Built only through [`LastMessage::new`], which deserializing goes
+/// through too: its fields are private, a reader leaves unknown fields out,
+/// and one `new` would refuse doesn't deserialize (a descriptor reads it as
+/// absent).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "LastMessageFields")]
 pub struct LastMessage {
-    /// The id chat-v1 history gives the message (an opaque id, §1): stable
-    /// within one agent process, across history pages and reconnects; a new
-    /// `process_gen` starts afresh, so unread state is keyed by
-    /// `(session_id, process_gen, message_id)`.
-    pub message_id: String,
-    /// `user` for any prompt (typed at the terminal or sent), else
-    /// `assistant`.
-    pub role: MessageRole,
-    /// When the message became final, in ms since the epoch: its time in
-    /// chat history (`createdAt`).
-    pub at: u64,
-    /// Plain text on one line ([`is_preview`]).
-    pub preview: String,
+    message_id: String,
+    role: MessageRole,
+    at: u64,
+    preview: String,
+}
+
+/// A `last_message`'s fields as read, before [`LastMessage::new`] judges
+/// them.
+#[derive(Deserialize)]
+struct LastMessageFields {
+    message_id: String,
+    role: MessageRole,
+    at: u64,
+    preview: String,
+}
+
+impl TryFrom<LastMessageFields> for LastMessage {
+    type Error = String;
+    fn try_from(f: LastMessageFields) -> Result<Self, String> {
+        LastMessage::new(f.message_id, f.role, f.at, f.preview)
+    }
 }
 
 /// Who wrote a `last_message`.
@@ -409,6 +420,31 @@ impl LastMessage {
             preview: preview.into(),
         };
         message.validate().map(|()| message)
+    }
+
+    /// The id chat-v1 history gives the message (an opaque id, §1): stable
+    /// within one agent process, across history pages and reconnects; a
+    /// new `process_gen` starts afresh, so unread state is keyed by
+    /// `(session_id, process_gen, message_id)`.
+    pub fn message_id(&self) -> &str {
+        &self.message_id
+    }
+
+    /// `user` for any prompt (typed at the terminal or sent), else
+    /// `assistant`.
+    pub fn role(&self) -> MessageRole {
+        self.role
+    }
+
+    /// When the message became final, in ms since the epoch: its time in
+    /// chat history (`createdAt`).
+    pub fn at(&self) -> u64 {
+        self.at
+    }
+
+    /// Plain text on one line ([`is_preview`]).
+    pub fn preview(&self) -> &str {
+        &self.preview
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -1662,11 +1698,7 @@ fn known_sign_in<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::E
 /// A descriptor's optional `last_message`: one [`LastMessage::new`] would
 /// build (its unknown fields left out), else absent.
 fn known_last_message<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LastMessage>, D::Error> {
-    Ok(
-        serde_json::from_value::<LastMessage>(Value::deserialize(d)?)
-            .ok()
-            .filter(|m| m.validate().is_ok()),
-    )
+    Ok(serde_json::from_value::<LastMessage>(Value::deserialize(d)?).ok())
 }
 
 /// Required field that may be `null` (no `default`, so absence is an error).
@@ -1780,7 +1812,7 @@ mod tests {
         assert_eq!(read(later), Some(message.clone()), "an unknown field");
         let mut assistant = good.clone();
         assistant["role"] = json!("assistant");
-        assert_eq!(read(assistant).unwrap().role, MessageRole::Assistant);
+        assert_eq!(read(assistant).unwrap().role(), MessageRole::Assistant);
         let at_160: String = "é".repeat(MAX_PREVIEW_CHARS);
         let mut long = good.clone();
         long["preview"] = json!(at_160);
@@ -1885,6 +1917,21 @@ mod tests {
         let mut too_long = emoji;
         too_long.push('x');
         assert!(LastMessage::new("u-1", User, 1, too_long).is_err());
+        // Deserializing goes through `new` too: no malformed one is built
+        // from its fields.
+        let read = |v: Value| serde_json::from_value::<LastMessage>(v);
+        let good = json!({"message_id": "u-1", "role": "user", "at": 1, "preview": "x"});
+        assert_eq!(
+            read(good).unwrap(),
+            LastMessage::new("u-1", User, 1, "x").unwrap()
+        );
+        for bad in [
+            json!({"message_id": "u 1", "role": "user", "at": 1, "preview": "x"}),
+            json!({"message_id": "u-1", "role": "user", "at": 1, "preview": "a\nb"}),
+            json!({"message_id": "u-1", "role": "user", "at": MAX_SAFE_INTEGER + 1, "preview": "x"}),
+        ] {
+            assert!(read(bad.clone()).is_err(), "{bad}");
+        }
     }
 
     /// A descriptor reads as a whole only with every v1 field, whatever its

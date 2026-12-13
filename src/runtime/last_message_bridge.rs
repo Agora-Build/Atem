@@ -8,13 +8,22 @@
 //! scoped principal's `approval` op), with `control` but no cards, or
 //! without `control` (cards left out, prompt tags masked). Each session's
 //! three are computed again only when its retained history changed (its
-//! `history_version`), its chat opened or closed, or its process changed,
-//! so a pass where nothing did reads no message. Only messages that are
-//! final reach the history (a prompt accepted into the transcript, a whole
-//! part of an assistant message, a card's state), so updates follow those
-//! and never come per token.
+//! `history_version`), its chat opened or closed, its process changed or
+//! the prompt tags did (`PromptTags::generation`), so a pass where nothing
+//! did reads no message. Only messages that are final reach the history (a
+//! prompt accepted into the transcript, a whole part of an assistant
+//! message, a card's state), so updates follow those and never come per
+//! token.
+//!
+//! Each descriptor an attachment is sent carries its kind's value as it
+//! stands then (`fill_last_messages`, which brings the views up to date
+//! first), and what each attachment was sent is kept: the pass sends the
+//! descriptor again only to a subscribed attachment that may see the
+//! session (its r9 scope) and was sent something else. So a final message
+//! read with the activity change it came with goes out in that one update.
 use super::*;
-use crate::chat::preview;
+use crate::chat::preview::{self, Viewer};
+use crate::chat::session::ChatMessage;
 use crate::session_protocol::wire::{LastMessage, Op};
 
 /// What a viewer is shown of a session's chat.
@@ -35,6 +44,7 @@ pub(super) struct Views {
     process_gen: String,
     version: u64,
     open: bool,
+    tags: u64,
     cards: Option<LastMessage>,
     live: Option<LastMessage>,
     masked: Option<LastMessage>,
@@ -47,6 +57,38 @@ impl Views {
             View::Live => &self.live,
             View::Masked => &self.masked,
         }
+    }
+
+    /// The same values for every kind of viewer.
+    fn same_values(&self, other: &Views) -> bool {
+        (&self.cards, &self.live, &self.masked) == (&other.cards, &other.live, &other.masked)
+    }
+}
+
+/// The bridge's `session.last_message` state.
+#[derive(Default)]
+pub(super) struct LastMessages {
+    /// Each session's views.
+    views: HashMap<String, Views>,
+    /// What each attachment was last sent of each session: (attachment,
+    /// session) → its `last_message`.
+    sent: HashMap<(String, String), Option<LastMessage>>,
+    /// Sessions whose values changed since the pass last compared them
+    /// with what was sent.
+    dirty: HashSet<String>,
+}
+
+impl LastMessages {
+    /// A session that is gone.
+    pub(super) fn forget_session(&mut self, sid: &str) {
+        self.views.remove(sid);
+        self.dirty.remove(sid);
+        self.sent.retain(|(_, s), _| s != sid);
+    }
+
+    /// An attachment that is gone.
+    pub(super) fn forget_attachment(&mut self, attachment: &str) {
+        self.sent.retain(|(a, _), _| a != attachment);
     }
 }
 
@@ -63,99 +105,141 @@ impl HostBridge {
         }
     }
 
-    /// Each registered session's `last_message` per kind of viewer, computed
-    /// again where its inputs changed; each subscribed viewer whose own
-    /// changed gets the session's descriptor again.
-    pub(super) fn last_message_pass(&mut self, cx: &mut Cx) {
-        for (sid, attachments) in self.last_message_changes(cx) {
-            self.host
-                .registry_resend_where(&sid, |a| attachments.contains(a));
-            let effects = self.host.take_effects();
-            self.exec(effects, cx);
-        }
+    /// Whether `attachment` may see session `sid`: an r9 attachment by its
+    /// scope (as `R9Host::deliver` filters what it is sent), an internal one
+    /// always.
+    fn sees_session(&self, attachment: &str, sid: &str) -> bool {
+        !self.r9.owns(attachment)
+            || self.r9.sees_session(
+                attachment,
+                sid,
+                &self.projects,
+                &self.host.context().atem_device_id,
+            )
     }
 
-    /// The sessions whose `last_message` changed for some subscribed viewer,
-    /// each with those viewers; the views kept updated.
-    pub(super) fn last_message_changes(&mut self, cx: &mut Cx) -> Vec<(String, HashSet<String>)> {
+    /// The pass: each subscribed attachment that may see a session and was
+    /// sent another `last_message` than its kind's now gets the session's
+    /// descriptor again (`last_message_effects`).
+    pub(super) fn last_message_pass(&mut self, cx: &mut Cx) {
+        let effects = self.last_message_effects(cx);
+        self.exec(effects, cx);
+    }
+
+    /// The pass's effects: the views brought up to date, then for each
+    /// session whose values changed, its descriptor again to the subscribed
+    /// attachments that may see it and were sent something else. None when
+    /// nothing changed.
+    pub(super) fn last_message_effects(&mut self, cx: &mut Cx) -> Vec<Effect> {
         let sids: Vec<String> = self
             .per
             .iter()
             .filter(|(_, p)| p.registered)
             .map(|(sid, _)| sid.clone())
             .collect();
-        let mut changes = Vec::new();
-        for sid in sids {
-            let Some(views) = self.views_now(&sid, cx) else {
+        for sid in &sids {
+            self.refresh_views(sid, cx);
+        }
+        if self.last_messages.dirty.is_empty() {
+            return Vec::new();
+        }
+        let mut dirty: Vec<String> = self.last_messages.dirty.drain().collect();
+        dirty.sort();
+        let subscribers = self.host.registry_subscribers();
+        let mut effects = Vec::new();
+        for sid in dirty {
+            let Some(views) = self.last_messages.views.get(&sid) else {
                 continue;
             };
-            let old = self.last_messages.insert(sid.clone(), views.clone());
-            let changed: Vec<View> = [View::Cards, View::Live, View::Masked]
-                .into_iter()
-                .filter(|&v| old.as_ref().map_or(&None, |o| o.of(v)) != views.of(v))
+            let to: HashSet<&String> = subscribers
+                .iter()
+                .filter(|a| self.sees_session(a, &sid))
+                .filter(|a| {
+                    let sent = self
+                        .last_messages
+                        .sent
+                        .get(&((*a).clone(), sid.clone()))
+                        .unwrap_or(&None);
+                    sent != views.of(self.view_of(a))
+                })
                 .collect();
-            if changed.is_empty() {
+            if to.is_empty() {
                 continue;
             }
-            let attachments: HashSet<String> = self
-                .host
-                .registry_subscribers()
-                .into_iter()
-                .filter(|a| changed.contains(&self.view_of(a)))
-                .collect();
-            if !attachments.is_empty() {
-                changes.push((sid, attachments));
-            }
+            self.host
+                .registry_resend_where(&sid, |a| to.iter().any(|t| t.as_str() == a));
+            effects.extend(self.host.take_effects());
         }
-        changes
+        effects
     }
 
-    /// `sid`'s views as its history stands, or `None` when those kept are
-    /// still current. Nothing for a running session whose chat isn't open
-    /// (chat-v1 serves it no history); an exited agent's stays readable.
-    fn views_now(&mut self, sid: &str, cx: &mut Cx) -> Option<Views> {
-        let state = self.dir.parent().map(Path::to_path_buf);
-        if let Some(state) = &state {
-            self.prompt_tags.load(state, sid);
+    /// `sid`'s views brought up to date: computed again when its history,
+    /// chat, process or the prompt tags moved since; a change of any value
+    /// marks it for the pass. Every session's tags are read first (an agent
+    /// can echo another session's tag). Nothing for a running session whose
+    /// chat isn't open (chat-v1 serves it no history); an exited agent's
+    /// stays readable.
+    fn refresh_views(&mut self, sid: &str, cx: &mut Cx) {
+        if let Some(state) = self.dir.parent() {
+            for id in cx.sessions.keys() {
+                self.prompt_tags.load(state, id.as_str());
+            }
         }
-        let session: &BrokerSession = session_of(cx, sid)?;
+        let Some(session) = session_of(cx, sid).map(|s| &*s) else {
+            return;
+        };
         let open = session.chat_v1 || session.state != BrokerState::Running;
         let version = session.chat.history_version();
-        let kept = self.last_messages.get(sid);
-        if kept.is_some_and(|k| {
-            k.process_gen == session.process_gen && k.version == version && k.open == open
-        }) {
-            return None;
-        }
         let tags = &self.prompt_tags;
-        let history: Vec<&crate::chat::session::ChatMessage> = session.chat.retained().collect();
-        let shown = |cards: bool, masked: bool| {
-            if !open {
-                return None;
-            }
-            let mask = |text: &str| {
-                if masked {
-                    tags.redact_text(sid, text)
-                        .unwrap_or_else(|| text.to_string())
-                } else {
-                    text.to_string()
-                }
-            };
-            preview::last_message(history.iter().copied(), cards, &mask)
+        let kept = self.last_messages.views.get(sid);
+        if kept.is_some_and(|k| {
+            k.process_gen == session.process_gen
+                && k.version == version
+                && k.open == open
+                && k.tags == tags.generation()
+        }) {
+            return;
+        }
+        let history: Vec<&ChatMessage> = session.chat.retained().collect();
+        let atem_line = |line: &str| tags.own_line(sid, line);
+        let live = |text: &str| text.to_string();
+        let masked = |text: &str| {
+            tags.redact_text(sid, text)
+                .unwrap_or_else(|| text.to_string())
         };
-        Some(Views {
+        let shown = |cards: bool, mask: &dyn Fn(&str) -> String| {
+            let viewer = Viewer {
+                cards,
+                mask,
+                atem_line: &atem_line,
+            };
+            open.then(|| preview::last_message(history.iter().copied(), &viewer))
+                .flatten()
+        };
+        let views = Views {
             process_gen: session.process_gen.clone(),
             version,
             open,
-            cards: shown(true, false),
-            live: shown(false, false),
-            masked: shown(false, true),
-        })
+            tags: tags.generation(),
+            cards: shown(true, &live),
+            live: shown(false, &live),
+            masked: shown(false, &masked),
+        };
+        if kept.is_none_or(|k| !k.same_values(&views)) {
+            self.last_messages.dirty.insert(sid.to_string());
+        }
+        self.last_messages.views.insert(sid.to_string(), views);
     }
 
     /// The descriptors in `message` as `attachment` sees them: each one's
-    /// `last_message` its kind of viewer's, for the process it names.
-    pub(super) fn fill_last_messages(&self, attachment: &str, message: &mut Envelope) {
+    /// `last_message` its kind of viewer's as it stands now, for the process
+    /// it names; what it was sent is kept for the pass.
+    pub(super) fn fill_last_messages(
+        &mut self,
+        attachment: &str,
+        message: &mut Envelope,
+        cx: &mut Cx,
+    ) {
         let Envelope::Session(m) = message else {
             return;
         };
@@ -166,11 +250,19 @@ impl HostBridge {
         };
         let view = self.view_of(attachment);
         for d in descriptors {
+            if self.per.get(&d.session_id).is_some_and(|p| p.registered) {
+                self.refresh_views(&d.session_id, cx);
+            }
             d.last_message = self
                 .last_messages
+                .views
                 .get(&d.session_id)
                 .filter(|v| v.process_gen == d.process_gen)
                 .and_then(|v| v.of(view).clone());
+            self.last_messages.sent.insert(
+                (attachment.to_string(), d.session_id.clone()),
+                d.last_message.clone(),
+            );
         }
     }
 }

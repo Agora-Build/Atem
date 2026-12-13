@@ -120,13 +120,13 @@ fn session_info(d: &wire::Descriptor) -> SessionInfo {
         models: d.models.clone(),
         sign_in: d.sign_in.clone(),
         last_message: d.last_message.as_ref().map(|m| LastMessageInfo {
-            message_id: m.message_id.clone(),
+            message_id: m.message_id().into(),
             role: value["last_message"]["role"]
                 .as_str()
                 .unwrap_or_default()
                 .into(),
-            at: m.at,
-            preview: m.preview.clone(),
+            at: m.at(),
+            preview: m.preview().into(),
         }),
         json: canonical_lossy(&value),
     }

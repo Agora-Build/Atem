@@ -822,10 +822,25 @@
       "name": "a_duplicate_key_refuses_the_descriptor",
       "raw": "{\"activity\":\"ready\",\"activity_since\":1765583000000,\"capabilities\":[\"terminal-v1\",\"chat-v1\"],\"controller\":null,\"created_at\":1765582000000,\"cwd_label\":\"work\",\"process_gen\":\"11111111-1111-4111-8111-111111111111\",\"provider\":\"claude\",\"session_id\":\"ses-abcdefgh2345\",\"state\":\"running\",\"created_at\":2}",
       "valid": false
+    },
+    {
+      "name": "a_lone_surrogate_in_last_message_refuses_the_descriptor",
+      "raw": "{\"activity\":\"ready\",\"activity_since\":1765583000000,\"capabilities\":[\"terminal-v1\",\"chat-v1\"],\"controller\":null,\"created_at\":1765582000000,\"cwd_label\":\"work\",\"process_gen\":\"11111111-1111-4111-8111-111111111111\",\"provider\":\"claude\",\"session_id\":\"ses-abcdefgh2345\",\"state\":\"running\",\"last_message\":{\"message_id\":\"u-1\",\"role\":\"user\",\"at\":1,\"preview\":\"Run \\ud800 now\"}}",
+      "valid": false
+    },
+    {
+      "name": "a_duplicate_key_in_last_message_refuses_the_descriptor",
+      "raw": "{\"activity\":\"ready\",\"activity_since\":1765583000000,\"capabilities\":[\"terminal-v1\",\"chat-v1\"],\"controller\":null,\"created_at\":1765582000000,\"cwd_label\":\"work\",\"process_gen\":\"11111111-1111-4111-8111-111111111111\",\"provider\":\"claude\",\"session_id\":\"ses-abcdefgh2345\",\"state\":\"running\",\"last_message\":{\"message_id\":\"u-1\",\"role\":\"user\",\"at\":1,\"preview\":\"Run\",\"preview\":\"Walk\"}}",
+      "valid": false
+    },
+    {
+      "name": "an_at_of_2_pow_53_refuses_the_descriptor",
+      "raw": "{\"activity\":\"ready\",\"activity_since\":1765583000000,\"capabilities\":[\"terminal-v1\",\"chat-v1\"],\"controller\":null,\"created_at\":1765582000000,\"cwd_label\":\"work\",\"process_gen\":\"11111111-1111-4111-8111-111111111111\",\"provider\":\"claude\",\"session_id\":\"ses-abcdefgh2345\",\"state\":\"running\",\"last_message\":{\"message_id\":\"u-1\",\"role\":\"user\",\"at\":9007199254740992,\"preview\":\"Run\"}}",
+      "valid": false
     }
   ],
   "kind": "vectors",
   "name": "session/descriptors-v1",
-  "note": "Session descriptors as a sessions or session_changed message carries them (session-v1 §4), and what a client core reads from each: valid false when a v1 field is broken (the descriptor is refused as a whole), else read: its optional fields as read. A reader takes any value of model, models, sign_in or last_message it doesn't know as absent (read null, models []) and never refuses the descriptor for it; a last_message reads only as a host may write it (its unknown fields left out): message_id an opaque id (1-128 bytes of [A-Za-z0-9._:-]), role user or assistant, at an integer 0 to 2^53-1, preview 1-160 Unicode scalar values on one line (words one space apart, no other white space, none at either end, no control character). A case's descriptor is the base with the fields in set set and those in unset removed; raw, when present, is the exact text instead (a fraction, a duplicate key).",
+  "note": "Session descriptors as a sessions or session_changed message carries them (session-v1 §4), and what a client core reads from each: valid false when the text isn't strict JSON (a duplicate key, a lone surrogate or an integer literal past 2^53-1, anywhere, last_message included: checked first, as for any session message) or a v1 field is broken (the descriptor is refused as a whole), else read: its optional fields as read. A reader takes any value of model, models, sign_in or last_message it doesn't know as absent (read null, models []) and never refuses the descriptor for it; a last_message reads only as a host may write it (its unknown fields left out): message_id an opaque id (1-128 bytes of [A-Za-z0-9._:-]), role user or assistant, at an integer 0 to 2^53-1, preview 1-160 Unicode scalar values on one line (words one space apart, no other white space, none at either end, no control character). A case's descriptor is the base with the fields in set set and those in unset removed; raw, when present, is the exact text instead (a fraction, a duplicate key, a lone surrogate, an unsafe integer).",
   "requires": "session.last_message"
 }

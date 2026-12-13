@@ -1011,24 +1011,62 @@ fn last_message_until(
         .clone()
 }
 
+/// A transcript entry the fake agent appends as Claude Code writes it (no
+/// hook runs, so the session's activity stays as it is): an assistant
+/// message `id` of `text`, in turn `turn`.
+fn transcribe(rig: &Rig, n: u32, id: &str, turn: &str, text: &str) {
+    let entry = json!({"type": "assistant", "uuid": format!("x-{id}"), "promptId": turn,
+        "message": {"id": id, "role": "assistant",
+            "content": [{"type": "text", "text": text}]}});
+    let tmp = rig.fake.join(format!("transcript-{n}.tmp"));
+    private(&tmp, &entry.to_string());
+    std::fs::rename(tmp, rig.fake.join(format!("transcript-{n}.jsonl"))).unwrap();
+}
+
+/// `dev`'s registry snapshot: its `seq` and whether it lists `sid`.
+fn snapshot(dev: &mut Dev, r: &mut Router, sid: &str) -> (u64, bool) {
+    let id = uuid();
+    dev.send_raw(
+        r,
+        json!({"type":"session","data":{"v":1,"op":"list","id":id}}),
+    );
+    let sessions = dev.wait(r, |v| v["op"] == "sessions" && v["re"] == id.as_str());
+    let listed = sessions["sessions"]
+        .as_array()
+        .is_some_and(|all| all.iter().any(|d| d["session_id"] == sid));
+    (sessions["seq"].as_u64().unwrap(), listed)
+}
+
 /// `session.last_message`: each descriptor carries the session's newest
 /// message as the viewer's chat history shows it, updated when a message is
-/// final. A framed prompt and its reply move it for a control holder and a
-/// view-only service, which reads the prompt's tag as the placeholder; an
-/// approval card, once final, is the control holder's only (history shows
-/// the viewer no card).
+/// final, to the viewers whose own changed. A framed prompt previews its
+/// sender's text (Atem's lines left out) for every viewer; an agent's echo
+/// of the tag reads as the placeholder for a view-only service and as it
+/// is for a control holder and a service with `control` but no `approval`
+/// op (the live view); an approval card, once final, is the control
+/// holder's only; the reply reaches all. A service whose scope leaves the
+/// session out is sent nothing and burns no `seq` of its registry.
 #[test]
 fn each_viewer_gets_its_own_last_message() {
-    let rig = Rig::new("claude");
+    let rig = Rig::configured("claude", |log| {
+        log.enroll_service(
+            "svc-narrow",
+            &ServiceScope::new([HOST])
+                .ops(["view"])
+                .sessions(Some(["ses-zzzzzzzzzzzz"])),
+            r9log::host_now().wall_ms + 3_600_000,
+        );
+    });
     let mut r = Router::new(&rig.astation);
-    let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
+    let mut live = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
-    sender.launch(&mut r, &rid, &rig.sandbox.home);
-    let launch = sender.launched(&mut r, &rid);
+    live.launch(&mut r, &rid, &rig.sandbox.home);
+    let launch = live.launched(&mut r, &rid);
     let sid = launch["session_id"].as_str().unwrap().to_string();
     let mut control = Dev::new(&mut r, &rig.log, MAC, false);
     let mut viewer = Dev::new(&mut r, &rig.log, "svc-view", true);
-    for dev in [&mut control, &mut viewer] {
+    let mut narrow = Dev::new(&mut r, &rig.log, "svc-narrow", true);
+    for dev in [&mut control, &mut viewer, &mut live] {
         assert!(
             dev.a
                 .welcome()
@@ -1038,35 +1076,70 @@ fn each_viewer_gets_its_own_last_message() {
         );
         dev.list(&mut r, &sid);
     }
+    // The agent settled (ready), so nothing but messages moves now.
+    within("the session ready", || {
+        let id = uuid();
+        control.send_raw(
+            &mut r,
+            json!({"type":"session","data":{"v":1,"op":"list","id":id}}),
+        );
+        let s = control.wait(&mut r, |v| v["op"] == "sessions" && v["re"] == id.as_str());
+        s["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["session_id"] == sid.as_str() && d["activity"] == "ready")
+    });
 
-    // A framed prompt: the control holder reads its tag, the viewer the
-    // placeholder; the same message, role and time.
+    // An idle agent's message: every viewer in scope gets it; the narrow
+    // service's registry sequence doesn't move.
+    let (before, listed) = snapshot(&mut narrow, &mut r, &sid);
+    assert!(!listed, "out of its scope");
+    transcribe(&rig, 1, "msg-idle", "turn-0", "Ready **when** you are.");
+    let is_idle = |m: &Value| m["preview"] == "Ready when you are.";
+    for dev in [&mut control, &mut viewer, &mut live] {
+        last_message_until(dev, &mut r, &sid, is_idle);
+    }
+    assert_eq!(snapshot(&mut narrow, &mut r, &sid), (before + 1, false));
+
+    // A framed prompt: its sender's text, for every viewer; the same
+    // message, role and time.
     let prompt = long_task(&launch, "Run the relay tests again");
-    enqueue(&mut sender, &mut r, &prompt);
+    enqueue(&mut live, &mut r, &prompt);
     let is_prompt = |m: &Value| {
         m["role"] == "user"
             && m["preview"]
                 .as_str()
-                .is_some_and(|p| p.contains("Atem task"))
+                .is_some_and(|p| p.starts_with("Run the relay tests again"))
     };
     let c = last_message_until(&mut control, &mut r, &sid, is_prompt);
     let v = last_message_until(&mut viewer, &mut r, &sid, is_prompt);
-    let tag = tag_in(&last_paste(&rig)).unwrap();
-    let preview = c["preview"].as_str().unwrap();
-    assert!(
-        preview.starts_with(&format!("[atem {tag}] Atem task ")),
-        "{c}"
-    );
-    assert!(
-        !preview.contains('\n') && preview.chars().count() <= 160,
-        "{c}"
-    );
-    assert_eq!(v["preview"], preview.replace(&tag, "****-****-****"), "{v}");
-    assert_eq!((&v["message_id"], &v["at"]), (&c["message_id"], &c["at"]));
+    let l = last_message_until(&mut live, &mut r, &sid, is_prompt);
+    assert!(!c["preview"].as_str().unwrap().contains("[atem"), "{c}");
+    assert_eq!((&c, &c), (&v, &l));
     assert!(c["at"].as_u64().unwrap() > 1_700_000_000_000);
+    let tag = tag_in(&last_paste(&rig)).unwrap();
+
+    // The agent echoes the tag: as it is for control, the placeholder for
+    // the view-only service.
+    transcribe(
+        &rig,
+        2,
+        "msg-echo",
+        "turn-1",
+        &format!("Read [atem {tag}]."),
+    );
+    let is_echo = |m: &Value| m["message_id"] == "msg-echo";
+    let echoed = format!("Read [atem {tag}].");
+    for dev in [&mut control, &mut live] {
+        let m = last_message_until(dev, &mut r, &sid, is_echo);
+        assert_eq!(m["preview"], echoed.as_str());
+    }
+    let m = last_message_until(&mut viewer, &mut r, &sid, is_echo);
+    assert_eq!(m["preview"], "Read [atem ****-****-****].");
 
     // An approval card, once final (its hook ended unanswered): the control
-    // holder's newest message; a pending one isn't final.
+    // holder's newest message only; a pending one isn't final.
     let ask =
         json!({"tool_name": "Bash", "tool_input": {"command": "rm -rf build"}, "quiet": true});
     std::fs::write(rig.fake.join("ask-1.json"), ask.to_string()).unwrap();
@@ -1082,18 +1155,23 @@ fn each_viewer_gets_its_own_last_message() {
         (&json!("assistant"), &json!("Bash: rm -rf build"))
     );
 
-    // The reply: both.
+    // The reply: all.
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     let is_reply = |m: &Value| m["role"] == "assistant" && m["preview"] == "done";
     let c = last_message_until(&mut control, &mut r, &sid, is_reply);
-    let v = last_message_until(&mut viewer, &mut r, &sid, is_reply);
-    assert_eq!(c, v);
-    // Nothing the viewer was sent named the card or the live tag.
+    for dev in [&mut viewer, &mut live] {
+        assert_eq!(last_message_until(dev, &mut r, &sid, is_reply), c);
+    }
+    // Neither service was sent the card; the view-only one, no live tag.
     let sent = serde_json::to_string(&viewer.backlog).unwrap();
     assert!(
         !sent.contains("approval-") && !sent.contains(&tag),
         "{sent}"
     );
+    let sent = serde_json::to_string(&live.backlog).unwrap();
+    assert!(!sent.contains("\"approval-"), "{sent}");
+    let sent = serde_json::to_string(&narrow.backlog).unwrap();
+    assert!(!sent.contains(&sid), "{sent}");
 }
 
 /// A pause lasts as long as its turn, across a broker restart, and never

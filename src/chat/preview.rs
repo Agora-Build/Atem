@@ -1,41 +1,73 @@
 //! Session v1 feature `session.last_message`: a session's newest message as
 //! one viewer's chat history shows it, as a one-line preview for a chat
-//! list. Pure: the runtime hands it the retained history, whether the
-//! viewer is shown approval cards, and how the prompt tags are masked for
-//! it (`runtime/prompt_tags.rs`); the credential redactor applies here.
+//! list. Pure: the runtime hands it the retained history and the viewer
+//! (`Viewer`: whether it is shown approval cards, how the prompt tags are
+//! masked for it, `runtime/prompt_tags.rs`, and which of a prompt's lines
+//! are Atem's own); the credential redactor applies here.
 //!
 //! The newest message is chosen among those the viewer may see: an approval
 //! card only for a viewer shown cards (as history pages leave them out for
 //! the others), and only in its final state (a pending card isn't final).
 //! A message's preview is its text, with Markdown's markers removed (link
-//! and code text kept); a message without text but with tool use gives its
-//! last tool's `<title>: <summary>` (a card, its tool's); one with neither
-//! (empty, or Atem's truncation marker alone) is passed over for an older
-//! one, as is one whose id isn't an opaque id (session-v1 §1: chat history
-//! can't name it). Every preview's white space collapses to single spaces,
-//! trimmed, and it is cut at 160 Unicode scalar values (on a scalar
-//! boundary, with no ellipsis).
+//! and code text kept); a user message's own lines of Atem's (the framing
+//! lines, which hold the session's tags) are left out first, so a remote
+//! prompt previews its sender's text. A message without text but with tool
+//! use gives its last tool's `<title>: <summary>` (a card, its tool's); one
+//! with neither (empty, or Atem's truncation marker alone) is passed over
+//! for an older one, as is one whose id isn't an opaque id (session-v1 §1:
+//! chat history can't name it). Every preview's white space collapses to
+//! single spaces, trimmed, bidirectional controls go, and it is cut to at
+//! most 160 Unicode scalar values, back to the last whole character (an
+//! extended grapheme cluster), with no ellipsis.
+//!
+//! Bounded on the runtime's pass: the whole text is only redacted, masked
+//! and searched for Atem's lines (each one linear scan); Markdown is read
+//! from its first [`MAX_SCAN_CHARS`] scalar values only, in time linear in
+//! them (bracket and code-span matches found in one pass each, link labels
+//! nested at most [`MAX_LINK_DEPTH`] deep, emphasis paired with one stack
+//! per delimiter).
 use super::adapter::{ApprovalCardState, Part};
 use super::session::{ChatMessage, Role, TRUNCATED_ID, redact};
 use atem_client::canonical::MAX_SAFE_INTEGER;
 use atem_client::session::wire::{self, LastMessage, MAX_PREVIEW_CHARS, MessageRole};
+use std::collections::{HashMap, VecDeque};
+use unicode_segmentation::UnicodeSegmentation;
 
-/// The newest message of `history` (oldest first) a viewer may see, as its
-/// `last_message`: `cards` whether it is shown approval cards, `mask` its
-/// prompt tags' masking (the identity for a viewer with `control`).
-pub fn last_message<'a>(
-    history: impl DoubleEndedIterator<Item = &'a ChatMessage>,
-    cards: bool,
-    mask: &dyn Fn(&str) -> String,
-) -> Option<LastMessage> {
-    history.rev().find_map(|m| of(m, cards, mask))
+/// How much of a text (Unicode scalar values) Markdown is read from: far
+/// more than a 160-scalar preview needs once markers go.
+pub const MAX_SCAN_CHARS: usize = 4096;
+/// How deep link labels nest before a bracket stays text.
+pub const MAX_LINK_DEPTH: usize = 8;
+/// What stands for a masked tag while Markdown is read (its `*`s would
+/// read as emphasis): a private-use scalar, restored after.
+const MASKED: char = '\u{E000}';
+
+/// What a viewer is shown of a session's chat.
+pub struct Viewer<'a> {
+    /// Shown approval cards (`control`, and a scoped principal's
+    /// `approval` op).
+    pub cards: bool,
+    /// Its prompt tags' masking (the identity for a viewer with `control`).
+    pub mask: &'a dyn Fn(&str) -> String,
+    /// Whether a line of a user message is Atem's own: it holds one of the
+    /// session's tags.
+    pub atem_line: &'a dyn Fn(&str) -> bool,
 }
 
-fn of(m: &ChatMessage, cards: bool, mask: &dyn Fn(&str) -> String) -> Option<LastMessage> {
+/// The newest message of `history` (oldest first) `viewer` may see, as its
+/// `last_message`.
+pub fn last_message<'a>(
+    history: impl DoubleEndedIterator<Item = &'a ChatMessage>,
+    viewer: &Viewer,
+) -> Option<LastMessage> {
+    history.rev().find_map(|m| of(m, viewer))
+}
+
+fn of(m: &ChatMessage, viewer: &Viewer) -> Option<LastMessage> {
     if !wire::is_opaque_id(&m.message_id) {
         return None;
     }
-    let preview = preview_of(m, cards, mask)?;
+    let preview = preview_of(m, viewer)?;
     let role = match m.role {
         Role::User => MessageRole::User,
         Role::Assistant => MessageRole::Assistant,
@@ -47,7 +79,7 @@ fn of(m: &ChatMessage, cards: bool, mask: &dyn Fn(&str) -> String) -> Option<Las
 }
 
 /// `m`'s preview for this viewer, if it shows it one.
-fn preview_of(m: &ChatMessage, cards: bool, mask: &dyn Fn(&str) -> String) -> Option<String> {
+fn preview_of(m: &ChatMessage, viewer: &Viewer) -> Option<String> {
     let mut texts = Vec::new();
     let mut tool = None;
     for part in &m.parts {
@@ -56,17 +88,25 @@ fn preview_of(m: &ChatMessage, cards: bool, mask: &dyn Fn(&str) -> String) -> Op
             Part::Text { .. } => {}
             Part::Tool { name, summary, .. } => tool = Some((name.as_str(), summary.as_str())),
             Part::Approval(card) => {
-                if !cards || card.state == ApprovalCardState::Pending {
+                if !viewer.cards || card.state == ApprovalCardState::Pending {
                     return None;
                 }
                 tool = Some((card.tool.as_str(), card.summary.as_str()));
             }
         }
     }
-    if !texts.is_empty()
-        && let Some(preview) = finish(&texts.join("\n"), true, mask)
-    {
-        return Some(preview);
+    if !texts.is_empty() {
+        let mut text = texts.join("\n");
+        if m.role == Role::User {
+            text = text
+                .lines()
+                .filter(|l| !(viewer.atem_line)(l))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        if let Some(preview) = finish(&text, true, viewer) {
+            return Some(preview);
+        }
     }
     let (name, summary) = tool?;
     let line = if summary.trim().is_empty() {
@@ -74,27 +114,51 @@ fn preview_of(m: &ChatMessage, cards: bool, mask: &dyn Fn(&str) -> String) -> Op
     } else {
         format!("{name}: {summary}")
     };
-    finish(&line, false, mask)
+    finish(&line, false, viewer)
 }
 
-/// `raw` as a preview: credentials redacted, Markdown's markers removed
-/// (`markdown`), one line, tags masked and credentials redacted again (a
-/// removed marker can join a secret or a tag; removing markers never drops
-/// a tag's own characters, and the placeholder's `*`s would read as
-/// markers), cut; `None` when nothing is left.
-fn finish(raw: &str, markdown: bool, mask: &dyn Fn(&str) -> String) -> Option<String> {
-    let text = redact(raw);
-    let text = if markdown { plain_text(&text) } else { text };
-    let line = one_line(&redact(&mask(&one_line(&text))));
-    cut(&line)
+/// `raw` as a preview: credentials redacted and tags masked over the whole
+/// text; then from its first [`MAX_SCAN_CHARS`] scalar values Markdown's
+/// markers removed (`markdown`), one line, tags masked and credentials
+/// redacted again (a removed marker can join a tag or a secret; removing
+/// markers never drops a tag's own characters), cut; `None` when nothing
+/// is left.
+fn finish(raw: &str, markdown: bool, viewer: &Viewer) -> Option<String> {
+    let text = (viewer.mask)(&redact(raw)).replace(
+        crate::runtime::prompt_tags::PLACEHOLDER,
+        &MASKED.to_string(),
+    );
+    let text = prefix(&text, MAX_SCAN_CHARS);
+    let text = if markdown {
+        plain_text(text)
+    } else {
+        text.to_string()
+    };
+    let text = one_line(&text).replace(MASKED, crate::runtime::prompt_tags::PLACEHOLDER);
+    cut(&one_line(&redact(&(viewer.mask)(&text))))
+}
+
+/// `text`'s first `n` Unicode scalar values.
+fn prefix(text: &str, n: usize) -> &str {
+    &text[..text.char_indices().nth(n).map_or(text.len(), |(i, _)| i)]
+}
+
+/// A bidirectional control (U+061C, U+200E, U+200F, U+202A–U+202E,
+/// U+2066–U+2069): never in a preview, which could otherwise reorder what a
+/// chat list shows around it.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// `text` on one line: every run of white space or control characters one
-/// space, none at either end.
+/// space, none at either end; bidirectional controls left out.
 pub fn one_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut gap = false;
     for c in text.chars() {
+        if is_bidi_control(c) {
+            continue;
+        }
         if c.is_whitespace() || c.is_control() {
             gap = !out.is_empty();
         } else {
@@ -108,13 +172,19 @@ pub fn one_line(text: &str) -> String {
     out
 }
 
-/// `line`'s first [`MAX_PREVIEW_CHARS`] Unicode scalar values, no space at
-/// the end; `None` when empty.
+/// `line`'s whole characters (extended grapheme clusters) that fit in
+/// [`MAX_PREVIEW_CHARS`] Unicode scalar values, no space at the end; `None`
+/// when that leaves nothing.
 fn cut(line: &str) -> Option<String> {
-    let end = line
-        .char_indices()
-        .nth(MAX_PREVIEW_CHARS)
-        .map_or(line.len(), |(i, _)| i);
+    let mut scalars = 0;
+    let mut end = 0;
+    for (at, grapheme) in line.grapheme_indices(true) {
+        scalars += grapheme.chars().count();
+        if scalars > MAX_PREVIEW_CHARS {
+            break;
+        }
+        end = at + grapheme.len();
+    }
     let kept = line[..end].trim_end_matches(' ');
     (!kept.is_empty()).then(|| kept.to_string())
 }
@@ -127,7 +197,7 @@ fn cut(line: &str) -> Option<String> {
 /// span's backticks, a link's or image's brackets and destination, an
 /// autolink's angle brackets, backslash escapes), the text they mark kept:
 /// a link's text, an image's alt text, code. An ordered list's number stays,
-/// as it is rendered.
+/// as it is rendered. Linear in `markdown`'s length (see the module's doc).
 pub fn plain_text(markdown: &str) -> String {
     let mut out = String::with_capacity(markdown.len());
     let mut fence: Option<(char, usize)> = None;
@@ -147,7 +217,8 @@ pub fn plain_text(markdown: &str) -> String {
             continue;
         }
         if let Some(body) = block_body(line) {
-            out.push_str(&inline(&body.chars().collect::<Vec<_>>()));
+            let line = Line::new(body.chars().collect());
+            out.push_str(&line.inline(0, line.chars.len(), 0));
             out.push('\n');
         }
     }
@@ -258,185 +329,259 @@ fn bullet(s: &str) -> Option<&str> {
     (rest.is_empty() || rest.starts_with([' ', '\t'])).then(|| rest.trim_start())
 }
 
-/// One inline piece: text, or a run of emphasis delimiters.
-enum Piece {
-    Text(String),
-    Run {
-        ch: char,
-        len: usize,
-        open: bool,
-        close: bool,
-        paired: bool,
-    },
+/// A run of emphasis delimiters in a line's output: where it starts (a
+/// byte offset; the delimiters are ASCII), its character and length, and
+/// whether it may open, may close, and was paired.
+struct Run {
+    at: usize,
+    ch: char,
+    len: usize,
+    open: bool,
+    close: bool,
+    paired: bool,
 }
 
-/// A line's inline markers removed (see [`plain_text`]).
-fn inline(chars: &[char]) -> String {
-    let mut pieces = pieces(chars);
-    pair(&mut pieces);
-    let mut out = String::new();
-    for piece in pieces {
-        match piece {
-            Piece::Text(text) => out.push_str(&text),
-            Piece::Run { paired: true, .. } => {}
-            Piece::Run { ch, len, .. } => out.extend(std::iter::repeat_n(ch, len)),
-        }
-    }
-    out
+/// One line's characters and what one pass over them each finds (each only
+/// when the line holds the characters it is about): each `[`'s matching
+/// `]` and each `(`'s matching `)` (nested pairs and escapes skipped), each
+/// code span's closing backtick run, and the first `]` at or after each
+/// position.
+struct Line {
+    chars: Vec<char>,
+    close: Vec<Option<usize>>,
+    code_end: Vec<Option<usize>>,
+    next_bracket: Vec<usize>,
 }
 
-fn pieces(chars: &[char]) -> Vec<Piece> {
-    let mut pieces = Vec::new();
-    let mut text = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            '\\' => match chars.get(i + 1) {
-                Some(&n) if n.is_ascii_punctuation() => {
-                    text.push(n);
-                    i += 2;
-                }
-                // A hard line break's backslash.
-                None => i += 1,
-                Some(_) => {
-                    text.push('\\');
-                    i += 1;
-                }
-            },
-            '`' => {
-                let n = run(chars, i, '`');
-                match closing_run(chars, i + n, n) {
-                    Some(end) => {
-                        text.extend(&chars[i + n..end]);
-                        i = end + n;
+impl Line {
+    fn new(chars: Vec<char>) -> Self {
+        let n = chars.len();
+        let has = |c: char| chars.contains(&c);
+        let mut close = Vec::new();
+        if has('[') || has('(') {
+            close = vec![None; n];
+            let (mut brackets, mut parens) = (Vec::new(), Vec::new());
+            let mut i = 0;
+            while i < n {
+                match chars[i] {
+                    '\\' => i += 1,
+                    '[' => brackets.push(i),
+                    '(' => parens.push(i),
+                    ']' => {
+                        if let Some(open) = brackets.pop() {
+                            close[open] = Some(i);
+                        }
                     }
-                    None => {
-                        text.extend(&chars[i..i + n]);
-                        i += n;
+                    ')' => {
+                        if let Some(open) = parens.pop() {
+                            close[open] = Some(i);
+                        }
                     }
+                    _ => {}
                 }
-            }
-            '!' if chars.get(i + 1) == Some(&'[') => match link(chars, i + 1) {
-                Some((label, next)) => {
-                    text.push_str(&inline(label));
-                    i = next;
-                }
-                None => {
-                    text.push('!');
-                    i += 1;
-                }
-            },
-            '[' => match link(chars, i) {
-                Some((label, next)) => {
-                    text.push_str(&inline(label));
-                    i = next;
-                }
-                None => {
-                    text.push('[');
-                    i += 1;
-                }
-            },
-            '<' => match autolink(chars, i) {
-                Some((inner, next)) => {
-                    text.extend(inner);
-                    i = next;
-                }
-                None => {
-                    text.push('<');
-                    i += 1;
-                }
-            },
-            '*' | '_' | '~' => {
-                let n = run(chars, i, c);
-                let before = i.checked_sub(1).map(|b| chars[b]);
-                let (open, close) = flanking(c, n, before, chars.get(i + n).copied());
-                if open || close {
-                    if !text.is_empty() {
-                        pieces.push(Piece::Text(std::mem::take(&mut text)));
-                    }
-                    pieces.push(Piece::Run {
-                        ch: c,
-                        len: n,
-                        open,
-                        close,
-                        paired: false,
-                    });
-                } else {
-                    text.extend(&chars[i..i + n]);
-                }
-                i += n;
-            }
-            _ => {
-                text.push(c);
                 i += 1;
             }
         }
-    }
-    if !text.is_empty() {
-        pieces.push(Piece::Text(text));
-    }
-    pieces
-}
-
-/// The length of the run of `c` at `at`.
-fn run(chars: &[char], at: usize, c: char) -> usize {
-    chars[at..].iter().take_while(|&&x| x == c).count()
-}
-
-/// Where the next backtick run of exactly `n` starts, from `from`.
-fn closing_run(chars: &[char], from: usize, n: usize) -> Option<usize> {
-    let mut i = from;
-    while i < chars.len() {
-        if chars[i] == '`' {
-            let len = run(chars, i, '`');
-            if len == n {
-                return Some(i);
+        let mut next_bracket = Vec::new();
+        if has(']') {
+            next_bracket = vec![n; n + 1];
+            for i in (0..n).rev() {
+                next_bracket[i] = if chars[i] == ']' {
+                    i
+                } else {
+                    next_bracket[i + 1]
+                };
             }
-            i += len;
+        }
+        let code_end = if has('`') {
+            code_spans(&chars)
+        } else {
+            Vec::new()
+        };
+        Self {
+            chars,
+            close,
+            code_end,
+            next_bracket,
+        }
+    }
+
+    fn close_of(&self, i: usize) -> Option<usize> {
+        self.close.get(i).copied().flatten()
+    }
+
+    /// `chars[from..to]` with its inline markers removed (see
+    /// [`plain_text`]), inside `depth` link labels: from
+    /// [`MAX_LINK_DEPTH`] on, a bracket stays text. The text goes straight
+    /// into one string; the emphasis runs that pair are cut from it after.
+    fn inline(&self, from: usize, to: usize, depth: usize) -> String {
+        let chars = &self.chars;
+        let at = |i: usize| (i < to).then(|| chars[i]);
+        let mut out = String::new();
+        let mut runs = Vec::new();
+        let mut i = from;
+        while i < to {
+            let c = chars[i];
+            match c {
+                '\\' => match at(i + 1) {
+                    Some(n) if n.is_ascii_punctuation() => {
+                        out.push(n);
+                        i += 2;
+                    }
+                    // A hard line break's backslash.
+                    None => i += 1,
+                    Some(_) => {
+                        out.push('\\');
+                        i += 1;
+                    }
+                },
+                '`' => {
+                    let n = run(chars, i, to, '`');
+                    match self.code_end.get(i).copied().flatten() {
+                        Some(end) if run(chars, end, to, '`') == n && end + n <= to => {
+                            out.extend(&chars[i + n..end]);
+                            i = end + n;
+                        }
+                        _ => {
+                            out.extend(&chars[i..i + n]);
+                            i += n;
+                        }
+                    }
+                }
+                '!' if at(i + 1) == Some('[') && depth < MAX_LINK_DEPTH => {
+                    match self.link(i + 1, to) {
+                        Some((label, next)) => {
+                            out.push_str(&self.inline(label.0, label.1, depth + 1));
+                            i = next;
+                        }
+                        None => {
+                            out.push('!');
+                            i += 1;
+                        }
+                    }
+                }
+                '[' if depth < MAX_LINK_DEPTH => match self.link(i, to) {
+                    Some((label, next)) => {
+                        out.push_str(&self.inline(label.0, label.1, depth + 1));
+                        i = next;
+                    }
+                    None => {
+                        out.push('[');
+                        i += 1;
+                    }
+                },
+                '<' => match autolink(&chars[..to], i) {
+                    Some((inner, next)) => {
+                        out.extend(inner);
+                        i = next;
+                    }
+                    None => {
+                        out.push('<');
+                        i += 1;
+                    }
+                },
+                '*' | '_' | '~' => {
+                    let n = run(chars, i, to, c);
+                    let before = (i > from).then(|| chars[i - 1]);
+                    let (open, close) = flanking(c, n, before, at(i + n));
+                    if open || close {
+                        runs.push(Run {
+                            at: out.len(),
+                            ch: c,
+                            len: n,
+                            open,
+                            close,
+                            paired: false,
+                        });
+                    }
+                    out.extend(std::iter::repeat_n(c, n));
+                    i += n;
+                }
+                _ => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        pair(&mut runs);
+        if !runs.iter().any(|r| r.paired) {
+            return out;
+        }
+        let mut kept = String::with_capacity(out.len());
+        let mut from = 0;
+        for r in runs.iter().filter(|r| r.paired) {
+            kept.push_str(&out[from..r.at]);
+            from = r.at + r.len;
+        }
+        kept.push_str(&out[from..]);
+        kept
+    }
+
+    /// A link at `at` (its `[`), within `..to`: `[text](destination)` or
+    /// `[text][label]`; its text's range and where the link ends. A bracket
+    /// alone isn't a link and stays.
+    fn link(&self, at: usize, to: usize) -> Option<((usize, usize), usize)> {
+        let close = self.close_of(at).filter(|&c| c < to)?;
+        let label = (at + 1, close);
+        match (close + 1 < to).then(|| self.chars[close + 1]) {
+            Some('(') => self
+                .close_of(close + 1)
+                .filter(|&end| end < to)
+                .map(|end| (label, end + 1)),
+            Some('[') => {
+                let end = self.next_bracket.get(close + 2).copied().unwrap_or(to);
+                (end < to).then_some((label, end + 1))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The length of the run of `c` at `at`, before `to`.
+fn run(chars: &[char], at: usize, to: usize, c: char) -> usize {
+    chars[at..to].iter().take_while(|&&x| x == c).count()
+}
+
+/// For each backtick run that opens a code span, where the run that closes
+/// it starts: left to right, a run closes at the next run of exactly its
+/// length (a backslash before a backtick escapes it outside a span). One
+/// pass, the next run of each length kept in a queue.
+fn code_spans(chars: &[char]) -> Vec<Option<usize>> {
+    let n = chars.len();
+    let mut by_len: HashMap<usize, VecDeque<usize>> = HashMap::new();
+    let mut i = 0;
+    while i < n {
+        if chars[i] == '`' {
+            let k = run(chars, i, n, '`');
+            by_len.entry(k).or_default().push_back(i);
+            i += k;
         } else {
             i += 1;
         }
     }
-    None
-}
-
-/// A link at `at` (its `[`): `[text](destination)` or `[text][label]`;
-/// its text and where the link ends. A bracket alone isn't a link and
-/// stays.
-fn link(chars: &[char], at: usize) -> Option<(&[char], usize)> {
-    let close = matching(chars, at, '[', ']')?;
-    let label = &chars[at + 1..close];
-    match chars.get(close + 1) {
-        Some('(') => matching(chars, close + 1, '(', ')').map(|end| (label, end + 1)),
-        Some('[') => chars[close + 2..]
-            .iter()
-            .position(|&c| c == ']')
-            .map(|p| (label, close + 2 + p + 1)),
-        _ => None,
-    }
-}
-
-/// The `close` matching the `open` at `at`, nested pairs and escapes
-/// skipped.
-fn matching(chars: &[char], at: usize, open: char, close: char) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut i = at;
-    while i < chars.len() {
+    let mut ends = vec![None; n];
+    let mut i = 0;
+    while i < n {
         match chars[i] {
-            '\\' => i += 1,
-            c if c == open => depth += 1,
-            c if c == close => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
+            '\\' => i += 2,
+            '`' => {
+                let k = run(chars, i, n, '`');
+                let queue = by_len.entry(k).or_default();
+                while queue.front().is_some_and(|&s| s < i + k) {
+                    queue.pop_front();
+                }
+                match queue.pop_front() {
+                    Some(end) => {
+                        ends[i] = Some(end);
+                        i = end + k;
+                    }
+                    None => i += k,
                 }
             }
-            _ => {}
+            _ => i += 1,
         }
-        i += 1;
     }
-    None
+    ends
 }
 
 /// An autolink at `at` (its `<`): `<scheme:…>` or `<name@host>`, no space
@@ -480,33 +625,31 @@ fn flanking(c: char, n: usize, before: Option<char>, after: Option<char>) -> (bo
 }
 
 /// Pairs each closing run with the nearest open run of its character
-/// before it; the runs between them stay as they are.
-fn pair(pieces: &mut [Piece]) {
-    let mut openers: Vec<usize> = Vec::new();
-    for i in 0..pieces.len() {
-        let Piece::Run {
-            ch, open, close, ..
-        } = pieces[i]
-        else {
-            continue;
-        };
-        if close {
-            let found = openers
-                .iter()
-                .rposition(|&j| matches!(pieces[j], Piece::Run { ch: c, .. } if c == ch));
-            if let Some(at) = found {
-                let j = openers[at];
-                openers.truncate(at);
-                for k in [j, i] {
-                    if let Piece::Run { paired, .. } = &mut pieces[k] {
-                        *paired = true;
-                    }
+/// before it; the open runs of other characters between them can no longer
+/// pair. One stack per character, each run pushed and popped at most once.
+fn pair(runs: &mut [Run]) {
+    let mut stacks: [Vec<usize>; 3] = Default::default();
+    let slot = |c: char| match c {
+        '*' => 0,
+        '_' => 1,
+        _ => 2,
+    };
+    for i in 0..runs.len() {
+        let s = slot(runs[i].ch);
+        if runs[i].close
+            && let Some(j) = stacks[s].pop()
+        {
+            for (t, stack) in stacks.iter_mut().enumerate() {
+                while t != s && stack.last().is_some_and(|&k| k > j) {
+                    stack.pop();
                 }
-                continue;
             }
+            runs[j].paired = true;
+            runs[i].paired = true;
+            continue;
         }
-        if open {
-            openers.push(i);
+        if runs[i].open {
+            stacks[s].push(i);
         }
     }
 }

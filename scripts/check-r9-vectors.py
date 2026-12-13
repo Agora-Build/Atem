@@ -7749,13 +7749,29 @@ def last_message_read(v):
     return {k: v[k] for k in ("message_id", "role", "at", "preview")} if ok else None
 
 
+def has_lone_surrogate(v):
+    """Whether a string anywhere in `v` (a key too) holds a lone surrogate:
+    strict JSON, which a session message is read as first, refuses one."""
+    if isinstance(v, str):
+        return any(0xD800 <= ord(c) <= 0xDFFF for c in v)
+    if isinstance(v, dict):
+        return any(has_lone_surrogate(k) or has_lone_surrogate(x) for k, x in v.items())
+    if isinstance(v, list):
+        return any(has_lone_surrogate(x) for x in v)
+    return False
+
+
 def descriptor_read(text):
     """A descriptor's text as a client reads it: None when it is refused (not
-    strict JSON, a v1 field missing or broken), else its optional fields as
-    read, a value the reader doesn't know read as absent."""
+    strict JSON: a duplicate key, a lone surrogate or an unsafe integer
+    literal anywhere, checked first; a v1 field missing or broken), else its
+    optional fields as read, a value the reader doesn't know read as
+    absent."""
     try:
         d = json.loads(text, object_pairs_hook=_no_duplicates, parse_int=_safe_literal, parse_constant=_no_constant)
     except (ValueError, NotStrict):
+        return None
+    if has_lone_surrogate(d):
         return None
     required = ("session_id", "process_gen", "provider", "cwd_label", "state", "activity", "activity_since", "controller", "capabilities", "created_at")
     if not isinstance(d, dict) or any(k not in d for k in required):
@@ -7829,6 +7845,8 @@ def check_session_descriptors(file, data, report):
         case.check(any(c["set"]["last_message"] is None for c in absent), "null: absent")
         case.check(any("raw" in c and c["valid"] for c in cases), "a fraction at: absent")
         case.check(any(not c["valid"] for c in cases), "a broken v1 field refused")
+        for what in ("\\ud800", '"preview":"Run","preview"', "9007199254740992"):
+            case.check(any(not c["valid"] and what in c.get("raw", "") for c in cases), f"strict JSON first: {what} refused")
 
 
 # ---------------------------------------------------------------------- main

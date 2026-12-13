@@ -55,14 +55,46 @@ fn same(text: &str) -> String {
     text.to_string()
 }
 
+fn no_line(_: &str) -> bool {
+    false
+}
+
+const TAG: &str = "AB12-CD34-EF56";
+
+fn masked(text: &str) -> String {
+    text.replace(TAG, crate::runtime::prompt_tags::PLACEHOLDER)
+}
+
+fn atem_line(line: &str) -> bool {
+    line.contains(TAG)
+}
+
 /// The preview a controller (shown cards, tags as they are) gets.
 fn controller(history: &[ChatMessage]) -> Option<LastMessage> {
-    last_message(history.iter(), true, &same)
+    let viewer = Viewer {
+        cards: true,
+        mask: &same,
+        atem_line: &no_line,
+    };
+    last_message(history.iter(), &viewer)
+}
+
+/// The preview a view-only viewer (no cards, `TAG` masked) gets of a
+/// session whose prompts `TAG` framed.
+fn view_only(history: &[ChatMessage]) -> Option<LastMessage> {
+    let viewer = Viewer {
+        cards: false,
+        mask: &masked,
+        atem_line: &atem_line,
+    };
+    last_message(history.iter(), &viewer)
 }
 
 fn preview(markdown: &str) -> String {
     let history = [assistant("a-1", 1, vec![text("p1", markdown)])];
-    controller(&history).map(|m| m.preview).unwrap_or_default()
+    controller(&history)
+        .map(|m| m.preview().to_string())
+        .unwrap_or_default()
 }
 
 /// Markdown's markers go; the text they mark stays.
@@ -121,8 +153,9 @@ fn markdown_markers_are_removed_keeping_their_text() {
 }
 
 /// White space, newlines included, collapses to single spaces, trimmed;
-/// control characters count as white space; the cut keeps 160 scalar
-/// values on a scalar boundary, no ellipsis and no space at its end.
+/// control characters count as white space and bidirectional controls go;
+/// the cut keeps the whole characters (extended grapheme clusters) that fit
+/// in 160 scalar values, no ellipsis and no space at its end.
 #[test]
 fn a_preview_is_one_trimmed_line_of_at_most_160_scalars() {
     assert_eq!(
@@ -131,26 +164,40 @@ fn a_preview_is_one_trimmed_line_of_at_most_160_scalars() {
     );
     assert_eq!(preview("a\u{a0}b\u{2028}c\u{3000}d"), "a b c d");
     assert_eq!(preview("bell\u{7}and\u{1b}[0mescape"), "bell and [0mescape");
+    assert_eq!(
+        preview("a\u{202E}b\u{2066}c\u{200F}d\u{61C}e\u{200E}f\u{2069}g"),
+        "abcdefg",
+        "bidirectional controls"
+    );
     let long = "x".repeat(200);
     assert_eq!(preview(&long), "x".repeat(160));
     // A space at the cut goes.
     let spaced = format!("{} tail", "y".repeat(159));
     assert_eq!(preview(&spaced), "y".repeat(159));
-    // Combining marks and emoji count per scalar: the cut may split a
-    // grapheme, never a scalar.
+    // Combining marks and emoji count per scalar, and the cut backs up to
+    // the last whole character: no letter without its mark, no lone
+    // regional indicator, no dangling joiner.
     let combining = format!("x{}", "e\u{301}".repeat(100));
     let cut = preview(&combining);
-    assert_eq!(cut.chars().count(), 160);
-    assert!(cut.ends_with('e'), "the last mark cut off its letter");
+    assert_eq!(cut, format!("x{}", "e\u{301}".repeat(79)));
+    assert_eq!(cut.chars().count(), 159);
     let family = "👨‍👩‍👧".repeat(40);
-    let cut = preview(&family);
-    assert_eq!(cut.chars().count(), 160);
-    assert_eq!(cut, "👨‍👩‍👧".repeat(32));
+    assert_eq!(preview(&family), "👨‍👩‍👧".repeat(32), "exactly 160");
+    let offset = format!("x{family}");
+    let cut = preview(&offset);
+    assert_eq!(cut, format!("x{}", "👨‍👩‍👧".repeat(31)));
+    assert!(!cut.ends_with('\u{200D}'));
     let flags = format!("{}🇯🇵", "f".repeat(159));
-    assert_eq!(preview(&flags), format!("{}🇯", "f".repeat(159)));
-    for p in [preview(&long), preview(&family), preview(&combining)] {
+    assert_eq!(preview(&flags), "f".repeat(159));
+    for p in [preview(&long), preview(&family), preview(&combining), cut] {
         assert!(wire::is_preview(&p), "{p:?}");
     }
+    // One character longer than the bound fits nothing: no preview.
+    let giant = format!("e{}", "\u{301}".repeat(200));
+    assert_eq!(
+        controller(&[assistant("a-1", 1, vec![text("p1", &giant)])]),
+        None
+    );
     // Nothing visible: no preview.
     assert_eq!(
         controller(&[assistant(
@@ -192,10 +239,10 @@ fn the_newest_message_with_text_or_tool_use_is_chosen() {
     let history = [prompt.clone(), said.clone()];
     let got = controller(&history).unwrap();
     assert_eq!(
-        (got.message_id.as_str(), got.role),
+        (got.message_id(), got.role()),
         ("a-1", MessageRole::Assistant)
     );
-    assert_eq!(got.preview, "I'll run them.");
+    assert_eq!(got.preview(), "I'll run them.");
     // Tool use only: the last tool's title and summary.
     let ran = assistant(
         "a-2",
@@ -208,23 +255,23 @@ fn the_newest_message_with_text_or_tool_use_is_chosen() {
     let history = [prompt.clone(), said.clone(), ran];
     let got = controller(&history).unwrap();
     assert_eq!(
-        (got.message_id.as_str(), got.preview.as_str()),
+        (got.message_id(), got.preview()),
         ("a-2", "Bash: echo hi there")
     );
     let bare = assistant("a-3", 4, vec![tool("p1", "TodoWrite", "")]);
-    assert_eq!(controller(&[bare]).unwrap().preview, "TodoWrite");
+    assert_eq!(controller(&[bare]).unwrap().preview(), "TodoWrite");
     // No text and no tool (Atem's truncation marker alone, blank text):
     // the newest that has one.
     let marker = assistant("a-4", 5, vec![text(TRUNCATED_ID, "… (truncated)")]);
     let blank = assistant("a-5", 6, vec![text("p1", "   ")]);
     let history = [prompt.clone(), said.clone(), marker, blank];
-    assert_eq!(controller(&history).unwrap().message_id, "a-1");
+    assert_eq!(controller(&history).unwrap().message_id(), "a-1");
     // An id that isn't an opaque id can't be named: passed over.
     let odd = assistant("a 6", 7, vec![text("p1", "unnamed")]);
     let history = [prompt.clone(), odd];
-    assert_eq!(controller(&history).unwrap().message_id, "u-1");
+    assert_eq!(controller(&history).unwrap().message_id(), "u-1");
     // A time before the epoch reads as 0.
-    assert_eq!(controller(&[user("u-2", -5, "x")]).unwrap().at, 0);
+    assert_eq!(controller(&[user("u-2", -5, "x")]).unwrap().at(), 0);
 }
 
 /// Per viewer: an approval card only for a viewer shown cards, and only in
@@ -234,44 +281,70 @@ fn cards_count_only_for_a_viewer_shown_them_once_final() {
     let prompt = user("u-1", 1, "Clean the build");
     let pending = assistant("approval-1", 2, vec![card("1", ApprovalCardState::Pending)]);
     let history = [prompt.clone(), pending];
-    assert_eq!(controller(&history).unwrap().message_id, "u-1", "not final");
+    assert_eq!(
+        controller(&history).unwrap().message_id(),
+        "u-1",
+        "not final"
+    );
     let allowed = assistant("approval-1", 2, vec![card("1", ApprovalCardState::Allowed)]);
     let history = [prompt.clone(), allowed];
     let got = controller(&history).unwrap();
     assert_eq!(
-        (got.message_id.as_str(), got.role, got.preview.as_str()),
+        (got.message_id(), got.role(), got.preview()),
         ("approval-1", MessageRole::Assistant, "Bash: rm -rf build")
     );
-    let viewer = last_message(history.iter(), false, &same).unwrap();
-    assert_eq!(viewer.message_id, "u-1", "history leaves cards out");
+    let viewer = view_only(&history).unwrap();
+    assert_eq!(viewer.message_id(), "u-1", "history leaves cards out");
 }
 
-/// A prompt's framing tags are masked for a viewer without `control`, in
-/// text and tool summaries alike, once Markdown's markers are gone (a tag
-/// a marker split is joined, then masked).
+/// A user message's own lines of Atem's (the framing lines, which hold the
+/// session's tags) are left out, for every viewer: a remote prompt
+/// previews its sender's text. An assistant's echo of a tag is masked for a
+/// viewer without `control`, in text and tool summaries alike, once
+/// Markdown's markers are gone (a tag a marker split is joined, then
+/// masked).
 #[test]
-fn tags_are_masked_where_the_viewer_masks_them() {
-    let tag = "AB12-CD34-EF56";
-    let mask = |t: &str| t.replace(tag, crate::runtime::prompt_tags::PLACEHOLDER);
+fn atem_lines_go_and_tags_are_masked_where_the_viewer_masks_them() {
     let prompt = user(
         "u-1",
         1,
-        &format!("[atem {tag}] Atem task 3f2a from service:svc-work\nDo it"),
+        &format!(
+            "[atem {TAG}] Atem task 3f2a from service:svc-work, route backend\n\
+             Run the **relay** tests\n[atem {TAG}] Answer with: atem message reply"
+        ),
     );
-    let viewer = last_message(std::iter::once(&prompt), false, &mask).unwrap();
+    let viewer = Viewer {
+        cards: true,
+        mask: &same,
+        atem_line: &atem_line,
+    };
+    let control = last_message(std::iter::once(&prompt), &viewer).unwrap();
+    assert_eq!(control.preview(), "Run the relay tests");
+    assert_eq!(view_only(std::slice::from_ref(&prompt)).unwrap(), control);
+    // Only Atem's lines: nothing of the prompt to show.
+    let framing = user("u-2", 2, &format!("[atem {TAG}] Atem task 3f2a"));
+    assert_eq!(view_only(&[framing]), None);
+    // An assistant's lines are never dropped; its echo is masked.
+    let said = assistant("a-1", 3, vec![text("p1", &format!("Saw [atem {TAG}]."))]);
     assert_eq!(
-        viewer.preview,
-        "[atem ****-****-****] Atem task 3f2a from service:svc-work Do it"
+        view_only(std::slice::from_ref(&said)).unwrap().preview(),
+        "Saw [atem ****-****-****]."
     );
-    let control = controller(std::slice::from_ref(&prompt)).unwrap();
-    assert!(control.preview.contains(tag));
-    let echoed = assistant("a-1", 2, vec![tool("p1", "Bash", &format!("echo {tag}"))]);
-    let viewer = last_message(std::iter::once(&echoed), false, &mask).unwrap();
-    assert_eq!(viewer.preview, "Bash: echo ****-****-****");
-    // A tag a code span split, joined by removing the backticks.
-    let split = assistant("a-2", 3, vec![text("p1", "AB12-`CD34`-EF56")]);
-    let viewer = last_message(std::iter::once(&split), false, &mask).unwrap();
-    assert_eq!(viewer.preview, "****-****-****");
+    assert!(controller(&[said]).unwrap().preview().contains(TAG));
+    let echoed = assistant("a-2", 4, vec![tool("p1", "Bash", &format!("echo {TAG}"))]);
+    assert_eq!(
+        view_only(&[echoed]).unwrap().preview(),
+        "Bash: echo ****-****-****"
+    );
+    // A tag a code span split, joined by removing the backticks; and one
+    // inside a code span, whose placeholder's `*`s read as nothing.
+    let split = assistant("a-3", 5, vec![text("p1", "AB12-`CD34`-EF56")]);
+    assert_eq!(view_only(&[split]).unwrap().preview(), "****-****-****");
+    let spanned = assistant("a-4", 6, vec![text("p1", &format!("`{TAG}` *ok*"))]);
+    assert_eq!(
+        view_only(&[spanned]).unwrap().preview(),
+        "****-****-**** ok"
+    );
 }
 
 /// The credential redactor applies to every preview: text, tool summaries,
@@ -281,7 +354,7 @@ fn credentials_are_redacted_in_every_preview() {
     let key = "sk-proj-abcdef1234567890ABCDEF";
     let said = assistant("a-1", 1, vec![text("p1", &format!("the key is **{key}**"))]);
     assert_eq!(
-        controller(&[said]).unwrap().preview,
+        controller(&[said]).unwrap().preview(),
         "the key is [redacted]"
     );
     let ran = assistant(
@@ -293,7 +366,7 @@ fn credentials_are_redacted_in_every_preview() {
             &format!("curl -H 'Authorization: {key}'"),
         )],
     );
-    let p = controller(&[ran]).unwrap().preview;
+    let p = controller(&[ran]).unwrap().preview().to_string();
     assert!(!p.contains("abcdef1234567890"), "{p}");
     assert!(p.contains("[redacted]"), "{p}");
     let mut leaky = card("1", ApprovalCardState::Denied);
@@ -302,7 +375,8 @@ fn credentials_are_redacted_in_every_preview() {
     }
     let p = controller(&[assistant("approval-1", 3, vec![leaky])])
         .unwrap()
-        .preview;
+        .preview()
+        .to_string();
     assert!(!p.contains("abcdef1234567890"), "{p}");
     // Split by a code span (no part a secret alone), joined once the
     // backticks go.
@@ -311,5 +385,83 @@ fn credentials_are_redacted_in_every_preview() {
         4,
         vec![text("p1", "sk-proj-abcdef`1234567890`ABCDEF")],
     );
-    assert_eq!(controller(&[split]).unwrap().preview, "[redacted]");
+    assert_eq!(controller(&[split]).unwrap().preview(), "[redacted]");
+    // A secret past what Markdown is read from is still redacted (the
+    // whole text is redacted first).
+    let late = assistant(
+        "a-4",
+        5,
+        vec![text(
+            "p1",
+            &format!("{} {key}", "x ".repeat(MAX_SCAN_CHARS)),
+        )],
+    );
+    assert!(controller(&[late]).is_some());
+}
+
+/// This thread's CPU time, in ms (unaffected by other tests' load).
+fn cpu_ms() -> f64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid out pointer for the calling thread's clock.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    t.tv_sec as f64 * 1000.0 + t.tv_nsec as f64 / 1e6
+}
+
+/// Bounded on the pass thread: hostile 128 KiB texts (unmatched brackets,
+/// unclosed link destinations, links nested 26,000 deep, emphasis runs
+/// that never pair, unmatched backtick runs, angle brackets, parentheses)
+/// each make a preview for a controller and for a view-only viewer, and
+/// their Markdown alone reads, each in under 50 ms of this thread's CPU
+/// time in a debug build, on a 2 MiB stack.
+#[test]
+fn hostile_texts_are_read_in_bounded_time_and_stack() {
+    const SIZE: usize = 128 * 1024;
+    let fill = |unit: &str| unit.repeat(SIZE / unit.len());
+    let deep = SIZE / 5;
+    let cases = vec![
+        ("[", fill("[")),
+        ("[a](", fill("[a](")),
+        (
+            "nested links",
+            format!("{}a{}", "[".repeat(deep), "](x)".repeat(deep)),
+        ),
+        ("*a ", fill("*a ")),
+        ("a_ ", fill("a_ ")),
+        ("``a`", fill("``a`")),
+        ("<a", fill("<a")),
+        ("(", fill("(")),
+    ];
+    let timings = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            cases
+                .into_iter()
+                .map(|(name, body)| {
+                    let history = [assistant("a-1", 1, vec![text("p1", &body)])];
+                    let time = |f: &dyn Fn()| {
+                        let t = cpu_ms();
+                        f();
+                        cpu_ms() - t
+                    };
+                    let control = time(&|| drop(controller(&history)));
+                    let viewer = time(&|| drop(view_only(&history)));
+                    let plain = time(&|| drop(plain_text(&body)));
+                    (name, control, viewer, plain)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+        .join()
+        .expect("no stack overflow");
+    for (name, control, viewer, plain) in timings {
+        eprintln!(
+            "{name:>12}: controller {control:6.2} ms, view-only {viewer:6.2} ms, plain_text {plain:6.2} ms"
+        );
+        for ms in [control, viewer, plain] {
+            assert!(ms < 50.0, "{name}: {control} / {viewer} / {plain} ms");
+        }
+    }
 }

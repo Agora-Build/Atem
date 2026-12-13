@@ -2845,7 +2845,7 @@ fun main(args: Array<String>) {
     val descriptors = Json.parse(File(File(dir, "session"), "descriptors-v1.json").readText())
     check("session descriptors: each read as the vectors say") {
         val cases = descriptors["cases"].arr()
-        eq(cases.size, 46)
+        eq(cases.size, 49)
         for (c in cases) {
             val name = c["name"].s()
             val text = if (c.obj().containsKey("raw")) c["raw"].s() else {

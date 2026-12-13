@@ -2426,7 +2426,7 @@ check("host work: workspace routes results read as the core reads them (include_
 // the core doesn't know reads as absent, never a refused descriptor.
 const descriptors = JSON.parse(readFileSync(join(fixturesDir, "session", "descriptors-v1.json"), "utf8"));
 check("session descriptors: each read as the vectors say", () => {
-  eq(descriptors.cases.length, 46);
+  eq(descriptors.cases.length, 49);
   for (const c of descriptors.cases) {
     let text = c.raw;
     if (text === undefined) {
