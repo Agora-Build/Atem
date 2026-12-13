@@ -63,6 +63,32 @@
 //!   `agent_auth::managed_settings`), so no binary test reads the host's own
 //!   (designs/agent-auth.md §2).
 //!
+//! For chat force send's capture with the real agents
+//! (`tests/force_send_capture.rs`):
+//! - `ATEM_TEST_CHAT_PASTE=<dir>`, read once by the runtime: each pass the
+//!   broker takes `<dir>/paste-<n>.json` (`{session_id, text}`) in name
+//!   order, each removed as it is taken, and pastes `text` into that
+//!   session as it pastes a chat prompt (`BrokerSession::paste`: the
+//!   worker's `PtyInput::paste_fenced`, a bracketed paste and Enter in one
+//!   write under the session's input epoch, held like any chat prompt
+//!   while an approval waits), after the prompt's own text rules
+//!   (`chat::session::clean_prompt`) but without the chat's other checks
+//!   (`ChatSession::submit`: the agent may be busy, and no request is
+//!   recorded), so a test sees what a prompt written during a turn does.
+//!   One line per file goes to `<dir>/done`: `{file, session_id, seq,
+//!   bytes, at_ms}` (`bytes` as written, `pty_session::paste_bytes`) or
+//!   `{file, error, at_ms}`; then, once the worker answered the write,
+//!   `{file, seq, ok, dropped, no_effect, consumed, error, at_ms}`. A
+//!   writer writes each file to a temporary name and renames it into place
+//!   (any name other than `paste-<n>.json` is never read).
+//! - `ATEM_TEST_HOOK_EVENTS=<dir>`, read once by workers: each hook event
+//!   file the chat adapters read (`chat::hook_events::EventReader`) is kept
+//!   before the reader deletes it, as one line appended to `<dir>/<the
+//!   session's chat directory name>.jsonl`: `{read_ms, seq, event,
+//!   file_ms, pid, parent, payload}`, with `raw` (the file's text) instead
+//!   of the last three for a file not in the hook's format, and `raw: null`
+//!   and no `file_ms` for one too big to read.
+//!
 //! For the r9 fixtures against the real runtime (`tests/r9_runner/`):
 //! - `ATEM_TEST_PTY_FAULTS=<dir>`, read by the broker too: while
 //!   `<dir>/hold_dispatch` exists, accepted work stays queued (the
@@ -358,6 +384,138 @@ fn write_line(to: &mut impl std::io::Write, line: &str) -> std::io::Result<()> {
     to.write_all(format!("{line}\n").as_bytes())
 }
 
+/// Appends `line` to `path` (created when missing) in one write
+/// ([`write_line`]); a hook's errors are ignored.
+#[cfg(any(debug_assertions, test))]
+fn append_line(path: &std::path::Path, line: &str) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = write_line(&mut file, line);
+    }
+}
+
+/// One file of the chat-paste hook (`ATEM_TEST_CHAT_PASTE`): its name, and
+/// the session and text it names, or why it didn't read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+pub struct ChatPaste {
+    pub file: String,
+    pub what: Result<(String, String), String>,
+}
+
+/// Whether a file named `name` is a chat-paste hook's (`paste-<n>.json`);
+/// no other file there is read.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+pub fn chat_paste_name(name: &str) -> bool {
+    name.strip_prefix("paste-")
+        .and_then(|r| r.strip_suffix(".json"))
+        .is_some_and(|n| !n.is_empty() && !n.contains('.'))
+}
+
+/// The chat paste a file named `name` holding `text` asks for; `None` for
+/// a name that isn't a chat-paste hook's ([`chat_paste_name`]).
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+pub fn parse_chat_paste(name: &str, text: &str) -> Option<ChatPaste> {
+    if !chat_paste_name(name) {
+        return None;
+    }
+    let what = serde_json::from_str::<serde_json::Value>(text)
+        .map_err(|e| e.to_string())
+        .and_then(|v| {
+            let field = |name: &str| {
+                v.get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("{name} missing"))
+            };
+            Ok((field("session_id")?, field("text")?))
+        });
+    Some(ChatPaste {
+        file: name.to_string(),
+        what,
+    })
+}
+
+/// The chat-paste files in `dir`, in name order, each removed as it is
+/// taken (one that can't be removed is left for the next pass).
+#[cfg(any(debug_assertions, test))]
+fn take_chat_pastes_in(dir: &std::path::Path) -> Vec<ChatPaste> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| chat_paste_name(n))
+        .collect();
+    names.sort();
+    let mut pastes = Vec::new();
+    for name in names {
+        let path = dir.join(&name);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(paste) = parse_chat_paste(&name, &text) else {
+            continue;
+        };
+        if std::fs::remove_file(&path).is_ok() {
+            pastes.push(paste);
+        }
+    }
+    pastes
+}
+
+/// The line `ATEM_TEST_HOOK_EVENTS` keeps for one hook event file read at
+/// `read_ms` (unix ms): its sequence and event name, and the file's text
+/// and time (`None`: too big to read).
+#[cfg(any(debug_assertions, test))]
+fn hook_event_line(
+    read_ms: u64,
+    seq: u64,
+    event: &str,
+    file: Option<(&str, i64)>,
+) -> serde_json::Value {
+    let mut line = serde_json::json!({"read_ms": read_ms, "seq": seq, "event": event});
+    let Some((text, at_ms)) = file else {
+        line["raw"] = serde_json::Value::Null;
+        return line;
+    };
+    line["file_ms"] = at_ms.into();
+    let parsed = text.split_once('\n').and_then(|(head, body)| {
+        let (pid, parent) = head.split_once(' ')?;
+        Some((
+            pid.parse::<u32>().ok()?,
+            parent.parse::<u32>().ok()?,
+            serde_json::from_str::<serde_json::Value>(body).ok()?,
+        ))
+    });
+    match parsed {
+        Some((pid, parent, payload)) => {
+            line["pid"] = pid.into();
+            line["parent"] = parent.into();
+            line["payload"] = payload;
+        }
+        None => line["raw"] = text.into(),
+    }
+    line
+}
+
+/// Appends `line` to `<keep>/<the reader directory's name>.jsonl`.
+#[cfg(any(debug_assertions, test))]
+fn keep_hook_event_in(
+    keep: &std::path::Path,
+    reader_dir: &std::path::Path,
+    line: &serde_json::Value,
+) {
+    let name = reader_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("events");
+    append_line(&keep.join(format!("{name}.jsonl")), &line.to_string());
+}
+
 #[cfg(debug_assertions)]
 mod imp {
     use std::path::PathBuf;
@@ -368,17 +526,7 @@ mod imp {
             .as_ref()
     }
 
-    /// Appends `line` to `path` (created when missing) in one write
-    /// ([`super::write_line`]); a hook's errors are ignored.
-    fn append_line(path: &std::path::Path, line: &str) {
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            let _ = super::write_line(&mut file, line);
-        }
-    }
+    use super::append_line;
 
     fn clock_file() -> Option<&'static PathBuf> {
         static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -616,6 +764,48 @@ mod imp {
         append_line(&dir.join("used"), name);
         true
     }
+
+    fn chat_paste_dir() -> Option<&'static PathBuf> {
+        static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
+        env_path("ATEM_TEST_CHAT_PASTE", &CELL)
+    }
+
+    pub fn chat_paste_on() -> bool {
+        chat_paste_dir().is_some()
+    }
+
+    pub fn chat_pastes() -> Vec<super::ChatPaste> {
+        chat_paste_dir()
+            .map(|dir| super::take_chat_pastes_in(dir))
+            .unwrap_or_default()
+    }
+
+    pub fn chat_pasted(line: &serde_json::Value) {
+        let Some(dir) = chat_paste_dir() else { return };
+        append_line(&dir.join("done"), &line.to_string());
+    }
+
+    fn hook_events_dir() -> Option<&'static PathBuf> {
+        static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
+        env_path("ATEM_TEST_HOOK_EVENTS", &CELL)
+    }
+
+    pub fn keep_hook_event(
+        reader_dir: &std::path::Path,
+        seq: u64,
+        event: &str,
+        file: Option<(&str, i64)>,
+    ) -> bool {
+        let Some(keep) = hook_events_dir() else {
+            return false;
+        };
+        let read_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let line = super::hook_event_line(read_ms, seq, event, file);
+        super::keep_hook_event_in(keep, reader_dir, &line);
+        true
+    }
 }
 
 /// Where Claude Code's managed settings are read instead of `/`
@@ -662,6 +852,49 @@ pub fn host_work_drive() -> Vec<DriveCommand> {
 pub fn host_work_driven(_line: &serde_json::Value) {
     #[cfg(debug_assertions)]
     imp::host_work_driven(_line);
+}
+
+/// The chat-paste hook is set (`ATEM_TEST_CHAT_PASTE`). Release builds:
+/// never.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn chat_paste_on() -> bool {
+    #[cfg(debug_assertions)]
+    return imp::chat_paste_on();
+    #[cfg(not(debug_assertions))]
+    false
+}
+
+/// The chat-paste hook's files, taken in name order (each removed).
+/// Release builds: none, and nothing is read.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+pub fn chat_pastes() -> Vec<ChatPaste> {
+    #[cfg(debug_assertions)]
+    return imp::chat_pastes();
+    #[cfg(not(debug_assertions))]
+    Vec::new()
+}
+
+/// Appends a chat-paste result line to `<dir>/done`.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+pub fn chat_pasted(_line: &serde_json::Value) {
+    #[cfg(debug_assertions)]
+    imp::chat_pasted(_line);
+}
+
+/// Keeps a copy of the hook event file `seq` (`event`) of the chat
+/// directory `reader_dir`, read just now, before the reader deletes it
+/// (`ATEM_TEST_HOOK_EVENTS`): `file` is its text and time, `None` when too
+/// big to read. Whether it was kept; release builds: never.
+pub fn keep_hook_event(
+    _reader_dir: &std::path::Path,
+    _seq: u64,
+    _event: &str,
+    _file: Option<(&str, i64)>,
+) -> bool {
+    #[cfg(debug_assertions)]
+    return imp::keep_hook_event(_reader_dir, _seq, _event, _file);
+    #[cfg(not(debug_assertions))]
+    false
 }
 
 /// The fixture clock in milliseconds, when one is configured.
@@ -1182,6 +1415,148 @@ mod tests {
                 "{name} {text}"
             );
         }
+    }
+
+    /// The chat-paste hook's files (`ATEM_TEST_CHAT_PASTE`): taken by name
+    /// in name order and removed, anything else left alone, a file that
+    /// doesn't read reported as such.
+    #[test]
+    fn chat_pastes_are_taken_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        write(
+            "paste-2.json",
+            r#"{"session_id": "ses-aaaaaaaaaaaa", "text": "Also answer with SECOND."}"#,
+        );
+        write("paste-1.json", r#"{"session_id": "ses-aaaaaaaaaaaa"}"#);
+        write("paste-3.json.tmp", r#"{"session_id": "s", "text": "t"}"#);
+        write("done", "{}\n");
+        let pastes = take_chat_pastes_in(dir.path());
+        assert_eq!(
+            pastes,
+            [
+                ChatPaste {
+                    file: "paste-1.json".into(),
+                    what: Err("text missing".into()),
+                },
+                ChatPaste {
+                    file: "paste-2.json".into(),
+                    what: Ok(("ses-aaaaaaaaaaaa".into(), "Also answer with SECOND.".into())),
+                },
+            ]
+        );
+        assert!(!dir.path().join("paste-1.json").exists());
+        assert!(!dir.path().join("paste-2.json").exists());
+        assert!(dir.path().join("paste-3.json.tmp").exists());
+        assert!(take_chat_pastes_in(dir.path()).is_empty());
+        for name in [
+            "paste-.json",
+            "paste-1.txt",
+            "pastes-1.json",
+            "paste-1.json.tmp",
+        ] {
+            assert!(!chat_paste_name(name), "{name}");
+            assert_eq!(parse_chat_paste(name, "{}"), None, "{name}");
+        }
+        assert!(matches!(
+            parse_chat_paste("paste-9.json", "{"),
+            Some(ChatPaste { what: Err(_), .. })
+        ));
+    }
+
+    /// Without its variable the chat-paste hook is off: no file is taken,
+    /// nothing is written.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn chat_paste_hook_is_off_without_its_variable() {
+        assert!(
+            std::env::var_os("ATEM_TEST_CHAT_PASTE").is_none(),
+            "run the unit tests without ATEM_TEST_CHAT_PASTE"
+        );
+        assert!(!chat_paste_on());
+        assert!(chat_pastes().is_empty());
+        chat_pasted(&serde_json::json!({"file": "paste-1.json"}));
+    }
+
+    /// `ATEM_TEST_HOOK_EVENTS`'s line for an event file: the hook's pid and
+    /// parent and its payload; the raw text for one not in the hook's
+    /// format; `raw: null` for one too big to read. Lines go to the chat
+    /// directory's own file.
+    #[test]
+    fn hook_event_lines_keep_the_payload() {
+        let line = hook_event_line(
+            1_793_000_000_500,
+            7,
+            "UserPromptSubmit",
+            Some(("41 40\n{\"prompt\": \"hi\"}", 1_793_000_000_123)),
+        );
+        assert_eq!(
+            line,
+            serde_json::json!({"read_ms": 1_793_000_000_500u64, "seq": 7, "event": "UserPromptSubmit",
+                "file_ms": 1_793_000_000_123i64, "pid": 41, "parent": 40,
+                "payload": {"prompt": "hi"}})
+        );
+        let odd = hook_event_line(1, 8, "Stop", Some(("not a hook's", 2)));
+        assert_eq!(
+            odd,
+            serde_json::json!({"read_ms": 1, "seq": 8, "event": "Stop", "file_ms": 2,
+                "raw": "not a hook's"})
+        );
+        let big = hook_event_line(1, 9, "Stop", None);
+        assert_eq!(
+            big,
+            serde_json::json!({"read_ms": 1, "seq": 9, "event": "Stop", "raw": null})
+        );
+        let keep = tempfile::tempdir().unwrap();
+        let chat = std::path::Path::new("/run/atem/chat-1234");
+        keep_hook_event_in(keep.path(), chat, &line);
+        keep_hook_event_in(keep.path(), chat, &big);
+        let kept = std::fs::read_to_string(keep.path().join("chat-1234.jsonl")).unwrap();
+        assert_eq!(kept, format!("{line}\n{big}\n"));
+    }
+
+    /// Without its variable no hook event is kept.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn hook_events_are_not_kept_without_their_variable() {
+        assert!(
+            std::env::var_os("ATEM_TEST_HOOK_EVENTS").is_none(),
+            "run the unit tests without ATEM_TEST_HOOK_EVENTS"
+        );
+        let chat = tempfile::tempdir().unwrap();
+        assert!(!keep_hook_event(
+            chat.path(),
+            1,
+            "Stop",
+            Some(("1 2\n{}", 3))
+        ));
+        assert_eq!(std::fs::read_dir(chat.path()).unwrap().count(), 0);
+    }
+
+    /// Release builds compile the chat force send capture's hooks out.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn chat_paste_and_hook_events_are_off_in_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("paste-1.json");
+        std::fs::write(&file, r#"{"session_id": "s", "text": "t"}"#).unwrap();
+        // SAFETY: no other test writes these variables, and release builds
+        // never read them at all.
+        unsafe {
+            std::env::set_var("ATEM_TEST_CHAT_PASTE", dir.path());
+            std::env::set_var("ATEM_TEST_HOOK_EVENTS", dir.path());
+        }
+        assert!(!chat_paste_on());
+        assert!(chat_pastes().is_empty());
+        chat_pasted(&serde_json::json!({"file": "paste-1.json"}));
+        assert!(file.exists());
+        assert!(!dir.path().join("done").exists());
+        assert!(!keep_hook_event(
+            dir.path(),
+            1,
+            "Stop",
+            Some(("1 2\n{}", 3))
+        ));
     }
 
     /// Release builds compile the drive hook out: nothing is read or

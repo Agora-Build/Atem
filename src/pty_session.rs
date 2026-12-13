@@ -147,6 +147,16 @@ fn write_fenced_request(
 /// Typed keys whose Enter wasn't written (`keys_fenced`).
 pub const KEYS_WITHOUT_ENTER: &str = "typed, but the Enter was not written";
 
+/// What a chat prompt's paste writes (`PtyInput::paste_fenced`), as one
+/// write: `text` as a bracketed paste, then Enter.
+pub fn paste_bytes(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len() + 13);
+    bytes.extend_from_slice(b"\x1b[200~");
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.extend_from_slice(b"\x1b[201~\r");
+    bytes
+}
+
 #[derive(Clone, Debug)]
 pub struct PtyInput {
     tx: mpsc::Sender<WriteRequest>,
@@ -228,10 +238,7 @@ impl PtyInput {
         {
             bail!("A paste may hold no control characters other than newline and tab");
         }
-        let mut bytes = Vec::with_capacity(text.len() + 13);
-        bytes.extend_from_slice(b"\x1b[200~");
-        bytes.extend_from_slice(text.as_bytes());
-        bytes.extend_from_slice(b"\x1b[201~\r");
+        let bytes = paste_bytes(text);
         if crate::runtime::test_hooks::fail_next_enqueue() {
             bail!("Terminal input was not queued (test fault)");
         }

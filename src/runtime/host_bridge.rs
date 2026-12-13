@@ -641,6 +641,11 @@ pub struct HostBridge {
     /// the state dump (a test counts the writes themselves).
     #[cfg(debug_assertions)]
     host_interrupt_writes: u64,
+    /// Debug builds: the chat-paste hook's writes waiting for their
+    /// worker's answer, (session, sequence) → the hook's file name
+    /// (`ATEM_TEST_CHAT_PASTE`).
+    #[cfg(debug_assertions)]
+    test_pastes: HashMap<(String, u64), String>,
     /// Host-work's prompts `executing` at the start, waiting for their
     /// adopted worker's chat (`reconcile_host_work`): request id → what is
     /// reconciled.
@@ -1009,6 +1014,8 @@ impl HostBridge {
             drive_interrupt_reports: Vec::new(),
             #[cfg(debug_assertions)]
             host_interrupt_writes: 0,
+            #[cfg(debug_assertions)]
+            test_pastes: HashMap::new(),
             reconciling: BTreeMap::new(),
             #[cfg(debug_assertions)]
             drive_go: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -2164,6 +2171,8 @@ impl HostBridge {
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        self.chat_paste_pass(&mut cx);
         self.worker_reports(&mut cx);
         self.app_refusals(&mut app.hosted);
         let now = self.clock.now();
@@ -3161,6 +3170,41 @@ impl HostBridge {
         }
     }
 
+    // ── The chat-paste hook (debug builds, `ATEM_TEST_CHAT_PASTE`) ──
+
+    /// Pastes each text the hook asks for into its session as a chat
+    /// prompt is pasted (`BrokerSession::paste`), after the prompt's text
+    /// rules but without the chat's other checks (`ChatSession::submit`:
+    /// the agent may be busy, nothing is recorded): what a prompt written
+    /// during a turn does (`tests/force_send_capture.rs`). The write's
+    /// answer is reported by `write_result`.
+    #[cfg(debug_assertions)]
+    fn chat_paste_pass(&mut self, cx: &mut Cx) {
+        use super::test_hooks;
+        for paste in test_hooks::chat_pastes() {
+            let mut line = json!({"file": paste.file});
+            let pasted = paste.what.and_then(|(sid, text)| {
+                crate::chat::session::clean_prompt(&text).map_err(str::to_string)?;
+                let session = session_of(cx, &sid)
+                    .filter(|s| s.is_live())
+                    .ok_or_else(|| "no such live session".to_string())?;
+                let seq = session.paste(&text, None).map_err(|e| e.to_string())?;
+                Ok((sid, seq, crate::pty_session::paste_bytes(&text)))
+            });
+            match pasted {
+                Ok((sid, seq, bytes)) => {
+                    line["session_id"] = sid.clone().into();
+                    line["seq"] = seq.into();
+                    line["bytes"] = String::from_utf8_lossy(&bytes).into();
+                    self.test_pastes.insert((sid, seq), paste.file);
+                }
+                Err(error) => line["error"] = error.into(),
+            }
+            line["at_ms"] = wall_ms().into();
+            test_hooks::chat_pasted(&line);
+        }
+    }
+
     // ── The drive hook (debug builds, `ATEM_TEST_HOST_WORK_DRIVE`) ──
     // The delegated fixtures play host-work's side (session-v1 R9.14)
     // through these, as its dispatcher and its interrupt intents do.
@@ -3819,6 +3863,13 @@ impl HostBridge {
     }
 
     fn write_result(&mut self, sid: &str, result: WriteOutcome, cx: &mut Cx) {
+        #[cfg(debug_assertions)]
+        if let Some(file) = self.test_pastes.remove(&(sid.to_string(), result.seq)) {
+            super::test_hooks::chat_pasted(&json!({"file": file, "seq": result.seq,
+                "ok": result.ok, "dropped": result.dropped, "no_effect": result.no_effect,
+                "consumed": result.consumed, "error": result.error, "at_ms": wall_ms()}));
+            return;
+        }
         let Some(pending) = self.pending.remove(&(sid.to_string(), result.seq)) else {
             return;
         };

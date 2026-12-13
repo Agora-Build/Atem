@@ -262,6 +262,13 @@ impl EventReader {
             self.through = self.through.max(seq);
             match read_event(&path) {
                 Ok(text) => {
+                    // Debug builds, `ATEM_TEST_HOOK_EVENTS`: a copy first.
+                    crate::runtime::test_hooks::keep_hook_event(
+                        &self.dir,
+                        seq,
+                        &event,
+                        text.as_ref().map(|(t, at_ms)| (t.as_str(), *at_ms)),
+                    );
                     let _ = std::fs::remove_file(&path);
                     let raw = text.and_then(|(t, at_ms)| parse_event(&t, at_ms, seq));
                     match &raw {
