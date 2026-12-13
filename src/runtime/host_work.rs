@@ -3418,31 +3418,27 @@ pub fn ensure_config(dir: &Path) -> Result<bool> {
     Ok(created)
 }
 
-/// `atem runtime check`'s `Host senders after runtime restart:` text: what
-/// a start would decide ([`startup`], [`HostMode::senders_line`]), and
-/// `paused` where it would run host senders with agent hosting disabled in
+/// `atem runtime check`'s `Delegated tasks after runtime restart:` and
+/// `Host senders after runtime restart:` texts, from one read of what a
+/// start would decide ([`startup`]), so the two never disagree: the mode
+/// ([`HostMode::text`]) and host senders ([`HostMode::senders_line`]),
+/// each `paused` where it would run with agent hosting disabled in
 /// `config` (as the running host's `host_senders_status` would answer).
-fn senders_after_restart(dir: &Path, config: &Config) -> String {
+fn after_restart(dir: &Path, config: &Config) -> (String, String) {
     let (features, mode) = startup(dir);
-    match (&mode, features.senders, config.enabled) {
-        (HostMode::On { .. }, true, false) => {
-            "paused (opted in, but agent hosting is disabled: set `enabled = true` for the host to offer host senders)".into()
-        }
-        _ => mode.senders_line(features.senders, &super::state_dir(dir).join(STORE_FILE)),
-    }
-}
-
-/// `atem runtime check`'s `Delegated tasks after runtime restart:` text:
-/// what a start would decide ([`startup`], [`HostMode::text`]), and
-/// `paused` where it would run delegated host work with agent hosting
-/// disabled in `config`.
-fn delegated_after_restart(dir: &Path, config: &Config) -> String {
-    match startup(dir).1 {
+    let delegated = match &mode {
         HostMode::On { by } if !config.enabled => format!(
             "paused (opted in: {by}, but agent hosting is disabled: set `enabled = true` for the host to run delegated tasks)"
         ),
         mode => mode.text(),
-    }
+    };
+    let senders = match (&mode, features.senders, config.enabled) {
+        (HostMode::On { .. }, true, false) => {
+            "paused (opted in, but agent hosting is disabled: set `enabled = true` for the host to offer host senders)".into()
+        }
+        _ => mode.senders_line(features.senders, &super::state_dir(dir).join(STORE_FILE)),
+    };
+    (delegated, senders)
 }
 
 /// What `atem runtime check` checks, as this build reads it: the file (an
@@ -3571,14 +3567,9 @@ fn bounds_lines(config: &Config) -> Vec<String> {
 pub fn check(dir: &Path) -> Result<()> {
     let paired = paired_member(dir);
     let config = validate(dir)?;
-    println!(
-        "Delegated tasks after runtime restart: {}",
-        delegated_after_restart(dir, &config)
-    );
-    println!(
-        "Host senders after runtime restart: {}",
-        senders_after_restart(dir, &config)
-    );
+    let (delegated, senders) = after_restart(dir, &config);
+    println!("Delegated tasks after runtime restart: {delegated}");
+    println!("Host senders after runtime restart: {senders}");
     println!("Instance labels: {}", config.instance.labels.join(", "));
     println!(
         "Collaboration: {}; per_hour = {}; per_workflow = {}; result_timeout = {}",
@@ -6765,9 +6756,30 @@ profile_id = "backend-codex"
         assert!(!config.enabled);
         assert_eq!(config.workspaces.roots, ["~/Dev"]);
         assert!(config.profiles.is_empty() && config.routes.is_empty());
-        // Both opt-ins shown, off.
-        assert_eq!(config.delegated.enabled, Some(false));
+        // Both opt-ins shown, off: `[delegated]`'s key commented out.
+        assert_eq!(config.delegated.enabled, None);
         assert!(!config.host_senders.enabled && config.opted_in_by().is_none());
+    }
+
+    /// The installed example with only `[host_senders] enabled = true` set
+    /// (R-D1): it loads, opted in by `[host_senders]`, which turns
+    /// delegated tasks on too; nothing beside it says `false`.
+    #[test]
+    fn the_example_with_host_senders_on_loads_opted_in_by_host_senders() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = EXAMPLE.replace(
+            "[host_senders]\nenabled = false",
+            "[host_senders]\nenabled = true",
+        );
+        assert_ne!(on, EXAMPLE);
+        write_config(dir.path(), &on);
+        let config = Config::load(dir.path()).unwrap();
+        assert!(config.host_senders.enabled);
+        assert_eq!(config.delegated.enabled, None);
+        assert_eq!(
+            config.opted_in_by(),
+            Some("runtime.toml [host_senders] enabled = true")
+        );
     }
 
     #[test]
@@ -6967,7 +6979,7 @@ profile_id = "backend-codex"
         let dir = tempfile::tempdir().unwrap();
         let line = |text: &str| {
             write_config(dir.path(), text);
-            senders_after_restart(dir.path(), &Config::load(dir.path()).unwrap())
+            after_restart(dir.path(), &Config::load(dir.path()).unwrap()).1
         };
         let base = PROFILE.replace(
             "provider = \"codex\"\n",
@@ -7078,21 +7090,42 @@ profile_id = "backend-codex"
         );
     }
 
+    /// `[delegated] enabled = false` alone is not opted in, as a missing
+    /// key isn't: with something kept in the store (a control state never
+    /// read in full), the start runs controls only (review minor 6).
+    #[test]
+    fn delegated_false_alone_keeps_only_what_the_store_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), &DELEGATED_ON.replace("true", "false"));
+        let store = Store::open(&crate::runtime::state_dir(dir.path())).unwrap();
+        super::super::delegated::feeds::FeedStore::prepare(&store).unwrap();
+        let unread = Kept {
+            controls: true,
+            unread: true,
+            ..Kept::default()
+        };
+        let controls = HostFeatures {
+            controls: true,
+            ..HostFeatures::default()
+        };
+        assert_eq!(
+            startup(dir.path()),
+            (controls, HostMode::ControlsOnly(Ok(unread)))
+        );
+    }
+
     /// `atem runtime check`'s `Delegated tasks after runtime restart:` (the
     /// owner's decision, 2026-12-13): on and by what, `paused` opted in
     /// with agent hosting disabled, controls only as the start's line says
     /// it, or off. `Host senders after runtime restart:` stays about host
     /// senders: `disabled` with `[delegated]` alone, hosting on or off.
+    /// Both from one read of the start's decision ([`after_restart`]).
     #[test]
     fn runtime_check_says_what_runs_of_delegated_tasks() {
         let dir = tempfile::tempdir().unwrap();
         let lines = |text: &str| {
             write_config(dir.path(), text);
-            let config = Config::load(dir.path()).unwrap();
-            (
-                delegated_after_restart(dir.path(), &config),
-                senders_after_restart(dir.path(), &config),
-            )
+            after_restart(dir.path(), &Config::load(dir.path()).unwrap())
         };
         let base = PROFILE.replace(
             "provider = \"codex\"\n",

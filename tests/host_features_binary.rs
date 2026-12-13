@@ -891,7 +891,11 @@ fn the_delegated_opt_in_alone_runs_delegated_work_without_host_senders() {
     };
     features(&rig, true);
 
+    // The fake Station keeps its calls per link (`sent_on`): from here on
+    // `calls` reads only the restarted runtime's new link.
+    let before = rig.link;
     rig.restart_opted("");
+    assert_ne!(rig.link, before, "a new link");
     serve_until_verified(&rig.station, rig.link, false);
     assert!(
         rig.runtime_log().contains(
