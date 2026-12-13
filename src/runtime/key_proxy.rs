@@ -1,32 +1,65 @@
 //! A per-session key proxy on 127.0.0.1, for the `credentials` sign-in mode
-//! (designs/agent-auth.md §2). The agent gets `ANTHROPIC_BASE_URL` pointing
+//! (designs/agent-auth.md §2; designs/e2e-encryption.md "The `credentials`
+//! launch mode", Atem #237). The agent gets `ANTHROPIC_BASE_URL` pointing
 //! here and a random session token as `ANTHROPIC_AUTH_TOKEN` ([`agent_env`]);
 //! the proxy checks the token, puts the real key from a [`KeySource`] in its
 //! place and forwards to the key's upstream, streaming both bodies. The key
 //! never enters the agent.
 //!
 //! Answers the proxy gives itself, all `{"type":"error","error":{"type":…,
-//! "message":…}}`:
+//! "message":…}}`, the message naming #237's code where there is one. Every
+//! 401, 403, 404, 405 and 413 also carries `Connection: close`.
 //!
 //! | Cause | Status | `error.type` |
 //! |---|---|---|
-//! | `Host` other than `127.0.0.1:<port>` or `localhost:<port>` | 403 | `permission_error` |
+//! | `Host` other than `127.0.0.1:<port>` or `localhost:<port>` (or two `Host` headers) | 403 | `permission_error` |
 //! | missing or wrong session token | 401 | `authentication_error` |
 //! | path not in `allowed_paths` | 404 | `not_found_error` |
+//! | method not allowed for the path (`Allow` names it; nothing is forwarded) | 405 | `invalid_request_error` |
 //! | body over `max_body_bytes` | 413 | `request_too_large` |
-//! | [`ProxyRefusal::NoKey`] | 401 | `authentication_error` |
-//! | [`ProxyRefusal::NoGrant`], [`ProxyRefusal::Integrity`], a key that isn't a valid header value | 403 | `permission_error` |
-//! | [`ProxyRefusal::Locked`], [`ProxyRefusal::Unavailable`] | 503 | `api_error` |
-//! | the key's `base_url` isn't `https` (or has userinfo, a query or fragment) | 502 | `api_error` |
+//! | [`ProxyRefusal::NoKey`] (`no_key`) | 401 | `authentication_error` |
+//! | [`ProxyRefusal::NoGrant`] (`cred_no_grant`), [`ProxyRefusal::Integrity`] (`cred_integrity`) | 403 | `permission_error` |
+//! | a key that isn't 1–4096 bytes of 0x21–0x7e (`no_key`, `key_invalid`), a base URL [`base_url_ok`] refuses (`no_key`, `base_url_invalid`) | 403 | `permission_error` |
+//! | [`ProxyRefusal::Locked`] (`cred_locked`), [`ProxyRefusal::Unavailable`] (`cred_unavailable`) | 503 | `api_error` |
 //! | upstream unreachable | 502 | `api_error` |
-//! | no upstream response head within `idle_timeout` | 504 | `api_error` |
+//! | request body stalled for `idle_timeout` | 502 | `api_error` |
+//! | no upstream response head within `idle_timeout` of the request body's end | 504 | `api_error` |
 //!
 //! Anthropic's SDKs don't retry a 401 or 403 and do retry a 503 with backoff,
 //! so a refusal that waiting can't fix ends the turn at once, while an unlock
 //! during the retries recovers.
 //!
+//! Methods: `/v1/messages` and `/v1/messages/count_tokens` take POST only,
+//! `/v1/models` and `/v1/models/*` GET only; any other path an
+//! `allowed_paths` rule adds takes POST ([`methods_for`]).
+//!
 //! Everything else, the upstream's own errors included, passes through as
 //! sent. Nothing here logs; keys and the token appear in no `Debug` output.
+//!
+//! The upstream client is rebuilt whenever the source hands out a different
+//! key or refuses one, so no pooled connection outlives the key it carried
+//! (idle ones close after 10 s anyway). It honours the worker's
+//! `HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`; through such a proxy the request is
+//! a `CONNECT` and TLS stays end to end with the upstream.
+//!
+//! Residuals: a key is zeroized where this module owns it ([`KeyHeader`],
+//! the `Authorization` line it formats), but the header value handed to
+//! hyper and reqwest, and their and the TLS stack's transient buffers, are
+//! copies nobody wipes. The response head timeout starts when the request
+//! body has been fully handed to reqwest, not when the last byte left the
+//! socket.
+//!
+//! Wiring prerequisites (the PR that starts it in a worker; recorded here,
+//! not built):
+//! - The worker stops the agent's process group before it closes the proxy.
+//!   Check whether Claude Code's background sessions carry
+//!   `ANTHROPIC_BASE_URL` into a process the worker doesn't own.
+//! - The agent's `NO_PROXY` and `no_proxy` get `127.0.0.1,localhost`
+//!   appended to the existing value, de-duplicated, never replaced.
+//! - The worker runs with `PR_SET_DUMPABLE=0`; the token never goes into
+//!   `spec.json`, argv or the broker.
+//! - To evaluate: `ANTHROPIC_UNIX_SOCKET` with a 0600 socket instead of a
+//!   TCP port, keeping the token as a second check.
 use anyhow::{Context, bail};
 use futures_util::stream;
 use hyper::body::{Bytes, HttpBody};
@@ -39,11 +72,11 @@ use std::convert::Infallible;
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use zeroize::Zeroizing;
 
@@ -52,9 +85,12 @@ pub trait KeySource: Send + Sync + 'static {
     /// The key to forward with. Called on the async runtime for each request,
     /// so it must not block: the implementer caches and refreshes.
     fn current(&self) -> Result<Arc<UpstreamKey>, ProxyRefusal>;
-    /// The upstream answered 401 to the current key: refresh before the next
-    /// `current()`.
-    fn invalidate(&self);
+    /// The upstream answered 401 to `key`: refresh before the next
+    /// `current()`. The proxy calls this at most once per 10 s, however many
+    /// requests get a 401. `key` is the one that request carried, so a source
+    /// that has swapped in a newer key meanwhile ignores the call
+    /// (`Arc::ptr_eq` against its own).
+    fn invalidate(&self, key: &Arc<UpstreamKey>);
 }
 
 pub struct UpstreamKey {
@@ -160,8 +196,11 @@ pub fn agent_env(p: &KeyProxy) -> [(&'static str, String); 2] {
     ]
 }
 
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The least time between two `invalidate` calls.
+const INVALIDATE_GAP: Duration = Duration::from_secs(10);
 
 pub async fn start(src: Arc<dyn KeySource>, limits: ProxyLimits) -> anyhow::Result<KeyProxy> {
     if limits.max_connections == 0 || limits.max_body_bytes == 0 || limits.idle_timeout.is_zero() {
@@ -184,7 +223,8 @@ pub async fn start(src: Arc<dyn KeySource>, limits: ProxyLimits) -> anyhow::Resu
         port: addr.port(),
         paths,
         limits,
-        client,
+        client: Mutex::new(Pooled { client, key: None }),
+        invalidated_at: Mutex::new(None),
     });
     let (stop, stopped) = watch::channel(());
     let task = tokio::spawn(accept_loop(listener, shared, stopped));
@@ -202,7 +242,46 @@ struct Shared {
     port: u16,
     paths: Vec<PathRule>,
     limits: ProxyLimits,
+    client: Mutex<Pooled>,
+    invalidated_at: Mutex<Option<Instant>>,
+}
+
+/// The upstream client and the key it was built for. Weak, so this never
+/// keeps a dropped key's memory (and its zeroizing) waiting.
+struct Pooled {
     client: reqwest::Client,
+    key: Option<Weak<UpstreamKey>>,
+}
+
+impl Shared {
+    /// A client that has only ever carried `key` (`None`: the source has no
+    /// key, so the pool is dropped). A different key rebuilds it.
+    fn client_for(&self, key: Option<&Arc<UpstreamKey>>) -> Option<reqwest::Client> {
+        let mut up = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        let same = match (key, &up.key) {
+            (Some(k), Some(w)) => Weak::ptr_eq(&Arc::downgrade(k), w),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            up.client = upstream_client(&self.limits).ok()?;
+            up.key = key.map(Arc::downgrade);
+        }
+        Some(up.client.clone())
+    }
+
+    /// True for the first 401 in `INVALIDATE_GAP`.
+    fn invalidation_due(&self) -> bool {
+        let mut last = self
+            .invalidated_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let due = last.is_none_or(|t| t.elapsed() >= INVALIDATE_GAP);
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
+    }
 }
 
 fn new_token() -> Zeroizing<String> {
@@ -225,6 +304,7 @@ fn upstream_client(limits: &ProxyLimits) -> anyhow::Result<reqwest::Client> {
         .no_brotli()
         .no_deflate()
         .connect_timeout(CONNECT_TIMEOUT)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .tcp_keepalive(Some(Duration::from_secs(60)));
     #[cfg(test)]
     let builder = if limits.allow_http_loopback {
@@ -306,20 +386,42 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
             "Atem key proxy: path not forwarded",
         );
     }
+    if !methods_for(uri.path()).contains(&req.method().as_str()) {
+        let mut resp = error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "invalid_request_error",
+            "Atem key proxy: method not allowed for this path",
+        );
+        let allow = methods_for(uri.path()).join(", ");
+        if let Ok(allow) = HeaderValue::from_str(&allow) {
+            resp.headers_mut().insert(header::ALLOW, allow);
+        }
+        return resp;
+    }
     let limits = &shared.limits;
     if declared_length(req.headers()).is_some_and(|n| n > limits.max_body_bytes) {
         return too_large();
     }
     let key = match shared.src.current() {
         Ok(key) => key,
-        Err(refusal) => return refused(refusal),
+        Err(refusal) => {
+            // Nothing pooled may outlive a key the source took back.
+            let _ = shared.client_for(None);
+            return refused(refusal);
+        }
     };
     let target = uri.path_and_query().map_or("/", |pq| pq.as_str());
     let Some(url) = upstream_url(&key.base_url, target, http_loopback(limits)) else {
+        return no_key("base_url_invalid", "the key's base URL is not allowed");
+    };
+    let Some((name, value)) = key_header(&key.header) else {
+        return no_key("key_invalid", "the key is not usable as a header");
+    };
+    let Some(client) = shared.client_for(Some(&key)) else {
         return error(
             StatusCode::BAD_GATEWAY,
             "api_error",
-            "Atem key proxy: the key's base URL is not allowed (https only)",
+            "Atem key proxy: the upstream client could not be built",
         );
     };
     let (parts, body) = req.into_parts();
@@ -328,22 +430,40 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
         headers.remove(name);
     }
     headers.remove("x-api-key");
-    let Some((name, value)) = key_header(&key.header) else {
-        return refused(ProxyRefusal::Integrity);
-    };
     headers.insert(name, value);
 
-    let mut upstream = shared.client.request(parts.method, url).headers(headers);
+    let mut upstream = client.request(parts.method, url).headers(headers);
     let over = Arc::new(AtomicBool::new(false));
-    if !body.is_end_stream() {
+    let body_sent = Arc::new(Notify::new());
+    let has_body = !body.is_end_stream();
+    if has_body {
         upstream = upstream.body(capped(
             body,
             limits.max_body_bytes,
             limits.idle_timeout,
+            declared_length(&parts.headers),
             over.clone(),
+            body_sent.clone(),
         ));
     }
-    let resp = match tokio::time::timeout(limits.idle_timeout, upstream.send()).await {
+    let send = upstream.send();
+    tokio::pin!(send);
+    // The head timeout runs from the end of the request body, so a slow
+    // upload isn't cut as an unanswered request (the body's own gaps are
+    // bounded by `idle_timeout`).
+    let early = if has_body {
+        tokio::select! {
+            sent = &mut send => Some(sent),
+            _ = body_sent.notified() => None,
+        }
+    } else {
+        None
+    };
+    let sent = match early {
+        Some(sent) => Ok(sent),
+        None => tokio::time::timeout(limits.idle_timeout, &mut send).await,
+    };
+    let resp = match sent {
         Ok(Ok(resp)) => resp,
         Ok(Err(_)) if over.load(Ordering::SeqCst) => return too_large(),
         Ok(Err(_)) => {
@@ -361,14 +481,23 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
             );
         }
     };
-    if resp.status() == StatusCode::UNAUTHORIZED {
-        shared.src.invalidate();
+    if resp.status() == StatusCode::UNAUTHORIZED && shared.invalidation_due() {
+        shared.src.invalidate(&key);
     }
     let mut out = Response::new(Body::empty());
     *out.status_mut() = resp.status();
     *out.headers_mut() = forwardable(resp.headers());
     *out.body_mut() = Body::wrap_stream(streamed(resp, limits.idle_timeout));
     out
+}
+
+/// The methods a path takes (see the module doc).
+fn methods_for(path: &str) -> &'static [&'static str] {
+    if path == "/v1/models" || path.starts_with("/v1/models/") {
+        &["GET"]
+    } else {
+        &["POST"]
+    }
 }
 
 fn host_ok(headers: &HeaderMap, port: u16) -> bool {
@@ -397,6 +526,9 @@ fn token_ok(headers: &HeaderMap, token: &str) -> bool {
 }
 
 fn declared_length(headers: &HeaderMap) -> Option<u64> {
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        return None;
+    }
     headers
         .get(header::CONTENT_LENGTH)?
         .to_str()
@@ -424,10 +556,16 @@ fn forwardable(headers: &HeaderMap) -> HeaderMap {
         .flat_map(|v| v.split(','))
         .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
         .collect();
+    // A length beside a transfer coding is smuggling's other half: drop it.
+    let chunked = headers.contains_key(header::TRANSFER_ENCODING);
     let mut out = HeaderMap::with_capacity(headers.len());
     for (name, value) in headers {
         let n = name.as_str();
-        if HOP_BY_HOP.contains(&n) || n.starts_with("proxy-") || listed.contains(name) {
+        if HOP_BY_HOP.contains(&n)
+            || n.starts_with("proxy-")
+            || listed.contains(name)
+            || (chunked && name == header::CONTENT_LENGTH)
+        {
             continue;
         }
         out.append(name.clone(), value.clone());
@@ -435,17 +573,23 @@ fn forwardable(headers: &HeaderMap) -> HeaderMap {
     out
 }
 
+/// 1 to 4,096 bytes of visible ASCII (0x21 to 0x7e), #237's key rule.
+fn key_ok(key: &str) -> bool {
+    (1..=4096).contains(&key.len()) && key.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
 /// The header value is a copy hyper and reqwest own, so it isn't zeroized.
 fn key_header(key: &KeyHeader) -> Option<(HeaderName, HeaderValue)> {
     let (name, mut value) = match key {
-        KeyHeader::XApiKey(k) => (
+        KeyHeader::XApiKey(k) if key_ok(k) => (
             HeaderName::from_static("x-api-key"),
             HeaderValue::from_str(k).ok()?,
         ),
-        KeyHeader::Bearer(t) => {
+        KeyHeader::Bearer(t) if key_ok(t) => {
             let line = Zeroizing::new(format!("Bearer {}", t.as_str()));
             (header::AUTHORIZATION, HeaderValue::from_str(&line).ok()?)
         }
+        _ => return None,
     };
     value.set_sensitive(true);
     Some((name, value))
@@ -461,19 +605,60 @@ fn http_loopback(_: &ProxyLimits) -> bool {
     false
 }
 
+/// #237's rule for a key's `ANTHROPIC_BASE_URL`: `https://`, a DNS name
+/// (labels of 1 to 63 letters, digits and hyphens, none starting or ending
+/// with one, no empty label or trailing dot, at most 253 bytes, the last
+/// label holding a letter: so no IP literal), an optional `:port` of 1 to
+/// 65535, an optional path; visible ASCII only, no user info, `?` or `#`, at
+/// most 2,048 bytes. The shared core's validator replaces this once
+/// `resolve_anthropic` lands.
+fn base_url_ok(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if url.len() > 2048 || !url.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return false;
+    }
+    if rest.contains(['?', '#', '@', '\\']) {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if let Some(port) = port
+        && !(port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p != 0))
+    {
+        return false;
+    }
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && host
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.bytes().any(|b| b.is_ascii_alphabetic()))
+}
+
 /// The key's base URL with `target` (an allowed path and its query)
 /// appended, or `None` if the base isn't one to send a key to.
 fn upstream_url(base_url: &str, target: &str, http_loopback: bool) -> Option<reqwest::Url> {
+    let loopback_http = http_loopback && base_url.starts_with("http://");
+    if !base_url_ok(base_url) && !loopback_http {
+        return None;
+    }
     let base = reqwest::Url::parse(base_url).ok()?;
-    let scheme_ok = match base.scheme() {
-        "https" => true,
-        "http" => {
-            http_loopback && matches!(base.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
-        }
-        _ => false,
-    };
-    if !scheme_ok
-        || base.cannot_be_a_base()
+    if loopback_http && !matches!(base.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) {
+        return None;
+    }
+    if base.cannot_be_a_base()
         || base.host_str().is_none_or(str::is_empty)
         || !base.username().is_empty()
         || base.password().is_some()
@@ -533,19 +718,35 @@ fn safe_segment(s: &str) -> bool {
 }
 
 /// The agent's body, chunk by chunk, failing once past `max` bytes (with
-/// `over` set) or after an `idle` gap.
-fn capped(body: Body, max: u64, idle: Duration, over: Arc<AtomicBool>) -> reqwest::Body {
+/// `over` set) or after an `idle` gap; `done` is notified once its last byte is handed on.
+fn capped(
+    body: Body,
+    max: u64,
+    idle: Duration,
+    declared: Option<u64>,
+    over: Arc<AtomicBool>,
+    done: Arc<Notify>,
+) -> reqwest::Body {
     let chunks = stream::unfold(Some((body, 0u64)), move |state| {
         let over = over.clone();
+        let done = done.clone();
         async move {
             let (mut body, seen) = state?;
             match tokio::time::timeout(idle, body.data()).await {
-                Ok(None) => None,
+                Ok(None) => {
+                    done.notify_one();
+                    None
+                }
                 Ok(Some(Ok(chunk))) => {
                     let seen = seen + chunk.len() as u64;
                     if seen > max {
                         over.store(true, Ordering::SeqCst);
                         return Some((Err(io::Error::other("request body over the limit")), None));
+                    }
+                    // With a `Content-Length` (forwarded as sent) hyper stops
+                    // polling at that many bytes, so the end is the last one.
+                    if declared == Some(seen) {
+                        done.notify_one();
                     }
                     Some((Ok(chunk), Some((body, seen))))
                 }
@@ -588,30 +789,40 @@ fn refused(refusal: ProxyRefusal) -> Response<Body> {
         ProxyRefusal::NoKey => (
             StatusCode::UNAUTHORIZED,
             "authentication_error",
-            "No Anthropic key in this workspace's Atem Credentials (project or global)",
+            "no_key: No Anthropic key in this workspace's Atem Credentials (project or global)",
         ),
         ProxyRefusal::NoGrant => (
             StatusCode::FORBIDDEN,
             "permission_error",
-            "This host has no grant to read the Anthropic key in Atem Credentials",
+            "cred_no_grant: This host has no grant to read the Anthropic key in Atem Credentials",
         ),
         ProxyRefusal::Integrity => (
             StatusCode::FORBIDDEN,
             "permission_error",
-            "Atem Credentials failed verification; the key was not used",
+            "cred_integrity: Atem Credentials failed verification; the key was not used",
         ),
         ProxyRefusal::Locked => (
             StatusCode::SERVICE_UNAVAILABLE,
             "api_error",
-            "Atem's credential agent is locked; unlock it on the host",
+            "cred_locked: Atem's credential agent is locked; unlock it on the host",
         ),
         ProxyRefusal::Unavailable => (
             StatusCode::SERVICE_UNAVAILABLE,
             "api_error",
-            "Atem Credentials are unavailable right now",
+            "cred_unavailable: Atem Credentials are unavailable right now",
         ),
     };
     error(status, kind, message)
+}
+
+/// A key whose form can't be used: #237's `no_key` with `detail`, never a
+/// request upstream.
+fn no_key(detail: &str, why: &str) -> Response<Body> {
+    error(
+        StatusCode::FORBIDDEN,
+        "permission_error",
+        &format!("no_key: {detail}: {why}"),
+    )
 }
 
 fn too_large() -> Response<Body> {
@@ -629,6 +840,10 @@ fn error(status: StatusCode, kind: &str, message: &str) -> Response<Body> {
     });
     let mut resp = Response::new(Body::from(body.to_string()));
     *resp.status_mut() = status;
+    if matches!(status.as_u16(), 401 | 403 | 404 | 405 | 413) {
+        resp.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -646,13 +861,10 @@ impl fmt::Debug for KeyHeader {
 }
 
 impl fmt::Debug for UpstreamKey {
+    /// The scheme and host only: a path or user info may name a secret.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let base_url = match reqwest::Url::parse(&self.base_url) {
-            Ok(mut url) => {
-                let _ = url.set_username("");
-                let _ = url.set_password(None);
-                url.to_string()
-            }
+            Ok(url) => format!("{}://{}", url.scheme(), url.host_str().unwrap_or("")),
             Err(_) => "<unparsable>".to_owned(),
         };
         f.debug_struct("UpstreamKey")

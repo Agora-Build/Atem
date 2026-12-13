@@ -90,6 +90,8 @@ impl Upstream {
 struct FakeKeys {
     answer: Mutex<Result<Arc<UpstreamKey>, ProxyRefusal>>,
     invalidated: AtomicUsize,
+    /// Invalidations that named the key then current.
+    dropped: AtomicUsize,
 }
 
 impl FakeKeys {
@@ -101,7 +103,12 @@ impl FakeKeys {
         Arc::new(FakeKeys {
             answer: Mutex::new(answer),
             invalidated: AtomicUsize::new(0),
+            dropped: AtomicUsize::new(0),
         })
+    }
+
+    fn set(&self, answer: Result<Arc<UpstreamKey>, ProxyRefusal>) {
+        *self.answer.lock().unwrap() = answer;
     }
 
     fn invalidated(&self) -> usize {
@@ -114,8 +121,17 @@ impl KeySource for FakeKeys {
         self.answer.lock().unwrap().clone()
     }
 
-    fn invalidate(&self) {
+    fn invalidate(&self, key: &Arc<UpstreamKey>) {
         self.invalidated.fetch_add(1, Ordering::SeqCst);
+        if self
+            .answer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_ok_and(|current| Arc::ptr_eq(current, key))
+        {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -148,10 +164,15 @@ fn url(proxy: &KeyProxy, target: &str) -> String {
 }
 
 /// The response head within `WAIT`, so a proxy that buffers fails rather
-/// than hangs.
+/// than hangs. GET for the models paths, POST for the rest.
 async fn post(proxy: &KeyProxy, target: &str) -> reqwest::Response {
+    let method = if target.starts_with("/v1/models") {
+        Method::GET
+    } else {
+        Method::POST
+    };
     let send = client()
-        .post(url(proxy, target))
+        .request(method, url(proxy, target))
         .bearer_auth(proxy.token())
         .header("content-type", "application/json")
         .body(r#"{"model":"m","messages":[]}"#)
@@ -171,8 +192,8 @@ async fn assert_error(resp: reqwest::Response, status: u16, kind: &str) {
     assert!(body["error"]["message"].is_string());
 }
 
-/// One raw HTTP/1.1 exchange (`Connection: close`); the status code.
-async fn raw_status(port: u16, request: &str) -> u16 {
+/// One raw HTTP/1.1 exchange read to the connection's end: the whole answer.
+async fn raw_answer(port: u16, request: &str) -> String {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .await
         .unwrap();
@@ -182,7 +203,12 @@ async fn raw_status(port: u16, request: &str) -> u16 {
         .await
         .unwrap()
         .unwrap();
-    let answer = String::from_utf8_lossy(&answer);
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// The status code of [`raw_answer`].
+async fn raw_status(port: u16, request: &str) -> u16 {
+    let answer = raw_answer(port, request).await;
     answer
         .strip_prefix("HTTP/1.1 ")
         .and_then(|rest| rest.get(..3))
@@ -677,28 +703,38 @@ async fn path_rules_are_configurable_and_checked() {
 #[tokio::test]
 async fn key_source_refusals_map_to_anthropic_errors() {
     let cases = [
-        (ProxyRefusal::NoKey, 401, "authentication_error"),
-        (ProxyRefusal::NoGrant, 403, "permission_error"),
-        (ProxyRefusal::Integrity, 403, "permission_error"),
-        (ProxyRefusal::Locked, 503, "api_error"),
-        (ProxyRefusal::Unavailable, 503, "api_error"),
+        (ProxyRefusal::NoKey, 401, "authentication_error", "no_key"),
+        (
+            ProxyRefusal::NoGrant,
+            403,
+            "permission_error",
+            "cred_no_grant",
+        ),
+        (
+            ProxyRefusal::Integrity,
+            403,
+            "permission_error",
+            "cred_integrity",
+        ),
+        (ProxyRefusal::Locked, 503, "api_error", "cred_locked"),
+        (
+            ProxyRefusal::Unavailable,
+            503,
+            "api_error",
+            "cred_unavailable",
+        ),
     ];
-    for (refusal, status, kind) in cases {
+    for (refusal, status, kind, code) in cases {
         let keys = FakeKeys::answering(Err(refusal));
         let proxy = proxy_for(&keys, limits()).await;
-        assert_error(post(&proxy, "/v1/messages").await, status, kind).await;
+        let resp = post(&proxy, "/v1/messages").await;
+        assert_eq!(resp.status().as_u16(), status);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], kind);
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(&format!("{code}:")), "{message}");
         assert_eq!(keys.invalidated(), 0);
     }
-}
-
-#[tokio::test]
-async fn a_key_that_is_not_a_header_value_is_an_integrity_refusal() {
-    let up = Upstream::ok().await;
-    let header = KeyHeader::XApiKey(Zeroizing::new("sk-dummy\r\nx-injected: 1".to_owned()));
-    let keys = FakeKeys::new(up.base(), header);
-    let proxy = proxy_for(&keys, limits()).await;
-    assert_error(post(&proxy, "/v1/messages").await, 403, "permission_error").await;
-    assert!(up.seen().is_empty());
 }
 
 #[tokio::test]
@@ -727,8 +763,387 @@ async fn an_upstream_401_invalidates_once_and_passes_through() {
 
     assert_eq!(post(&proxy, "/v1/models").await.status(), 200);
     assert_eq!(keys.invalidated(), 1);
+    // More 401s within 10 s don't invalidate again.
     assert_eq!(post(&proxy, "/v1/messages").await.status(), 401);
-    assert_eq!(keys.invalidated(), 2);
+    assert_eq!(post(&proxy, "/v1/messages").await.status(), 401);
+    assert_eq!(keys.invalidated(), 1);
+    assert_eq!(keys.dropped.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_key_of_the_wrong_form_is_refused_before_a_request_goes() {
+    let up = Upstream::ok().await;
+    let long = "k".repeat(4097);
+    let bad = [
+        "sk-dummy\r\nx-injected: 1",
+        "sk-dummy\nx-injected: 1",
+        "sk dummy",
+        "sk-dümmy",
+        "sk-dummy\x7f",
+        "",
+        long.as_str(),
+    ];
+    for key in bad {
+        for header in [
+            KeyHeader::XApiKey(Zeroizing::new(key.to_owned())),
+            KeyHeader::Bearer(Zeroizing::new(key.to_owned())),
+        ] {
+            let keys = FakeKeys::new(up.base(), header);
+            let proxy = proxy_for(&keys, limits()).await;
+            let resp = post(&proxy, "/v1/messages").await;
+            assert_eq!(resp.status(), 403, "{key:?}");
+            let body: serde_json::Value = resp.json().await.unwrap();
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.starts_with("no_key: key_invalid"), "{message}");
+        }
+    }
+    assert!(up.seen().is_empty());
+
+    // The bounds themselves are fine.
+    let edge = "k".repeat(4096);
+    for key in ["a", "~!", edge.as_str()] {
+        let keys = FakeKeys::new(up.base(), KeyHeader::Bearer(Zeroizing::new(key.into())));
+        let proxy = proxy_for(&keys, limits()).await;
+        assert_eq!(post(&proxy, "/v1/messages").await.status(), 200);
+    }
+}
+
+/// The source to change and the key to change it to.
+type Swap = (Arc<FakeKeys>, Arc<UpstreamKey>);
+
+#[tokio::test]
+async fn a_401_for_an_old_key_names_that_key_not_the_new_one() {
+    let slot: Arc<Mutex<Option<Swap>>> = Arc::default();
+    let swap = slot.clone();
+    let up = Upstream::start(move |_| {
+        // The source gets a new key while the request is in flight.
+        if let Some((keys, new)) = swap.lock().unwrap().take() {
+            keys.set(Ok(new));
+        }
+        async {
+            Response::builder()
+                .status(401)
+                .body(Body::from("{}"))
+                .unwrap()
+        }
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let fresh = Arc::new(UpstreamKey {
+        base_url: up.base(),
+        header: KeyHeader::XApiKey(Zeroizing::new("sk-ant-dummy-new".to_owned())),
+    });
+    *slot.lock().unwrap() = Some((keys.clone(), fresh.clone()));
+    let proxy = proxy_for(&keys, limits()).await;
+    assert_eq!(post(&proxy, "/v1/messages").await.status(), 401);
+    assert_eq!(keys.invalidated(), 1);
+    assert_eq!(
+        keys.dropped.load(Ordering::SeqCst),
+        0,
+        "the new key dropped"
+    );
+    assert!(Arc::ptr_eq(
+        keys.answer.lock().unwrap().as_ref().unwrap(),
+        &fresh
+    ));
+}
+
+#[tokio::test]
+async fn only_the_right_methods_reach_the_upstream() {
+    let up = Upstream::ok().await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    let port = proxy.port();
+    let token = proxy.token().to_owned();
+    let all = [
+        "GET", "POST", "PUT", "DELETE", "TRACE", "OPTIONS", "HEAD", "PATCH",
+    ];
+    for (target, allow) in [
+        ("/v1/messages", "POST"),
+        ("/v1/messages/count_tokens", "POST"),
+        ("/v1/models", "GET"),
+        ("/v1/models/claude-x", "GET"),
+    ] {
+        for method in all.into_iter().filter(|m| *m != allow) {
+            let request = format!(
+                "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Authorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let answer = raw_answer(port, &request).await;
+            assert!(
+                answer.starts_with("HTTP/1.1 405"),
+                "{method} {target}: {answer}"
+            );
+            let lower = answer.to_ascii_lowercase();
+            assert!(
+                lower.contains(&format!("allow: {}", allow.to_ascii_lowercase())),
+                "{answer}"
+            );
+            assert!(lower.contains("connection: close"), "{answer}");
+        }
+    }
+    assert!(up.seen().is_empty(), "a refused method was forwarded");
+    assert_eq!(post(&proxy, "/v1/messages").await.status(), 200);
+    assert_eq!(post(&proxy, "/v1/models").await.status(), 200);
+    assert_eq!(up.seen().len(), 2);
+}
+
+#[tokio::test]
+async fn refusals_close_the_connection() {
+    let up = Upstream::ok().await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let small = ProxyLimits {
+        max_body_bytes: 8,
+        ..limits()
+    };
+    let proxy = proxy_for(&keys, small).await;
+    let port = proxy.port();
+    let token = proxy.token();
+    let auth = format!("Authorization: Bearer {token}\r\n");
+    let requests = [
+        (
+            403,
+            format!("GET /v1/models HTTP/1.1\r\nHost: evil:{port}\r\n\r\n"),
+        ),
+        (
+            401,
+            format!("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        ),
+        (
+            404,
+            format!("GET /x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}\r\n"),
+        ),
+        (
+            405,
+            format!("PUT /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}\r\n"),
+        ),
+        (
+            413,
+            format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}\
+                 Content-Length: 99\r\n\r\n"
+            ),
+        ),
+    ];
+    for (status, request) in requests {
+        // No `Connection: close` from the client: the proxy's own ends it.
+        let answer = raw_answer(port, &request).await;
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            "{answer}"
+        );
+        assert!(
+            answer.to_ascii_lowercase().contains("connection: close"),
+            "{answer}"
+        );
+    }
+}
+
+fn test_shared(keys: &Arc<FakeKeys>, port: u16) -> Shared {
+    Shared {
+        src: keys.clone(),
+        token: Zeroizing::new(String::new()),
+        port,
+        paths: Vec::new(),
+        limits: limits(),
+        client: Mutex::new(Pooled {
+            client: client(),
+            key: None,
+        }),
+        invalidated_at: Mutex::new(None),
+    }
+}
+
+#[tokio::test]
+async fn invalidations_are_spaced_by_the_gap() {
+    assert_eq!(INVALIDATE_GAP, Duration::from_secs(10));
+    let keys = FakeKeys::new("https://api.anthropic.com".into(), api_key());
+    let shared = test_shared(&keys, 1);
+    assert!(shared.invalidation_due());
+    assert!(!shared.invalidation_due());
+    *shared.invalidated_at.lock().unwrap() = Some(std::time::Instant::now() - INVALIDATE_GAP);
+    assert!(shared.invalidation_due());
+}
+
+#[tokio::test]
+async fn the_client_is_rebuilt_when_the_key_changes_or_goes() {
+    let keys = FakeKeys::new("https://api.anthropic.com".into(), api_key());
+    let shared = test_shared(&keys, 1);
+    let first = keys.current().unwrap();
+    assert!(shared.client_for(Some(&first)).is_some());
+    let built = shared.client.lock().unwrap().key.clone().unwrap();
+    assert!(Weak::ptr_eq(&built, &Arc::downgrade(&first)));
+    // The same key keeps its client; another one, or none, rebuilds.
+    assert!(shared.client_for(Some(&first)).is_some());
+    let second = Arc::new(UpstreamKey {
+        base_url: "https://api.anthropic.com".into(),
+        header: api_key(),
+    });
+    assert!(shared.client_for(Some(&second)).is_some());
+    let built = shared.client.lock().unwrap().key.clone().unwrap();
+    assert!(Weak::ptr_eq(&built, &Arc::downgrade(&second)));
+    assert!(shared.client_for(None).is_some());
+    assert!(shared.client.lock().unwrap().key.is_none());
+    // It holds no strong count: a key's memory goes with its last owner.
+    assert_eq!(Arc::strong_count(&second), 1);
+    assert_eq!(Arc::strong_count(&first), 2);
+}
+
+#[tokio::test]
+async fn the_head_timeout_is_a_504() {
+    let up = Upstream::start(|_| async {
+        sleep(Duration::from_secs(30)).await;
+        Response::new(Body::empty())
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let quick = ProxyLimits {
+        idle_timeout: Duration::from_millis(300),
+        ..limits()
+    };
+    let proxy = proxy_for(&keys, quick).await;
+    assert_error(post(&proxy, "/v1/messages").await, 504, "api_error").await;
+}
+
+#[tokio::test]
+async fn a_slow_upload_is_not_a_head_timeout() {
+    // The body takes longer in total than `idle_timeout`, each gap within
+    // it, and the upstream answers only once it has read it all.
+    let up = Upstream::start(|req| async move {
+        let mut body = req.into_body();
+        while let Some(Ok(_)) = body.data().await {}
+        Response::new(Body::from("{}"))
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let quick = ProxyLimits {
+        idle_timeout: Duration::from_millis(600),
+        ..limits()
+    };
+    let proxy = proxy_for(&keys, quick).await;
+    let (mut tx, body) = Body::channel();
+    tokio::spawn(async move {
+        for _ in 0..4 {
+            sleep(Duration::from_millis(300)).await;
+            if tx.send_data(Bytes::from_static(b"x")).await.is_err() {
+                break;
+            }
+        }
+    });
+    let sent = client()
+        .post(url(&proxy, "/v1/messages"))
+        .bearer_auth(proxy.token())
+        .body(reqwest::Body::from(body))
+        .send();
+    let resp = timeout(WAIT, sent).await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn a_stalled_request_body_is_cut() {
+    let up = Upstream::start(|req| async move {
+        let mut body = req.into_body();
+        while let Some(Ok(_)) = body.data().await {}
+        Response::new(Body::from("{}"))
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let quick = ProxyLimits {
+        idle_timeout: Duration::from_millis(300),
+        ..limits()
+    };
+    let proxy = proxy_for(&keys, quick).await;
+    let (mut tx, body) = Body::channel();
+    tx.send_data(Bytes::from_static(b"{")).await.unwrap();
+    // `tx` stays open and silent.
+    let sent = client()
+        .post(url(&proxy, "/v1/messages"))
+        .bearer_auth(proxy.token())
+        .body(reqwest::Body::from(body))
+        .send();
+    let resp = timeout(WAIT, sent)
+        .await
+        .expect("the stall isn't cut")
+        .unwrap();
+    assert_error(resp, 502, "api_error").await;
+    drop(tx);
+}
+
+#[tokio::test]
+async fn a_stalled_response_body_is_cut() {
+    let up = Upstream::start(|_| async {
+        let (mut tx, body) = Body::channel();
+        tokio::spawn(async move {
+            let _ = tx.send_data(Bytes::from_static(b"partial")).await;
+            sleep(Duration::from_secs(30)).await;
+            drop(tx);
+        });
+        Response::new(body)
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let quick = ProxyLimits {
+        idle_timeout: Duration::from_millis(300),
+        ..limits()
+    };
+    let proxy = proxy_for(&keys, quick).await;
+    let mut resp = post(&proxy, "/v1/messages").await;
+    assert_eq!(resp.status(), 200);
+    let first = timeout(WAIT, resp.chunk()).await.unwrap().unwrap().unwrap();
+    assert_eq!(&first[..], b"partial");
+    let next = timeout(WAIT, resp.chunk())
+        .await
+        .expect("the stall isn't cut");
+    assert!(next.is_err(), "{next:?}");
+}
+
+#[tokio::test]
+async fn an_unreachable_upstream_is_a_502() {
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let base = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let keys = FakeKeys::new(base, api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    assert_error(post(&proxy, "/v1/messages").await, 502, "api_error").await;
+}
+
+#[tokio::test]
+async fn two_host_headers_are_refused() {
+    let up = Upstream::ok().await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let proxy = proxy_for(&keys, limits()).await;
+    let port = proxy.port();
+    for hosts in [
+        format!("Host: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n"),
+        format!("Host: evil.example\r\nHost: 127.0.0.1:{port}\r\n"),
+    ] {
+        let request = format!(
+            "GET /v1/models HTTP/1.1\r\n{hosts}Authorization: Bearer {}\r\n\
+             Connection: close\r\n\r\n",
+            proxy.token()
+        );
+        assert_eq!(raw_status(port, &request).await, 403);
+    }
+    assert!(up.seen().is_empty());
+}
+
+#[test]
+fn a_length_beside_a_transfer_coding_is_dropped() {
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::TRANSFER_ENCODING,
+        HeaderValue::from_static("chunked"),
+    );
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+    h.insert("x-kept", HeaderValue::from_static("1"));
+    let out = forwardable(&h);
+    assert!(out.get(header::CONTENT_LENGTH).is_none());
+    assert!(out.get(header::TRANSFER_ENCODING).is_none());
+    assert!(out.get("x-kept").is_some());
+    assert_eq!(declared_length(&h), None);
+    h.remove(header::TRANSFER_ENCODING);
+    assert_eq!(declared_length(&h), Some(5));
+    assert!(forwardable(&h).get(header::CONTENT_LENGTH).is_some());
 }
 
 #[tokio::test]
@@ -740,7 +1155,11 @@ async fn a_base_url_that_is_not_https_is_refused() {
     };
     let keys = FakeKeys::new(up.base(), api_key());
     let proxy = proxy_for(&keys, strict).await;
-    assert_error(post(&proxy, "/v1/messages").await, 502, "api_error").await;
+    let resp = post(&proxy, "/v1/messages").await;
+    assert_eq!(resp.status(), 403);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with("no_key: base_url_invalid"), "{message}");
     assert!(up.seen().is_empty());
 
     let base = |url: &str, loopback| upstream_url(url, "/v1/messages?beta=true", loopback);
@@ -755,10 +1174,41 @@ async fn a_base_url_that_is_not_https_is_refused() {
         "data:text/plain,hello",
         "not a url",
         "",
+        "https://[::1/x",
+        "https://[::1]/x",
+        "https://10.0.0.1/v1",
+        "https://127.0.0.1",
+        "https://-/",
+        "https://a..b",
+        "https://a.b./",
+        "https://a.b.:443/",
+        "https://-a.example",
+        "https://a-.example",
+        "https://example.com:0",
+        "https://example.com:65536",
+        "https://example.com:",
+        "https://example.com:8x",
+        "https://exa mple.com",
+        "https://example.com/a b",
+        "https://example.com/é",
+        "https://example.com\\@evil",
+        "https://example.com/a?b",
+        "https://example.com/a#b",
+        "https://1.2.3.4.5",
     ] {
         assert!(base(refused, true).is_none(), "{refused}");
     }
     assert!(base("http://127.0.0.1:1", false).is_none());
+    let long_path = format!("https://example.com/{}", "a".repeat(2048 - 20));
+    assert_eq!(long_path.len(), 2048);
+    assert!(base_url_ok(&long_path));
+    assert!(!base_url_ok(&format!("{long_path}a")));
+    let label63 = "a".repeat(63);
+    assert!(base_url_ok(&format!("https://{label63}.example")));
+    assert!(!base_url_ok(&format!("https://{label63}a.example")));
+    assert!(base_url_ok("https://api.anthropic.com:8443/gw/x"));
+    assert!(base_url_ok("https://GW-1.Example.COM"));
+    assert!(base_url_ok("https://a.b2"));
     let joined = |url| base(url, true).map(|u| u.to_string());
     assert_eq!(
         joined("https://api.anthropic.com").as_deref(),
@@ -783,27 +1233,33 @@ async fn connections_beyond_the_cap_wait() {
         ..limits()
     };
     let proxy = proxy_for(&keys, one).await;
-    let holder = TcpStream::connect((Ipv4Addr::LOCALHOST, proxy.port()))
+    let port = proxy.port();
+    let request = format!(
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n\r\n",
+        proxy.token()
+    );
+    // The holder's answered request proves it owns the only slot, and its
+    // keep-alive connection keeps it.
+    let mut holder = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .await
         .unwrap();
-    // Give the accept loop time to take the holder's slot.
-    sleep(Duration::from_millis(100)).await;
-    let waiting = client()
-        .get(url(&proxy, "/v1/models"))
-        .bearer_auth(proxy.token())
-        .timeout(Duration::from_millis(300))
-        .send()
-        .await;
-    assert!(waiting.is_err(), "served beyond the connection cap");
+    holder.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = [0u8; 1024];
+    let n = timeout(WAIT, holder.read(&mut buf)).await.unwrap().unwrap();
+    assert!(buf[..n].starts_with(b"HTTP/1.1 200"));
+
+    let mut waiting = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    waiting.write_all(request.as_bytes()).await.unwrap();
+    let early = timeout(Duration::from_secs(1), waiting.read(&mut buf)).await;
+    assert!(early.is_err(), "served beyond the connection cap");
     drop(holder);
-    let resp = client()
-        .get(url(&proxy, "/v1/models"))
-        .bearer_auth(proxy.token())
-        .timeout(WAIT)
-        .send()
+    let n = timeout(WAIT, waiting.read(&mut buf))
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!(resp.status(), 200);
+    assert!(buf[..n].starts_with(b"HTTP/1.1 200"));
 }
 
 #[tokio::test]
@@ -866,7 +1322,8 @@ async fn debug_output_holds_no_secret() {
     for secret in [API_KEY, AUTH_TOKEN, "hunter2", "user"] {
         assert!(!printed.contains(secret), "{printed}");
     }
-    assert!(printed.contains("gw.example/anthropic"));
+    assert!(printed.contains("https://gw.example"));
+    assert!(!printed.contains("/anthropic"), "{printed}");
 
     let keys = FakeKeys::new("https://api.anthropic.com".into(), api_key());
     let proxy = proxy_for(&keys, limits()).await;
