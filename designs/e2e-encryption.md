@@ -2160,20 +2160,34 @@ details `base_url_only`, `both_kinds`, `key_invalid`, `base_url_invalid`,
   (0x21–0x7e), so it can't break a header; otherwise `no_key`,
   `key_invalid`.
 - `ANTHROPIC_BASE_URL`, when the scope holds it, must be `https://`, then a
-  DNS name, an optional `:port` (1–65535), and an optional path, in visible
-  ASCII only, with no `?` or `#`, at most 2,048 bytes; otherwise `no_key`,
-  `base_url_invalid`. A DNS name is labels of 1 to 63 letters, digits and
-  hyphens, none starting or ending with a hyphen, joined by single dots, at
-  most 253 bytes, the last label holding a letter. So no user info, no
-  empty label or trailing dot, and no IP literal: neither a bare IPv4
-  address nor a bracketed IPv6 one counts as a name (#236 re-review N-M5;
-  the vectors' cases include `https://[::1/x`, `https://-/`,
-  `https://a..b` and `https://10.0.0.1/v1`).
-  `http:` is refused, a loopback host included: the proxy would send the
-  real credential in clear to whatever listens on that port, and any OS
-  user on the box can listen on a free loopback port (#236 review M11).
-  Without it the upstream is `https://api.anthropic.com`. The proxy follows
-  no redirects.
+  DNS name, an optional `:port` (1–65535, no leading zero), and an
+  optional path, in visible ASCII only, with no `?` or `#`, at most 2,048
+  bytes; otherwise `no_key`, `base_url_invalid`.
+  - A DNS name is labels of 1 to 63 letters, digits and hyphens, none
+    starting or ending with a hyphen, joined by single dots, at most 253
+    bytes, the last label holding a letter. So no user info, and no empty
+    label or trailing dot.
+  - The host must also be one a WHATWG URL parser (Rust's `url` crate,
+    browsers) classifies as a domain, never as an IPv4 or IPv6 address:
+    no label may be an IPv4 number as WHATWG reads one. That is a label of
+    decimal digits only (which covers a leading-zero octal label such as
+    `0177`), or `0x` or `0X` followed only by hex digits, none included
+    (`0x` alone is the number 0). So `https://0x7f000001`,
+    `https://0x7f.0x0.0x0.0x1` and `https://0x` (which WHATWG reads as
+    127.0.0.1, 127.0.0.1 and 0.0.0.0) and `https://0177.0.0.1` are
+    refused, as are `https://10.0.0.1/v1` and a bracketed IPv6 literal.
+    WHATWG's own "ends in a number" test looks only at the last label;
+    checking every label is stricter, never looser, so every host this rule
+    accepts a WHATWG parser classifies as a domain (#236 key-proxy review,
+    #237).
+  - `http:` is refused, a loopback host included: the proxy would send the
+    real credential in clear to whatever listens on that port, and any OS
+    user on the box can listen on a free loopback port (#236 review M11).
+  - Without it the upstream is `https://api.anthropic.com`. The proxy
+    follows no redirects.
+  - The vectors' cases include those above, `https://[::1/x`, `https://-/`,
+    `https://a..b`, and a port with a leading zero (`:08443`) or of 0
+    (#236 re-review N-M5).
 
 The vectors' `resolve_anthropic` cases ("Test vectors (build step 5)")
 derive each outcome from these rules.
@@ -2963,14 +2977,16 @@ by the script's reader and rules, not typed):
 - one floor sequence of 9 steps (grants that raise the counter and clear
   the hash, or change nothing; directories accepted, recorded, refused
   below the floor or with other bytes at it);
-- 33 `resolve_anthropic` cases and 11 `atem cred get` cases: a project base
+- 38 `resolve_anthropic` cases and 11 `atem cred get` cases: a project base
   URL with no key (`no_key`, never the global key); no fallback past a
   scope not granted, or granted at an old kid only (`cred_no_grant`, exit
   3); a manifest or row that doesn't come (`cred_unavailable`, exit 1);
   key validity (a space, non-ASCII, 4,097 bytes); base URL validity (http,
   user info, a query, a fragment, not absolute, an unclosed IPv6 bracket, a
-  bracketed IPv6 literal, an IPv4 literal, a hyphen as the host, an empty
-  label, a trailing dot, port 0; a name with a port and a path passes);
+  bracketed IPv6 literal, an IPv4 literal, the WHATWG IPv4 forms
+  `0x7f000001`, `0x7f.0x0.0x0.0x1`, `0x` and `0177.0.0.1`, a hyphen as the
+  host, an empty label, a trailing dot, a port with a leading zero, port 0;
+  a name with a port and a path passes);
   both kinds in one scope; no index grant; a `local:` key reads global
   only; names matched case-insensitively.
 

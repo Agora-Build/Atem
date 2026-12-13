@@ -795,22 +795,31 @@ def key_ok(value):
 LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
+IPV4_NUMBER_RE = re.compile(r"[0-9]+|0[xX][0-9A-Fa-f]*")
+
+
 def dns_name_ok(host):
     """A DNS name only: labels of 1-63 letters, digits and hyphens, neither
     starting nor ending with a hyphen, joined by single dots, at most 253
-    bytes, the last label holding a letter. So no IP literal (IPv4 or
-    bracketed IPv6), no empty label, no trailing dot."""
+    bytes, the last label holding a letter, and no label a WHATWG IPv4
+    number (all decimal digits, which covers a leading-zero octal label,
+    or `0x`/`0X` followed only by hex digits, none included). So no IP
+    literal (IPv4 in any WHATWG form, or bracketed IPv6), no empty label,
+    no trailing dot."""
     if not (1 <= len(host) <= 253):
         return False
     labels = host.split(".")
     if not all(LABEL_RE.fullmatch(label) for label in labels):
         return False
+    if any(IPV4_NUMBER_RE.fullmatch(label) for label in labels):
+        return False
     return any(c.isalpha() for c in labels[-1])
 
 
 def base_url_ok(value):
-    """`https://`, a DNS name, an optional `:port` (1-65535), an optional
-    path; visible ASCII only, no `?` or `#`, at most 2,048 bytes."""
+    """`https://`, a DNS name, an optional `:port` (1-65535, no leading
+    zero), an optional path; visible ASCII only, no `?` or `#`, at most
+    2,048 bytes."""
     if not (1 <= len(value) <= 2048) or not all(0x21 <= ord(c) <= 0x7E for c in value):
         return False
     if not value.startswith("https://") or "?" in value or "#" in value:
@@ -819,7 +828,7 @@ def base_url_ok(value):
     host, sep, port = authority.partition(":")
     if not dns_name_ok(host):
         return False
-    if sep and not (re.fullmatch(r"[0-9]{1,5}", port) and 1 <= int(port) <= 65535):
+    if sep and not (re.fullmatch(r"[1-9][0-9]{0,4}", port) and int(port) <= 65535):
         return False
     return True
 
@@ -1582,6 +1591,17 @@ def build_resolve_cases():
                  S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://a..b"}), S(entries=KEY_G)),
         scenario("a base URL with a trailing dot", P,
                  S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://gateway.example.com./v1"}), S(entries=KEY_G)),
+        scenario("a base URL with a hex IPv4 host (WHATWG reads 0x7f000001 as 127.0.0.1)", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://0x7f000001"}), S(entries=KEY_G)),
+        scenario("a base URL with dotted hex IPv4 labels", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://0x7f.0x0.0x0.0x1"}), S(entries=KEY_G)),
+        scenario("a base URL whose host is 0x (WHATWG reads it as 0.0.0.0)", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://0x"}), S(entries=KEY_G)),
+        scenario("a base URL with an octal IPv4 label", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://0177.0.0.1"}), S(entries=KEY_G)),
+        scenario("a base URL with a port with a leading zero", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://gateway.example.com:08443/v1"}),
+                 S(entries=KEY_G)),
         scenario("a base URL with port 0", P,
                  S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://gateway.example.com:0/"}), S(entries=KEY_G)),
         scenario("a base URL with a port and a path", P,
