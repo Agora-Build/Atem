@@ -370,15 +370,20 @@ impl Agent {
     /// group's id: a tool or hook that ignored the hangup, or that left the
     /// terminal and kept running after the agent exited, dies with the
     /// session. Called with the lock held, by whichever of the stop and the
-    /// output reader gets there first.
+    /// output reader gets there first. A stopping agent seen running isn't
+    /// reaped by that call (it could exit before `try_wait`, which would then
+    /// reap it with its group left): only a look that saw it exited reaps it.
     fn reap(&mut self, stopping: &AtomicBool) -> std::io::Result<Option<ExitStatus>> {
         #[cfg(unix)]
         if !self.reaped
             && stopping.load(Ordering::SeqCst)
             && let Some(pid) = self.child.process_id()
-            && child_state(pid, false) == ChildState::Exited
         {
-            signal_group(pid, libc::SIGKILL);
+            match child_state(pid, false) {
+                ChildState::Running => return Ok(None),
+                ChildState::Exited => signal_group(pid, libc::SIGKILL),
+                ChildState::Lost => {}
+            }
         }
         let waited = self.child.try_wait();
         if !matches!(waited, Ok(None)) {
@@ -1746,14 +1751,19 @@ mod tests {
     ) {
         let pidfile = std::env::temp_dir().join(format!("atem-pty-{}-{name}", std::process::id()));
         let _ = std::fs::remove_file(&pidfile);
+        let _remove = RemoveOnDrop(pidfile.clone());
         let script = format!(
             "trap 'echo bye; exit 0' HUP; (trap '' HUP; exec sleep 60 {redirect}) & \
-             echo $! > {}; wait",
-            pidfile.display()
+             echo $! > \"$1\"; wait"
         );
         let spec = SpawnSpec {
             binary: "sh".into(),
-            args: vec!["-c".into(), script],
+            args: vec![
+                "-c".into(),
+                script,
+                "sh".into(),
+                pidfile.to_string_lossy().into_owned(),
+            ],
             cwd: std::env::temp_dir(),
             env: None,
             rows: 24,
@@ -1793,7 +1803,15 @@ mod tests {
             "the member {member} outlived the agent that exited on the hangup"
         );
         guard.disarm();
-        let _ = std::fs::remove_file(&pidfile);
+    }
+
+    /// The pid file, removed however the test ends.
+    struct RemoveOnDrop(std::path::PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 
     /// An agent that exits cleanly on the hangup leaves no group member
