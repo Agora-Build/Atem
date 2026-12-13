@@ -543,6 +543,16 @@ fn holds_manage(m: &MembershipHost, authority: &Authority) -> bool {
         })
 }
 
+/// Whether `authority` is a native manager of the account now: an active
+/// native member holding `manage` at the pinned list's head, with the key
+/// it was admitted with (`host_launch_sign_in`, designs/agent-auth.md §3).
+pub fn native_manager<J: Journal>(parts: &Parts<'_, J>, authority: &Authority) -> bool {
+    match &parts.list {
+        DeviceList::Open { m, .. } => holds_manage(m, authority),
+        _ => false,
+    }
+}
+
 /// A pending host-policy write is rolled forward at most this often.
 const POLICY_ROLL_MS: u64 = 5_000;
 
@@ -785,6 +795,8 @@ impl R9Host {
                 // (designs/agent-workspaces.md §4): a client sends a launch
                 // only to a host that lists it.
                 atem_client::session::workspace::WORKSPACES_FEATURE.to_owned(),
+                // Sign-in modes and models (designs/agent-auth.md §3).
+                atem_client::session::host_work::AGENT_OPTIONS_FEATURE.to_owned(),
             ]);
             if self.delegated {
                 features.push(atem_client::session::host_work::DELEGATED_FEATURE.to_owned());
@@ -2326,6 +2338,9 @@ impl R9Host {
                         | "host_routes"
                         | "host_launch"
                         | "host_launch_query"
+                        | "host_agent_options"
+                        | "host_launch_report"
+                        | "host_launch_sign_in"
                         | "work_enqueue"
                         | "work_query"
                         | "reply_query"

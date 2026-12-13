@@ -372,6 +372,9 @@ impl HostCore {
             }),
             capabilities: vec!["chat-v1".into(), "terminal-v1".into()],
             created_at: 0,
+            model: None,
+            models: vec![],
+            sign_in: None,
         }
     }
 

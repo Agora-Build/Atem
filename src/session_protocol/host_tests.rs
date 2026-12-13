@@ -120,10 +120,10 @@ fn submit(
     n: u64,
     kind: &str,
 ) -> Value {
-    let payload = if kind == "prompt" {
-        json!({"text": "run the tests"})
-    } else {
-        json!({})
+    let payload = match kind {
+        "prompt" => json!({"text": "run the tests"}),
+        "model" => json!({"model": "opus"}),
+        _ => json!({}),
     };
     session(
         "submit",
@@ -239,6 +239,170 @@ fn receipts_of(
 
 fn st(state: &str, detail: &str) -> (String, String) {
     (state.to_string(), detail.to_string())
+}
+
+// ── `session.model` (designs/agent-auth.md §4, §5) ──
+
+fn model_submit(
+    rt: &FakeRuntime<impl Journal + FailFsync>,
+    client: &str,
+    epoch: Option<u64>,
+    n: u64,
+    payload: Value,
+) -> Value {
+    session(
+        "submit",
+        json!({"binding": binding(rt, client, S1, epoch), "request_id": rid(n),
+               "kind": "model", "payload": payload}),
+    )
+}
+
+/// A `model` submission is admitted as a prompt is (`control`, then the
+/// lease; never an acquiring Send) with exactly `{"model": name}`, goes to
+/// the runtime at once with its payload, and its receipt follows the
+/// runtime's report: completed when the keys were written (no detail),
+/// rejected with the runtime's detail when it refused (a name the session
+/// doesn't offer, a busy agent).
+#[test]
+fn a_model_submission_needs_the_lease_and_follows_its_dispatch() {
+    let mut rt = setup();
+    let opus = json!({"model": "opus[1m]"});
+    let m = model_submit(&rt, "v", Some(1), 1, opus.clone());
+    rt.send("v", &m);
+    assert_error(&only(&mut rt, "v"), "forbidden");
+    let m = model_submit(&rt, "c1", Some(1), 1, opus.clone());
+    rt.send("c1", &m);
+    assert_error(&only(&mut rt, "c1"), "stale_lease");
+    let epoch = hold(&mut rt, "c1", S1);
+    let mut acquiring = model_submit(&rt, "c1", None, 1, opus.clone());
+    acquiring["data"]["acquire"] = json!(true);
+    rt.send("c1", &acquiring);
+    assert_error(&only(&mut rt, "c1"), "invalid_request");
+    for bad in [
+        json!({}),
+        json!({"model": ""}),
+        json!({"model": "opus 4"}),
+        json!({"model": "opus", "effort": "high"}),
+        json!({"text": "/model opus"}),
+    ] {
+        let m = model_submit(&rt, "c1", Some(epoch), 1, bad.clone());
+        rt.send("c1", &m);
+        assert_eq!(only(&mut rt, "c1")["op"], "error", "{bad}");
+    }
+    assert!(rt.host.receipt(&rid(1)).is_none(), "nothing was recorded");
+
+    rt.effects.clear();
+    let m = model_submit(&rt, "c1", Some(epoch), 1, opus.clone());
+    rt.send("c1", &m);
+    assert!(rt.effects.iter().any(|e| matches!(e,
+        Effect::Dispatch { request_id, kind: ReceiptKind::Model, payload, .. }
+            if *request_id == rid(1) && *payload == opus)));
+    assert_eq!(
+        rt.host.receipt(&rid(1)).unwrap().state,
+        ReceiptState::Executing
+    );
+    rt.dispatch_report(
+        &rid(1),
+        DispatchReport::Completed {
+            detail: None,
+            turn_id: None,
+            user_message_id: None,
+        },
+    );
+    let r = rt.host.receipt(&rid(1)).unwrap();
+    assert_eq!((r.state, r.detail), (ReceiptState::Completed, None));
+    assert_eq!(r.kind, ReceiptKind::Model);
+
+    for (n, detail) in [
+        (2, "model is not offered by this session"),
+        (3, "the agent is busy"),
+    ] {
+        let m = model_submit(&rt, "c1", Some(epoch), n, opus.clone());
+        rt.send("c1", &m);
+        rt.dispatch_report(
+            &rid(n),
+            DispatchReport::Refused {
+                detail: detail.into(),
+            },
+        );
+        let r = rt.host.receipt(&rid(n)).unwrap();
+        assert_eq!(
+            (r.state, r.detail.as_deref()),
+            (ReceiptState::Rejected, Some(detail))
+        );
+    }
+}
+
+/// The descriptor's `model`, `models` and `sign_in` are omitted when
+/// absent; the runtime's model and sign-in changes reach every viewer as a
+/// `session_changed`, once per change; a replaced process starts with no
+/// `sign_in` and keeps its model.
+#[test]
+fn the_descriptor_carries_the_model_and_sign_in_state() {
+    const S3: &str = "ses-cccccccccccc";
+    const P3: &str = "22222222-2222-4222-8222-cccccccccccc";
+    let mut rt = setup();
+    rt.send("v", &session("list", json!({})));
+    let snapshot = only(&mut rt, "v");
+    for d in snapshot["sessions"].as_array().unwrap() {
+        for key in ["model", "models", "sign_in"] {
+            assert!(d.get(key).is_none(), "{d}");
+        }
+    }
+    let changed = |rt: &mut FakeRuntime| {
+        let m = only(rt, "v");
+        assert_eq!(m["op"], "session_changed", "{m}");
+        m["descriptor"].clone()
+    };
+    let mut claude = spec(S3, P3);
+    claude.provider = "claude".into();
+    claude.model = Some("sonnet".into());
+    claude.models = vec!["sonnet".into(), "opus[1m]".into()];
+    let fx = rt.host.add_session(claude).unwrap();
+    rt.apply(fx);
+    let d = changed(&mut rt);
+    assert_eq!(
+        (&d["model"], &d["models"]),
+        (&json!("sonnet"), &json!(["sonnet", "opus[1m]"]))
+    );
+    assert!(d.get("sign_in").is_none(), "{d}");
+
+    let fx = rt.host.set_model_state(S3, Some("opus[1m]".into()), true);
+    rt.apply(fx);
+    let d = changed(&mut rt);
+    assert_eq!(
+        (&d["model"], &d["models"], &d["sign_in"]),
+        (
+            &json!("opus[1m]"),
+            &json!(["sonnet", "opus[1m]"]),
+            &json!("needed")
+        )
+    );
+    assert!(
+        rt.host
+            .set_model_state(S3, Some("opus[1m]".into()), true)
+            .is_empty(),
+        "no change, nothing sent"
+    );
+    assert!(
+        rt.host
+            .set_model_state("ses-dddddddddddd", None, true)
+            .is_empty()
+    );
+    assert_eq!(
+        rt.host.descriptor_of(S3).unwrap().sign_in.as_deref(),
+        Some("needed")
+    );
+
+    let fx = rt.host.replace_process(S3, GEN2).unwrap();
+    rt.apply(fx);
+    let d = changed(&mut rt);
+    assert_eq!(d["process_gen"], GEN2);
+    assert_eq!(d["model"], "opus[1m]");
+    assert!(d.get("sign_in").is_none(), "{d}");
+
+    let fx = rt.host.set_model_state(S3, Some("opus[1m]".into()), false);
+    assert!(fx.is_empty());
 }
 
 // ── welcome and the refused `hello` (§3, "No r8 admission") ──
@@ -718,6 +882,9 @@ fn spec(session_id: &str, process_gen: &str) -> SessionSpec {
         chat: false,
         rows: 24,
         cols: 80,
+        model: None,
+        models: Vec::new(),
+        sign_in: false,
     }
 }
 
@@ -1647,6 +1814,19 @@ fn failure_details_are_kind_specific() {
         ),
         (
             "prompt",
+            DispatchReport::FailedNoEffect,
+            ReceiptState::Rejected,
+            DETAIL_NO_TERMINAL_WRITE,
+        ),
+        // A `model` switch's keys fail as a prompt's paste does.
+        (
+            "model",
+            DispatchReport::FailedAfterPossibleEffect,
+            ReceiptState::OutcomeUnknown,
+            DETAIL_WRITE_INTERRUPTED,
+        ),
+        (
+            "model",
             DispatchReport::FailedNoEffect,
             ReceiptState::Rejected,
             DETAIL_NO_TERMINAL_WRITE,

@@ -931,3 +931,39 @@ fn a_pass_where_nothing_changed_reads_nothing_with_d_ahead() {
         );
     });
 }
+
+/// Condition 6's draft: a `model` switch whose Enter isn't written yet
+/// counts as typed for a delegated task too (`draft_count`), as for a
+/// prompt, a v1 task and another switch (designs/agent-auth.md §5).
+#[test]
+fn a_model_switch_going_holds_a_delegated_task() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let sid = rig.sid.clone();
+        rig.until(|r| r.sessions[&sid].chat.status().state == ChatState::Ready)
+            .await;
+        rig.sessions
+            .get_mut(&sid)
+            .unwrap()
+            .model_switch_going(900, "opus");
+        // The pass must not dispatch it meanwhile.
+        let task = {
+            let req = phone_enqueue(&rig, "HELD_BY_A_SWITCH");
+            as_phone(&mut rig, &phone, &req).unwrap();
+            enqueued(&req)
+        };
+        let record = stored_record(&rig, &task);
+        let blocker = |rig: &mut LocalRig| {
+            let cx = Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            };
+            rig.bridge.delegated_session_blocker(&record, &cx)
+        };
+        assert_eq!(blocker(&mut rig), Some("terminal has unsent input"));
+        passes(&mut rig, 2);
+        assert!(!input(&rig).contains("HELD_BY_A_SWITCH"));
+    });
+}

@@ -1204,6 +1204,9 @@ fn a_record_without_its_worker_is_listed_interrupted_and_stop_removes_it() {
         let pid = child.id();
         child.wait().unwrap();
         let record = super::worker_protocol::WorkerRecord {
+            model: None,
+            models: Vec::new(),
+            sign_in: false,
             session_id: sid.clone(),
             process_gen: uuid::Uuid::new_v4().to_string(),
             provider: "claude".into(),
@@ -1339,6 +1342,9 @@ impl FakeWorker {
         let pid = std::process::id();
         let start_time = super::adopt::process_start_time(pid).unwrap();
         let record = WorkerRecord {
+            model: None,
+            models: Vec::new(),
+            sign_in: false,
             session_id: sid.clone(),
             process_gen: process_gen.clone(),
             provider: "codex".into(),
@@ -1355,6 +1361,9 @@ impl FakeWorker {
         };
         super::worker::write_record(&root.join("state"), &record).unwrap();
         let hello = encode_worker(&WorkerMsg::Hello {
+            model: None,
+            models: Vec::new(),
+            sign_in: false,
             session_id: sid.clone(),
             process_gen,
             pid,

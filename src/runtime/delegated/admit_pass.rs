@@ -479,6 +479,7 @@ impl HostBridge {
         let permit = Arc::new(AtomicBool::new(true));
         let (guard, check) = self.delegated_spawn(&start, Some(&record.status.request_id), &permit);
         let status = record.status;
+        let (auth, model) = profile.launch_defaults();
         let handout = RemoteLaunch {
             request_id: status.request_id.clone(),
             profile: profile.clone(),
@@ -487,6 +488,11 @@ impl HostBridge {
             process_gen: status.process_gen,
             guard,
             check: Some(check),
+            auth,
+            model,
+            after_sign_in: false,
+            private: self.sign_in_root(),
+            managed: self.managed_settings(),
         };
         self.work.pending.insert(
             status.request_id,
@@ -500,6 +506,7 @@ impl HostBridge {
                 permit,
                 local_route: None,
                 delegated: Some(Self::delegated_pending(start, &handout)),
+                signing_in: false,
             },
         );
         self.work.launches.push_back(handout);
@@ -1412,6 +1419,10 @@ impl HostBridge {
                     detail: None,
                 },
                 workspace: Some(workspace.launched()),
+                report: Some({
+                    let (mode, model) = profile.launch_defaults();
+                    crate::runtime::host_work::LaunchAuth::pending(mode, model)
+                }),
             };
             candidates.push(self.launch_candidate(route, &record, message.created_at));
             waiting.insert(

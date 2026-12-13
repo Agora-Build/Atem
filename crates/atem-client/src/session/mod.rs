@@ -21,9 +21,12 @@
 //! - [`framing`]: the prompt framing sender text can't imitate (delegated
 //!   host-work design III.2): per-prompt tags, counted blocks, escaping;
 //! - [`workspace`]: agent workspaces' wire types and validators
-//!   (designs/agent-workspaces.md §4, `host.workspaces`).
+//!   (designs/agent-workspaces.md §4, `host.workspaces`);
+//! - [`agent_options`]: agent sign-in modes and models' wire types and
+//!   validators (designs/agent-auth.md §3 and §4, `host.agent_options`).
 use rand_core::{OsRng, RngCore};
 
+pub mod agent_options;
 pub mod alerts;
 pub mod chat;
 pub mod client;

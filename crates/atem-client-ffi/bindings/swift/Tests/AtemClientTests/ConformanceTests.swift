@@ -3142,7 +3142,7 @@ final class ConformanceTests: XCTestCase {
                 let text = c["raw"] != nil ? s(c["raw"]) : js(o(c["message"]))
                 try eq(hostWorkRequestValid(messageJson: text), c["valid"] as! Bool, s(c["name"]))
             }
-            for name in ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session", "list_workspace_routes", "list_workspace_routes_of_a_session", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete"] {
+            for name in ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session", "list_workspace_routes", "list_workspace_routes_of_a_session", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"] {
                 try eq(cases.contains { s($0["name"]) == name && ($0["valid"] as! Bool) }, true, name)
             }
             // A launch without its workspace isn't sealed any more
@@ -3152,7 +3152,7 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(hostWorkRequestValid(messageJson: "not json"), false)
             let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 67)
+            try eq(answers.count, 82)
             for c in answers {
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
             }

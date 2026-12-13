@@ -738,6 +738,13 @@ impl Attached {
             return self.send_host_senders_status_message(message, now_ms);
         }
         if message["type"] == "session"
+            && data["op"] == "submit"
+            && data["kind"] == "model"
+            && !self.lists_session_model()
+        {
+            return Err(ConnectError::Request("host feature not available"));
+        }
+        if message["type"] == "session"
             && matches!(
                 data["op"].as_str(),
                 Some(
@@ -745,6 +752,9 @@ impl Attached {
                         | "host_routes"
                         | "host_launch"
                         | "host_launch_query"
+                        | "host_agent_options"
+                        | "host_launch_report"
+                        | "host_launch_sign_in"
                         | "workspace_list"
                         | "workspace_browse"
                         | "workspace_delete"
@@ -772,7 +782,9 @@ impl Attached {
                 return Err(ConnectError::Request("stale host target"));
             }
             // Its feature listed; the workspace form of `host_routes` also
-            // needs `host.workspaces` (`workspace_routes_allowed`).
+            // needs `host.workspaces` (`workspace_routes_allowed`), and a
+            // launch with `auth` or `model` `host.agent_options`
+            // (`launch_options_allowed`).
             if !request.available_in(&w.features) {
                 return Err(ConnectError::Request("host feature not available"));
             }
@@ -919,9 +931,37 @@ impl Attached {
         Ok((id, frame))
     }
 
-    /// Another submission (`interrupt`, `stop` with the lease; `approval`,
-    /// `approval_rule_revoke` lease-free): the binding is a mutation one
-    /// when the lease is held, else a read one.
+    /// A model switch (`session.model`, designs/agent-auth.md §5): under the
+    /// held lease, like a prompt, only to a host listing the feature. The
+    /// host takes only a name in the session's `models`.
+    pub fn submit_model(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        model: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        if !crate::session::agent_options::is_model_name(model) {
+            return Err(ConnectError::Request("invalid model name"));
+        }
+        self.submit(
+            session_id,
+            ReceiptKind::Model,
+            request_id,
+            json!({ "model": model }),
+            now_ms,
+        )
+    }
+
+    fn lists_session_model(&self) -> bool {
+        let feature = crate::session::revision::SESSION_MODEL;
+        self.welcome.features.iter().any(|f| f == feature)
+    }
+
+    /// Another submission (`interrupt`, `stop`, `model` with the lease;
+    /// `approval`, `approval_rule_revoke` lease-free): the binding is a
+    /// mutation one when the lease is held, else a read one. `model` only
+    /// to a host listing `session.model`.
     pub fn submit(
         &mut self,
         session_id: &str,
@@ -930,6 +970,9 @@ impl Attached {
         payload: Value,
         now_ms: u64,
     ) -> Result<(String, Vec<u8>), ConnectError> {
+        if kind == ReceiptKind::Model && !self.lists_session_model() {
+            return Err(ConnectError::Request("host feature not available"));
+        }
         let id = new_id();
         let binding = self
             .binding(session_id, now_ms)

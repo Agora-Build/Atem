@@ -1,0 +1,452 @@
+# Agent sign-in modes and models
+
+**Status: being implemented** (owner decision, Astation #327, 2026-12-12).
+The runtime serves §1 to §5, apart from §4's sign-in of a session that turns
+out signed out and its restart with `--resume` (not implemented), and the
+reserved `credentials` mode.
+Extends [agent-hosting.md](agent-hosting.md) §2 and §5,
+[host-work v1](protocol/atem-host-work-v1.md) and
+[session v1](protocol/atem-session-v1.md).
+
+A launched agent authenticates to its provider in exactly one way, which
+the person launching chooses from what the profile approves. Nothing falls
+back from one way to another, so a host signed in with a subscription never
+quietly switches to a billed key. The model is chosen separately: a default
+per profile, a list a launch may pick from, and a switch after launch.
+
+| Mode | Where authentication comes from |
+|---|---|
+| `env` | The profile's environment: `env_file`, then the runtime's own environment, as before this design |
+| `oauth` | The provider CLI's own browser sign-in on the host: for Claude a Claude subscription, an Anthropic Console account or SSO; for Codex a ChatGPT sign-in. If it is signed out, the sign-in link goes to Astation |
+| `none` | Atem doesn't handle sign-in. The agent runs Claude or Codex exactly as the host has it set up: an existing login, Bedrock, Vertex AI, Microsoft Foundry, or a key in the CLI's own settings. The person running the host takes care of it |
+| `credentials` | Reserved for account Credentials through a per-session key proxy. Refused until it exists |
+
+## 1. Profile fields (`runtime.toml`)
+
+| Field | Rule |
+|---|---|
+| `auth` | Optional list of 1–3 distinct modes from `env`, `oauth` and `none`. The first is the default. `credentials` is refused ("not available yet"). Absent: the same as `["none"]`, which is the behavior from before this design |
+| `model` | Optional model name, the default at launch. Must be in `models` when `models` is set |
+| `models` | Optional list of 1–32 distinct model names a launch may pick and a session may switch to. With `model` set and `models` absent, the list is `[model]` |
+
+A model name is 1–128 bytes of `[A-Za-z0-9._:/@\[\]-]` (`opus[1m]` fits).
+With `model` or `models` set, `args` may not choose a model itself:
+`--model`, `--model=…`, and for Codex `-m` and `-m…`, are refused, and so
+are they in the arguments the agent gets first from its environment
+(`CLAUDE_CLI_ARGS`, `CODEX_CLI_ARGS`, when the profile approves them: the
+environment is refused when it is built, at a launch and by `atem runtime
+check`, naming the variable). Other arguments can still choose a model, and
+Atem doesn't look inside them: Codex's `-c model=…` (or a `model` in its
+`config.toml`) and, in modes other than `oauth`, Claude Code's `--settings`
+file. The descriptor's `model` is then what Atem asked for, not what runs.
+
+These fields are launch settings, under the profile `revision` rule of
+[agent-hosting.md](agent-hosting.md) §2 ("Reloads"): raise `revision` when
+you change them, so clients read the new options and launches named under the
+old revision are refused. Any change, raised or not, fences launches that
+haven't started (a launch waiting for its sign-in fails `sign_in_canceled`),
+and changes nothing for running sessions: a session keeps the `models` its
+launch had.
+
+`env_file` whose name ends in `.env` is read as a dotenv file, unless its
+first non-whitespace byte is `{`: then it is JSON. Each dotenv line is
+blank, a comment (first non-space character `#`), or `NAME=value`. `NAME`
+follows the `env_names` rules and must be listed there. The value is the
+rest of the line, taken literally; one pair of matching surrounding quotes
+(`"` or `'`) is removed. There are no escapes, no expansion, no `export`
+(refused, naming the line), and no repeated names. Any other name is read as
+JSON, as before. Both follow the same private-file rules.
+
+## 2. Modes at launch
+
+Provider key names, removed or required below:
+
+| Provider | Names |
+|---|---|
+| `claude` | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY` |
+| `codex` | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CODEX_API_KEY` |
+
+**`env`.** The environment is built as before. For `claude`, the launch is
+refused (`no_key`) unless the agent's environment holds `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`; the check is `key`.
+`env` (and later `credentials`) covers Anthropic keys for now. Claude Code's
+third-party platforms (Bedrock, Microsoft Foundry, Vertex AI) are not covered
+by `env` or `oauth`; a host set up for them uses `none`.
+`codex` is not checked (`not_checked`): Codex reads keys through its own
+provider configuration.
+
+**`oauth`.** The provider key names are removed from the agent's
+environment whatever `env_file` or the runtime's environment holds. A profile
+whose `args` pass Claude Code a settings file (`--settings`, `--settings=…`)
+takes no `oauth` launch: that file could set a key, and no check below reads
+it. `host_launch` naming `oauth` (or defaulting to it) is `forbidden`, "auth
+mode `oauth` is not available: the profile's args pass `--settings`"; a
+launch whose environment's `CLAUDE_CLI_ARGS` passes one, and a local or
+delegated launch of such a profile, is refused `settings_key` before its
+spawn. A relative `HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
+`XDG_CONFIG_HOME` is made absolute against the launch's workspace, where the
+agent resolves it, since the checks and the login below may run elsewhere.
+Then:
+
+1. **Settings check** (`claude`). Claude Code also reads `env` and
+   `apiKeyHelper` from its settings files, so the host reads, names only,
+   Claude Code's managed settings (`/etc/claude-code/managed-settings.json`
+   on Linux, `/Library/Application Support/ClaudeCode/managed-settings.json`
+   on macOS), the user settings (`$CLAUDE_CONFIG_DIR/settings.json` when the
+   agent's environment sets it, else `$HOME/.claude/settings.json`) and,
+   when the workspace's own agent configuration loads, the workspace's
+   `.claude/settings.json` and `.claude/settings.local.json`. A file whose
+   `env` object names a provider key name, or that sets `apiKeyHelper`,
+   refuses the launch (`settings_key`). A missing, unreadable, non-JSON,
+   over-1 MiB or not regular file (a FIFO is never opened for a read that
+   could wait) is skipped. (A debug build reads the managed settings under
+   a test's directory instead, `ATEM_TEST_MANAGED_SETTINGS`, so no test
+   reads the host's own.)
+2. **Status check.** The host runs the provider binary (`CLAUDE_CLI_BIN` or
+   `CODEX_CLI_BIN` from the agent's environment, else `claude` or `codex` on
+   its `PATH`) as `auth status --json` or `login status` with exactly the
+   agent's environment, stdin closed, a 15 s timeout and output capped at 64
+   KiB. It runs in the workspace only when the workspace's own agent
+   configuration loads in the agent; for a workspace that keeps it out
+   (`no_repo_config`, agent-workspaces.md §5), in a fresh private directory
+   under the runtime's state (`<runtime>/sign-in`, mode 0700, removed after),
+   so no project's settings (a key helper among them) run with it:
+   - `claude`: exit 0 and JSON with `loggedIn: true` is `signed_in`, unless
+     its `apiKeySource` is `ANTHROPIC_API_KEY` or `apiKeyHelper` (a key from
+     the environment or settings), or it reports `authMethod: "third_party"`
+     (a Bedrock, Vertex AI or Foundry setup) (`settings_key`). Any other
+     `apiKeySource` (`/login managed key`, a Console sign-in's own key) is
+     `signed_in`. JSON with `loggedIn: false` is `signed_out`.
+   - `codex` (its status goes to stderr): exit 0 with a first line of
+     `Logged in using ChatGPT` is `signed_in`; exit 0 with one that starts
+     `Logged in using an API key` is a key the host set up (`settings_key`);
+     exit 1 with a first line of `Not logged in` is `signed_out`.
+   - Anything else (a timeout, another login, a custom binary that doesn't
+     answer) is `not_checked`, and the launch goes ahead.
+
+   Codex providers configured in its own `config.toml` with an `env_key`
+   still apply in `oauth`: Atem removes only the key names above, and Codex
+   reads a provider's key from whatever variable its `env_key` names. A
+   host that wants `oauth` to mean a ChatGPT sign-in keeps such providers
+   out of the profile's environment and `CODEX_HOME`.
+
+   The output is reduced to these categories and never stored, logged or
+   sent: Codex's status can show part of a key.
+3. `signed_out` starts sign-in (§4). `signed_in` and `not_checked` launch.
+
+**`credentials`** (once it exists) takes the same keys as `env`, under the
+same names and with the same `no_key` check. Only the source and the delivery
+differ: the key comes from the account's Atem Credentials (the workspace's
+project scope, then global) instead of the host, and it reaches the agent
+through a per-session local proxy instead of its environment. The agent gets
+`ANTHROPIC_BASE_URL` pointing at the proxy and a random per-session token;
+the proxy checks the token, adds the real key and forwards to the real
+endpoint. It is the safer of the two: the key never enters the agent, and a
+changed or revoked key applies at once.
+
+**`none`** (also a profile without `auth`): the environment is built as
+before this design, with no removals and no checks. Whatever the host's CLI
+is set up with is what the agent uses.
+
+**Model.** The launch's `model` (one of the profile's `models`) or the
+profile's `model` is appended after the profile's `args` as `--model <name>`
+(`claude`) or `-m <name>` (`codex`). No model, no argument.
+
+## 3. Wire: host-work v1, feature `host.agent_options`
+
+A host lists `host.agent_options` with its other hosting features (§1 of
+host-work v1). Clients use the new ops and fields only with a host that
+lists it. Old readers never receive a new shape: nothing is added to an
+existing result.
+
+### `host_agent_options`
+
+```json
+{"v": 1, "id": "<uuid>", "host": {…}, "op": "host_agent_options"}
+```
+
+A read under the `launch` op. The result lists, in `host_profiles`' order,
+each profile that `host_profiles` lists to this caller:
+
+```json
+{"kind": "agent_options", "options": [
+  {"profile_id": "claude-default", "profile_revision": 4,
+   "auth": ["oauth", "env"], "model": "sonnet", "models": ["sonnet", "opus"]}
+]}
+```
+
+`auth` is `["none"]` for a profile without `auth`, and `models` is `[]` with no models;
+`model` is omitted with no default.
+
+### `host_launch`: `auth` and `model`
+
+Two optional fields, omitted when absent: `auth` (`env`, `oauth` or `none`) and
+`model` (a model name). A launch carrying either needs `host.agent_options`
+as well as `host.workspaces`; the client core gates it. A mode or model the
+profile doesn't approve (a profile without `auth` approves only `none`), or a
+model named for a profile without `models`, is `forbidden` (`auth mode is not approved by the profile`,
+`model is not approved by the profile`), and so is `oauth` for a profile
+whose `args` pass `--settings` (§2). Both enter the request digest, so a
+repeated `request_id` with other values is `request_id_reused`.
+
+### `host_launch_report`
+
+```json
+{"v": 1, "id": "<uuid>", "host": {…}, "op": "host_launch_report", "request_id": "<uuid>"}
+```
+
+Answered to whoever may query the launch (`host_launch_query`'s rule), and,
+under `host_launch_sign_in`'s rule for a manager, to a native manager of the
+account holding `control` for any launch that is signing in (or that its
+sign-in just failed), so a launch can be signed in from another device:
+
+```json
+{"kind": "launch_report", "report": {
+  "request_id": "<uuid>",
+  "auth": {"mode": "oauth", "check": "signed_in"},
+  "model": "sonnet"
+}}
+```
+
+- `auth.mode`: `none`, `env` or `oauth` (`none` for a launch recorded before
+  the host served reports).
+- `auth.check`: `pending` (not run yet), `key`, `signed_in`, `signing_in`,
+  `not_checked`, or `refused`. A launch no longer `starting` whose check
+  never ran (it failed or was fenced first) reports `not_checked`, never
+  `pending`.
+- `model`: the model the launch used; omitted with none.
+- `refusal`: with `check: "refused"`, one of `no_key`, `settings_key`,
+  `sign_in_failed`, `sign_in_expired`, `sign_in_link_rejected`,
+  `sign_in_canceled`.
+- `sign_in`: with `check: "signing_in"` (§4). The sign-in's link and
+  user code go only to the principal whose launch started it and to native
+  managers; a launch of another principal sharing it sees it as `opening`,
+  with neither, while it is `open` or `verifying` (§4).
+
+A launch is recorded before `host_launch` answers it with a status, so a
+report asked after that answer finds it, and keeps finding it with the
+record. An unknown `request_id` (never recorded, or refused before it was),
+another principal's launch (but for a manager, above), or a profile removed,
+changed or no longer allowing the caller is `forbidden` with no detail,
+exactly as for `host_launch_query`. `busy` (the work database not open,
+`runtime.toml` not loading) is worth a retry.
+
+A launch that fails for its sign-in carries a `detail` in `host_launch_query`
+(host-work §3, Stage 2's): `the agent's sign-in ended (<refusal>)`, or for the
+cases below their own.
+
+### `host_launch_sign_in`
+
+```json
+{"v": 1, "id": "<uuid>", "host": {…}, "op": "host_launch_sign_in",
+ "request_id": "<uuid>", "action": "start", "kind": "claudeai"}
+```
+
+`action` is `start` (with `kind`: `claudeai`, `console` or `sso`, Claude
+only), `code` (with `code`: 1–4096 bytes, no whitespace or control
+character), or `cancel`. Taken from the launching principal, over any channel
+of it, or a native manager of the account holding `control`; anyone else is
+`forbidden`. `start` and `code` drive the sign-in, so they come only from the
+launcher whose launch started it, or a native manager; a launcher whose
+launch shares that sign-in (§4) gets `forbidden` for them and may `cancel` its
+own launch. The result is the `launch_report`.
+
+A repeat of the last `start` (the same `kind`) or `code` (the same code),
+after a lost reply, is answered with the current report and does nothing
+again, also once the sign-in let the launch through to its status check; so
+is a `cancel` of a launch it already canceled. A `start` after a code asks
+for the login again (§4). Any other action that doesn't fit the sign-in's
+state is `invalid_request`.
+
+## 4. Sign-in (`oauth`, signed out)
+
+The launch stays `starting` in `host_launch_query`, so an old reader sees
+a slow start. Its report has `check: "signing_in"` and `sign_in`:
+
+```json
+{"provider": "claude", "state": "open", "url": "https://claude.ai/…",
+ "domain": "claude.ai", "code": "required", "expires_at": 1765560000000}
+```
+
+| `state` | Meaning |
+|---|---|
+| `choose` | Claude only: waiting for `start` with a `kind`; `kinds` lists `claudeai` (Claude subscription: Individual, Team or Enterprise), `console` (Anthropic Console, API usage billing) and `sso` (a Claude account through the organization's SSO), as Claude Code's own login menu offers them. Its third choice, a third-party platform, isn't offered |
+| `opening` | The host started the login and waits for its link |
+| `open` | `url` and `domain` are ready. `code` is `required` (Claude: paste the page's code) or `none` (Codex device sign-in, with `user_code` to confirm on the page) |
+| `verifying` | The code was written, or the CLI reported completion; the host re-runs the status check |
+
+1. Claude starts in `choose`. Codex starts the device login at once.
+2. The host runs `claude auth login --claudeai|--console|--sso` or
+   `codex login --device-auth` in a terminal of its own, with the agent's
+   environment and HOME, apart from any session, in a fresh private
+   directory under the runtime's state (`<runtime>/sign-in`, mode 0700,
+   removed with the sign-in), never the workspace: no project's settings
+   reach the login. Claude Code may also open a browser on the host's own
+   screen (on a Mac, its default browser). Atem doesn't suppress it: `claude
+   auth login` has no option for it (its `--help` lists none) and a
+   variable such as `BROWSER` isn't pinned to work. Closing that window is
+   harmless: the link sent through Astation still works.
+3. It takes the first `https://` URL the login prints. The URL's host must
+   be on the provider's list (`claude`: `claude.ai`, `console.anthropic.com`,
+   `platform.claude.com`; `codex`: `auth.openai.com`), else the launch is
+   refused (`sign_in_link_rejected`) and the link is never sent.
+4. A `code` action writes the code and Enter into the login terminal. The
+   code is never logged or stored: the host keeps only a SHA-256 digest of
+   the last one in memory, to answer a repeat. A login that exits without
+   success after a code (a wrong code) takes the sign-in back to `choose`,
+   its deadline unchanged, for a new `start`; a `start` while the CLI still
+   verifies a code (one that waits on, or asks again) starts the login
+   again too.
+5. When the login exits 0, the status check runs again. `signed_in` launches
+   the agent. Anything else is `sign_in_failed`. A login that exits without
+   success before any code, or prints no link, is `sign_in_failed` at once.
+6. A sign-in runs at most ten minutes. A launch waiting on it still fails at
+   its own `expires_at` if that comes first (host-work §3: the host spawns
+   nothing after it; a delegated sender's on the delegated clock, see §4's
+   readings), so the `sign_in.expires_at` its report shows is the earlier
+   of the sign-in's start plus ten minutes and the launch's `expires_at`. Either way the launch fails with `sign_in_expired`. A
+   client choosing `oauth` gives its launch room for a sign-in (Astation
+   sends `expires_at` 15 minutes ahead for `oauth`, 5 otherwise).
+7. `cancel` fails the launch that sent it (`sign_in_canceled`).
+
+One sign-in at a time per provider on a host, shared only within one login
+identity: the provider binary and the agent environment's `HOME`,
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `XDG_CONFIG_HOME`, which locate the
+CLI's credentials. A launch of the same identity waits on the sign-in under
+way, whatever its principal or profile, and launches when it completes; only
+the launcher whose launch started it (or a native manager) drives it and sees
+its link and user code, while a launcher of another principal sees it as
+`opening` until it ends (then its outcome, as it happens). A launch that
+joins inherits the sign-in's remaining time: one joining near its ten
+minutes' end has little left. A launch of another identity never joins: it
+waits for the one under way to end (its report shows `opening`, nothing of
+the other sign-in), then runs its own. The login is killed once no launch
+waits on it.
+
+Only a launch with no channel behind it fails at once when it finds an
+`oauth` CLI signed out: a local launch, a launch on message through a local
+route, and a host sender's launch on message. It fails `sign_in_failed`,
+`detail` "the agent's CLI is signed out: sign in on the host (`claude auth
+login` / `codex login`) and launch again"; no login starts that nobody could
+see. (`atem agent launch` takes no profile, so no mode applies to it.) Every
+launch that came over a channel signs in: a native member's, a service's or a
+browser's, a delegated sender's included (a native member's or covered
+service's `host_launch` on a host running `host.delegated`).
+
+A launch waiting on its sign-in is bound to its principal, not the channel it
+came on: it outlives that channel closing (a phone backgrounded mid
+sign-in), and its actions and reports come over any channel of its
+principal; another principal's channel never takes it, as for a created
+workspace's launch (agent-workspaces.md §4). Once its sign-in let it through,
+it is handed on to its status check again, after which the ordinary launch
+rules fence it again, its sign-in's binding over. **Atem's reading:**
+
+- A launch over a channel (not a delegated sender's) is handed on only over
+  its principal's current channel, waiting for one to open until its
+  `expires_at` (`sign_in_expired`); from then its attachment fences it as
+  any launch's, its channel closing before the spawn included.
+- While it waits, its principal's control generation moving on (a §H fence:
+  a removal, a revoked grant, a changed service grant) fails it at once,
+  `sign_in_canceled`, `detail` "its sender's control changed". So does any
+  other fence (hosting switched off, the profile's approval changed, a
+  channel of its principal whose authority no longer allows the profile or
+  whose service a control record revoked). A service whose control state is
+  only unchecked for now (`busy`) is no fence: its launch keeps waiting, as
+  a created workspace's launch does.
+- A delegated sender's launch is fenced while it waits by the delegated
+  launch rules, never its control generation or a channel: hosting §5's
+  fences, then the spawn boundary's check (host-work-v1 §11.6, "Launches"),
+  a reason that can clear keeping it waiting and one that can't failing it
+  `sign_in_canceled` with the check's detail. Its `expires_at` is compared
+  on the delegated clock only, never the wall clock: past it there,
+  `sign_in_expired`; while the delegated clock holds deadlines back, it
+  keeps waiting, and its report's `sign_in.expires_at` shows that deadline
+  as the wall clock reads it (now plus what remains on the delegated
+  clock). Let through, it is handed on with no channel needed, its spawn
+  boundary's check deciding as for any delegated launch.
+- While the status check runs again after the login exits 0, the report
+  stays `signing_in` with `state: "verifying"`; the record holds `pending`.
+  A launch whose `expires_at` passes then fails as any expired launch does
+  (`failed`), its report keeping the check it reached.
+- A runtime restart fails a launch still waiting on its sign-in (or let
+  through by it and waiting for its principal's channel): `failed`,
+  `sign_in_failed`, `detail` "the agent's sign-in ended (sign_in_failed)".
+  Nothing of the sign-in survives it: the private directories a runtime
+  that stopped left are removed when the next one starts.
+- A `cancel` after the sign-in let the launch through (its status check
+  running again, its report still `verifying`) is `invalid_request`, "the
+  launch is not signing in": the launch goes on, and `host_launch_query`
+  tells how it ends.
+- A link that a reader would refuse (`url` and `domain` disagreeing by
+  host-work §3's reading) is `sign_in_link_rejected` and never sent.
+
+**A session that turns out signed out.** A signed-out Claude Code still
+starts: it shows its banner and answers the first prompt with `Not logged in
+· Please run /login`. The status check above keeps an `oauth` launch from
+getting there. It can still happen when the check was `not_checked`, in
+`none` mode, or when the provider revoked a stored login. A `claude`
+session whose output shows that line gets `"sign_in": "needed"` in its
+descriptor (optional, ignored by old readers). A manager can then run the
+same sign-in through `host_launch_sign_in` naming the session's launch, and
+the host restarts the agent with `--resume` once the status check says
+`signed_in`. The match is on Claude Code's exact text, tested against the
+pinned CLI version. **Not implemented:** a sign-in naming a session's launch
+(`host_launch_sign_in` for a launch no longer signing in is `invalid_request`)
+and the restart with `--resume`; today the person at the host signs the CLI
+in, or the session is launched again.
+
+As built, the worker watches a `claude` session two ways: the screen, where
+the line counts only when it appears anew after input (a redraw never flags
+it again), and the transcript, where an assistant message that is exactly
+the line sets it. Any other assistant answer, text or a tool call, clears
+it, and so does a restart (a new worker and process generation). The worker
+record keeps it across a runtime restart. Codex sessions aren't watched: no
+Codex text is pinned.
+
+## 5. Session v1: feature `session.model`
+
+- **Descriptor.** Two optional fields, omitted when absent: `model` (the
+  model as Atem last set it) and `models` (the names a controller may switch
+  to). `models` is present for a `claude` session whose profile lists two or
+  more. Readers ignore unknown descriptor fields (session v1 §4), so no
+  feature gates them.
+- **Submission kind `model`**, payload `{"model": "<name>"}`, only to a host
+  listing `session.model`. It needs the control lease, like `prompt` (scope
+  op `prompt`). It is `rejected` when the name isn't in the session's
+  `models` (`model is not offered by this session`), or while a turn runs or
+  an approval is open (`the agent is busy`). Otherwise the host writes
+  `/model <name>` and Enter as keystrokes, never a paste, and the submission
+  completes when the write is acknowledged. The descriptor's `model` changes
+  (`session_changed`), and the worker record keeps it across a runtime
+  restart.
+- Codex sessions offer no `models` until its `/model` takes a name.
+- **Readers.** A descriptor value of these fields a reader doesn't know (an
+  unknown `sign_in`, a `model` that isn't a model name, a `models` that
+  isn't a list of 0–32 distinct model names, `null`) reads as absent; the
+  client core never refuses the descriptor for it, so a later host may add
+  values.
+
+As built, every session-v1 host lists `session.model`; a session launched
+locally, or by a profile with fewer than two `models`, offers none and
+rejects every `model` submission. Busy is wider than a running turn or an
+open approval: also a chat that isn't `ready` (or no chat-v1 at all), a
+prompt still being written, and text typed at the terminal but not sent,
+all `the agent is busy`. The keys go as one write held like a prompt (while
+Claude shows its approval dialog the receipt is `rejected` with the dialog's
+detail, nothing typed): `/model <name>`, then Enter 200 ms later as a write
+of its own, both under the lease's fence. Until that Enter is written the
+keys count as terminal input for the draft check, so no prompt or second
+switch goes in between. If Enter can't follow (the fence moved, a dialog
+appeared), the receipt is `outcome_unknown`, `write interrupted`, and the
+typed keys stay counted as terminal input: the draft check holds the next
+prompt until the input is sent or cleared at the terminal. It completes with no
+`detail`, after the descriptor's `model` changed. That model is the one Atem
+typed: a switch typed at the terminal, or a name the CLI turns down, isn't
+seen.
+
+## 6. What managers see
+
+`atem runtime check` adds each profile's modes and models. Astation shows
+the mode picker and model picker on its launch sheet (only with more than one
+choice), the report after launch, the sign-in card while `signing_in`, and a
+model chip in the chat header for a session with `models`.

@@ -1540,6 +1540,8 @@ async fn session_running(dir: &Path, agent: &Path) -> crate::runtime::broker::Br
         chat_root: dir.join("chat"),
     });
     let request = SpawnRequest {
+        model: None,
+        models: Vec::new(),
         session_id: crate::session::SessionId::new(),
         process_gen: uuid::Uuid::new_v4().to_string(),
         provider: crate::session::Provider::Codex,
@@ -2754,6 +2756,8 @@ async fn approval_codex(dir: &Path, fake: &Path) -> crate::runtime::broker::Brok
         chat_root: dir.join("chat"),
     });
     let request = SpawnRequest {
+        model: None,
+        models: Vec::new(),
         session_id: crate::session::SessionId::new(),
         process_gen: uuid::Uuid::new_v4().to_string(),
         provider: crate::session::Provider::Codex,
@@ -3920,6 +3924,8 @@ async fn host_rebinds_drop_the_workers_session_rules() {
         chat_root: dir.path().join("chat"),
     });
     let request = SpawnRequest {
+        model: None,
+        models: Vec::new(),
         session_id: crate::session::SessionId::new(),
         process_gen: uuid::Uuid::new_v4().to_string(),
         provider: crate::session::Provider::Codex,
@@ -5007,6 +5013,9 @@ fn host_work_renews_every_5s_while_its_turn_runs_and_releases_at_the_end() {
                 chat: true,
                 rows: 24,
                 cols: 80,
+                model: None,
+                models: Vec::new(),
+                sign_in: false,
             })
             .unwrap();
     }

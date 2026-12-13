@@ -864,6 +864,9 @@ fn unstarted_answer_after_restart(clean: bool) {
         chat: true,
         rows: 24,
         cols: 80,
+        model: None,
+        models: Vec::new(),
+        sign_in: false,
     })
     .unwrap();
     let mut fx = host.recover();

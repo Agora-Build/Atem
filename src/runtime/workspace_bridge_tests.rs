@@ -80,6 +80,8 @@ fn ws_launch_as(
         profile_revision: 1,
         expires_at: host_now().wall_ms + 60_000,
         workspace,
+        auth: None,
+        model: None,
     };
     let (attachment, sender) = match a {
         Some(a) => ("att-ws".to_string(), Sender::Remote(Box::new(a.clone()))),
@@ -317,6 +319,8 @@ fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
             profile_revision: 1,
             expires_at: host_now().wall_ms + 60_000,
             workspace,
+            auth: None,
+            model: None,
         };
         let first = req(&rig, ws_at(root, "proj-a"));
         let send = |rig: &mut LocalRig, req: &hw::Request| {
@@ -2524,6 +2528,8 @@ fn ws_launch_until(
         profile_revision: 1,
         expires_at,
         workspace,
+        auth: None,
+        model: None,
     };
     let (attachment, sender) = match a {
         Some(a) => ("att-ws".to_string(), Sender::Remote(Box::new(a.clone()))),

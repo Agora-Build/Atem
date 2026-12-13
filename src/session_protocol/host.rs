@@ -277,6 +277,13 @@ pub struct SessionSpec {
     pub chat: bool,
     pub rows: u16,
     pub cols: u16,
+    /// The descriptor's optional `model`, `models` and `sign_in`
+    /// (designs/agent-auth.md §4, §5): the model as Atem last set it, the
+    /// names a `model` submission may switch to, and whether the agent said
+    /// it is signed out. `model` and `sign_in` follow `set_model_state`.
+    pub model: Option<String>,
+    pub models: Vec<String>,
+    pub sign_in: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1908,7 +1915,8 @@ impl<J: Journal> SessionHost<J> {
                 ReceiptState::Rejected,
                 Some(
                     match kind {
-                        ReceiptKind::Prompt => DETAIL_NO_TERMINAL_WRITE,
+                        // A `model` switch types its keys as a prompt pastes.
+                        ReceiptKind::Prompt | ReceiptKind::Model => DETAIL_NO_TERMINAL_WRITE,
                         ReceiptKind::Approval => DETAIL_DECISION_NOT_DELIVERED,
                         ReceiptKind::ApprovalRuleRevoke => DETAIL_RULE_NOT_REVOKED,
                         ReceiptKind::Interrupt => DETAIL_INTERRUPT_NOT_SENT,
@@ -1924,7 +1932,7 @@ impl<J: Journal> SessionHost<J> {
                 ReceiptState::OutcomeUnknown,
                 Some(
                     match kind {
-                        ReceiptKind::Prompt => DETAIL_WRITE_INTERRUPTED,
+                        ReceiptKind::Prompt | ReceiptKind::Model => DETAIL_WRITE_INTERRUPTED,
                         ReceiptKind::Approval => DETAIL_APPROVAL_UNCONFIRMED,
                         ReceiptKind::ApprovalRuleRevoke => DETAIL_UNRECONCILED,
                         ReceiptKind::Interrupt => DETAIL_NO_INTERRUPT,
@@ -2082,6 +2090,27 @@ impl<J: Journal> SessionHost<J> {
         Ok(self.take())
     }
 
+    /// The session's model as Atem last set it, and whether its agent said
+    /// it is signed out (designs/agent-auth.md §4, §5): a change goes to
+    /// every subscribed viewer (`session_changed`).
+    pub fn set_model_state(
+        &mut self,
+        session_id: &str,
+        model: Option<String>,
+        sign_in: bool,
+    ) -> Vec<Effect> {
+        let Some(s) = self.sessions.get_mut(session_id) else {
+            return Vec::new();
+        };
+        if s.spec.model == model && s.spec.sign_in == sign_in {
+            return Vec::new();
+        }
+        s.spec.model = model;
+        s.spec.sign_in = sign_in;
+        self.registry_changed(session_id);
+        self.take()
+    }
+
     /// The agent process was replaced (restart/resume): a new `process_gen`.
     /// Leases end, the old process's executing work is `outcome_unknown`
     /// ("agent exited") and its accepted work rejected; terminal streams of
@@ -2113,6 +2142,8 @@ impl<J: Journal> SessionHost<J> {
         let wall = self.wall();
         let s = self.sessions.get_mut(session_id).unwrap();
         s.spec.process_gen = process_gen.to_string();
+        // A restarted agent says anew whether it is signed out.
+        s.spec.sign_in = false;
         s.state = SessionState::Running;
         s.exit_status = None;
         s.activity = Activity::Unknown;
@@ -3319,6 +3350,9 @@ impl<J: Journal> SessionHost<J> {
             }),
             capabilities,
             created_at: s.created_at,
+            model: s.spec.model.clone(),
+            models: s.spec.models.clone(),
+            sign_in: s.spec.sign_in.then(|| wire::SIGN_IN_NEEDED.to_string()),
         }
     }
 
@@ -3983,7 +4017,8 @@ impl<J: Journal> SessionHost<J> {
     }
 
     /// Prompts paste one at a time per session (queued while another prompt
-    /// executes); interrupt and stop go at once.
+    /// executes); interrupt, stop and a `model` switch go at once (the
+    /// runtime refuses a switch while a turn runs).
     fn schedule(&mut self, rid: &str) {
         let e = &self.receipts[rid];
         if e.stored.kind != ReceiptKind::Prompt {

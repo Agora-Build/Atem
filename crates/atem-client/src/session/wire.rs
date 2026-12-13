@@ -208,6 +208,9 @@ pub enum ReceiptKind {
     Approval,
     /// Revokes one of the session's Atem session rules (r7.2).
     ApprovalRuleRevoke,
+    /// Switches the session's model (`session.model`, designs/agent-auth.md
+    /// §5): only to a host listing the feature.
+    Model,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,8 +289,14 @@ pub struct Controller {
     pub lease_epoch: u64,
 }
 
-/// A session descriptor (§4). Every field is required; `controller` is `null`
-/// when no lease is held.
+/// A session descriptor (§4). Every v1 field is required; `controller` is
+/// `null` when no lease is held. `model`, `models` and `sign_in`
+/// (designs/agent-auth.md §4, §5) are optional, omitted when absent (and
+/// `models` when empty); no feature gates them, since readers ignore
+/// unknown descriptor fields. A reader takes any value of them it doesn't
+/// know (an unknown `sign_in`, a name that isn't a model name, `null`) as
+/// absent and never refuses the descriptor for it: a later host may give
+/// them more values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Descriptor {
     pub session_id: String,
@@ -301,7 +310,31 @@ pub struct Descriptor {
     pub controller: Option<Controller>,
     pub capabilities: Vec<String>,
     pub created_at: u64,
+    /// The model as Atem last set it.
+    #[serde(
+        default,
+        deserialize_with = "known_model",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model: Option<String>,
+    /// The models a controller may switch to (`model` submissions).
+    #[serde(
+        default,
+        deserialize_with = "known_models",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub models: Vec<String>,
+    /// `"needed"` once a `claude` session's output shows it is signed out.
+    #[serde(
+        default,
+        deserialize_with = "known_sign_in",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sign_in: Option<String>,
 }
+
+/// The one `sign_in` value a descriptor carries.
+pub const SIGN_IN_NEEDED: &str = "needed";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
@@ -910,10 +943,17 @@ impl Controller {
 
 impl Descriptor {
     fn validate(&self) -> Result<(), String> {
+        use super::agent_options::{is_model_name, models_valid};
         check(is_session_id(&self.session_id), "session_id")?;
         uuid(&self.process_gen, "process_gen")?;
         safe(self.activity_since, "activity_since")?;
         safe(self.created_at, "created_at")?;
+        check(self.model.as_deref().is_none_or(is_model_name), "model")?;
+        check(models_valid(&self.models), "models")?;
+        check(
+            self.sign_in.as_deref().is_none_or(|s| s == SIGN_IN_NEEDED),
+            "sign_in",
+        )?;
         self.controller
             .as_ref()
             .map_or(Ok(()), Controller::validate)
@@ -1014,8 +1054,9 @@ pub const RULE_REVOKE_FIELD: &str = "approval_rule_revoke";
 
 /// v1 payload shapes (§6): `prompt` is exactly `{"text": string}` (≤ 32 768
 /// bytes), `interrupt`/`stop` exactly `{}`, `approval` an `ApprovalAnswer`
-/// (r7), `approval_rule_revoke` exactly `{"rule_id"}` (r7.2). The
-/// canonical form is ≤ 64 KiB.
+/// (r7), `approval_rule_revoke` exactly `{"rule_id"}` (r7.2), `model`
+/// exactly `{"model"}`, a model name (`session.model`). The canonical form
+/// is ≤ 64 KiB.
 fn validate_payload(kind: ReceiptKind, payload: &Value) -> Result<(), String> {
     let canonical = canonical::jcs(payload).map_err(|e| format!("payload: {e:?}"))?;
     check(canonical.len() <= MAX_PAYLOAD_BYTES, "payload size")?;
@@ -1032,6 +1073,12 @@ fn validate_payload(kind: ReceiptKind, payload: &Value) -> Result<(), String> {
         }
         ReceiptKind::Approval => ApprovalAnswer::parse(payload).map(|_| ()),
         ReceiptKind::ApprovalRuleRevoke => RuleRevoke::parse(payload).map(|_| ()),
+        ReceiptKind::Model => match obj.and_then(|o| o.get("model")) {
+            Some(Value::String(m)) if obj.is_some_and(|o| o.len() == 1) => {
+                check(super::agent_options::is_model_name(m), "model name")
+            }
+            _ => Err("model payload must be {\"model\": string}".into()),
+        },
     }
 }
 
@@ -1482,7 +1529,118 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
     T::deserialize(d).map(Some)
 }
 
+/// A descriptor's optional `model`: a model name, else absent.
+fn known_model<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(model) if super::agent_options::is_model_name(&model) => Some(model),
+        _ => None,
+    })
+}
+
+/// A descriptor's optional `models`: 0–32 distinct model names, else none.
+fn known_models<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let models: Option<Vec<String>> = match Value::deserialize(d)? {
+        Value::Array(items) => items
+            .into_iter()
+            .map(|item| match item {
+                Value::String(model) => Some(model),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    };
+    Ok(models
+        .filter(|models| super::agent_options::models_valid(models))
+        .unwrap_or_default())
+}
+
+/// A descriptor's optional `sign_in`: `"needed"`, else absent.
+fn known_sign_in<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(value) if value == SIGN_IN_NEEDED => Some(value),
+        _ => None,
+    })
+}
+
 /// Required field that may be `null` (no `default`, so absence is an error).
 fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     Option::<T>::deserialize(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn descriptor(extra: Value) -> Value {
+        let mut value = json!({
+            "session_id": "ses-abcdefgh2345",
+            "process_gen": "11111111-1111-4111-8111-111111111111",
+            "provider": "claude",
+            "cwd_label": "work",
+            "state": "running",
+            "activity": "ready",
+            "activity_since": 1,
+            "controller": null,
+            "capabilities": [],
+            "created_at": 1
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        value
+    }
+
+    /// `model`, `models` and `sign_in` (designs/agent-auth.md §4, §5): read
+    /// as sent when known; any value a reader doesn't know reads as absent,
+    /// and the descriptor is never refused for it.
+    #[test]
+    fn a_descriptor_reads_unknown_optional_values_as_absent() {
+        let read = |extra: Value| -> Descriptor {
+            let d: Descriptor = serde_json::from_value(descriptor(extra)).unwrap();
+            d.validate().unwrap();
+            d
+        };
+        let known = read(
+            json!({"model": "opus[1m]", "models": ["sonnet", "opus[1m]"],
+            "sign_in": "needed"}),
+        );
+        assert_eq!(known.model.as_deref(), Some("opus[1m]"));
+        assert_eq!(known.models, ["sonnet", "opus[1m]"]);
+        assert_eq!(known.sign_in.as_deref(), Some(SIGN_IN_NEEDED));
+        let none = read(json!({}));
+        assert_eq!(
+            (none.model, none.models.len(), none.sign_in),
+            (None, 0, None)
+        );
+        for extra in [
+            json!({"sign_in": "maybe"}),
+            json!({"sign_in": null}),
+            json!({"sign_in": true}),
+            json!({"model": "a b"}),
+            json!({"model": null}),
+            json!({"model": 4}),
+            json!({"models": ["a", "a"]}),
+            json!({"models": ["a", 1]}),
+            json!({"models": "opus"}),
+            json!({"models": null}),
+            json!({"models": (0..33).map(|i| format!("m{i}")).collect::<Vec<_>>()}),
+        ] {
+            let d = read(extra.clone());
+            assert_eq!(
+                (&d.model, d.models.len(), &d.sign_in),
+                (&None, 0, &None),
+                "{extra}"
+            );
+        }
+        // What a host writes stays what it wrote.
+        assert_eq!(
+            serde_json::to_value(&known).unwrap(),
+            descriptor(
+                json!({"model": "opus[1m]", "models": ["sonnet", "opus[1m]"],
+                "sign_in": "needed"})
+            )
+        );
+    }
 }

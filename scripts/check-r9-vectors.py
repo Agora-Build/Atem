@@ -60,7 +60,10 @@ with Astation, #120 comment 7370905131), the workspace form's too
 required `workspace`, `workspace_list`, `workspace_browse` and
 `workspace_delete`, their `workspaces`, `browse` and `workspace_deleted`
 results, a launch's status with a failed launch's `detail`, and their
-correlation.
+correlation; and of agent sign-in modes and models (`host.agent_options`,
+designs/agent-auth.md §3, §4): `host_launch`'s optional `auth` and `model`,
+`host_agent_options`, `host_launch_report` and `host_launch_sign_in`, their
+`agent_options` and `launch_report` results, and their correlation.
 
 Usage: python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures
 
@@ -6932,7 +6935,7 @@ def check_host_work_routes(file, data, report):
         for c in routes:
             case.equal(workspace_routes_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
     with report.case(file, "routes answers") as case:
-        answers = [c for c in data["answers"] if c["request"]["data"].get("op") in ("host_routes", "host_profiles")]
+        answers = [c for c in data["answers"] if c["request"]["data"].get("op") in ("host_routes", "host_profiles") and not agent_options_answer_case(c)]
         case.check(any(c["answers"] and "session_id" in c["request"]["data"] and c["result"]["result"]["routes"] for c in answers), "a session's routes answer it")
         kinds = lambda c: (c["request"]["data"].get("include_workspace") is True, c["result"]["result"]["kind"])
         case.check(any(not c["answers"] and kinds(c) == (True, "routes") for c in answers), "an ordinary result to the workspace form answers nothing")
@@ -6949,7 +6952,8 @@ def check_host_work_routes(file, data, report):
         case.equal(
             len(answers)
             + sum(c["request"]["data"].get("op") in TASK_OPS for c in data["answers"])
-            + sum(c["request"]["data"].get("op") in WORKSPACE_OPS | {"host_launch_query"} for c in data["answers"]),
+            + sum(c["request"]["data"].get("op") in WORKSPACE_OPS | {"host_launch_query"} and not agent_options_answer_case(c) for c in data["answers"])
+            + sum(agent_options_answer_case(c) for c in data["answers"]),
             len(data["answers"]),
             "every answers case checked",
         )
@@ -7117,13 +7121,16 @@ def workspace_request_ok(text):
         return False
     op = d["op"]
     if op == "host_launch":
+        required = base | {"request_id", "profile_id", "profile_revision", "expires_at", "workspace"}
         return (
-            keys == base | {"request_id", "profile_id", "profile_revision", "expires_at", "workspace"}
+            required <= keys <= required | {"auth", "model"}
             and is_uuid(d["request_id"], 4)
             and isinstance(d["profile_id"], str) and re.fullmatch(OPAQUE_ID, d["profile_id"]) is not None
             and safe_int(d["profile_revision"], 1)
             and safe_int(d["expires_at"])
             and workspace_spec_ok(d["workspace"])
+            and ("auth" not in d or auth_mode_ok(d["auth"]))
+            and ("model" not in d or model_name_ok(d["model"]))
         )
     if op == "workspace_list":
         return (
@@ -7414,7 +7421,7 @@ def check_host_work_workspaces(file, data, report):
         for c in launches:
             case.equal(launch_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
     with report.case(file, "workspace answers") as case:
-        answers = [c for c in data["answers"] if c["request"]["data"].get("op") in WORKSPACE_OPS | {"host_launch_query"}]
+        answers = [c for c in data["answers"] if c["request"]["data"].get("op") in WORKSPACE_OPS | {"host_launch_query"} and not agent_options_answer_case(c)]
         case.check(
             any(c["answers"] and c["result"]["result"]["kind"] == "browse" and c["result"]["result"]["path"] == "" for c in answers),
             "a browse of a root itself answers",
@@ -7430,6 +7437,267 @@ def check_host_work_workspaces(file, data, report):
                 f"{c['name']}: its result reads",
             )
             case.equal(workspace_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
+
+
+# ----------------------------------- host-work/requests-v1 (agent options)
+
+# Agent sign-in modes and models (`host.agent_options`, designs/agent-auth.md
+# §3, §4). `credentials` is reserved, so no mode yet.
+AGENT_OPTIONS_OPS = {"host_agent_options", "host_launch_report", "host_launch_sign_in"}
+AGENT_OPTIONS_KINDS = {"agent_options", "launch_report"}
+AUTH_MODES = {"env", "oauth", "none"}
+AUTH_CHECKS = {"pending", "key", "signed_in", "signing_in", "not_checked", "refused"}
+LAUNCH_REFUSALS = {"no_key", "settings_key", "sign_in_failed", "sign_in_expired", "sign_in_link_rejected", "sign_in_canceled"}
+SIGN_IN_DOMAINS = {"claude": {"claude.ai", "console.anthropic.com", "platform.claude.com"}, "codex": {"auth.openai.com"}}
+SIGN_IN_KINDS = {"claudeai", "console", "sso"}
+SIGN_IN_STATES = {"choose", "opening", "open", "verifying"}
+MODEL_NAME = r"[A-Za-z0-9._:/@\[\]-]{1,128}"
+MAX_MODELS = 32
+MAX_OPTIONS = 64
+MAX_SIGN_IN_CODE_BYTES = 4096
+# Atem's reading: the contract bounds neither.
+MAX_SIGN_IN_URL_BYTES = 4096
+MAX_USER_CODE_BYTES = 64
+
+
+def auth_mode_ok(m):
+    return isinstance(m, str) and m in AUTH_MODES
+
+
+def model_name_ok(m):
+    return isinstance(m, str) and re.fullmatch(MODEL_NAME, m) is not None
+
+
+def printable_ascii(text):
+    return isinstance(text, str) and all("!" <= c <= "~" for c in text)
+
+
+def distinct_strings(items, ok):
+    return isinstance(items, list) and all(ok(i) for i in items) and len(set(items)) == len(items)
+
+
+def agent_option_ok(o):
+    """One profile of an `agent_options` result: exactly profile_id,
+    profile_revision, auth (1-3 distinct modes, `["none"]` for a profile
+    without `auth`) and models (0-32 distinct model names), and `model`, the
+    default, only when one of `models`."""
+    required = {"profile_id", "profile_revision", "auth", "models"}
+    if not isinstance(o, dict) or not required <= set(o) <= required | {"model"}:
+        return False
+    return (
+        isinstance(o["profile_id"], str) and re.fullmatch(OPAQUE_ID, o["profile_id"]) is not None
+        and safe_int(o["profile_revision"], 1)
+        and distinct_strings(o["auth"], auth_mode_ok) and len(o["auth"]) >= 1
+        and distinct_strings(o["models"], model_name_ok) and len(o["models"]) <= MAX_MODELS
+        and ("model" not in o or (model_name_ok(o["model"]) and o["model"] in o["models"]))
+    )
+
+
+def agent_options_result_ok(r):
+    """An `agent_options` result: at most 64 options, each valid, each
+    profile once, in the host's `host_profiles` order (so not sorted)."""
+
+    def body_ok(b):
+        options = b.get("options")
+        return (
+            sorted(b) == ["kind", "options"] and isinstance(options, list) and len(options) <= MAX_OPTIONS
+            and all(agent_option_ok(o) for o in options)
+            and len({o["profile_id"] for o in options}) == len(options)
+        )
+
+    return host_result_ok(r, "agent_options", body_ok)
+
+
+def sign_in_url_host(url):
+    """A sign-in link's host: printable ASCII of at most 4096 bytes,
+    `https://`, then up to the first `/`, `?` or `#`. A port or userinfo
+    stays in it, so it never equals a listed domain."""
+    if not printable_ascii(url) or len(url) > MAX_SIGN_IN_URL_BYTES or not url.startswith("https://"):
+        return None
+    return re.split(r"[/?#]", url[len("https://"):], maxsplit=1)[0] or None
+
+
+def sign_in_ok(s):
+    """A sign-in in progress (§4): `kinds` (1-3 distinct, Claude only)
+    exactly in `choose`; `url`, `domain` and `code` exactly in `open`, the
+    domain on the provider's list and the URL's exact host; `user_code`
+    exactly with `code: "none"`; `expires_at` always."""
+    fields = {"provider", "state", "kinds", "url", "domain", "code", "user_code", "expires_at"}
+    if not isinstance(s, dict) or not {"provider", "state", "expires_at"} <= set(s) <= fields:
+        return False
+    provider, state = s["provider"], s["state"]
+    if not (isinstance(provider, str) and provider in SIGN_IN_DOMAINS and isinstance(state, str) and state in SIGN_IN_STATES):
+        return False
+    is_open = state == "open"
+    kinds = s.get("kinds")
+    user_code = s.get("user_code")
+    return (
+        safe_int(s["expires_at"])
+        and ("kinds" in s) == (state == "choose")
+        and ("kinds" not in s or (provider == "claude" and distinct_strings(kinds, lambda k: isinstance(k, str) and k in SIGN_IN_KINDS) and len(kinds) >= 1))
+        and ("code" in s) == is_open
+        and ("code" not in s or s["code"] in ("required", "none"))
+        and ("user_code" in s) == (s.get("code") == "none")
+        and ("user_code" not in s or (printable_ascii(user_code) and 1 <= len(user_code) <= MAX_USER_CODE_BYTES))
+        and ("url" in s) == is_open
+        and ("domain" in s) == is_open
+        and (not is_open or (isinstance(s["domain"], str) and s["domain"] in SIGN_IN_DOMAINS[provider] and sign_in_url_host(s["url"]) == s["domain"]))
+    )
+
+
+def launch_report_result_ok(r):
+    """A `launch_report` result: exactly request_id and auth (`mode` and
+    `check`), `model` optional, `refusal` exactly with `check: "refused"`
+    and `sign_in` exactly with `check: "signing_in"`."""
+
+    def body_ok(b):
+        rep = b.get("report")
+        required = {"request_id", "auth"}
+        if sorted(b) != ["kind", "report"] or not isinstance(rep, dict) or not required <= set(rep) <= required | {"model", "refusal", "sign_in"}:
+            return False
+        a = rep["auth"]
+        if not (isinstance(a, dict) and sorted(a) == ["check", "mode"] and auth_mode_ok(a["mode"]) and isinstance(a["check"], str) and a["check"] in AUTH_CHECKS):
+            return False
+        return (
+            is_uuid(rep["request_id"], 4)
+            and ("model" not in rep or model_name_ok(rep["model"]))
+            and ("refusal" in rep) == (a["check"] == "refused")
+            and ("refusal" not in rep or (isinstance(rep["refusal"], str) and rep["refusal"] in LAUNCH_REFUSALS))
+            and ("sign_in" in rep) == (a["check"] == "signing_in")
+            and ("sign_in" not in rep or sign_in_ok(rep["sign_in"]))
+        )
+
+    return host_result_ok(r, "launch_report", body_ok)
+
+
+def sign_in_code_ok(code):
+    """1-4096 bytes, no White_Space and no control character."""
+    return (
+        isinstance(code, str) and 1 <= len(code.encode()) <= MAX_SIGN_IN_CODE_BYTES
+        and not any(c in WHITE_SPACE or unicodedata.category(c) == "Cc" for c in code)
+    )
+
+
+def agent_options_request_ok(text):
+    """A whole `host_agent_options`, `host_launch_report` or
+    `host_launch_sign_in`: strict JSON, the op's exact fields, v 1, a UUID
+    v4 id, the host; a UUID v4 `request_id`; a sign-in's `start` with
+    exactly its `kind`, `code` with exactly its code, `cancel` with
+    neither."""
+    try:
+        message = json.loads(text, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant)
+    except (ValueError, NotStrict):
+        return False
+    if not isinstance(message, dict) or sorted(message) != ["data", "type"] or message["type"] != "session":
+        return False
+    d = message["data"]
+    if not isinstance(d, dict) or not isinstance(d.get("op"), str) or d["op"] not in AGENT_OPTIONS_OPS:
+        return False
+    if len(json.dumps(d, separators=(",", ":"), ensure_ascii=False).encode()) > MAX_REQUEST_BYTES:
+        return False
+    base = {"v", "id", "host", "op"}
+    keys = set(d)
+    if not base <= keys or not (d["v"] == 1 and type(d["v"]) is int and is_uuid(d["id"], 4) and host_target_ok(d["host"])):
+        return False
+    if d["op"] == "host_agent_options":
+        return keys == base
+    if "request_id" not in d or not is_uuid(d["request_id"], 4):
+        return False
+    if d["op"] == "host_launch_report":
+        return keys == base | {"request_id"}
+    extra = keys - base - {"request_id", "action"}
+    action = d.get("action")
+    if action == "start":
+        return extra == {"kind"} and isinstance(d["kind"], str) and d["kind"] in SIGN_IN_KINDS
+    if action == "code":
+        return extra == {"code"} and sign_in_code_ok(d["code"])
+    return action == "cancel" and not extra
+
+
+def agent_options_answer_case(c):
+    return c["request"]["data"].get("op") in AGENT_OPTIONS_OPS or c["result"]["result"].get("kind") in AGENT_OPTIONS_KINDS
+
+
+def agent_options_answer(request, result):
+    """Whether a result answers: its `re` and host, then `agent_options` to
+    `host_agent_options`, and a `launch_report` of the launch asked to
+    `host_launch_report` or `host_launch_sign_in`."""
+    d = request["data"]
+    if result["re"] != d["id"] or result["host"] != d["host"]:
+        return False
+    body, op = result["result"], d["op"]
+    if op == "host_agent_options":
+        return body["kind"] == "agent_options"
+    if op in ("host_launch_report", "host_launch_sign_in"):
+        return body["kind"] == "launch_report" and body["report"]["request_id"] == d["request_id"]
+    return False
+
+
+def check_host_work_agent_options(file, data, report):
+    """host-work/requests-v1's agent sign-in modes and models: every
+    `host_agent_options`, `host_launch_report` and `host_launch_sign_in`
+    case (`host_launch`'s `auth` and `model` are read with the workspace
+    requests), every `agent_options` and `launch_report` result, and the
+    correlation of each `answers` case about them. Each verdict recomputed
+    from the rules above."""
+
+    def data_of(c):
+        m = c.get("message")
+        return m["data"] if isinstance(m, dict) and isinstance(m.get("data"), dict) else {}
+
+    with report.case(file, "agent options requests") as case:
+        cases = [c for c in data["cases"] if data_of(c).get("op") in AGENT_OPTIONS_OPS]
+        case.check(not any("raw" in c and any(op in c["raw"] for op in AGENT_OPTIONS_OPS) for c in data["cases"]), "every case a message")
+        for op in sorted(AGENT_OPTIONS_OPS):
+            case.check(any(data_of(c)["op"] == op and c["valid"] for c in cases), f"{op}: read")
+            case.check(any(data_of(c)["op"] == op and not c["valid"] for c in cases), f"{op}: refused")
+        for action in ("start", "code", "cancel"):
+            case.check(any(c["valid"] and data_of(c).get("action") == action for c in cases), f"a sign-in {action} read")
+        launches = [c for c in data["cases"] if data_of(c).get("op") == "host_launch"]
+        for mode in sorted(AUTH_MODES):
+            case.check(any(c["valid"] and data_of(c).get("auth") == mode for c in launches), f"a launch with auth {mode} read")
+        for mode in ("credentials", "native", "default"):
+            case.check(any(not c["valid"] and data_of(c).get("auth") == mode for c in launches), f"a launch with auth {mode} refused")
+        for field in ("auth", "model"):
+            case.check(any(not c["valid"] and field in data_of(c) and data_of(c)[field] is None for c in launches), f"a launch's {field} null refused")
+        case.check(any(c["valid"] and "model" in data_of(c) for c in launches), "a launch with a model read")
+        for c in cases:
+            text = json.dumps(c["message"], ensure_ascii=False)
+            case.equal(agent_options_request_ok(text), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
+    with report.case(file, "agent options results") as case:
+        readers = {"agent_options": agent_options_result_ok, "launch_report": launch_report_result_ok}
+        results = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") in readers]
+        options = [c["result"]["result"].get("options") for c in results if c["result"]["result"]["kind"] == "agent_options"]
+        case.check(
+            any(c["valid"] and any(o.get("auth") == ["none"] for o in c["result"]["result"]["options"]) for c in results if c["result"]["result"]["kind"] == "agent_options"),
+            "a profile without modes listed as none",
+        )
+        case.check(any(isinstance(os_, list) and any(isinstance(o, dict) and o.get("auth") == [] for o in os_) for os_ in options), "an empty auth list present")
+        reports = [c for c in results if c["result"]["result"]["kind"] == "launch_report"]
+        modes = lambda c: c["result"]["result"]["report"].get("auth", {}) if isinstance(c["result"]["result"].get("report"), dict) else {}
+        case.check(any(c["valid"] and modes(c) == {"mode": "none", "check": "not_checked"} for c in reports), "a none report not checked read")
+        case.check(any(not c["valid"] and modes(c).get("mode") == "default" for c in reports), "a mode default refused")
+        for state in sorted(SIGN_IN_STATES):
+            case.check(
+                any(c["valid"] and isinstance(c["result"]["result"]["report"].get("sign_in"), dict) and c["result"]["result"]["report"]["sign_in"].get("state") == state for c in reports),
+                f"a sign-in {state} read",
+            )
+        for c in results:
+            reader = readers[c["result"]["result"]["kind"]]
+            case.equal(reader(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
+    with report.case(file, "agent options answers") as case:
+        answers = [c for c in data["answers"] if agent_options_answer_case(c)]
+        for op in sorted(AGENT_OPTIONS_OPS):
+            case.check(any(c["answers"] and c["request"]["data"]["op"] == op for c in answers), f"{op}: answered")
+        case.check(any(not c["answers"] and c["request"]["data"]["op"] not in AGENT_OPTIONS_OPS for c in answers), "a new kind to an older request answers nothing")
+        for c in answers:
+            text = json.dumps(c["request"], ensure_ascii=False)
+            case.check(agent_options_request_ok(text) or workspace_request_ok(text) or profiles_request_ok(text), f"{c['name']}: its request reads")
+            case.check(
+                any(reader(c["result"]) for reader in (agent_options_result_ok, launch_report_result_ok, launch_result_ok, profiles_result_ok)),
+                f"{c['name']}: its result reads",
+            )
+            case.equal(agent_options_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
 
 
 # ---------------------------------------------------------------------- main
@@ -7483,6 +7751,7 @@ def main(argv):
     check_host_work_task_requests(requests, requests_data, report)
     check_host_work_routes(requests, requests_data, report)
     check_host_work_workspaces(requests, requests_data, report)
+    check_host_work_agent_options(requests, requests_data, report)
     print(f"{report.cases} cases, {report.failures} failed")
     return 1 if report.failures else 0
 

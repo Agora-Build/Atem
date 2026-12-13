@@ -459,6 +459,19 @@ fn one_authority_check_per_request() {
         need("session", json!({"op": "workspace_delete"})),
         Need::Op(Op::View)
     );
+    // Agent sign-in (`host.agent_options`, designs/agent-auth.md §3) is read
+    // under `launch`; switching a session's model (§5) under `prompt`.
+    for op in [
+        "host_agent_options",
+        "host_launch_report",
+        "host_launch_sign_in",
+    ] {
+        assert_eq!(need("session", json!({ "op": op })), Need::Op(Op::Launch));
+    }
+    assert_eq!(
+        need("session", json!({"op": "submit", "kind": "model"})),
+        Need::Op(Op::Prompt)
+    );
     assert!(Op::Launch.is_control());
     assert!(!Op::View.is_control());
     // The delegated ops are directed-work requests: the channel checks

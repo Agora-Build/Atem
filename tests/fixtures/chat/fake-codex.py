@@ -9,8 +9,9 @@
 #
 # Terminal input: typed text, or a bracketed paste, goes into the composer;
 # Enter submits it as a prompt ("/new": a new session and rollout, its
-# SessionStart at the next prompt, as Codex does); a lone Esc interrupts the
-# running turn (Interrupt hook, turn_aborted).
+# SessionStart at the next prompt, as Codex does); "/model <name>" switches
+# the model ("Set model to <name>" on the screen, the name in $FAKE_DIR/model);
+# a lone Esc interrupts the running turn (Interrupt hook, turn_aborted).
 # Control files in $FAKE_DIR (written by the test):
 #   complete       the running turn answers "reply <n>" and ends
 #   ask-<n>.json   a tool call needing approval ({tool_name, tool_input}):
@@ -20,9 +21,57 @@
 #   deaf           Esc is ignored (the turn goes on)
 #   exit           the agent exits (SessionEnd)
 # What it saw, in $FAKE_DIR/events: "started", "new <session>",
-# "prompt <turn> <text>",
+# "prompt <turn> <text>", "model <name>",
 # "completed <turn>", "interrupted <turn>", "asked <n>", "answer <n> <behavior>", "dialog <n> allow".
 import json, os, select, subprocess, sys, time, tty, uuid
+
+# `login status` is answered first, as Codex CLI 0.177.3 answers it (on
+# stderr), by $FAKE_AUTH_STATUS: signed_in (default), signed_out, key or
+# third_party (both a key), or hang (sleeps past Atem's 15 s timeout); the
+# content of $FAKE_AUTH_FILE instead, when that file exists.
+# `login --device-auth` prints its link and user code ($FAKE_LOGIN_USER_CODE,
+# default FAKE-12345) as Codex does, waits for $FAKE_LOGIN_APPROVE to exist
+# (when set; else none), writes signed_in to $FAKE_AUTH_FILE and exits 0.
+CODEX_STATUS = {
+    "signed_in": "Logged in using ChatGPT",
+    "signed_out": "Not logged in",
+    "key": "Logged in using an API key - sk-proj-***ABCDE",
+    "third_party": "Logged in using an API key - sk-proj-***ABCDE",
+}
+def fake_auth():
+    path = os.environ.get("FAKE_AUTH_FILE")
+    if path and os.path.isfile(path):
+        return open(path).read().strip()
+    return os.environ.get("FAKE_AUTH_STATUS", "signed_in")
+def device_login():
+    print("\nWelcome to Codex [v\033[90m0.177.3\033[0m]\n"
+          "\033[90mOpenAI's command-line coding agent\033[0m\n\n"
+          "Follow these steps to sign in with ChatGPT using device code authorization:\n\n"
+          "1. Open this link in your browser and sign in to your account\n"
+          "   \033[94mhttps://auth.openai.com/codex/device\033[0m\n\n"
+          "2. Enter this one-time code \033[90m(expires in 15 minutes)\033[0m\n"
+          "   \033[94m" + os.environ.get("FAKE_LOGIN_USER_CODE", "FAKE-12345") + "\033[0m\n",
+          flush=True)
+    approve = os.environ.get("FAKE_LOGIN_APPROVE")
+    deadline = time.time() + 600
+    while approve and not os.path.exists(approve) and time.time() < deadline:
+        time.sleep(0.05)
+    if approve and not os.path.exists(approve):
+        sys.exit(1)
+    if os.environ.get("FAKE_AUTH_FILE"):
+        with open(os.environ["FAKE_AUTH_FILE"], "w") as f:
+            f.write("signed_in\n")
+    print("Successfully logged in", flush=True)
+    sys.exit(0)
+if sys.argv[1:3] == ["login", "--device-auth"]:
+    device_login()
+if sys.argv[1:3] == ["login", "status"]:
+    state = fake_auth()
+    if state == "hang":
+        time.sleep(60)
+        sys.exit(1)
+    print(CODEX_STATUS.get(state, CODEX_STATUS["signed_in"]), file=sys.stderr)
+    sys.exit(1 if state == "signed_out" else 0)
 
 ctl = os.environ["FAKE_DIR"]
 os.makedirs(ctl, exist_ok=True)
@@ -125,6 +174,13 @@ def end(aborted):
     turn = None
 
 
+def switch_model(name):
+    with open(os.path.join(ctl, "model"), "w") as f:
+        f.write(name + "\n")
+    os.write(1, ("Set model to %s\r\n" % name).encode("utf-8"))
+    events.write("model %s\n" % name)
+
+
 events.write("started\n")
 os.write(1, b"READY\r\n")
 START, END = b"\x1b[200~", b"\x1b[201~"
@@ -158,6 +214,8 @@ while True:
                 if text == "/new":
                     new_session()
                     events.write("new %s\n" % session)
+                elif text.startswith("/model "):
+                    switch_model(text[len("/model "):])
                 elif turn is None:
                     submit(text)
         else:

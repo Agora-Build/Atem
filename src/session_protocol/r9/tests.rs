@@ -660,7 +660,8 @@ fn welcome_features_unchanged() {
     rig.advance(1000);
     rig.connect("ch-bot", bot());
     let before = welcome(&mut rig, "ch-phone").features;
-    // r8's nine features come first, in order, then r9's.
+    // This host's session features (r8's nine, then session.model) come
+    // first, in order, then r9's.
     let r8 = crate::session_protocol::revision::FEATURES;
     assert_eq!(&before[..r8.len()], r8);
     assert!(before.iter().any(|f| f == "membership.carry"));
@@ -4829,6 +4830,103 @@ mod host_routes {
             );
         }
         assert!(rig.engine.take_host_work().is_empty());
+    }
+
+    /// `session.model` is listed (designs/agent-auth.md §5).
+    #[test]
+    fn session_model_is_listed() {
+        use atem_client::session::revision::SESSION_MODEL;
+        let mut rig = rig(true);
+        let features = welcome(&mut rig, "ch-phone").features;
+        assert!(features.iter().any(|f| f == SESSION_MODEL));
+    }
+
+    /// `host.agent_options` (designs/agent-auth.md §3): listed with hosting
+    /// on, never off; its ops taken under `launch` (a principal without it
+    /// `forbidden`), read strictly and queued for the runtime, a launch
+    /// with `auth` or `model` too.
+    #[test]
+    fn agent_options_ops_are_taken_with_hosting_on() {
+        use atem_client::session::host_work::AGENT_OPTIONS_FEATURE;
+        let features = welcome(&mut rig(false), "ch-phone").features;
+        assert!(!features.iter().any(|f| f == AGENT_OPTIONS_FEATURE));
+        let mut rig = rig(true);
+        let features = welcome(&mut rig, "ch-phone").features;
+        assert!(features.iter().any(|f| f == AGENT_OPTIONS_FEATURE));
+        let request = json!({"request_id": "aaaaaaaa-0000-4000-8000-0000000000f2"});
+        let sign_in = json!({"request_id": "aaaaaaaa-0000-4000-8000-0000000000f2",
+            "action": "start", "kind": "claudeai"});
+        for (op, fields) in [
+            ("host_agent_options", json!({})),
+            ("host_launch_report", request),
+            ("host_launch_sign_in", sign_in),
+        ] {
+            assert_eq!(
+                refused(&ask(&mut rig, "ch-bot", op, fields.clone())),
+                ("forbidden".into(), None),
+                "{op}"
+            );
+            assert!(ask(&mut rig, "ch-phone", op, fields).is_empty(), "{op}");
+            let queued = rig.engine.take_host_work();
+            assert_eq!(queued.len(), 1, "{op}");
+            assert_eq!(queued[0].request.feature(), AGENT_OPTIONS_FEATURE);
+        }
+        // Read strictly: a code with a space, `null` for an absent field.
+        for (op, fields) in [
+            (
+                "host_launch_sign_in",
+                json!({"request_id": "aaaaaaaa-0000-4000-8000-0000000000f2",
+                    "action": "code", "code": "a b"}),
+            ),
+            (
+                "host_launch_sign_in",
+                json!({"request_id": "aaaaaaaa-0000-4000-8000-0000000000f2",
+                    "action": "cancel", "kind": null}),
+            ),
+        ] {
+            assert_eq!(
+                refused(&ask(&mut rig, "ch-phone", op, fields.clone())).0,
+                "invalid_request",
+                "{fields}"
+            );
+        }
+        assert!(rig.engine.take_host_work().is_empty());
+        let launch = json!({"request_id": "aaaaaaaa-0000-4000-8000-0000000000f3",
+            "profile_id": "p", "profile_revision": 1, "expires_at": 1_793_620_800_000u64,
+            "workspace": {"id": "ws-abcdefgh2345"}, "auth": "oauth", "model": "sonnet"});
+        assert!(ask(&mut rig, "ch-phone", "host_launch", launch).is_empty());
+        let queued = rig.engine.take_host_work();
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].request.asks_launch_options());
+    }
+
+    /// `host_launch_sign_in`'s other caller (designs/agent-auth.md §3): a
+    /// native manager of the account, as the device list's head says now.
+    #[test]
+    fn a_native_manager_is_told_by_the_device_list() {
+        let mut rig = Rig::with(|log| {
+            log.add_native("dev-admin", &["control", "manage", "view"]);
+        });
+        rig.engine.enable_host_work(true);
+        rig.link_up();
+        rig.connect("ch-phone", phone());
+        rig.advance(1000);
+        rig.connect(
+            "ch-admin",
+            Identity::native("dev-admin", r9log::auth("dev-admin")),
+        );
+        rig.advance(1000);
+        let authority = |rig: &Rig, handle: &str| match &rig.engine.chans[handle].phase {
+            Phase::Open(a) => a.authority.clone(),
+            _ => panic!("{handle} is open"),
+        };
+        let (admin, phone) = (authority(&rig, "ch-admin"), authority(&rig, "ch-phone"));
+        assert!(rig.with_parts(|_, parts| super::super::native_manager(parts, &admin)));
+        assert!(!rig.with_parts(|_, parts| super::super::native_manager(parts, &phone)));
+        // Another key under the manager's name isn't the manager.
+        let mut other = admin.clone();
+        other.key = phone.key.clone();
+        assert!(!rig.with_parts(|_, parts| super::super::native_manager(parts, &other)));
     }
 
     /// `host.workspaces` (designs/agent-workspaces.md §4): listed with

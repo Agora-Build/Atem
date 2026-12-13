@@ -25,6 +25,8 @@ async fn launch(body: &str) -> Setup {
         chat_root: dir.path().join("chat"),
     });
     let request = SpawnRequest {
+        model: None,
+        models: Vec::new(),
         session_id: SessionId::new(),
         process_gen: uuid::Uuid::new_v4().to_string(),
         provider: Provider::Codex,
@@ -162,6 +164,8 @@ async fn the_first_chat_snapshot_names_the_chat_capabilities() {
         chat_root: dir.path().join("chat"),
     });
     let request = SpawnRequest {
+        model: None,
+        models: Vec::new(),
         session_id: SessionId::new(),
         process_gen: uuid::Uuid::new_v4().to_string(),
         provider: Provider::Codex,
@@ -690,4 +694,46 @@ async fn an_adopted_workers_owed_stop_goes_with_its_chat_snapshot() {
     assert_eq!(session.chat.status().state, State::Working);
     assert_eq!(session.chat.current_turn_id(), Some("t2"));
     session.stop().unwrap();
+}
+
+/// A `model` switch's keys count as a draft until their Enter is written
+/// (designs/agent-auth.md §5): written, the model is the session's and
+/// nothing stays typed; typed without their Enter (`KEYS_WITHOUT_ENTER`),
+/// they are terminal input from then on, so the next prompt is held.
+#[tokio::test]
+async fn model_keys_are_a_draft_until_their_enter_is_written() {
+    let Setup { mut session, _dir } = launch("exec cat").await;
+    settle(&mut session).await;
+    let result = |seq: u64, ok: bool, error: Option<&str>| WorkerMsg::WriteResult {
+        seq,
+        ok,
+        bytes_written: 0,
+        dropped: false,
+        no_effect: false,
+        consumed: false,
+        error: error.map(str::to_owned),
+    };
+    let typed = session.input_count;
+    for (seq, model) in [(900, "opus"), (901, "haiku")] {
+        session.model_writes.insert(seq, model.into());
+        session.in_flight.insert(seq, (model.len(), WriteTag::Host));
+    }
+    assert_eq!(session.draft_count(), typed + 2);
+    let mut pumped = Pumped::default();
+    session.apply(result(900, true, None), &mut pumped);
+    assert_eq!(session.model.as_deref(), Some("opus"));
+    assert_eq!(
+        (session.input_count, session.draft_count()),
+        (typed, typed + 1)
+    );
+    session.apply(
+        result(901, false, Some(crate::pty_session::KEYS_WITHOUT_ENTER)),
+        &mut pumped,
+    );
+    assert_eq!(session.model.as_deref(), Some("opus"));
+    assert_eq!(
+        (session.input_count, session.draft_count()),
+        (typed + 1, typed + 1)
+    );
+    assert!(session.chat.has_unsent_input(session.draft_count()));
 }

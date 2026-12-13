@@ -56,6 +56,12 @@
 //!   tests, named by sha256(reference).json; while sha256(reference).hold
 //!   exists a publication is parked, and it writes sha256(reference).held
 //!   first. Never active in release builds.
+//! - `ATEM_TEST_MANAGED_SETTINGS=<dir>`, read once by the runtime: an
+//!   `oauth` launch's settings check reads Claude Code's managed settings
+//!   under `<dir>` in place of `/` (`<dir>/etc/claude-code/…` and
+//!   `<dir>/Library/Application Support/ClaudeCode/…`,
+//!   `agent_auth::managed_settings`), so no binary test reads the host's own
+//!   (designs/agent-auth.md §2).
 //!
 //! For the r9 fixtures against the real runtime (`tests/r9_runner/`):
 //! - `ATEM_TEST_PTY_FAULTS=<dir>`, read by the broker too: while
@@ -502,6 +508,11 @@ mod imp {
         *CELL.get_or_init(|| std::env::var_os("ATEM_TEST_NO_INIT_LIMIT").is_some())
     }
 
+    pub fn managed_settings_root() -> Option<&'static PathBuf> {
+        static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
+        env_path("ATEM_TEST_MANAGED_SETTINGS", &CELL)
+    }
+
     pub fn project_hashes() -> Option<&'static PathBuf> {
         static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
         env_path("ATEM_TEST_PROJECT_HASHES", &CELL)
@@ -605,6 +616,16 @@ mod imp {
         append_line(&dir.join("used"), name);
         true
     }
+}
+
+/// Where Claude Code's managed settings are read instead of `/`
+/// (`ATEM_TEST_MANAGED_SETTINGS`, read once). Release builds: never.
+#[cfg_attr(test, allow(dead_code))]
+pub fn managed_settings_root() -> Option<std::path::PathBuf> {
+    #[cfg(debug_assertions)]
+    return imp::managed_settings_root().cloned();
+    #[cfg(not(debug_assertions))]
+    None
 }
 
 /// The delegated host-work features (`ATEM_TEST_HOST_FEATURES`, read once:

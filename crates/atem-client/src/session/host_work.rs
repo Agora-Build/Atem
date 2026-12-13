@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::agent_options::{
+    self, AgentOption, AuthMode, LaunchReport, SignInAction, SignInCode, SignInKind,
+};
 use super::alerts::{self, Alert};
 use super::wire::{Target, is_digest, is_opaque_id, is_session_id, is_uuid_v4, is_uuid_v5};
 use super::workspace::{
@@ -18,6 +21,11 @@ pub const REPLY_FEATURE: &str = "host.reply";
 /// composer (agreed with Astation, #120 comment 7370905131). A host lists it
 /// whenever hosting is on; a client asks only when it is listed.
 pub const ROUTES_FEATURE: &str = "host.routes";
+/// Agent sign-in modes and models (designs/agent-auth.md §3):
+/// `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and
+/// `host_launch`'s optional `auth` and `model`. A host lists it whenever
+/// hosting is on; a client asks only when it is listed.
+pub const AGENT_OPTIONS_FEATURE: &str = "host.agent_options";
 
 /// Whether a client may ask `host_routes` for its workspace form
 /// (`include_workspace: true`, a `workspace_routes` reply; Astation's
@@ -27,6 +35,13 @@ pub const ROUTES_FEATURE: &str = "host.routes";
 pub fn workspace_routes_allowed<S: AsRef<str>>(features: &[S]) -> bool {
     let listed = |name: &str| features.iter().any(|f| f.as_ref() == name);
     listed(ROUTES_FEATURE) && listed(WORKSPACES_FEATURE)
+}
+/// Whether a client may send a `host_launch` carrying `auth` or `model`:
+/// only when the host's welcome lists both `host.workspaces` (the launch's
+/// own feature) and `host.agent_options`.
+pub fn launch_options_allowed<S: AsRef<str>>(features: &[S]) -> bool {
+    let listed = |name: &str| features.iter().any(|f| f.as_ref() == name);
+    listed(WORKSPACES_FEATURE) && listed(AGENT_OPTIONS_FEATURE)
 }
 /// The most routes one `routes` result carries (a `runtime.toml` holds at
 /// most 64).
@@ -312,6 +327,9 @@ pub enum Request {
     /// Launches an approved profile in a workspace (`host.workspaces`,
     /// designs/agent-workspaces.md §4): a recorded one, an existing
     /// directory under a root, or one to create. `workspace` is required.
+    /// `auth` and `model` (designs/agent-auth.md §3) are omitted when
+    /// absent; a launch carrying either also needs `host.agent_options`
+    /// ([`launch_options_allowed`]).
     #[serde(rename = "host_launch")]
     Launch {
         v: u8,
@@ -322,6 +340,38 @@ pub enum Request {
         profile_revision: u64,
         expires_at: u64,
         workspace: WorkspaceSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth: Option<AuthMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// Each launchable profile's modes and models (`host.agent_options`). A
+    /// read under the `launch` op.
+    #[serde(rename = "host_agent_options")]
+    AgentOptions { v: u8, id: String, host: HostTarget },
+    /// A launch's sign-in and model report (`host.agent_options`), to
+    /// whoever may query the launch.
+    #[serde(rename = "host_launch_report")]
+    LaunchReport {
+        v: u8,
+        id: String,
+        host: HostTarget,
+        request_id: String,
+    },
+    /// Drives a launch's sign-in (`host.agent_options`, designs/agent-auth.md
+    /// §4): `start` with `kind`, `code` with `code`, `cancel` with neither.
+    /// Answered with the launch's report.
+    #[serde(rename = "host_launch_sign_in")]
+    LaunchSignIn {
+        v: u8,
+        id: String,
+        host: HostTarget,
+        request_id: String,
+        action: SignInAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<SignInKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<SignInCode>,
     },
     /// The host's bounds (its roots, the repos it may clone with their ref
     /// patterns) and the workspaces it knows that the caller may use
@@ -519,6 +569,9 @@ impl Request {
             | Self::HostRoutes { id, .. }
             | Self::AttachmentPut { id, .. }
             | Self::Launch { id, .. }
+            | Self::AgentOptions { id, .. }
+            | Self::LaunchReport { id, .. }
+            | Self::LaunchSignIn { id, .. }
             | Self::WorkspaceList { id, .. }
             | Self::WorkspaceBrowse { id, .. }
             | Self::WorkspaceDelete { id, .. }
@@ -542,6 +595,9 @@ impl Request {
             | Self::HostRoutes { host, .. }
             | Self::AttachmentPut { host, .. }
             | Self::Launch { host, .. }
+            | Self::AgentOptions { host, .. }
+            | Self::LaunchReport { host, .. }
+            | Self::LaunchSignIn { host, .. }
             | Self::WorkspaceList { host, .. }
             | Self::WorkspaceBrowse { host, .. }
             | Self::WorkspaceDelete { host, .. }
@@ -571,14 +627,21 @@ impl Request {
         )
     }
 
+    /// Whether it is a `host_launch` carrying `auth` or `model`.
+    pub fn asks_launch_options(&self) -> bool {
+        matches!(self, Self::Launch { auth, model, .. } if auth.is_some() || model.is_some())
+    }
+
     /// Whether a host listing `features` takes it: its [`Request::feature`]
-    /// listed, and for the workspace form of `host_routes`
-    /// [`workspace_routes_allowed`] too. The one check a client makes
-    /// before it seals a request.
+    /// listed, for the workspace form of `host_routes`
+    /// [`workspace_routes_allowed`] too, and for a `host_launch` with
+    /// `auth` or `model` [`launch_options_allowed`]. The one check a client
+    /// makes before it seals a request.
     pub fn available_in<S: AsRef<str>>(&self, features: &[S]) -> bool {
         let feature = self.feature();
         features.iter().any(|f| f.as_ref() == feature)
             && (!self.asks_workspace_routes() || workspace_routes_allowed(features))
+            && (!self.asks_launch_options() || launch_options_allowed(features))
     }
 
     pub fn is_launch(&self) -> bool {
@@ -590,10 +653,17 @@ impl Request {
 
     /// The feature a host lists for the request. `host_launch` is
     /// `host.workspaces`' (its `workspace` is required), with
-    /// `workspace_list`, `workspace_browse` and `workspace_delete`.
+    /// `workspace_list`, `workspace_browse` and `workspace_delete`; with
+    /// `auth` or `model` it needs `host.agent_options` too
+    /// ([`Request::available_in`]).
     pub fn feature(&self) -> &'static str {
         if matches!(self, Self::AttachmentPut { .. }) {
             super::attachments::FEATURE
+        } else if matches!(
+            self,
+            Self::AgentOptions { .. } | Self::LaunchReport { .. } | Self::LaunchSignIn { .. }
+        ) {
+            AGENT_OPTIONS_FEATURE
         } else if matches!(
             self,
             Self::Launch { .. }
@@ -658,6 +728,7 @@ impl Request {
                     profile_revision,
                     expires_at,
                     workspace,
+                    model,
                     ..
                 } => {
                     is_uuid_v4(request_id)
@@ -666,6 +737,19 @@ impl Request {
                         && *profile_revision <= MAX_SAFE_INTEGER
                         && *expires_at <= MAX_SAFE_INTEGER
                         && workspace::spec_valid(workspace)
+                        && model.as_deref().is_none_or(agent_options::is_model_name)
+                }
+                Self::AgentOptions { .. } => true,
+                Self::LaunchReport { request_id, .. } => is_uuid_v4(request_id),
+                Self::LaunchSignIn {
+                    request_id,
+                    action,
+                    kind,
+                    code,
+                    ..
+                } => {
+                    is_uuid_v4(request_id)
+                        && agent_options::sign_in_action_valid(*action, *kind, code.as_ref())
                 }
                 Self::WorkspaceList { root, project, .. } => {
                     root.as_deref().is_none_or(workspace::root_ok)
@@ -1329,6 +1413,16 @@ pub enum ResultBody {
     Launch {
         launch: LaunchStatus,
     },
+    /// `host_agent_options`: each launchable profile's modes and models, in
+    /// `host_profiles`' order ([`agent_options_result`]).
+    AgentOptions {
+        options: Vec<AgentOption>,
+    },
+    /// `host_launch_report` and `host_launch_sign_in`: the launch's report
+    /// ([`launch_report_result`]).
+    LaunchReport {
+        report: LaunchReport,
+    },
     Work {
         work: WorkStatus,
     },
@@ -1410,6 +1504,8 @@ impl Response {
                 workspace_id,
             } => is_uuid_v4(request_id) && workspace::is_workspace_id(workspace_id),
             ResultBody::Launch { launch } => launch.valid(),
+            ResultBody::AgentOptions { options } => agent_options::options_valid(options),
+            ResultBody::LaunchReport { report } => report.valid(),
             ResultBody::Work { work } => work.valid(),
             ResultBody::Reply { reply } => reply.as_ref().is_none_or(ResultReply::valid),
             ResultBody::Message { message } => message.valid(),
@@ -1492,6 +1588,13 @@ impl Response {
                 ResultBody::Launch { launch },
                 Request::Launch { request_id, .. } | Request::LaunchQuery { request_id, .. },
             ) => &launch.request_id == request_id,
+            (ResultBody::AgentOptions { .. }, Request::AgentOptions { .. }) => true,
+            // A sign-in action is answered with the launch's report, as
+            // `host_launch_report` is.
+            (
+                ResultBody::LaunchReport { report },
+                Request::LaunchReport { request_id, .. } | Request::LaunchSignIn { request_id, .. },
+            ) => &report.request_id == request_id,
             // `workspace_list`: asked for one root or project, every
             // workspace listed is under that root or of that project
             // (**Atem's reading**, as `host_routes` asked for one session).
@@ -1571,6 +1674,27 @@ impl Response {
                 .is_none_or(|after| alerts.iter().all(|a| &a.alert_id != after)),
             _ => false,
         }
+    }
+}
+
+/// The host's `agent_options` result, in `host_profiles`' order. `Err`
+/// when a reader would refuse it ([`agent_options::options_valid`]), so a
+/// host never sends one.
+pub fn agent_options_result(options: Vec<AgentOption>) -> Result<ResultBody, &'static str> {
+    if agent_options::options_valid(&options) {
+        Ok(ResultBody::AgentOptions { options })
+    } else {
+        Err("invalid host work result")
+    }
+}
+
+/// The host's `launch_report` result. `Err` when a reader would refuse it
+/// ([`LaunchReport::valid`]), so a host never sends one.
+pub fn launch_report_result(report: LaunchReport) -> Result<ResultBody, &'static str> {
+    if report.valid() {
+        Ok(ResultBody::LaunchReport { report })
+    } else {
+        Err("invalid host work result")
     }
 }
 
@@ -1761,6 +1885,41 @@ mod tests {
             ("launch_creating_a_worktree_named", true),
             ("launch_create_name_with_a_path", false),
             ("launch_create_name_with_a_path_and_a_repo", false),
+        ] {
+            assert!(
+                cases
+                    .iter()
+                    .any(|c| c["name"] == name && c["valid"] == valid),
+                "{name}"
+            );
+        }
+        // Agent sign-in modes and models (`host.agent_options`,
+        // designs/agent-auth.md §3): the three ops, and `host_launch`'s
+        // optional `auth` and `model`, never null or empty.
+        for (name, valid) in [
+            ("agent_options", true),
+            ("launch_report", true),
+            ("launch_sign_in_start_claudeai", true),
+            ("launch_sign_in_code", true),
+            ("launch_sign_in_cancel", true),
+            ("launch_with_auth_env", true),
+            ("launch_with_auth_oauth", true),
+            ("launch_with_auth_none", true),
+            ("launch_with_auth_and_model", true),
+            ("launch_auth_null", false),
+            ("launch_auth_credentials", false),
+            ("launch_auth_native", false),
+            ("launch_auth_default", false),
+            ("launch_model_null", false),
+            ("launch_model_empty", false),
+            ("launch_model_bad_character", false),
+            ("launch_sign_in_start_needs_a_kind", false),
+            ("launch_sign_in_start_with_a_code", false),
+            ("launch_sign_in_code_needs_a_code", false),
+            ("launch_sign_in_code_with_a_space", false),
+            ("launch_sign_in_code_with_a_control_character", false),
+            ("launch_sign_in_code_4097_bytes", false),
+            ("launch_sign_in_cancel_with_a_kind", false),
         ] {
             assert!(
                 cases
@@ -2023,6 +2182,36 @@ mod tests {
                 "{name}"
             );
         }
+        // `agent_options` and `launch_report` (designs/agent-auth.md §3, §4).
+        for (name, valid) in [
+            ("agent_options_listed", true),
+            ("agent_options_every_mode", true),
+            ("agent_options_auth_empty", false),
+            ("agent_options_auth_credentials", false),
+            ("agent_options_model_not_in_models", false),
+            ("launch_report_none_not_checked", true),
+            ("launch_report_refused_no_key", true),
+            ("launch_report_signing_in_choose", true),
+            ("launch_report_signing_in_open", true),
+            ("launch_report_signing_in_open_codex", true),
+            ("launch_report_mode_default", false),
+            ("launch_report_refusal_without_refused", false),
+            ("launch_report_signing_in_needs_a_sign_in", false),
+            ("sign_in_url_host_mismatch", false),
+            ("sign_in_url_not_https", false),
+            ("sign_in_url_with_userinfo", false),
+            ("sign_in_domain_on_no_list", false),
+            ("sign_in_kinds_only_in_choose", false),
+            ("sign_in_codex_has_no_choose", false),
+            ("sign_in_user_code_with_code_required", false),
+        ] {
+            assert!(
+                cases
+                    .iter()
+                    .any(|c| c["name"] == name && c["valid"] == valid),
+                "{name}"
+            );
+        }
         // Work results too: a task's current attempt and a resolved task.
         assert!(
             cases.iter().any(
@@ -2136,6 +2325,21 @@ mod tests {
             ),
             ("a_launch_answers_a_launch_into_a_workspace", true),
             ("workspaces_do_not_answer_workspace_browse", false),
+            // Agent options answer their request; a launch's report answers
+            // its report request and its sign-in actions, by `request_id`.
+            ("agent_options_answer_host_agent_options", true),
+            ("agent_options_do_not_answer_host_profiles", false),
+            ("profiles_do_not_answer_host_agent_options", false),
+            ("a_launch_report_answers_its_report_request", true),
+            ("a_launch_report_answers_its_sign_in", true),
+            ("a_launch_report_answers_its_sign_in_cancel", true),
+            ("a_report_of_another_launch_does_not_answer", false),
+            (
+                "a_report_of_another_launch_does_not_answer_a_sign_in",
+                false,
+            ),
+            ("a_launch_report_does_not_answer_host_launch", false),
+            ("a_launch_answers_a_launch_with_auth_and_model", true),
             // A failed launch's status, its detail with it (Stage 2).
             ("a_failed_launch_with_its_detail_answers_its_query", true),
             ("another_launchs_failure_does_not_answer", false),
@@ -2159,6 +2363,100 @@ mod tests {
                 case["name"]
             );
         }
+    }
+
+    /// `host.agent_options` (designs/agent-auth.md §3): its ops need the
+    /// feature, a launch with `auth` or `model` needs it beside
+    /// `host.workspaces`, and its results build only when valid.
+    #[test]
+    fn agent_options_need_their_feature() {
+        use super::super::agent_options::{AuthCheck, Refusal, ReportAuth};
+        let decode = |fields: &str| {
+            Request::decode(
+                format!(
+                    r#"{{"type":"session","data":{{"v":1,"id":"11111111-1111-4111-8111-111111111111","host":{{"account_id":"account","atem_device_id":"host","host_trust_gen":1}},{fields}}}}}"#
+                )
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        let launch = r#""op":"host_launch","request_id":"22222222-2222-4222-8222-222222222222","profile_id":"backend","profile_revision":1,"expires_at":1793620800000,"workspace":{"id":"ws-aaaaaaaaaaaa"}"#;
+        let workspaces = [WORKSPACES_FEATURE];
+        let both = [WORKSPACES_FEATURE, AGENT_OPTIONS_FEATURE];
+        let plain = decode(launch);
+        assert!(!plain.asks_launch_options() && plain.available_in(&workspaces));
+        for extra in [r#","auth":"none""#, r#","model":"opus[1m]""#] {
+            let asked = decode(&format!("{launch}{extra}"));
+            assert!(asked.asks_launch_options());
+            assert!(!asked.available_in(&workspaces));
+            assert!(!asked.available_in(&[AGENT_OPTIONS_FEATURE]));
+            assert!(asked.available_in(&both));
+        }
+        let sign_in = decode(
+            r#""op":"host_launch_sign_in","request_id":"22222222-2222-4222-8222-222222222222","action":"cancel""#,
+        );
+        for request in [
+            decode(r#""op":"host_agent_options""#),
+            decode(
+                r#""op":"host_launch_report","request_id":"22222222-2222-4222-8222-222222222222""#,
+            ),
+            sign_in.clone(),
+        ] {
+            assert_eq!(request.feature(), AGENT_OPTIONS_FEATURE);
+            assert!(request.available_in(&[AGENT_OPTIONS_FEATURE]));
+            assert!(!request.available_in(&workspaces));
+        }
+
+        let option = AgentOption {
+            profile_id: "claude-default".into(),
+            profile_revision: 4,
+            auth: vec![AuthMode::Oauth, AuthMode::Env],
+            model: Some("sonnet".into()),
+            models: vec!["sonnet".into(), "opus".into()],
+        };
+        assert!(agent_options_result(vec![option.clone()]).is_ok());
+        for bad in [
+            AgentOption {
+                auth: vec![],
+                ..option.clone()
+            },
+            AgentOption {
+                model: Some("haiku".into()),
+                ..option.clone()
+            },
+        ] {
+            assert!(agent_options_result(vec![bad]).is_err());
+        }
+        let report = LaunchReport {
+            request_id: "22222222-2222-4222-8222-222222222222".into(),
+            auth: ReportAuth {
+                mode: AuthMode::None,
+                check: AuthCheck::NotChecked,
+            },
+            model: None,
+            refusal: None,
+            sign_in: None,
+        };
+        assert!(
+            launch_report_result(LaunchReport {
+                refusal: Some(Refusal::NoKey),
+                ..report.clone()
+            })
+            .is_err()
+        );
+        let json = result(
+            &super::super::new_id(),
+            sign_in.id(),
+            sign_in.host(),
+            &super::super::new_id(),
+            "channel",
+            launch_report_result(report).unwrap(),
+        );
+        assert!(
+            Response::from_data(&json["data"])
+                .unwrap()
+                .answers(&sign_in)
+        );
     }
 
     /// A launch's status (agent workspaces, Stage 2): a `detail` only on a
@@ -2582,6 +2880,8 @@ mod tests {
             workspace: WorkspaceSpec::Id {
                 id: "ws-abcdefgh2345".into(),
             },
+            auth: None,
+            model: None,
         };
         let mut data = request.to_json()["data"].clone();
         assert_eq!(Request::from_data(&data), Ok(request));
@@ -4381,6 +4681,8 @@ mod tests {
             profile_revision: 1,
             expires_at: 1_793_620_800_000,
             workspace,
+            auth: None,
+            model: None,
         }
     }
 

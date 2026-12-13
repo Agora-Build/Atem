@@ -4,12 +4,14 @@
 //! same-user Unix socket and holds the Astation connection. See
 //! `designs/agent-runtime.md`.
 pub mod adopt;
+pub mod agent_auth;
 pub mod broker;
 pub mod client;
 pub mod collab;
 pub mod collab_context;
 pub mod commands;
 pub mod delegated;
+mod dotenv;
 mod host_attachments;
 pub mod host_bridge;
 pub mod host_clock;
@@ -25,6 +27,8 @@ pub mod protocol;
 pub mod refusal_log;
 pub mod server;
 pub mod session_log;
+pub mod session_model;
+pub mod sign_in;
 pub mod test_hooks;
 pub mod worker;
 pub mod worker_approvals;

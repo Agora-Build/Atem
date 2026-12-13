@@ -185,6 +185,10 @@ impl HostBridge {
                     detail: None,
                 },
                 workspace: Some(workspace.launched()),
+                report: Some({
+                    let (mode, model) = profile.launch_defaults();
+                    crate::runtime::host_work::LaunchAuth::pending(mode, model)
+                }),
             };
             candidates.push(self.launch_candidate(route, &record, message.created_at));
             pending_ids.insert(
@@ -306,8 +310,10 @@ impl HostBridge {
                     // remote sender's launch on message would need one
                     // (design I.4.3, "Launches", "As built in step 4").
                     delegated: None,
+                    signing_in: false,
                 },
             );
+            let (auth, model) = profile.launch_defaults();
             self.work.launches.push_back(RemoteLaunch {
                 request_id: status.request_id,
                 profile,
@@ -317,6 +323,11 @@ impl HostBridge {
                 guard,
                 // See `delegated` above (design I.4.3 "As built").
                 check: None,
+                auth,
+                model,
+                after_sign_in: false,
+                private: self.sign_in_root(),
+                managed: self.managed_settings(),
             });
         }
     }

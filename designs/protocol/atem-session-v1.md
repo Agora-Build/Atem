@@ -266,6 +266,14 @@ Descriptor:
   patch); `controller` is `null` when no lease is held and `capabilities` may be
   `[]`. Decoders reject a descriptor with a missing field. A removal is a
   complete descriptor with `state:"removed"` (its last values).
+- The exceptions are three optional fields
+  ([../agent-auth.md](../agent-auth.md) §4, §5), omitted when absent and
+  never `null`: `model` (the model Atem last set, a model name), `models`
+  (1–32 distinct names a controller may switch to) and `sign_in` (only
+  `"needed"`). No feature gates them; readers ignore descriptor fields they
+  don't know, and read a value of these three they don't know (an unknown
+  `sign_in`, a name that isn't a model name, `null`) as absent: the client
+  core never refuses a descriptor for them.
 - `state`: `running`, `exited`, `interrupted`, `recovery_required`, `closed`,
   `removed`. `activity`: `ready`, `working`, `waiting`, `unknown`.
 - **Runtime fencing.** `runtime_epoch` is a host-persisted counter incremented
@@ -396,6 +404,7 @@ Kinds and payloads (v1):
 | `stop` | `{}` | the agent process exits |
 | `approval` | `{"approval_id", "decision", "rule_id"?, "message"?}` (§6a) | the agent reports it applied the decision |
 | `approval_rule_revoke` | `{"rule_id"}` (§6a, r7.2; needs `control`, not the lease: r7.3) | the runtime dropped the rule |
+| `model` | `{"model": string}`, exactly, a model name (feature `session.model`; scope op `prompt`; needs the lease) | the host wrote `/model <name>` and Enter; no `detail` ([../agent-auth.md](../agent-auth.md) §5) |
 
 - **Digest**: the host computes `payload_digest = sha256(JCS(payload))`, JCS =
   RFC 8785 over the supported domain (objects, arrays, strings, booleans, null,
@@ -987,6 +996,7 @@ the refusal is explicit at admission rather than a silent misreading later.
 | `approval.card_reason` | final cards carry `reason` (the `approval_closed` reason) |
 | `chat.send_acquire` | a `prompt` submit may acquire the lease with the prompt (§F) |
 | `approval.lease_free` | approval answers need `control`, never the lease (§G) |
+| `session.model` | a `model` submission (§6; [../agent-auth.md](../agent-auth.md) §5). Every host lists it; a session without `models` in its descriptor rejects every `model` submission (`model is not offered by this session`) |
 
 - **Removed in r8**, refused explicitly with `unsupported_version` and no
   effect (never read as another form): chat `open.before`, `open.generation`
@@ -4261,7 +4271,7 @@ and key). The relay replies and the notices are checked by
   the channel and its attachment as they were). A client that wants a fresh
   attachment opens a new channel; §3's second-`hello` replacement (r7.1)
   isn't r9's.
-- `features`: the nine r8 features plus `membership.carry`,
+- `features`: the nine r8 features and `session.model`, plus `membership.carry`,
   `push.sealed`, `approval.seen`, `grant.revoke`, `recovery.wait`,
   `host.policy`, and `host.senders.status` (every r9 welcome, hosting on
   or off; host-work-v1 §11.5 "Host sender status").

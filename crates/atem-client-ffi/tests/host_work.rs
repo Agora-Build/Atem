@@ -112,6 +112,11 @@ fn every_request_case_reads_as_the_vectors_say() {
         "workspace_list",
         "workspace_browse_root",
         "workspace_delete",
+        "agent_options",
+        "launch_report",
+        "launch_sign_in_code",
+        "launch_with_auth_none",
+        "launch_with_auth_and_model",
     ] {
         assert!(
             cases
@@ -143,7 +148,7 @@ fn every_answers_case_correlates_as_the_vectors_say() {
     use atem_client_ffi::host_work::host_work_result_answers;
     let file = vectors();
     let cases = file["answers"].as_array().unwrap();
-    assert_eq!(cases.len(), 67);
+    assert_eq!(cases.len(), 82);
     for case in cases {
         assert_eq!(
             host_work_result_answers(case["request"].to_string(), case["result"].to_string()),

@@ -24,6 +24,7 @@
 //! prompts it pasted, and the terminal pauses of their turns).
 
 use super::adopt::process_start_time;
+use super::session_model::SignInWatch;
 use super::worker_approvals::{Approvals, Event as ApprovalEvent};
 use super::worker_protocol::{
     APPROVAL_HANDED, APPROVAL_IN_DIALOG, Activity, BrokerMsg, MAX_LINE, MAX_OUTPUT, WorkerMsg,
@@ -585,6 +586,11 @@ struct Worker {
     exited: Option<String>,
     exit_deadline: Option<Instant>,
     conn: Option<Conn>,
+    /// A `claude` session's output, for its signed-out line
+    /// (designs/agent-auth.md §4); none for other providers.
+    sign_in_watch: Option<SignInWatch>,
+    /// `model` switches written and not yet answered: seq → model.
+    model_writes: std::collections::HashMap<u64, String>,
 }
 
 /// Waits for the broker that started this worker: its first message must be
@@ -715,6 +721,9 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         exited: None,
         project_key: spec.project_key.clone(),
         workspace_id: spec.workspace_id.clone(),
+        model: spec.model.clone(),
+        models: spec.models.clone(),
+        sign_in: false,
     };
     if let Err(error) = write_record(&options.state, &record) {
         let _ = pty.resize_handle.stop();
@@ -725,6 +734,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         conn.flush().await;
         bail!("could not write the worker record: {error}");
     }
+    let sign_in_watch = (spec.provider == Provider::Claude.as_str()).then(SignInWatch::default);
     let mut worker = Worker {
         share: SharedTerminal::new(),
         log: Default::default(),
@@ -755,6 +765,8 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         exit_deadline: None,
         conn: None,
         options,
+        sign_in_watch,
+        model_writes: Default::default(),
     };
     worker.connected(conn);
     if let Some(text) = notice {
@@ -788,6 +800,9 @@ impl Worker {
             exited: self.exited.clone(),
             chat: self.has_chat,
             build: Some(crate::memory::cred_agent::build_id().to_string()),
+            model: self.record.model.clone(),
+            models: self.record.models.clone(),
+            sign_in: self.record.sign_in,
         }
     }
 
@@ -964,9 +979,19 @@ impl Worker {
                     Some(ChatAdapter::Claude(_)) => Some(crate::chat::claude::dialog_on_screen),
                     None => None,
                 };
-                if let Some(on_screen) = on_screen {
-                    self.dialog_on_screen = on_screen(&self.parser.screen().contents());
-                    self.hold_prompts();
+                if on_screen.is_some() || self.sign_in_watch.is_some() {
+                    let contents = self.parser.screen().contents();
+                    if let Some(on_screen) = on_screen {
+                        self.dialog_on_screen = on_screen(&contents);
+                        self.hold_prompts();
+                    }
+                    if self
+                        .sign_in_watch
+                        .as_mut()
+                        .is_some_and(|w| w.screen(&contents))
+                    {
+                        self.set_sign_in(true);
+                    }
                 }
                 self.offset += bytes.len() as u64;
                 if let Some(conn) = &mut self.conn {
@@ -980,6 +1005,19 @@ impl Worker {
                 }
             }
             Some(PtyEvent::Fenced { sequence, outcome }) => {
+                if let Some(model) = self.model_writes.remove(&sequence) {
+                    match &outcome {
+                        FencedOutcome::Written(_) => self.model_switched(model),
+                        // Typed, its Enter not written: the keys sit in the
+                        // agent's input, a draft (designs/agent-auth.md §5).
+                        FencedOutcome::Failed(error)
+                            if error == crate::pty_session::KEYS_WITHOUT_ENTER =>
+                        {
+                            self.input.typed_without_enter();
+                        }
+                        _ => {}
+                    }
+                }
                 let message = match outcome {
                     FencedOutcome::Written(n) => WorkerMsg::WriteResult {
                         seq: sequence,
@@ -1069,7 +1107,7 @@ impl Worker {
         // Enter would answer it (a release or a hook's end not yet passed
         // on is latched first).
         self.latch_dialogs();
-        if let BrokerMsg::Paste { seq, .. } = &message
+        if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
             && self.prompts_held()
         {
             self.send(&consumed(*seq, APPROVAL_IN_DIALOG));
@@ -1091,10 +1129,9 @@ impl Worker {
                     .and_then(|bytes| self.admit(input_epoch).map(|()| bytes));
                 match result {
                     Ok(bytes) => {
-                        if let Err(error) =
-                            self.input.write_fenced(bytes, input_epoch, seq, not_after)
-                        {
-                            self.send(&failed(seq, error.to_string()));
+                        match self.input.write_fenced(bytes, input_epoch, seq, not_after) {
+                            Ok(()) => self.input_sent(),
+                            Err(error) => self.send(&failed(seq, error.to_string())),
                         }
                     }
                     Err(error) => self.refused(seq, error),
@@ -1107,14 +1144,18 @@ impl Worker {
                 not_after,
                 ..
             } => match self.admit(input_epoch) {
-                Ok(()) => {
-                    if let Err(error) = self.input.paste_fenced(&text, input_epoch, seq, not_after)
-                    {
-                        self.send(&failed(seq, error.to_string()));
-                    }
-                }
+                Ok(()) => match self.input.paste_fenced(&text, input_epoch, seq, not_after) {
+                    Ok(()) => self.input_sent(),
+                    Err(error) => self.send(&failed(seq, error.to_string())),
+                },
                 Err(error) => self.refused(seq, error),
             },
+            BrokerMsg::Model {
+                seq,
+                model,
+                input_epoch,
+                not_after,
+            } => self.switch_model(seq, model, input_epoch, not_after),
             BrokerMsg::SetInputEpoch { epoch } => {
                 self.input.raise_input_epoch(epoch);
             }
@@ -1429,6 +1470,60 @@ impl Worker {
         }
     }
 
+    /// Input went to the agent: its next signed-out line is an answer.
+    fn input_sent(&mut self) {
+        if let Some(watch) = self.sign_in_watch.as_mut() {
+            watch.input();
+        }
+    }
+
+    /// A `model` switch (designs/agent-auth.md §5): only a model the
+    /// record offers, typed as keys under the write rules.
+    fn switch_model(&mut self, seq: u64, model: String, input_epoch: u64, not_after: Option<u64>) {
+        if !self.record.models.contains(&model) {
+            self.send(&failed(seq, super::session_model::NOT_OFFERED.into()));
+            return;
+        }
+        if let Err(error) = self.admit(input_epoch) {
+            self.refused(seq, error);
+            return;
+        }
+        let keys = super::session_model::keys(&model);
+        let enter_after = super::session_model::ENTER_AFTER;
+        match self
+            .input
+            .keys_fenced(&keys, input_epoch, seq, not_after, enter_after)
+        {
+            Ok(()) => {
+                self.model_writes.insert(seq, model);
+                self.input_sent();
+            }
+            Err(error) => self.send(&failed(seq, error.to_string())),
+        }
+    }
+
+    /// The switch to `model` was written: the record keeps it, before the
+    /// broker hears of it.
+    fn model_switched(&mut self, model: String) {
+        self.record.model = Some(model);
+        if let Err(error) = write_record(&self.options.state, &self.record) {
+            eprintln!("atem worker: could not record the model: {error}");
+        }
+    }
+
+    /// The agent is signed out (`needed`) or answered normally since: kept
+    /// in the record, then told to the broker.
+    fn set_sign_in(&mut self, needed: bool) {
+        if self.record.sign_in == needed {
+            return;
+        }
+        self.record.sign_in = needed;
+        if let Err(error) = write_record(&self.options.state, &self.record) {
+            eprintln!("atem worker: could not record the sign-in state: {error}");
+        }
+        self.send(&WorkerMsg::SignIn { needed });
+    }
+
     fn set_activity(&mut self, state: Activity, detail: Option<String>) {
         if self.activity == (state, detail.clone()) {
             return;
@@ -1515,6 +1610,11 @@ impl Worker {
             LogItem::Backfill(inner) => !matches!(**inner, LogItem::ToolResult { .. }),
             _ => true,
         });
+        if self.sign_in_watch.is_some()
+            && let Some(needed) = log.iter().rev().find_map(SignInWatch::chat)
+        {
+            self.set_sign_in(needed);
+        }
         let (ends, others): (Vec<_>, Vec<_>) = events
             .iter()
             .cloned()
@@ -1792,6 +1892,8 @@ mod approval_settings_tests {
             workspace_id: None,
             dir_id: None,
             no_repo_config: false,
+            model: None,
+            models: Vec::new(),
         }
     }
 

@@ -626,7 +626,7 @@ impl HostBridge {
         if !s.is_live() || !s.chat_v1 || s.chat.status().state != ChatState::Ready {
             return Some("agent is busy, unavailable or readiness is unknown");
         }
-        if s.chat.has_unsent_input(s.input_count) {
+        if s.chat.has_unsent_input(s.draft_count()) {
             return Some("terminal has unsent input");
         }
         if self.host.lease_holder(sid).is_some() {

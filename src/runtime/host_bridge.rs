@@ -70,6 +70,7 @@ use super::delegated::station::{
 use super::delegated::sync::Clocks;
 use super::project_scope::{AgentHasher, ProjectHasher, ProjectScopes};
 use super::refusal_log::{self, RefusalLog, Request};
+use super::session_model;
 use super::worker_approvals::Event as ApprovalEvent;
 use super::worker_protocol::{Activity as WorkerActivity, ApplyOutcome, HeldRule, RuleGrant};
 use crate::app::App;
@@ -109,7 +110,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[path = "host_work_bridge.rs"]
 mod host_work_bridge;
-pub use host_work_bridge::OwnerDone;
+pub use host_work_bridge::{OwnerDone, Prepared, Ready, SignInWait};
+#[path = "session_model_bridge.rs"]
+mod session_model_bridge;
 
 /// `advance` runs this often.
 const ADVANCE_EVERY: u64 = 100;
@@ -435,6 +438,9 @@ enum Pending {
     },
     Prompt(String),
     Interrupt(String),
+    /// A `model` switch's keys (designs/agent-auth.md §5): its answer
+    /// completes the receipt.
+    Model(String),
     /// The interrupt key the host wrote on its own authority for
     /// host-work's attempt (session-v1 R9.14 item 5): no receipt; its
     /// outcome goes to host-work (`host_interrupt_reports`).
@@ -3332,7 +3338,8 @@ impl HostBridge {
                     return Some(DispatchReport::Refused { detail });
                 }
                 let generation = session.chat.generation().to_string();
-                let input_count = session.input_count;
+                // A `model` switch's keys still going count as typed.
+                let input_count = session.draft_count();
                 let text =
                     match session
                         .chat
@@ -3408,6 +3415,10 @@ impl HostBridge {
             },
             // Approval answers are handed over with `Effect::Approval`.
             ReceiptKind::Approval => Some(DispatchReport::FailedNoEffect),
+            ReceiptKind::Model => {
+                let model = payload.get("model").and_then(Value::as_str).unwrap_or("");
+                self.dispatch_model(request_id, sid, model, session, not_after)
+            }
             // The worker owns the rules; its answer completes it.
             ReceiptKind::ApprovalRuleRevoke => {
                 let rule_id = payload.get("rule_id").and_then(Value::as_str).unwrap_or("");
@@ -3454,6 +3465,7 @@ impl HostBridge {
                 self.register(&id, cx);
             }
             self.sync_state(&id, cx);
+            self.sync_model(&sid, cx);
         }
         // Where each session's workspace is, as recorded (routes match on
         // it).
@@ -3482,6 +3494,9 @@ impl HostBridge {
             chat: session.provider == Provider::Claude.as_str() || session.chat_offered,
             rows,
             cols,
+            model: session.model.clone(),
+            models: session_model::switchable(&session.provider, &session.models),
+            sign_in: session.sign_in,
         };
         let result = if self.restore.remove(&sid) {
             self.host.restore_session(spec)
@@ -3767,6 +3782,7 @@ impl HostBridge {
             Pending::HostInterrupt(request_id) => {
                 self.interrupt_reported(request_id, interrupt_report(&result));
             }
+            Pending::Model(request_id) => self.model_written(sid, &request_id, result, cx),
             Pending::Interrupt(request_id) => {
                 let failure = if result.consumed {
                     Some(DispatchReport::Refused {
@@ -5324,3 +5340,7 @@ pub fn refuse_all(app: &mut App) {
 #[cfg(test)]
 #[path = "host_bridge_tests.rs"]
 pub(in crate::runtime) mod tests;
+
+#[cfg(test)]
+#[path = "session_model_bridge_tests.rs"]
+mod session_model_tests;

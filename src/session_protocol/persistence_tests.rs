@@ -535,6 +535,9 @@ fn spec() -> SessionSpec {
         chat: true,
         rows: 24,
         cols: 80,
+        model: None,
+        models: Vec::new(),
+        sign_in: false,
     }
 }
 

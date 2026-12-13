@@ -3286,6 +3286,108 @@ mod workspace_ops {
         result_of(&events, kind).ok_or_else(|| error_code(&events).unwrap())
     }
 
+    /// Agent sign-in and models (designs/agent-auth.md §3, §5): a launch
+    /// with `auth` or `model` and the three new ops go only to a host listing
+    /// `host.agent_options` (a launch also `host.workspaces`), a model switch
+    /// only to one listing `session.model`, and only with a model name.
+    #[test]
+    fn agent_options_and_model_switches_need_their_features() {
+        use atem_client::session::host_work::AGENT_OPTIONS_FEATURE;
+        use atem_client::session::revision::SESSION_MODEL;
+        let id = "aaaaaaaa-0000-4000-8000-0000000000e9";
+        let asks = |attached: &Attached| {
+            let mut with_auth = launch(attached, id, json!({"id": WS_A}));
+            with_auth["data"]["auth"] = json!("oauth");
+            let mut with_model = launch(attached, id, json!({"id": WS_A}));
+            with_model["data"]["model"] = json!("opus[1m]");
+            vec![
+                with_auth,
+                with_model,
+                message(attached, id, "host_agent_options", json!({})),
+                message(
+                    attached,
+                    id,
+                    "host_launch_report",
+                    json!({"request_id": REQUEST}),
+                ),
+                message(
+                    attached,
+                    id,
+                    "host_launch_sign_in",
+                    json!({"request_id": REQUEST, "action": "start", "kind": "claudeai"}),
+                ),
+            ]
+        };
+
+        // `host.workspaces` alone, and no `session.model`.
+        let world = World::new(&L);
+        world.core.lock().unwrap().welcome_override = Some(|w| {
+            w.features.push(WORKSPACES_FEATURE.into());
+            w.features.retain(|f| f != SESSION_MODEL);
+        });
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        for sent in asks(&attached) {
+            assert_eq!(
+                attached.send(&sent, now()).err(),
+                Some(ConnectError::Request("host feature not available")),
+                "{sent}"
+            );
+        }
+        assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
+        let request = "bbbbbbbb-0000-4000-8000-0000000000e9";
+        assert_eq!(
+            attached.submit_model(SES_A, request, "opus", now()).err(),
+            Some(ConnectError::Request("host feature not available"))
+        );
+        let switch = json!({"type": "session", "data": {"v": 1, "op": "submit", "id": id,
+            "binding": attached.binding(SES_A, now()).unwrap(), "request_id": request,
+            "kind": "model", "payload": {"model": "opus"}}});
+        assert_eq!(
+            attached.send(&switch, now()).err(),
+            Some(ConnectError::Request("host feature not available"))
+        );
+        assert!(
+            attached
+                .send(&launch(&attached, id, json!({"id": WS_A})), now())
+                .is_ok()
+        );
+
+        // Both hosting features, and `session.model`.
+        let world = World::new(&L);
+        world.core.lock().unwrap().welcome_override = Some(|w| {
+            w.features.push(WORKSPACES_FEATURE.into());
+            w.features.push(AGENT_OPTIONS_FEATURE.into());
+        });
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        assert!(
+            attached
+                .welcome()
+                .features
+                .iter()
+                .any(|f| f == SESSION_MODEL)
+        );
+        // Listed first: what follows is sealed but never sent.
+        assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
+        for (i, mut sent) in asks(&attached).into_iter().enumerate() {
+            sent["data"]["id"] = json!(format!("aaaaaaaa-0000-4000-8000-0000000001{i:02}"));
+            assert!(attached.send(&sent, now()).is_ok(), "{sent}");
+        }
+        for bad in ["", "opus 4", "opus!"] {
+            assert_eq!(
+                attached.submit_model(SES_A, request, bad, now()).err(),
+                Some(ConnectError::Request("invalid model name")),
+                "{bad}"
+            );
+        }
+        assert!(attached.submit_model(SES_A, request, "opus", now()).is_ok());
+    }
+
     /// A host that doesn't list `host.workspaces` is never sent any of the
     /// four requests (a launch included): each fails before anything is
     /// sealed, so the channel carries on.
