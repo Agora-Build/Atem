@@ -322,7 +322,8 @@ or `CLAUDE_CODE_OAUTH_TOKEN` (`no_key`); `oauth` removes the provider's key
 names, refuses a key set in Claude Code's settings (`settings_key`) and checks
 the CLI's own sign-in first: signed out, the launch stays `starting` while the
 person launching signs the CLI in through Astation (agent-auth.md §4); a
-launch nobody holds a channel for (a local or delegated one) fails instead.
+launch with no channel behind it (a local launch, a launch on message through
+a local route or by a host sender) fails instead.
 The model argument follows the profile's `args`.
 
 The runtime's environment depends on how it started:

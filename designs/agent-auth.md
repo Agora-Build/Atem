@@ -31,11 +31,14 @@ per profile, a list a launch may pick from, and a switch after launch.
 
 A model name is 1–128 bytes of `[A-Za-z0-9._:/@\[\]-]` (`opus[1m]` fits).
 With `model` or `models` set, `args` may not choose a model itself:
-`--model`, `--model=…`, and for Codex `-m` and `-m…`, are refused. Other
-arguments can still choose one, and Atem doesn't look inside them: Codex's
-`-c model=…` (or a `model` in its `config.toml`) and, in modes other than
-`oauth`, Claude Code's `--settings` file. The descriptor's `model` is then
-what Atem asked for, not what runs.
+`--model`, `--model=…`, and for Codex `-m` and `-m…`, are refused, and so
+are they in the arguments the agent gets first from its environment
+(`CLAUDE_CLI_ARGS`, `CODEX_CLI_ARGS`, when the profile approves them: the
+environment is refused when it is built, at a launch and by `atem runtime
+check`, naming the variable). Other arguments can still choose a model, and
+Atem doesn't look inside them: Codex's `-c model=…` (or a `model` in its
+`config.toml`) and, in modes other than `oauth`, Claude Code's `--settings`
+file. The descriptor's `model` is then what Atem asked for, not what runs.
 
 These fields are launch settings, under the profile `revision` rule of
 [agent-hosting.md](agent-hosting.md) §2 ("Reloads"): raise `revision` when
@@ -77,8 +80,13 @@ environment whatever `env_file` or the runtime's environment holds. A profile
 whose `args` pass Claude Code a settings file (`--settings`, `--settings=…`)
 takes no `oauth` launch: that file could set a key, and no check below reads
 it. `host_launch` naming `oauth` (or defaulting to it) is `forbidden`, "auth
-mode `oauth` is not available: the profile's args pass `--settings`"; a local
-or delegated launch is refused `settings_key` before its spawn. Then:
+mode `oauth` is not available: the profile's args pass `--settings`"; a
+launch whose environment's `CLAUDE_CLI_ARGS` passes one, and a local or
+delegated launch of such a profile, is refused `settings_key` before its
+spawn. A relative `HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
+`XDG_CONFIG_HOME` is made absolute against the launch's workspace, where the
+agent resolves it, since the checks and the login below may run elsewhere.
+Then:
 
 1. **Settings check** (`claude`). Claude Code also reads `env` and
    `apiKeyHelper` from its settings files, so the host reads, names only,
@@ -91,7 +99,9 @@ or delegated launch is refused `settings_key` before its spawn. Then:
    `env` object names a provider key name, or that sets `apiKeyHelper`,
    refuses the launch (`settings_key`). A missing, unreadable, non-JSON,
    over-1 MiB or not regular file (a FIFO is never opened for a read that
-   could wait) is skipped.
+   could wait) is skipped. (A debug build reads the managed settings under
+   a test's directory instead, `ATEM_TEST_MANAGED_SETTINGS`, so no test
+   reads the host's own.)
 2. **Status check.** The host runs the provider binary (`CLAUDE_CLI_BIN` or
    `CODEX_CLI_BIN` from the agent's environment, else `claude` or `codex` on
    its `PATH`) as `auth status --json` or `login status` with exactly the
@@ -208,7 +218,10 @@ sign-in just failed), so a launch can be signed in from another device:
 - `refusal`: with `check: "refused"`, one of `no_key`, `settings_key`,
   `sign_in_failed`, `sign_in_expired`, `sign_in_link_rejected`,
   `sign_in_canceled`.
-- `sign_in`: with `check: "signing_in"` (§4).
+- `sign_in`: with `check: "signing_in"` (§4). The sign-in's link and
+  user code go only to the principal whose launch started it and to native
+  managers; a launch of another principal sharing it sees it as `opening`,
+  with neither, while it is `open` or `verifying` (§4).
 
 A launch is recorded before `host_launch` answers it with a status, so a
 report asked after that answer finds it, and keeps finding it with the
@@ -300,36 +313,54 @@ One sign-in at a time per provider on a host, shared only within one login
 identity: the provider binary and the agent environment's `HOME`,
 `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `XDG_CONFIG_HOME`, which locate the
 CLI's credentials. A launch of the same identity waits on the sign-in under
-way, whatever its principal or profile, and launches when it completes; it
-sees that sign-in in its report, but only the launcher whose launch started
-it (or a native manager) drives it. A launch of another identity never
-joins: it waits for the one under way to end (its report shows `opening`,
-nothing of the other sign-in), then runs its own. The login is killed once no
-launch waits on it.
+way, whatever its principal or profile, and launches when it completes; only
+the launcher whose launch started it (or a native manager) drives it and sees
+its link and user code, while a launcher of another principal sees it as
+`opening` until it ends (then its outcome, as it happens). A launch that
+joins inherits the sign-in's remaining time: one joining near its ten
+minutes' end has little left. A launch of another identity never joins: it
+waits for the one under way to end (its report shows `opening`, nothing of
+the other sign-in), then runs its own. The login is killed once no launch
+waits on it.
 
-Only a launch whose launcher holds a channel signs in: a remote launch from a
-native member, a service or a browser. A launch nobody can drive (a launch
-on message through a local route, a host sender's launch on message, a
-delegated launch) that finds an `oauth` CLI signed out fails at once,
-`sign_in_failed`, `detail` "the agent's CLI is signed out: sign in on the
-host (`claude auth login` / `codex login`) and launch again"; no login starts
-that nobody could see. (`atem agent launch` takes no profile, so no mode
-applies to it.)
+Only a launch with no channel behind it fails at once when it finds an
+`oauth` CLI signed out: a local launch, a launch on message through a local
+route, and a host sender's launch on message. It fails `sign_in_failed`,
+`detail` "the agent's CLI is signed out: sign in on the host (`claude auth
+login` / `codex login`) and launch again"; no login starts that nobody could
+see. (`atem agent launch` takes no profile, so no mode applies to it.) Every
+launch that came over a channel signs in: a native member's, a service's or a
+browser's, a delegated sender's included (a native member's or covered
+service's `host_launch` on a host running `host.delegated`).
 
 A launch waiting on its sign-in is bound to its principal, not the channel it
 came on: it outlives that channel closing (a phone backgrounded mid
-sign-in), its actions and reports come over any channel of its principal,
-and once its sign-in let it through it is handed on only over its principal's
-current channel, waiting for one to open until its `expires_at`
-(`sign_in_expired`); another principal's channel never takes it, as for a
-created workspace's launch (agent-workspaces.md §4). **Atem's reading:**
+sign-in), and its actions and reports come over any channel of its
+principal; another principal's channel never takes it, as for a created
+workspace's launch (agent-workspaces.md §4). Once its sign-in let it through,
+it is handed on to its status check again, after which the ordinary launch
+rules fence it again, its sign-in's binding over. **Atem's reading:**
 
-- The principal's control generation moving on (a §H fence: a removal, a
-  revoked grant, a changed service grant) fails a waiting launch at once,
-  `sign_in_canceled`, `detail` "its sender's control changed".
-- A waiting launch fenced for another reason (hosting switched off, the
-  profile's approval changed, a channel of its principal whose authority no
-  longer allows the profile) is `sign_in_canceled`.
+- A launch over a channel (not a delegated sender's) is handed on only over
+  its principal's current channel, waiting for one to open until its
+  `expires_at` (`sign_in_expired`); from then its attachment fences it as
+  any launch's, its channel closing before the spawn included.
+- While it waits, its principal's control generation moving on (a §H fence:
+  a removal, a revoked grant, a changed service grant) fails it at once,
+  `sign_in_canceled`, `detail` "its sender's control changed". So does any
+  other fence (hosting switched off, the profile's approval changed, a
+  channel of its principal whose authority no longer allows the profile or
+  whose service a control record revoked). A service whose control state is
+  only unchecked for now (`busy`) is no fence: its launch keeps waiting, as
+  a created workspace's launch does.
+- A delegated sender's launch is fenced while it waits by the delegated
+  launch rules, never its control generation or a channel: hosting §5's
+  fences, then the spawn boundary's check (host-work-v1 §11.6, "Launches"),
+  a reason that can clear keeping it waiting and one that can't failing it
+  `sign_in_canceled` with the check's detail (past its expiry on the
+  delegated clock, `sign_in_expired`). Let through, it is handed on with no
+  channel needed, its spawn boundary's check deciding as for any delegated
+  launch.
 - While the status check runs again after the login exits 0, the report
   stays `signing_in` with `state: "verifying"`; the record holds `pending`.
   A launch whose `expires_at` passes then fails as any expired launch does
@@ -337,7 +368,12 @@ created workspace's launch (agent-workspaces.md §4). **Atem's reading:**
 - A runtime restart fails a launch still waiting on its sign-in (or let
   through by it and waiting for its principal's channel): `failed`,
   `sign_in_failed`, `detail` "the agent's sign-in ended (sign_in_failed)".
-  Nothing of the sign-in survives it.
+  Nothing of the sign-in survives it: the private directories a runtime
+  that stopped left are removed when the next one starts.
+- A `cancel` after the sign-in let the launch through (its status check
+  running again, its report still `verifying`) is `invalid_request`, "the
+  launch is not signing in": the launch goes on, and `host_launch_query`
+  tells how it ends.
 - A link that a reader would refuse (`url` and `domain` disagreeing by
   host-work §3's reading) is `sign_in_link_rejected` and never sent.
 

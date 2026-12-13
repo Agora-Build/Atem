@@ -266,10 +266,15 @@ existing result gains a field.
   report while it signs in, or once its sign-in failed it (the actions'
   rule, below). A launch its sign-in failed is `failed` with a `detail` (§3),
   "the agent's sign-in ended (<refusal>)", or "its sender's control changed"
-  after a §H fence of its sender while it waited; a launch nobody holds a
-  channel for that finds its CLI signed out fails at once, `sign_in_failed`,
+  after a §H fence of its sender while it waited (a delegated sender's: the
+  spawn boundary's detail, §11.6); a launch with no channel behind it (a
+  local launch, a launch on message through a local route or by a host
+  sender) that finds its CLI signed out fails at once, `sign_in_failed`,
   "the agent's CLI is signed out: sign in on the host (`claude auth login` /
-  `codex login`) and launch again".
+  `codex login`) and launch again". A sign-in's `url` and `user_code` go
+  only to the principal whose launch started it and to native managers; a
+  launch of another principal sharing it reads it as `opening`, with
+  neither, while it is `open` or `verifying` (**Atem's reading**).
 - `host_launch_sign_in` names a launch's `request_id` and an `action`:
   `start` with exactly a `kind` (`claudeai`, `console` or `sso`), `code`
   with exactly a `code` (1–4096 bytes, no White_Space or control character;
