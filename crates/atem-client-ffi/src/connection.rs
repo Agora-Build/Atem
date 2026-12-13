@@ -44,8 +44,9 @@ use crate::error::{AtemError, Result};
 use crate::log::{MembershipLog, objects_of};
 use crate::provider::sign_request;
 use crate::types::{
-    ApprovalChoice, ClientEvent, ClientIdentity, ConnectionState, LeaseInfo, LogHead, NextStep,
-    Outgoing, PendingRecoveryInfo, PrincipalKind, SessionInfo, SignRequest, WelcomeInfo,
+    ApprovalChoice, ClientEvent, ClientIdentity, ConnectionState, LastMessageInfo, LeaseInfo,
+    LogHead, NextStep, Outgoing, PendingRecoveryInfo, PrincipalKind, SessionInfo, SignRequest,
+    WelcomeInfo,
 };
 
 impl From<&CoreNextStep> for NextStep {
@@ -99,6 +100,50 @@ fn welcome_info(w: &Welcome) -> WelcomeInfo {
         verifier: w.verifier().map(Into::into),
         json: canonical_lossy(&w.to_json()),
     }
+}
+
+/// A descriptor as the registry holds it (`sessions()`), its optional
+/// fields as the core read them.
+fn session_info(d: &wire::Descriptor) -> SessionInfo {
+    let value = serde_json::to_value(d).expect("a descriptor serializes");
+    SessionInfo {
+        session_id: d.session_id.clone(),
+        process_gen: d.process_gen.clone(),
+        provider: d.provider.clone(),
+        cwd_label: d.cwd_label.clone(),
+        state: value["state"].as_str().unwrap_or_default().into(),
+        activity: value["activity"].as_str().unwrap_or_default().into(),
+        controller_session: d.controller.as_ref().map(|c| c.controller_session.clone()),
+        lease_epoch: d.controller.as_ref().map(|c| c.lease_epoch),
+        capabilities: d.capabilities.clone(),
+        model: d.model.clone(),
+        models: d.models.clone(),
+        sign_in: d.sign_in.clone(),
+        last_message: d.last_message.as_ref().map(|m| LastMessageInfo {
+            message_id: m.message_id().into(),
+            role: value["last_message"]["role"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            at: m.at(),
+            preview: m.preview().into(),
+        }),
+        json: canonical_lossy(&value),
+    }
+}
+
+/// One session descriptor (session-v1 §4, the JSON of an entry of a
+/// `sessions` message or a `session_changed`'s `descriptor`) as the
+/// registry reads it: `None` when a v1 field is broken (the descriptor is
+/// refused as a whole); else its `SessionInfo`, its optional fields
+/// (`model`, `models`, `sign_in`, `last_message`) as read, a value the
+/// core doesn't know read as absent. What `sessions()` holds for it; the
+/// vectors `session/descriptors-v1` run through it.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn session_descriptor_read(descriptor_json: String) -> Option<SessionInfo> {
+    wire::Descriptor::read(descriptor_json.as_bytes())
+        .ok()
+        .map(|d| session_info(&d))
 }
 
 /// `StaleEpoch` → `stale_epoch` (the outcome names are the machines' own).
@@ -622,27 +667,7 @@ impl ClientConnection {
         let Phase::Attached(a) = &inner.phase else {
             return Vec::new();
         };
-        a.registry()
-            .sessions()
-            .map(|d| {
-                let value = serde_json::to_value(d).expect("a descriptor serializes");
-                SessionInfo {
-                    session_id: d.session_id.clone(),
-                    process_gen: d.process_gen.clone(),
-                    provider: d.provider.clone(),
-                    cwd_label: d.cwd_label.clone(),
-                    state: value["state"].as_str().unwrap_or_default().into(),
-                    activity: value["activity"].as_str().unwrap_or_default().into(),
-                    controller_session: d.controller.as_ref().map(|c| c.controller_session.clone()),
-                    lease_epoch: d.controller.as_ref().map(|c| c.lease_epoch),
-                    capabilities: d.capabilities.clone(),
-                    model: d.model.clone(),
-                    models: d.models.clone(),
-                    sign_in: d.sign_in.clone(),
-                    json: canonical_lossy(&value),
-                }
-            })
-            .collect()
+        a.registry().sessions().map(session_info).collect()
     }
 
     /// This attachment's lease on a session (none before an `acquire` or a

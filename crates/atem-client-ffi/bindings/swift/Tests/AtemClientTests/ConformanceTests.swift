@@ -1,8 +1,9 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
-// framing-size-v1.json) and the host-work request, result_id, answers, reply
+// framing-size-v1.json), the host-work request, result_id, answers, reply
 // result, routes result and workspace result vectors
-// (fixtures/host-work/requests-v1.json) run through the Swift binding, the
+// (fixtures/host-work/requests-v1.json) and the session descriptor vectors
+// (fixtures/session/descriptors-v1.json) run through the Swift binding, the
 // same checks as the Kotlin
 // (bindings/kotlin/Conformance.kt) and WASM (bindings/js/conformance.mjs)
 // runs. ATEM_FIXTURES names the fixtures directory.
@@ -3396,9 +3397,49 @@ final class ConformanceTests: XCTestCase {
             try eq(hostWorkWorkspaceRoutesAllowed(features: []), false, "none")
         }
 
+        // Session descriptors (session-v1 §4) over
+        // designs/protocol/fixtures/session/descriptors-v1.json: each
+        // descriptor refused (nil), or read with its optional fields as the
+        // case says (model, models, signIn and lastMessage,
+        // session.last_message): a value the core doesn't know reads as
+        // absent, never a refused descriptor.
+        let descriptors = o(try decodeVectors(Data(contentsOf: dir.appendingPathComponent("session").appendingPathComponent("descriptors-v1.json"))))
+        check("session descriptors: each read as the vectors say") {
+            let cases = a(descriptors["cases"]).map(o)
+            try eq(cases.count, 49)
+            for c in cases {
+                let name = s(c["name"])
+                let text: String
+                if let raw = c["raw"] as? String {
+                    text = raw
+                } else {
+                    var d = o(descriptors["base"])
+                    for (k, v) in o(c["set"]) { d[k] = v }
+                    for k in (c["unset"] as? [Any]) ?? [] { d.removeValue(forKey: s(k)) }
+                    text = js(d)
+                }
+                let info = sessionDescriptorRead(descriptorJson: text)
+                if c["valid"] as? Bool != true {
+                    try eq(info == nil, true, "\(name): refused")
+                    continue
+                }
+                guard let info = info else { throw Failure(description: "\(name): refused") }
+                let read = o(c["read"])
+                try eq(info.model, read["model"] as? String, "\(name): model")
+                try eq(info.models, a(read["models"]).map(s), "\(name): models")
+                try eq(info.signIn, read["sign_in"] as? String, "\(name): sign_in")
+                if let last = read["last_message"] as? [String: Any] {
+                    try eq(info.lastMessage, LastMessageInfo(messageId: s(last["message_id"]), role: s(last["role"]),
+                        at: u(last["at"]), preview: s(last["preview"])), "\(name): last_message")
+                } else {
+                    try eq(info.lastMessage, nil as LastMessageInfo?, "\(name): last_message")
+                }
+            }
+        }
+
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 163)
+        XCTAssertEqual(passed, 164)
     }
 }

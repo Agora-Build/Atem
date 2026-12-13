@@ -1,8 +1,9 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
-// framing-size-v1.json) and the host-work request, result_id, answers, reply
+// framing-size-v1.json), the host-work request, result_id, answers, reply
 // result, routes result and workspace result vectors
-// (fixtures/host-work/requests-v1.json) run through the WASM binding under
+// (fixtures/host-work/requests-v1.json) and the session descriptor vectors
+// (fixtures/session/descriptors-v1.json) run through the WASM binding under
 // Node. Usage:
 //   node conformance.mjs <wasm-bindgen nodejs pkg dir> <fixtures dir>
 // The same checks run through Kotlin (bindings/kotlin/Conformance.kt) and
@@ -2416,6 +2417,36 @@ check("host work: workspace routes results read as the core reads them (include_
   eq(m.hostWorkWorkspaceRoutesAllowed(["host.routes"]), false, "host.routes alone");
   eq(m.hostWorkWorkspaceRoutesAllowed(["host.workspaces"]), false, "host.workspaces alone");
   eq(m.hostWorkWorkspaceRoutesAllowed([]), false, "none");
+});
+
+// ------------------------------------------------------ session descriptors
+// designs/protocol/fixtures/session/descriptors-v1.json (session-v1 §4): each
+// descriptor refused (null), or read with its optional fields as the case
+// says (model, models, signIn and lastMessage, session.last_message): a value
+// the core doesn't know reads as absent, never a refused descriptor.
+const descriptors = JSON.parse(readFileSync(join(fixturesDir, "session", "descriptors-v1.json"), "utf8"));
+check("session descriptors: each read as the vectors say", () => {
+  eq(descriptors.cases.length, 49);
+  for (const c of descriptors.cases) {
+    let text = c.raw;
+    if (text === undefined) {
+      const d = { ...descriptors.base, ...c.set };
+      for (const k of c.unset || []) delete d[k];
+      text = str(d);
+    }
+    const info = m.sessionDescriptorRead(text);
+    if (!c.valid) {
+      eq(info == null, true, `${c.name}: refused`);
+      continue;
+    }
+    const last = info.lastMessage == null ? null : {
+      message_id: info.lastMessage.messageId,
+      role: info.lastMessage.role,
+      at: info.lastMessage.at,
+      preview: info.lastMessage.preview,
+    };
+    same({ model: info.model ?? null, models: info.models, sign_in: info.signIn ?? null, last_message: last }, c.read, c.name);
+  }
 });
 
 console.log(`wasm conformance: ${passed} passed, ${failures.length} failed`);

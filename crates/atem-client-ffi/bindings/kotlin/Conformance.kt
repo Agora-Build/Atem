@@ -1,8 +1,9 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
-// framing-size-v1.json) and the host-work request, result_id, answers, reply
+// framing-size-v1.json), the host-work request, result_id, answers, reply
 // result, routes result and workspace result vectors
-// (fixtures/host-work/requests-v1.json) run through the Kotlin binding
+// (fixtures/host-work/requests-v1.json) and the session descriptor vectors
+// (fixtures/session/descriptors-v1.json) run through the Kotlin binding
 // (UniFFI + JNA), the same checks as the WASM
 // (bindings/js/conformance.mjs) and Swift runs. Usage:
 //   java -Djna.library.path=<dir of libatem_client_ffi.so> -cp … \
@@ -2833,6 +2834,40 @@ fun main(args: Array<String>) {
         eq(hostWorkWorkspaceRoutesAllowed(listOf("host.routes")), false, "host.routes alone")
         eq(hostWorkWorkspaceRoutesAllowed(listOf("host.workspaces")), false, "host.workspaces alone")
         eq(hostWorkWorkspaceRoutesAllowed(listOf()), false, "none")
+    }
+
+    // --------------------------------------------------- session descriptors
+    // designs/protocol/fixtures/session/descriptors-v1.json (session-v1 §4):
+    // each descriptor refused (null), or read with its optional fields as
+    // the case says (model, models, signIn and lastMessage,
+    // session.last_message): a value the core doesn't know reads as absent,
+    // never a refused descriptor.
+    val descriptors = Json.parse(File(File(dir, "session"), "descriptors-v1.json").readText())
+    check("session descriptors: each read as the vectors say") {
+        val cases = descriptors["cases"].arr()
+        eq(cases.size, 49)
+        for (c in cases) {
+            val name = c["name"].s()
+            val text = if (c.obj().containsKey("raw")) c["raw"].s() else {
+                val d = LinkedHashMap(descriptors["base"].obj())
+                for ((k, v) in c["set"].obj()) d[k] = v
+                for (k in (c.obj()["unset"] as List<Any?>?) ?: listOf()) d.remove(k.s())
+                Json.write(d)
+            }
+            val info = sessionDescriptorRead(text)
+            if (c["valid"] != true) {
+                eq(info, null, "$name: refused")
+                continue
+            }
+            val read = c["read"]
+            eq(info!!.model, read["model"], "$name: model")
+            eq(info.models, read["models"], "$name: models")
+            eq(info.signIn, read["sign_in"], "$name: sign_in")
+            val last = info.lastMessage?.let {
+                mapOf("message_id" to it.messageId, "role" to it.role, "at" to it.at.toLong(), "preview" to it.preview)
+            }
+            eq(last, read["last_message"], "$name: last_message")
+        }
     }
 
     println("kotlin conformance: $passed passed, ${failures.size} failed")

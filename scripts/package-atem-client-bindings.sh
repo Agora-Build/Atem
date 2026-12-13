@@ -204,6 +204,11 @@ FILES+=("$PIN")
 WORK_VECTOR="atem-client-${VERSION}-host-work-requests-v1.json"
 cp designs/protocol/fixtures/host-work/requests-v1.json "$OUT/$WORK_VECTOR"
 FILES+=("$WORK_VECTOR")
+# Session descriptors and what a client reads from each (session-v1 §4;
+# `last_message`, `model`, `models`, `sign_in`), for apps that decode them.
+DESCRIPTOR_VECTOR="atem-client-${VERSION}-session-descriptors-v1.json"
+cp designs/protocol/fixtures/session/descriptors-v1.json "$OUT/$DESCRIPTOR_VECTOR"
+FILES+=("$DESCRIPTOR_VECTOR")
 FRAMING_VECTOR="atem-client-${VERSION}-host-work-prompt-framing-v1.json"
 cp designs/protocol/fixtures/host-work/prompt-framing-v1.json "$OUT/$FRAMING_VECTOR"
 FILES+=("$FRAMING_VECTOR")

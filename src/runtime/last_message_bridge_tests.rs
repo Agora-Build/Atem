@@ -1,0 +1,417 @@
+//! `session.last_message` through the bridge, with a real worker in this
+//! process running the fake Claude CLI: each viewer's `last_message` in the
+//! descriptors it gets, and an update only to the viewers whose own changed,
+//! only when a message is final, each in its attachment's sequence.
+use super::*;
+use crate::chat::adapter::Part;
+use crate::chat::session::{ChatMessage, Origin, Role};
+use crate::runtime::adopt::SpawnRequest;
+use crate::runtime::broker::{InProcess, Launcher};
+use crate::runtime::protocol::LaunchEnv;
+use crate::session_protocol::wire::{LastMessage, MessageRole, Op, SessionMessage};
+use atem_client::session::framing::Tag;
+use std::path::PathBuf;
+
+const WAIT: Duration = Duration::from_secs(60);
+const TAG: &str = "7QK2-M9XD-4TPA";
+
+fn short_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("atem-lm")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+/// A `claude` session running fake-claude.sh, once its chat is ready.
+async fn claude(dir: &Path) -> BrokerSession {
+    let launcher = Launcher::InProcess(InProcess {
+        state: dir.join("state"),
+        socket_dir: dir.join("ws"),
+        chat_root: dir.join("chat"),
+    });
+    let request = SpawnRequest {
+        model: None,
+        models: Vec::new(),
+        session_id: SessionId::new(),
+        process_gen: uuid::Uuid::new_v4().to_string(),
+        provider: Provider::Claude,
+        args: vec![],
+        cwd: dir.to_path_buf(),
+        rows: 24,
+        cols: 80,
+        workspace: None,
+        no_repo_config: false,
+    };
+    let fake = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chat/fake-claude.sh");
+    let env = LaunchEnv(vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("CLAUDE_CLI_BIN".into(), fake.display().to_string()),
+    ]);
+    let (handle, created_at_ms) = launcher.spawn(request.clone(), env).await.unwrap();
+    let mut session = BrokerSession::launched(handle, &request, created_at_ms);
+    tokio::time::timeout(WAIT, async {
+        while !(session.chat_v1 && session.chat.status().state == ChatState::Ready) {
+            session.pump();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the chat gets ready");
+    session
+}
+
+/// A bridge with two subscribed viewers: a controller (view and control,
+/// shown cards) and a viewer (view only). Every registry message the host
+/// sends them goes through `run`, which records each one's `seq` and
+/// `last_message` as filled for it.
+struct Rig {
+    bridge: HostBridge,
+    controller: String,
+    viewer: String,
+    /// Each attachment's registry `seq`s, in order.
+    seqs: HashMap<String, Vec<u64>>,
+    /// Each attachment's latest `last_message` of each session.
+    delivered: HashMap<(String, String), Option<LastMessage>>,
+}
+
+impl Rig {
+    fn open(dir: &Path, app: &mut App) -> Self {
+        let mut bridge = HostBridge::open(&dir.join("journal"), None, Clock::default()).unwrap();
+        bridge.tick(app, &mut BTreeMap::new(), false);
+        let mut attach = |name: &str, permissions: Vec<Permission>| {
+            let gen_ = uuid::Uuid::new_v4().to_string();
+            bridge
+                .host
+                .connect(Attach {
+                    client: name.into(),
+                    principal: name.into(),
+                    attachment_gen: gen_.clone(),
+                    permissions,
+                    client_kind: ClientKind::Native,
+                    authorization_ms: 24 * 60 * 60 * 1000,
+                })
+                .unwrap();
+            bridge.host.welcome_r9(&gen_, bridge.clock.now()).unwrap();
+            gen_
+        };
+        let controller = attach("c1", vec![Permission::View, Permission::Control]);
+        let viewer = attach("v1", vec![Permission::View]);
+        Self {
+            bridge,
+            controller,
+            viewer,
+            seqs: HashMap::new(),
+            delivered: HashMap::new(),
+        }
+    }
+
+    /// Runs `effects` as the bridge does; each registry message is filled
+    /// for its attachment first and recorded. Its `session_changed`s, as
+    /// (attachment, session).
+    fn run(&mut self, effects: Vec<Effect>, cx: &mut Cx) -> Vec<(String, String)> {
+        let mut changed = Vec::new();
+        for effect in &effects {
+            let Effect::Send {
+                attachment,
+                message,
+            } = effect
+            else {
+                continue;
+            };
+            let mut message = message.clone();
+            self.bridge.fill_last_messages(attachment, &mut message, cx);
+            let Envelope::Session(m) = &message else {
+                continue;
+            };
+            let (seq, descriptors) = match &m.op {
+                Op::Sessions { seq, sessions, .. } => (*seq, sessions.clone()),
+                Op::SessionChanged {
+                    seq, descriptor, ..
+                } => {
+                    changed.push((attachment.clone(), descriptor.session_id.clone()));
+                    (*seq, vec![descriptor.clone()])
+                }
+                _ => continue,
+            };
+            self.seqs.entry(attachment.clone()).or_default().push(seq);
+            for d in descriptors {
+                self.delivered
+                    .insert((attachment.clone(), d.session_id), d.last_message);
+            }
+        }
+        self.bridge.exec(effects, cx);
+        changed
+    }
+
+    /// `id` registered, and both viewers subscribed to the registry.
+    fn serve(&mut self, id: &SessionId, cx: &mut Cx) {
+        self.bridge.register(id, cx);
+        for att in [self.controller.clone(), self.viewer.clone()] {
+            let list = json!({"type": "session",
+                "data": {"v": 1, "op": "list", "id": uuid::Uuid::new_v4().to_string()}})
+            .to_string();
+            let now = self.bridge.clock.now();
+            let effects = self.bridge.host.receive(&att, list.as_bytes(), now);
+            self.run(effects, cx);
+        }
+    }
+
+    /// The pass: which viewers it sent `sid`'s descriptor, controller first
+    /// (`c`) then viewer (`v`); each at most once.
+    fn pass(&mut self, sid: &str, cx: &mut Cx) -> String {
+        let effects = self.bridge.last_message_effects(cx);
+        let changed = self.run(effects, cx);
+        let mut who = String::new();
+        for (att, mark) in [(&self.controller, 'c'), (&self.viewer, 'v')] {
+            let n = changed.iter().filter(|(a, s)| a == att && s == sid).count();
+            assert!(n <= 1, "{mark} got {n} updates of one change");
+            if n == 1 {
+                who.push(mark);
+            }
+        }
+        who
+    }
+
+    fn shown(&self, attachment: &str, sid: &str) -> Option<LastMessage> {
+        self.delivered
+            .get(&(attachment.to_string(), sid.to_string()))
+            .cloned()
+            .flatten()
+    }
+
+    fn previews(&self, sid: &str) -> (Option<String>, Option<String>) {
+        let preview = |att: &str| self.shown(att, sid).map(|m| m.preview().to_string());
+        (preview(&self.controller), preview(&self.viewer))
+    }
+
+    /// Each attachment's registry `seq`s ran on, one after another.
+    fn assert_sequences(&self) {
+        for (att, seqs) in &self.seqs {
+            let expected: Vec<u64> = (seqs[0]..seqs[0] + seqs.len() as u64).collect();
+            assert_eq!(seqs, &expected, "{att}");
+        }
+    }
+}
+
+fn chat<'a>(cx: &'a mut Cx<'_>, sid: &str) -> &'a mut crate::chat::session::ChatSession {
+    &mut session_of(cx, sid).unwrap().chat
+}
+
+fn message(id: &str, role: Role, parts: Vec<Part>) -> ChatMessage {
+    ChatMessage {
+        message_id: id.into(),
+        role,
+        origin: (role == Role::User).then_some(Origin::Remote),
+        turn_id: "turn-1".into(),
+        request_id: None,
+        created_at_ms: 1_765_584_000_000,
+        parts,
+    }
+}
+
+fn text(id: &str, markdown: &str) -> Part {
+    Part::Text {
+        id: id.into(),
+        markdown: markdown.into(),
+    }
+}
+
+fn card(state: ApprovalCardState) -> ApprovalCard {
+    ApprovalCard {
+        id: "approval".into(),
+        approval_id: "a1".into(),
+        tool: "Bash".into(),
+        summary: "rm -rf build".into(),
+        always_rules: Vec::new(),
+        state,
+        rule_id: None,
+        note: None,
+        reason: None,
+    }
+}
+
+/// A framed prompt reaches both viewers as its sender's text (Atem's lines
+/// left out); an agent's echo of the tag is masked for the viewer, also of
+/// a tag drawn after the echo (the views follow the tag set); a pending
+/// card, a status change and a message growing by a tool part update
+/// nobody; a card's final state updates the controller only; a reply both,
+/// once each; an idle pass sends nothing; a final message that goes out
+/// with a host's own update isn't sent again; every attachment's registry
+/// `seq`s run on, host updates and these mixed; a descriptor of another
+/// process carries none.
+#[tokio::test]
+async fn each_viewer_gets_its_own_last_message_when_a_message_is_final() {
+    let _profile = crate::test_profile::temp();
+    let dir = short_dir();
+    let dir = dir.path();
+    let session = claude(dir).await;
+    let id = session.id.clone();
+    let sid = id.to_string();
+    let mut app = App::new();
+    app.hosted = Some(Default::default());
+    app.astation_reconnect = false;
+    let mut rig = Rig::open(dir, &mut app);
+    let mut sessions = BTreeMap::from([(id.clone(), session)]);
+    let mut cx = Cx {
+        client: &app.astation_client,
+        sessions: &mut sessions,
+    };
+    rig.serve(&id, &mut cx);
+    assert_eq!(rig.pass(&sid, &mut cx), "", "no message yet");
+    assert_eq!(rig.previews(&sid), (None, None));
+    assert!(rig.bridge.last_message_effects(&mut cx).is_empty(), "idle");
+
+    // A framed prompt, its tag drawn by this runtime: its sender's text.
+    std::fs::create_dir_all(dir.join("workers")).unwrap();
+    rig.bridge
+        .prompt_tags
+        .record(dir, &sid, &Tag::parse(TAG).unwrap())
+        .unwrap();
+    let prompt = format!(
+        "[atem {TAG}] Atem task 3f2a from service:svc-work\n**Run** the tests\n\
+         [atem {TAG}] Answer with: atem message reply"
+    );
+    chat(&mut cx, &sid).put_message(message("u-1", Role::User, vec![text("text", &prompt)]));
+    assert_eq!(rig.pass(&sid, &mut cx), "cv");
+    let control = rig.shown(&rig.controller, &sid).unwrap();
+    assert_eq!(
+        (control.message_id(), control.role(), control.at()),
+        ("u-1", MessageRole::User, 1_765_584_000_000)
+    );
+    assert_eq!(
+        rig.previews(&sid),
+        (Some("Run the tests".into()), Some("Run the tests".into()))
+    );
+    assert!(rig.bridge.last_message_effects(&mut cx).is_empty(), "idle");
+
+    // The agent echoes the tag: masked for the viewer only.
+    chat(&mut cx, &sid).put_message(message(
+        "a-0",
+        Role::Assistant,
+        vec![text("p1", &format!("Read [atem {TAG}]."))],
+    ));
+    assert_eq!(rig.pass(&sid, &mut cx), "cv");
+    assert_eq!(
+        rig.previews(&sid),
+        (
+            Some(format!("Read [atem {TAG}].")),
+            Some("Read [atem ****-****-****].".into())
+        )
+    );
+
+    // A tag drawn after a message already echoed it (an agent can echo any
+    // session's tag): the masked view is computed again with the new tag
+    // set, and the viewer alone is sent the change.
+    const LATER: &str = "3RRW-0B9C-KQ1T";
+    chat(&mut cx, &sid).put_message(message(
+        "a-00",
+        Role::Assistant,
+        vec![text("p1", &format!("Also {LATER}."))],
+    ));
+    assert_eq!(rig.pass(&sid, &mut cx), "cv");
+    rig.bridge
+        .prompt_tags
+        .record(dir, &sid, &Tag::parse(LATER).unwrap())
+        .unwrap();
+    assert_eq!(rig.pass(&sid, &mut cx), "v");
+    assert_eq!(
+        rig.previews(&sid),
+        (
+            Some(format!("Also {LATER}.")),
+            Some("Also ****-****-****.".into())
+        )
+    );
+
+    // A pending card isn't final; a status change is no message.
+    session_of(&mut cx, &sid)
+        .unwrap()
+        .approval_card(card(ApprovalCardState::Pending), 1_765_584_001_000);
+    chat(&mut cx, &sid).on_event(crate::chat::adapter::AgentEvent::ToolStarted, 2, 0);
+    assert_eq!(rig.pass(&sid, &mut cx), "");
+
+    // Its final state: the controller only (the viewer is shown no card).
+    session_of(&mut cx, &sid)
+        .unwrap()
+        .approval_card(card(ApprovalCardState::Allowed), 1_765_584_002_000);
+    assert_eq!(rig.pass(&sid, &mut cx), "c");
+    let previews = rig.previews(&sid);
+    assert_eq!(previews.0.as_deref(), Some("Bash: rm -rf build"));
+    assert_eq!(previews.1.as_deref(), Some("Also ****-****-****."));
+
+    // A reply: both, once each. Growing by a tool part, it keeps its
+    // text: nobody.
+    chat(&mut cx, &sid).put_message(message(
+        "a-1",
+        Role::Assistant,
+        vec![text("p1", "All `42` tests pass.")],
+    ));
+    assert_eq!(rig.pass(&sid, &mut cx), "cv");
+    assert_eq!(
+        rig.previews(&sid),
+        (
+            Some("All 42 tests pass.".into()),
+            Some("All 42 tests pass.".into())
+        )
+    );
+    chat(&mut cx, &sid).put_message(message(
+        "a-1",
+        Role::Assistant,
+        vec![
+            text("p1", "All `42` tests pass."),
+            Part::Tool {
+                id: "p2".into(),
+                name: "Bash".into(),
+                summary: "git status".into(),
+            },
+        ],
+    ));
+    assert_eq!(rig.pass(&sid, &mut cx), "");
+
+    // A final message read with a host update of its own (here the model;
+    // a turn's end and its activity alike) goes out in that one update.
+    chat(&mut cx, &sid).put_message(message("u-2", Role::User, vec![text("text", "Thanks")]));
+    let effects = rig
+        .bridge
+        .host
+        .set_model_state(&sid, Some("sonnet".into()), false);
+    let changed = rig.run(effects, &mut cx);
+    assert_eq!(changed.len(), 2, "{changed:?}");
+    assert_eq!(
+        rig.previews(&sid),
+        (Some("Thanks".into()), Some("Thanks".into()))
+    );
+    assert_eq!(rig.pass(&sid, &mut cx), "", "already sent");
+    assert!(rig.bridge.last_message_effects(&mut cx).is_empty(), "idle");
+    rig.assert_sequences();
+
+    // A descriptor of another process carries none.
+    let mut descriptor = rig.bridge.host().descriptor_of(&sid).unwrap();
+    descriptor.process_gen = uuid::Uuid::new_v4().to_string();
+    let mut message = Envelope::Session(SessionMessage {
+        id: uuid::Uuid::new_v4().to_string(),
+        re: None,
+        op: Op::Sessions {
+            runtime_gen: uuid::Uuid::new_v4().to_string(),
+            runtime_epoch: 1,
+            seq: 1,
+            sessions: vec![descriptor, rig.bridge.host().descriptor_of(&sid).unwrap()],
+        },
+    });
+    let controller = rig.controller.clone();
+    rig.bridge
+        .fill_last_messages(&controller, &mut message, &mut cx);
+    let Envelope::Session(SessionMessage {
+        op: Op::Sessions {
+            sessions: listed, ..
+        },
+        ..
+    }) = message
+    else {
+        unreachable!()
+    };
+    assert_eq!(listed[0].last_message, None);
+    assert_eq!(listed[1].last_message.as_ref().unwrap().preview(), "Thanks");
+
+    let session = sessions.remove(&id).unwrap();
+    session.stop().unwrap();
+}

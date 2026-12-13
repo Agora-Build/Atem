@@ -1185,7 +1185,28 @@ record! {
         pub models: Vec<String>,
         /// `"needed"` when the session turned out signed out (§4).
         pub sign_in: Option<String>,
+        /// The session's newest message as this attachment's chat history
+        /// shows it (`session.last_message`); absent while it shows none.
+        pub last_message: Option<LastMessageInfo>,
         pub json: String,
+    }
+}
+
+record! {
+    /// A descriptor's `last_message` (`session.last_message`): what a chat
+    /// list shows for the session, and what its unread state compares,
+    /// keyed by `(session_id, process_gen, message_id)`.
+    pub struct LastMessageInfo {
+        /// The id chat history gives the message (stable within one agent
+        /// process).
+        pub message_id: String,
+        /// `"user"` (any prompt) or `"assistant"`.
+        pub role: String,
+        /// When the message became final, ms since the epoch.
+        pub at: u64,
+        /// Plain text on one line, at most 160 Unicode scalar values; no
+        /// ellipsis (the app adds its own when it cuts the line).
+        pub preview: String,
     }
 }
 

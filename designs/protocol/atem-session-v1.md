@@ -274,6 +274,86 @@ Descriptor:
   don't know, and read a value of these three they don't know (an unknown
   `sign_in`, a name that isn't a model name, `null`) as absent: the client
   core never refuses a descriptor for them.
+- And `last_message` (feature `session.last_message`): the session's newest
+  message as this viewer's chat history shows it, for a chat list's preview
+  and unread state. The contract (Astation, #120 comment 7668763574) and
+  Atem's readings of it (#120 comment 7668801431) are agreed with Astation
+  (#120 comment 7669246858); the points marked *Atem's reading, for
+  Astation's agreement* are not yet. Optional, omitted while the session has
+  no message the viewer may see, never `null`:
+
+  ```json
+  "last_message": {"message_id": "<the id chat history gives it>", "role": "user",
+                   "at": 1765584000000, "preview": "Run the relay tests again"}
+  ```
+
+  - `message_id`: the id chat-v1 history gives the message (an opaque id,
+    §1), stable within one agent process, across history pages and
+    reconnects. After a respawn `process_gen` changes and ids start afresh,
+    so a client keys a chat's unread state by `(session_id, process_gen,
+    message_id)`. *Atem's reading, for Astation's agreement:* a message that
+    gains a part keeps its `message_id`; each message of tool use only is a
+    message of its own, so each moves `message_id`; a message whose id
+    isn't an opaque id (history can't name it) is passed over for an older
+    one.
+  - `role`: `user` for any prompt, typed at the terminal or sent remotely;
+    else `assistant`.
+  - `at`: integer ms since the epoch, when the message became final. *Atem's
+    reading, for Astation's agreement:* its `createdAt` in chat history (a
+    card's is when it opened; a message that grows keeps its first time).
+  - `preview`: plain text on one line. Markdown's markers removed, link and
+    code text kept; all white space, newlines included, collapsed to single
+    spaces and trimmed; at most 160 Unicode scalar values, with no ellipsis
+    (the client adds its own). The newest message with text gives it; one
+    with tool use only gives its last tool's title and summary,
+    `<title>: <summary>` (e.g. `Bash: echo hi`); one with neither (empty,
+    or Atem's truncation marker alone) is passed over for the newest that
+    has one. *Atem's reading, for Astation's agreement:* an ordered list's
+    number stays, as rendered; the cut backs up to the last whole character
+    (extended grapheme cluster boundary) at or before the 160th scalar, so
+    no letter loses its combining mark, no regional indicator is left alone
+    and no joiner dangles; bidirectional controls (U+061C, U+200E, U+200F,
+    U+202A–U+202E, U+2066–U+2069) are left out (a joiner stays); a prompt's
+    own lines of Atem's (its framing lines, found by the session's tags
+    before any masking) are left out, so a remote prompt previews its
+    sender's text, not `[atem ****-****-****] Atem task …`.
+  - **Per viewer.** It never shows a viewer more than its chat history
+    would. The newest message is chosen among those the attachment may see:
+    approval cards only where history shows them (`control`, and a scoped
+    principal's `approval` op). A prompt's framing tags read
+    `****-****-****` for an attachment without `control`, as in chat-v1
+    (`runtime/prompt_tags.rs`), and the credential redactor applies to every
+    preview, tool summaries included. Each attachment's `sessions` snapshot
+    carries its own value; a change reaches each attachment whose own value
+    changed and whose scope covers the session as its `session_changed`, in
+    its sequence, and no other attachment (an attachment out of scope is
+    sent no `last_message` update and spends no `seq` on one; the host's own
+    descriptor changes, such as `activity` or `model`, still spend a `seq`
+    on an attachment out of scope, which its `session_changed` never
+    reaches: a known follow-up). *Atem's reading, for Astation's
+    agreement:* a pending card isn't final and doesn't count; a final card
+    previews as `<tool>: <summary>`; a running session whose chat isn't open
+    (chat-v1 serves it no history) shows none, while an exited agent's
+    history stays readable and so does its `last_message`.
+  - **Cadence.** It changes only when a message is final: a prompt accepted
+    into the transcript, an assistant message's part (Atem's chat carries
+    whole parts, never partial text), a card's final state. Never per token,
+    so `session_changed` goes out no more often than messages do; a final
+    message read with a change of the host's own (a turn's end and its
+    `activity`) goes out in that one update.
+  - **Audience.** Only inside the authenticated member channel (`atem-ch1`),
+    to attachments that may view the session: never in relay-visible
+    metadata, logs or the Station.
+  - **Reading it.** Strict JSON is checked first, as for any session message
+    (§1): a duplicate key, a lone surrogate or an integer literal past
+    2^53−1, inside `last_message` too, refuses the whole message. Only a
+    well-formed `last_message` that breaks its own rules (each field as
+    above; a preview of 1–160 scalars on one line, words one space apart,
+    no other white space and no control character) reads as absent, as does
+    `null`; its unknown fields are left out; the descriptor is never refused
+    for it. Vectors:
+    [fixtures/session/descriptors-v1.json](fixtures/session/descriptors-v1.json)
+    (with `model`, `models` and `sign_in`).
 - `state`: `running`, `exited`, `interrupted`, `recovery_required`, `closed`,
   `removed`. `activity`: `ready`, `working`, `waiting`, `unknown`.
 - **Runtime fencing.** `runtime_epoch` is a host-persisted counter incremented
@@ -997,6 +1077,7 @@ the refusal is explicit at admission rather than a silent misreading later.
 | `chat.send_acquire` | a `prompt` submit may acquire the lease with the prompt (§F) |
 | `approval.lease_free` | approval answers need `control`, never the lease (§G) |
 | `session.model` | a `model` submission (§6; [../agent-auth.md](../agent-auth.md) §5). Every host lists it; a session without `models` in its descriptor rejects every `model` submission (`model is not offered by this session`) |
+| `session.last_message` | each descriptor's `last_message`, per viewer (§4). Every host lists it; a client that doesn't know it reads the descriptor without it |
 
 - **Removed in r8**, refused explicitly with `unsupported_version` and no
   effect (never read as another form): chat `open.before`, `open.generation`
@@ -4328,7 +4409,8 @@ and key). The relay replies and the notices are checked by
   the channel and its attachment as they were). A client that wants a fresh
   attachment opens a new channel; §3's second-`hello` replacement (r7.1)
   isn't r9's.
-- `features`: the nine r8 features and `session.model`, plus `membership.carry`,
+- `features`: the nine r8 features, `session.model` and
+  `session.last_message`, plus `membership.carry`,
   `push.sealed`, `approval.seen`, `grant.revoke`, `recovery.wait`,
   `host.policy`, and `host.senders.status` (every r9 welcome, hosting on
   or off; host-work-v1 §11.5 "Host sender status").

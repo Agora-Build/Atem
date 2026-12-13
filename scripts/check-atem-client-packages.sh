@@ -4,8 +4,8 @@
 # Checks what scripts/package-atem-client-bindings.sh put in <dir>, the way
 # Astation should after downloading it (designs/protocol/atem-client-bindings.md
 # §7): the SHA-256 sums, the source pin, the shared vectors listed in the sums
-# and unchanged (host-work requests, prompt framing, framing size, the
-# host-result header's framing; r9 control, push-hint, delegated-wire,
+# and unchanged (host-work requests, session descriptors, prompt framing,
+# framing size, the host-result header's framing; r9 control, push-hint, delegated-wire,
 # host-envelope, Station-call, required-verifier, verifier-report,
 # signer-report and Station-binding vectors; the acknowledgment fixtures),
 # no test-only or
@@ -37,6 +37,7 @@ VECTORS="$ROOT/designs/protocol/fixtures/r9-vectors-pairing.json"
 # same bytes as the repository's.
 SHIPPED_VECTORS=(
   host-work/requests-v1.json:host-work-requests-v1.json
+  session/descriptors-v1.json:session-descriptors-v1.json
   host-work/prompt-framing-v1.json:host-work-prompt-framing-v1.json
   host-work/framing-size-v1.json:host-work-framing-size-v1.json
   host-work/framing-host-result-v1.json:host-work-framing-host-result-v1.json

@@ -3353,6 +3353,9 @@ impl<J: Journal> SessionHost<J> {
             model: s.spec.model.clone(),
             models: s.spec.models.clone(),
             sign_in: s.spec.sign_in.then(|| wire::SIGN_IN_NEEDED.to_string()),
+            // Per viewer, from the runtime's chat history: filled in as each
+            // attachment's copy is sent (`session.last_message`).
+            last_message: None,
         }
     }
 
@@ -3426,12 +3429,31 @@ impl<J: Journal> SessionHost<J> {
         self.registry_changed(sid);
     }
 
+    /// The session's descriptor again to the subscribed viewers `to` names,
+    /// though the host's part of it didn't change: the runtime's per-viewer
+    /// `last_message` did for them (`session.last_message`). Its effects are
+    /// taken with [`SessionHost::take_effects`].
+    pub fn registry_resend_where(&mut self, sid: &str, to: impl Fn(&str) -> bool) {
+        self.registry_changed_where(sid, to);
+    }
+
+    /// The attachments subscribed to the registry (`list`) that may view.
+    pub fn registry_subscribers(&self) -> Vec<String> {
+        self.subscribers()
+    }
+
     /// Sends the session's complete new descriptor to every subscribed viewer.
     fn registry_changed(&mut self, sid: &str) {
+        self.registry_changed_where(sid, |_| true);
+    }
+
+    /// `registry_changed`, to the subscribed viewers `to` names; each in its
+    /// own sequence.
+    fn registry_changed_where(&mut self, sid: &str, to: impl Fn(&str) -> bool) {
         let Some(descriptor) = self.sessions.get(sid).map(|s| self.descriptor(s)) else {
             return;
         };
-        for att in self.subscribers() {
+        for att in self.subscribers().into_iter().filter(|a| to(a)) {
             let Some(seq) = self.next_seq(&att) else {
                 continue;
             };

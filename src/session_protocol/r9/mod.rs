@@ -3379,6 +3379,20 @@ impl R9Host {
             .collect()
     }
 
+    /// Whether the r9 attachment `att` may see session `sid` (`scoped`'s
+    /// rule: an unscoped principal sees every session, a scoped one those
+    /// its scope covers). False for an attachment that isn't open.
+    pub fn sees_session(
+        &self,
+        att: &str,
+        sid: &str,
+        projects: &dyn ProjectScope,
+        host_id: &str,
+    ) -> bool {
+        self.authority_of(att)
+            .is_some_and(|a| a.session_in_scope(host_id, sid, &|e| projects.matches(sid, e)))
+    }
+
     /// Whether the r9 attachment `att` may see approvals (cards, rules):
     /// unscoped principals may; a scoped one only with the `approval` op.
     pub fn sees_approvals(&self, att: &str) -> bool {

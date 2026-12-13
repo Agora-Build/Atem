@@ -245,6 +245,7 @@ dependencies = [
  "tokio-tungstenite",
  "toml 0.8.23",
  "toml_edit",
+ "unicode-segmentation",
  "unicode-width 0.1.14",
  "urlencoding",
  "uuid",

@@ -291,12 +291,13 @@ pub struct Controller {
 
 /// A session descriptor (§4). Every v1 field is required; `controller` is
 /// `null` when no lease is held. `model`, `models` and `sign_in`
-/// (designs/agent-auth.md §4, §5) are optional, omitted when absent (and
-/// `models` when empty); no feature gates them, since readers ignore
-/// unknown descriptor fields. A reader takes any value of them it doesn't
-/// know (an unknown `sign_in`, a name that isn't a model name, `null`) as
-/// absent and never refuses the descriptor for it: a later host may give
-/// them more values.
+/// (designs/agent-auth.md §4, §5) and `last_message` (feature
+/// `session.last_message`) are optional, omitted when absent (and `models`
+/// when empty); no feature gates reading them, since readers ignore unknown
+/// descriptor fields. A reader takes any value of them it doesn't know (an
+/// unknown `sign_in`, a name that isn't a model name, a `last_message` the
+/// writer wouldn't build, `null`) as absent and never refuses the
+/// descriptor for it: a later host may give them more values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Descriptor {
     pub session_id: String,
@@ -331,10 +332,127 @@ pub struct Descriptor {
         skip_serializing_if = "Option::is_none"
     )]
     pub sign_in: Option<String>,
+    /// The session's newest message as this viewer's chat history shows it
+    /// (`session.last_message`); absent while it shows none.
+    #[serde(
+        default,
+        deserialize_with = "known_last_message",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_message: Option<LastMessage>,
 }
 
 /// The one `sign_in` value a descriptor carries.
 pub const SIGN_IN_NEEDED: &str = "needed";
+
+/// The most Unicode scalar values a `last_message` preview holds.
+pub const MAX_PREVIEW_CHARS: usize = 160;
+
+/// A descriptor's `last_message` (feature `session.last_message`): the
+/// session's newest message among those the viewer's chat history shows
+/// it (approval cards only to a viewer shown cards, a prompt's framing tags
+/// masked for one without `control`), for a chat list's preview and unread
+/// state. Built only through [`LastMessage::new`], which deserializing goes
+/// through too: its fields are private, a reader leaves unknown fields out,
+/// and one `new` would refuse doesn't deserialize (a descriptor reads it as
+/// absent).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "LastMessageFields")]
+pub struct LastMessage {
+    message_id: String,
+    role: MessageRole,
+    at: u64,
+    preview: String,
+}
+
+/// A `last_message`'s fields as read, before [`LastMessage::new`] judges
+/// them.
+#[derive(Deserialize)]
+struct LastMessageFields {
+    message_id: String,
+    role: MessageRole,
+    at: u64,
+    preview: String,
+}
+
+impl TryFrom<LastMessageFields> for LastMessage {
+    type Error = String;
+    fn try_from(f: LastMessageFields) -> Result<Self, String> {
+        LastMessage::new(f.message_id, f.role, f.at, f.preview)
+    }
+}
+
+/// Who wrote a `last_message`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRole {
+    User,
+    Assistant,
+}
+
+/// A `last_message` preview: 1–[`MAX_PREVIEW_CHARS`] Unicode scalar values
+/// on one line, words one space apart (no other white space, none at
+/// either end) and no control character (Cc).
+pub fn is_preview(preview: &str) -> bool {
+    (1..=MAX_PREVIEW_CHARS).contains(&preview.chars().count())
+        && !preview.starts_with(' ')
+        && !preview.ends_with(' ')
+        && !preview.contains("  ")
+        && preview
+            .chars()
+            .all(|c| !c.is_control() && (c == ' ' || !c.is_whitespace()))
+}
+
+impl LastMessage {
+    /// A `last_message` as a host writes it, or why it can't be: a
+    /// `message_id` that isn't an opaque id, an `at` past 2^53−1, a preview
+    /// that isn't [`is_preview`].
+    pub fn new(
+        message_id: impl Into<String>,
+        role: MessageRole,
+        at: u64,
+        preview: impl Into<String>,
+    ) -> Result<Self, String> {
+        let message = Self {
+            message_id: message_id.into(),
+            role,
+            at,
+            preview: preview.into(),
+        };
+        message.validate().map(|()| message)
+    }
+
+    /// The id chat-v1 history gives the message (an opaque id, §1): stable
+    /// within one agent process, across history pages and reconnects; a
+    /// new `process_gen` starts afresh, so unread state is keyed by
+    /// `(session_id, process_gen, message_id)`.
+    pub fn message_id(&self) -> &str {
+        &self.message_id
+    }
+
+    /// `user` for any prompt (typed at the terminal or sent), else
+    /// `assistant`.
+    pub fn role(&self) -> MessageRole {
+        self.role
+    }
+
+    /// When the message became final, in ms since the epoch: its time in
+    /// chat history (`createdAt`).
+    pub fn at(&self) -> u64 {
+        self.at
+    }
+
+    /// Plain text on one line ([`is_preview`]).
+    pub fn preview(&self) -> &str {
+        &self.preview
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        check(is_opaque_id(&self.message_id), "last_message.message_id")?;
+        safe(self.at, "last_message.at")?;
+        check(is_preview(&self.preview), "last_message.preview")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
@@ -954,9 +1072,24 @@ impl Descriptor {
             self.sign_in.as_deref().is_none_or(|s| s == SIGN_IN_NEEDED),
             "sign_in",
         )?;
+        self.last_message
+            .as_ref()
+            .map_or(Ok(()), LastMessage::validate)?;
         self.controller
             .as_ref()
             .map_or(Ok(()), Controller::validate)
+    }
+
+    /// One descriptor as a `sessions` or `session_changed` message carries
+    /// it, read as the decoder reads one there: strict JSON (no duplicate
+    /// key, integer literals within ±(2^53−1)), every v1 field, the optional
+    /// ones read leniently.
+    pub fn read(json: &[u8]) -> Result<Descriptor, String> {
+        let value = canonical::parse_strict(json, MAX_MESSAGE_BYTES, Numbers::AllowFractions)
+            .map_err(|e| format!("{e:?}"))?;
+        let descriptor: Descriptor = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        descriptor.validate()?;
+        Ok(descriptor)
     }
 }
 
@@ -1562,6 +1695,12 @@ fn known_sign_in<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::E
     })
 }
 
+/// A descriptor's optional `last_message`: one [`LastMessage::new`] would
+/// build (its unknown fields left out), else absent.
+fn known_last_message<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LastMessage>, D::Error> {
+    Ok(serde_json::from_value::<LastMessage>(Value::deserialize(d)?).ok())
+}
+
 /// Required field that may be `null` (no `default`, so absence is an error).
 fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     Option::<T>::deserialize(d)
@@ -1641,6 +1780,177 @@ mod tests {
                 json!({"model": "opus[1m]", "models": ["sonnet", "opus[1m]"],
                 "sign_in": "needed"})
             )
+        );
+    }
+
+    /// `last_message` (`session.last_message`): read as sent when the
+    /// writer would build it (its unknown fields left out); anything else,
+    /// `null` included, reads as absent, and the descriptor is never refused
+    /// for it.
+    #[test]
+    fn a_descriptor_reads_a_last_message_only_as_the_writer_builds_it() {
+        let read = |last: Value| -> Option<LastMessage> {
+            let raw = descriptor(json!({ "last_message": last }));
+            let d = Descriptor::read(raw.to_string().as_bytes()).unwrap();
+            d.last_message
+        };
+        let good = json!({"message_id": "u-1", "role": "user", "at": 1_765_584_000_000u64,
+                          "preview": "Run the relay tests again"});
+        let message = read(good.clone()).unwrap();
+        assert_eq!(
+            message,
+            LastMessage::new(
+                "u-1",
+                MessageRole::User,
+                1_765_584_000_000,
+                "Run the relay tests again"
+            )
+            .unwrap()
+        );
+        let mut later = good.clone();
+        later["turn_id"] = json!("t-1");
+        assert_eq!(read(later), Some(message.clone()), "an unknown field");
+        let mut assistant = good.clone();
+        assistant["role"] = json!("assistant");
+        assert_eq!(read(assistant).unwrap().role(), MessageRole::Assistant);
+        let at_160: String = "é".repeat(MAX_PREVIEW_CHARS);
+        let mut long = good.clone();
+        long["preview"] = json!(at_160);
+        assert!(read(long).is_some(), "160 scalars, 320 bytes");
+        let with = |field: &str, value: Value| {
+            let mut v = good.clone();
+            v[field] = value;
+            v
+        };
+        let without = |field: &str| {
+            let mut v = good.clone();
+            v.as_object_mut().unwrap().remove(field);
+            v
+        };
+        for (what, last) in [
+            ("null", Value::Null),
+            ("a string", json!("Run the relay tests again")),
+            ("an array", json!([good.clone()])),
+            ("no message_id", without("message_id")),
+            ("no role", without("role")),
+            ("no at", without("at")),
+            ("no preview", without("preview")),
+            ("an empty id", with("message_id", json!(""))),
+            ("an id with a space", with("message_id", json!("u 1"))),
+            (
+                "an id of 129 bytes",
+                with("message_id", json!("a".repeat(129))),
+            ),
+            ("role system", with("role", json!("system"))),
+            ("role User", with("role", json!("User"))),
+            ("a negative at", with("at", json!(-1))),
+            ("a fraction at", with("at", json!(1.5))),
+            ("a string at", with("at", json!("1765584000000"))),
+            ("an empty preview", with("preview", json!(""))),
+            ("161 scalars", with("preview", json!("a".repeat(161)))),
+            ("a newline", with("preview", json!("Run\nthe tests"))),
+            ("a tab", with("preview", json!("Run\tthe tests"))),
+            (
+                "a line separator",
+                with("preview", json!("Run\u{2028}the tests")),
+            ),
+            (
+                "a no-break space",
+                with("preview", json!("Run\u{a0}the tests")),
+            ),
+            ("a bell", with("preview", json!("Run\u{7}the tests"))),
+            ("a leading space", with("preview", json!(" Run"))),
+            ("a trailing space", with("preview", json!("Run "))),
+            ("two spaces", with("preview", json!("Run  the tests"))),
+            ("a preview of a number", with("preview", json!(4))),
+        ] {
+            assert_eq!(read(last), None, "{what}");
+        }
+        // What a host writes stays what it wrote; absent, it writes none.
+        let d = Descriptor::read(
+            descriptor(json!({"last_message": good}))
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&d).unwrap(),
+            descriptor(json!({"last_message": good}))
+        );
+        let none = Descriptor::read(descriptor(json!({})).to_string().as_bytes()).unwrap();
+        assert!(none.last_message.is_none());
+        assert!(
+            serde_json::to_value(&none)
+                .unwrap()
+                .get("last_message")
+                .is_none()
+        );
+    }
+
+    /// The writer builds no malformed `last_message`.
+    #[test]
+    fn the_writer_refuses_a_malformed_last_message() {
+        use MessageRole::User;
+        assert!(LastMessage::new("approval-1", MessageRole::Assistant, 0, "Bash: echo hi").is_ok());
+        assert!(LastMessage::new("u-1", User, MAX_SAFE_INTEGER, "x").is_ok());
+        let emoji = "👨‍👩‍👧".repeat(32);
+        assert_eq!(emoji.chars().count(), 160);
+        assert!(
+            LastMessage::new("u-1", User, 1, emoji.clone()).is_ok(),
+            "ZWJ is no space"
+        );
+        for (id, at, preview) in [
+            ("", 1, "x"),
+            ("u/1", 1, "x"),
+            ("u-1", MAX_SAFE_INTEGER + 1, "x"),
+            ("u-1", 1, ""),
+            ("u-1", 1, " x"),
+            ("u-1", 1, "a\u{2029}b"),
+            ("u-1", 1, "a\u{85}b"),
+            ("u-1", 1, "a\u{1b}[0mb"),
+        ] {
+            assert!(
+                LastMessage::new(id, User, at, preview).is_err(),
+                "{id:?} {at} {preview:?}"
+            );
+        }
+        let mut too_long = emoji;
+        too_long.push('x');
+        assert!(LastMessage::new("u-1", User, 1, too_long).is_err());
+        // Deserializing goes through `new` too: no malformed one is built
+        // from its fields.
+        let read = |v: Value| serde_json::from_value::<LastMessage>(v);
+        let good = json!({"message_id": "u-1", "role": "user", "at": 1, "preview": "x"});
+        assert_eq!(
+            read(good).unwrap(),
+            LastMessage::new("u-1", User, 1, "x").unwrap()
+        );
+        for bad in [
+            json!({"message_id": "u 1", "role": "user", "at": 1, "preview": "x"}),
+            json!({"message_id": "u-1", "role": "user", "at": 1, "preview": "a\nb"}),
+            json!({"message_id": "u-1", "role": "user", "at": MAX_SAFE_INTEGER + 1, "preview": "x"}),
+        ] {
+            assert!(read(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    /// A descriptor reads as a whole only with every v1 field, whatever its
+    /// optional ones hold.
+    #[test]
+    fn a_descriptor_reads_strictly_but_its_optional_fields_leniently() {
+        let mut missing = descriptor(json!({"last_message": null, "model": null}));
+        missing.as_object_mut().unwrap().remove("created_at");
+        assert!(Descriptor::read(missing.to_string().as_bytes()).is_err());
+        let bad = descriptor(json!({"process_gen": "not a uuid"}));
+        assert!(Descriptor::read(bad.to_string().as_bytes()).is_err());
+        let twice = descriptor(json!({})).to_string().replacen(
+            "\"created_at\":1",
+            "\"created_at\":1,\"created_at\":2",
+            1,
+        );
+        assert!(
+            Descriptor::read(twice.as_bytes()).is_err(),
+            "a duplicate key"
         );
     }
 }

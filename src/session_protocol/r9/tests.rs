@@ -534,6 +534,45 @@ fn welcome(rig: &mut Rig, handle: &str) -> Welcome {
 
 // ── Admission ──
 
+/// `sees_session`, `scoped`'s rule for one session (`session.last_message`
+/// sends an update only to an attachment that may see it): a native sees
+/// every session, a service scoped to `SID` only that one, and an
+/// attachment that isn't open none.
+#[test]
+fn an_attachment_sees_only_the_sessions_its_scope_covers() {
+    let mut rig = Rig::new();
+    rig.link_up();
+    rig.connect("ch-phone", phone());
+    rig.advance(1000);
+    rig.connect("ch-bot", bot());
+    let attachment = |rig: &Rig, principal: &str| {
+        rig.engine
+            .attachments()
+            .into_iter()
+            .find(|(_, p)| p == principal)
+            .map(|(a, _)| a)
+            .unwrap()
+    };
+    let phone = attachment(&rig, "member:dev-phone");
+    let bot = attachment(&rig, "service:svc-bot");
+    for sid in [SID, SID_B] {
+        assert!(
+            rig.engine.sees_session(&phone, sid, &NoProjects, HOST),
+            "{sid}"
+        );
+    }
+    assert!(rig.engine.sees_session(&bot, SID, &NoProjects, HOST));
+    assert!(!rig.engine.sees_session(&bot, SID_B, &NoProjects, HOST));
+    assert!(
+        !rig.engine
+            .sees_session(&bot, SID, &NoProjects, "host-other")
+    );
+    assert!(
+        !rig.engine
+            .sees_session("no-such-attachment", SID, &NoProjects, HOST)
+    );
+}
+
 /// A phone (native, P-256), a bot (service, scoped, expiring) and a
 /// browser (a phone-issued grant) are each admitted on their own channel
 /// of one link, at once, with the welcome §R9.8 names.

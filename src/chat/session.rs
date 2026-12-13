@@ -40,7 +40,7 @@ const TRUNCATED: &str = "… (truncated)";
 /// The detail of a permission wait.
 const WAITING_DETAIL: &str = "approve in the terminal";
 /// Reserved part id; adapters never produce ids with this prefix.
-const TRUNCATED_ID: &str = "atem:truncated";
+pub(crate) const TRUNCATED_ID: &str = "atem:truncated";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -268,6 +268,13 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+/// A history version no session of this process has had.
+fn next_version() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct ChatSession {
     generation: String,
     status: Status,
@@ -276,6 +283,8 @@ pub struct ChatSession {
     history: VecDeque<ChatMessage>,
     /// Sum of `ChatMessage::bytes` over `history`.
     history_bytes: usize,
+    /// Changes with every change of `history` (`history_version`).
+    version: u64,
     /// The position of `history[0]`: positions grow by one per message and
     /// stay with it until it is evicted (a reload numbers them anew).
     first_pos: u64,
@@ -553,6 +562,7 @@ impl ChatSession {
             exited: false,
             history: VecDeque::new(),
             history_bytes: 0,
+            version: next_version(),
             first_pos: 0,
             reloads: 0,
             truncated: false,
@@ -579,6 +589,14 @@ impl ChatSession {
 
     pub fn generation(&self) -> &str {
         &self.generation
+    }
+
+    /// The retained history's version: a value it never had before (in
+    /// this process, any session's) whenever a message is added, grows,
+    /// changes (an approval card's state), goes or is replaced, so a reader
+    /// knows its own copy of something drawn from it is current.
+    pub fn history_version(&self) -> u64 {
+        self.version
     }
 
     /// The provider turn the session is in, if any.
@@ -787,6 +805,7 @@ impl ChatSession {
             return;
         };
         self.history_bytes -= old.bytes();
+        self.version = next_version();
         self.first_pos += 1;
         self.truncated = true;
         // A hole after an evicted message is older than what is retained:
@@ -808,6 +827,7 @@ impl ChatSession {
             *m = message;
             let new = m.bytes();
             self.history_bytes = self.history_bytes - old + new;
+            self.version = next_version();
             return;
         }
         self.push_message(message);
@@ -925,6 +945,7 @@ impl ChatSession {
     pub fn replace_history(&mut self, history: Vec<ChatMessage>) {
         self.history.clear();
         self.history_bytes = 0;
+        self.version = next_version();
         self.first_pos = 0;
         self.reloads += 1;
         let holes = std::mem::take(&mut self.holes);
@@ -955,6 +976,7 @@ impl ChatSession {
             *m = message;
             let new = m.bytes();
             self.history_bytes = self.history_bytes - old + new;
+            self.version = next_version();
             return true;
         }
         self.push_message(message);
@@ -980,6 +1002,7 @@ impl ChatSession {
             if touched {
                 let new = m.bytes();
                 self.history_bytes = self.history_bytes - old + new;
+                self.version = next_version();
                 changed.push(m.clone());
             }
         }
@@ -1446,6 +1469,7 @@ impl ChatSession {
             hole.before = Some(message.message_id.clone());
         }
         self.history_bytes += message.bytes();
+        self.version = next_version();
         self.history.push_back(message);
         self.trim_history();
     }
@@ -1522,6 +1546,7 @@ impl ChatSession {
                 // previous one (bounded: a message is capped above).
                 for p in new_parts {
                     self.history_bytes += part_bytes(&p);
+                    self.version = next_version();
                     self.history[i].parts.push(p);
                 }
                 let message = self.history[i].clone();
@@ -1559,6 +1584,7 @@ impl ChatSession {
             let new = m.bytes();
             let message = m.clone();
             self.history_bytes = self.history_bytes - old + new;
+            self.version = next_version();
             return Out::Message(message);
         }
         let turn_id = self
@@ -4349,5 +4375,52 @@ mod tests {
             assert!(wire(m) < 800 * 1024, "{}: {}", m.message_id, wire(m));
         }
         assert_eq!(all[2].parts.last().unwrap().id(), TRUNCATED_ID);
+    }
+
+    /// The history's version moves with every change of the retained
+    /// history (a message, a part, a card's state, an eviction, a
+    /// replacement) and with nothing else; two sessions never share one.
+    #[test]
+    fn the_history_version_moves_with_the_history_only() {
+        use crate::chat::adapter::{ApprovalCard, ApprovalCardState};
+        let mut s = ready();
+        let mut seen = vec![s.history_version()];
+        let mut moved = |s: &ChatSession, what: &str| {
+            let v = s.history_version();
+            assert!(!seen.contains(&v), "{what}");
+            seen.push(v);
+        };
+        s.on_log(user("u1", "t1", "hello"), 2, 0);
+        moved(&s, "a prompt");
+        s.on_log(asst("m1", text_part("p1", "hi"), "t1"), 3, 0);
+        moved(&s, "a reply");
+        s.on_log(asst("m1", text_part("p2", "more"), "t1"), 3, 0);
+        moved(&s, "a part");
+        let still = s.history_version();
+        s.on_log(asst("m1", text_part("p2", "more"), "t1"), 3, 0);
+        s.on_event(AgentEvent::ToolStarted, 4, 0);
+        assert_eq!(s.history_version(), still, "a repeated part, a status");
+        let card = |state| ApprovalCard {
+            id: "approval".into(),
+            approval_id: "a1".into(),
+            tool: "Bash".into(),
+            summary: "ls".into(),
+            always_rules: Vec::new(),
+            state,
+            rule_id: None,
+            note: None,
+            reason: None,
+        };
+        s.approval_card(card(ApprovalCardState::Pending), 5);
+        moved(&s, "a card");
+        s.approval_card(card(ApprovalCardState::Allowed), 5);
+        moved(&s, "a card's state");
+        s.evict(1);
+        moved(&s, "an eviction");
+        let whole: Vec<ChatMessage> = s.retained().cloned().collect();
+        s.replace_history(whole);
+        moved(&s, "a replacement");
+        let other = ready();
+        assert!(!seen.contains(&other.history_version()), "another session");
     }
 }

@@ -44,6 +44,9 @@ pub const PLACEHOLDER: &str = "****-****-****";
 #[derive(Default)]
 pub struct PromptTags {
     sessions: HashMap<String, SessionTags>,
+    /// Moves whenever any session's tags (or whether its file reads) may
+    /// have changed: what something masked with them is current against.
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -79,6 +82,7 @@ impl PromptTags {
             .or_default()
             .tags
             .insert(tag.as_str().to_string());
+        self.generation += 1;
         Ok(())
     }
 
@@ -90,6 +94,7 @@ impl PromptTags {
         if crate::session::SessionId::parse(sid).is_none() || self.sessions.contains_key(sid) {
             return;
         }
+        self.generation += 1;
         let entry = self.sessions.entry(sid.to_string()).or_default();
         let path = super::worker::tags_path(state, sid);
         let text = match read_private(&path) {
@@ -115,7 +120,37 @@ impl PromptTags {
 
     /// Keeps only the sessions `live` names (the broker's).
     pub fn retain(&mut self, live: impl Fn(&str) -> bool) {
+        let before = self.sessions.len();
         self.sessions.retain(|sid, _| live(sid));
+        if self.sessions.len() != before {
+            self.generation += 1;
+        }
+    }
+
+    /// Moves whenever any session's tags may have changed (a tag recorded,
+    /// a session's file read, a session dropped): text masked with them at
+    /// another generation may need masking again.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether `line` is one of Atem's own lines of a prompt it framed in
+    /// session `sid`: it holds one of the tags drawn for that session (in
+    /// any letter case). One scan of the line, as [`PromptTags::redact`]'s.
+    pub fn own_line(&self, sid: &str, line: &str) -> bool {
+        let Some(own) = self.sessions.get(sid).filter(|s| !s.tags.is_empty()) else {
+            return false;
+        };
+        let bytes = line.as_bytes();
+        (0..bytes.len().saturating_sub(TAG_LEN - 1)).any(|at| {
+            let candidate = &bytes[at..at + TAG_LEN];
+            candidate[4] == b'-'
+                && candidate[9] == b'-'
+                && std::str::from_utf8(candidate)
+                    .ok()
+                    .and_then(|c| Tag::parse(&c.to_ascii_uppercase()))
+                    .is_some_and(|tag| own.tags.contains(tag.as_str()))
+        })
     }
 
     /// `text` (a chat-v1 envelope, serialized), served in session `sid`'s
@@ -135,6 +170,19 @@ impl PromptTags {
             return self
                 .redact_value(&mut value, false)
                 .then(|| value.to_string());
+        }
+        self.scan(text, fail_closed)
+    }
+
+    /// `text`, plain text shown for session `sid` (a `session.last_message`
+    /// preview), with every tag any session of this runtime drew replaced
+    /// by [`PLACEHOLDER`], in any letter case, and every tag-shaped string
+    /// while `sid`'s tags file is unreadable; `None` when there is none.
+    /// [`PromptTags::redact`]'s rule for a text, never read as JSON.
+    pub fn redact_text(&self, sid: &str, text: &str) -> Option<String> {
+        let fail_closed = self.sessions.get(sid).is_some_and(|s| s.unreadable);
+        if !fail_closed && self.sessions.values().all(|s| s.tags.is_empty()) {
+            return None;
         }
         self.scan(text, fail_closed)
     }
@@ -520,6 +568,30 @@ mod tests {
         assert!(fresh.knows("7QK2-M9XD-4TPA") && fresh.knows("ZZZZ-ZZZZ-ZZZZ"));
     }
 
+    /// A line is Atem's own in a session when it holds one of that
+    /// session's tags (another session's tag doesn't make it so); the
+    /// generation moves with every change of the tag sets.
+    #[test]
+    fn own_lines_hold_the_sessions_tags_and_the_generation_follows_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = tags(dir.path(), A, &["7QK2-M9XD-4TPA"]);
+        let g = t.generation();
+        assert!(t.own_line(A, "[atem 7QK2-M9XD-4TPA] Atem task 3f2a"));
+        assert!(t.own_line(A, "x 7qk2-m9xd-4tpa"));
+        assert!(!t.own_line(A, "Run the relay tests"));
+        assert!(!t.own_line(B, "[atem 7QK2-M9XD-4TPA] Atem task 3f2a"));
+        assert!(!t.own_line(A, "7QK2-M9XD-4TP"));
+        t.record(dir.path(), B, &Tag::parse("3RRW-0B9C-KQ1T").unwrap())
+            .unwrap();
+        assert!(t.generation() > g);
+        let g = t.generation();
+        t.load(dir.path(), B);
+        assert_eq!(t.generation(), g, "already loaded");
+        t.retain(|sid| sid == A);
+        assert!(t.generation() > g);
+        assert!(!t.own_line(B, "3RRW-0B9C-KQ1T"));
+    }
+
     /// A tags file that can't be read hides every tag-shaped string of that
     /// session's chat, outside its ids, and nothing in any other session's.
     #[test]
@@ -565,6 +637,12 @@ mod tests {
             t.redact(A, "x ZZZZ-ZZZZ-ZZZZ y").as_deref(),
             Some("x ****-****-**** y")
         );
+        // A preview's plain text, JSON or not: every tag-shaped string.
+        assert_eq!(
+            t.redact_text(A, r#"{"id": "ZZZZ-ZZZZ-ZZZZ"}"#).as_deref(),
+            Some(r#"{"id": "****-****-****"}"#)
+        );
+        assert_eq!(t.redact_text(B, "x ZZZZ-ZZZZ-ZZZZ y"), None);
         // A symlink isn't followed.
         std::os::unix::fs::symlink(
             workers.join(format!("{A}.tags")),
