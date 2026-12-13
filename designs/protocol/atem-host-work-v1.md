@@ -1,8 +1,9 @@
 # Host work v1: launch, directed work, messages and attachments
 
 The base host-work protocol was released in Atem v0.8.2. The ordinary-host
-opt-in enables `host.senders` and its delegated lifecycle (§11) in release
-builds. It defaults to off. `host.alerts` remains a debug-only feature.
+opt-ins enable the delegated lifecycle (§11) in release builds, alone
+(`[delegated]`, the owner's decision of 2026-12-13) or with `host.senders`
+(`[host_senders]`). They default to off. `host.alerts` remains a debug-only feature.
 The host's side of the host encryption key in the verification ceremony is
 built in every build, since the reveal requires it (§11.5). A Station's side
 of the mailbox is Astation's, running on station-dev (Astation #309, #311
@@ -1480,7 +1481,7 @@ dropped.
   a new channel, so a Station can't deliver a stored envelope for its sender,
   and dispatch needs the sender's live channel. There is no origin proof for
   a channel sender. Where §11's delegated work runs (an opted-in host,
-  `[host_senders] enabled = true`), a delegated sender's
+  `[delegated] enabled = true` or `[host_senders] enabled = true`), a delegated sender's
   task is dispatched by the host without its sender's channel (§11.6), and
   host-to-host senders (`host.senders`) send signed, sealed objects through
   the receiving host's mailbox on the Station (§11.5); everyone else's work
@@ -1508,12 +1509,19 @@ three features, defined in `atem_client::session::host_work`
 | `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` and `host_enc_key_new` (session-v1 R9.8, R9.14; §11.5, "The routine rotation of a host's key"); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (agreed with Astation 2026-11-16) |
 
 In an ordinary build, `[host_senders].enabled = true` activates
-`host.senders` and `host.delegated` at startup. A runtime decides at each
-start which of three modes it runs, and `runtime.log` names it and why
-(`delegated host work: on`, `controls only` or `off`):
+`host.senders` and `host.delegated` at startup, and `[delegated].enabled =
+true` activates `host.delegated` alone (the owner's decision of
+2026-12-13): no `host.senders`, no `host_features` announcement and no
+mailbox (§11.5), `host_senders_status` `disabled`. `[host_senders]`
+implies `[delegated]`: an explicit `[delegated].enabled = false` beside it
+doesn't load. A runtime decides at each start which of three modes it
+runs, and `runtime.log` names it and why (`delegated host work: on`,
+`controls only` or `off`):
 
-- **On**: opted in (or the debug hook below): everything this section
-  describes.
+- **On**: opted in by either setting (`runtime.log` names it,
+  `[host_senders]` where both are set), or the debug hook below:
+  everything this section describes, host senders' parts only with
+  `host.senders`.
 - **Controls only** (**Atem's reading of the owner's decision of
   2026-12-06, for Astation's agreement on #120**): not opted in, while the
   host-work store keeps something of an earlier opt-in, read at the start:
@@ -6950,8 +6958,9 @@ signed data stops it. The delegated senders are a service its Station's
 control feed covers, a native member, and a host sender (`host:<host_id>`,
 on hosts that list `host.senders`). Browser grants, services no feed
 covers and `local` keep this document's v1 lifecycle (design I.1.3).
-A host runs it only when opted in (`[host_senders] enabled = true`, §11's
-**On**; in a debug build also with the hook); one in §11's controls-only
+A host runs it only when opted in (`[delegated] enabled = true` or
+`[host_senders] enabled = true`, §11's **On**; in a debug build also with
+the hook); one in §11's controls-only
 mode only lets the tasks admitted earlier finish or expire under the rule
 for `host.delegated` turned off. The host built it in step
 4 of the design's order of work (2026-11-14), with the session-v1 revision

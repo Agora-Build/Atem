@@ -467,7 +467,10 @@ See the [collaboration design](designs/agent-collaboration.md) and
 released in v0.8.5. Cross-instance delivery (agents on two Atem hosts of one
 account, as host senders) is a release opt-in, default off: `[host_senders]
 enabled = true` in `runtime.toml` on both hosts
-([agent hosting](designs/agent-hosting.md) section 2).
+([agent hosting](designs/agent-hosting.md) section 2). Tasks from your phone
+that keep running after the phone leaves (delegated tasks) are a release
+opt-in of their own, default off: `[delegated] enabled = true` in
+`runtime.toml` (host senders turn them on too; same section).
 
 ### Vault (shared cross-agent context)
 

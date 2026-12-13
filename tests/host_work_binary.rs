@@ -2385,6 +2385,13 @@ fn runtime_start_initializes_once_and_check_does_not_start_a_runtime() {
         ),
         "{out}"
     );
+    // Neither opt-in (the owner's decision, 2026-12-13, adds the first line).
+    for line in [
+        "Delegated tasks after runtime restart: off (not opted in; nothing kept from an earlier opt-in)",
+        "Host senders after runtime restart: disabled",
+    ] {
+        assert!(out.contains(line), "missing {line}: {out}");
+    }
 
     let (out, err, ok) = sandbox.atem(&["runtime", "start"]);
     assert!(ok, "{out}{err}");

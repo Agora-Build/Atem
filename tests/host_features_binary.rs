@@ -14,8 +14,11 @@
 //! only), and in every build: the hook off and not opted in (the host
 //! never announces and no `heads` carries its mailbox), the opt-in through
 //! `runtime.toml` turned on and off across restarts (`host_senders_status`
-//! read each time), a host that never opted in (host work v1, no Station
-//! control call) and an opted-out host that keeps a revoke.
+//! read each time), the `[delegated]` opt-in alone (`host.delegated`
+//! without `host.senders` or an announcement, a native member's tasks run
+//! with its channel closed; opted out again, off or controls only), a host
+//! that never opted in (host work v1, no Station control call) and an
+//! opted-out host that keeps a revoke.
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -31,11 +34,14 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 use support::astation::{ASTATION, Event, FakeAstation, RelayEvent, Reply, write_verified_pairing};
-use support::delegated::{Dev, HostIds, HostRig, WAIT, enqueue, hosting_toml, private, task};
+use support::delegated::{
+    Dev, HostIds, HostRig, WAIT, attempts, complete_turn, enqueue, hosting_toml, in_turn, input,
+    private, record, task,
+};
 use support::host_clock::HostClock;
 use support::r9::{Router, client_ms, write_pin};
 use support::r9log::{MAC, TestLog, auth, secret};
-use support::station::{FakeStation, FeaturesSeen, FeaturesTaken, serve_until_verified};
+use support::station::{FakeStation, FeaturesSeen, FeaturesTaken, Pump, serve_until_verified};
 use support::{Sandbox, within};
 use tokio_tungstenite::tungstenite::{self, Message as WsMessage, stream::MaybeTlsStream};
 
@@ -396,6 +402,12 @@ impl Rig {
     /// the Mac; with
     /// `host_senders`, `runtime.toml` says `[host_senders] enabled` so.
     fn with(via: Via, hook: Hook, service: bool, host_senders: Option<bool>) -> Rig {
+        Rig::opted(via, hook, service, &config_with("", host_senders))
+    }
+
+    /// [`Rig::with`], `runtime.toml` ending with `opt_in` (its opt-in
+    /// sections, if any).
+    fn opted(via: Via, hook: Hook, service: bool, opt_in: &str) -> Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         let host_seed = secret(HOST_SEED);
@@ -427,9 +439,9 @@ impl Rig {
         }
         private(
             &sandbox.config().join("runtime.toml"),
-            &config_with(
-                &hosting_toml(&sandbox.home, &env_file, &principals),
-                host_senders,
+            &format!(
+                "{}{opt_in}",
+                hosting_toml(&sandbox.home, &env_file, &principals)
             ),
         );
         let (astation, relay_events) = match via {
@@ -509,13 +521,20 @@ impl Rig {
     /// `[host_senders]` set to `host_senders`, and started again, on its
     /// new link.
     fn restart(&mut self, host_senders: bool) {
+        self.restart_opted(&config_with("", Some(host_senders)));
+    }
+
+    /// [`Rig::restart`], `runtime.toml`'s opt-in sections (`[host_senders]`,
+    /// `[delegated]`) replaced by `opt_in`.
+    fn restart_opted(&mut self, opt_in: &str) {
         let mut child = self.runtime.take().unwrap();
         assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
         assert!(child.wait().unwrap().success());
         let path = self.sandbox.config().join("runtime.toml");
         let text = std::fs::read_to_string(&path).unwrap();
         let base = text.split("\n[host_senders]").next().unwrap();
-        private(&path, &config_with(base, Some(host_senders)));
+        let base = base.split("\n[delegated]").next().unwrap();
+        private(&path, &format!("{base}{opt_in}"));
         self.runtime = Some(self.spawn());
         self.link = self.next_link();
     }
@@ -780,6 +799,168 @@ fn ordinary_host_opt_in_retires_live_status_and_mailbox_on_restart() {
         ));
         router.close("status");
     }
+}
+
+/// `runtime.toml`'s opt-in for delegated tasks alone (the owner's
+/// decision, 2026-12-13).
+const DELEGATED: &str = "\n[delegated]\nenabled = true\n";
+
+/// Whether the host-work store still marks its control state never read
+/// in full (`control_unread`; none before the table is made).
+fn never_read(rig: &Rig) -> Option<bool> {
+    rig.db()
+        .query_row("SELECT EXISTS(SELECT 1 FROM control_unread)", [], |r| {
+            r.get(0)
+        })
+        .ok()
+}
+
+/// The owner's decision, 2026-12-13, every build: `[delegated] enabled =
+/// true` alone turns on delegated host work without host senders. The
+/// start's line names it; the host reads its Station's feed (a
+/// `control_sync`, the feed read in full) and announces nothing after its
+/// verified proof; its welcome lists `host.delegated` but not
+/// `host.senders`, and `host_senders_status` answers `disabled`. Started
+/// again opted out, its store keeping nothing (the feed read in full, no
+/// task), it runs host work v1 (`off`): no `host.delegated`, no Station
+/// control call.
+#[test]
+fn the_delegated_opt_in_alone_runs_delegated_work_without_host_senders() {
+    use atem_client::connect::{Event as ClientEvent, Identity};
+    use atem_client::control::ToStation;
+    use atem_client::session::host_senders_status::{FEATURE, State};
+    let mut rig = Rig::opted(Via::Relay, Hook::Off, false, DELEGATED);
+    rig.require();
+    serve_until_verified(&rig.station, rig.link, false);
+    assert!(
+        rig.runtime_log().contains(
+            "atem runtime: delegated host work: on (opted in: runtime.toml [delegated] enabled = true)"
+        ),
+        "{}",
+        rig.runtime_log()
+    );
+    rig.within("the feed read in full", || {
+        {
+            let mut station = rig.station();
+            station.serve(rig.link);
+            station.heads_now();
+        }
+        never_read(&rig) == Some(false)
+    });
+    assert!(
+        rig.calls()
+            .iter()
+            .any(|call| matches!(call, ToStation::ControlSync(_))),
+        "{:?}",
+        rig.calls()
+    );
+    let features = |rig: &Rig, delegated: bool| {
+        rig.round_trip();
+        assert!(!rig.station().announced(rig.link));
+        assert!(
+            rig.station().host_features().is_empty(),
+            "{:?}",
+            rig.station().host_features()
+        );
+        let mut router = Router::on(&rig.astation, rig.link);
+        pace();
+        let mut manager = router
+            .connect("status", &rig.log, HOST, &Identity::native(MAC, auth(MAC)))
+            .unwrap();
+        let features = manager.welcome().features.clone();
+        for (feature, listed) in [
+            ("host.work", true),
+            (FEATURE, true),
+            ("host.delegated", delegated),
+            ("host.senders", false),
+        ] {
+            assert_eq!(
+                features.iter().any(|f| f == feature),
+                listed,
+                "{feature}: {features:?}"
+            );
+        }
+        let (id, frame) = manager.host_senders_status(client_ms()).unwrap();
+        let events = router.round("status", &mut manager, &frame).unwrap();
+        assert!(matches!(
+            &events[..],
+            [ClientEvent::HostSendersStatus(result)]
+                if result.re == id && result.state == State::Disabled
+        ));
+        router.close("status");
+    };
+    features(&rig, true);
+
+    // The fake Station keeps its calls per link (`sent_on`): from here on
+    // `calls` reads only the restarted runtime's new link.
+    let before = rig.link;
+    rig.restart_opted("");
+    assert_ne!(rig.link, before, "a new link");
+    serve_until_verified(&rig.station, rig.link, false);
+    assert!(
+        rig.runtime_log().contains(
+            "atem runtime: delegated host work: off (not opted in; nothing kept from an earlier opt-in)"
+        ),
+        "{}",
+        rig.runtime_log()
+    );
+    rig.station().heads_now();
+    features(&rig, false);
+    assert!(rig.calls().is_empty(), "{:?}", rig.calls());
+}
+
+/// The owner's decision, 2026-12-13, every build, without the debug hook:
+/// on a host with `[delegated] enabled = true` alone, a native member's
+/// tasks are delegated and run while its channel is closed (VII.A test 1,
+/// which delegated_binary runs behind the hook): the Mac enqueues two and
+/// goes while the first runs; the second starts and ends with no channel
+/// of the Mac open, the Station online opening the gate. Each ran once, on
+/// one attempt. Started again opted out, the two tasks awaiting their
+/// results keep the control feeds only (controls only).
+#[test]
+fn a_native_members_task_runs_with_its_channel_closed_on_a_delegated_only_host() {
+    let mut rig = Rig::opted(Via::Relay, Hook::Off, false, DELEGATED);
+    rig.require();
+    serve_until_verified(&rig.station, rig.link, false);
+    rig.station().silence_heads(false);
+    let pump = Pump::start(rig.station.clone());
+    let mut router = Router::on(&rig.astation, rig.link);
+    pace();
+    let mut mac = Dev::new(&mut router, IDS, &rig.log, MAC, false);
+    let launch = mac.session(&mut router, &rig);
+    let first = task(IDS, &launch, "DELEGATED_ONLY_FIRST", 3_600_000);
+    let second = task(IDS, &launch, "DELEGATED_ONLY_SECOND", 3_600_000);
+    for t in [&first, &second] {
+        assert_eq!(enqueue(&mut mac, &mut router, t)["state"], "queued");
+        assert!(
+            record(&rig, &t["task_id"])["delegated"].is_object(),
+            "a delegated task"
+        );
+    }
+    in_turn(&rig, &first["task_id"], "DELEGATED_ONLY_FIRST");
+    // The Mac goes while the first task runs.
+    mac.close(&mut router);
+    complete_turn(&rig, &first["task_id"]);
+    in_turn(&rig, &second["task_id"], "DELEGATED_ONLY_SECOND");
+    complete_turn(&rig, &second["task_id"]);
+    let text = input(&rig);
+    for t in [&first, &second] {
+        let prompt = t["prompt"].as_str().unwrap();
+        assert_eq!(text.matches(prompt).count(), 1, "{prompt}");
+        let ends: Vec<_> = attempts(&rig, &t["task_id"])
+            .into_iter()
+            .map(|(_, end)| end)
+            .collect();
+        assert_eq!(ends, [Some("started".to_string())]);
+    }
+    drop(pump);
+
+    rig.restart_opted("");
+    within("the start's line", || {
+        rig.runtime_log().contains(
+            "atem runtime: delegated host work: controls only (not opted in; kept from an earlier opt-in: control-feed enforcement for 0 revoked/held services, 2 delegated tasks finishing)",
+        )
+    });
 }
 
 /// The host answers one channel `init` a second on a link (§R9.7

@@ -190,6 +190,35 @@ of its own replaces that default. Without a pairing and without a list, the
 file is invalid. The local list adds consent; it never widens the caller's
 account permissions (section 4).
 
+**Delegated tasks (off by default).** A host can run delegated host work
+alone, without host senders (the owner's decision of 2026-12-13): a native
+member's task, or a service's whose Station's control feed covers it,
+keeps running after its sender leaves, and only signed data stops it (the
+device list, the task's deadline, the Station's control records; section
+4, "Delegated senders"). In the private `runtime.toml`:
+
+```toml
+[delegated]
+enabled = true
+```
+
+It needs the top-level `enabled = true`, and is applied as host senders'
+setting is (below): read only at a runtime's start (`atem runtime check`,
+then `atem runtime restart`); a file that doesn't load at the start leaves
+it off for that whole run. Its welcome then lists `host.delegated`, not
+`host.senders`: the host reads its Station's control feed and fetches its
+device list as the revocation gate needs, but makes no host encryption key
+at its start, sends no `host_features` announcement, reads no mailbox, and
+`host_senders_status` answers `disabled`. `[host_senders] enabled = true`
+implies it, so `[delegated] enabled = false` beside it doesn't load (the
+error names both fields). The start's `runtime.log` line names the setting
+(`delegated host work: on (opted in: runtime.toml [delegated] enabled =
+true)`; `[host_senders]` where both are set), and `atem runtime check`
+says `Delegated tasks after runtime restart:` (`on (opted in: …)`,
+`paused` with the top-level `enabled = false`, `controls only (…)` or
+`off (…)`). Opting out keeps what an earlier opt-in left, as "Host
+senders" says below.
+
 **Host senders (off by default).**
 A route's `principals` also take two forms for host senders, other Atem hosts
 of the account ([delegated host work](delegated-host-work.md) II.2.3):
@@ -226,9 +255,10 @@ running host's status read does: the host offers no host work until hosting
 is enabled.
 
 To opt out, set `[host_senders].enabled = false` and restart. The host stops
-sending, syncing and admitting mailbox work, and its welcome lists neither
-`host.senders` nor `host.delegated`: new tasks of native members and services
-are v1. Pending host-sender work cannot start while disabled. What an earlier
+sending, syncing and admitting mailbox work, and its welcome no longer lists
+`host.senders`. Without `[delegated] enabled = true` (above) it lists no
+`host.delegated` either: new tasks of native members and services are v1.
+Pending host-sender work cannot start while disabled. What an earlier
 opt-in left in `runtime/host-work.sqlite` is read at each start. While it
 holds a service revoked or held, a control state not yet settled, or a
 delegated task still open, the host keeps only the control-feed enforcement
@@ -379,8 +409,8 @@ owner's local consent in `runtime.toml`.
   grant doesn't revive it, and its sender can no longer read it (`forbidden`).
   A sender that merely has no authorized channel open waits, and its task holds
   its session's queue until the task's deadline.
-- **Delegated senders** (on a host that opted in, section 2, "Host
-  senders"; host-work-v1 §11's **On** mode). With `host.delegated` on, the task of a native member, or
+- **Delegated senders** (on a host that opted in, section 2, "Delegated
+  tasks" and "Host senders"; host-work-v1 §11's **On** mode). With `host.delegated` on, the task of a native member, or
   of a service whose Station's control feed covers it, is delegated (decided
   when it is admitted; [delegated-host-work.md](delegated-host-work.md)
   I.1.3). For it, the start check replaces the checks above, made when an
@@ -954,10 +984,12 @@ cargo test --test host_mail_binary --test host_senders_binary -- --test-threads=
 
 For the joint dev check of delegated work (the delegated host-work design's
 VII.A, its V.2 step 7). A release build ignores the hook: it compiles it
-out, whatever its environment holds; there the `runtime.toml` opt-in of
-section 2 turns on `host.delegated` and `host.senders` (never
-`host.alerts`), and a host that isn't opted in runs the modes host-work-v1
-§11 names.
+out, whatever its environment holds; there the `runtime.toml` opt-ins of
+section 2 turn on `host.delegated` (`[delegated]`, the owner's decision of
+2026-12-13) or it and `host.senders` (`[host_senders]`), never
+`host.alerts`, and a host that isn't opted in runs the modes host-work-v1
+§11 names. A dev host that checks delegated work without the hook's
+`host.alerts` can set `[delegated] enabled = true` in any build instead.
 
 1. **A debug build.** Build with `cargo build` (no `--release`), and use
    that one binary for every `atem` command on the dev host's profile (put

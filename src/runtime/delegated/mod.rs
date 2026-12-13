@@ -3,7 +3,8 @@
 //! sender's task has, behind `host.delegated` and `host.alerts`, and host
 //! senders' side of it behind `host.senders`. The runtime's start decides
 //! them once (`host_work::startup_features`, `HostMode`): `host.delegated`
-//! and `host.senders` with the `[host_senders]` opt-in, in every build;
+//! with the `[delegated]` opt-in (the owner's decision, 2026-12-13), and
+//! with `host.senders` the `[host_senders]` opt-in, in every build;
 //! `host.alerts` only with the debug-only hook (`test_hooks::host_features`),
 //! which can turn the others on too and which release builds compile out.
 //! Not opted in, a host keeps at most the control feeds' enforcement
@@ -909,8 +910,9 @@ mod tests {
     /// variable set (every feature named), the hook reads no features, and
     /// with them the engine lists none of `host.delegated`, `host.alerts`
     /// and `host.senders` with hosting on, nobody is delegated and the ops
-    /// are answered as before (only the `[host_senders]` opt-in turns the
-    /// first and last on in a release build). Run by every release test job
+    /// are answered as before (only the opt-ins turn them on in a release
+    /// build: the first `[delegated]` or `[host_senders]`, the last
+    /// `[host_senders]`). Run by every release test job
     /// (`.github/workflows/test.yml`).
     #[cfg(not(debug_assertions))]
     #[test]
