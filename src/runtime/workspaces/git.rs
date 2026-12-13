@@ -18,16 +18,23 @@
 use atem_client::session::workspace::{RefName, ref_name_ok};
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// The most of a call's stdout, and of its stderr, kept (the rest is read
 /// and dropped, so the child never blocks on a full pipe).
 pub const MAX_OUTPUT: usize = 64 * 1024;
+
+/// How long a call's output reader waits on its quiet pipe before it looks
+/// again whether git exited ([`Drained`]).
+const DRAIN_POLL_MS: libc::c_int = 100;
 
 #[derive(Debug)]
 pub enum GitError {
@@ -142,7 +149,10 @@ impl Groups {
 /// empty `GIT_ASKPASS` (Git then asks no askpass program, `core.askPass`
 /// and `SSH_ASKPASS` included), with `SSH_ASKPASS` removed and
 /// `SSH_ASKPASS_REQUIRE=never` for SSH itself, then `env`; stdin null;
-/// stdout and stderr bounded ([`MAX_OUTPUT`]).
+/// stdout and stderr bounded ([`MAX_OUTPUT`]) and read to their end or,
+/// once git exited, to what they held then ([`Drained`]): never waiting
+/// for a process left holding them (one that escaped a kill of the group,
+/// or left it).
 fn exec(
     mut cmd: Command,
     env: &[(OsString, OsString)],
@@ -192,21 +202,26 @@ fn exec(
     };
     let (tx, rx) = mpsc::channel();
     let (mut stdout, mut stderr, mut status) = (None, None, None);
+    let exited = Arc::new(AtomicBool::new(false));
     match child.stdout.take() {
-        Some(out) => {
-            let tx = tx.clone();
+        Some(pipe) => {
+            let (tx, out) = (tx.clone(), Drained::new(pipe, &exited));
             std::thread::spawn(move || tx.send(Event::Stdout(read_bounded(out, MAX_OUTPUT))));
         }
         None => stdout = Some(Vec::new()),
     }
     match child.stderr.take() {
-        Some(err) => {
-            let tx = tx.clone();
+        Some(pipe) => {
+            let (tx, err) = (tx.clone(), Drained::new(pipe, &exited));
             std::thread::spawn(move || tx.send(Event::Stderr(read_bounded(err, MAX_OUTPUT))));
         }
         None => stderr = Some(Vec::new()),
     }
-    std::thread::spawn(move || tx.send(Event::Exited(child.wait())));
+    std::thread::spawn(move || {
+        let waited = child.wait();
+        exited.store(true, Ordering::SeqCst);
+        tx.send(Event::Exited(waited))
+    });
     while stdout.is_none() || stderr.is_none() || status.is_none() {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
@@ -218,8 +233,8 @@ fn exec(
             }
             Err(_) => {
                 // The group: git, and whatever it started that still holds
-                // its pipes. The waiter reaps git; the readers end with the
-                // pipes.
+                // its pipes. The waiter reaps git; the readers end once
+                // they read what their pipes held then ([`Drained`]).
                 unsafe { libc::kill(-group, libc::SIGKILL) };
                 done(groups);
                 return Err(GitError::Timeout);
@@ -238,6 +253,70 @@ fn exec(
         });
     }
     String::from_utf8(stdout).map_err(|_| GitError::NotUtf8)
+}
+
+/// A call's output pipe ([`exec`]), read to its end or, once git exited
+/// (`exited`, set by the call's waiter), up to what was in it then: all git
+/// wrote is read, and a process git left holding the pipe is never waited
+/// for, however much it writes. One may: a process that left git's group,
+/// or a child forked as the group was killed (macOS's `kill(-group)` can
+/// miss a process being forked; Linux's can't).
+struct Drained<R> {
+    pipe: R,
+    exited: Arc<AtomicBool>,
+    /// Once git exited: what is left to read of what the pipe held then.
+    left: Option<usize>,
+}
+
+impl<R> Drained<R> {
+    fn new(pipe: R, exited: &Arc<AtomicBool>) -> Self {
+        Self {
+            pipe,
+            exited: exited.clone(),
+            left: None,
+        }
+    }
+}
+
+impl<R: Read + AsRawFd> Read for Drained<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let fd = self.pipe.as_raw_fd();
+        loop {
+            if let Some(left) = self.left {
+                if left == 0 {
+                    return Ok(0);
+                }
+                let room = buf.len().min(left);
+                let n = self.pipe.read(&mut buf[..room])?;
+                self.left = Some(if n == 0 { 0 } else { left - n });
+                return Ok(n);
+            }
+            if self.exited.load(Ordering::SeqCst) {
+                // Every byte git wrote is in the pipe by now (or read):
+                // what it holds is all that is still read.
+                let mut queued: libc::c_int = 0;
+                if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut queued) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                self.left = Some(queued.max(0) as usize);
+                continue;
+            }
+            let mut ready = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            match unsafe { libc::poll(&mut ready, 1, DRAIN_POLL_MS) } {
+                0 => {}
+                n if n < 0 => return Err(std::io::Error::last_os_error()),
+                // Bytes, or the pipe's end.
+                _ => return self.pipe.read(buf),
+            }
+        }
+    }
 }
 
 /// Everything `r` gives until its end, keeping the first `limit` bytes.
