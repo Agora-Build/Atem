@@ -309,6 +309,7 @@ NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 KID_RE = re.compile(r"[0-9a-f]{8}")
 MAX_ENTRIES = 1024
+COUNTER_MAX = 2**62  # directory, manifest and dir_counter counters: above it, malformed
 
 
 def name_ok(name):
@@ -507,12 +508,14 @@ def _kid(field, what):
     return out
 
 
-def _u64(field, what, low=1):
+def _u64(field, what, low=1, high=2**64 - 1):
     if len(field) != 8:
         raise Refused("malformed", f"{what} isn't 8 bytes")
     out = int.from_bytes(field, "big")
     if out < low:
         raise Refused("malformed", f"{what} is {out}")
+    if out > high:
+        raise Refused("malformed", f"{what} is above 2^62")
     return out
 
 
@@ -562,7 +565,7 @@ def parse_manifest(data):
         "signer": _id(f[2], "signer"),
         "scope_hmac": _b32(f[3], "scope_hmac"),
         "kid": _kid(f[4], "kid"),
-        "counter": _u64(f[5], "counter"),
+        "counter": _u64(f[5], "counter", high=COUNTER_MAX),
         "entries": {},
     }
     keys = []
@@ -587,7 +590,7 @@ def parse_directory(data):
     out = {
         "account": _text(f[1], "account"),
         "signer": _id(f[2], "signer"),
-        "counter": _u64(f[3], "counter"),
+        "counter": _u64(f[3], "counter", high=COUNTER_MAX),
         "index_kid": _kid(f[4], "index_kid"),
         "entries": {},
     }
@@ -598,7 +601,7 @@ def parse_directory(data):
             raise Refused("malformed", f"a directory entry has 4 parts, not {len(e)}")
         sh = _b32(e[0], "scope_hmac")
         out["entries"][sh] = (
-            _u64(e[1], "manifest counter"),
+            _u64(e[1], "manifest counter", high=COUNTER_MAX),
             _b32(e[2], "manifest_hash"),
             _kid(e[3], "kid"),
         )
@@ -628,7 +631,7 @@ def parse_grant(data):
         "device_pub": _b32(f[5], "device_pub"),
         "kid": _kid(f[6], "kid"),
         "scope_hmac": scope,
-        "dir_counter": _u64(f[8], "dir_counter"),
+        "dir_counter": _u64(f[8], "dir_counter", high=COUNTER_MAX),
         "sealed_hash": _b32(f[9], "sealed_hash"),
     }
 
@@ -710,29 +713,56 @@ def floor_directory(floor, counter, digest):
 
 
 def read_model(members, context, case):
-    """One `atem cred get`'s checks on its directory, the scope's manifest
-    and the row, after the grants (every grant here is valid and current)."""
+    """One `atem cred get` of one name in one scope, in "Reading"'s order:
+    the grants (a bad one ignored), the floor, the directory, step 3 (the
+    index grant), step 4 (a grant at the kid the directory pins), the
+    manifest against its pin (one more `GET device` for a manifest above
+    the pin), the row."""
     floor = (case["floor"]["counter"], case["floor"]["hash"])
-    for dc in case["grant_dir_counters"]:
-        floor = floor_grant(floor, dc)
+
+    def outcome(result):
+        result["floor_after"] = {"counter": floor[0], "hash": floor[1].hex() if floor[1] else None}
+        return result
+
+    grants = []
+    for g in case["grants"]:
+        try:
+            grants.append(verify_statement(members, "grant", g["statement"], g["signature"], context))
+        except Refused:
+            continue
+    for g in grants:
+        floor = floor_grant(floor, g["dir_counter"])
+    directories = [case["directory"]] + ([case["refetch"]] if "refetch" in case else [])
     try:
-        d_bytes = case["directory"]["statement"]
-        d = verify_statement(members, "directory", d_bytes, case["directory"]["signature"], context)
-        floor, why = floor_directory(floor, d["counter"], sha256(d_bytes))
-        if why:
-            raise Refused("mismatch", why)
-        pin = d["entries"].get(case["scope_hmac"])
-        assert pin is not None, "the read's scope is in its directory"
-        m_bytes = case["manifest"]["statement"]
-        m = verify_statement(members, "manifest", m_bytes, case["manifest"]["signature"], context)
-        if m["scope_hmac"] != case["scope_hmac"]:
-            raise Refused("mismatch", "the manifest's scope_hmac isn't the scope asked for (not in the directory)")
-        if m["counter"] != pin[0]:
-            raise Refused("mismatch", "the manifest counter isn't the directory's pin")
-        if sha256(m_bytes) != pin[1]:
-            raise Refused("mismatch", "the manifest's hash isn't the directory's pin")
-        if m["kid"] != pin[2]:
-            raise Refused("mismatch", "the manifest's kid isn't the directory's pin")
+        for attempt, part in enumerate(directories):
+            d_bytes = part["statement"]
+            d = verify_statement(members, "directory", d_bytes, part["signature"], context)
+            floor, why = floor_directory(floor, d["counter"], sha256(d_bytes))
+            if why:
+                raise Refused("mismatch", why)
+            if not any(g["type"] == "index" and g["kid"] == d["index_kid"] for g in grants):
+                return outcome({"exit": 3, "class": "no_grant",
+                                "reason": "no index grant for the directory's index_kid"})
+            pin = d["entries"].get(case["scope_hmac"])
+            assert pin is not None, "the read's scope is in its directory"
+            if not any(g["type"] == "scope" and g["scope_hmac"] == case["scope_hmac"] and g["kid"] == pin[2]
+                       for g in grants):
+                return outcome({"exit": 3, "class": "no_grant",
+                                "reason": "no grant for the scope at the kid the directory pins"})
+            m_bytes = case["manifest"]["statement"]
+            m = verify_statement(members, "manifest", m_bytes, case["manifest"]["signature"], context)
+            if m["scope_hmac"] != case["scope_hmac"]:
+                raise Refused("mismatch", "the manifest's scope_hmac isn't the scope asked for (not in the directory)")
+            if m["counter"] > pin[0] and attempt == 0:
+                assert "refetch" in case, "a manifest above the pin is read with its re-fetch"
+                continue
+            if m["counter"] != pin[0]:
+                raise Refused("mismatch", "the manifest counter isn't the directory's pin")
+            if sha256(m_bytes) != pin[1]:
+                raise Refused("mismatch", "the manifest's hash isn't the directory's pin")
+            if m["kid"] != pin[2]:
+                raise Refused("mismatch", "the manifest's kid isn't the directory's pin")
+            break
         entry = m["entries"].get(case["name_hmac"])
         assert entry is not None, "the read's name is listed"
         r_bytes = case["row"]["statement"]
@@ -748,8 +778,8 @@ def read_model(members, context, case):
         if ct_hash(case["name_c1"]) != r["name_ct_hash"]:
             raise Refused("mismatch", "name_ct_hash isn't the SHA-256 of the display name's c1. text")
     except Refused as r:
-        return {"exit": EXIT_OF[r.cls], "class": r.cls, "reason": r.reason}
-    return {"exit": 0, "floor_after": {"counter": floor[0], "hash": floor[1].hex()}}
+        return outcome({"exit": EXIT_OF[r.cls], "class": r.cls, "reason": r.reason})
+    return outcome({"exit": 0})
 
 
 # ------------------------------------------- resolution (the rules)
@@ -762,28 +792,34 @@ def key_ok(value):
     return 1 <= len(value.encode("utf-8")) <= 4096 and all(0x21 <= ord(c) <= 0x7E for c in value)
 
 
+LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+
+
+def dns_name_ok(host):
+    """A DNS name only: labels of 1-63 letters, digits and hyphens, neither
+    starting nor ending with a hyphen, joined by single dots, at most 253
+    bytes, the last label holding a letter. So no IP literal (IPv4 or
+    bracketed IPv6), no empty label, no trailing dot."""
+    if not (1 <= len(host) <= 253):
+        return False
+    labels = host.split(".")
+    if not all(LABEL_RE.fullmatch(label) for label in labels):
+        return False
+    return any(c.isalpha() for c in labels[-1])
+
+
 def base_url_ok(value):
-    """https:, a host (no user info), an optional port, an optional path;
-    visible ASCII only, no `?` or `#`, at most 2,048 bytes."""
+    """`https://`, a DNS name, an optional `:port` (1-65535), an optional
+    path; visible ASCII only, no `?` or `#`, at most 2,048 bytes."""
     if not (1 <= len(value) <= 2048) or not all(0x21 <= ord(c) <= 0x7E for c in value):
         return False
     if not value.startswith("https://") or "?" in value or "#" in value:
         return False
     authority = value[len("https://") :].split("/", 1)[0]
-    if not authority or "@" in authority:
+    host, sep, port = authority.partition(":")
+    if not dns_name_ok(host):
         return False
-    if authority.startswith("["):
-        host, _, rest = authority.partition("]")
-        host += "]"
-        if rest and not rest.startswith(":"):
-            return False
-        port = rest[1:] if rest else None
-    else:
-        host, sep, port = authority.partition(":")
-        port = port if sep else None
-    if host in ("", "[]"):
-        return False
-    if port is not None and not (re.fullmatch(r"[0-9]{1,5}", port) and 1 <= int(port) <= 65535):
+    if sep and not (re.fullmatch(r"[0-9]{1,5}", port) and 1 <= int(port) <= 65535):
         return False
     return True
 
@@ -894,6 +930,8 @@ INDEX_KEY = b"\x12" * 32
 INDEX_KID = "1d2e3f40"
 PROJECT_KEY = "github.com/agora-build/dialf"
 SCOPE_KEYS = {"global": (b"\x13" * 32, "2a3b4c5d"), "project": (b"\x14" * 32, "3c4d5e6f")}
+# The project's next scope key (a rotation's), granted in the reads' kid case.
+NEXT_PROJECT_KEY = (b"\x15" * 32, "4d5e6f70")
 MANIFEST_COUNTERS = {"global": 3, "project": 5}
 DIR_COUNTER = 7
 
@@ -1030,6 +1068,7 @@ def build():
         ("index", INDEX_KID, b"", INDEX_KEY, b"\xe1" * 32),
         ("scope", SCOPE_KEYS["global"][1], scopes["global"], SCOPE_KEYS["global"][0], b"\xe2" * 32),
         ("scope", SCOPE_KEYS["project"][1], scopes["project"], SCOPE_KEYS["project"][0], b"\xe3" * 32),
+        ("scope", NEXT_PROJECT_KEY[1], scopes["project"], NEXT_PROJECT_KEY[0], b"\xe4" * 32),
     ]
     for kind, kid, scope, key, ikm_e in grants_in:
         info = grant_info(ACCOUNT, kind, DEVICE_ID, device_pub, kid, scope)
@@ -1069,7 +1108,7 @@ def build():
 
     refusals = build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir_entries, grant_bytes,
                               device_pub)
-    reads = build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, directory)
+    reads = build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, directory, grants)
     floor = build_floor(scopes, pins, directory)
 
     remotes = [
@@ -1110,6 +1149,8 @@ def build():
             "index_kid": INDEX_KID,
             "project_key": PROJECT_KEY,
             "scope_keys": {s: {"key": k.hex(), "kid": kid} for s, (k, kid) in SCOPE_KEYS.items()},
+            "next_project_scope_key": {"key": NEXT_PROJECT_KEY[0].hex(), "kid": NEXT_PROJECT_KEY[1]},
+            "counter_max": str(COUNTER_MAX),
             "device_list": [
                 {
                     "device_id": d,
@@ -1281,6 +1322,17 @@ def build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir
     case("credential grant of type K", "grant", s, sign(s), "malformed")
     s = grant(dir_counter=0)
     case("grant with dir_counter 0", "grant", s, sign(s), "malformed")
+    over = COUNTER_MAX + 1
+    s = directory(good, counter=over)
+    case("directory counter above 2^62", "directory", s, sign(s), "malformed")
+    s = manifest(entries_of(entries), counter=over)
+    case("manifest counter above 2^62", "manifest", s, sign(s), "malformed")
+    s = directory([directory_entry(p_pin[0], over, p_pin[2], p_pin[3])])
+    case("directory pin of a manifest counter above 2^62", "directory", s, sign(s), "malformed")
+    s = grant(dir_counter=over)
+    case("grant with dir_counter above 2^62", "grant", s, sign(s), "malformed")
+    s = directory(good, counter=COUNTER_MAX)
+    assert expected_effect(members, "directory", s, sign(s), context) == {"accepted": True}, "2^62 itself is a counter"
 
     # signatures
     s = bytes.fromhex(row["statement"])
@@ -1304,6 +1356,20 @@ def build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir
     s = grant(signer="mgr-old")
     case("grant signed by mgr-old", "grant", s, sign_as("mgr-old", s), "signer_not_manager")
 
+    # several faults at once: the first check in the order decides
+    # (parse, signer class, signature, then account or device)
+    s = enc(row_fields(signer=ABSENT[0])[:-1])
+    case("a row of eight fields by an absent signer (parse first: exit 6)", "row", s, p256_sign(ABSENT[1], s),
+         "malformed")
+    s = enc(row_fields(signer=ABSENT[0]))
+    case("an absent signer with a bad signature (signer class first: exit 1)", "row", s, p256_sign(b"\x56" * 32, s),
+         "signer_unknown")
+    s = enc(row_fields(signer=ABSENT[0], account="acct-2"))
+    case("an absent signer for another account (signer class first: exit 1)", "row", s, p256_sign(ABSENT[1], s),
+         "signer_unknown")
+    s = enc(row_fields(account="acct-2"))
+    case("another account with a bad signature (signature first)", "row", s, flip_s(sign(s)), "bad_signature")
+
     # context
     s = enc(row_fields(account="acct-2"))
     case("row for another account", "row", s, sign(s), "mismatch")
@@ -1321,37 +1387,43 @@ def build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir
     return out
 
 
-def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, directory):
-    """Whole reads of the project's ANTHROPIC_API_KEY: the directory, the
-    project's manifest and the row, each case breaking one rule. The
-    outcome is derived by `read_model`."""
+def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, directory, grants):
+    """Whole reads of the project's ANTHROPIC_API_KEY: this read's grants
+    (indexes into `grants`), the floor, the directory (and, once, the
+    directory fetched again), the project's manifest and the row; each case
+    breaks one rule or shows one path. The outcome is derived by
+    `read_model`."""
     row = rows[2]
     p_scope = scopes["project"]
     p_kid = SCOPE_KEYS["project"][1]
     entries = by_scope["project"]
+    valid_grants = [0, 1, 2]
+    with_next_kid = [0, 1, 2, 3]
 
-    def signed(statement, signer_secret=SIGNER_SECRET):
-        return {"statement": statement.hex(), "signature": p256_sign(signer_secret, statement).hex()}
+    def signed(statement):
+        return {"statement": statement.hex(), "signature": p256_sign(SIGNER_SECRET, statement).hex()}
 
     base = {
         "scope_hmac": p_scope.hex(),
         "name_hmac": row["name_hmac"],
         "floor": {"counter": 0, "hash": None},
-        "grant_dir_counters": [DIR_COUNTER] * 3,
+        "grant_refs": valid_grants,
         "directory": signed(directory),
         "manifest": signed(manifest_bytes["project"]),
         "row": {"statement": row["statement"], "signature": row["signature"]},
         "value_c1": row["value_c1"],
         "name_c1": row["name_c1"],
     }
-    other_dir = directory_statement(ACCOUNT, SIGNER, DIR_COUNTER, INDEX_KID,
-                                    pins(project_counter=4))
-    m_counter = manifest_statement(ACCOUNT, SIGNER, p_scope, p_kid, 6, entries)
+    h7 = sha256(directory).hex()
+    other_dir = directory_statement(ACCOUNT, SIGNER, DIR_COUNTER, INDEX_KID, pins(project_counter=4))
+    m4 = manifest_statement(ACCOUNT, SIGNER, p_scope, p_kid, 4, entries)
+    m6 = manifest_statement(ACCOUNT, SIGNER, p_scope, p_kid, 6, entries)
+    d8 = directory_statement(ACCOUNT, SIGNER, DIR_COUNTER + 1, INDEX_KID,
+                             pins(project_counter=6, project_bytes=m6))
     m_fewer = manifest_statement(ACCOUNT, SIGNER, p_scope, p_kid, 5, entries[:1])
-    d_kid = directory_statement(ACCOUNT, SIGNER, DIR_COUNTER, INDEX_KID, pins(project_kid="4d5e6f70"))
+    d_kid = directory_statement(ACCOUNT, SIGNER, DIR_COUNTER, INDEX_KID, pins(project_kid=NEXT_PROJECT_KEY[1]))
     other_scope = scope_hmac(INDEX_KEY, "github.com/agora-build/other")
     m_other = manifest_statement(ACCOUNT, SIGNER, other_scope, p_kid, 5, entries)
-    old = None
     key, kid = SCOPE_KEYS["project"]
     nh = bytes.fromhex(row["name_hmac"])
     old_v = c1(kid, key, b"\xc0" * 24, b"sk-ant-test-dialf-old", value_aad(ACCOUNT, p_scope, kid, nh, 2))
@@ -1360,23 +1432,27 @@ def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, 
     wrong_scope_row = row_statement(ACCOUNT, SIGNER, scopes["global"], kid, nh, row["version"],
                                     bytes.fromhex(row["ct_hash"]), bytes.fromhex(row["name_ct_hash"]))
     cases = [
-        ("a fresh host's first read: every dir_counter equals the directory's counter", {}),
+        ("a fresh host's first read: every dir_counter equals the directory's counter", {}, 0),
         ("a directory at the floor with the hash recorded: identical bytes",
-         {"floor": {"counter": DIR_COUNTER, "hash": sha256(directory).hex()}, "grant_dir_counters": []}),
-        ("a directory below the floor", {"floor": {"counter": DIR_COUNTER + 1, "hash": None}}),
-        ("another directory at the floor",
-         {"floor": {"counter": DIR_COUNTER, "hash": sha256(other_dir).hex()}, "grant_dir_counters": []}),
-        ("a manifest counter other than the directory's pin", {"manifest": signed(m_counter)}),
+         {"floor": {"counter": DIR_COUNTER, "hash": h7}}, 0),
+        ("a manifest above the pin: the directory fetched again pins it",
+         {"manifest": signed(m6), "refetch": signed(d8)}, 0),
+        ("a directory pinning a kid this read holds no grant for", {"directory": signed(d_kid)}, 3),
+        ("a directory below the floor", {"floor": {"counter": DIR_COUNTER + 1, "hash": None}}, 6),
+        ("another directory at the floor", {"floor": {"counter": DIR_COUNTER, "hash": sha256(other_dir).hex()}}, 6),
+        ("a manifest counter below the pin", {"manifest": signed(m4)}, 6),
+        ("a manifest above the pin, and the directory fetched again still pins the lower one",
+         {"manifest": signed(m6), "refetch": signed(directory)}, 6),
         ("a manifest hash other than the directory's pin (two manifests at one counter)",
-         {"manifest": signed(m_fewer)}),
-        ("a manifest kid other than the directory's pin", {"directory": signed(d_kid)}),
-        ("a manifest whose scope isn't in the directory", {"manifest": signed(m_other)}),
-        ("a row older than its manifest entry",
-         {"row": signed(old), "value_c1": old_v, "name_c1": old_n}),
-        ("a row whose scope_hmac isn't its manifest's", {"row": signed(wrong_scope_row)}),
+         {"manifest": signed(m_fewer)}, 6),
+        ("a manifest kid other than the directory's pin (the read granted at the pinned kid)",
+         {"directory": signed(d_kid), "grant_refs": with_next_kid}, 6),
+        ("a manifest whose scope isn't in the directory", {"manifest": signed(m_other)}, 6),
+        ("a row older than its manifest entry", {"row": signed(old), "value_c1": old_v, "name_c1": old_n}, 6),
+        ("a row whose scope_hmac isn't its manifest's", {"row": signed(wrong_scope_row)}, 6),
     ]
     out = []
-    for name, over in cases:
+    for name, over, want in cases:
         c = dict(base, **over)
         model = dict(c)
         model["scope_hmac"] = bytes.fromhex(c["scope_hmac"])
@@ -1385,11 +1461,16 @@ def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, 
             "counter": c["floor"]["counter"],
             "hash": bytes.fromhex(c["floor"]["hash"]) if c["floor"]["hash"] else None,
         }
-        for part in ("directory", "manifest", "row"):
-            model[part] = {k: bytes.fromhex(v) for k, v in c[part].items()}
-        out.append(dict({"case": name}, **c, expect=read_model(members, context, model)))
-    assert out[0]["expect"]["exit"] == 0 and out[1]["expect"]["exit"] == 0
-    assert all(o["expect"]["exit"] == 6 for o in out[2:])
+        model["grants"] = [
+            {"statement": bytes.fromhex(grants[i]["statement"]), "signature": bytes.fromhex(grants[i]["signature"])}
+            for i in c["grant_refs"]
+        ]
+        for part in ("directory", "refetch", "manifest", "row"):
+            if part in c:
+                model[part] = {k: bytes.fromhex(v) for k, v in c[part].items()}
+        expect = read_model(members, context, model)
+        assert expect["exit"] == want, (name, expect)
+        out.append(dict({"case": name}, **c, expect=expect))
     return out
 
 
@@ -1481,6 +1562,20 @@ def build_resolve_cases():
                  S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://gateway.example.com/#f"}), S(entries=KEY_G)),
         scenario("a base URL that isn't absolute", P,
                  S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "gateway.example.com"}), S(entries=KEY_G)),
+        scenario("a base URL with an unclosed IPv6 bracket", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://[::1/x"}), S(entries=KEY_G)),
+        scenario("a base URL with a bracketed IPv6 literal", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://[::1]/x"}), S(entries=KEY_G)),
+        scenario("a base URL with an IPv4 literal", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://10.0.0.1/v1"}), S(entries=KEY_G)),
+        scenario("a base URL whose host is a hyphen", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://-/"}), S(entries=KEY_G)),
+        scenario("a base URL with an empty label", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://a..b"}), S(entries=KEY_G)),
+        scenario("a base URL with a trailing dot", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://gateway.example.com./v1"}), S(entries=KEY_G)),
+        scenario("a base URL with port 0", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://gateway.example.com:0/"}), S(entries=KEY_G)),
         scenario("a base URL with a port and a path", P,
                  S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://gateway.example.com:8443/v1"}),
                  S(entries=KEY_G)),

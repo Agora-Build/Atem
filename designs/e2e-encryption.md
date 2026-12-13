@@ -128,7 +128,7 @@ only while the signed mode is `on`; see "Injection into agents by mode" and
 | Rollback and forgery of memory and skills | **Planned (owner decision 2026-11-08), not implemented:** signed writes (build step 3) and an anti-rollback check on pulled rows, together. |
 | Performance | Owner decision 2026-11-08: a requirement with budgets, set from measurements; a change that breaks one doesn't ship. Built: the fixes F1, F2, F3, F6, F7 and F8 (F8 released together with the Station's skill file transport, Astation PR #76); F4 and F5 are not approved. See "Performance". |
 | Credentials encryption | Always on. |
-| Offline credential reads | Grants per device. A device decrypts on its own while Astation is offline. |
+| Offline credential reads | Grants per device. A device decrypts on its own while Astation is offline; a read still needs the Station, which serves the statements and rows. |
 | Credential grant granularity | Per project scope. `global` is a scope. |
 | Who writes credentials | A manager's Astation app, with the owner's biometric confirmation for every create, update, delete, grant and revoke. Which manager signs (owner decision 2026-12-13, question 2 in "Credentials: open questions (#236)"): any current manager by the device list, whose P-256 `auth_key` holds `manage` at the host's committed head (#234's custodian rule). A single custodian per account is only an operating rule the Station enforces (Astation's proposal for v1). |
 | Who writes memory | Any verified device. Every write is signed by that device's signing key, certified by Astation. |
@@ -1788,7 +1788,7 @@ under the label `atem-cred-name-v1` ("Credentials formats (build step 5)";
 it replaces two texts here that disagreed, #236). Two names that differ only
 in case can't exist.
 
-### Writing (Astation only) (not implemented)
+### Writing (any current P-256 manager's app) (not implemented)
 
 ```mermaid
 sequenceDiagram
@@ -1843,13 +1843,17 @@ agreement; #236 review I2, I5, M1, M3):
   verified, under the hosts' rules ("Reading", "Floors"). It never builds
   on, or re-signs, a Station state below that floor: a Station that offers
   less is refused, as a host refuses it.
-- **A takeover.** A manager that writes for the first time, or takes over
-  from a lost one, has no floor of the old manager's: until the
-  manager-to-manager handoff of question 3 exists, nothing carries it, nor
-  the lost custodian's index and scope keys. It reads the newest directory
-  and manifests it can verify on the Station, for their counters, and signs
-  its first directory, and each scope's next manifest, at least 2^32 above
-  the counters it read. The Station may have withheld newer statements that
+- **A takeover.** A manager that writes while the Station already holds
+  directories it didn't sign (it takes over from a lost one, or writes for
+  the first time on an account another manager wrote) has no floor of the
+  old manager's: until the manager-to-manager handoff of question 3
+  exists, nothing carries it, nor the lost custodian's index and scope
+  keys. It reads the newest directory and manifests it can verify on the
+  Station, for their counters, and signs its first directory, and each
+  scope's next manifest, at least 2^32 above the counters it read (the
+  2^62 cap keeps that within a `u64`). A manager that writes the account's
+  first directory, with none on the Station, starts at 1 and needs no
+  margin. The Station may have withheld newer statements that
   hosts already accepted; the margin puts the new ones above them, so no
   host refuses them and no two different statements share a counter.
   Without the old keys it makes a new index key and new scope keys (new
@@ -1868,8 +1872,9 @@ proposes (for Astation's agreement):
 - The Station carries, with the host's `atem-device-verified-v1`, the
   ceremony's `host_channel_pub`, `nonce_a` and `nonce_s`.
 - The custodian finds the host's newest `add_host` in its committed device
-  list and requires the certificate's `device_id` to be that entry's
-  `host_id` and `host_channel_pub` to be its `host_key`.
+  list, requires it to be current (no later `remove_host` of that host),
+  and requires the certificate's `device_id` to be that entry's `host_id`
+  and `host_channel_pub` to be its `host_key`.
 - It recomputes the commitment `C = SHA-256(enc("atem-verify-commit-v1",
   device_pub, device_sign_pub, unlock_auth_pub, host_channel_pub,
   nonce_a))` from the certificate's keys and the transcript
@@ -1884,6 +1889,14 @@ Without the binding, `device_id` alone (the host's frozen `atem_id`) would
 let an old certificate seal a grant to an old `device_pub` after the host
 was reset and paired again. The Station carries certificates; it can't make
 one.
+
+Hosts verified before the Station carries `host_channel_pub`, `nonce_a`
+and `nonce_s` (#236 re-review N-M3): the manager that verified the host
+uploads them from its own record of that ceremony (it computed the safety
+code from them). A host whose verifying manager can't (it is gone, or kept
+no record) runs `atem pair verify` again, and the new ceremony's values are
+carried from then on. Until one or the other, no custodian seals a grant to
+that host, which reads exit 3.
 
 ### Reading (`atem cred get`) (not implemented)
 
@@ -2003,14 +2016,21 @@ account, one floor: `(counter, hash or none)`, starting at `(0, none)`.
   accepted. An accepted directory's counter and hash become the floor.
 - The floor only rises, and survives `atem unpair`, index-key rotations
   and scope-key rotations (no floor is kept per scope: the directory pins
-  every manifest). Every grant is signed after directory 1 is committed, so
-  a `dir_counter` is at least 1, and a fresh device's first read is never
-  older than the directory current when it was granted.
+  every manifest). Every grant is signed after the account's first
+  directory is committed, so a `dir_counter` is at least 1, and a fresh
+  device's first read is never older than the directory current when it
+  was granted.
 - A floor jam (the Station's newest directory below a host's floor, after a
-  Station restore or a takeover from too low a counter) shows the host's
-  floor in the refusal's detail; a manager that takes over signs above it
-  with its margin ("Writing"); and the owner can clear this host's floor
-  with `atem cred reset-floor` ("Commands").
+  Station restore or a takeover from too low a counter) is cleared only by
+  a manager signing a directory above the floor: the refusal's detail names
+  the host's floor, and a manager that takes over signs above it with its
+  margin ("Writing"). There is no local reset (#236 re-review N-I1): a
+  Station that serves a stale directory shows exactly that symptom, so a
+  reset would let it roll the host back.
+- Counters are capped (re-review N-I1): a directory counter, a manifest
+  counter (in a manifest or a directory's pin) or a `dir_counter` above
+  2^62 is malformed. So no jam can sit at the top of the range, and a
+  takeover's 2^32 margin always fits in a `u64`.
 - What stays (withholding): the relay can withhold anything newer, but
   can't serve anything older than a host's floor. A global fallback stays
   possible for a project scope created after the newest grant or directory
@@ -2038,24 +2058,17 @@ atem cred list [--all]
 atem status           # verified? safety code, locked? (the only status command)
 atem cred unlock      # ask Astation to unlock now (get also triggers it, from a terminal only)
 atem cred lock        # wipe keys from agent memory now and stop the agent
-atem cred reset-floor # clear this host's credentials floor for the account (owner only)
 atem cred add <name> [--global]
                       # optional: opens the add dialog on the Mac; value typed there
 ```
 
-Atem's readings, for Astation's agreement (#236 review M3, M10):
-- `atem cred get` with the cred agent locked (or not running) asks for an
-  unlock only when it runs from a terminal outside any agent session
-  (stdin and stdout a terminal, and no agent in its verified process
-  ancestry, the check `atem task` uses). Anywhere else, an agent session
-  or a script, it exits 4 at once, asking nothing, so no agent and no pipe
-  raises an unlock prompt.
-- `atem cred reset-floor` clears this host's floor for the account (back to
-  `(0, none)`), the way out of a floor jam ("Floors"). It runs only from a
-  terminal outside agent sessions, shows the current floor, and asks
-  `[y/N]` on `/dev/tty`. It removes nothing else. The next read takes the
-  newest directory the Station serves at or above its grants'
-  `dir_counter`.
+Atem's reading, for Astation's agreement (#236 review M10): `atem cred
+get` with the cred agent locked (or not running) asks for an unlock only
+when it runs from a terminal outside any agent session (stdin and stdout a
+terminal, and no agent in its verified process ancestry, the check `atem
+task` uses). Anywhere else, an agent session or a script, it exits 4 at
+once, asking nothing, so no agent and no pipe raises an unlock prompt.
+There is no command that lowers a floor ("Floors").
 
 `atem cred get` exit codes, and the `credentials` launch mode's refusal for
 the same case ("The `credentials` launch mode"):
@@ -2140,9 +2153,15 @@ details `base_url_only`, `both_kinds`, `key_invalid`, `base_url_invalid`,
   (0x21–0x7e), so it can't break a header; otherwise `no_key`,
   `key_invalid`.
 - `ANTHROPIC_BASE_URL`, when the scope holds it, must be `https://`, then a
-  host (a DNS name or a bracketed IP literal; no user info), an optional
-  `:port` (1–65535), and an optional path, in visible ASCII only, with no
-  `?` or `#`, at most 2,048 bytes; otherwise `no_key`, `base_url_invalid`.
+  DNS name, an optional `:port` (1–65535), and an optional path, in visible
+  ASCII only, with no `?` or `#`, at most 2,048 bytes; otherwise `no_key`,
+  `base_url_invalid`. A DNS name is labels of 1 to 63 letters, digits and
+  hyphens, none starting or ending with a hyphen, joined by single dots, at
+  most 253 bytes, the last label holding a letter. So no user info, no
+  empty label or trailing dot, and no IP literal: neither a bare IPv4
+  address nor a bracketed IPv6 one counts as a name (#236 re-review N-M5;
+  the vectors' cases include `https://[::1/x`, `https://-/`,
+  `https://a..b` and `https://10.0.0.1/v1`).
   `http:` is refused, a loopback host included: the proxy would send the
   real credential in clear to whatever listens on that port, and any OS
   user on the box can listen on a free loopback port (#236 review M11).
@@ -2465,8 +2484,8 @@ Android; owner decision 2026-12-13):**
   which the one agent serving these key files holds (`flock`) for its life,
   and `agent.socket`, the socket path it records for clients.
 - Cred agent memory: the unsealed device keys, `K` and its previous keys,
-  and the index subkeys and scope keys it opened from cached grants on
-  request (never written to `device_keys.sealed`; #236 question 6).
+  and the index subkeys and scope keys it opened, on request, from the
+  grant each op carries (never written to `device_keys.sealed`; #236 question 6).
 - Credential values: never cached on disk. `knowledge.db` holds plain memory
   and keeps refusing credentials. A session in the `credentials` launch mode
   holds its one credential in its worker's memory only.
@@ -2652,12 +2671,16 @@ received, so no two encodings of one ciphertext pass for each other.
 - The directory's `counter`: per account, from 1, up at every change of the
   directory: every write (a manifest it pins changed), a scope added or
   removed, an index-key rotation, a re-sign. It is one sequence across
-  signers, and the Station's commit is a compare-and-swap on it. Directory
-  1 is committed before any grant is signed, so every grant's
-  `dir_counter` is at least 1.
+  signers, and the Station's commit is a compare-and-swap on it. The
+  account's first directory is committed before any grant is signed, so
+  every grant's `dir_counter` is at least 1.
+- Every counter (a directory's, a manifest's, a pin's manifest counter, a
+  grant's `dir_counter`) is at most 2^62; above it the statement is
+  malformed (#236 re-review N-I1).
 - A manager signs one statement per counter and keeps its own durable
-  floor; a manager that takes over signs at least 2^32 above the counters
-  it can verify ("Writing").
+  floor; a manager that takes over while the Station already holds
+  directories signs at least 2^32 above the counters it can verify
+  ("Writing").
 - An index-key rotation (a new `index_kid`) renames every scope and name:
   every value and display name is encrypted again (their associated data
   binds `scope_hmac` and `name_hmac`), every row and manifest is signed
@@ -2724,24 +2747,35 @@ committed to the Station when it signs the grant: the device's first floor
 `atem-grant-v1` byte for byte, and `open_grant` keeps opening only them.
 
 **What a reader refuses.** Every reader (the host, the managers, the
-Station's structural checks) refuses, before using anything from it:
-- an unexpected label; fewer fields than the fixed ones; any field beyond
-  them in a row or a grant;
-- a field that isn't its type: text that isn't UTF-8, an id outside the id
-  rule, a kid that isn't 8 lowercase hex characters, a `u64` that isn't 8
-  bytes, an hmac, digest or `device_pub` that isn't 32 bytes, a `type`
-  other than `index` and `scope`, a `scope_hmac` that doesn't fit the type
-  (`K` is not a credential grant type);
-- an entry that isn't exactly its parts (3 in a manifest, 4 in a
-  directory), entries out of order or repeated, more than 1,024 entries, a
-  `version`, a counter or a `dir_counter` of 0;
-- a signature that isn't 64 bytes, has a high S or doesn't verify with the
-  signer's `auth_key`;
-- on a host: a signer absent from its committed device-list head (exit 1)
-  or there removed, demoted, a service or not P-256 (exit 6), an `account`
-  other than its verified data account, and a grant whose `device_id` and
-  `device_pub` aren't its own pinned ones. A grant refused for any reason
-  is ignored rather than failing the read.
+Station's structural checks) refuses, before using anything from it, the
+items below, **in this order** (#236 re-review N-M2): the parse, then the
+signer's class, then the signature, then the account or device, then the
+checks across statements of "Reading". The first check that fails decides
+the outcome, so when faults combine the order decides exit 1 against exit
+6 (an absent signer with a bad signature is exit 1; a malformed statement
+by an absent signer is exit 6); the vectors' combined refusals follow it.
+
+1. **Parse.**
+   - An unexpected label; fewer fields than the fixed ones; any field
+     beyond them in a row or a grant.
+   - A field that isn't its type: text that isn't UTF-8, an id outside the
+     id rule, a kid that isn't 8 lowercase hex characters, a `u64` that
+     isn't 8 bytes, an hmac, digest or `device_pub` that isn't 32 bytes, a
+     `type` other than `index` and `scope`, a `scope_hmac` that doesn't fit
+     the type (`K` is not a credential grant type).
+   - An entry that isn't exactly its parts (3 in a manifest, 4 in a
+     directory), entries out of order or repeated, more than 1,024
+     entries; a `version`, a counter or a `dir_counter` of 0; a counter or
+     `dir_counter` above 2^62.
+2. **The signer's class** (on a host, at its committed device-list head):
+   absent, exit 1; removed, demoted, a service or not P-256, exit 6.
+3. **The signature:** not 64 bytes, a high S, or not verifying with the
+   signer's `auth_key`.
+4. **The account or device:** an `account` other than the verified data
+   account; a grant whose `device_id` and `device_pub` aren't the host's
+   own pinned ones.
+
+A grant refused at any step is ignored rather than failing the read.
 
 **On the wire** (the Station's API is Astation's): a statement as
 `SignedWire` (`statement`, base64 of its exact bytes; `signature`, base64 of
@@ -2797,11 +2831,12 @@ there):
 | index key, `index_kid` | 32 × `12`, `"1d2e3f40"` |
 | global scope key, kid | 32 × `13`, `"2a3b4c5d"` |
 | project scope key, kid | 32 × `14`, `"3c4d5e6f"` |
+| the project's next scope key, kid (granted only in the reads' kid case) | 32 × `15`, `"4d5e6f70"` |
 | project key | `"github.com/agora-build/dialf"` |
 | rows | global: `ANTHROPIC_API_KEY` v2 `"sk-ant-test-global"`, `OPENAI_API_KEY` v1 `"sk-openai-test-global"`; project: `ANTHROPIC_API_KEY` v3 `"sk-ant-test-dialf"`, `ANTHROPIC_BASE_URL` v1 `"https://gateway.example.com/anthropic"` |
 | nonces | row i (0–3, in that order): value 24 × `a0`+i, display name 24 × `b0`+i |
-| counters | global manifest 3, project manifest 5, directory 7 (and every grant's `dir_counter`) |
-| HPKE `ikm_e` | index grant 32 × `e1`, global grant 32 × `e2`, project grant 32 × `e3` |
+| counters | global manifest 3, project manifest 5, directory 7 (and every grant's `dir_counter`); the cap 2^62 = `"4611686018427387904"` (a string in the JSON: above JSON's safe integers) |
+| HPKE `ikm_e` | index grant 32 × `e1`, global grant 32 × `e2`, project grant 32 × `e3`, the next kid's grant 32 × `e4` |
 
 Outputs:
 
@@ -2864,7 +2899,8 @@ key to its key):
 The file also holds (counts as of this commit; every expectation derived
 by the script's reader and rules, not typed):
 - all four rows, both manifests (with their `manifest_hash`), the directory
-  and all three grants (the global grant too), each with its signature;
+  and four grants (index, global, project, and the project at its next kid
+  `4d5e6f70`), each with its signature;
 - `inputs.device_list`, the committed device list the signer classes are
   judged against: `mgr-1` (the P-256 manager that signs), `mgr-ed` (an
   Ed25519 manager), `viewer-1` (no `manage`), `mgr-old` (removed), `svc-1`
@@ -2877,39 +2913,53 @@ by the script's reader and rules, not typed):
 - the name rule: valid names (`A`, `OPENAI_API_KEY`, `a.b-c_d`, `9lives`,
   64 × `x`) and refused ones (empty, `_lead`, `.env`, `-x`, 65 × `x`, `has
   space`, `café`, `a/b`, a newline);
-- 36 refusals of single statements, each validly signed (or deliberately
-  not) so only the rule refuses it, with its class and effect: 22
+- 44 refusals of single statements, each validly signed (or deliberately
+  not) so only the rule refuses it, with its class and effect: 27
   `malformed` (a wrong label; an extra field in a row and in a grant;
   non-UTF-8 text; an id outside the id rule; a `u64` of 4 bytes; a row of
   eight fields; manifest entries out of order or repeated, of four parts,
   at version 0; a manifest counter of 0; 1,025 entries; a directory scope
   twice, a 31-byte `scope_hmac`, an upper-case kid, a three-part directory
   entry, a directory counter of 0; an index grant naming a scope, a scope
-  grant naming none, a grant of type `K`, a `dir_counter` of 0), 3
-  `bad_signature` (high S, another key, 63 bytes), 6 signer classes (an
+  grant naming none, a grant of type `K`, a `dir_counter` of 0; a directory
+  counter, a manifest counter, a pin's manifest counter and a `dir_counter`
+  above 2^62), 4 `bad_signature` (high S, another key, 63 bytes, and a bad
+  signature on a statement for another account), 8 signer classes (an
   Ed25519 manager, a member without `manage`, a removed manager, a
-  service: exit 6; a signer absent from the list: exit 1; a grant by a
-  removed manager: ignored) and 5 `mismatch` (another account; a grant for
-  another `device_id` or `device_pub`; a `ct_hash` over the decoded bytes; a
-  row kid that isn't its value's). Every grant refusal's effect is
-  "ignored";
-- 10 whole reads of the project's `ANTHROPIC_API_KEY`, each from the
-  floor, the directory, the manifest and the row: a fresh host's first read
-  where every `dir_counter` equals the directory's counter, and a read at
-  the floor with identical bytes (both exit 0, with the floor after); and
-  exit 6 for a directory below the floor, another directory at the floor,
-  a manifest counter, hash or kid other than the pin, a manifest of a scope
-  not in the directory, a row older than its manifest entry, and a row
-  whose `scope_hmac` isn't its manifest's;
+  service: exit 6; a signer absent from the list, with a bad signature, or
+  for another account: exit 1; a grant by a removed manager: ignored) and 5
+  `mismatch` (another account; a grant for another `device_id` or
+  `device_pub`; a `ct_hash` over the decoded bytes; a row kid that isn't
+  its value's). The combined faults follow the check order of "What a
+  reader refuses" (a malformed statement by an absent signer is exit 6).
+  Every grant refusal's effect is "ignored". A directory counter of exactly
+  2^62 is accepted (checked by the script);
+- 13 whole reads of the project's `ANTHROPIC_API_KEY`, each from this
+  read's grants (indexes into `grants`), the floor, the directory (and the
+  directory fetched again once, where the case says), the manifest and the
+  row, in "Reading"'s order (step 3's index grant and step 4's grant at the
+  pinned kid before any manifest): exit 0 for a fresh host's first read
+  where every `dir_counter` equals the directory's counter, a read at the
+  floor with identical bytes, and a manifest above the pin whose re-fetched
+  directory (counter 8) pins it; exit 3 for a directory pinning a kid the
+  read holds no grant for; exit 6 for a directory below the floor, another
+  directory at the floor, a manifest counter below the pin, a manifest
+  above the pin that the re-fetched directory still doesn't pin, a manifest
+  hash other than the pin, a manifest kid other than the pin (the read
+  granted at the pinned kid `4d5e6f70`), a manifest of a scope not in the
+  directory, a row older than its manifest entry, and a row whose
+  `scope_hmac` isn't its manifest's. Each gives the floor after it;
 - one floor sequence of 9 steps (grants that raise the counter and clear
   the hash, or change nothing; directories accepted, recorded, refused
   below the floor or with other bytes at it);
-- 26 `resolve_anthropic` cases and 11 `atem cred get` cases: a project base
+- 33 `resolve_anthropic` cases and 11 `atem cred get` cases: a project base
   URL with no key (`no_key`, never the global key); no fallback past a
   scope not granted, or granted at an old kid only (`cred_no_grant`, exit
   3); a manifest or row that doesn't come (`cred_unavailable`, exit 1);
   key validity (a space, non-ASCII, 4,097 bytes); base URL validity (http,
-  user info, a query, a fragment, not absolute; a port and a path pass);
+  user info, a query, a fragment, not absolute, an unclosed IPv6 bracket, a
+  bracketed IPv6 literal, an IPv4 literal, a hyphen as the host, an empty
+  label, a trailing dot, port 0; a name with a port and a path passes);
   both kinds in one scope; no index grant; a `local:` key reads global
   only; names matched case-insensitively.
 
