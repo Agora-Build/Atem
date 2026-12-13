@@ -278,6 +278,15 @@ The session-v1 descriptor's `activity` (and `STATUS` in `atem agent list`)
 uses the same state (`ready`, `working`, `waiting`, `unknown`); the former
 `AgentRegistry` and its hard-coded `Idle` are removed.
 
+The descriptor's `last_message` (feature `session.last_message`, session-v1
+§4) comes from the same retained history, per viewer: the newest message the
+attachment's history shows (approval cards only where shown, once final),
+its framing tags masked without `control` and its credentials redacted, as
+one line of at most 160 Unicode scalar values (`chat/preview.rs`). The
+history's version (`ChatSession::history_version`) changes with every
+message added, grown by a whole part, changed or evicted, and only then is
+it computed again, so it never moves per token or on a status change.
+
 `complete` means **Claude's execution turn has ended** (by `Stop`,
 `end_turn` or an interrupt). It does not promise that no more transcript
 content will arrive: a late entry for the same `turnId` may still come as

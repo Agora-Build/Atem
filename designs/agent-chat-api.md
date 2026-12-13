@@ -96,6 +96,18 @@ Unknown fields are ignorable everywhere; new fields are always optional.
  "capabilities":["terminal-v1","chat-v1"],"created_at":1760490000000}
 ```
 
+A host listing `session.last_message` adds the session's newest message as
+your chat history shows it (omitted while there is none):
+`"last_message":{"message_id":"…","role":"assistant","at":1760500100000,"preview":"All 42 tests pass."}`.
+`preview` is one line of plain text, at most 160 Unicode scalar values (add
+your own ellipsis); a message of tool use only reads `<title>: <summary>`
+(`Bash: echo hi`). It is per viewer: approval cards only with `control`, a
+prompt's framing tags masked without it, credentials redacted. It changes
+only when a message is final, so it never streams. Key unread state by
+`(session_id, process_gen, message_id)`: `message_id` is the id chat history
+gives the message, and ids start afresh with a new `process_gen`
+(session-v1 section 4).
+
 Show chat for a session only when `capabilities` contains `chat-v1` (per
 descriptor, not per provider). Codex has it only when the user allowed Atem's
 Codex hooks; without it, a prompt is `rejected` with "chat is not available
@@ -584,7 +596,8 @@ Common rules for every client:
 
 ### (a) A mobile chat screen
 
-Ops: the channel's `hello` (`revision: 9`), `list` (session picker, activity dot), `open`,
+Ops: the channel's `hello` (`revision: 9`), `list` (session picker, activity dot,
+each chat's `last_message` preview and unread state), `open`,
 `history` (`before`/`next` for scroll-back, `request_id` to recover a reply),
 `submit` (chat form, `acquire:true` to send without a separate Take
 Control), `renew`/`release`, `close`, `receipt_query` on resume, approval

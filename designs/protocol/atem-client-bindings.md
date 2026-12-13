@@ -69,6 +69,7 @@ request) through them. Apps still inspect errors and each result state.
 | `host.workspaces` (listed with hosting on; the Stage 1 wire agreed with Astation, #120 comment 7476817767) | `workspace_list`, `workspace_browse`, `workspace_delete`, and `host_launch` (its required `workspace`: the core sends it only with this feature listed) | [Host work §3](atem-host-work-v1.md#workspaces-hostworkspaces) |
 | `host.attachments` | `attachment_put` | [Host work](atem-host-work-v1.md#6-attachments-and-mark) |
 | `host.agent_options` (listed with hosting on) | `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and `host_launch`'s optional `auth` and `model` (sent only with `host.workspaces` listed too). A `launch_report` answers both the report request and a sign-in action of the same `request_id` | [Host work §3](atem-host-work-v1.md#sign-in-modes-and-models-hostagent_options), [agent-auth](../agent-auth.md) |
+| `session.last_message` (session-v1 §4; every host lists it; agreed with Astation, #120 comments 7668763574, 7668801431 and 7669246858) | nothing to send: each descriptor's optional `last_message` (`SessionInfo.last_message`, a `LastMessageInfo{message_id, role, at, preview}`), the session's newest message as this attachment's chat history shows it. An older core drops it unread, so `ClientEvent::Session`'s re-serialized `json` simply lacks it. Unread state keys on `(session_id, process_gen, message_id)`. `session_descriptor_read(descriptor_json)` (WASM `sessionDescriptorRead`) reads one descriptor as the registry does: `None` when a v1 field is broken, else its `SessionInfo` | [session-v1 §4](atem-session-v1.md#4-session-registry) |
 | `session.model` (session-v1 §6; every host lists it) | `submit_model(session_id, request_id, model, now)` → `Outgoing{id, frame}` (WASM `submitModel`): a `model` submission under the held lease; a name that isn't a model name is refused before sealing. `send_json` refuses a hand-built one without the feature. The descriptor's `model` is the one Atem typed: the CLI may have turned it down, or a switch at the terminal, Codex's `-c model=…` or a settings file may have chosen another | [agent-auth §5](../agent-auth.md#5-session-v1-feature-sessionmodel) |
 | `host.delegated` (listed by a host that opted in, `[host_senders] enabled = true`, or a debug build's runtime started with its debug-only hook; step 4) | `work_interrupt`, `work_resolve` (the owner's ops also name a host sender's selector task, its UUID v5: `work_query` under `host.work`, `reply_query` under `host.reply`, these two here; such tasks exist only on a host running host senders) | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve) |
 | `host.alerts` (advertised by no release build: only a debug build's runtime started with its debug-only hook lists it) | `alert_list` | [Host work §11.3](atem-host-work-v1.md#113-alert_list-hostalerts) |
@@ -127,6 +128,9 @@ work; `agent.prompt` alone does not authorize creating a process.
 
 Every production SDK artifact includes
 `atem-client-<version>-host-work-requests-v1.json`,
+`atem-client-<version>-session-descriptors-v1.json` (amended for
+`session.last_message`, which Astation asked for cases of, #120 comment
+7668763574: a new file in the manifest),
 `atem-client-<version>-host-work-prompt-framing-v1.json`,
 `atem-client-<version>-host-work-framing-size-v1.json`,
 `atem-client-<version>-host-work-framing-host-result-v1.json` (amended
@@ -160,7 +164,10 @@ manifest) and the six
 `atem-client-<version>-r9-control-ack-*.json` (amended for step 4: the
 sixth, `r9-control-ack-reasons`, is O5's, **for Astation's sign-off**) in its SHA-256
 manifest. These are the shared positive/negative request vectors from
-`fixtures/host-work/requests-v1.json`, the prompt framing's vectors from
+`fixtures/host-work/requests-v1.json`, session descriptors and what a
+client reads from each (`last_message`, `model`, `models`, `sign_in`; a
+broken v1 field refuses the descriptor) from
+`fixtures/session/descriptors-v1.json`, the prompt framing's vectors from
 `fixtures/host-work/prompt-framing-v1.json` (tags, escaping, rendered prompts
 and the size check; delegated host-work design III.2), the preflight size
 cases from `fixtures/host-work/framing-size-v1.json` (each with its complete
@@ -195,7 +202,8 @@ The Rust core's tests run all of them; the Swift, Kotlin and WASM
 conformance suites run the framing vectors through the exports of
 [Prompt framing](#prompt-framing-delegated-host-work-design-iii2) (VII.C test
 40), the control records', the push hints', the envelopes' and results' and
-the Station calls' vectors and the acknowledgment fixtures, and
+the Station calls' vectors, the acknowledgment fixtures and the session
+descriptors (through `session_descriptor_read`), and
 `scripts/check-atem-client-packages.sh` runs the framing vectors through the
 packaged WASM build. They are fixture data, not a live integration test: the
 host renders every prompt (`session::framing`); a client never does.
@@ -465,9 +473,11 @@ Effects and timers:
   `state` `accepted`/`completed`/`rejected`/`outcome_unknown`),
   `receipts` (a query's answer), `sessions`/`session_changed` (the registry,
   also through `sessions()`, whose `SessionInfo` carries the descriptor's
-  optional `model`, `models` and `sign_in`: a value the core doesn't know
-  reads as absent, never a refused descriptor; `model` may be one the CLI
-  refused), approvals, `lease_changed`, errors with `re`.
+  optional `model`, `models`, `sign_in` and `last_message`: a value the
+  core doesn't know reads as absent, never a refused descriptor; `model`
+  may be one the CLI refused; `last_message` is this attachment's own,
+  updated when a message is final), approvals, `lease_changed`, errors
+  with `re`.
 - **`ClientEvent::Error{code, re}`**: a refused request (`forbidden`,
   `unknown_session`, `lease_held`, `stale_lease`, …). Its `json` is the
   whole error: a `lease_held` names the holder in `controller`
