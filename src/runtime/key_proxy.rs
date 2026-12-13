@@ -23,7 +23,7 @@
 //! | [`ProxyRefusal::Locked`] (`cred_locked`), [`ProxyRefusal::Unavailable`] (`cred_unavailable`) | 503 | `api_error` |
 //! | upstream unreachable | 502 | `api_error` |
 //! | request body stalled for `idle_timeout` | 502 | `api_error` |
-//! | no upstream response head within `idle_timeout` of the request body's last progress | 504 | `api_error` |
+//! | no upstream response head within `idle_timeout` of the request body's last progress, while the body isn't waiting on the agent | 504 | `api_error` |
 //!
 //! Anthropic's SDKs don't retry a 401 or 403 and do retry a 503 with backoff,
 //! so a refusal that waiting can't fix ends the turn at once, while an unlock
@@ -445,6 +445,7 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
     let mut upstream = client.request(parts.method, url).headers(headers);
     let over = Arc::new(AtomicBool::new(false));
     let progress = Arc::new(Notify::new());
+    let awaiting = Arc::new(AtomicBool::new(false));
     let has_body = !body.is_end_stream();
     if has_body {
         upstream = upstream.body(capped(
@@ -453,6 +454,7 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
             limits.idle_timeout,
             over.clone(),
             progress.clone(),
+            awaiting.clone(),
         ));
     }
     let send = upstream.send();
@@ -460,12 +462,19 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
     // `idle_timeout` with no progress: the request body moving (its own
     // gaps are bounded in `capped`) counts, so a slow upload isn't cut as an
     // unanswered request, but an upstream that stops reading a body, which
-    // stops hyper polling it, is.
+    // stops hyper polling it, is. While the body waits on the agent, its own
+    // gap in `capped` ends the request (502): the two timers are equal, so
+    // the head timer waits rather than race it.
     let sent = loop {
         tokio::select! {
             sent = &mut send => break Ok(sent),
             _ = progress.notified() => continue,
-            _ = tokio::time::sleep(limits.idle_timeout) => break Err(()),
+            _ = tokio::time::sleep(limits.idle_timeout) => {
+                if awaiting.load(Ordering::SeqCst) {
+                    continue;
+                }
+                break Err(());
+            }
         }
     };
     let resp = match sent {
@@ -737,20 +746,29 @@ fn safe_segment(s: &str) -> bool {
 
 /// The agent's body, chunk by chunk, failing once past `max` bytes (with
 /// `over` set) or after an `idle` gap; `done` is notified on every chunk
-/// handed on and at the end.
+/// handed on and at the end. `awaiting` is set while hyper waits for the
+/// agent's next bytes, and stays set once that wait timed out: the stall is
+/// then this body's to report (502), never the head timeout's.
 fn capped(
     body: Body,
     max: u64,
     idle: Duration,
     over: Arc<AtomicBool>,
     done: Arc<Notify>,
+    awaiting: Arc<AtomicBool>,
 ) -> reqwest::Body {
     let chunks = stream::unfold(Some((body, 0u64)), move |state| {
         let over = over.clone();
         let done = done.clone();
+        let awaiting = awaiting.clone();
         async move {
             let (mut body, seen) = state?;
-            match tokio::time::timeout(idle, body.data()).await {
+            awaiting.store(true, Ordering::SeqCst);
+            let next = tokio::time::timeout(idle, body.data()).await;
+            if next.is_ok() {
+                awaiting.store(false, Ordering::SeqCst);
+            }
+            match next {
                 Ok(None) => {
                     done.notify_one();
                     None
