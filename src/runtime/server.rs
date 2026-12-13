@@ -1841,7 +1841,8 @@ impl Server {
             // relay's, while the local link is up, as its last answer.
             suspended: app.service_suspension.as_ref().map(|s| {
                 s.status_text(
-                    connected && matches!(app.astation_client.via(), Some(LinkVia::Local)),
+                    (connected || reauth)
+                        && matches!(app.astation_client.via(), Some(LinkVia::Local)),
                 )
             }),
             list_pinned: self.bridge.as_ref().is_some_and(HostBridge::list_pinned),
