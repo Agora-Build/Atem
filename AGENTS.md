@@ -84,6 +84,7 @@ src/
 │   ├── commands.rs      #   `atem agent launch|attach|list|stop` as runtime clients; `atem message …` and the owner's `atem task list --unknown|resolve` (only to a running runtime)
 │   ├── broker.rs        #   BrokerSession per session: worker connection, screen mirror, chat state, activity, input epoch, exit
 │   ├── adopt.rs         #   spawn workers; adopt survivors (session id + process generation + OS start time), else interrupted/recovery_required
+│   ├── key_proxy.rs     #   the `credentials` mode's per-session key proxy (designs/agent-auth.md §2 and e2e-encryption.md "The `credentials` launch mode", #237; not wired into launches yet): 127.0.0.1 only, `Host` and a 256-bit session token checked, the real key from a `KeySource` injected (`x-api-key` or `Authorization: Bearer`; #237's key and base-URL rules), allowed paths and methods only (405 otherwise), bodies streamed both ways, no redirects, an upstream 401 invalidates the key at most once in 10 s, the upstream client rebuilt when the key changes; tests use a fake http upstream (`allow_http_loopback`, test builds only)
 │   ├── worker.rs        #   `atem worker` (hidden): agent PTY, canonical screen, chat adapter, fenced writes, record/spec/socket, session log
 │   ├── worker_protocol.rs # broker ↔ worker JSON lines (start, hello, write/paste with input epoch, set_input_epoch, resize, stop, output, screen, chat, activity, exited)
 │   ├── worker_chat.rs   #   the worker's bounded chat backlog (cut into `chat` messages; `gap` when items were dropped)

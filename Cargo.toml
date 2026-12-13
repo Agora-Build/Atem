@@ -11,6 +11,9 @@ ratatui = { version = "0.29", features = ["scrolling-regions", "unstable-rendere
 crossterm = { version = "0.27", features = ["event-stream"] }
 tokio = { version = "1.0", features = ["full"] }
 reqwest = { version = "0.11", features = ["json"] }
+# The key proxy (src/runtime/key_proxy.rs): its local server, and streamed
+# bodies both ways. Already in the tree through reqwest; no new crates.
+hyper = { version = "0.14", features = ["server", "http1", "runtime", "stream"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0"
