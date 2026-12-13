@@ -11,6 +11,7 @@ pub mod collab;
 pub mod collab_context;
 pub mod commands;
 pub mod delegated;
+mod dotenv;
 mod host_attachments;
 pub mod host_bridge;
 pub mod host_clock;

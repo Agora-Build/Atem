@@ -775,10 +775,20 @@ impl BrokerSession {
         Ok(seq)
     }
 
+    /// Terminal input as a draft check counts it: what was typed, and each
+    /// `model` switch whose keys go and whose Enter isn't written yet
+    /// (designs/agent-auth.md §5).
+    pub fn draft_count(&self) -> u64 {
+        self.input_count
+            .saturating_add(self.model_writes.len() as u64)
+    }
+
     /// A switch to `model` for the session host (designs/agent-auth.md §5)
     /// under the current input epoch (and `not_after`, as `write_tagged`):
     /// the worker types `/model <model>` and Enter; its sequence number.
-    /// Not terminal input. `model` follows once the worker answers it.
+    /// Not terminal input, but a draft until its Enter is written
+    /// ([`BrokerSession::draft_count`]), and one for good when it isn't
+    /// (`KEYS_WITHOUT_ENTER`). `model` follows once the worker answers it.
     pub fn switch_model(&mut self, model: &str, not_after: Option<u64>) -> anyhow::Result<u64> {
         if !self.is_live() {
             anyhow::bail!("The session has ended");
@@ -1106,10 +1116,14 @@ impl BrokerSession {
                 ..
             } => {
                 let (bytes, tag) = self.in_flight.remove(&seq).unwrap_or((0, WriteTag::Local));
-                if let Some(model) = self.model_writes.remove(&seq)
-                    && ok
-                {
-                    self.model = Some(model);
+                if let Some(model) = self.model_writes.remove(&seq) {
+                    if ok {
+                        self.model = Some(model);
+                    } else if error.as_deref() == Some(crate::pty_session::KEYS_WITHOUT_ENTER) {
+                        // Typed, its Enter not written: a draft in the
+                        // agent's input from now (designs/agent-auth.md §5).
+                        self.input_count = self.input_count.saturating_add(1);
+                    }
                 }
                 if tag == WriteTag::Host {
                     self.host_results.push(WriteOutcome {

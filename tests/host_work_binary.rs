@@ -4913,12 +4913,28 @@ fn an_oauth_launch_waits_for_its_sign_in_and_starts_signed_in() {
             .starts_with("https://claude.ai/oauth/authorize?")
     );
     assert_eq!(launch_state(&mut dev, &mut r, &rid), "starting");
+    // The phone's channel closes mid sign-in and it comes back on another
+    // (designs/agent-auth.md §4, I1): the launch waits through it, and the
+    // code comes over the new channel.
+    r.close(&dev.handle);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
+    let report = report_until(&mut dev, &mut r, &rid, |v| v["sign_in"]["state"] == "open");
+    assert_eq!(report["auth"]["check"], "signing_in", "{report}");
+    assert_eq!(launch_state(&mut dev, &mut r, &rid), "starting");
     let coded = sign_in(
         &mut dev,
         &mut r,
         json!({"action":"code","code":"page-code"}),
     );
     assert_eq!(coded["result"]["kind"], "launch_report", "{coded}");
+    // The same code again (its reply lost): the report, written once.
+    let again = sign_in(
+        &mut dev,
+        &mut r,
+        json!({"action":"code","code":"page-code"}),
+    );
+    assert_eq!(again["result"]["kind"], "launch_report", "{again}");
     dev.launched(&mut r, &rid);
     let report = report_until(&mut dev, &mut r, &rid, |v| {
         v["auth"]["check"] != "signing_in"

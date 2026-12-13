@@ -1,8 +1,8 @@
 //! The terminal Atem signs a provider CLI in with, for an `oauth` launch that
 //! found it signed out (designs/agent-auth.md §4): `claude auth login
 //! --claudeai|--console|--sso` or `codex login --device-auth`, in a PTY of its
-//! own with exactly the given environment and directory. Its sign-in link is
-//! taken from what it prints, and for Claude the page's code is written back.
+//! own with the given environment and directory. Its sign-in link is taken
+//! from what it prints, and for Claude the page's code is written back.
 //!
 //! [`SignIn`] is polled: [`SignIn::poll`] moves [`SignInState`] on from the
 //! login's output, its exit and the time. Methods can block briefly (a write
@@ -12,20 +12,29 @@
 //! The output, the link and any code are never logged. The output is kept,
 //! bounded, only until the state has what it needs, and `Debug` shows neither
 //! the link nor a user code. The login's process group is killed at the end,
-//! on `cancel`, at expiry and on drop.
+//! at expiry and on drop (the bridge drops a sign-in nobody waits on).
+//!
+//! The terminal is `portable-pty`'s, as an agent session's is
+//! (`pty_session`): the login leads a session of its own with the terminal
+//! as its controlling TTY, default signal dispositions and no descriptor of
+//! this process but the terminal. Its exit and its process group go through
+//! `pty_session`'s helpers ([`child_state`], [`signal_group`]). What stays
+//! here is the master's I/O: non-blocking, so a write has a deadline and the
+//! reader looks at its stop flag, never a thread held by a login that stops
+//! reading or a descendant that keeps the terminal open.
 
-// The launch path and the wire use it in a later step.
-#![cfg_attr(not(test), allow(dead_code))]
-
+use crate::pty_session::{ChildState, child_state, signal_group};
 use crate::runtime::protocol::LaunchEnv;
 use anyhow::{Context, Result, anyhow, bail};
+/// Claude's login choices: the core's one type.
+pub use atem_client::session::agent_options::SignInKind;
+use atem_client::session::agent_options::{self as ao, Refusal};
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::process::CommandExt;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -34,7 +43,6 @@ use zeroize::Zeroize;
 const ROWS: u16 = 50;
 /// The most output kept; the oldest goes first.
 const OUTPUT_CAP: usize = 256 * 1024;
-const MAX_CODE: usize = 4096;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Between the code and Enter, so a CLI reading keys sees Enter on its own
 /// rather than as part of a paste.
@@ -67,12 +75,9 @@ impl SignInProvider {
         }
     }
 
-    /// The only hosts a sign-in link may name.
+    /// The only hosts a sign-in link may name: the core's list.
     pub fn domains(self) -> &'static [&'static str] {
-        match self {
-            Self::Claude => &["claude.ai", "console.anthropic.com", "platform.claude.com"],
-            Self::Codex => &["auth.openai.com"],
-        }
+        ao::Provider::from(self).sign_in_domains()
     }
 
     /// Claude: the page shows a code to paste back. Codex: the device flow
@@ -82,37 +87,21 @@ impl SignInProvider {
     }
 }
 
-/// Claude's login choices, as its own login menu offers them (wire names
-/// `claudeai`, `console`, `sso`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SignInKind {
-    ClaudeAi,
-    Console,
-    Sso,
+impl From<SignInProvider> for ao::Provider {
+    fn from(provider: SignInProvider) -> Self {
+        match provider {
+            SignInProvider::Claude => ao::Provider::Claude,
+            SignInProvider::Codex => ao::Provider::Codex,
+        }
+    }
 }
 
-impl SignInKind {
-    pub const ALL: [SignInKind; 3] = [Self::ClaudeAi, Self::Console, Self::Sso];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ClaudeAi => "claudeai",
-            Self::Console => "console",
-            Self::Sso => "sso",
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.as_str() == name)
-    }
-
-    fn flag(self) -> &'static str {
-        match self {
-            Self::ClaudeAi => "--claudeai",
-            Self::Console => "--console",
-            Self::Sso => "--sso",
-        }
+/// `claude auth login`'s flag for a kind (the core's [`SignInKind`]).
+fn kind_flag(kind: SignInKind) -> &'static str {
+    match kind {
+        SignInKind::Claudeai => "--claudeai",
+        SignInKind::Console => "--console",
+        SignInKind::Sso => "--sso",
     }
 }
 
@@ -124,18 +113,15 @@ pub enum SignInFailure {
     NoLink,
     /// The expiry passed; the login was killed.
     Expired,
-    /// [`SignIn::cancel`]; the login was killed.
-    Canceled,
 }
 
 impl SignInFailure {
     /// The launch report's `refusal` (designs/agent-auth.md §3).
-    pub fn refusal(self) -> &'static str {
+    pub fn refusal(self) -> Refusal {
         match self {
-            Self::LinkRejected => "sign_in_link_rejected",
-            Self::NoLink => "sign_in_failed",
-            Self::Expired => "sign_in_expired",
-            Self::Canceled => "sign_in_canceled",
+            Self::LinkRejected => Refusal::SignInLinkRejected,
+            Self::NoLink => Refusal::SignInFailed,
+            Self::Expired => Refusal::SignInExpired,
         }
     }
 }
@@ -171,6 +157,7 @@ impl SignInState {
         matches!(self, Self::Exited { .. } | Self::Failed(_))
     }
 
+    #[cfg(test)]
     pub fn name(&self) -> &'static str {
         match self {
             Self::Opening => "opening",
@@ -244,11 +231,15 @@ pub struct SignIn {
     config: SignInConfig,
     state: SignInState,
     started: Instant,
-    expires_at: u64,
-    child: Child,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    /// The login's pid, its session's and process group's id.
+    pid: u32,
     reaped: bool,
     success: bool,
+    /// The master, non-blocking (a clone of `pty`'s descriptor).
     master: File,
+    /// Keeps the terminal's master open while the sign-in lives.
+    _pty: Box<dyn portable_pty::MasterPty + Send>,
     shared: Arc<Shared>,
     /// The output's `seq` at the last scan.
     scanned: u64,
@@ -260,7 +251,7 @@ impl std::fmt::Debug for SignIn {
             .field("provider", &self.provider)
             .field("kind", &self.kind)
             .field("state", &self.state)
-            .field("pid", &self.child.id())
+            .field("pid", &self.pid)
             .finish_non_exhaustive()
     }
 }
@@ -268,30 +259,22 @@ impl std::fmt::Debug for SignIn {
 impl SignIn {
     /// [`SignIn::start_with`] the default timeouts (a link within 60 s,
     /// expiry after 10 minutes) and a 1000-column terminal.
+    #[cfg(test)]
     pub fn start(
         provider: SignInProvider,
         kind: Option<SignInKind>,
         bin: &str,
         env: &LaunchEnv,
         cwd: &Path,
-        now_ms: u64,
     ) -> Result<Self> {
-        Self::start_with(
-            SignInConfig::default(),
-            provider,
-            kind,
-            bin,
-            env,
-            cwd,
-            now_ms,
-        )
+        Self::start_with(SignInConfig::default(), provider, kind, bin, env, cwd)
     }
 
     /// Runs `bin auth login --<kind>` (Claude, which needs `kind`) or `bin
-    /// login --device-auth` (Codex, `kind` ignored) in `cwd` with exactly
-    /// `env` (a bare `bin` is found on `env`'s `PATH`). `now_ms`, wall-clock
-    /// milliseconds, only dates [`SignIn::expires_at`]; the timeouts run on
-    /// the monotonic clock from now.
+    /// login --device-auth` (Codex, `kind` ignored) in `cwd` with `env` (a
+    /// bare `bin` is found on `env`'s `PATH`; `portable-pty` adds `SHELL`, as
+    /// it does for an agent's own terminal). The timeouts run on the
+    /// monotonic clock from now.
     pub fn start_with(
         config: SignInConfig,
         provider: SignInProvider,
@@ -299,12 +282,11 @@ impl SignIn {
         bin: &str,
         env: &LaunchEnv,
         cwd: &Path,
-        now_ms: u64,
     ) -> Result<Self> {
         let (kind, args) = match provider {
             SignInProvider::Claude => {
                 let kind = kind.ok_or_else(|| anyhow!("a Claude sign-in needs a kind"))?;
-                (Some(kind), vec!["auth", "login", kind.flag()])
+                (Some(kind), vec!["auth", "login", kind_flag(kind)])
             }
             SignInProvider::Codex => (None, vec!["login", "--device-auth"]),
         };
@@ -314,46 +296,52 @@ impl SignIn {
         if !cwd.is_dir() {
             bail!("{} is not a directory", cwd.display());
         }
-        let (master, slave) = open_pty(config.cols).context("opening the sign-in terminal")?;
-        let master = File::from(master);
-        let reader = master.try_clone()?;
-        let mut command = Command::new(bin);
-        command
-            .args(&args)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(env.0.iter().map(|(name, value)| (name, value)))
-            .stdin(Stdio::from(slave.try_clone()?))
-            .stdout(Stdio::from(slave.try_clone()?))
-            .stderr(Stdio::from(slave.try_clone()?));
-        let bound = fd_bound();
-        // SAFETY: `controlling_terminal` and `close_inherited` make only
-        // async-signal-safe calls.
-        unsafe {
-            command.pre_exec(move || {
-                controlling_terminal()?;
-                close_inherited(bound);
-                Ok(())
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: ROWS,
+                cols: config.cols,
+                pixel_width: 0,
+                pixel_height: 0,
             })
-        };
-        let child = command
-            .spawn()
+            .context("opening the sign-in terminal")?;
+        let fd = pair
+            .master
+            .as_raw_fd()
+            .ok_or_else(|| anyhow!("the sign-in terminal has no descriptor"))?;
+        // SAFETY: `fd` is the master's, open while `pair.master` lives; the
+        // copy is close-on-exec.
+        let master = File::from(unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?);
+        non_blocking(&master).context("opening the sign-in terminal")?;
+        let reader = master.try_clone()?;
+        let mut command = CommandBuilder::new(bin);
+        command.args(&args);
+        command.cwd(cwd);
+        command.env_clear();
+        for (name, value) in &env.0 {
+            command.env(name, value);
+        }
+        let child = pair
+            .slave
+            .spawn_command(command)
             .with_context(|| format!("starting {bin} to sign in"))?;
-        // The child's copies only: its exit ends the master's output.
-        drop(command);
-        drop(slave);
+        // The child's copy only: its exit ends the master's output.
+        drop(pair.slave);
         let shared = Arc::new(Shared::default());
+        let Some(pid) = child.process_id() else {
+            bail!("the sign-in started with no process id");
+        };
         let sign_in = Self {
             provider,
             kind,
             config,
             state: SignInState::Opening,
             started: Instant::now(),
-            expires_at: now_ms.saturating_add(config.expiry.as_millis() as u64),
             child,
+            pid,
             reaped: false,
             success: false,
             master,
+            _pty: pair.master,
             shared: shared.clone(),
             scanned: 0,
         };
@@ -365,20 +353,18 @@ impl SignIn {
         Ok(sign_in)
     }
 
+    #[cfg(test)]
     pub fn provider(&self) -> SignInProvider {
         self.provider
     }
 
     /// Claude's kind; `None` for Codex.
+    #[cfg(test)]
     pub fn kind(&self) -> Option<SignInKind> {
         self.kind
     }
 
-    /// When the login is killed (`Expired`), in wall-clock milliseconds.
-    pub fn expires_at(&self) -> u64 {
-        self.expires_at
-    }
-
+    #[cfg(test)]
     pub fn state(&self) -> &SignInState {
         &self.state
     }
@@ -396,13 +382,13 @@ impl SignIn {
             return &self.state;
         }
         let exited = !self.reaped
-            && match wait_state(self.child.id()) {
-                Wait::Running => false,
-                Wait::Exited => {
+            && match child_state(self.pid, false) {
+                ChildState::Running => false,
+                ChildState::Exited => {
                     self.reap();
                     true
                 }
-                Wait::Lost => {
+                ChildState::Lost => {
                     self.reaped = true;
                     true
                 }
@@ -442,7 +428,12 @@ impl SignIn {
         ) {
             bail!("the sign-in is not waiting for a code");
         }
-        check_code(code)?;
+        if !ao::is_sign_in_code(code) {
+            bail!(
+                "a sign-in code is 1-{} bytes with no whitespace or control characters",
+                ao::MAX_SIGN_IN_CODE_BYTES
+            );
+        }
         write_all_by(
             &self.master,
             code.as_bytes(),
@@ -456,19 +447,9 @@ impl SignIn {
         Ok(())
     }
 
-    /// Kills the login's process group: `Failed(Canceled)`. An error once
-    /// the state is finished.
-    pub fn cancel(&mut self) -> Result<()> {
-        if self.state.is_finished() {
-            bail!("the sign-in has already ended");
-        }
-        self.fail(SignInFailure::Canceled);
-        Ok(())
-    }
-
     #[cfg(test)]
     fn process_id(&self) -> u32 {
-        self.child.id()
+        self.pid
     }
 
     fn fail(&mut self, reason: SignInFailure) {
@@ -483,9 +464,9 @@ impl SignIn {
         if self.reaped {
             return;
         }
-        if !matches!(wait_state(self.child.id()), Wait::Lost) {
-            kill_group(self.child.id());
-            let _ = self.child.kill();
+        // The login leads its group: this kills it too.
+        if !matches!(child_state(self.pid, false), ChildState::Lost) {
+            signal_group(self.pid, libc::SIGKILL);
         }
         let _ = self.child.wait();
         self.reaped = true;
@@ -495,7 +476,7 @@ impl SignIn {
     /// After the login exited (a zombie, keeping the group's id): anything
     /// left in its group killed, its output read to the end, then reaped.
     fn reap(&mut self) {
-        kill_group(self.child.id());
+        signal_group(self.pid, libc::SIGKILL);
         let deadline = Instant::now() + DRAIN;
         while !self.shared.done.load(Ordering::SeqCst) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -653,178 +634,17 @@ fn read_output(mut master: File, shared: &Shared) {
     shared.done.store(true, Ordering::SeqCst);
 }
 
-/// A PTY `cols` wide, both ends close-on-exec, the master non-blocking (its
-/// writes have a deadline; its reader polls).
-fn open_pty(cols: u16) -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut master: RawFd = -1;
-    let mut slave: RawFd = -1;
-    let mut size = libc::winsize {
-        ws_row: ROWS,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    // SAFETY: valid out pointers; null name and termios ask for defaults.
-    // (macOS takes `winp` as `*mut`.)
-    #[allow(clippy::unnecessary_mut_passed)]
-    let opened = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut size,
-        )
-    };
-    if opened != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `openpty` returned two descriptors this process now owns.
-    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-    for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
-        // SAFETY: `fd` is open, owned above.
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
-    }
+/// The master non-blocking: its writes have a deadline, its reader polls.
+/// (`portable-pty` opens it blocking; std has no `fcntl`.)
+fn non_blocking(master: &File) -> io::Result<()> {
     let fd = master.as_raw_fd();
-    // SAFETY: `fd` is open, owned above.
+    // SAFETY: `fd` is open, owned by `master`.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     // SAFETY: as above.
     if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
         return Err(io::Error::last_os_error());
     }
-    Ok((master, slave))
-}
-
-/// In the child before exec: default signal dispositions, a session (and
-/// process group) of its own, and the PTY on stdin as its controlling
-/// terminal.
-#[allow(clippy::unnecessary_cast)] // the ioctl request's type differs by platform
-fn controlling_terminal() -> io::Result<()> {
-    // SAFETY: async-signal-safe calls between fork and exec.
-    unsafe {
-        for signal in [
-            libc::SIGCHLD,
-            libc::SIGHUP,
-            libc::SIGINT,
-            libc::SIGQUIT,
-            libc::SIGTERM,
-            libc::SIGALRM,
-            libc::SIGPIPE,
-        ] {
-            libc::signal(signal, libc::SIG_DFL);
-        }
-        if libc::setsid() == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
-            return Err(io::Error::last_os_error());
-        }
-    }
     Ok(())
-}
-
-/// One past the highest descriptor this process may hold: its open-file
-/// limit (at most 2^16), or past the highest one open now if higher.
-fn fd_bound() -> libc::c_int {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: a valid out pointer.
-    let soft = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
-        limit.rlim_cur.min(1 << 16) as libc::c_int
-    } else {
-        1 << 16
-    };
-    let dir = if cfg!(target_os = "linux") {
-        "/proc/self/fd"
-    } else {
-        "/dev/fd"
-    };
-    let open = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            entry
-                .ok()?
-                .file_name()
-                .to_str()?
-                .parse::<libc::c_int>()
-                .ok()
-        })
-        .max()
-        .map_or(0, |fd| fd.saturating_add(1));
-    soft.max(open)
-}
-
-/// In the child before exec: every descriptor from 3 that would outlive the
-/// exec is closed. One another thread made without close-on-exec (an agent
-/// session's PTY, say) would otherwise be held for the login's whole life.
-/// Those closing at exec anyway (std's own error pipe among them) stay.
-fn close_inherited(bound: libc::c_int) {
-    // SAFETY: async-signal-safe calls on descriptor numbers only.
-    unsafe {
-        // Linux 5.11 and later: all of them close-on-exec at once.
-        #[cfg(target_os = "linux")]
-        if libc::syscall(
-            libc::SYS_close_range,
-            3 as libc::c_uint,
-            libc::c_uint::MAX,
-            libc::CLOSE_RANGE_CLOEXEC,
-        ) == 0
-        {
-            return;
-        }
-        for fd in 3..bound {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags != -1 && flags & libc::FD_CLOEXEC == 0 {
-                libc::close(fd);
-            }
-        }
-    }
-}
-
-enum Wait {
-    Running,
-    /// A zombie, left for `Child::wait`.
-    Exited,
-    /// Not ours to wait for (reaped elsewhere): its pid may be reused, so it
-    /// is never signalled.
-    Lost,
-}
-
-fn wait_state(pid: u32) -> Wait {
-    loop {
-        // SAFETY: a zeroed `siginfo_t` is valid for `waitid` to fill.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: our own unreaped child; `WNOWAIT` leaves it to `Child::wait`.
-        let waited = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if waited == 0 {
-            // SAFETY: `waitid` filled `info` (or left it zeroed: no change).
-            return match unsafe { info.si_pid() } {
-                0 => Wait::Running,
-                _ => Wait::Exited,
-            };
-        }
-        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return Wait::Lost;
-        }
-    }
-}
-
-/// The login's session leader is its process group's leader (`setsid`).
-fn kill_group(pid: u32) {
-    // SAFETY: plain syscall; the caller keeps `pid` unreaped.
-    unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
 }
 
 fn write_all_by(mut file: &File, mut data: &[u8], deadline: Instant) -> io::Result<()> {
@@ -848,16 +668,6 @@ fn write_all_by(mut file: &File, mut data: &[u8], deadline: Instant) -> io::Resu
             }
             Err(e) => return Err(e),
         }
-    }
-    Ok(())
-}
-
-fn check_code(code: &str) -> Result<()> {
-    if code.is_empty()
-        || code.len() > MAX_CODE
-        || code.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        bail!("a sign-in code is 1-{MAX_CODE} bytes with no whitespace or control characters");
     }
     Ok(())
 }

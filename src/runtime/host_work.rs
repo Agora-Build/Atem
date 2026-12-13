@@ -44,6 +44,11 @@ pub const AUTHORIZATION_EXPIRED: &str = "sender's authorization expired";
 /// The detail of a launch found `starting` at a start whose workspace (one
 /// it was creating) never got ready: nothing was spawned.
 pub const NEVER_READY: &str = "its workspace was never ready; nothing was started";
+/// The detail of a launch found `starting` at a start while it waited for
+/// its agent's sign-in (designs/agent-auth.md §4): that sign-in ended with
+/// the runtime, nothing was spawned (the bridge's detail for a sign-in that
+/// ends `sign_in_failed`).
+const SIGN_IN_ENDED_AT_START: &str = "the agent's sign-in ended (sign_in_failed)";
 /// The detail of a launch found `starting` at a start whose workspace (one
 /// it created) was ready but which was never handed to the launcher (it
 /// waited for its sender, its scope's comparison or its class): nothing was
@@ -841,7 +846,7 @@ impl Profile {
         agent_options::AgentOption {
             profile_id: self.id.clone(),
             profile_revision: self.revision,
-            auth: self.auth_modes().into_iter().map(Into::into).collect(),
+            auth: self.auth_modes(),
             model: self.model.clone().filter(|m| models.contains(m)),
             models,
         }
@@ -890,8 +895,8 @@ impl Profile {
         if let Some(path) = &self.env_file {
             let bytes =
                 private_read(path, 256 * 1024).context("reading profile environment file")?;
-            let values = if super::agent_auth::reads_as_dotenv(path, &bytes) {
-                super::agent_auth::parse_dotenv(&bytes, &self.env_names)?
+            let values = if super::dotenv::reads_as_dotenv(path, &bytes) {
+                super::dotenv::parse_dotenv(&bytes, &self.env_names)?
             } else {
                 let values: BTreeMap<String, String> =
                     serde_json::from_slice(&bytes).map_err(|_| {
@@ -1014,7 +1019,7 @@ impl LaunchAuth {
     /// A launch reserved in `mode` with `model`, nothing checked yet.
     pub fn pending(mode: AuthMode, model: Option<String>) -> Self {
         Self {
-            mode: mode.into(),
+            mode,
             model,
             check: agent_options::AuthCheck::Pending,
             refusal: None,
@@ -3188,6 +3193,7 @@ impl Store {
             {
                 report.refused(agent_options::Refusal::SignInFailed);
                 record.status.state = LaunchState::Failed;
+                record.status.detail = Some(SIGN_IN_ENDED_AT_START.into());
                 self.save_launch(&record)?;
                 continue;
             }
@@ -3991,6 +3997,7 @@ mod tests {
         store.recover(&BTreeMap::new(), &|_| false).unwrap();
         let after = read(&signing_in.status.request_id);
         assert_eq!(after.status.state, LaunchState::Failed);
+        assert_eq!(after.status.detail.as_deref(), Some(SIGN_IN_ENDED_AT_START));
         let report = after.report.clone().unwrap();
         assert_eq!(
             (

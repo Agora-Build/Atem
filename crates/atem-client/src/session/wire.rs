@@ -293,7 +293,10 @@ pub struct Controller {
 /// `null` when no lease is held. `model`, `models` and `sign_in`
 /// (designs/agent-auth.md §4, §5) are optional, omitted when absent (and
 /// `models` when empty); no feature gates them, since readers ignore
-/// unknown descriptor fields.
+/// unknown descriptor fields. A reader takes any value of them it doesn't
+/// know (an unknown `sign_in`, a name that isn't a model name, `null`) as
+/// absent and never refuses the descriptor for it: a later host may give
+/// them more values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Descriptor {
     pub session_id: String,
@@ -310,17 +313,21 @@ pub struct Descriptor {
     /// The model as Atem last set it.
     #[serde(
         default,
-        deserialize_with = "present",
+        deserialize_with = "known_model",
         skip_serializing_if = "Option::is_none"
     )]
     pub model: Option<String>,
     /// The models a controller may switch to (`model` submissions).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "known_models",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub models: Vec<String>,
     /// `"needed"` once a `claude` session's output shows it is signed out.
     #[serde(
         default,
-        deserialize_with = "present",
+        deserialize_with = "known_sign_in",
         skip_serializing_if = "Option::is_none"
     )]
     pub sign_in: Option<String>,
@@ -1522,7 +1529,118 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
     T::deserialize(d).map(Some)
 }
 
+/// A descriptor's optional `model`: a model name, else absent.
+fn known_model<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(model) if super::agent_options::is_model_name(&model) => Some(model),
+        _ => None,
+    })
+}
+
+/// A descriptor's optional `models`: 0–32 distinct model names, else none.
+fn known_models<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let models: Option<Vec<String>> = match Value::deserialize(d)? {
+        Value::Array(items) => items
+            .into_iter()
+            .map(|item| match item {
+                Value::String(model) => Some(model),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    };
+    Ok(models
+        .filter(|models| super::agent_options::models_valid(models))
+        .unwrap_or_default())
+}
+
+/// A descriptor's optional `sign_in`: `"needed"`, else absent.
+fn known_sign_in<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(value) if value == SIGN_IN_NEEDED => Some(value),
+        _ => None,
+    })
+}
+
 /// Required field that may be `null` (no `default`, so absence is an error).
 fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     Option::<T>::deserialize(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn descriptor(extra: Value) -> Value {
+        let mut value = json!({
+            "session_id": "ses-abcdefgh2345",
+            "process_gen": "11111111-1111-4111-8111-111111111111",
+            "provider": "claude",
+            "cwd_label": "work",
+            "state": "running",
+            "activity": "ready",
+            "activity_since": 1,
+            "controller": null,
+            "capabilities": [],
+            "created_at": 1
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        value
+    }
+
+    /// `model`, `models` and `sign_in` (designs/agent-auth.md §4, §5): read
+    /// as sent when known; any value a reader doesn't know reads as absent,
+    /// and the descriptor is never refused for it.
+    #[test]
+    fn a_descriptor_reads_unknown_optional_values_as_absent() {
+        let read = |extra: Value| -> Descriptor {
+            let d: Descriptor = serde_json::from_value(descriptor(extra)).unwrap();
+            d.validate().unwrap();
+            d
+        };
+        let known = read(
+            json!({"model": "opus[1m]", "models": ["sonnet", "opus[1m]"],
+            "sign_in": "needed"}),
+        );
+        assert_eq!(known.model.as_deref(), Some("opus[1m]"));
+        assert_eq!(known.models, ["sonnet", "opus[1m]"]);
+        assert_eq!(known.sign_in.as_deref(), Some(SIGN_IN_NEEDED));
+        let none = read(json!({}));
+        assert_eq!(
+            (none.model, none.models.len(), none.sign_in),
+            (None, 0, None)
+        );
+        for extra in [
+            json!({"sign_in": "maybe"}),
+            json!({"sign_in": null}),
+            json!({"sign_in": true}),
+            json!({"model": "a b"}),
+            json!({"model": null}),
+            json!({"model": 4}),
+            json!({"models": ["a", "a"]}),
+            json!({"models": ["a", 1]}),
+            json!({"models": "opus"}),
+            json!({"models": null}),
+            json!({"models": (0..33).map(|i| format!("m{i}")).collect::<Vec<_>>()}),
+        ] {
+            let d = read(extra.clone());
+            assert_eq!(
+                (&d.model, d.models.len(), &d.sign_in),
+                (&None, 0, &None),
+                "{extra}"
+            );
+        }
+        // What a host writes stays what it wrote.
+        assert_eq!(
+            serde_json::to_value(&known).unwrap(),
+            descriptor(
+                json!({"model": "opus[1m]", "models": ["sonnet", "opus[1m]"],
+                "sign_in": "needed"})
+            )
+        );
+    }
 }

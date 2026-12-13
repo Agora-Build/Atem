@@ -23,8 +23,8 @@ pub const REPLY_FEATURE: &str = "host.reply";
 pub const ROUTES_FEATURE: &str = "host.routes";
 /// Agent sign-in modes and models (designs/agent-auth.md §3):
 /// `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and
-/// `host_launch`'s optional `auth` and `model`. Planned: no host advertises
-/// it yet.
+/// `host_launch`'s optional `auth` and `model`. A host lists it whenever
+/// hosting is on; a client asks only when it is listed.
 pub const AGENT_OPTIONS_FEATURE: &str = "host.agent_options";
 
 /// Whether a client may ask `host_routes` for its workspace form

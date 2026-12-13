@@ -159,6 +159,10 @@ pub struct RemoteLaunch {
     /// A sign-in it waited on just ended (§4 step 5): only `signed_in`
     /// launches it now.
     pub after_sign_in: bool,
+    /// The root of the private directories its status check runs in when
+    /// its workspace's configuration stays out, and its login always
+    /// (`<runtime>/sign-in`, [`crate::runtime::agent_auth::private_dir`]).
+    pub private: PathBuf,
 }
 
 /// A remote launch accepted, as its record is reserved and as it is handed
@@ -215,6 +219,10 @@ struct PendingLaunch {
     /// A delegated sender's launch: checked at the spawn boundary, never
     /// fenced by its sender's authority (`delegated_launches`).
     delegated: Option<delegated_launches::DelegatedLaunch>,
+    /// Waiting on a sign-in, or let through by one (designs/agent-auth.md
+    /// §4): fenced on its principal, never the channel it came on, which
+    /// it outlives (`agent_auth_bridge`, `fence_sign_in_launch`).
+    signing_in: bool,
 }
 
 /// What the authority, route and grant checks of tasks awaiting their
@@ -750,6 +758,7 @@ impl HostBridge {
             auth: order.auth,
             model: order.model.clone(),
             after_sign_in: false,
+            private: self.sign_in_root(),
         };
         self.work.pending.insert(
             order.request_id.clone(),
@@ -763,6 +772,7 @@ impl HostBridge {
                 permit,
                 local_route: None,
                 delegated: delegated.map(|d| Self::delegated_pending(d, &launch)),
+                signing_in: false,
             },
         );
         self.work.launches.push_back(launch);
@@ -2223,6 +2233,13 @@ impl HostBridge {
                 }
                 continue;
             }
+            // Waiting on its sign-in, or let through by one: fenced on its
+            // principal, never the channel it came on (designs/agent-auth.md
+            // §4).
+            if self.work.pending[&id].signing_in {
+                self.fence_sign_in_launch(&id, paused);
+                continue;
+            }
             let attachment = self.work.pending[&id].attachment.clone();
             let remote = self.work.pending[&id].local_route.is_none();
             let authority = if remote {
@@ -2410,8 +2427,16 @@ impl HostBridge {
                     code: "forbidden",
                     detail: Some(u.text().into()),
                 };
-                let mode = p.auth_mode(auth.map(Into::into)).map_err(unapproved)?;
+                let mode = p.auth_mode(*auth).map_err(unapproved)?;
                 let launch_model = p.launch_model(model.as_deref()).map_err(unapproved)?;
+                // A settings file in its args, which no settings check
+                // reads, could set a key: no `oauth` for it (§2).
+                if mode == crate::runtime::agent_auth::AuthMode::Oauth && p.passes_settings() {
+                    return Err(HostWorkError {
+                        code: "forbidden",
+                        detail: Some(crate::runtime::agent_auth::OAUTH_SETTINGS_ARG.into()),
+                    });
+                }
                 // A launch naming neither digests as before them.
                 let digest = match (auth, model) {
                     (None, None) => serde_json::to_vec(&(
@@ -3272,6 +3297,10 @@ impl HostBridge {
         // generation is compared at its hand-off).
         let creating = self.create_principals();
         self.work.named.extend(creating);
+        // And while a launch is bound to its sign-in (its generation is
+        // compared until it is handed on).
+        let signing_in = self.sign_in_principals();
+        self.work.named.extend(signing_in);
         // Their control states stay known while a task names them.
         self.host.keep_principals(self.work.named.clone());
         // A task of unknown outcome holds its session's queue.
@@ -3404,7 +3433,7 @@ impl HostBridge {
                             {
                                 Some("agent is busy, unavailable or readiness is unknown")
                             }
-                            Some(s) if s.chat.has_unsent_input(s.input_count) => {
+                            Some(s) if s.chat.has_unsent_input(s.draft_count()) => {
                                 Some("terminal has unsent input")
                             }
                             Some(_)

@@ -355,3 +355,74 @@ async fn a_signed_out_answer_marks_the_session_until_a_normal_one() {
     assert_eq!(rig.descriptor(&sid).sign_in, None);
     stopped(sessions.remove(&id).unwrap()).await;
 }
+
+/// Busy is refused with nothing typed (designs/agent-auth.md §5): an
+/// approval open for the session, text typed at the terminal and not sent,
+/// and Claude Code's own approval dialog on the screen (the worker holds
+/// the keys back, as it does a prompt, since their Enter would answer it).
+#[tokio::test]
+async fn a_switch_is_refused_while_an_approval_input_or_a_dialog_waits() {
+    let _profile = crate::test_profile::temp();
+    let dir = short_dir();
+    let dir = dir.path();
+    let model_file = dir.join("model");
+    let dialog = dir.join("dialog");
+    let session = claude(
+        dir,
+        Some("sonnet"),
+        &["sonnet", "opus"],
+        &[
+            ("FAKE_MODEL_FILE", model_file.display().to_string()),
+            ("FAKE_DIALOG_FILE", dialog.display().to_string()),
+        ],
+    )
+    .await;
+    let id = session.id.clone();
+    let sid = id.to_string();
+    let mut app = idle_app();
+    let mut rig = Rig::open(dir, &mut app);
+    let mut sessions = BTreeMap::from([(id.clone(), session)]);
+    let mut cx = Cx {
+        client: &app.astation_client,
+        sessions: &mut sessions,
+    };
+    let lease = rig.serve(&id, &mut cx);
+
+    // An approval open for the session.
+    rig.bridge.approvals.insert(
+        "a1".into(),
+        OpenApproval {
+            sid: sid.clone(),
+            worker_id: "w1".into(),
+            receipt: None,
+            card: None,
+        },
+    );
+    let receipt = rig.switch(&id, lease, "opus", &mut cx).await;
+    rejected(&receipt, session_model::BUSY);
+    rig.bridge.approvals.remove("a1");
+
+    // Text typed at the terminal, not sent.
+    cx.sessions.get_mut(&id).unwrap().input_count += 1;
+    let receipt = rig.switch(&id, lease, "opus", &mut cx).await;
+    rejected(&receipt, session_model::BUSY);
+    cx.sessions.get_mut(&id).unwrap().input_count -= 1;
+    assert!(!model_file.exists(), "nothing was typed");
+
+    // Claude Code's approval dialog on the screen after a turn.
+    std::fs::write(&dialog, "").unwrap();
+    let session = cx.sessions.get_mut(&id).unwrap();
+    session.paste("hello", None).unwrap();
+    until(session, "the dialog after the turn", |s| {
+        s.chat.status().state == ChatState::Ready && s.screen().contents().contains("Esc to cancel")
+    })
+    .await;
+    let receipt = rig.switch(&id, lease, "opus", &mut cx).await;
+    rejected(
+        &receipt,
+        crate::runtime::worker_protocol::APPROVAL_IN_DIALOG,
+    );
+    assert!(!model_file.exists(), "nothing was typed");
+    assert_eq!(rig.descriptor(&sid).model.as_deref(), Some("sonnet"));
+    stopped(sessions.remove(&id).unwrap()).await;
+}

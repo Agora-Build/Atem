@@ -6,8 +6,8 @@ use super::*;
 impl HostBridge {
     /// A switch of `sid`'s agent to `model`: a name the session offers,
     /// while no turn runs (its chat ready, no prompt out, nothing typed and
-    /// unsent at the terminal) and no approval is open; else refused with
-    /// nothing written. The worker types `/model <model>` and Enter, and its
+    /// unsent at the terminal, no switch's keys still going) and no
+    /// approval is open; else refused with nothing written. The worker types `/model <model>` and Enter, and its
     /// answer completes the receipt (`model_written`).
     pub(super) fn dispatch_model(
         &mut self,
@@ -22,7 +22,7 @@ impl HostBridge {
         let prompt_out = self.prompts.values().any(|s| s == sid);
         let idle = session.chat_v1
             && session.chat.status().state == ChatState::Ready
-            && !session.chat.has_unsent_input(session.input_count);
+            && !session.chat.has_unsent_input(session.draft_count());
         let offered = session_model::switchable(&session.provider, &session.models);
         let busy = approval_open || prompt_out || !idle;
         if let Some(detail) = session_model::refusal(&offered, model, busy) {

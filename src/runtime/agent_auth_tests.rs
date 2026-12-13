@@ -1,4 +1,4 @@
-//! Sign-in modes and models: the profile rules, dotenv files, each mode's
+//! Sign-in modes and models: the profile rules, `env_file`'s formats, each mode's
 //! environment, the settings check and the status check (temp shell
 //! scripts and the fake CLIs as the provider binaries).
 use super::*;
@@ -47,6 +47,17 @@ fn env(pairs: &[(&str, &str)]) -> LaunchEnv {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
     )
+}
+
+/// The settings check with no managed settings: the host's own aren't the
+/// test's.
+fn settings_key(env: &LaunchEnv, workspace: &Path, repo_config_loads: bool) -> bool {
+    settings_key_in(env, workspace, repo_config_loads, &[])
+}
+
+/// Where tests run Atem's private directories (`private_dir`).
+fn private_root(dir: &Path) -> PathBuf {
+    dir.join("private")
 }
 
 fn names(env: &LaunchEnv) -> BTreeSet<&str> {
@@ -284,81 +295,6 @@ fn launch_in_takes_the_profile_defaults() {
     assert!(launch(&profile("codex", r#"auth = ["env"]"#)).is_ok());
 }
 
-#[test]
-fn dotenv_lines_are_literal_values() {
-    let approved: Vec<String> = ["A", "B", "C", "D", "E", "F", "G", "H"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let text = "\n# a comment\n   # an indented one\n\t\nA=plain value\nB=\"double quoted\"\nC='single \
-                quoted'\nD=x=y=z\nE=\nF=\"mismatched'\nG=\"\r\nH= spaced #not a comment ";
-    let values = parse_dotenv(text.as_bytes(), &approved).unwrap();
-    let expected: BTreeMap<String, String> = [
-        ("A", "plain value"),
-        ("B", "double quoted"),
-        ("C", "single quoted"),
-        ("D", "x=y=z"),
-        ("E", ""),
-        ("F", "\"mismatched'"),
-        ("G", "\""),
-        ("H", " spaced #not a comment "),
-    ]
-    .iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
-    assert_eq!(values, expected);
-    assert_eq!(
-        parse_dotenv(b"A=\"\"", &approved).unwrap()["A"],
-        "",
-        "the quotes only"
-    );
-    assert!(parse_dotenv(b"", &approved).unwrap().is_empty());
-}
-
-/// Each refusal names the line, never its text or value.
-#[test]
-fn dotenv_refusals_name_the_line_not_the_value() {
-    let approved = vec!["KEY".to_string(), "OTHER".to_string()];
-    for (text, error) in [
-        (
-            format!("# key\nexport KEY={SECRET}"),
-            "line 2: `export` isn't supported, only NAME=value",
-        ),
-        (
-            format!("KEY=a\n  export\tOTHER={SECRET}"),
-            "line 2: `export` isn't supported",
-        ),
-        (
-            format!("KEY={SECRET}\nKEY=again"),
-            "line 2: the name repeats",
-        ),
-        (
-            format!("UNLISTED={SECRET}"),
-            "line 1: the name is not in the profile's env_names",
-        ),
-        (format!("\n\n{SECRET}"), "line 3 is not NAME=value"),
-        (format!("={SECRET}"), "line 1 has no name before `=`"),
-        (format!(" KEY={SECRET}"), "line 1: spaces around the name"),
-        (format!("KEY ={SECRET}"), "line 1: spaces around the name"),
-        (format!("KEY={SECRET}\0"), "line 1 holds a NUL byte"),
-        (
-            format!("# key\n{{\"KEY\": \"{SECRET}\"}}"),
-            "line 2 is not NAME=value (a JSON environment file must begin with `{`)",
-        ),
-    ] {
-        let got = parse_dotenv(text.as_bytes(), &approved)
-            .unwrap_err()
-            .to_string();
-        assert!(got.contains(error), "{got}");
-        assert!(got.starts_with("profile environment file "), "{got}");
-        assert!(!got.contains(SECRET) && !got.contains("UNLISTED"), "{got}");
-    }
-    let got = parse_dotenv(b"KEY=\xff", &approved)
-        .unwrap_err()
-        .to_string();
-    assert_eq!(got, "profile environment file is not UTF-8");
-}
-
 /// A `.env` file is read as dotenv unless it begins with `{` (JSON, as
 /// files from before dotenv hold), any other name as JSON; both private.
 #[test]
@@ -399,11 +335,6 @@ fn env_file_format_follows_its_name_and_first_byte() {
     private(&dotenv, "# {\nKEY={not json}\n");
     let got = with_file(&dotenv).env_with(runtime).unwrap();
     assert!(got.0.contains(&("KEY".into(), "{not json}".into())));
-    assert!(reads_as_dotenv(Path::new("a.env"), b"KEY=v"));
-    assert!(reads_as_dotenv(Path::new("a.env"), b""));
-    assert!(!reads_as_dotenv(Path::new("a.env"), b"\r\n {}"));
-    assert!(!reads_as_dotenv(Path::new("a.json"), b"KEY=v"));
-    assert!(!reads_as_dotenv(Path::new("env"), b"KEY=v"));
     private(&dotenv, "KEY=v\n");
     std::fs::set_permissions(&dotenv, Permissions::from_mode(0o644)).unwrap();
     let error = format!("{:#}", with_file(&dotenv).env_with(runtime).unwrap_err());
@@ -473,6 +404,30 @@ fn oauth_removes_the_provider_key_names() {
         let none = profile.launch_env_with(AuthMode::None, var).unwrap();
         assert_eq!(none.check, ModeCheck::None);
         assert_eq!(none.env.0, full.0);
+    }
+}
+
+/// A profile whose `args` pass Claude Code a settings file (`--settings`,
+/// `--settings=…`) is refused in `oauth`: no settings check reads that
+/// file. Other modes don't care.
+#[test]
+fn oauth_refuses_a_settings_file_in_the_args() {
+    for args in [r#"["--settings", "/s.json"]"#, r#"["--settings=/s.json"]"#] {
+        let p = profile(
+            "claude",
+            &format!("auth = [\"oauth\", \"none\"]\nargs = {args}"),
+        );
+        assert!(p.passes_settings(), "{args}");
+        let oauth = p.launch_env_with(AuthMode::Oauth, |_| None).unwrap();
+        assert_eq!(oauth.check, ModeCheck::SettingsArg, "{args}");
+        let none = p.launch_env_with(AuthMode::None, |_| None).unwrap();
+        assert_eq!(none.check, ModeCheck::None, "{args}");
+    }
+    for args in [r#"["--setting-sources", "user"]"#, r#"["--verbose"]"#, "[]"] {
+        let p = profile("claude", &format!("auth = [\"oauth\"]\nargs = {args}"));
+        assert!(!p.passes_settings(), "{args}");
+        let oauth = p.launch_env_with(AuthMode::Oauth, |_| None).unwrap();
+        assert_eq!(oauth.check, ModeCheck::SignIn, "{args}");
     }
 }
 
@@ -632,6 +587,50 @@ fn oversized_and_unreadable_settings_are_skipped() {
     assert!(!settings_key(&env, &workspace, false));
 }
 
+/// Claude Code's managed settings count whatever the setting sources: a
+/// key or helper there refuses an `oauth` launch too.
+#[test]
+fn managed_settings_that_set_a_key_are_found() {
+    let (dir, home, workspace) = settings_home(None);
+    let managed = dir.path().join("managed-settings.json");
+    let missing = dir.path().join("missing.json");
+    let env = env(&[("HOME", home.to_str().unwrap())]);
+    let found = |loads: bool| settings_key_in(&env, &workspace, loads, &[&missing, &managed]);
+    assert!(!found(false));
+    for settings in [
+        r#"{"apiKeyHelper": "/opt/key"}"#,
+        r#"{"env": {"ANTHROPIC_API_KEY": "x"}}"#,
+    ] {
+        std::fs::write(&managed, settings).unwrap();
+        assert!(found(false) && found(true), "{settings}");
+    }
+    std::fs::write(&managed, r#"{"permissions": {}}"#).unwrap();
+    assert!(!found(false));
+    assert_eq!(
+        MANAGED_SETTINGS,
+        [
+            "/etc/claude-code/managed-settings.json",
+            "/Library/Application Support/ClaudeCode/managed-settings.json",
+        ]
+    );
+}
+
+/// A settings file that is a FIFO (or any file not regular) is skipped at
+/// once: nothing opened blocks a launch's preparation.
+#[test]
+fn a_fifo_in_place_of_settings_never_blocks() {
+    let (_dir, home, workspace) = settings_home(None);
+    let fifo = home.join(".claude/settings.json");
+    let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: a valid path for the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let env = env(&[("HOME", home.to_str().unwrap())]);
+    let started = Instant::now();
+    assert!(!settings_key(&env, &workspace, false));
+    assert!(read_bounded(&fifo, 1024).is_none());
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
 const SIGNED_IN: &str =
     r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty"}"#;
 
@@ -723,14 +722,20 @@ fn codex_status_is_read_from_its_exit_and_first_line() {
         answer("echo 'Logged in using ChatGPT' >&2"),
         Check::SignedIn
     );
+    // A key the host set up, not a sign-in.
     assert_eq!(
         answer("echo 'Logged in using an API key - sk-proj-***ABCDE' >&2"),
-        Check::SignedIn
+        Check::SettingsKey
     );
     assert_eq!(answer("echo 'Not logged in' >&2\nexit 1"), Check::SignedOut);
     assert_eq!(answer("echo 'Not logged in'\nexit 1"), Check::SignedOut);
     for body in [
         "echo 'Not logged in' >&2\nexit 2",
+        "exit 0",
+        "echo 'Logged in using something else' >&2",
+        "echo 'Logged in using ChatGPT (team)' >&2",
+        "echo 'Logged in using ChatGPT' >&2\nexit 1",
+        "echo 'Logged in using an API key' >&2\nexit 2",
         "echo 'Error checking login status: denied' >&2\nexit 1",
         "printf 'warning\\nNot logged in\\n' >&2\nexit 1",
         "exit 1",
@@ -942,13 +947,23 @@ fn oauth_check_runs_the_settings_check_first() {
         "claude",
         &format!(": > {:?}\nprintf '%s' '{SIGNED_IN}'", ran.to_str().unwrap()),
     );
-    let codex = script(dir.path(), "codex", "exit 0");
+    let codex = script(dir.path(), "codex", "echo 'Logged in using ChatGPT' >&2");
     let agent = env(&[
         ("HOME", home.to_str().unwrap()),
         ("CLAUDE_CLI_BIN", claude.to_str().unwrap()),
         ("CODEX_CLI_BIN", codex.to_str().unwrap()),
     ]);
-    let check = |provider| oauth_check(provider, &agent, &workspace, true, Duration::from_secs(10));
+    let private = private_root(dir.path());
+    let check = |provider| {
+        oauth_check(
+            provider,
+            &agent,
+            &workspace,
+            true,
+            &private,
+            Duration::from_secs(10),
+        )
+    };
     assert_eq!(check(Provider::Claude), Check::SettingsKey);
     assert!(!ran.exists());
     assert_eq!(check(Provider::Codex), Check::SignedIn);
@@ -962,6 +977,7 @@ fn oauth_check_runs_the_settings_check_first() {
             &nothing,
             &workspace,
             true,
+            &private,
             Duration::from_secs(1)
         ),
         Check::NotChecked
@@ -973,7 +989,8 @@ fn oauth_check_runs_the_settings_check_first() {
 #[test]
 fn the_fake_clis_answer_the_status_check() {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let (_dir, home, workspace) = settings_home(None);
+    let (dir, home, workspace) = settings_home(None);
+    let private = private_root(dir.path());
     let fakes = [
         (Provider::Claude, "CLAUDE_CLI_BIN", "chat/fake-claude.sh"),
         (
@@ -986,15 +1003,11 @@ fn the_fake_clis_answer_the_status_check() {
     ];
     for (provider, var, fake) in fakes {
         let fake = fixtures.join(fake);
-        let keyed = match provider {
-            Provider::Claude => Check::SettingsKey,
-            Provider::Codex => Check::SignedIn,
-        };
         for (state, want) in [
             ("signed_in", Check::SignedIn),
             ("signed_out", Check::SignedOut),
-            ("key", keyed),
-            ("third_party", keyed),
+            ("key", Check::SettingsKey),
+            ("third_party", Check::SettingsKey),
         ] {
             let agent = env(&[
                 ("HOME", home.to_str().unwrap()),
@@ -1002,7 +1015,7 @@ fn the_fake_clis_answer_the_status_check() {
                 ("FAKE_AUTH_STATUS", state),
             ]);
             assert_eq!(
-                oauth_check(provider, &agent, &workspace, true, STATUS_TIMEOUT),
+                oauth_check(provider, &agent, &workspace, true, &private, STATUS_TIMEOUT),
                 want,
                 "{} {state}",
                 fake.display()
@@ -1024,11 +1037,72 @@ fn the_fake_clis_answer_the_status_check() {
             &hang,
             &workspace,
             false,
+            &private,
             Duration::from_millis(500)
         ),
         Check::NotChecked
     );
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// The status check runs in the workspace only while its configuration
+/// loads (a project's settings could run a key helper); otherwise in a
+/// fresh private directory under Atem's root (0700, removed after).
+#[test]
+fn the_status_check_runs_in_the_workspace_only_when_its_configuration_loads() {
+    let (dir, home, workspace) = settings_home(None);
+    let workspace = workspace.canonicalize().unwrap();
+    let pwd = dir.path().join("pwd");
+    let claude = script(
+        dir.path(),
+        "claude",
+        &format!(
+            "pwd -P > {:?}\nprintf '%s' '{SIGNED_IN}'",
+            pwd.to_str().unwrap()
+        ),
+    );
+    let agent = env(&[
+        ("HOME", home.to_str().unwrap()),
+        ("CLAUDE_CLI_BIN", claude.to_str().unwrap()),
+    ]);
+    let private = private_root(dir.path());
+    let ran_in = |loads: bool| {
+        let check = oauth_check(
+            Provider::Claude,
+            &agent,
+            &workspace,
+            loads,
+            &private,
+            Duration::from_secs(10),
+        );
+        assert_eq!(check, Check::SignedIn);
+        PathBuf::from(std::fs::read_to_string(&pwd).unwrap().trim_end())
+    };
+    assert_eq!(ran_in(true), workspace);
+    assert!(
+        !private.exists(),
+        "nothing made for the workspace's own check"
+    );
+    let elsewhere = ran_in(false);
+    let root = private.canonicalize().unwrap();
+    assert_eq!(elsewhere.parent(), Some(root.as_path()));
+    assert!(!elsewhere.exists(), "removed after the check");
+    let mode = std::fs::metadata(&private).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    // A root that isn't private is no place for it: not checked.
+    std::fs::set_permissions(&private, Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        oauth_check(
+            Provider::Claude,
+            &agent,
+            &workspace,
+            false,
+            &private,
+            Duration::from_secs(10)
+        ),
+        Check::NotChecked
+    );
+    assert!(private_dir(&private).is_err());
 }
 
 /// Each mode's check carried out (§2): `none` and Codex `env` launch
@@ -1039,7 +1113,13 @@ fn the_fake_clis_answer_the_status_check() {
 #[test]
 fn decide_carries_out_each_modes_check() {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let (_dir, home, workspace) = settings_home(None);
+    let (dir, home, workspace) = settings_home(None);
+    let private = private_root(dir.path());
+    let place = CheckPlace {
+        workspace: &workspace,
+        repo_config_loads: true,
+        private: &private,
+    };
     let fake = fixtures.join("chat/fake-claude.sh");
     let mode_env = |mode: AuthMode, check: ModeCheck, pairs: &[(&str, &str)]| ModeEnv {
         mode,
@@ -1055,11 +1135,15 @@ fn decide_carries_out_each_modes_check() {
         ),
         (ModeCheck::Key, Decision::Spawn(AuthCheck::Key)),
         (ModeCheck::NoKey, Decision::Refuse(Refusal::NoKey)),
+        (
+            ModeCheck::SettingsArg,
+            Decision::Refuse(Refusal::SettingsKey),
+        ),
     ] {
         let env = mode_env(AuthMode::Env, check, &[]);
         for after in [false, true] {
             assert_eq!(
-                decide(Provider::Claude, &env, &workspace, after, quick),
+                decide(Provider::Claude, &env, place, after, quick),
                 want,
                 "{check:?}"
             );
@@ -1104,12 +1188,12 @@ fn decide_carries_out_each_modes_check() {
             STATUS_TIMEOUT
         };
         assert_eq!(
-            decide(Provider::Claude, &env, &workspace, false, timeout),
+            decide(Provider::Claude, &env, place, false, timeout),
             want,
             "{state}"
         );
         assert_eq!(
-            decide(Provider::Claude, &env, &workspace, true, timeout),
+            decide(Provider::Claude, &env, place, true, timeout),
             after_sign_in,
             "{state} after a sign-in"
         );
@@ -1122,7 +1206,8 @@ fn decide_carries_out_each_modes_check() {
 /// reports signed in. A wrong code doesn't sign in.
 #[test]
 fn the_fake_clis_sign_in() {
-    use crate::runtime::sign_in::{SignIn, SignInConfig, SignInKind, SignInProvider, SignInState};
+    use crate::runtime::sign_in::{SignIn, SignInConfig, SignInProvider, SignInState};
+    use atem_client::session::agent_options::SignInKind;
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let wait = |sign_in: &mut SignIn, done: &dyn Fn(&SignInState) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -1135,9 +1220,9 @@ fn the_fake_clis_sign_in() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    let config = SignInConfig {
+    let config = |expiry: Duration| SignInConfig {
         link_timeout: Duration::from_secs(60),
-        expiry: Duration::from_secs(120),
+        expiry,
         cols: 1000,
     };
     let claude_fakes = ["chat/fake-claude.sh", "approvals/fake-agent.py"];
@@ -1148,7 +1233,8 @@ fn the_fake_clis_sign_in() {
         .chain(codex_fakes.iter().map(|f| (SignInProvider::Codex, *f)));
     for (provider, fake) in cases {
         for right in [true, false] {
-            let (_dir, home, workspace) = settings_home(None);
+            let (dir, home, workspace) = settings_home(None);
+            let private = private_root(dir.path());
             let auth = home.join("auth");
             std::fs::write(&auth, "signed_out\n").unwrap();
             let approve = home.join("approve");
@@ -1172,17 +1258,21 @@ fn the_fake_clis_sign_in() {
                 SignInProvider::Codex => Provider::Codex,
             };
             assert_eq!(
-                oauth_check(p, &agent, &workspace, true, STATUS_TIMEOUT),
+                oauth_check(p, &agent, &workspace, true, &private, STATUS_TIMEOUT),
                 Check::SignedOut
             );
+            // A Codex sign-in nobody approves ends at its expiry.
+            let expiry = match (provider, right) {
+                (SignInProvider::Codex, false) => Duration::from_secs(2),
+                _ => Duration::from_secs(120),
+            };
             let mut sign_in = SignIn::start_with(
-                config,
+                config(expiry),
                 provider,
                 Some(SignInKind::Console),
                 bin.to_str().unwrap(),
                 &agent,
                 &workspace,
-                1,
             )
             .unwrap();
             let open = wait(&mut sign_in, &|s| {
@@ -1226,8 +1316,6 @@ fn the_fake_clis_sign_in() {
                     );
                     if right {
                         std::fs::write(&approve, "").unwrap();
-                    } else {
-                        sign_in.cancel().unwrap();
                     }
                 }
             }
@@ -1238,7 +1326,7 @@ fn the_fake_clis_sign_in() {
                 Check::SignedOut
             };
             assert_eq!(
-                oauth_check(p, &agent, &workspace, true, STATUS_TIMEOUT),
+                oauth_check(p, &agent, &workspace, true, &private, STATUS_TIMEOUT),
                 want,
                 "{fake} {end:?}"
             );

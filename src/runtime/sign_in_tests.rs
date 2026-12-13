@@ -9,7 +9,6 @@ use std::path::PathBuf;
 /// The longest a "wait until" helper waits: slack for a loaded CI runner,
 /// and a hung test still ends.
 const WAIT: Duration = Duration::from_secs(60);
-const NOW_MS: u64 = 1_765_560_000_000;
 const CLAUDE_URL: &str = "https://claude.ai/oauth/authorize?code=true&client_id=c1&state=s1";
 
 // --- Parsing -----------------------------------------------------------------
@@ -255,26 +254,6 @@ fn a_device_user_code_is_two_groups_of_capitals_or_digits() {
 }
 
 #[test]
-fn a_code_is_1_to_4096_bytes_without_whitespace_or_controls() {
-    assert!(check_code("abc#DEF-123_x.y").is_ok());
-    assert!(check_code(&"a".repeat(4096)).is_ok());
-    for bad in [
-        "",
-        "a b",
-        "a\tb",
-        "ab\r",
-        "a\nb",
-        "a\u{7}b",
-        "a\u{a0}b",
-        "a\u{1b}[b",
-    ] {
-        let error = check_code(bad).unwrap_err().to_string();
-        assert!(bad.is_empty() || !error.contains(bad));
-    }
-    assert!(check_code(&"a".repeat(4097)).is_err());
-}
-
-#[test]
 fn the_output_keeps_only_the_newest_bytes_up_to_its_cap() {
     let mut output = Output::default();
     output.append(b"0123456789", 8);
@@ -290,16 +269,14 @@ fn the_output_keeps_only_the_newest_bytes_up_to_its_cap() {
 
 #[test]
 fn wire_names() {
-    for (kind, name) in [
-        (SignInKind::ClaudeAi, "claudeai"),
-        (SignInKind::Console, "console"),
-        (SignInKind::Sso, "sso"),
+    // The kinds are the core's (`SignInKind`); their flags are the login's.
+    for (kind, flag) in [
+        (SignInKind::Claudeai, "--claudeai"),
+        (SignInKind::Console, "--console"),
+        (SignInKind::Sso, "--sso"),
     ] {
-        assert_eq!(kind.as_str(), name);
-        assert_eq!(SignInKind::parse(name), Some(kind));
-        assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{name}\""));
+        assert_eq!(kind_flag(kind), flag);
     }
-    assert_eq!(SignInKind::parse("claude_ai"), None);
     for (provider, name) in [
         (SignInProvider::Claude, "claude"),
         (SignInProvider::Codex, "codex"),
@@ -315,9 +292,15 @@ fn wire_names() {
         (SignInFailure::LinkRejected, "sign_in_link_rejected"),
         (SignInFailure::NoLink, "sign_in_failed"),
         (SignInFailure::Expired, "sign_in_expired"),
-        (SignInFailure::Canceled, "sign_in_canceled"),
     ] {
-        assert_eq!(failure.refusal(), refusal);
+        assert_eq!(failure.refusal().as_str(), refusal);
+    }
+    // One allowlist: the core's.
+    for provider in [SignInProvider::Claude, SignInProvider::Codex] {
+        assert_eq!(
+            provider.domains(),
+            ao::Provider::from(provider).sign_in_domains()
+        );
     }
     for (state, name) in [
         (SignInState::Opening, "opening"),
@@ -407,15 +390,7 @@ fn start(
 ) -> SignIn {
     let deadline = Instant::now() + WAIT;
     loop {
-        match SignIn::start_with(
-            config,
-            provider,
-            kind,
-            bin.to_str().unwrap(),
-            env,
-            cwd,
-            NOW_MS,
-        ) {
+        match SignIn::start_with(config, provider, kind, bin.to_str().unwrap(), env, cwd) {
             Ok(sign_in) => return sign_in,
             Err(error)
                 if Instant::now() < deadline
@@ -510,14 +485,13 @@ fn a_claude_sign_in_opens_takes_the_code_and_exits() {
     let mut sign_in = start(
         config(),
         SignInProvider::Claude,
-        Some(SignInKind::ClaudeAi),
+        Some(SignInKind::Claudeai),
         &login,
         &env,
         &fake.root(),
     );
     assert_eq!(sign_in.provider(), SignInProvider::Claude);
-    assert_eq!(sign_in.kind(), Some(SignInKind::ClaudeAi));
-    assert_eq!(sign_in.expires_at(), NOW_MS + 2 * WAIT.as_millis() as u64);
+    assert_eq!(sign_in.kind(), Some(SignInKind::Claudeai));
     assert_eq!(
         poll_until_open(&mut sign_in),
         SignInState::Open {
@@ -547,7 +521,6 @@ fn a_claude_sign_in_opens_takes_the_code_and_exits() {
         SignInState::Exited { success: true }
     );
     assert!(is_gone(sign_in.process_id()));
-    assert!(sign_in.cancel().is_err());
     assert!(sign_in.submit_code("abc").is_err());
 }
 
@@ -637,7 +610,7 @@ exec sleep 30
     let mut sign_in = start(
         config(),
         SignInProvider::Claude,
-        Some(SignInKind::ClaudeAi),
+        Some(SignInKind::Claudeai),
         &login,
         &env,
         &fake.root(),
@@ -649,7 +622,7 @@ exec sleep 30
     );
     assert_eq!(
         SignInFailure::LinkRejected.refusal(),
-        "sign_in_link_rejected"
+        Refusal::SignInLinkRejected
     );
     let shown = format!("{sign_in:?} {:?}", sign_in.state());
     assert!(
@@ -671,7 +644,7 @@ fn no_link_within_the_link_timeout_fails() {
             ..config()
         },
         SignInProvider::Claude,
-        Some(SignInKind::ClaudeAi),
+        Some(SignInKind::Claudeai),
         &login,
         &env,
         &fake.root(),
@@ -719,7 +692,7 @@ fn a_link_printed_just_before_the_exit_is_still_read() {
     // Wait for the exit before the first poll: everything is read then.
     let pid = sign_in.process_id();
     let deadline = Instant::now() + WAIT;
-    while !matches!(wait_state(pid), Wait::Exited) {
+    while child_state(pid, false) != ChildState::Exited {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -735,39 +708,6 @@ wait
 "#;
 
 #[test]
-fn cancel_kills_the_whole_process_group() {
-    let fake = Fake::new();
-    let login = fake.login(SLOW_LOGIN);
-    let env = fake.env(&[]);
-    let mut sign_in = start(
-        config(),
-        SignInProvider::Claude,
-        Some(SignInKind::Sso),
-        &login,
-        &env,
-        &fake.root(),
-    );
-    assert_eq!(poll_until_open(&mut sign_in).name(), "open");
-    let helper: u32 = wait_for_file(&fake.path("CHILD_PID"))
-        .trim()
-        .parse()
-        .unwrap();
-    let pid = sign_in.process_id();
-    sign_in.cancel().unwrap();
-    assert_eq!(
-        sign_in.state(),
-        &SignInState::Failed(SignInFailure::Canceled)
-    );
-    assert!(is_gone(pid));
-    wait_dead(helper);
-    assert!(sign_in.cancel().is_err());
-    assert_eq!(
-        sign_in.poll(),
-        &SignInState::Failed(SignInFailure::Canceled)
-    );
-}
-
-#[test]
 fn expiry_kills_the_login() {
     let fake = Fake::new();
     let login = fake.login(SLOW_LOGIN);
@@ -779,12 +719,11 @@ fn expiry_kills_the_login() {
     let mut sign_in = start(
         config,
         SignInProvider::Claude,
-        Some(SignInKind::ClaudeAi),
+        Some(SignInKind::Claudeai),
         &login,
         &env,
         &fake.root(),
     );
-    assert_eq!(sign_in.expires_at(), NOW_MS + 700);
     let helper: u32 = wait_for_file(&fake.path("CHILD_PID"))
         .trim()
         .parse()
@@ -806,7 +745,7 @@ fn dropping_a_sign_in_kills_the_login() {
     let sign_in = start(
         config(),
         SignInProvider::Claude,
-        Some(SignInKind::ClaudeAi),
+        Some(SignInKind::Claudeai),
         &login,
         &env,
         &fake.root(),
@@ -819,6 +758,40 @@ fn dropping_a_sign_in_kills_the_login() {
     drop(sign_in);
     assert!(is_gone(pid));
     wait_dead(helper);
+}
+
+/// The login leads a session and process group of its own with the
+/// terminal as its controlling TTY (`portable-pty` starts it so, as it does
+/// an agent's): `/dev/tty` opens, and a group kill reaches everything it
+/// started.
+#[test]
+fn the_login_leads_its_own_group_on_its_terminal() {
+    let fake = Fake::new();
+    let login = fake.login(
+        r#"
+if : < /dev/tty 2>/dev/null; then tty=yes; else tty=no; fi
+pgid=$(ps -o pgid= -p $$ | tr -d ' ')
+printf '%s %s %s\n' "$tty" "$pgid" "$$" > "$ARGV_OUT.tmp" && mv "$ARGV_OUT.tmp" "$ARGV_OUT"
+printf 'https://auth.openai.com/codex/device\n   WXYZ-9876\n'
+"#,
+    );
+    let env = fake.env(&[]);
+    let mut sign_in = start(
+        config(),
+        SignInProvider::Codex,
+        None,
+        &login,
+        &env,
+        &fake.root(),
+    );
+    let pid = sign_in.process_id().to_string();
+    assert_eq!(
+        poll_until_finished(&mut sign_in),
+        SignInState::Exited { success: true }
+    );
+    let seen = wait_for_file(&fake.path("ARGV_OUT"));
+    let seen: Vec<&str> = seen.split_whitespace().collect();
+    assert_eq!(seen, ["yes", pid.as_str(), pid.as_str()]);
 }
 
 #[test]
@@ -846,15 +819,16 @@ printf 'https://auth.openai.com/codex/device\n   WXYZ-9876\n'
         .filter_map(|line| line.split_once('=').map(|(name, _)| name))
         .collect();
     let given: BTreeSet<&str> = env.0.iter().map(|(name, _)| name.as_str()).collect();
-    // What a shell sets itself.
-    let shell = ["PWD", "OLDPWD", "SHLVL", "_"];
+    // What a shell sets itself, and `SHELL`, which `portable-pty` gives
+    // every terminal it starts (an agent's too).
+    let shell = ["PWD", "OLDPWD", "SHLVL", "_", "SHELL"];
     for name in &names {
         assert!(
             given.contains(name) || shell.contains(name),
             "unexpected {name}"
         );
     }
-    for name in ["HOME", "SHELL", "TERM", "USER"] {
+    for name in ["HOME", "TERM", "USER"] {
         assert!(!names.contains(name), "{name} leaked");
     }
     assert_eq!(
@@ -876,7 +850,7 @@ printf '%s\n' "$@" > "$ARGV_OUT.tmp" && mv "$ARGV_OUT.tmp" "$ARGV_OUT"
     let cases = [
         (
             SignInProvider::Claude,
-            Some(SignInKind::ClaudeAi),
+            Some(SignInKind::Claudeai),
             "auth\nlogin\n--claudeai\n",
         ),
         (
@@ -910,7 +884,6 @@ fn a_claude_sign_in_needs_a_kind_and_a_login_that_exists() {
         login.to_str().unwrap(),
         &env,
         &fake.root(),
-        NOW_MS,
     )
     .unwrap_err();
     assert!(error.to_string().contains("kind"));
@@ -921,7 +894,6 @@ fn a_claude_sign_in_needs_a_kind_and_a_login_that_exists() {
             "atem-no-such-login",
             &env,
             &fake.root(),
-            NOW_MS,
         )
         .is_err()
     );
@@ -932,7 +904,6 @@ fn a_claude_sign_in_needs_a_kind_and_a_login_that_exists() {
             login.to_str().unwrap(),
             &env,
             &fake.path("missing"),
-            NOW_MS,
         )
         .is_err()
     );

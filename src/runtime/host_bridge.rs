@@ -3338,7 +3338,8 @@ impl HostBridge {
                     return Some(DispatchReport::Refused { detail });
                 }
                 let generation = session.chat.generation().to_string();
-                let input_count = session.input_count;
+                // A `model` switch's keys still going count as typed.
+                let input_count = session.draft_count();
                 let text =
                     match session
                         .chat

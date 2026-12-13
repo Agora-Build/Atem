@@ -162,6 +162,13 @@ impl PtyInput {
         self.inputs.load(Ordering::SeqCst)
     }
 
+    /// Typed keys left in the agent's input without their Enter
+    /// ([`KEYS_WITHOUT_ENTER`]): counted as terminal input from now, so a
+    /// draft check holds the next prompt.
+    pub fn typed_without_enter(&self) {
+        self.inputs.fetch_add(1, Ordering::SeqCst);
+    }
+
     pub fn respond(&self, data: Vec<u8>) -> Result<()> {
         self.enqueue(data)
     }
@@ -231,10 +238,12 @@ impl PtyInput {
     }
 
     /// `text` typed as keystrokes (never a paste), then Enter `enter_after`
-    /// later, as one fenced write (not counted as terminal input) held back
-    /// like a chat prompt: a session-v1 `model` switch's `/model <name>`
-    /// (designs/agent-auth.md §5). Its outcome is `Written` only once the
-    /// Enter is. Control characters are refused.
+    /// later, as one fenced write held back like a chat prompt: a
+    /// session-v1 `model` switch's `/model <name>` (designs/agent-auth.md
+    /// §5). Its outcome is `Written` only once the Enter is. Not counted as
+    /// terminal input while it goes; keys left without their Enter are
+    /// (the caller's [`PtyInput::typed_without_enter`]). Control characters
+    /// are refused.
     pub fn keys_fenced(
         &self,
         text: &str,
@@ -343,6 +352,51 @@ const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(test)]
 pub(crate) const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(6);
 
+/// What an unreaped child of this process is doing ([`child_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildState {
+    Running,
+    /// Exited, a zombie left for its `wait`: until then its pid, and so its
+    /// process group's id, can't be reused.
+    Exited,
+    /// Not ours to wait for (reaped elsewhere): its pid may be reused, so it
+    /// is never signalled.
+    Lost,
+}
+
+/// Whether our child `pid` has exited, leaving it unreaped (`WNOWAIT`) for
+/// its own `wait`; with `block`, waits until it has. Shared by the agent
+/// sessions here and the sign-in terminal (`runtime::sign_in`).
+pub(crate) fn child_state(pid: u32, block: bool) -> ChildState {
+    let flags = libc::WEXITED | libc::WNOWAIT | if block { 0 } else { libc::WNOHANG };
+    loop {
+        // SAFETY: a zeroed `siginfo_t` is valid for `waitid` to fill.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: plain syscall on our own child's pid with a valid out
+        // pointer; `WNOWAIT` leaves it to its `wait`.
+        let waited = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) };
+        if waited == 0 {
+            // SAFETY: `waitid` filled `info` (or, with `WNOHANG` and the
+            // child running, left it zeroed).
+            return match unsafe { info.si_pid() } {
+                0 => ChildState::Running,
+                _ => ChildState::Exited,
+            };
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return ChildState::Lost;
+        }
+    }
+}
+
+/// `signal` to the process group of `pid`, a PTY child that leads its own
+/// session (`setsid`, as `portable-pty` spawns it). The caller keeps `pid`
+/// unreaped ([`child_state`]), so the group's id can't have been reused.
+pub(crate) fn signal_group(pid: u32, signal: libc::c_int) {
+    // SAFETY: plain syscall.
+    unsafe { libc::killpg(pid as libc::pid_t, signal) };
+}
+
 fn stop_child(child: Arc<Mutex<Box<dyn Child + Send + Sync>>>) {
     std::thread::spawn(move || {
         // Serialize reaping and signalling (each under the lock): never signal
@@ -357,10 +411,8 @@ fn stop_child(child: Arc<Mutex<Box<dyn Child + Send + Sync>>>) {
                 // The PTY child owns a session/process group. Notify its tools too,
                 // and wake any stopped one (as the kernel does at a hangup), which
                 // would otherwise keep its SIGHUP pending, stopped, forever.
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGHUP);
-                    libc::kill(-(pid as i32), libc::SIGCONT);
-                }
+                signal_group(pid, libc::SIGHUP);
+                signal_group(pid, libc::SIGCONT);
             }
         }
         // A clean exit (the agent saves its session, runs its end hooks),
@@ -377,9 +429,7 @@ fn stop_child(child: Arc<Mutex<Box<dyn Child + Send + Sync>>>) {
                 // ignored the hangup would otherwise outlive the session.
                 #[cfg(unix)]
                 if let Some(pid) = child.process_id() {
-                    unsafe {
-                        libc::kill(-(pid as i32), libc::SIGKILL);
-                    }
+                    signal_group(pid, libc::SIGKILL);
                 }
                 let _ = child.kill();
                 return;
@@ -578,25 +628,7 @@ fn watch_exit(
         // It only waits and writes a byte.
         .stack_size(64 * 1024)
         .spawn(move || {
-            loop {
-                // SAFETY: a zeroed `siginfo_t` is valid for `waitid` to fill.
-                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                // SAFETY: plain syscall on our own child's pid with a valid out
-                // pointer.
-                let waited = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        pid as libc::id_t,
-                        &mut info,
-                        libc::WEXITED | libc::WNOWAIT,
-                    )
-                };
-                if waited == 0
-                    || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-                {
-                    break;
-                }
-            }
+            child_state(pid, true);
             // A byte, not only the closed end: a copy of this end another child
             // inherited (a fork before close-on-exec was set) can't keep the
             // reader waiting.
@@ -1097,6 +1129,9 @@ mod tests {
             FencedOutcome::Failed(KEYS_WITHOUT_ENTER.into())
         );
         assert_eq!(raising.writes, [b"/model opus".to_vec()]);
+        // Keys left without their Enter are terminal input from then on.
+        input.typed_without_enter();
+        assert_eq!(input.input_count(), 1);
     }
 
     #[test]

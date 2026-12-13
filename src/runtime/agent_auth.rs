@@ -7,10 +7,10 @@
 use super::host_work::Profile;
 use super::protocol::LaunchEnv;
 use crate::session::Provider;
-use anyhow::{Result, anyhow, bail};
-use atem_client::session::agent_options::{self as wire, AuthCheck, Refusal};
+use anyhow::{Result, anyhow};
+use atem_client::session::agent_options::{AuthCheck, Refusal, is_model_name};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -59,38 +59,9 @@ pub fn key_names(provider: Provider) -> &'static [&'static str] {
     }
 }
 
-/// How a launched agent authenticates to its provider.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AuthMode {
-    /// Atem doesn't handle sign-in: the environment as configured, no
-    /// removals, no checks (also a profile without `auth`).
-    None,
-    /// A key from the profile's environment.
-    Env,
-    /// The provider CLI's own sign-in on the host; keys removed.
-    Oauth,
-}
-
-impl AuthMode {
-    /// Its name in `runtime.toml` and on the wire.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AuthMode::None => "none",
-            AuthMode::Env => "env",
-            AuthMode::Oauth => "oauth",
-        }
-    }
-
-    /// `env`, `oauth` or `none`; anything else (`credentials` too) is none.
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "none" => Some(AuthMode::None),
-            "env" => Some(AuthMode::Env),
-            "oauth" => Some(AuthMode::Oauth),
-            _ => None,
-        }
-    }
-}
+/// How a launched agent authenticates to its provider: the core's one type
+/// (`runtime.toml`, the wire and the runtime share it).
+pub use atem_client::session::agent_options::AuthMode;
 
 /// A launch option the profile doesn't approve: host-work's `forbidden`,
 /// with this text.
@@ -115,27 +86,13 @@ impl std::fmt::Display for Unapproved {
     }
 }
 
-impl From<AuthMode> for wire::AuthMode {
-    fn from(mode: AuthMode) -> Self {
-        match mode {
-            AuthMode::None => wire::AuthMode::None,
-            AuthMode::Env => wire::AuthMode::Env,
-            AuthMode::Oauth => wire::AuthMode::Oauth,
-        }
-    }
-}
-
-impl From<wire::AuthMode> for AuthMode {
-    fn from(mode: wire::AuthMode) -> Self {
-        match mode {
-            wire::AuthMode::None => AuthMode::None,
-            wire::AuthMode::Env => AuthMode::Env,
-            wire::AuthMode::Oauth => AuthMode::Oauth,
-        }
-    }
-}
-
 impl std::error::Error for Unapproved {}
+
+/// `host_launch`'s `forbidden` detail for an `oauth` launch of a profile
+/// whose `args` pass `--settings`: a settings file the agent reads that no
+/// settings check sees, which can set a key or `apiKeyHelper`.
+pub const OAUTH_SETTINGS_ARG: &str =
+    "auth mode `oauth` is not available: the profile's args pass `--settings`";
 
 /// What a mode's environment leaves the launch to do (§2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,8 +105,11 @@ pub enum ModeCheck {
     NoKey,
     /// `env`, Codex: launch (check `not_checked`).
     NotChecked,
-    /// `oauth`: run [`oauth_check`] in the workspace before launching.
+    /// `oauth`: run [`oauth_check`] before launching.
     SignIn,
+    /// `oauth` for a profile whose `args` pass `--settings`
+    /// ([`Profile::passes_settings`]): refused (`settings_key`).
+    SettingsArg,
 }
 
 /// The agent's environment under a mode, and what is left to check.
@@ -224,6 +184,15 @@ impl Profile {
         args
     }
 
+    /// Whether its `args` pass Claude Code a settings file (`--settings`,
+    /// `--settings=…`): one no settings check reads, so an `oauth` launch
+    /// is refused.
+    pub fn passes_settings(&self) -> bool {
+        self.args
+            .iter()
+            .any(|arg| arg == "--settings" || arg.starts_with("--settings="))
+    }
+
     /// The agent's environment under `mode` (from [`Profile::auth_mode`]):
     /// [`Profile::env`], with the provider key names removed for `oauth`,
     /// and the check the mode leaves. `none` is exactly [`Profile::env`].
@@ -250,7 +219,11 @@ impl Profile {
             AuthMode::Oauth => {
                 let names = key_names(provider);
                 env.0.retain(|(name, _)| !names.contains(&name.as_str()));
-                ModeCheck::SignIn
+                if self.passes_settings() {
+                    ModeCheck::SettingsArg
+                } else {
+                    ModeCheck::SignIn
+                }
             }
         };
         Ok(ModeEnv { mode, env, check })
@@ -294,7 +267,7 @@ pub(super) fn profile_problem(p: &Profile) -> Option<String> {
         .model
         .iter()
         .chain(p.models.iter().flatten())
-        .find(|name| !model_name_ok(name))
+        .find(|name| !is_model_name(name))
     {
         return Some(format!("model {name:?}: {MODEL_NAME_RULE}"));
     }
@@ -329,14 +302,6 @@ pub(super) fn profile_problem(p: &Profile) -> Option<String> {
     None
 }
 
-/// 1–128 bytes of `[A-Za-z0-9._:/@\[\]-]` (`opus[1m]` fits).
-pub fn model_name_ok(name: &str) -> bool {
-    (1..=128).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._:/@[]-".contains(&b))
-}
-
 /// The arguments that choose `model`, appended after the profile's
 /// `args`: `--model <m>` for Claude Code, `-m <m>` for Codex.
 pub fn model_args(provider: Provider, model: &str) -> Vec<String> {
@@ -345,70 +310,6 @@ pub fn model_args(provider: Provider, model: &str) -> Vec<String> {
         Provider::Codex => "-m",
     };
     vec![flag.to_owned(), model.to_owned()]
-}
-
-/// Whether an `env_file` at `path` holding `bytes` is read as dotenv (§1):
-/// a name ending in `.env`, unless its first non-whitespace byte is `{`
-/// (JSON, as `.env` files written before dotenv hold).
-pub(super) fn reads_as_dotenv(path: &Path, bytes: &[u8]) -> bool {
-    path.file_name()
-        .is_some_and(|name| name.as_encoded_bytes().ends_with(b".env"))
-        && bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{')
-}
-
-/// A dotenv `env_file`'s variables (§1): blank lines, comments (first
-/// non-space character `#`) and `NAME=value` lines, the value literal but
-/// for one pair of matching surrounding quotes. Each name must be in
-/// `approved`, once. Errors name the line, never its text.
-pub(super) fn parse_dotenv(bytes: &[u8], approved: &[String]) -> Result<BTreeMap<String, String>> {
-    const FILE: &str = "profile environment file";
-    let text = std::str::from_utf8(bytes).map_err(|_| anyhow!("{FILE} is not UTF-8"))?;
-    let mut values = BTreeMap::new();
-    for (index, line) in text.split('\n').enumerate() {
-        let n = index + 1;
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let start = line.trim_start_matches([' ', '\t']);
-        if start.is_empty() || start.starts_with('#') {
-            continue;
-        }
-        if start
-            .strip_prefix("export")
-            .is_some_and(|rest| rest.starts_with([' ', '\t']))
-        {
-            bail!("{FILE} line {n}: `export` isn't supported, only NAME=value");
-        }
-        let Some((name, value)) = line.split_once('=') else {
-            let hint = if start.starts_with('{') {
-                " (a JSON environment file must begin with `{`)"
-            } else {
-                ""
-            };
-            bail!("{FILE} line {n} is not NAME=value{hint}");
-        };
-        if line.contains('\0') {
-            bail!("{FILE} line {n} holds a NUL byte");
-        }
-        if name.is_empty() {
-            bail!("{FILE} line {n} has no name before `=`");
-        }
-        if name.trim_matches([' ', '\t']) != name {
-            bail!("{FILE} line {n}: spaces around the name aren't allowed");
-        }
-        if !approved.iter().any(|a| a == name) {
-            bail!("{FILE} line {n}: the name is not in the profile's env_names");
-        }
-        let value = ['"', '\'']
-            .into_iter()
-            .find_map(|q| {
-                (value.len() >= 2 && value.starts_with(q) && value.ends_with(q))
-                    .then(|| &value[1..value.len() - 1])
-            })
-            .unwrap_or(value);
-        if values.insert(name.to_owned(), value.to_owned()).is_some() {
-            bail!("{FILE} line {n}: the name repeats an earlier line");
-        }
-    }
-    Ok(values)
 }
 
 fn var<'a>(env: &'a LaunchEnv, name: &str) -> Option<&'a str> {
@@ -420,15 +321,34 @@ fn var<'a>(env: &'a LaunchEnv, name: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
+/// Claude Code's managed settings, which every session reads whatever its
+/// setting sources: Linux's, then macOS's.
+pub const MANAGED_SETTINGS: &[&str] = &[
+    "/etc/claude-code/managed-settings.json",
+    "/Library/Application Support/ClaudeCode/managed-settings.json",
+];
+
 /// Whether a Claude Code settings file the agent would read sets a key
 /// itself (the settings check, §2): its `env` object names a provider key
-/// name, or it sets `apiKeyHelper`. Read: the user settings
+/// name, or it sets `apiKeyHelper`. Read: the managed settings
+/// ([`MANAGED_SETTINGS`]), the user settings
 /// (`$CLAUDE_CONFIG_DIR/settings.json` when `env` sets it, else
 /// `$HOME/.claude/settings.json`) and, when `repo_config_loads`,
 /// `<workspace>/.claude/settings.json` and `settings.local.json`. A missing,
-/// unreadable, non-JSON or over-1 MiB file is skipped. Pass whether the
-/// workspace's configuration actually loads in the agent.
+/// unreadable, non-JSON, over-1 MiB or not regular file is skipped. Pass
+/// whether the workspace's configuration actually loads in the agent.
 pub fn settings_key(env: &LaunchEnv, workspace: &Path, repo_config_loads: bool) -> bool {
+    let managed: Vec<&Path> = MANAGED_SETTINGS.iter().map(Path::new).collect();
+    settings_key_in(env, workspace, repo_config_loads, &managed)
+}
+
+/// [`settings_key`] with `managed` for the managed settings' paths.
+pub(super) fn settings_key_in(
+    env: &LaunchEnv,
+    workspace: &Path,
+    repo_config_loads: bool,
+    managed: &[&Path],
+) -> bool {
     let user = match var(env, "CLAUDE_CONFIG_DIR") {
         Some(dir) => Some(workspace.join(dir)),
         None => var(env, "HOME")
@@ -436,10 +356,8 @@ pub fn settings_key(env: &LaunchEnv, workspace: &Path, repo_config_loads: bool) 
             .or_else(dirs::home_dir)
             .map(|home| home.join(".claude")),
     };
-    let mut files: Vec<PathBuf> = user
-        .map(|dir| dir.join("settings.json"))
-        .into_iter()
-        .collect();
+    let mut files: Vec<PathBuf> = managed.iter().map(|path| path.to_path_buf()).collect();
+    files.extend(user.map(|dir| dir.join("settings.json")));
     if repo_config_loads {
         let project = workspace.join(".claude");
         files.push(project.join("settings.json"));
@@ -462,10 +380,22 @@ fn sets_key(file: &Path) -> bool {
             .is_some_and(|env| env.keys().any(|k| CLAUDE_KEY_NAMES.contains(&k.as_str())))
 }
 
+/// At most `limit` bytes of the regular file at `path`. Anything else (a
+/// FIFO, a device, a directory) is never read: checked before it is opened,
+/// opened non-blocking, and checked again on what was opened, so nothing
+/// can hold a launch's preparation.
 fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > limit {
+    use std::os::unix::fs::OpenOptionsExt;
+    let regular = |meta: &std::fs::Metadata| meta.is_file() && meta.len() <= limit;
+    if !std::fs::metadata(path).is_ok_and(|meta| regular(&meta)) {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().is_ok_and(|meta| regular(&meta)) {
         return None;
     }
     let mut bytes = Vec::new();
@@ -529,22 +459,53 @@ pub fn status(
     }
 }
 
+/// Where Atem runs a provider CLI apart from a workspace (§2, §4): a fresh
+/// private directory under `root` (made 0700 if missing), removed when
+/// dropped. The status check of a workspace whose configuration stays out
+/// runs there, and so does every login, so no project's settings reach
+/// either.
+pub fn private_dir(root: &Path) -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::DirBuilderExt;
+    match std::fs::DirBuilder::new().mode(0o700).create(root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    // The root as Atem made it: a directory of this user's, private.
+    let meta = std::fs::symlink_metadata(root)?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(std::io::Error::other(
+            "the sign-in directory is not private",
+        ));
+    }
+    tempfile::Builder::new().prefix("run-").tempdir_in(root)
+}
+
 /// An `oauth` launch's checks (§2) with its environment
 /// ([`ModeEnv::env`]): the settings check (Claude Code), then the status
-/// check. Blocking, up to `timeout` and the settings files' reads.
+/// check, in the workspace when `repo_config_loads`, else in a private
+/// directory under `private` ([`private_dir`]; none made: `not_checked`).
+/// Blocking, up to `timeout` and the settings files' reads.
 pub fn oauth_check(
     provider: Provider,
     env: &LaunchEnv,
     workspace: &Path,
     repo_config_loads: bool,
+    private: &Path,
     timeout: Duration,
 ) -> Check {
     if provider == Provider::Claude && settings_key(env, workspace, repo_config_loads) {
         return Check::SettingsKey;
     }
-    match bin(provider, env) {
-        Some(bin) => status(provider, &bin, env, workspace, timeout),
-        None => Check::NotChecked,
+    let Some(bin) = bin(provider, env) else {
+        return Check::NotChecked;
+    };
+    if repo_config_loads {
+        return status(provider, &bin, env, workspace, timeout);
+    }
+    match private_dir(private) {
+        Ok(dir) => status(provider, &bin, env, dir.path(), timeout),
+        Err(_) => Check::NotChecked,
     }
 }
 
@@ -564,14 +525,25 @@ pub enum Decision {
     SignIn,
 }
 
-/// The check `env` leaves ([`ModeEnv::check`]) carried out for a launch in
-/// `workspace`: an `oauth` launch's [`oauth_check`] runs here (blocking, up
-/// to `timeout`). `after_sign_in`: a sign-in for it just ended, so only
+/// Where a launch's checks run (§2): its workspace, whether the
+/// workspace's own agent configuration loads in the agent
+/// (`!no_repo_config`), and the root of Atem's private directories
+/// ([`private_dir`]).
+#[derive(Clone, Copy, Debug)]
+pub struct CheckPlace<'a> {
+    pub workspace: &'a Path,
+    pub repo_config_loads: bool,
+    pub private: &'a Path,
+}
+
+/// The check `env` leaves ([`ModeEnv::check`]) carried out for a launch at
+/// `place`: an `oauth` launch's [`oauth_check`] runs here (blocking, up to
+/// `timeout`). `after_sign_in`: a sign-in for it just ended, so only
 /// `signed_in` launches and anything else is `sign_in_failed`.
 pub fn decide(
     provider: Provider,
     env: &ModeEnv,
-    workspace: &Path,
+    place: CheckPlace<'_>,
     after_sign_in: bool,
     timeout: Duration,
 ) -> Decision {
@@ -579,9 +551,15 @@ pub fn decide(
         ModeCheck::None | ModeCheck::NotChecked => Decision::Spawn(AuthCheck::NotChecked),
         ModeCheck::Key => Decision::Spawn(AuthCheck::Key),
         ModeCheck::NoKey => Decision::Refuse(Refusal::NoKey),
-        // The workspace's own settings load: the worker adds no flag for
-        // `no_repo_config` yet (designs/agent-workspaces.md §8).
-        ModeCheck::SignIn => match oauth_check(provider, &env.env, workspace, true, timeout) {
+        ModeCheck::SettingsArg => Decision::Refuse(Refusal::SettingsKey),
+        ModeCheck::SignIn => match oauth_check(
+            provider,
+            &env.env,
+            place.workspace,
+            place.repo_config_loads,
+            place.private,
+            timeout,
+        ) {
             Check::SignedIn => Decision::Spawn(AuthCheck::SignedIn),
             _ if after_sign_in => Decision::Refuse(Refusal::SignInFailed),
             Check::SettingsKey => Decision::Refuse(Refusal::SettingsKey),
@@ -616,18 +594,28 @@ fn claude_status(code: Option<i32>, stdout: &[u8]) -> Check {
     }
 }
 
-/// Codex: exit 0 is signed in; exit 1 with a first line of `Not logged in`
-/// (Codex writes it to stderr) is signed out.
+/// Codex (its status goes to stderr): exit 0 with a first line of `Logged
+/// in using ChatGPT` is signed in, and with one of `Logged in using an API
+/// key…` a key the host set up (`settings_key`); exit 1 with `Not logged
+/// in` is signed out. Anything else (another login, a custom provider) is
+/// not checked.
 fn codex_status(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Check {
-    let first_line = |bytes: &[u8]| {
+    let first_line = |bytes: &'_ [u8]| -> Vec<u8> {
         bytes
             .split(|&b| b == b'\n')
             .next()
-            .is_some_and(|line| line.trim_ascii() == b"Not logged in")
+            .unwrap_or_default()
+            .trim_ascii()
+            .to_vec()
     };
+    let lines = [first_line(stdout), first_line(stderr)];
+    let any = |test: &dyn Fn(&[u8]) -> bool| lines.iter().any(|line| test(line));
     match code {
-        Some(0) => Check::SignedIn,
-        Some(1) if first_line(stdout) || first_line(stderr) => Check::SignedOut,
+        Some(0) if any(&|line| line == b"Logged in using ChatGPT") => Check::SignedIn,
+        Some(0) if any(&|line| line.starts_with(b"Logged in using an API key")) => {
+            Check::SettingsKey
+        }
+        Some(1) if any(&|line| line == b"Not logged in") => Check::SignedOut,
         _ => Check::NotChecked,
     }
 }

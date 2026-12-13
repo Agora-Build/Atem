@@ -491,6 +491,7 @@ impl HostBridge {
             auth,
             model,
             after_sign_in: false,
+            private: self.sign_in_root(),
         };
         self.work.pending.insert(
             status.request_id,
@@ -504,6 +505,7 @@ impl HostBridge {
                 permit,
                 local_route: None,
                 delegated: Some(Self::delegated_pending(start, &handout)),
+                signing_in: false,
             },
         );
         self.work.launches.push_back(handout);

@@ -673,7 +673,9 @@ pub fn decode_broker(line: &str) -> Result<BrokerMsg, String> {
         BrokerMsg::KnownApprovals { request_ids } if request_ids.len() > 1024 => {
             return Err("too many approvals".into());
         }
-        BrokerMsg::Model { model, .. } if !super::agent_auth::model_name_ok(model) => {
+        BrokerMsg::Model { model, .. }
+            if !atem_client::session::agent_options::is_model_name(model) =>
+        {
             return Err("not a model name".into());
         }
         _ => {}

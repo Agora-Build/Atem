@@ -8,7 +8,9 @@
 #   $FAKE_MODEL_FILE when set;
 # - a prompt while signed out ($FAKE_AUTH_STATUS=signed_out, or the contents of
 #   $FAKE_PROMPT_AUTH_FILE when that file exists): Claude Code's
-#   "Not logged in · Please run /login", on the screen and in the transcript.
+#   "Not logged in · Please run /login", on the screen and in the transcript;
+# - after a turn, while $FAKE_DIALOG_FILE exists: a permission dialog as
+#   Claude Code draws it ("Do you want to …", "Esc to cancel"), left open.
 # `auth status --json` is answered first, as Claude Code 2.1.346 answers it,
 # by $FAKE_AUTH_STATUS: signed_in (default), signed_out, key, third_party, or
 # hang (sleeps past Atem's 15 s timeout); the content of $FAKE_AUTH_FILE
@@ -127,6 +129,9 @@ while IFS= read -r line; do
             # the transcript end alone must make the session ready.
             sleep 0.3
             fire "{\"hook_event_name\":\"Stop\",\"session_id\":\"$session\"}"
+            if [ -n "$FAKE_DIALOG_FILE" ] && [ -f "$FAKE_DIALOG_FILE" ]; then
+                printf 'Do you want to make this edit to notes.md?\r\n> 1. Yes\r\n  2. No\r\n\r\nEsc to cancel\r\n'
+            fi
             ;;
         "/model "*)
             model=${line#/model }

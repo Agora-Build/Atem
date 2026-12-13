@@ -1005,10 +1005,18 @@ impl Worker {
                 }
             }
             Some(PtyEvent::Fenced { sequence, outcome }) => {
-                if let Some(model) = self.model_writes.remove(&sequence)
-                    && matches!(outcome, FencedOutcome::Written(_))
-                {
-                    self.model_switched(model);
+                if let Some(model) = self.model_writes.remove(&sequence) {
+                    match &outcome {
+                        FencedOutcome::Written(_) => self.model_switched(model),
+                        // Typed, its Enter not written: the keys sit in the
+                        // agent's input, a draft (designs/agent-auth.md §5).
+                        FencedOutcome::Failed(error)
+                            if error == crate::pty_session::KEYS_WITHOUT_ENTER =>
+                        {
+                            self.input.typed_without_enter();
+                        }
+                        _ => {}
+                    }
                 }
                 let message = match outcome {
                     FencedOutcome::Written(n) => WorkerMsg::WriteResult {

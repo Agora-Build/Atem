@@ -54,8 +54,9 @@ fn distinct<T: PartialEq>(items: &[T]) -> bool {
 }
 
 /// How a launched agent authenticates to its provider (§1, §2). The
-/// reserved `credentials` isn't one: it reads as no mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// reserved `credentials` isn't one: it reads as no mode. The one type the
+/// wire, `runtime.toml` and the runtime share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthMode {
     /// The profile's environment, checked for a key (`claude`).
@@ -65,6 +66,24 @@ pub enum AuthMode {
     /// Atem doesn't handle sign-in: the CLI runs as the host has it set up
     /// (a profile without `auth`).
     None,
+}
+
+impl AuthMode {
+    /// Its name on the wire and in `runtime.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthMode::Env => "env",
+            AuthMode::Oauth => "oauth",
+            AuthMode::None => "none",
+        }
+    }
+
+    /// `env`, `oauth` or `none`; anything else (`credentials` too) is none.
+    pub fn parse(name: &str) -> Option<Self> {
+        [AuthMode::Env, AuthMode::Oauth, AuthMode::None]
+            .into_iter()
+            .find(|mode| mode.as_str() == name)
+    }
 }
 
 /// One profile's modes and models, as `host_agent_options` lists them.
@@ -128,6 +147,20 @@ pub enum Refusal {
     SignInExpired,
     SignInLinkRejected,
     SignInCanceled,
+}
+
+impl Refusal {
+    /// Its name on the wire (a report's `refusal`), and in `runtime.log`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Refusal::NoKey => "no_key",
+            Refusal::SettingsKey => "settings_key",
+            Refusal::SignInFailed => "sign_in_failed",
+            Refusal::SignInExpired => "sign_in_expired",
+            Refusal::SignInLinkRejected => "sign_in_link_rejected",
+            Refusal::SignInCanceled => "sign_in_canceled",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,13 +236,32 @@ pub enum SignInState {
     Verifying,
 }
 
-/// Claude Code's login choices (`claude auth login --claudeai|--console|--sso`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Claude Code's login choices (`claude auth login --claudeai|--console|--sso`),
+/// as its own login menu offers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignInKind {
     Claudeai,
     Console,
     Sso,
+}
+
+impl SignInKind {
+    /// Every kind, in the order a `choose` lists them.
+    pub const ALL: [SignInKind; 3] = [SignInKind::Claudeai, SignInKind::Console, SignInKind::Sso];
+
+    /// Its name on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SignInKind::Claudeai => "claudeai",
+            SignInKind::Console => "console",
+            SignInKind::Sso => "sso",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == name)
+    }
 }
 
 /// Whether the page's code is pasted back (`required`, Claude) or the page
@@ -318,11 +370,18 @@ pub enum SignInAction {
 #[serde(transparent)]
 pub struct SignInCode(pub String);
 
+/// A sign-in code: 1–4096 bytes, no whitespace or control character. The
+/// one check the wire and the login terminal share.
+pub fn is_sign_in_code(code: &str) -> bool {
+    (1..=MAX_SIGN_IN_CODE_BYTES).contains(&code.len())
+        && !code.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 impl SignInCode {
-    /// 1–4096 bytes, no whitespace or control character.
+    /// 1–4096 bytes, no whitespace or control character
+    /// ([`is_sign_in_code`]).
     pub fn valid(&self) -> bool {
-        (1..=MAX_SIGN_IN_CODE_BYTES).contains(&self.0.len())
-            && !self.0.chars().any(|c| c.is_whitespace() || c.is_control())
+        is_sign_in_code(&self.0)
     }
 
     pub fn as_str(&self) -> &str {
@@ -404,11 +463,36 @@ mod tests {
             (AuthMode::None, "none"),
         ] {
             assert_eq!(serde_json::to_value(mode).unwrap(), json!(wire));
+            assert_eq!((mode.as_str(), AuthMode::parse(wire)), (wire, Some(mode)));
         }
         for refused in ["credentials", "native", "default", "Env", ""] {
             assert!(
                 serde_json::from_value::<AuthMode>(json!(refused)).is_err(),
                 "{refused}"
+            );
+            assert_eq!(AuthMode::parse(refused), None, "{refused}");
+        }
+    }
+
+    /// Each kind's and refusal's name is the one serde writes.
+    #[test]
+    fn kinds_and_refusals_name_themselves_as_on_the_wire() {
+        for kind in SignInKind::ALL {
+            assert_eq!(serde_json::to_value(kind).unwrap(), json!(kind.as_str()));
+            assert_eq!(SignInKind::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(SignInKind::parse("claude_ai"), None);
+        for refusal in [
+            Refusal::NoKey,
+            Refusal::SettingsKey,
+            Refusal::SignInFailed,
+            Refusal::SignInExpired,
+            Refusal::SignInLinkRejected,
+            Refusal::SignInCanceled,
+        ] {
+            assert_eq!(
+                serde_json::to_value(refusal).unwrap(),
+                json!(refusal.as_str())
             );
         }
     }

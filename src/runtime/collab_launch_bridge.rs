@@ -310,6 +310,7 @@ impl HostBridge {
                     // remote sender's launch on message would need one
                     // (design I.4.3, "Launches", "As built in step 4").
                     delegated: None,
+                    signing_in: false,
                 },
             );
             let (auth, model) = profile.launch_defaults();
@@ -325,6 +326,7 @@ impl HostBridge {
                 auth,
                 model,
                 after_sign_in: false,
+                private: self.sign_in_root(),
             });
         }
     }
