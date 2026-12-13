@@ -2126,6 +2126,7 @@ What it does now:
 | `atem-envelope` (a host sender's request, cancel or complete; planned, host-work-v1 §11.5) | `atem-envelope-v1`; its sealed part's HPKE `info` begins with the seal label `atem-envelope-seal-v1` | the sending host's `host_channel_key` (its newest `add_host`'s `host_key`) |
 | `atem-result` (the status or result sent back; planned, host-work-v1 §11.5) | `atem-result-v1`; seal label `atem-result-seal-v1` | the `host_channel_key` of the host that ran the work |
 | `atem-station-binding` (a native manager's Station binding proof; delegated host-work III.5 (b), Atem's answer on #120 comment 7207827118) | `atem-station-binding-v1` | a current native member holding `manage` at the verifier's head (`member:<device_id>`), its `auth_key`, with a fresh confirmation every time; the body is the Station's challenge, exactly (`atem_client::station_binding`). A host signs none |
+| (account Credentials' statements; planned, e2e-encryption.md "Credentials formats (build step 5)", Atem #236) | `atem-cred-row-v1`, `atem-cred-manifest-v1`, `atem-scope-directory-v1`, `atem-cred-grant-v1`, each over fields, never a body: the statement is `enc([label, f1, …])` exactly as that section lists its fields | a current native member holding `manage` at the verifier's committed head, whose `auth_key` is P-256, named by the statement's `signer` (owner decision 2026-12-13), with a fresh confirmation every time. A host signs none |
 
 Other domain strings (never signing inputs of another kind):
 `atem-membership-hash-v1`, `atem-browser-grant-hash-v1`,
@@ -2136,10 +2137,15 @@ Other domain strings (never signing inputs of another kind):
 `atem-recovery-kit-v2`, `atem-recovery-kit-tag-v1`,
 `atem-k-backup-hash-v1`, `atem-recovery-sign-v1`, `atem-safety-code-v2`,
 and, planned, the mailbox seals `atem-envelope-seal-v1` and
-`atem-result-seal-v1` (host-work-v1 §11.5).
+`atem-result-seal-v1` (host-work-v1 §11.5), and account Credentials'
+`atem-cred-v1` and `atem-cred-name-v1` (associated data),
+`atem-cred-grant-info-v1` (HPKE `info`), `atem-idx-name-v1` and
+`atem-idx-scope-v1` (HKDF `info`) (e2e-encryption.md "Credentials formats
+(build step 5)").
 Vectors: `r9-vectors-encoding`, `r9-vectors-keys`; control records:
 `r9-vectors-host-work-control`; the envelopes and results,
-`r9-vectors-host-envelope`.
+`r9-vectors-host-envelope`; account Credentials:
+`designs/protocol/fixtures/credentials/credentials-v1.json`.
 
 ### R9.2 The membership log
 

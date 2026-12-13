@@ -25,9 +25,16 @@ of src/memory/kat_tests.rs. So its primitives are the ones the shared core
 (`atem_client::credentials`, to be written) uses, and a mismatch there is a
 format question, not a primitive one.
 
-The resolution cases (`resolve_anthropic`, `cred_get`) are derived by the
-rules of "The `credentials` launch mode" and "Reading", written here as
-small functions, not hand-typed.
+Every expectation is derived, not hand-typed: a strict reader written
+here (the statements' parsers, the host's signer classes against a modelled
+committed device list, the signature, then the account, device and `c1.`
+checks) gives each refusal's class and effect, and refuses unless it is the
+class the case was built for; a read model gives each whole read's outcome
+(the floor, the directory's pins, the manifest, the row); a floor model
+gives each step of a floor's sequence; and the rules of "The `credentials`
+launch mode" and "Reading" give the resolution cases (`resolve_anthropic`,
+`cred_get`). `remote_label` and `project_key_of_remote` are written again
+from `atem_client::project`.
 
 Usage:
   python3 -I scripts/gen-cred-vectors.py OUT.json          # write
@@ -299,6 +306,9 @@ def self_check():
 
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+KID_RE = re.compile(r"[0-9a-f]{8}")
+MAX_ENTRIES = 1024
 
 
 def name_ok(name):
@@ -307,6 +317,37 @@ def name_ok(name):
 
 def ascii_lower(name):
     return name.translate({c: c + 32 for c in range(ord("A"), ord("Z") + 1)})
+
+
+def remote_label(url):
+    """`atem_client::project::remote_label`, written again from its doc."""
+    u = url.strip()
+    if not u:
+        return None
+    if "://" in u:
+        rest = u[u.index("://") + 3 :]
+        authority, _, path = rest.partition("/")
+        host = authority.rsplit("@", 1)[-1]
+        if ":" in host:
+            h, port = host.rsplit(":", 1)
+            if re.fullmatch(r"[0-9]+", port):
+                host = h
+    elif ":" in u:
+        left, path = u.split(":", 1)
+        host = left.rsplit("@", 1)[-1]
+    else:
+        return None
+    path = path.strip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    if not host or not path:
+        return None
+    return f"{host}/{path}"
+
+
+def project_key_of_remote(url):
+    label = remote_label(url)
+    return label.lower() if label is not None else None
 
 
 def i_name(index_key):
@@ -322,7 +363,6 @@ def scope_input(project_key):
     if project_key is None:
         return enc(["global"])
     assert project_key and not project_key.startswith("local:")
-    assert project_key == project_key.lower()
     return enc(["project", project_key])
 
 
@@ -369,12 +409,13 @@ def manifest_statement(account, signer, scope, kid, counter, entries):
     return enc(fields)
 
 
-def directory_entry(scope, manifest_counter):
-    return enc([scope, u64(manifest_counter)])
+def directory_entry(scope, manifest_counter, manifest_hash, kid):
+    return enc([scope, u64(manifest_counter), manifest_hash, kid])
 
 
 def directory_statement(account, signer, counter, index_kid, entries):
-    """`entries`: (scope_hmac, manifest counter); sorted by scope_hmac here."""
+    """`entries`: (scope_hmac, manifest counter, manifest hash, kid); sorted
+    by scope_hmac here."""
     fields = ["atem-scope-directory-v1", account, signer, u64(counter), index_kid]
     fields += [directory_entry(*e) for e in sorted(entries, key=lambda e: e[0])]
     return enc(fields)
@@ -405,181 +446,600 @@ def sealed_hash(encapped, ciphertext):
     return sha256(enc([encapped, ciphertext]))
 
 
+# ------------------------------------------ the reader (the refusals)
+
+
+class Refused(Exception):
+    """A reader's refusal: its class, the exit code (or "ignored" for a
+    grant), and why."""
+
+    def __init__(self, cls, reason):
+        super().__init__(reason)
+        self.cls = cls
+        self.reason = reason
+
+
+EXIT_OF = {
+    "malformed": 6,
+    "bad_signature": 6,
+    "signer_not_manager": 6,
+    "signer_not_p256": 6,
+    "mismatch": 6,
+    "signer_unknown": 1,
+}
+
+
+def dec(data):
+    fields, i = [], 0
+    while i < len(data):
+        if len(data) - i < 4:
+            raise Refused("malformed", "truncated")
+        n = int.from_bytes(data[i : i + 4], "big")
+        i += 4
+        if len(data) - i < n:
+            raise Refused("malformed", "truncated")
+        fields.append(data[i : i + n])
+        i += n
+    return fields
+
+
+def _text(field, what):
+    try:
+        out = field.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused("malformed", f"{what} is not UTF-8") from None
+    if not out:
+        raise Refused("malformed", f"{what} is empty")
+    return out
+
+
+def _id(field, what):
+    out = _text(field, what)
+    if not ID_RE.fullmatch(out):
+        raise Refused("malformed", f"{what} is outside the id rule")
+    return out
+
+
+def _kid(field, what):
+    out = _text(field, what)
+    if not KID_RE.fullmatch(out):
+        raise Refused("malformed", f"{what} isn't 8 lowercase hex characters")
+    return out
+
+
+def _u64(field, what, low=1):
+    if len(field) != 8:
+        raise Refused("malformed", f"{what} isn't 8 bytes")
+    out = int.from_bytes(field, "big")
+    if out < low:
+        raise Refused("malformed", f"{what} is {out}")
+    return out
+
+
+def _b32(field, what):
+    if len(field) != 32:
+        raise Refused("malformed", f"{what} isn't 32 bytes")
+    return field
+
+
+def _label(fields, label):
+    if not fields or fields[0] != label.encode():
+        raise Refused("malformed", "unexpected label")
+
+
+def _ascending(keys, what):
+    for a, b in zip(keys, keys[1:]):
+        if not a < b:
+            raise Refused("malformed", f"{what} not in strictly ascending order")
+
+
+def parse_row(data):
+    f = dec(data)
+    _label(f, "atem-cred-row-v1")
+    if len(f) != 9:
+        raise Refused("malformed", f"a row has 9 fields, not {len(f)}")
+    return {
+        "account": _text(f[1], "account"),
+        "signer": _id(f[2], "signer"),
+        "scope_hmac": _b32(f[3], "scope_hmac"),
+        "kid": _kid(f[4], "kid"),
+        "name_hmac": _b32(f[5], "name_hmac"),
+        "version": _u64(f[6], "version"),
+        "ct_hash": _b32(f[7], "ct_hash"),
+        "name_ct_hash": _b32(f[8], "name_ct_hash"),
+    }
+
+
+def parse_manifest(data):
+    f = dec(data)
+    _label(f, "atem-cred-manifest-v1")
+    if len(f) < 6:
+        raise Refused("malformed", "a manifest has at least 6 fields")
+    if len(f) - 6 > MAX_ENTRIES:
+        raise Refused("malformed", "more than 1,024 entries")
+    out = {
+        "account": _text(f[1], "account"),
+        "signer": _id(f[2], "signer"),
+        "scope_hmac": _b32(f[3], "scope_hmac"),
+        "kid": _kid(f[4], "kid"),
+        "counter": _u64(f[5], "counter"),
+        "entries": {},
+    }
+    keys = []
+    for raw in f[6:]:
+        e = dec(raw)
+        if len(e) != 3:
+            raise Refused("malformed", f"a manifest entry has 3 parts, not {len(e)}")
+        nh = _b32(e[0], "name_hmac")
+        out["entries"][nh] = (_u64(e[1], "version"), _b32(e[2], "ct_hash"))
+        keys.append(nh)
+    _ascending(keys, "entries")
+    return out
+
+
+def parse_directory(data):
+    f = dec(data)
+    _label(f, "atem-scope-directory-v1")
+    if len(f) < 5:
+        raise Refused("malformed", "a directory has at least 5 fields")
+    if len(f) - 5 > MAX_ENTRIES:
+        raise Refused("malformed", "more than 1,024 entries")
+    out = {
+        "account": _text(f[1], "account"),
+        "signer": _id(f[2], "signer"),
+        "counter": _u64(f[3], "counter"),
+        "index_kid": _kid(f[4], "index_kid"),
+        "entries": {},
+    }
+    keys = []
+    for raw in f[5:]:
+        e = dec(raw)
+        if len(e) != 4:
+            raise Refused("malformed", f"a directory entry has 4 parts, not {len(e)}")
+        sh = _b32(e[0], "scope_hmac")
+        out["entries"][sh] = (
+            _u64(e[1], "manifest counter"),
+            _b32(e[2], "manifest_hash"),
+            _kid(e[3], "kid"),
+        )
+        keys.append(sh)
+    _ascending(keys, "entries")
+    return out
+
+
+def parse_grant(data):
+    f = dec(data)
+    _label(f, "atem-cred-grant-v1")
+    if len(f) != 10:
+        raise Refused("malformed", f"a grant has 10 fields, not {len(f)}")
+    kind = _text(f[3], "type")
+    if kind not in ("index", "scope"):
+        raise Refused("malformed", "type is neither index nor scope")
+    scope = f[7]
+    if kind == "index" and scope:
+        raise Refused("malformed", "an index grant names a scope")
+    if kind == "scope":
+        _b32(scope, "scope_hmac")
+    return {
+        "account": _text(f[1], "account"),
+        "signer": _id(f[2], "signer"),
+        "type": kind,
+        "device_id": _id(f[4], "device_id"),
+        "device_pub": _b32(f[5], "device_pub"),
+        "kid": _kid(f[6], "kid"),
+        "scope_hmac": scope,
+        "dir_counter": _u64(f[8], "dir_counter"),
+        "sealed_hash": _b32(f[9], "sealed_hash"),
+    }
+
+
+PARSERS = {
+    "row": parse_row,
+    "manifest": parse_manifest,
+    "directory": parse_directory,
+    "grant": parse_grant,
+}
+
+
+def check_signer(members, signer):
+    """The host's signer classes, at its committed device-list head."""
+    m = members.get(signer)
+    if m is None:
+        raise Refused("signer_unknown", "the signer isn't in this host's committed device list")
+    if m["state"] == "removed" or m["kind"] == "service" or "manage" not in m["roles"]:
+        raise Refused("signer_not_manager", "the signer isn't a current member holding manage")
+    if m["alg"] != "p256":
+        raise Refused("signer_not_p256", "the signer's auth_key isn't P-256")
+    return m
+
+
+def verify_statement(members, kind, statement, signature, context):
+    """Parse, then the signer's class, then the signature, then the context:
+    the order a host reads one statement in."""
+    parsed = PARSERS[kind](statement)
+    m = check_signer(members, parsed["signer"])
+    if len(signature) != 64:
+        raise Refused("bad_signature", "a signature is 64 bytes")
+    if not p256_verify(m["pub"], signature, statement):
+        raise Refused("bad_signature", "the signature doesn't verify with the signer's auth_key (low S)")
+    if parsed["account"] != context["account"]:
+        raise Refused("mismatch", "another account")
+    if kind == "grant" and (
+        parsed["device_id"] != context["device_id"] or parsed["device_pub"] != context["device_pub"]
+    ):
+        raise Refused("mismatch", "a grant for another device")
+    if kind == "row" and "value_c1" in context:
+        text = context["value_c1"]
+        if text.split(".")[1] != parsed["kid"]:
+            raise Refused("mismatch", "the value's c1. kid isn't the row's kid")
+        if ct_hash(text) != parsed["ct_hash"]:
+            raise Refused("mismatch", "ct_hash isn't the SHA-256 of the value's c1. text")
+    return parsed
+
+
+def expected_effect(members, kind, statement, signature, context):
+    try:
+        verify_statement(members, kind, statement, signature, context)
+    except Refused as r:
+        effect = {"class": r.cls, "reason": r.reason}
+        if kind == "grant":
+            effect["grant"] = "ignored"
+        else:
+            effect["exit"] = EXIT_OF[r.cls]
+        return effect
+    return {"accepted": True}
+
+
+# --------------------------------------------- floors and reads
+
+
+def floor_grant(floor, dir_counter):
+    """A grant's dir_counter raises the counter and clears the hash."""
+    counter, _ = floor
+    return (dir_counter, None) if dir_counter > counter else floor
+
+
+def floor_directory(floor, counter, digest):
+    """(new floor, None) or (floor, why refused)."""
+    f_counter, f_hash = floor
+    if counter < f_counter:
+        return floor, f"directory counter {counter} is below this host's floor {f_counter}"
+    if counter == f_counter and f_hash is not None and f_hash != digest:
+        return floor, f"another directory at this host's floor {f_counter}"
+    return (counter, digest), None
+
+
+def read_model(members, context, case):
+    """One `atem cred get`'s checks on its directory, the scope's manifest
+    and the row, after the grants (every grant here is valid and current)."""
+    floor = (case["floor"]["counter"], case["floor"]["hash"])
+    for dc in case["grant_dir_counters"]:
+        floor = floor_grant(floor, dc)
+    try:
+        d_bytes = case["directory"]["statement"]
+        d = verify_statement(members, "directory", d_bytes, case["directory"]["signature"], context)
+        floor, why = floor_directory(floor, d["counter"], sha256(d_bytes))
+        if why:
+            raise Refused("mismatch", why)
+        pin = d["entries"].get(case["scope_hmac"])
+        assert pin is not None, "the read's scope is in its directory"
+        m_bytes = case["manifest"]["statement"]
+        m = verify_statement(members, "manifest", m_bytes, case["manifest"]["signature"], context)
+        if m["scope_hmac"] != case["scope_hmac"]:
+            raise Refused("mismatch", "the manifest's scope_hmac isn't the scope asked for (not in the directory)")
+        if m["counter"] != pin[0]:
+            raise Refused("mismatch", "the manifest counter isn't the directory's pin")
+        if sha256(m_bytes) != pin[1]:
+            raise Refused("mismatch", "the manifest's hash isn't the directory's pin")
+        if m["kid"] != pin[2]:
+            raise Refused("mismatch", "the manifest's kid isn't the directory's pin")
+        entry = m["entries"].get(case["name_hmac"])
+        assert entry is not None, "the read's name is listed"
+        r_bytes = case["row"]["statement"]
+        r = verify_statement(
+            members, "row", r_bytes, case["row"]["signature"], dict(context, value_c1=case["value_c1"])
+        )
+        if r["scope_hmac"] != m["scope_hmac"]:
+            raise Refused("mismatch", "the row's scope_hmac isn't its manifest's")
+        if (r["name_hmac"], r["version"], r["ct_hash"]) != (case["name_hmac"], entry[0], entry[1]):
+            raise Refused("mismatch", "the row isn't its manifest entry")
+        if r["kid"] != m["kid"]:
+            raise Refused("mismatch", "the row's kid isn't its manifest's")
+        if ct_hash(case["name_c1"]) != r["name_ct_hash"]:
+            raise Refused("mismatch", "name_ct_hash isn't the SHA-256 of the display name's c1. text")
+    except Refused as r:
+        return {"exit": EXIT_OF[r.cls], "class": r.cls, "reason": r.reason}
+    return {"exit": 0, "floor_after": {"counter": floor[0], "hash": floor[1].hex()}}
+
+
 # ------------------------------------------- resolution (the rules)
 
-KEY_NAMES = ("anthropic_api_key", "anthropic_auth_token")
-BASE_URL = "anthropic_base_url"
+API_KEY, AUTH_TOKEN, BASE_URL = "anthropic_api_key", "anthropic_auth_token", "anthropic_base_url"
+DEFAULT_UPSTREAM = "https://api.anthropic.com"
+
+
+def key_ok(value):
+    return 1 <= len(value.encode("utf-8")) <= 4096 and all(0x21 <= ord(c) <= 0x7E for c in value)
+
+
+def base_url_ok(value):
+    """https:, a host (no user info), an optional port, an optional path;
+    visible ASCII only, no `?` or `#`, at most 2,048 bytes."""
+    if not (1 <= len(value) <= 2048) or not all(0x21 <= ord(c) <= 0x7E for c in value):
+        return False
+    if not value.startswith("https://") or "?" in value or "#" in value:
+        return False
+    authority = value[len("https://") :].split("/", 1)[0]
+    if not authority or "@" in authority:
+        return False
+    if authority.startswith("["):
+        host, _, rest = authority.partition("]")
+        host += "]"
+        if rest and not rest.startswith(":"):
+            return False
+        port = rest[1:] if rest else None
+    else:
+        host, sep, port = authority.partition(":")
+        port = port if sep else None
+    if host in ("", "[]"):
+        return False
+    if port is not None and not (re.fullmatch(r"[0-9]{1,5}", port) and 1 <= int(port) <= 65535):
+        return False
+    return True
 
 
 def scopes_in_order(case):
     """Project first (unless there is none, or it is a `local:` key), then
-    global: (scope, in_directory, granted, lowercased names)."""
+    global."""
     out = []
     project = case["project"]
     if project is not None and not project.startswith("local:"):
-        p = case["scopes"]["project"]
-        out.append(("project", p["in_directory"], p["granted"], {ascii_lower(n) for n in p["names"]}))
-    g = case["scopes"]["global"]
-    out.append(("global", g["in_directory"], g["granted"], {ascii_lower(n) for n in g["names"]}))
+        out.append(("project", case["scopes"]["project"]))
+    out.append(("global", case["scopes"]["global"]))
     return out
 
 
+def _names(scope):
+    return {ascii_lower(n): v for n, v in scope["entries"].items()}
+
+
+def _reachable(scope):
+    """None to pass over, or a refusal of the read (exit, code), or "ok"."""
+    if not scope["in_directory"]:
+        return None
+    if scope["grant"] != "current":
+        return (3, "cred_no_grant")
+    if not scope.get("manifest_served", True):
+        return (1, "cred_unavailable")
+    return "ok"
+
+
 def resolve_anthropic(case):
-    """The launch mode's rule: the first scope that holds a key is the one
-    unit the key, its kind and ANTHROPIC_BASE_URL come from."""
-    for scope, in_directory, granted, names in scopes_in_order(case):
-        if not in_directory:
+    """The launch mode's rule: the first granted scope that holds a key or
+    ANTHROPIC_BASE_URL is the one unit everything comes from."""
+    if not case.get("index_grant", True):
+        return {"refused": "cred_no_grant", "detail": "no_index_grant"}
+    for name, scope in scopes_in_order(case):
+        state = _reachable(scope)
+        if state is None:
             continue
-        if not granted:
-            return {"refused": "cred_no_grant", "scope": scope}
-        keys = [k for k in KEY_NAMES if k in names]
+        if state != "ok":
+            return {"refused": state[1], "scope": name}
+        names = _names(scope)
+        keys = [k for k in (API_KEY, AUTH_TOKEN) if k in names]
+        if not keys and BASE_URL not in names:
+            continue
+        if not scope.get("rows_served", True):
+            return {"refused": "cred_unavailable", "scope": name}
         if len(keys) == 2:
-            return {"refused": "no_key", "scope": scope, "detail": "both"}
-        if keys:
-            return {
-                "scope": scope,
-                "key": keys[0].upper(),
-                "header": "x-api-key" if keys[0] == "anthropic_api_key" else "authorization: Bearer",
-                "base_url": BASE_URL.upper() if BASE_URL in names else None,
-            }
-    return {"refused": "no_key"}
+            return {"refused": "no_key", "scope": name, "detail": "both_kinds"}
+        if not keys:
+            return {"refused": "no_key", "scope": name, "detail": "base_url_only"}
+        if not key_ok(names[keys[0]]):
+            return {"refused": "no_key", "scope": name, "detail": "key_invalid"}
+        if BASE_URL in names and not base_url_ok(names[BASE_URL]):
+            return {"refused": "no_key", "scope": name, "detail": "base_url_invalid"}
+        return {
+            "scope": name,
+            "key": keys[0].upper(),
+            "header": "x-api-key" if keys[0] == API_KEY else "authorization: Bearer",
+            "upstream": names.get(BASE_URL, DEFAULT_UPSTREAM),
+        }
+    return {"refused": "no_key", "detail": "none"}
 
 
 def cred_get(case):
     """`atem cred get <name>` (no --project/--global): exit code and scope."""
+    if not case.get("index_grant", True):
+        return {"exit": 3}
     want = ascii_lower(case["name"])
-    for scope, in_directory, granted, names in scopes_in_order(case):
-        if not in_directory:
+    for name, scope in scopes_in_order(case):
+        state = _reachable(scope)
+        if state is None:
             continue
-        if not granted:
-            return {"exit": 3, "scope": scope}
-        if want in names:
-            return {"exit": 0, "scope": scope}
+        if state != "ok":
+            return {"exit": state[0], "scope": name}
+        if want in _names(scope):
+            if not scope.get("rows_served", True):
+                return {"exit": 1, "scope": name}
+            return {"exit": 0, "scope": name}
     return {"exit": 2}
 
 
 # --------------------------------------------------------- the vectors
 
 
+def ed25519_public(seed):
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    return (
+        ed25519.Ed25519PrivateKey.from_private_bytes(seed)
+        .public_key()
+        .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    )
+
+
+def ed25519_sign(seed, message):
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    return ed25519.Ed25519PrivateKey.from_private_bytes(seed).sign(message)
+
+
+ACCOUNT = "acct-1"
+SIGNER = "mgr-1"
+SIGNER_SECRET = b"\x55" * 32
+DEVICE_ID = "dev-1"
+DEVICE_SECRET = b"\x11" * 32
+INDEX_KEY = b"\x12" * 32
+INDEX_KID = "1d2e3f40"
+PROJECT_KEY = "github.com/agora-build/dialf"
+SCOPE_KEYS = {"global": (b"\x13" * 32, "2a3b4c5d"), "project": (b"\x14" * 32, "3c4d5e6f")}
+MANIFEST_COUNTERS = {"global": 3, "project": 5}
+DIR_COUNTER = 7
+
+# The committed device list a host reads signers from.
+MEMBER_SECRETS = {
+    "mgr-1": ("p256", SIGNER_SECRET, "native", ["control", "manage", "view"], "current"),
+    "mgr-ed": ("ed25519", b"\x57" * 32, "native", ["control", "manage", "view"], "current"),
+    "viewer-1": ("p256", b"\x58" * 32, "native", ["control", "view"], "current"),
+    "mgr-old": ("p256", b"\x56" * 32, "native", ["control", "manage", "view"], "removed"),
+    "svc-1": ("p256", b"\x59" * 32, "service", ["service"], "current"),
+}
+ABSENT = ("mgr-new", b"\x5a" * 32)
+
+
+def members_model():
+    out = {}
+    for device_id, (alg, secret, kind, roles, state) in MEMBER_SECRETS.items():
+        pub = p256_public(secret) if alg == "p256" else ed25519_public(secret)
+        out[device_id] = {"alg": alg, "pub": pub, "kind": kind, "roles": roles, "state": state}
+    return out
+
+
+def sign_as(device_id, statement):
+    alg, secret = MEMBER_SECRETS[device_id][0], MEMBER_SECRETS[device_id][1]
+    return p256_sign(secret, statement) if alg == "p256" else ed25519_sign(secret, statement)
+
+
+def sign(statement):
+    return p256_sign(SIGNER_SECRET, statement)
+
+
 def build():
     self_check()
-    account = "acct-1"
-    signer = "mgr-1"
-    signer_secret = b"\x55" * 32
-    signer_pub = p256_public(signer_secret)
-    device_id = "dev-1"
-    device_secret = b"\x11" * 32
-    device_pub = x25519_public(device_secret)
-    index_key = b"\x12" * 32
-    index_kid = "1d2e3f40"
-    project_key = "github.com/agora-build/dialf"
-    scope_keys = {
-        "global": (b"\x13" * 32, "2a3b4c5d"),
-        "project": (b"\x14" * 32, "3c4d5e6f"),
-    }
-    scopes = {
-        "global": scope_hmac(index_key, None),
-        "project": scope_hmac(index_key, project_key),
-    }
+    members = members_model()
+    device_pub = x25519_public(DEVICE_SECRET)
+    context = {"account": ACCOUNT, "device_id": DEVICE_ID, "device_pub": device_pub}
+    scopes = {"global": scope_hmac(INDEX_KEY, None), "project": scope_hmac(INDEX_KEY, PROJECT_KEY)}
     rows_in = [
         ("global", "ANTHROPIC_API_KEY", 2, "sk-ant-test-global"),
         ("global", "OPENAI_API_KEY", 1, "sk-openai-test-global"),
         ("project", "ANTHROPIC_API_KEY", 3, "sk-ant-test-dialf"),
         ("project", "ANTHROPIC_BASE_URL", 1, "https://gateway.example.com/anthropic"),
     ]
-    manifest_counters = {"global": 3, "project": 5}
-    dir_counter = 7
 
-    def sign(statement):
-        return p256_sign(signer_secret, statement)
-
-    rows = []
-    by_scope = {"global": [], "project": []}
-    for i, (scope, name, version, value) in enumerate(rows_in):
-        key, kid = scope_keys[scope]
-        nhmac = name_hmac(index_key, scopes[scope], name)
+    def make_row(i, scope, name, version, value, row_scope=None):
+        key, kid = SCOPE_KEYS[scope]
+        nhmac = name_hmac(INDEX_KEY, scopes[scope], name)
         v_nonce = bytes([0xA0 + i]) * 24
         n_nonce = bytes([0xB0 + i]) * 24
-        v_aad = value_aad(account, scopes[scope], kid, nhmac, version)
-        n_aad = name_aad(account, scopes[scope], kid, nhmac, version)
+        v_aad = value_aad(ACCOUNT, scopes[scope], kid, nhmac, version)
+        n_aad = name_aad(ACCOUNT, scopes[scope], kid, nhmac, version)
         v_c1 = c1(kid, key, v_nonce, value.encode("utf-8"), v_aad)
         n_c1 = c1(kid, key, n_nonce, name.encode("utf-8"), n_aad)
         statement = row_statement(
-            account, signer, scopes[scope], kid, nhmac, version, ct_hash(v_c1), ct_hash(n_c1)
+            ACCOUNT, SIGNER, row_scope or scopes[scope], kid, nhmac, version, ct_hash(v_c1), ct_hash(n_c1)
         )
-        signature = sign(statement)
-        assert p256_verify(signer_pub, signature, statement)
-        # Round trip: the value and the display name open with their AAD only.
         payload = base64.b64decode(v_c1.split(".", 2)[2])
         assert xchacha_open(key, payload[:24], payload[24:], v_aad) == value.encode()
-        rows.append(
-            {
-                "scope": scope,
-                "name": name,
-                "version": version,
-                "value": value,
-                "name_hmac": nhmac.hex(),
-                "value_nonce": v_nonce.hex(),
-                "value_aad": v_aad.hex(),
-                "value_c1": v_c1,
-                "ct_hash": ct_hash(v_c1).hex(),
-                "name_nonce": n_nonce.hex(),
-                "name_aad": n_aad.hex(),
-                "name_c1": n_c1,
-                "name_ct_hash": ct_hash(n_c1).hex(),
-                "statement": statement.hex(),
-                "signature": signature.hex(),
-            }
-        )
-        by_scope[scope].append((nhmac, version, ct_hash(v_c1)))
+        return {
+            "scope": scope,
+            "name": name,
+            "version": version,
+            "value": value,
+            "name_hmac": nhmac.hex(),
+            "value_nonce": v_nonce.hex(),
+            "value_aad": v_aad.hex(),
+            "value_c1": v_c1,
+            "ct_hash": ct_hash(v_c1).hex(),
+            "name_nonce": n_nonce.hex(),
+            "name_aad": n_aad.hex(),
+            "name_c1": n_c1,
+            "name_ct_hash": ct_hash(n_c1).hex(),
+            "statement": statement.hex(),
+            "signature": sign(statement).hex(),
+        }
 
-    manifests = []
-    for scope in ("global", "project"):
-        key, kid = scope_keys[scope]
-        statement = manifest_statement(
-            account, signer, scopes[scope], kid, manifest_counters[scope], by_scope[scope]
+    rows = [make_row(i, *r) for i, r in enumerate(rows_in)]
+    by_scope = {"global": [], "project": []}
+    for r in rows:
+        by_scope[r["scope"]].append(
+            (bytes.fromhex(r["name_hmac"]), r["version"], bytes.fromhex(r["ct_hash"]))
         )
+
+    manifests, manifest_bytes = [], {}
+    for scope in ("global", "project"):
+        _, kid = SCOPE_KEYS[scope]
+        statement = manifest_statement(
+            ACCOUNT, SIGNER, scopes[scope], kid, MANIFEST_COUNTERS[scope], by_scope[scope]
+        )
+        manifest_bytes[scope] = statement
         manifests.append(
             {
                 "scope": scope,
                 "kid": kid,
-                "counter": manifest_counters[scope],
+                "counter": MANIFEST_COUNTERS[scope],
                 "entries": [
                     {"name_hmac": e[0].hex(), "version": e[1], "ct_hash": e[2].hex()}
                     for e in sorted(by_scope[scope], key=lambda e: e[0])
                 ],
                 "statement": statement.hex(),
+                "manifest_hash": sha256(statement).hex(),
                 "signature": sign(statement).hex(),
             }
         )
 
-    dir_entries = [(scopes[s], manifest_counters[s]) for s in ("global", "project")]
-    directory = directory_statement(account, signer, dir_counter, index_kid, dir_entries)
+    def pins(project_kid=None, project_bytes=None, project_counter=None):
+        out = []
+        for s in ("global", "project"):
+            kid = SCOPE_KEYS[s][1]
+            counter = MANIFEST_COUNTERS[s]
+            mbytes = manifest_bytes[s]
+            if s == "project":
+                kid = project_kid or kid
+                counter = project_counter or counter
+                mbytes = project_bytes or mbytes
+            out.append((scopes[s], counter, sha256(mbytes), kid))
+        return out
+
+    dir_entries = pins()
+    directory = directory_statement(ACCOUNT, SIGNER, DIR_COUNTER, INDEX_KID, dir_entries)
     directory_vector = {
-        "counter": dir_counter,
-        "index_kid": index_kid,
+        "counter": DIR_COUNTER,
+        "index_kid": INDEX_KID,
         "entries": [
-            {"scope_hmac": s.hex(), "manifest_counter": c}
-            for s, c in sorted(dir_entries, key=lambda e: e[0])
+            {"scope_hmac": s.hex(), "manifest_counter": c, "manifest_hash": h.hex(), "kid": k}
+            for s, c, h, k in sorted(dir_entries, key=lambda e: e[0])
         ],
         "statement": directory.hex(),
         "signature": sign(directory).hex(),
     }
 
-    grants = []
+    grants, grant_bytes = [], {}
     grants_in = [
-        ("index", index_kid, b"", index_key, b"\xe1" * 32),
-        ("scope", scope_keys["global"][1], scopes["global"], scope_keys["global"][0], b"\xe2" * 32),
-        ("scope", scope_keys["project"][1], scopes["project"], scope_keys["project"][0], b"\xe3" * 32),
+        ("index", INDEX_KID, b"", INDEX_KEY, b"\xe1" * 32),
+        ("scope", SCOPE_KEYS["global"][1], scopes["global"], SCOPE_KEYS["global"][0], b"\xe2" * 32),
+        ("scope", SCOPE_KEYS["project"][1], scopes["project"], SCOPE_KEYS["project"][0], b"\xe3" * 32),
     ]
     for kind, kid, scope, key, ikm_e in grants_in:
-        info = grant_info(account, kind, device_id, device_pub, kid, scope)
+        info = grant_info(ACCOUNT, kind, DEVICE_ID, device_pub, kid, scope)
         encapped, ciphertext = hpke_seal(device_pub, info, key, ikm_e)
-        assert hpke_open(device_secret, encapped, ciphertext, info) == key
+        assert hpke_open(DEVICE_SECRET, encapped, ciphertext, info) == key
         sealed = sealed_hash(encapped, ciphertext)
         statement = grant_statement(
-            account, signer, kind, device_id, device_pub, kid, scope, dir_counter, sealed
+            ACCOUNT, SIGNER, kind, DEVICE_ID, device_pub, kid, scope, DIR_COUNTER, sealed
         )
+        grant_bytes[kid] = (statement, sealed)
         grants.append(
             {
                 "type": kind,
@@ -591,51 +1051,98 @@ def build():
                 "encapped_key": encapped.hex(),
                 "ciphertext": ciphertext.hex(),
                 "sealed_hash": sealed.hex(),
-                "dir_counter": dir_counter,
+                "dir_counter": DIR_COUNTER,
                 "statement": statement.hex(),
                 "signature": sign(statement).hex(),
             }
         )
 
-    refusals = build_refusals(
-        account, signer, sign, scopes, scope_keys, by_scope, manifest_counters, rows, grants, device_id,
-        device_pub, dir_counter, index_kid,
-    )
+    # Every valid statement is accepted by the reader written here.
+    for r in rows:
+        verify_statement(members, "row", bytes.fromhex(r["statement"]), bytes.fromhex(r["signature"]),
+                         dict(context, value_c1=r["value_c1"]))
+    for m in manifests:
+        verify_statement(members, "manifest", bytes.fromhex(m["statement"]), bytes.fromhex(m["signature"]), context)
+    verify_statement(members, "directory", directory, sign(directory), context)
+    for g in grants:
+        verify_statement(members, "grant", bytes.fromhex(g["statement"]), bytes.fromhex(g["signature"]), context)
 
-    resolve_cases = build_resolve_cases(project_key)
-    get_cases = build_get_cases(project_key)
+    refusals = build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir_entries, grant_bytes,
+                              device_pub)
+    reads = build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, directory)
+    floor = build_floor(scopes, pins, directory)
+
+    remotes = [
+        "git@github.com:Agora-Build/DialF.git",
+        "https://github.com/Agora-Build/DialF",
+        "ssh://git@github.com:22/Agora-Build/DialF.git",
+        "https://user:pass@github.com/Agora-Build/DialF.git/",
+    ]
+    remote_cases = []
+    for url in remotes:
+        key = project_key_of_remote(url)
+        assert key == PROJECT_KEY
+        remote_cases.append(
+            {"remote": url, "label": remote_label(url), "project_key": key,
+             "scope_hmac": scope_hmac(INDEX_KEY, key).hex()}
+        )
 
     return {
         "schema": "atem-cred-vectors-v1",
         "about": (
             "Account Credentials (designs/e2e-encryption.md \"Credentials formats (build step 5)\", "
-            "Atem #236). All bytes are lowercase hex unless the field is a c1. text or a name. "
+            "Atem #236). All bytes are lowercase hex unless the field is a c1. text, a name or a URL. "
             "Generated by scripts/gen-cred-vectors.py, which first reproduces the Rust code's own "
-            "known answers. Signatures are RFC 6979 with low S: the p256 crate reproduces them "
-            "byte for byte; CryptoKit's are randomized, so Swift checks they verify. The HPKE "
-            "seals' ephemeral keys are DeriveKeyPair(ikm_e). Statements carry a `signer` field: "
-            "any current manager by the device list may sign (owner decision 2026-12-13)."
+            "known answers; every expectation (refusal classes, reads, floors, resolutions) is "
+            "derived by the reader and rules written in the script. Signatures are RFC 6979 with "
+            "low S: the p256 crate reproduces them byte for byte; CryptoKit's are randomized, so "
+            "Swift checks they verify. The HPKE seals' ephemeral keys are DeriveKeyPair(ikm_e). "
+            "Statements carry a `signer` field: any current manager by the device list may sign "
+            "(owner decision 2026-12-13)."
         ),
         "inputs": {
-            "account": account,
-            "signer": signer,
-            "signer_p256_secret": signer_secret.hex(),
-            "device_id": device_id,
-            "device_x25519_secret": device_secret.hex(),
-            "index_key": index_key.hex(),
-            "index_kid": index_kid,
-            "project_key": project_key,
-            "scope_keys": {s: {"key": k.hex(), "kid": kid} for s, (k, kid) in scope_keys.items()},
+            "account": ACCOUNT,
+            "signer": SIGNER,
+            "signer_p256_secret": SIGNER_SECRET.hex(),
+            "device_id": DEVICE_ID,
+            "device_x25519_secret": DEVICE_SECRET.hex(),
+            "index_key": INDEX_KEY.hex(),
+            "index_kid": INDEX_KID,
+            "project_key": PROJECT_KEY,
+            "scope_keys": {s: {"key": k.hex(), "kid": kid} for s, (k, kid) in SCOPE_KEYS.items()},
+            "device_list": [
+                {
+                    "device_id": d,
+                    "kind": kind,
+                    "alg": alg,
+                    "secret": secret.hex(),
+                    "pub": members[d]["pub"].hex(),
+                    "roles": roles,
+                    "state": state,
+                }
+                for d, (alg, secret, kind, roles, state) in MEMBER_SECRETS.items()
+            ],
+            "absent_signer": {"device_id": ABSENT[0], "p256_secret": ABSENT[1].hex()},
         },
         "derived": {
-            "signer_pub": signer_pub.hex(),
+            "signer_pub": members[SIGNER]["pub"].hex(),
             "device_pub": device_pub.hex(),
-            "i_name": i_name(index_key).hex(),
-            "i_scope": i_scope(index_key).hex(),
+            "i_name": i_name(INDEX_KEY).hex(),
+            "i_scope": i_scope(INDEX_KEY).hex(),
             "scope_input_global": scope_input(None).hex(),
-            "scope_input_project": scope_input(project_key).hex(),
+            "scope_input_project": scope_input(PROJECT_KEY).hex(),
             "scope_hmac_global": scopes["global"].hex(),
             "scope_hmac_project": scopes["project"].hex(),
+        },
+        "remotes": {
+            "same_scope": remote_cases,
+            "label_is_never_hashed": {
+                "label": "github.com/Agora-Build/DialF",
+                "scope_hmac_if_hashed": hmac256(
+                    i_scope(INDEX_KEY), enc(["project", "github.com/Agora-Build/DialF"])
+                ).hex(),
+            },
+            "no_scope": ["local:DialF", "local:scratch"],
         },
         "names": {
             "valid": ["A", "OPENAI_API_KEY", "a.b-c_d", "9lives", "x" * 64],
@@ -643,12 +1150,12 @@ def build():
             "same_hmac": {
                 "scope": "project",
                 "spellings": ["OpenAI_API_Key", "OPENAI_API_KEY", "openai_api_key"],
-                "name_hmac": name_hmac(index_key, scopes["project"], "openai_api_key").hex(),
+                "name_hmac": name_hmac(INDEX_KEY, scopes["project"], "openai_api_key").hex(),
             },
             "per_scope": {
                 "name": "OPENAI_API_KEY",
-                "global": name_hmac(index_key, scopes["global"], "OPENAI_API_KEY").hex(),
-                "project": name_hmac(index_key, scopes["project"], "OPENAI_API_KEY").hex(),
+                "global": name_hmac(INDEX_KEY, scopes["global"], "OPENAI_API_KEY").hex(),
+                "project": name_hmac(INDEX_KEY, scopes["project"], "OPENAI_API_KEY").hex(),
             },
         },
         "rows": rows,
@@ -656,8 +1163,10 @@ def build():
         "directory": directory_vector,
         "grants": grants,
         "refusals": refusals,
-        "resolve_anthropic": resolve_cases,
-        "cred_get": get_cases,
+        "reads": reads,
+        "floor": floor,
+        "resolve_anthropic": build_resolve_cases(),
+        "cred_get": build_get_cases(),
     }
 
 
@@ -667,121 +1176,249 @@ def flip_s(signature):
     return signature[:32] + (P256_N - s).to_bytes(32, "big")
 
 
-def build_refusals(
-    account, signer, sign, scopes, scope_keys, by_scope, counters, rows, grants, device_id, device_pub,
-    dir_counter, index_kid,
-):
-    """Statements a reader must refuse, each signed (so only the rule refuses
-    it), with the reason class: `malformed` (the statement's own syntax),
-    `bad_signature`, `mismatch` (against another verified value)."""
+def build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir_entries, grant_bytes, device_pub):
+    """Single statements a reader must refuse. Each is signed, so only the
+    rule refuses it; its class and effect are derived by the reader above."""
     out = []
     p_scope = scopes["project"]
-    p_kid = scope_keys["project"][1]
+    p_kid = SCOPE_KEYS["project"][1]
     entries = sorted(by_scope["project"], key=lambda e: e[0])
-
-    def case(name, kind, statement, signature, expect, reason):
-        out.append(
-            {
-                "name": name,
-                "kind": kind,
-                "statement": statement.hex(),
-                "signature": signature.hex(),
-                "expect": expect,
-                "reason": reason,
-            }
-        )
-
-    unsorted = enc(
-        ["atem-cred-manifest-v1", account, signer, p_scope, p_kid, u64(counters["project"])]
-        + [manifest_entry(*e) for e in reversed(entries)]
-    )
-    case("manifest entries out of order", "manifest", unsorted, sign(unsorted), "malformed",
-         "entries must be in strictly ascending name_hmac order")
-    twice = enc(
-        ["atem-cred-manifest-v1", account, signer, p_scope, p_kid, u64(counters["project"])]
-        + [manifest_entry(*entries[0]), manifest_entry(*entries[0])]
-    )
-    case("manifest names one credential twice", "manifest", twice, sign(twice), "malformed",
-         "a name_hmac appears at most once")
-    four = enc(
-        ["atem-cred-manifest-v1", account, signer, p_scope, p_kid, u64(counters["project"])]
-        + [enc([entries[0][0], u64(entries[0][1]), entries[0][2], b"extra"])]
-    )
-    case("manifest entry with four sub-fields", "manifest", four, sign(four), "malformed",
-         "an entry is exactly enc(name_hmac, version, ct_hash)")
-    zero_version = enc(
-        ["atem-cred-manifest-v1", account, signer, p_scope, p_kid, u64(counters["project"])]
-        + [enc([entries[0][0], u64(0), entries[0][2]])]
-    )
-    case("manifest entry at version 0", "manifest", zero_version, sign(zero_version), "malformed",
-         "versions start at 1")
-    s_twice = enc(
-        ["atem-scope-directory-v1", account, signer, u64(dir_counter), index_kid]
-        + [directory_entry(p_scope, 5), directory_entry(p_scope, 5)]
-    )
-    case("directory names one scope twice", "directory", s_twice, sign(s_twice), "malformed",
-         "entries must be in strictly ascending scope_hmac order")
-    short = enc(
-        ["atem-scope-directory-v1", account, signer, u64(dir_counter), index_kid]
-        + [directory_entry(p_scope[:31], 5)]
-    )
-    case("directory scope_hmac of 31 bytes", "directory", short, sign(short), "malformed",
-         "a scope_hmac is exactly 32 bytes")
-    bad_kid = enc(["atem-scope-directory-v1", account, signer, u64(dir_counter), "1D2E3F40"])
-    case("directory index kid in upper case", "directory", bad_kid, sign(bad_kid), "malformed",
-         "a kid is 8 lowercase hex characters")
     row = rows[2]
-    row_bytes = bytes.fromhex(row["statement"])
-    eight = enc(
-        [
-            "atem-cred-row-v1", account, signer, p_scope, p_kid, bytes.fromhex(row["name_hmac"]),
-            u64(row["version"]), bytes.fromhex(row["ct_hash"]),
-        ]
+    rv = {
+        "nh": bytes.fromhex(row["name_hmac"]),
+        "ver": row["version"],
+        "ct": bytes.fromhex(row["ct_hash"]),
+        "nct": bytes.fromhex(row["name_ct_hash"]),
+    }
+
+    def case(name, kind, statement, signature, expect_class, extra_context=None, alg="p256"):
+        ctx = dict(context, **(extra_context or {}))
+        effect = expected_effect(members, kind, statement, signature, ctx)
+        assert effect.get("class") == expect_class, (name, effect)
+        item = {
+            "name": name,
+            "kind": kind,
+            "statement": statement.hex(),
+            "signature": signature.hex(),
+            "signature_alg": alg,
+        }
+        if extra_context:
+            item["context"] = {k: (v.hex() if isinstance(v, bytes) else v) for k, v in extra_context.items()}
+        item["expect"] = effect
+        out.append(item)
+
+    def row_fields(**over):
+        f = {
+            "label": "atem-cred-row-v1", "account": ACCOUNT, "signer": SIGNER, "scope": p_scope, "kid": p_kid,
+            "nh": rv["nh"], "ver": u64(rv["ver"]), "ct": rv["ct"], "nct": rv["nct"],
+        }
+        f.update(over)
+        return [f["label"], f["account"], f["signer"], f["scope"], f["kid"], f["nh"], f["ver"], f["ct"], f["nct"]]
+
+    def manifest(fields_after, counter=MANIFEST_COUNTERS["project"]):
+        return enc(["atem-cred-manifest-v1", ACCOUNT, SIGNER, p_scope, p_kid, u64(counter)] + fields_after)
+
+    def directory(entries_raw, counter=DIR_COUNTER, index_kid=INDEX_KID):
+        return enc(["atem-scope-directory-v1", ACCOUNT, SIGNER, u64(counter), index_kid] + entries_raw)
+
+    def grant(kind="scope", kid=p_kid, scope=p_scope, dir_counter=DIR_COUNTER, device_id=DEVICE_ID,
+              dpub=None, signer=SIGNER, extra=None):
+        sealed = grant_bytes[SCOPE_KEYS["project"][1]][1]
+        fields = ["atem-cred-grant-v1", ACCOUNT, signer, kind, device_id, dpub or device_pub, kid, scope,
+                  u64(dir_counter), sealed]
+        return enc(fields + (extra or []))
+
+    def entries_of(es):
+        return [manifest_entry(*e) for e in es]
+
+    # malformed
+    s = enc(row_fields(label="atem-cred-rows-v1"))
+    case("wrong label", "row", s, sign(s), "malformed")
+    s = enc(row_fields() + [b"extra"])
+    case("row with an extra field", "row", s, sign(s), "malformed")
+    s = grant(extra=[b"extra"])
+    case("grant with an extra field", "grant", s, sign(s), "malformed")
+    s = enc(row_fields(account=b"\xffacct-1"))
+    case("account not UTF-8", "row", s, sign(s), "malformed")
+    s = enc(row_fields(signer="mgr 1"))
+    case("signer outside the id rule", "row", s, sign(s), "malformed")
+    s = enc(row_fields(ver=(3).to_bytes(4, "big")))
+    case("version of 4 bytes", "row", s, sign(s), "malformed")
+    s = enc(row_fields()[:-1])
+    case("row without the display name's hash", "row", s, sign(s), "malformed")
+    s = manifest(entries_of(list(reversed(entries))))
+    case("manifest entries out of order", "manifest", s, sign(s), "malformed")
+    s = manifest(entries_of([entries[0], entries[0]]))
+    case("manifest names one credential twice", "manifest", s, sign(s), "malformed")
+    s = manifest([enc([entries[0][0], u64(entries[0][1]), entries[0][2], b"extra"])])
+    case("manifest entry of four parts", "manifest", s, sign(s), "malformed")
+    s = manifest([enc([entries[0][0], u64(0), entries[0][2]])])
+    case("manifest entry at version 0", "manifest", s, sign(s), "malformed")
+    s = manifest(entries_of(entries), counter=0)
+    case("manifest counter 0", "manifest", s, sign(s), "malformed")
+    many = sorted(
+        (sha256(enc(["atem-test-entry", u64(i)])), 1, sha256(u64(i))) for i in range(MAX_ENTRIES + 1)
     )
-    case("row statement without the display name's hash", "row", eight, sign(eight), "malformed",
-         "atem-cred-row-v1 has exactly 9 fields")
-    case("row signature with high S", "row", row_bytes, flip_s(bytes.fromhex(row["signature"])),
-         "bad_signature", "a P-256 signature must be low S")
-    other = p256_sign(b"\x56" * 32, row_bytes)
-    case("row signed by another key", "row", row_bytes, other, "bad_signature",
-         "the signature must verify with the signer's auth_key")
-    wrong_hash = enc(
-        [
-            "atem-cred-row-v1", account, signer, p_scope, p_kid, bytes.fromhex(row["name_hmac"]),
-            u64(row["version"]), sha256(base64.b64decode(row["value_c1"].split(".", 2)[2])),
-            bytes.fromhex(row["name_ct_hash"]),
-        ]
-    )
-    case("row ct_hash over the decoded bytes, not the c1. text", "row", wrong_hash, sign(wrong_hash),
-         "mismatch", "ct_hash is SHA-256 of the exact c1. text; this row doesn't match its value or the manifest")
-    g_kid = scope_keys["global"][1]
-    other_kid = enc(
-        [
-            "atem-cred-row-v1", account, signer, p_scope, g_kid, bytes.fromhex(row["name_hmac"]),
-            u64(row["version"]), bytes.fromhex(row["ct_hash"]), bytes.fromhex(row["name_ct_hash"]),
-        ]
-    )
-    case("row kid differs from its value's c1. kid", "row", other_kid, sign(other_kid), "mismatch",
-         "the c1. text's kid, the row's kid and the manifest's kid are one kid")
-    index_with_scope = grant_statement(
-        account, signer, "index", device_id, device_pub, index_kid, p_scope, dir_counter,
-        bytes.fromhex(grants[0]["sealed_hash"]),
-    )
-    case("index grant naming a scope", "grant", index_with_scope, sign(index_with_scope), "malformed",
-         "an index grant's scope_hmac is the empty field")
-    scope_without = grant_statement(
-        account, signer, "scope", device_id, device_pub, p_kid, b"", dir_counter,
-        bytes.fromhex(grants[2]["sealed_hash"]),
-    )
-    case("scope grant naming no scope", "grant", scope_without, sign(scope_without), "malformed",
-         "a scope grant's scope_hmac is 32 bytes")
-    k_kind = grant_statement(
-        account, signer, "K", device_id, device_pub, "0123abcd", b"", dir_counter,
-        bytes.fromhex(grants[0]["sealed_hash"]),
-    )
-    case("credential grant of type K", "grant", k_kind, sign(k_kind), "malformed",
-         "atem-cred-grant-v1 carries index and scope keys only; K stays atem-grant-v1")
+    s = manifest(entries_of(many))
+    case("manifest of 1,025 entries", "manifest", s, sign(s), "malformed")
+    good = [directory_entry(*e) for e in sorted(dir_entries, key=lambda e: e[0])]
+    p_pin = next(e for e in dir_entries if e[0] == p_scope)
+    s = directory([directory_entry(*p_pin), directory_entry(*p_pin)])
+    case("directory names one scope twice", "directory", s, sign(s), "malformed")
+    s = directory([directory_entry(p_scope[:31], *p_pin[1:])])
+    case("directory scope_hmac of 31 bytes", "directory", s, sign(s), "malformed")
+    s = directory(good, index_kid="1D2E3F40")
+    case("directory index kid in upper case", "directory", s, sign(s), "malformed")
+    s = directory([enc([p_pin[0], u64(p_pin[1]), p_pin[2]])])
+    case("directory entry of three parts", "directory", s, sign(s), "malformed")
+    s = directory(good, counter=0)
+    case("directory counter 0", "directory", s, sign(s), "malformed")
+    s = grant(kind="index", kid=INDEX_KID, scope=p_scope)
+    case("index grant naming a scope", "grant", s, sign(s), "malformed")
+    s = grant(scope=b"")
+    case("scope grant naming no scope", "grant", s, sign(s), "malformed")
+    s = grant(kind="K", kid="0123abcd", scope=b"")
+    case("credential grant of type K", "grant", s, sign(s), "malformed")
+    s = grant(dir_counter=0)
+    case("grant with dir_counter 0", "grant", s, sign(s), "malformed")
+
+    # signatures
+    s = bytes.fromhex(row["statement"])
+    good_sig = bytes.fromhex(row["signature"])
+    case("row signature with high S", "row", s, flip_s(good_sig), "bad_signature")
+    case("row signed by another key", "row", s, p256_sign(b"\x56" * 32, s), "bad_signature")
+    case("row signature of 63 bytes", "row", s, good_sig[:63], "bad_signature")
+
+    # signer classes (the host's committed device list, inputs.device_list)
+    for signer, cls, alg in [
+        ("mgr-ed", "signer_not_p256", "ed25519"),
+        ("viewer-1", "signer_not_manager", "p256"),
+        ("mgr-old", "signer_not_manager", "p256"),
+        ("svc-1", "signer_not_manager", "p256"),
+    ]:
+        s = enc(row_fields(signer=signer))
+        case(f"row signed by {signer}", "row", s, sign_as(signer, s), cls, alg=alg)
+    s = enc(row_fields(signer=ABSENT[0]))
+    case(f"row signed by {ABSENT[0]}, absent from the committed list", "row", s, p256_sign(ABSENT[1], s),
+         "signer_unknown")
+    s = grant(signer="mgr-old")
+    case("grant signed by mgr-old", "grant", s, sign_as("mgr-old", s), "signer_not_manager")
+
+    # context
+    s = enc(row_fields(account="acct-2"))
+    case("row for another account", "row", s, sign(s), "mismatch")
+    s = grant(device_id="dev-2")
+    case("grant for another device_id", "grant", s, sign(s), "mismatch")
+    s = grant(dpub=x25519_public(b"\x21" * 32))
+    case("grant for another device_pub", "grant", s, sign(s), "mismatch")
+    decoded = base64.b64decode(row["value_c1"].split(".", 2)[2])
+    s = enc(row_fields(ct=sha256(decoded)))
+    case("row ct_hash over the decoded bytes, not the c1. text", "row", s, sign(s), "mismatch",
+         {"value_c1": row["value_c1"]})
+    s = enc(row_fields(kid=SCOPE_KEYS["global"][1]))
+    case("row kid differs from its value's c1. kid", "row", s, sign(s), "mismatch",
+         {"value_c1": row["value_c1"]})
     return out
+
+
+def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, directory):
+    """Whole reads of the project's ANTHROPIC_API_KEY: the directory, the
+    project's manifest and the row, each case breaking one rule. The
+    outcome is derived by `read_model`."""
+    row = rows[2]
+    p_scope = scopes["project"]
+    p_kid = SCOPE_KEYS["project"][1]
+    entries = by_scope["project"]
+
+    def signed(statement, signer_secret=SIGNER_SECRET):
+        return {"statement": statement.hex(), "signature": p256_sign(signer_secret, statement).hex()}
+
+    base = {
+        "scope_hmac": p_scope.hex(),
+        "name_hmac": row["name_hmac"],
+        "floor": {"counter": 0, "hash": None},
+        "grant_dir_counters": [DIR_COUNTER] * 3,
+        "directory": signed(directory),
+        "manifest": signed(manifest_bytes["project"]),
+        "row": {"statement": row["statement"], "signature": row["signature"]},
+        "value_c1": row["value_c1"],
+        "name_c1": row["name_c1"],
+    }
+    other_dir = directory_statement(ACCOUNT, SIGNER, DIR_COUNTER, INDEX_KID,
+                                    pins(project_counter=4))
+    m_counter = manifest_statement(ACCOUNT, SIGNER, p_scope, p_kid, 6, entries)
+    m_fewer = manifest_statement(ACCOUNT, SIGNER, p_scope, p_kid, 5, entries[:1])
+    d_kid = directory_statement(ACCOUNT, SIGNER, DIR_COUNTER, INDEX_KID, pins(project_kid="4d5e6f70"))
+    other_scope = scope_hmac(INDEX_KEY, "github.com/agora-build/other")
+    m_other = manifest_statement(ACCOUNT, SIGNER, other_scope, p_kid, 5, entries)
+    old = None
+    key, kid = SCOPE_KEYS["project"]
+    nh = bytes.fromhex(row["name_hmac"])
+    old_v = c1(kid, key, b"\xc0" * 24, b"sk-ant-test-dialf-old", value_aad(ACCOUNT, p_scope, kid, nh, 2))
+    old_n = c1(kid, key, b"\xc1" * 24, b"ANTHROPIC_API_KEY", name_aad(ACCOUNT, p_scope, kid, nh, 2))
+    old = row_statement(ACCOUNT, SIGNER, p_scope, kid, nh, 2, ct_hash(old_v), ct_hash(old_n))
+    wrong_scope_row = row_statement(ACCOUNT, SIGNER, scopes["global"], kid, nh, row["version"],
+                                    bytes.fromhex(row["ct_hash"]), bytes.fromhex(row["name_ct_hash"]))
+    cases = [
+        ("a fresh host's first read: every dir_counter equals the directory's counter", {}),
+        ("a directory at the floor with the hash recorded: identical bytes",
+         {"floor": {"counter": DIR_COUNTER, "hash": sha256(directory).hex()}, "grant_dir_counters": []}),
+        ("a directory below the floor", {"floor": {"counter": DIR_COUNTER + 1, "hash": None}}),
+        ("another directory at the floor",
+         {"floor": {"counter": DIR_COUNTER, "hash": sha256(other_dir).hex()}, "grant_dir_counters": []}),
+        ("a manifest counter other than the directory's pin", {"manifest": signed(m_counter)}),
+        ("a manifest hash other than the directory's pin (two manifests at one counter)",
+         {"manifest": signed(m_fewer)}),
+        ("a manifest kid other than the directory's pin", {"directory": signed(d_kid)}),
+        ("a manifest whose scope isn't in the directory", {"manifest": signed(m_other)}),
+        ("a row older than its manifest entry",
+         {"row": signed(old), "value_c1": old_v, "name_c1": old_n}),
+        ("a row whose scope_hmac isn't its manifest's", {"row": signed(wrong_scope_row)}),
+    ]
+    out = []
+    for name, over in cases:
+        c = dict(base, **over)
+        model = dict(c)
+        model["scope_hmac"] = bytes.fromhex(c["scope_hmac"])
+        model["name_hmac"] = bytes.fromhex(c["name_hmac"])
+        model["floor"] = {
+            "counter": c["floor"]["counter"],
+            "hash": bytes.fromhex(c["floor"]["hash"]) if c["floor"]["hash"] else None,
+        }
+        for part in ("directory", "manifest", "row"):
+            model[part] = {k: bytes.fromhex(v) for k, v in c[part].items()}
+        out.append(dict({"case": name}, **c, expect=read_model(members, context, model)))
+    assert out[0]["expect"]["exit"] == 0 and out[1]["expect"]["exit"] == 0
+    assert all(o["expect"]["exit"] == 6 for o in out[2:])
+    return out
+
+
+def build_floor(scopes, pins, directory):
+    """A host's floor through grants and directories, step by step."""
+    d7 = directory
+    d7b = directory_statement(ACCOUNT, SIGNER, 7, INDEX_KID, pins(project_counter=4))
+    d8 = directory_statement(ACCOUNT, SIGNER, 8, INDEX_KID, pins())
+    d9 = directory_statement(ACCOUNT, SIGNER, 9, INDEX_KID, pins())
+    steps_in = [
+        ("grant", 7), ("directory", 7, d7), ("directory", 7, d7b), ("directory", 7, d7),
+        ("grant", 7), ("grant", 9), ("directory", 8, d8), ("directory", 9, d9), ("directory", 7, d7),
+    ]
+    floor = (0, None)
+    steps = []
+    for step in steps_in:
+        if step[0] == "grant":
+            floor = floor_grant(floor, step[1])
+            item = {"grant_dir_counter": step[1]}
+        else:
+            digest = sha256(step[2])
+            floor, why = floor_directory(floor, step[1], digest)
+            item = {"directory_counter": step[1], "directory_hash": digest.hex(),
+                    "accepted": why is None}
+            if why:
+                item["refused"] = why
+        item["floor_after"] = {"counter": floor[0], "hash": floor[1].hex() if floor[1] else None}
+        steps.append(item)
+    return {"start": {"counter": 0, "hash": None}, "steps": steps}
 
 
 def scenario(title, project, project_scope, global_scope, **extra):
@@ -793,60 +1430,93 @@ def scenario(title, project, project_scope, global_scope, **extra):
     }
 
 
-def S(in_directory=True, granted=True, names=()):
-    return {"in_directory": in_directory, "granted": granted, "names": list(names)}
+def S(in_directory=True, grant="current", entries=None, manifest_served=True, rows_served=True):
+    out = {"in_directory": in_directory, "grant": grant if in_directory else "none",
+           "entries": dict(entries or {})}
+    if not manifest_served:
+        out["manifest_served"] = False
+    if not rows_served:
+        out["rows_served"] = False
+    return out
 
 
-def build_resolve_cases(project):
+KEY_P = {"ANTHROPIC_API_KEY": "sk-ant-test-dialf"}
+KEY_G = {"ANTHROPIC_API_KEY": "sk-ant-test-global"}
+URL = "https://gateway.example.com/anthropic"
+
+
+def build_resolve_cases():
+    P = PROJECT_KEY
+    none = S(in_directory=False)
     cases = [
-        scenario("project key and base URL", project,
-                 S(names=["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"]), S(names=["ANTHROPIC_API_KEY"])),
-        scenario("a project base URL never goes with the global key", project,
-                 S(names=["ANTHROPIC_BASE_URL"]), S(names=["ANTHROPIC_API_KEY"])),
-        scenario("global key with its own base URL", project,
-                 S(names=["OPENAI_API_KEY"]), S(names=["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"])),
-        scenario("project scope not granted: no fallback", project,
-                 S(granted=False, names=["ANTHROPIC_API_KEY"]), S(names=["ANTHROPIC_API_KEY"])),
-        scenario("project has no scope: global", project,
-                 S(in_directory=False, granted=False), S(names=["ANTHROPIC_API_KEY"])),
-        scenario("a local: key has no project scope", "local:scratch",
-                 S(names=["ANTHROPIC_API_KEY"]), S(names=["ANTHROPIC_AUTH_TOKEN"])),
-        scenario("no project at all", None,
-                 S(names=["ANTHROPIC_API_KEY"]), S(names=["ANTHROPIC_API_KEY"])),
-        scenario("auth token in the project scope", project,
-                 S(names=["ANTHROPIC_AUTH_TOKEN"]), S(names=["ANTHROPIC_API_KEY"])),
-        scenario("both kinds in one scope", project,
-                 S(names=["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]), S(names=["ANTHROPIC_API_KEY"])),
-        scenario("no key anywhere", project,
-                 S(names=["ANTHROPIC_BASE_URL"]), S(names=["OPENAI_API_KEY"])),
-        scenario("global scope not granted", project,
-                 S(in_directory=False, granted=False), S(granted=False, names=["ANTHROPIC_API_KEY"])),
-        scenario("no scope at all", project,
-                 S(in_directory=False, granted=False), S(in_directory=False, granted=False)),
-        scenario("names match case-insensitively", project,
-                 S(names=["anthropic_api_key"]), S()),
+        scenario("project key and base URL", P, S(entries={**KEY_P, "ANTHROPIC_BASE_URL": URL}), S(entries=KEY_G)),
+        scenario("a project base URL without a key: no_key, never the global key", P,
+                 S(entries={"ANTHROPIC_BASE_URL": URL}), S(entries=KEY_G)),
+        scenario("global auth token with its own base URL", P, S(entries={"OPENAI_API_KEY": "sk-o"}),
+                 S(entries={"ANTHROPIC_AUTH_TOKEN": "tok-global", "ANTHROPIC_BASE_URL": URL})),
+        scenario("project scope not granted: no fallback", P, S(grant="none", entries=KEY_P), S(entries=KEY_G)),
+        scenario("project scope granted at an old kid only", P, S(grant="old", entries=KEY_P), S(entries=KEY_G)),
+        scenario("project manifest not served", P, S(entries=KEY_P, manifest_served=False), S(entries=KEY_G)),
+        scenario("project row not served", P, S(entries=KEY_P, rows_served=False), S(entries=KEY_G)),
+        scenario("project has no scope: global", P, none, S(entries=KEY_G)),
+        scenario("a local: key has no project scope", "local:scratch", S(entries=KEY_P),
+                 S(entries={"ANTHROPIC_AUTH_TOKEN": "tok-global"})),
+        scenario("no project at all", None, S(entries=KEY_P), S(entries=KEY_G)),
+        scenario("auth token in the project scope", P, S(entries={"ANTHROPIC_AUTH_TOKEN": "tok-dialf"}),
+                 S(entries=KEY_G)),
+        scenario("both kinds in one scope", P,
+                 S(entries={**KEY_P, "ANTHROPIC_AUTH_TOKEN": "tok-dialf"}), S(entries=KEY_G)),
+        scenario("a key with a space", P, S(entries={"ANTHROPIC_API_KEY": "sk-ant test"}), S(entries=KEY_G)),
+        scenario("a key outside visible ASCII", P, S(entries={"ANTHROPIC_API_KEY": "sk-ant-tëst"}),
+                 S(entries=KEY_G)),
+        scenario("a key of 4,097 bytes", P, S(entries={"ANTHROPIC_API_KEY": "k" * 4097}), S(entries=KEY_G)),
+        scenario("a base URL over http", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "http://127.0.0.1:8080"}), S(entries=KEY_G)),
+        scenario("a base URL with user info", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://u:p@gateway.example.com"}), S(entries=KEY_G)),
+        scenario("a base URL with a query", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://gateway.example.com/v1?x=1"}),
+                 S(entries=KEY_G)),
+        scenario("a base URL with a fragment", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://gateway.example.com/#f"}), S(entries=KEY_G)),
+        scenario("a base URL that isn't absolute", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "gateway.example.com"}), S(entries=KEY_G)),
+        scenario("a base URL with a port and a path", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://gateway.example.com:8443/v1"}),
+                 S(entries=KEY_G)),
+        scenario("no key anywhere", P, S(entries={"OPENAI_API_KEY": "sk-o"}), S(entries={"OPENAI_API_KEY": "sk-o"})),
+        scenario("global scope not granted", P, none, S(grant="none", entries=KEY_G)),
+        scenario("no scope at all", P, none, S(in_directory=False)),
+        scenario("no index grant", P, S(entries=KEY_P), S(entries=KEY_G), index_grant=False),
+        scenario("names match case-insensitively", P, S(entries={"anthropic_api_key": "sk-ant-test-dialf"}), S()),
     ]
     for c in cases:
         c["expect"] = resolve_anthropic(c)
     return cases
 
 
-def build_get_cases(project):
+def build_get_cases():
+    P = PROJECT_KEY
+    none = S(in_directory=False)
+    o = {"OPENAI_API_KEY": "sk-o"}
     cases = [
-        scenario("found in the project scope", project,
-                 S(names=["OPENAI_API_KEY"]), S(names=["OPENAI_API_KEY"]), name="OPENAI_API_KEY"),
-        scenario("not in the project's manifest: global", project,
-                 S(names=["OTHER"]), S(names=["OPENAI_API_KEY"]), name="openai_api_key"),
-        scenario("project scope not granted: exit 3, no fallback", project,
-                 S(granted=False), S(names=["OPENAI_API_KEY"]), name="OPENAI_API_KEY"),
-        scenario("project has no scope: global", project,
-                 S(in_directory=False, granted=False), S(names=["OPENAI_API_KEY"]), name="OPENAI_API_KEY"),
-        scenario("found nowhere", project,
-                 S(names=["OTHER"]), S(names=["OTHER"]), name="OPENAI_API_KEY"),
-        scenario("a local: key reads global only", "local:scratch",
-                 S(names=["OPENAI_API_KEY"]), S(), name="OPENAI_API_KEY"),
-        scenario("global exists but isn't granted", project,
-                 S(names=["OTHER"]), S(granted=False, names=["OPENAI_API_KEY"]), name="OPENAI_API_KEY"),
+        scenario("found in the project scope", P, S(entries=o), S(entries=o), name="OPENAI_API_KEY"),
+        scenario("not in the project's manifest: global", P, S(entries={"OTHER": "x"}), S(entries=o),
+                 name="openai_api_key"),
+        scenario("project scope not granted: exit 3, no fallback", P, S(grant="none"), S(entries=o),
+                 name="OPENAI_API_KEY"),
+        scenario("project scope granted at an old kid only: exit 3", P, S(grant="old", entries=o), S(entries=o),
+                 name="OPENAI_API_KEY"),
+        scenario("project manifest not served: exit 1, no fallback", P, S(entries=o, manifest_served=False),
+                 S(entries=o), name="OPENAI_API_KEY"),
+        scenario("listed name whose row isn't served: exit 1, no fallback", P, S(entries=o, rows_served=False),
+                 S(entries=o), name="OPENAI_API_KEY"),
+        scenario("project has no scope: global", P, none, S(entries=o), name="OPENAI_API_KEY"),
+        scenario("found nowhere", P, S(entries={"OTHER": "x"}), S(entries={"OTHER": "x"}), name="OPENAI_API_KEY"),
+        scenario("a local: key reads global only", "local:scratch", S(entries=o), S(), name="OPENAI_API_KEY"),
+        scenario("global exists but isn't granted", P, S(entries={"OTHER": "x"}), S(grant="none", entries=o),
+                 name="OPENAI_API_KEY"),
+        scenario("no index grant", P, S(entries=o), S(entries=o), name="OPENAI_API_KEY", index_grant=False),
     ]
     for c in cases:
         c["expect"] = cred_get(c)
