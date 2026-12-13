@@ -1,6 +1,8 @@
 //! Shared byte-oriented PTY transport. Terminal data and lifecycle events never mix.
 use anyhow::{Result, anyhow, bail};
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
+use portable_pty::{
+    Child, CommandBuilder, ExitStatus, MasterPty, PtySize, SlavePty, native_pty_system,
+};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
@@ -341,7 +343,54 @@ impl TestInputReader {
 
 struct Process {
     master: Mutex<Box<dyn MasterPty + Send>>,
-    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    child: Arc<Mutex<Agent>>,
+    /// Set by a stop before its hangup: every reap of the agent then kills
+    /// what is left of its process group first ([`Agent::reap`]).
+    stopping: Arc<AtomicBool>,
+}
+
+/// The agent's child process, behind the lock that serializes every reap and
+/// every signal to its group: never signal a recycled PID.
+struct Agent {
+    child: Box<dyn Child + Send + Sync>,
+    /// Set once the child was reaped (or killed): its pid, and so its
+    /// group's id, may be reused, so nothing is signalled after.
+    reaped: bool,
+}
+
+impl Agent {
+    fn process_id(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
+    /// `Child::try_wait`, the one way the agent is reaped. In a stopping
+    /// session ([`stop_child`]) an agent that has exited and is still
+    /// unreaped (a zombie, seen with `WNOWAIT`: [`child_state`]) first has
+    /// the rest of its process group killed, while its pid still holds the
+    /// group's id: a tool or hook that ignored the hangup, or that left the
+    /// terminal and kept running after the agent exited, dies with the
+    /// session. Called with the lock held, by whichever of the stop and the
+    /// output reader gets there first. A stopping agent seen running isn't
+    /// reaped by that call (it could exit before `try_wait`, which would then
+    /// reap it with its group left): only a look that saw it exited reaps it.
+    fn reap(&mut self, stopping: &AtomicBool) -> std::io::Result<Option<ExitStatus>> {
+        #[cfg(unix)]
+        if !self.reaped
+            && stopping.load(Ordering::SeqCst)
+            && let Some(pid) = self.child.process_id()
+        {
+            match child_state(pid, false) {
+                ChildState::Running => return Ok(None),
+                ChildState::Exited => signal_group(pid, libc::SIGKILL),
+                ChildState::Lost => {}
+            }
+        }
+        let waited = self.child.try_wait();
+        if !matches!(waited, Ok(None)) {
+            self.reaped = true;
+        }
+        waited
+    }
 }
 
 /// How long a hung-up agent gets to exit on its own before it is killed.
@@ -397,13 +446,30 @@ pub(crate) fn signal_group(pid: u32, signal: libc::c_int) {
     unsafe { libc::killpg(pid as libc::pid_t, signal) };
 }
 
-fn stop_child(child: Arc<Mutex<Box<dyn Child + Send + Sync>>>) {
+/// Stops the agent: hangs up its process group, gives the agent
+/// `STOP_GRACE` to exit on its own (it saves its session, runs its end
+/// hooks), kills it at the deadline, and kills every member of its group
+/// that is left once the agent has exited, however it ended. A stop so
+/// leaves nothing of the session running: a tool or hook that ignored the
+/// hangup, one forked while the hangup went out (macOS's `killpg` can miss a
+/// process being forked), and a `nohup cmd &` the agent started in its own
+/// group, which survived a clean stop before and died only at the
+/// deadline's kill. An agent that exits on its own, with no stop, is
+/// unchanged.
+///
+/// The group is killed while the agent is still unreaped, so its pid, and
+/// so the group's id, can't have been reused ([`Agent::reap`], at every reap
+/// of the agent: here, and in the output reader, which can reap first when
+/// the agent's tools no longer hold the terminal, or after a read error).
+/// Reaping and signalling are serialized under the agent's lock, and
+/// nothing is signalled once it was reaped.
+fn stop_child(child: Arc<Mutex<Agent>>, stopping: Arc<AtomicBool>) {
+    // Before the hangup: an exit it causes is a stopped session's.
+    stopping.store(true, Ordering::SeqCst);
     std::thread::spawn(move || {
-        // Serialize reaping and signalling (each under the lock): never signal
-        // a recycled PID.
         {
             let mut child = child.lock().unwrap();
-            if !matches!(child.try_wait(), Ok(None)) {
+            if !matches!(child.reap(&stopping), Ok(None)) {
                 return;
             }
             #[cfg(unix)]
@@ -420,7 +486,7 @@ fn stop_child(child: Arc<Mutex<Box<dyn Child + Send + Sync>>>) {
         let deadline = std::time::Instant::now() + STOP_GRACE;
         loop {
             let mut child = child.lock().unwrap();
-            if !matches!(child.try_wait(), Ok(None)) {
+            if !matches!(child.reap(&stopping), Ok(None)) {
                 return;
             }
             if std::time::Instant::now() >= deadline {
@@ -431,7 +497,8 @@ fn stop_child(child: Arc<Mutex<Box<dyn Child + Send + Sync>>>) {
                 if let Some(pid) = child.process_id() {
                     signal_group(pid, libc::SIGKILL);
                 }
-                let _ = child.kill();
+                let _ = child.child.kill();
+                child.reaped = true;
                 return;
             }
             drop(child);
@@ -459,7 +526,7 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         self.restart_output();
-        stop_child(self.child.clone());
+        stop_child(self.child.clone(), self.stopping.clone());
     }
 }
 
@@ -487,7 +554,7 @@ impl PtyHandle {
 
     pub fn stop(&self) -> Result<()> {
         self.0.restart_output();
-        stop_child(self.0.child.clone());
+        stop_child(self.0.child.clone(), self.0.stopping.clone());
         Ok(())
     }
 
@@ -614,20 +681,25 @@ struct SlaveHold {
 /// closed: had the pair been freed meanwhile, the revoke would hit a newer
 /// terminal that took the same `/dev/ttysN` (another session's, or any
 /// program's on the Mac). A watcher waiting on a recycled pid (above) would
-/// also keep the index until that process exits. `exit_hold` is a test
-/// fault: how much longer the copy stays (a child still on its way out).
+/// also keep the index until that process exits. `exit_hold` and `watch_delay`
+/// are test faults: how much longer the copy stays (a child still on its way
+/// out), and how late the watcher starts to wait.
 fn watch_exit(
     pid: u32,
     mut exited: std::io::PipeWriter,
     reading: std::io::PipeReader,
     master: MasterHold,
     exit_hold: Duration,
+    watch_delay: Duration,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("atem-pty-exit".into())
         // It only waits and writes a byte.
         .stack_size(64 * 1024)
         .spawn(move || {
+            if !watch_delay.is_zero() {
+                std::thread::sleep(watch_delay);
+            }
             child_state(pid, true);
             // A byte, not only the closed end: a copy of this end another child
             // inherited (a fork before close-on-exec was set) can't keep the
@@ -703,12 +775,13 @@ fn output_before_exit(master: RawFd, exited: RawFd) -> bool {
 /// Tests only: a reader that starts `delay` late (slower than macOS's 0.6 s
 /// at the slave's last close), or whose first read fails; an exit watcher
 /// that keeps its master copy `exit_hold` longer after it saw the exit (a
-/// child still on its way out).
+/// child still on its way out) or starts waiting `watch_delay` late.
 #[derive(Clone, Copy, Default)]
 struct ReaderFaults {
     delay: Duration,
     fail_first_read: bool,
     exit_hold: Duration,
+    watch_delay: Duration,
 }
 
 /// [`spawn_spec`], with the reader's `faults` (none outside tests).
@@ -760,8 +833,12 @@ fn spawn_with_faults(spec: SpawnSpec, faults: ReaderFaults) -> Result<PtySession
     let reading = exited.try_clone()?;
     let master_hold = MasterHold::new(reader.try_clone()?);
     let mut writer = pair.master.take_writer()?;
-    let child = Arc::new(Mutex::new(pair.slave.spawn_command(command)?));
+    let child = Arc::new(Mutex::new(Agent {
+        child: pair.slave.spawn_command(command)?,
+        reaped: false,
+    }));
     let pid = child.lock().unwrap().process_id();
+    let stopping = Arc::new(AtomicBool::new(false));
     let watching = pid.is_some_and(|pid| {
         watch_exit(
             pid,
@@ -769,6 +846,7 @@ fn spawn_with_faults(spec: SpawnSpec, faults: ReaderFaults) -> Result<PtySession
             reading,
             master_hold.clone(),
             faults.exit_hold,
+            faults.watch_delay,
         )
         .is_ok()
     });
@@ -788,10 +866,12 @@ fn spawn_with_faults(spec: SpawnSpec, faults: ReaderFaults) -> Result<PtySession
     let handle = PtyHandle(Arc::new(Process {
         master: Mutex::new(pair.master),
         child: child.clone(),
+        stopping: stopping.clone(),
     }));
     let (tx, mut input) = mpsc::channel::<WriteRequest>(64);
     let (output, receiver) = mpsc::channel(64);
     let writer_output = output.clone();
+    let reader_stopping = stopping.clone();
     let input_epoch = Arc::new(AtomicU64::new(0));
     let writer_epoch = input_epoch.clone();
     let prompts_held = Arc::new(AtomicBool::new(false));
@@ -880,7 +960,7 @@ fn spawn_with_faults(spec: SpawnSpec, faults: ReaderFaults) -> Result<PtySession
             // The lock only for the look: held through the sleep (a match
             // on the guard's temporary), it would starve `stop_child`, whose
             // signals then wait for luck while the agent runs.
-            let polled = child.lock().unwrap().try_wait();
+            let polled = child.lock().unwrap().reap(&reader_stopping);
             match polled {
                 Ok(Some(status)) => break status.to_string(),
                 Err(error) => break error.to_string(),
@@ -1570,6 +1650,74 @@ mod tests {
         );
     }
 
+    /// The pid a script announces as `tool=<pid>` on its output.
+    async fn announced_tool(session: &mut PtySession) -> libc::pid_t {
+        let mut output = String::new();
+        loop {
+            if let PtyEvent::Output(bytes) = session.receiver.recv().await.unwrap() {
+                output.push_str(&String::from_utf8_lossy(&bytes));
+                if let Some(pid) = output
+                    .split("tool=")
+                    .nth(1)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|pid| pid.parse().ok())
+                {
+                    return pid;
+                }
+            }
+        }
+    }
+
+    /// Kills the process when dropped: never leave it behind, even when the
+    /// test fails.
+    struct KillOnDrop(Option<libc::pid_t>);
+    impl KillOnDrop {
+        fn disarm(&mut self) {
+            self.0 = None;
+        }
+    }
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// Whether `pid` is gone within `within`: killed (a zombie until init
+    /// reaps it) or already gone.
+    async fn gone_within(pid: libc::pid_t, within: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            // A zombie answers `kill(0)` too; on Linux tell it apart, elsewhere
+            // init reaps it within the deadline.
+            let zombie = cfg!(target_os = "linux")
+                && std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .map(|stat| {
+                        stat.rsplit(')')
+                            .next()
+                            .unwrap_or("")
+                            .trim_start()
+                            .starts_with('Z')
+                    })
+                    .unwrap_or(false);
+            let alive = unsafe { libc::kill(pid, 0) } == 0 && !zombie;
+            if !alive || std::time::Instant::now() >= deadline {
+                return !alive;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn exit_after_stop(session: &mut PtySession) {
+        session.resize_handle.stop().unwrap();
+        tokio::time::timeout(WAIT, async {
+            while !matches!(session.receiver.recv().await.unwrap(), PtyEvent::Exit(_)) {}
+        })
+        .await
+        .unwrap();
+    }
+
     /// A tool the agent started that ignores the hangup too is killed with
     /// the agent's process group, never left running after the session.
     #[tokio::test]
@@ -1582,55 +1730,134 @@ mod tests {
             ],
         )
         .unwrap();
-        let mut output = String::new();
-        let tool: libc::pid_t = loop {
-            if let PtyEvent::Output(bytes) = session.receiver.recv().await.unwrap() {
-                output.push_str(&String::from_utf8_lossy(&bytes));
-                if let Some(pid) = output
-                    .split("tool=")
-                    .nth(1)
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .and_then(|pid| pid.parse().ok())
-                {
-                    break pid;
-                }
-            }
+        let tool = announced_tool(&mut session).await;
+        let mut guard = KillOnDrop(Some(tool));
+        exit_after_stop(&mut session).await;
+        assert!(
+            gone_within(tool, WAIT).await,
+            "the agent's tool {tool} outlived the stopped session"
+        );
+        guard.disarm();
+    }
+
+    /// Runs an agent that exits 0 on the hangup after starting a group member
+    /// that ignores it (`redirect` is the member's stdio), stops it and checks
+    /// that the agent's own exit is kept and the member is gone soon after
+    /// the exit, not left to run (or to the grace's end).
+    async fn member_dies_with_an_agent_that_exits_on_the_hangup(
+        name: &str,
+        redirect: &str,
+        faults: ReaderFaults,
+    ) {
+        let pidfile = std::env::temp_dir().join(format!("atem-pty-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&pidfile);
+        let _remove = RemoveOnDrop(pidfile.clone());
+        let script = format!(
+            "trap 'echo bye; exit 0' HUP; (trap '' HUP; exec sleep 60 {redirect}) & \
+             echo $! > \"$1\"; wait"
+        );
+        let spec = SpawnSpec {
+            binary: "sh".into(),
+            args: vec![
+                "-c".into(),
+                script,
+                "sh".into(),
+                pidfile.to_string_lossy().into_owned(),
+            ],
+            cwd: std::env::temp_dir(),
+            env: None,
+            rows: 24,
+            cols: 80,
         };
-        // Never leave it behind, even when the test fails.
-        struct Kill(libc::pid_t);
-        impl Drop for Kill {
-            fn drop(&mut self) {
-                unsafe { libc::kill(self.0, libc::SIGKILL) };
+        let mut session = spawn_with_faults(spec, faults).unwrap();
+        let member: libc::pid_t = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&pidfile)
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok())
+                {
+                    return pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-        }
-        let _guard = Kill(tool);
-        session.resize_handle.stop().unwrap();
-        tokio::time::timeout(WAIT, async {
-            while !matches!(session.receiver.recv().await.unwrap(), PtyEvent::Exit(_)) {}
         })
         .await
         .unwrap();
-        // Killed (a zombie until init reaps it) or already gone.
-        let deadline = std::time::Instant::now() + WAIT;
-        let gone = loop {
-            // A zombie answers `kill(0)` too; on Linux tell it apart, elsewhere
-            // init reaps it within the deadline.
-            let zombie = cfg!(target_os = "linux")
-                && std::fs::read_to_string(format!("/proc/{tool}/stat"))
-                    .map(|stat| {
-                        stat.rsplit(')')
-                            .next()
-                            .unwrap_or("")
-                            .trim_start()
-                            .starts_with('Z')
-                    })
-                    .unwrap_or(false);
-            let alive = unsafe { libc::kill(tool, 0) } == 0 && !zombie;
-            if !alive || std::time::Instant::now() >= deadline {
-                break !alive;
+        let mut guard = KillOnDrop(Some(member));
+        session.resize_handle.stop().unwrap();
+        // The agent exits at once on the hangup (slower, on a loaded runner,
+        // than the grace is long only when the test is broken).
+        let status = tokio::time::timeout(STOP_GRACE * 2, async {
+            loop {
+                if let PtyEvent::Exit(status) = session.receiver.recv().await.unwrap() {
+                    return status;
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        };
-        assert!(gone, "the agent's tool {tool} outlived the stopped session");
+        })
+        .await
+        .expect("the stopped agent never exited");
+        assert_eq!(status, "Success", "the agent's own exit is kept");
+        // Killed before the agent was reaped, so before its exit was seen.
+        assert!(
+            gone_within(member, STOP_GRACE / 2).await,
+            "the member {member} outlived the agent that exited on the hangup"
+        );
+        guard.disarm();
+    }
+
+    /// The pid file, removed however the test ends.
+    struct RemoveOnDrop(std::path::PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// An agent that exits cleanly on the hangup leaves no group member
+    /// behind either: one that ignored the hangup is killed once the agent
+    /// has exited.
+    #[tokio::test]
+    async fn stop_kills_what_outlives_an_agent_that_exits_on_the_hangup() {
+        member_dies_with_an_agent_that_exits_on_the_hangup(
+            "holds-terminal",
+            "",
+            ReaderFaults::default(),
+        )
+        .await;
+    }
+
+    /// The same for a member that doesn't hold the terminal (a hook with
+    /// piped stdio): the output ends with the agent, and the reader reaps
+    /// it at once.
+    #[tokio::test]
+    async fn stop_kills_a_member_that_left_the_terminal() {
+        member_dies_with_an_agent_that_exits_on_the_hangup(
+            "no-terminal",
+            "</dev/null >/dev/null 2>&1",
+            ReaderFaults::default(),
+        )
+        .await;
+    }
+
+    /// With the exit watcher late, the reader is the one that reaps the
+    /// agent: it kills the group first. It gets there by each OS's own path:
+    /// on macOS the agent's exit revokes the terminal and the master reads
+    /// its end without the watcher's byte; on Linux the master ends only
+    /// after the watcher's byte, so a read error is what lets the reader go
+    /// first. (A read error on macOS leaves the agent's `bye` unread, and its
+    /// exit drains it until the master closes, `MasterHold`: never a zombie.)
+    #[tokio::test]
+    async fn the_reader_that_reaps_a_stopped_agent_kills_its_group_first() {
+        member_dies_with_an_agent_that_exits_on_the_hangup(
+            "reader-first",
+            "</dev/null >/dev/null 2>&1",
+            ReaderFaults {
+                fail_first_read: !cfg!(target_os = "macos"),
+                watch_delay: WAIT,
+                ..ReaderFaults::default()
+            },
+        )
+        .await;
     }
 }
