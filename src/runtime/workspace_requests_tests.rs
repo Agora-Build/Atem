@@ -378,7 +378,12 @@ fn wr_a_list_of_many_records_answers_after_one_ask() {
                 .workspace_db()
                 .unwrap()
                 .store()
-                .record_existing(&roots, &at, Some(&format!("local:{name}")), 1_000 + i as u64)
+                .record_existing(
+                    &roots,
+                    &at,
+                    Some(&format!("local:{name}")),
+                    1_000 + i as u64,
+                )
                 .unwrap();
         }
         let phone = ws_phone();
@@ -860,7 +865,10 @@ fn wr_a_row_whose_project_was_cut_short_is_left_out_not_guessed() {
         // `local:broken`), the plain one is not, and the record is as it was.
         let phone = ws_phone();
         let (_, answer) = ws_launch(&mut rig, &phone, ws_at(root, "fine"));
-        assert!(matches!(answer, Ok(ResultBody::Launch { .. })), "{answer:?}");
+        assert!(
+            matches!(answer, Ok(ResultBody::Launch { .. })),
+            "{answer:?}"
+        );
         rig.bridge.take_remote_launches();
         rig.bridge.work.lists.forget();
         let listed = wr_workspaces(wr_list(&mut rig, &phone, None, None));
@@ -933,7 +941,12 @@ fn wr_a_caller_holds_four_reads_and_an_unasked_one_is_dropped() {
         let mut rig = LocalRig::new(root).await;
         ws_configure(&mut rig, &[], "");
         let phone = ws_phone();
-        rig.bridge.work.lists.forget();
+        // Under a budget that starts no background job, each read stays
+        // under way however slow the host (on a slow one a later ask's job
+        // could end before the pass first looked at it: answered at once).
+        rig.bridge.work.lists = super::super::workspace_requests::ListReads::new(
+            crate::runtime::workspace_launch::JobBudget::with(Duration::from_secs(60), 0),
+        );
         rig.bridge.work.lists.inline = false;
         let reading = ws_refused("busy", "reading the workspaces' projects");
         for i in 0..4 {

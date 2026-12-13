@@ -456,3 +456,71 @@ fn the_git_of_a_set_of_jobs_is_killed_together() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// A call killed with its jobs' groups ends at once even when something it
+/// started outlives the kill holding its stderr: here a process that left
+/// the group (on macOS a child forked while the group is killed can escape
+/// the kill too). Its pipes are read only until git has exited and they
+/// are empty, never until their holder lets go (30 s here).
+#[test]
+fn a_killed_call_waits_for_nothing_that_escaped_the_kill() {
+    use super::git::Groups;
+    let fx = Fx::new();
+    let (_, bare) = cloned(&fx);
+    let holder = fx.base.join("holder.pid");
+    let script = fx.base.join("ssh.sh");
+    // The holder (stderr inherited) leaves the group, then writes its pid.
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n/usr/bin/python3 -I -c 'import os, sys, time; os.setsid(); \
+             open(sys.argv[1] + \".tmp\", \"w\").write(str(os.getpid())); \
+             os.rename(sys.argv[1] + \".tmp\", sys.argv[1]); time.sleep(30)' '{}' &\n\
+             exec sleep 60\n",
+            holder.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fixture_git(
+        &bare,
+        &["config", "core.sshCommand", script.to_str().unwrap()],
+    );
+    fixture_git(&bare, &["config", "ssh.variant", "ssh"]);
+    let groups = Groups::default();
+    let git = Git {
+        groups: Some(groups.clone()),
+        ..Git::default()
+    };
+    git.set_origin(&bare, "ssh://example.invalid/x.git")
+        .unwrap();
+    let started = Instant::now();
+    let fetch = std::thread::spawn({
+        let (git, bare) = (git.clone(), bare.clone());
+        move || git.fetch_ref(&bare, &branch("main"))
+    });
+    while !holder.exists() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    groups.kill();
+    let killed = Instant::now();
+    let ended = fetch.join().unwrap();
+    let took = killed.elapsed();
+    let pid: i32 = std::fs::read_to_string(&holder)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let outlived = unsafe { libc::kill(pid, 0) } == 0;
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert!(
+        matches!(ended, Err(GitError::Failed { code: None, .. })),
+        "{ended:?}"
+    );
+    assert!(
+        took < Duration::from_secs(10),
+        "ended {took:?} after the kill"
+    );
+    assert!(outlived, "the holder escaped the kill");
+}

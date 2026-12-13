@@ -1094,6 +1094,36 @@ fn git_runs_bounded() {
     assert_eq!(git::read_bounded(&b"abc"[..], git::MAX_OUTPUT), b"abc");
 }
 
+/// Git that exits leaving a process that holds its pipes (here a shell
+/// alias's background loop, writing to its stderr every 10 ms, a broken
+/// pipe ignored) gives its whole output once it exited, never waiting for
+/// the holder, however much it writes.
+#[test]
+fn git_output_is_whole_without_waiting_for_its_pipes_holder() {
+    let fx = Fx::new();
+    let repo = fx.dir("repo");
+    git(&repo, &["init", "-q"]);
+    let holder = fx.base.join("holder.pid");
+    let alias = format!(
+        "alias.hold=!(trap '' PIPE; while :; do echo x >&2; sleep 0.01; done) & \
+         echo $! > '{}'; echo out",
+        holder.display()
+    );
+    let started = Instant::now();
+    let out = git::run(&repo, &["-c", &alias, "hold"], Duration::from_secs(60));
+    let took = started.elapsed();
+    let pid: i32 = std::fs::read_to_string(&holder)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let outlived = unsafe { libc::kill(pid, 0) } == 0;
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert_eq!(out.unwrap(), "out\n");
+    assert!(took < Duration::from_secs(10), "took {took:?}");
+    assert!(outlived, "the holder outlived git");
+}
+
 // --- browse ---
 
 fn names(entries: &[BrowseEntry]) -> Vec<&str> {
