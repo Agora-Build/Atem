@@ -139,6 +139,19 @@ impl PromptTags {
         self.scan(text, fail_closed)
     }
 
+    /// `text`, plain text shown for session `sid` (a `session.last_message`
+    /// preview), with every tag any session of this runtime drew replaced
+    /// by [`PLACEHOLDER`], in any letter case, and every tag-shaped string
+    /// while `sid`'s tags file is unreadable; `None` when there is none.
+    /// [`PromptTags::redact`]'s rule for a text, never read as JSON.
+    pub fn redact_text(&self, sid: &str, text: &str) -> Option<String> {
+        let fail_closed = self.sessions.get(sid).is_some_and(|s| s.unreadable);
+        if !fail_closed && self.sessions.values().all(|s| s.tags.is_empty()) {
+            return None;
+        }
+        self.scan(text, fail_closed)
+    }
+
     /// Redacts the strings of `value` in place; `id`: they are ids (only
     /// known tags go). Whether anything changed.
     fn redact_value(&self, value: &mut serde_json::Value, id: bool) -> bool {
@@ -565,6 +578,12 @@ mod tests {
             t.redact(A, "x ZZZZ-ZZZZ-ZZZZ y").as_deref(),
             Some("x ****-****-**** y")
         );
+        // A preview's plain text, JSON or not: every tag-shaped string.
+        assert_eq!(
+            t.redact_text(A, r#"{"id": "ZZZZ-ZZZZ-ZZZZ"}"#).as_deref(),
+            Some(r#"{"id": "****-****-****"}"#)
+        );
+        assert_eq!(t.redact_text(B, "x ZZZZ-ZZZZ-ZZZZ y"), None);
         // A symlink isn't followed.
         std::os::unix::fs::symlink(
             workers.join(format!("{A}.tags")),

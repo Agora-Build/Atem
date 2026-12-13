@@ -995,6 +995,107 @@ fn view_only_attachments_never_see_a_live_tag() {
     assert_eq!(distinct.len(), 3, "{tags:?}");
 }
 
+/// The `last_message` of `sid`'s next descriptor update to `dev` that
+/// `done` takes.
+fn last_message_until(
+    dev: &mut Dev,
+    r: &mut Router,
+    sid: &str,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
+    dev.wait(r, |v| {
+        v["op"] == "session_changed"
+            && v["descriptor"]["session_id"] == sid
+            && done(&v["descriptor"]["last_message"])
+    })["descriptor"]["last_message"]
+        .clone()
+}
+
+/// `session.last_message`: each descriptor carries the session's newest
+/// message as the viewer's chat history shows it, updated when a message is
+/// final. A framed prompt and its reply move it for a control holder and a
+/// view-only service, which reads the prompt's tag as the placeholder; an
+/// approval card, once final, is the control holder's only (history shows
+/// the viewer no card).
+#[test]
+fn each_viewer_gets_its_own_last_message() {
+    let rig = Rig::new("claude");
+    let mut r = Router::new(&rig.astation);
+    let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
+    let rid = uuid();
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
+    let launch = sender.launched(&mut r, &rid);
+    let sid = launch["session_id"].as_str().unwrap().to_string();
+    let mut control = Dev::new(&mut r, &rig.log, MAC, false);
+    let mut viewer = Dev::new(&mut r, &rig.log, "svc-view", true);
+    for dev in [&mut control, &mut viewer] {
+        assert!(
+            dev.a
+                .welcome()
+                .features
+                .iter()
+                .any(|f| f == "session.last_message")
+        );
+        dev.list(&mut r, &sid);
+    }
+
+    // A framed prompt: the control holder reads its tag, the viewer the
+    // placeholder; the same message, role and time.
+    let prompt = long_task(&launch, "Run the relay tests again");
+    enqueue(&mut sender, &mut r, &prompt);
+    let is_prompt = |m: &Value| {
+        m["role"] == "user"
+            && m["preview"]
+                .as_str()
+                .is_some_and(|p| p.contains("Atem task"))
+    };
+    let c = last_message_until(&mut control, &mut r, &sid, is_prompt);
+    let v = last_message_until(&mut viewer, &mut r, &sid, is_prompt);
+    let tag = tag_in(&last_paste(&rig)).unwrap();
+    let preview = c["preview"].as_str().unwrap();
+    assert!(
+        preview.starts_with(&format!("[atem {tag}] Atem task ")),
+        "{c}"
+    );
+    assert!(
+        !preview.contains('\n') && preview.chars().count() <= 160,
+        "{c}"
+    );
+    assert_eq!(v["preview"], preview.replace(&tag, "****-****-****"), "{v}");
+    assert_eq!((&v["message_id"], &v["at"]), (&c["message_id"], &c["at"]));
+    assert!(c["at"].as_u64().unwrap() > 1_700_000_000_000);
+
+    // An approval card, once final (its hook ended unanswered): the control
+    // holder's newest message; a pending one isn't final.
+    let ask =
+        json!({"tool_name": "Bash", "tool_input": {"command": "rm -rf build"}, "quiet": true});
+    std::fs::write(rig.fake.join("ask-1.json"), ask.to_string()).unwrap();
+    control.wait(&mut r, |v| v["op"] == "approval_request");
+    std::fs::write(rig.fake.join("kill-1"), "").unwrap();
+    let card = last_message_until(&mut control, &mut r, &sid, |m| {
+        m["message_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("approval-"))
+    });
+    assert_eq!(
+        (&card["role"], &card["preview"]),
+        (&json!("assistant"), &json!("Bash: rm -rf build"))
+    );
+
+    // The reply: both.
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
+    let is_reply = |m: &Value| m["role"] == "assistant" && m["preview"] == "done";
+    let c = last_message_until(&mut control, &mut r, &sid, is_reply);
+    let v = last_message_until(&mut viewer, &mut r, &sid, is_reply);
+    assert_eq!(c, v);
+    // Nothing the viewer was sent named the card or the live tag.
+    let sent = serde_json::to_string(&viewer.backlog).unwrap();
+    assert!(
+        !sent.contains("approval-") && !sent.contains(&tag),
+        "{sent}"
+    );
+}
+
 /// A pause lasts as long as its turn, across a broker restart, and never
 /// longer: a worker killed mid-turn ends it (the session is no longer live);
 /// after a broker restart mid-turn it goes on (read back from the session's

@@ -405,6 +405,40 @@ fn the_descriptor_carries_the_model_and_sign_in_state() {
     assert!(fx.is_empty());
 }
 
+// ── `session.last_message` ──
+
+/// The host leaves `last_message` out of every descriptor it builds (the
+/// runtime fills each viewer's own in as it is sent); a resend to some
+/// viewers reaches only those subscribed among them, each in its own
+/// sequence, and nobody else.
+#[test]
+fn a_descriptor_resend_reaches_only_the_viewers_it_names() {
+    let mut rt = setup();
+    for client in ["c1", "v"] {
+        rt.send(client, &session("list", json!({})));
+        let snapshot = only(&mut rt, client);
+        for d in snapshot["sessions"].as_array().unwrap() {
+            assert!(d.get("last_message").is_none(), "{d}");
+        }
+    }
+    let seq = |m: &Value| m["seq"].as_u64().unwrap();
+    let v = rt.attachment("v");
+    rt.host.registry_resend_where(S1, |a| a == v);
+    let fx = rt.host.take_effects();
+    rt.apply(fx);
+    let changed = only(&mut rt, "v");
+    assert_eq!(
+        (&changed["op"], &changed["descriptor"]["session_id"]),
+        (&json!("session_changed"), &json!(S1))
+    );
+    assert_eq!(seq(&changed), 2, "the viewer's own sequence");
+    assert!(rt.take("c1").is_empty(), "not named");
+    assert!(rt.take("c2").is_empty(), "not subscribed");
+    let subscribers = rt.host.registry_subscribers();
+    assert!(subscribers.contains(&rt.attachment("c1")) && subscribers.contains(&v));
+    assert!(!subscribers.contains(&rt.attachment("c2")));
+}
+
 // ── welcome and the refused `hello` (§3, "No r8 admission") ──
 
 #[test]

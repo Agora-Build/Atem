@@ -80,8 +80,10 @@
 //!
 //! Messages the fixtures don't model are not queued for `expect`: terminal-v1
 //! `frame`s and `written` acknowledgements (the latter are counted for
-//! `pty_writes_dropped`), and anything outside the session, terminal and
-//! agentChat families.
+//! `pty_writes_dropped`), a `session_changed` that changes only a
+//! descriptor's `last_message` (`session.last_message`, which the shared
+//! fixtures predate; the registry `seq`s after it shifted down to match),
+//! and anything outside the session, terminal and agentChat families.
 //!
 //! Counters come from what the processes did: the fake agent logs every
 //! byte its PTY delivered (pastes are dispatches; other bytes are matched
@@ -475,6 +477,11 @@ struct Host<'a> {
     /// The scenario opens a chat: the fake Claude's tool calls write no
     /// tool_use message (the fixture's conversation has none).
     quiet_asks: bool,
+    /// Each session's descriptor as this attachment last got it, without
+    /// its `last_message`, and the `session_changed`s dropped for changing
+    /// nothing else (`last_message_only`).
+    descriptors: HashMap<String, Value>,
+    registry_dropped: u64,
 }
 
 fn replace_strings(v: &mut Value, pairs: &[(String, String)], forward: bool) {
@@ -762,6 +769,8 @@ impl<'a> Host<'a> {
                 .into_iter()
                 .flatten()
                 .any(|s| s["json"]["type"] == "agentChat" && s["json"]["data"]["op"] == "open"),
+            descriptors: HashMap::new(),
+            registry_dropped: 0,
         };
         me.wait_sessions_ready()?;
         let attachment = me.client_setup["attachment_gen"]
@@ -802,6 +811,9 @@ impl<'a> Host<'a> {
     /// Each connected transport gets a fresh channel and authenticated welcome.
     fn attach(&mut self, attachment_gen: &str) -> Result<(), String> {
         self.channel = None;
+        // A new attachment's registry sequence starts afresh.
+        self.descriptors.clear();
+        self.registry_dropped = 0;
         let deadline = Instant::now() + Duration::from_secs(30) + WAIT;
         while self.authenticated <= self.router.link {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -960,6 +972,12 @@ impl<'a> Host<'a> {
         if family == "terminal" && op == "frame" {
             return;
         }
+        if family == "session"
+            && matches!(op.as_str(), "sessions" | "session_changed")
+            && self.last_message_only(&mut value)
+        {
+            return;
+        }
         if family == "terminal" && op == "written" {
             if value["data"]["error"] == "control changed; not written" {
                 self.dropped_acks += 1;
@@ -973,6 +991,47 @@ impl<'a> Host<'a> {
         } else {
             self.queue.push_back(value);
         }
+    }
+
+    /// `session.last_message` (session-v1 §4): a `session_changed` that
+    /// changes only a descriptor's `last_message` (the agent's newest
+    /// message as this attachment sees it) is an update the shared fixtures
+    /// predate: true for one, which is dropped; the registry `seq`s after it
+    /// are shifted down by the drops, so a fixture's own read as written.
+    fn last_message_only(&mut self, value: &mut Value) -> bool {
+        let without = |d: &Value| {
+            let mut d = d.clone();
+            if let Some(o) = d.as_object_mut() {
+                o.remove("last_message");
+            }
+            d
+        };
+        let data = &mut value["data"];
+        if data["op"] == "sessions" {
+            self.descriptors = data["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|d| {
+                    (
+                        d["session_id"].as_str().unwrap_or_default().into(),
+                        without(d),
+                    )
+                })
+                .collect();
+        } else {
+            let d = without(&data["descriptor"]);
+            let sid = d["session_id"].as_str().unwrap_or_default().to_string();
+            if self.descriptors.get(&sid) == Some(&d) {
+                self.registry_dropped += 1;
+                return true;
+            }
+            self.descriptors.insert(sid, d);
+        }
+        if let Some(seq) = data["seq"].as_u64() {
+            data["seq"] = json!(seq.saturating_sub(self.registry_dropped));
+        }
+        false
     }
 
     /// Takes in what the runtime sent for `time`.
