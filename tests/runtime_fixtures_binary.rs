@@ -80,10 +80,11 @@
 //!
 //! Messages the fixtures don't model are not queued for `expect`: terminal-v1
 //! `frame`s and `written` acknowledgements (the latter are counted for
-//! `pty_writes_dropped`), a `session_changed` that changes only a
-//! descriptor's `last_message` (`session.last_message`, which the shared
-//! fixtures predate; the registry `seq`s after it shifted down to match),
-//! and anything outside the session, terminal and agentChat families.
+//! `pty_writes_dropped`), a `session_changed` that only changes a
+//! descriptor's `last_message`, in sequence (`session.last_message`, which
+//! the shared fixtures predate: exactly fixtures/schema.md's rule, the
+//! registry `seq`s after it lowered to match), and anything outside the
+//! session, terminal and agentChat families.
 //!
 //! Counters come from what the processes did: the fake agent logs every
 //! byte its PTY delivered (pastes are dispatches; other bytes are matched
@@ -477,11 +478,14 @@ struct Host<'a> {
     /// The scenario opens a chat: the fake Claude's tool calls write no
     /// tool_use message (the fixture's conversation has none).
     quiet_asks: bool,
-    /// Each session's descriptor as this attachment last got it, without
-    /// its `last_message`, and the `session_changed`s dropped for changing
-    /// nothing else (`last_message_only`).
+    /// `session.last_message` (fixtures/schema.md "Descriptor updates for
+    /// `session.last_message`"): each session's descriptor as this
+    /// attachment last got it, the `seq` of its last registry message (as
+    /// sent), the updates dropped, and a registry message out of sequence.
     descriptors: HashMap<String, Value>,
+    registry_seq: Option<u64>,
     registry_dropped: u64,
+    registry_error: Option<String>,
 }
 
 fn replace_strings(v: &mut Value, pairs: &[(String, String)], forward: bool) {
@@ -770,7 +774,9 @@ impl<'a> Host<'a> {
                 .flatten()
                 .any(|s| s["json"]["type"] == "agentChat" && s["json"]["data"]["op"] == "open"),
             descriptors: HashMap::new(),
+            registry_seq: None,
             registry_dropped: 0,
+            registry_error: None,
         };
         me.wait_sessions_ready()?;
         let attachment = me.client_setup["attachment_gen"]
@@ -813,6 +819,7 @@ impl<'a> Host<'a> {
         self.channel = None;
         // A new attachment's registry sequence starts afresh.
         self.descriptors.clear();
+        self.registry_seq = None;
         self.registry_dropped = 0;
         let deadline = Instant::now() + Duration::from_secs(30) + WAIT;
         while self.authenticated <= self.router.link {
@@ -993,11 +1000,16 @@ impl<'a> Host<'a> {
         }
     }
 
-    /// `session.last_message` (session-v1 §4): a `session_changed` that
-    /// changes only a descriptor's `last_message` (the agent's newest
-    /// message as this attachment sees it) is an update the shared fixtures
-    /// predate: true for one, which is dropped; the registry `seq`s after it
-    /// are shifted down by the drops, so a fixture's own read as written.
+    /// `session.last_message` (session-v1 §4; fixtures/schema.md
+    /// "Descriptor updates for `session.last_message`", which this follows
+    /// to the letter): true for a `session_changed` the scenarios predate,
+    /// treated as never sent: its descriptor equals the kept one but for
+    /// `last_message`, its `last_message` differs from the kept one's
+    /// (present against absent counts), and its `seq` is exactly one above
+    /// the previous registry message's as sent. It still becomes the kept
+    /// descriptor. Every other registry message stays (a byte-identical
+    /// resend included, which must be expected), its `seq` lowered by the
+    /// updates dropped; one out of sequence fails the scenario.
     fn last_message_only(&mut self, value: &mut Value) -> bool {
         let without = |d: &Value| {
             let mut d = d.clone();
@@ -1007,6 +1019,19 @@ impl<'a> Host<'a> {
             d
         };
         let data = &mut value["data"];
+        let seq = data["seq"].as_u64();
+        let in_sequence = match (self.registry_seq, seq) {
+            (Some(last), Some(seq)) => seq == last + 1,
+            (None, Some(_)) => true,
+            (_, None) => false,
+        };
+        if !in_sequence && self.registry_error.is_none() {
+            self.registry_error = Some(format!(
+                "registry message out of sequence: seq {seq:?} after {:?}",
+                self.registry_seq
+            ));
+        }
+        self.registry_seq = seq.or(self.registry_seq);
         if data["op"] == "sessions" {
             self.descriptors = data["sessions"]
                 .as_array()
@@ -1015,20 +1040,23 @@ impl<'a> Host<'a> {
                 .map(|d| {
                     (
                         d["session_id"].as_str().unwrap_or_default().into(),
-                        without(d),
+                        d.clone(),
                     )
                 })
                 .collect();
         } else {
-            let d = without(&data["descriptor"]);
+            let d = data["descriptor"].clone();
             let sid = d["session_id"].as_str().unwrap_or_default().to_string();
-            if self.descriptors.get(&sid) == Some(&d) {
+            let only_last_message = self.descriptors.get(&sid).is_some_and(|kept| {
+                without(kept) == without(&d) && kept.get("last_message") != d.get("last_message")
+            });
+            self.descriptors.insert(sid, d);
+            if in_sequence && only_last_message {
                 self.registry_dropped += 1;
                 return true;
             }
-            self.descriptors.insert(sid, d);
         }
-        if let Some(seq) = data["seq"].as_u64() {
+        if let Some(seq) = seq {
             data["seq"] = json!(seq.saturating_sub(self.registry_dropped));
         }
         false
@@ -1984,6 +2012,9 @@ impl<'a> Host<'a> {
 
     fn finish(&mut self) -> Result<(), String> {
         self.pump(SETTLE);
+        if let Some(error) = &self.registry_error {
+            return Err(error.clone());
+        }
         if let Some(m) = self.held.first() {
             return Err(format!("held message never delivered: {m}"));
         }

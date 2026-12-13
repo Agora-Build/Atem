@@ -55,6 +55,20 @@ A host scenario fails if, after its last step, any client still has a queued
 (unexpected) message or a held message was never delivered: every message the
 host sends must be expected.
 
+**Descriptor updates for `session.last_message`.** The scenarios predate `session.last_message` (session-v1 §4). A host that lists it sends an attachment a `session_changed` whenever that attachment's own `last_message` of a session changes, and no scenario expects those. A host runner keeps, for each client's current attachment, each session's descriptor as last delivered (from the latest `sessions` and every `session_changed` after it) and the `seq` of the last registry message delivered. It treats a `session_changed` as never sent when, and only when, all of these hold:
+
+1. its descriptor equals the kept one for that session in every field but `last_message`;
+2. its `last_message` differs from the kept one's (present against absent counts as a difference);
+3. its `seq` is exactly one above the previous registry message's on that attachment, before any lowering.
+
+Such an update still becomes the kept descriptor. Every later `sessions` and `session_changed` on that attachment has its `seq` lowered by the number of updates so dropped, so the scenario's `seq`s read as written. A new attachment (`reconnect`, `resume`, a new r9 channel) starts with nothing kept and nothing dropped. Nothing else is dropped:
+
+- a `session_changed` identical to the kept descriptor, `last_message` included, stays queued and must be expected (an unchanged resend is a host defect this rule must not hide);
+- so must one that changes any other field (`match` names only the paths it checks, so its `last_message` isn't compared);
+- a registry message out of sequence fails the scenario, as before.
+
+Client-side scenarios are unaffected: the fixture plays the host and sends no `last_message`. `last_message` itself is checked by `session/descriptors-v1.json` and the hosts' own tests, not by these scenarios.
+
 Negative scenarios assert the error and the absence of side effects
 (writes, resizes, stops, dispatch, disclosure, resurrection).
 
