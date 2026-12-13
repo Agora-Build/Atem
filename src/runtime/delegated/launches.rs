@@ -56,6 +56,34 @@ pub(in crate::runtime) struct DelegatedLaunch {
     waiting: Option<&'static str>,
 }
 
+impl DelegatedLaunch {
+    /// A sign-in let it through (designs/agent-auth.md §4): handed to the
+    /// launcher again, as by a wait at the spawn boundary, its status check
+    /// accepts only `signed_in`.
+    pub(in crate::runtime) fn signed_in(&mut self) {
+        self.handout.after_sign_in = true;
+    }
+}
+
+/// What the check at the spawn boundary says of delegated launch `d` now,
+/// its permit holding: its expiry on the delegated clock, a file that
+/// doesn't load (`paused`) waited out, no reading of the clock waited out,
+/// else [`launch_check`].
+fn handout_of(view: &StartView, d: &DelegatedLaunch, paused: bool) -> Handout {
+    match view.now_d_ms {
+        Some(now_d) if now_d >= d.launch.expires_at => {
+            Handout::Fail(details::EXPIRED_BEFORE_THE_SPAWN)
+        }
+        _ if paused => Handout::Wait("runtime.toml doesn't load"),
+        None => Handout::Wait("no reading of the delegated clock"),
+        Some(now_d) => match launch_check(view, &d.launch, now_d) {
+            LaunchVerdict::Go => Handout::Now,
+            LaunchVerdict::Wait(detail) => Handout::Wait(detail),
+            LaunchVerdict::Fail(detail) => Handout::Fail(detail),
+        },
+    }
+}
+
 /// What a pass does with a delegated launch that isn't fenced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Handout {
@@ -269,19 +297,7 @@ impl HostBridge {
                 if !p.permit.load(Ordering::SeqCst) {
                     continue;
                 }
-                let handout = match view.now_d_ms {
-                    Some(now_d) if now_d >= d.launch.expires_at => {
-                        Handout::Fail(details::EXPIRED_BEFORE_THE_SPAWN)
-                    }
-                    _ if paused => Handout::Wait("runtime.toml doesn't load"),
-                    None => Handout::Wait("no reading of the delegated clock"),
-                    Some(now_d) => match launch_check(&view, &d.launch, now_d) {
-                        LaunchVerdict::Go => Handout::Now,
-                        LaunchVerdict::Wait(detail) => Handout::Wait(detail),
-                        LaunchVerdict::Fail(detail) => Handout::Fail(detail),
-                    },
-                };
-                out.insert(id.clone(), handout);
+                out.insert(id.clone(), handout_of(&view, d, paused));
             }
         }
         for (id, handout) in &out {
@@ -305,6 +321,15 @@ impl HostBridge {
             d.waiting = reason;
         }
         out
+    }
+
+    /// What the check at the spawn boundary says now of delegated launch
+    /// `request_id` while it isn't queued (it waits on its agent's sign-in,
+    /// designs/agent-auth.md §4): a reason that can clear keeps it waiting,
+    /// one that can't fails it, as in the queue. None for any other launch.
+    pub(super) fn delegated_verdict(&self, request_id: &str, paused: bool) -> Option<Handout> {
+        let d = self.work.pending.get(request_id)?.delegated.as_ref()?;
+        Some(handout_of(&self.start_view(), d, paused))
     }
 
     /// A launch handed to the launcher ended: started; failed in its

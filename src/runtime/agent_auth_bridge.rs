@@ -32,10 +32,6 @@ const SIGN_IN_FOR: Duration = Duration::from_secs(10 * 60);
 /// How often a sign-in's thread polls its terminal.
 const POLL_EVERY: Duration = Duration::from_millis(200);
 
-/// The environment entries that locate a provider CLI's credentials: two
-/// launches share a sign-in only when these (and their binary) are equal.
-const IDENTITY_NAMES: &[&str] = &["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME"];
-
 /// A waiting launch's detail when its sender's control generation moved on
 /// (§H): it fails at once, `sign_in_canceled`.
 pub(super) const SIGN_IN_CONTROL_CHANGED: &str = "its sender's control changed";
@@ -48,6 +44,17 @@ pub(super) const SIGNED_OUT_UNATTENDED: &str = "the agent's CLI is signed out: s
 const NO_SIGN_IN: &str = "the launch is not signing in";
 const NO_CHOICE: &str = "the sign-in is not waiting for a choice";
 const NO_CODE: &str = "the sign-in is not waiting for a code";
+
+/// A delegated sender's launch the spawn boundary's check fails while it
+/// waits on its sign-in: `sign_in_expired` past its expiry on the delegated
+/// clock, else `sign_in_canceled` with the check's detail (§11.6).
+fn delegated_fence(detail: &'static str) -> Standing {
+    if detail == crate::runtime::delegated::details::EXPIRED_BEFORE_THE_SPAWN {
+        Standing::Fenced(Refusal::SignInExpired, None)
+    } else {
+        Standing::Fenced(Refusal::SignInCanceled, Some(detail))
+    }
+}
 
 /// A failed launch's detail once its sign-in ended (`host_launch_query`).
 fn ended_detail(refusal: Refusal) -> String {
@@ -110,7 +117,7 @@ impl RemoteLaunch {
         timeout: Duration,
     ) -> anyhow::Result<Ready> {
         self.workspace.present()?;
-        let (mut request, env) = self.profile.launch_with(
+        let (mut request, mut env) = self.profile.launch_with(
             &self.workspace.dir,
             self.session_id.clone(),
             self.process_gen.clone(),
@@ -119,10 +126,20 @@ impl RemoteLaunch {
             self.model.as_deref(),
         )?;
         request.workspace = Some(workspace);
+        // Its status check and login may run in a private directory: a
+        // relative credential location means the workspace's, as for the
+        // agent.
+        if matches!(
+            env.check,
+            agent_auth::ModeCheck::SignIn | agent_auth::ModeCheck::SettingsArg
+        ) {
+            agent_auth::resolve_identity_paths(&mut env.env, &self.workspace.dir);
+        }
         let place = agent_auth::CheckPlace {
             workspace: &self.workspace.dir,
             repo_config_loads: !self.workspace.no_repo_config,
             private: &self.private,
+            managed: &self.managed,
         };
         let decision =
             agent_auth::decide(request.provider, &env, place, self.after_sign_in, timeout);
@@ -281,7 +298,8 @@ fn drive(
 }
 
 /// Who may share a sign-in (I2): one provider binary whose environment
-/// locates its credentials in one place ([`IDENTITY_NAMES`]).
+/// locates its credentials in one place ([`agent_auth::IDENTITY_NAMES`],
+/// relative ones made absolute first).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LoginKey {
     provider: SignInProvider,
@@ -301,7 +319,10 @@ impl LoginKey {
         Self {
             provider,
             bin: bin.clone(),
-            identity: IDENTITY_NAMES.iter().map(|name| value(name)).collect(),
+            identity: agent_auth::IDENTITY_NAMES
+                .iter()
+                .map(|name| value(name))
+                .collect(),
         }
     }
 }
@@ -346,6 +367,13 @@ pub(super) struct SignIns {
     /// pins no device list to read it from).
     #[cfg(test)]
     pub(super) managers: HashSet<String>,
+    /// Tests: the managed settings launches read (none: never the host's).
+    #[cfg(test)]
+    pub(super) managed: Vec<PathBuf>,
+    /// Tests: a principal's service refusal as `service_refused` would
+    /// answer it (`busy`, `forbidden`; the rig keeps no control state).
+    #[cfg(test)]
+    pub(super) refused: HashMap<String, &'static str>,
 }
 
 impl SignIns {
@@ -369,16 +397,19 @@ impl SignIns {
             .find(|w| w.launch.request_id == request_id)
     }
 
-    /// The sign-in `request_id` waits on as its report shows it. A launch
-    /// queued behind another identity's sign-in sees `opening`, never that
-    /// sign-in's link or code.
-    fn view(&self, request_id: &str) -> Option<ao::SignIn> {
+    /// The sign-in `request_id` waits on as its report shows it to
+    /// `viewer`. A launch queued behind another identity's sign-in sees
+    /// `opening`, never that sign-in's link or code; so does a co-waiter of
+    /// another principal than the one whose launch started the shared
+    /// sign-in, while it is open or verifying (R2-1): only that principal
+    /// and native managers see the link and the user code.
+    fn view(&self, request_id: &str, viewer: &Viewer) -> Option<ao::SignIn> {
         if let Some(active) = self
             .active
             .iter()
             .find(|a| a.waiters.iter().any(|l| l.request_id == request_id))
         {
-            return Some(active.wire());
+            return Some(viewer.shown(active.wire(), &active.owner));
         }
         if let Some(waiter) = self.queued(request_id) {
             let ahead = self
@@ -397,7 +428,9 @@ impl SignIns {
                 expires_at: ahead.saturating_add(SIGN_IN_FOR.as_millis() as u64),
             });
         }
-        self.verifying.get(request_id).map(|t| t.view.clone())
+        self.verifying
+            .get(request_id)
+            .map(|t| viewer.shown(t.view.clone(), &t.owner))
     }
 
     /// Whether `request_id` waits on a sign-in, or was let through by one
@@ -550,6 +583,36 @@ impl Active {
     }
 }
 
+/// Who asks for a launch's report (R2-1): a principal, and whether it is a
+/// native manager holding `control`.
+struct Viewer {
+    principal: String,
+    manager: bool,
+}
+
+impl Viewer {
+    /// `sign_in` as this viewer sees a sign-in `owner`'s launch started: as
+    /// it is for that principal or a manager; for anyone else, an open or
+    /// verifying sign-in is `opening`, with no link, code or kinds.
+    fn shown(&self, mut sign_in: ao::SignIn, owner: &str) -> ao::SignIn {
+        if self.manager || self.principal == owner {
+            return sign_in;
+        }
+        if matches!(
+            sign_in.state,
+            ao::SignInState::Open | ao::SignInState::Verifying
+        ) {
+            sign_in.state = ao::SignInState::Opening;
+            sign_in.kinds = None;
+            sign_in.url = None;
+            sign_in.domain = None;
+            sign_in.code = None;
+            sign_in.user_code = None;
+        }
+        sign_in
+    }
+}
+
 fn invalid(detail: &'static str) -> HostWorkError {
     HostWorkError {
         code: "invalid_request",
@@ -561,12 +624,17 @@ fn invalid(detail: &'static str) -> HostWorkError {
 /// generation, its profile's approval and its expiry, and the channel of
 /// its principal it would go on now.
 enum Standing {
-    /// Fenced (`sign_in_canceled`), with the detail its failure carries.
-    Fenced(Option<&'static str>),
+    /// Fenced: its refusal (`sign_in_canceled`, or `sign_in_expired` for a
+    /// delegated launch past its expiry on the delegated clock) and the
+    /// detail its failure carries.
+    Fenced(Refusal, Option<&'static str>),
     /// Not fenced, no channel of its principal open: it waits for one.
     Away,
     /// Not fenced, its principal's current authority on this channel.
     On(String),
+    /// A delegated sender's launch the spawn boundary's check doesn't fail:
+    /// no channel is a condition (design I.4.3, "Launches").
+    Free,
 }
 
 /// Why a launch stops waiting on its sign-in this pass.
@@ -598,6 +666,16 @@ impl HostBridge {
     /// the status checks kept out of a workspace (`<runtime>/sign-in`).
     pub(super) fn sign_in_root(&self) -> PathBuf {
         self.dir.parent().unwrap_or(&self.dir).join("sign-in")
+    }
+
+    /// The managed settings a launch's settings check reads
+    /// ([`agent_auth::managed_settings`]; tests: the bridge's own list,
+    /// none unless a test sets it, R2-2).
+    pub(super) fn managed_settings(&self) -> Vec<PathBuf> {
+        #[cfg(test)]
+        return self.work.sign_ins.managed.clone();
+        #[cfg(not(test))]
+        agent_auth::managed_settings()
     }
 
     /// Whether `a` is a native manager of the account holding `control`: it
@@ -656,14 +734,27 @@ impl HostBridge {
         request_id: &str,
     ) -> Result<ResultBody, HostWorkError> {
         let record = self.sign_in_launch(a, request_id)?;
-        self.report_result(&record)
+        let viewer = self.viewer(a);
+        self.report_result(&record, &viewer)
     }
 
-    fn report_result(&self, record: &LaunchRecord) -> Result<ResultBody, HostWorkError> {
+    /// `a` as the report path sees it (R2-1).
+    fn viewer(&mut self, a: &Sender) -> Viewer {
+        Viewer {
+            principal: a.name(),
+            manager: self.sign_in_manager(a),
+        }
+    }
+
+    fn report_result(
+        &self,
+        record: &LaunchRecord,
+        viewer: &Viewer,
+    ) -> Result<ResultBody, HostWorkError> {
         let id = &record.status.request_id;
         // Never past the launch's own `expires_at` (§4 step 6).
         let sign_in = (record.status.state == LaunchState::Starting)
-            .then(|| self.work.sign_ins.view(id))
+            .then(|| self.work.sign_ins.view(id, viewer))
             .flatten()
             .map(|mut sign_in| {
                 if let Some(p) = self.work.pending.get(id) {
@@ -721,7 +812,8 @@ impl HostBridge {
             .launch(request_id)
             .map_err(|_| "busy")?
             .ok_or("forbidden")?;
-        self.report_result(&record)
+        let viewer = self.viewer(a);
+        self.report_result(&record, &viewer)
     }
 
     /// Whether `a` drives the sign-in `request_id` waits on: the principal
@@ -906,12 +998,13 @@ impl HostBridge {
         false
     }
 
-    /// `wait`'s launch found its CLI signed out (§4). A launch nobody holds
-    /// a channel for (a local launch, a host sender's launch on message, a
-    /// delegated launch) fails at once (I4). Any other waits on its
-    /// provider's sign-in: the one under way for its login identity, or,
-    /// with another identity's under way, its own once that ends; else its
-    /// own starts now (Codex's login at once; Claude's once a `start`
+    /// `wait`'s launch found its CLI signed out (§4). A launch with no
+    /// channel behind it (a local launch, a local route's launch on message,
+    /// a host sender's launch on message) fails at once (I4'). Any other,
+    /// one that came over a channel (a delegated sender's included), waits
+    /// on its provider's sign-in: the one under way for its login identity,
+    /// or, with another identity's under way, its own once that ends; else
+    /// its own starts now (Codex's login at once; Claude's once a `start`
     /// chooses its kind).
     fn launch_signs_in(&mut self, wait: SignInWait) {
         let SignInWait { launch, env, bin } = wait;
@@ -919,7 +1012,7 @@ impl HostBridge {
         let Some(p) = self.work.pending.get_mut(&id) else {
             return;
         };
-        if p.delegated.is_some() || p.local_route.is_some() || p.principal == "local" {
+        if p.local_route.is_some() || p.principal == "local" || p.attachment.is_empty() {
             self.update_report(&id, |r| r.refused(Refusal::SignInFailed));
             eprintln!(
                 "atem runtime: launch {id} failed: its agent's CLI is signed out and no \
@@ -935,12 +1028,14 @@ impl HostBridge {
         }
         // Fenced while its check ran: from here it is bound to its
         // principal (I1), so the channel it came on closing meanwhile no
-        // longer fences it; whatever else did still does.
+        // longer fences it; whatever else did still does. (A delegated
+        // launch's channel never fenced it.)
         let paused = self.work.config_problem.is_some();
         if let Some(p) = self.work.pending.get(&id)
+            && p.delegated.is_none()
             && !p.permit.load(Ordering::SeqCst)
             && host_now().wall_ms < p.expires_at
-            && !matches!(self.sign_in_standing(&id, paused), Standing::Fenced(_))
+            && !matches!(self.sign_in_standing(&id, paused), Standing::Fenced(..))
             && let Some(p) = self.work.pending.get(&id)
         {
             p.permit.store(true, Ordering::SeqCst);
@@ -1045,34 +1140,51 @@ impl HostBridge {
         }
     }
 
-    /// How `request_id`'s launch, bound to its sign-in, stands now (I1):
-    /// fenced when its principal's control generation moved on, its profile
-    /// is no longer approved, or a channel of its principal is open whose
-    /// authority (current, refused or not, allowed the profile or not)
-    /// fences it; else the channel it goes on, the one it came on first
-    /// (none open: it waits for one, its expiry still counting). While
-    /// `runtime.toml` doesn't load, the approval is compared once it does.
+    /// How `request_id`'s launch, bound to its sign-in, stands now (I1).
+    /// A delegated sender's launch by the delegated launch rules (I4'):
+    /// hosting §5's fences, then the spawn boundary's check, a reason that
+    /// can clear keeping it waiting, one that can't fencing it; never its
+    /// control generation, nor a channel. Any other is fenced when its
+    /// principal's control generation moved on, its profile is no longer
+    /// approved, or a channel of its principal is open whose current
+    /// authority no longer allows the profile or is revoked (a service's
+    /// control state `forbidden`); a channel whose authority is only `busy`
+    /// for now (the control state unchecked) counts as none, as for a
+    /// created workspace's launch. Else the channel it goes on, the one it
+    /// came on first (none open: it waits for one, its expiry still
+    /// counting). While `runtime.toml` doesn't load, the approval is
+    /// compared once it does.
     fn sign_in_standing(&mut self, request_id: &str, paused: bool) -> Standing {
         let Some(p) = self.work.pending.get(request_id) else {
-            return Standing::Fenced(None);
+            return Standing::Fenced(Refusal::SignInCanceled, None);
         };
         // A receipt database fault: hosting is off until a restart.
         if self.work.error {
-            return Standing::Fenced(None);
+            return Standing::Fenced(Refusal::SignInCanceled, None);
+        }
+        if p.delegated.is_some() {
+            if !p.permit.load(Ordering::SeqCst) || self.delegated_launch_fenced(paused) {
+                return Standing::Fenced(Refusal::SignInCanceled, None);
+            }
+            return match self.delegated_verdict(request_id, paused) {
+                Some(delegated_launches::Handout::Fail(detail)) => delegated_fence(detail),
+                _ => Standing::Free,
+            };
         }
         if self.host.control_gen(&p.principal) != p.control_gen {
-            return Standing::Fenced(Some(SIGN_IN_CONTROL_CHANGED));
+            return Standing::Fenced(Refusal::SignInCanceled, Some(SIGN_IN_CONTROL_CHANGED));
         }
         let (principal, came_on, profile) =
             (p.principal.clone(), p.attachment.clone(), p.profile.clone());
         let approved = paused
             || self.hosting_enabled() && self.work.config.profile(&profile.id) == Some(&profile);
         if !approved {
-            return Standing::Fenced(None);
+            return Standing::Fenced(Refusal::SignInCanceled, None);
         }
         let attachments: Vec<String> = std::iter::once(came_on)
             .chain(self.work_attachments())
             .collect();
+        let mut fenced = false;
         for attachment in attachments {
             let Some(a) = self.work_authority(&attachment) else {
                 continue;
@@ -1080,14 +1192,30 @@ impl HostBridge {
             if a.name() != principal {
                 continue;
             }
-            let allowed = self.service_refused(&a).is_ok()
-                && (paused || self.profile_allowed(&profile, &a, true));
-            return match allowed {
-                true => Standing::On(attachment),
-                false => Standing::Fenced(None),
-            };
+            match self.sign_in_service_refused(&a) {
+                Ok(()) if paused || self.profile_allowed(&profile, &a, true) => {
+                    return Standing::On(attachment);
+                }
+                // Busy for now (its control state unchecked): no channel
+                // yet, never a fence.
+                Err(refusal) if refusal.code == "busy" => {}
+                _ => fenced = true,
+            }
         }
-        Standing::Away
+        match fenced {
+            true => Standing::Fenced(Refusal::SignInCanceled, None),
+            false => Standing::Away,
+        }
+    }
+
+    /// `service_refused` for a launch bound to its sign-in (tests: the
+    /// rig's refusals first).
+    fn sign_in_service_refused(&self, a: &Sender) -> Result<(), HostWorkError> {
+        #[cfg(test)]
+        if let Some(code) = self.work.sign_ins.refused.get(&a.name()) {
+            return Err((*code).into());
+        }
+        self.service_refused(a)
     }
 
     /// Fences a launch bound to its sign-in (`work_fence_launches`): on its
@@ -1100,15 +1228,15 @@ impl HostBridge {
             .get(request_id)
             .is_none_or(|p| host_now().wall_ms >= p.expires_at);
         let standing = match expired {
-            true => Standing::Fenced(None),
+            true => Standing::Fenced(Refusal::SignInExpired, None),
             false => self.sign_in_standing(request_id, paused),
         };
         let Some(p) = self.work.pending.get_mut(request_id) else {
             return;
         };
         match standing {
-            Standing::Fenced(_) => p.permit.store(false, Ordering::SeqCst),
-            Standing::Away => {}
+            Standing::Fenced(..) => p.permit.store(false, Ordering::SeqCst),
+            Standing::Away | Standing::Free => {}
             Standing::On(attachment) => p.attachment = attachment,
         }
     }
@@ -1149,6 +1277,25 @@ impl HostBridge {
         let wall = host_now().wall_ms;
         let mut refused: Vec<(String, Refusal, Option<&'static str>)> = Vec::new();
         let mut through = Vec::new();
+        // The delegated senders' launches waiting: what their check says
+        // now, by the delegated launch rules (I4').
+        let paused = self.work.config_problem.is_some();
+        let delegated: HashMap<String, Standing> = self
+            .work
+            .pending
+            .iter()
+            .filter(|(_, p)| p.signing_in && p.delegated.is_some())
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|id| {
+                let standing = match self.delegated_verdict(&id, paused) {
+                    Some(delegated_launches::Handout::Fail(detail)) => delegated_fence(detail),
+                    _ => Standing::Free,
+                };
+                (id, standing)
+            })
+            .collect();
         {
             let host = &self.host;
             let work = &mut self.work;
@@ -1159,7 +1306,9 @@ impl HostBridge {
                 };
                 if wall >= p.expires_at {
                     Some(Stop::Refused(Refusal::SignInExpired, None))
-                } else if host.control_gen(&p.principal) != p.control_gen {
+                } else if let Some(Standing::Fenced(refusal, detail)) = delegated.get(id) {
+                    Some(Stop::Refused(*refusal, *detail))
+                } else if p.delegated.is_none() && host.control_gen(&p.principal) != p.control_gen {
                     Some(Stop::Refused(
                         Refusal::SignInCanceled,
                         Some(SIGN_IN_CONTROL_CHANGED),
@@ -1254,22 +1403,34 @@ impl HostBridge {
         let held = std::mem::take(&mut self.work.sign_ins.held);
         for mut launch in held {
             let id = launch.request_id.clone();
-            match self.sign_in_standing(&id, paused) {
-                Standing::Away => self.work.sign_ins.held.push(launch),
-                Standing::Fenced(detail) => {
-                    self.sign_in_refused(&id, Refusal::SignInCanceled, detail);
+            let attachment = match self.sign_in_standing(&id, paused) {
+                Standing::Away => {
+                    self.work.sign_ins.held.push(launch);
+                    continue;
                 }
-                Standing::On(attachment) => {
-                    if let Some(p) = self.work.pending.get_mut(&id) {
-                        p.attachment = attachment;
-                    }
-                    // `pending` until its check runs: what a restart reads
-                    // safely.
-                    self.update_report(&id, |r| r.checked(AuthCheck::Pending));
-                    launch.after_sign_in = true;
-                    self.work.launches.push_back(launch);
+                Standing::Fenced(refusal, detail) => {
+                    self.sign_in_refused(&id, refusal, detail);
+                    continue;
+                }
+                Standing::On(attachment) => Some(attachment),
+                Standing::Free => None,
+            };
+            // Handed on: from here the ordinary launch rules fence it (its
+            // attachment's for a launch over a channel, the delegated ones
+            // for a delegated sender's), no longer its sign-in's (m1).
+            if let Some(p) = self.work.pending.get_mut(&id) {
+                p.signing_in = false;
+                if let Some(attachment) = attachment {
+                    p.attachment = attachment;
+                }
+                if let Some(d) = p.delegated.as_mut() {
+                    d.signed_in();
                 }
             }
+            // `pending` until its check runs: what a restart reads safely.
+            self.update_report(&id, |r| r.checked(AuthCheck::Pending));
+            launch.after_sign_in = true;
+            self.work.launches.push_back(launch);
         }
     }
 

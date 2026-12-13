@@ -160,6 +160,12 @@ principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
         self.sandbox.dir.path().join("faults")
     }
 
+    /// The root the runtime reads Claude Code's managed settings under
+    /// (`ATEM_TEST_MANAGED_SETTINGS`).
+    fn managed(&self) -> PathBuf {
+        self.sandbox.dir.path().join("managed")
+    }
+
     fn start(&mut self) {
         let output = std::fs::File::create(self.sandbox.dir.path().join("runtime.log")).unwrap();
         let context = self.sandbox.dir.path().join("context");
@@ -182,6 +188,9 @@ principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
         if let Some(features) = self.features {
             command.env("ATEM_TEST_HOST_FEATURES", features);
         }
+        // Claude Code's managed settings under the sandbox, never the
+        // host's own (designs/agent-auth.md §2; debug builds).
+        command.env("ATEM_TEST_MANAGED_SETTINGS", self.managed());
         self.runtime = Some(
             command
                 .arg("runtime")
@@ -4736,7 +4745,8 @@ fn agent_options_rig() -> Rig {
     private(
         &env_file,
         &json!({"CLAUDE_CLI_BIN":bin, "FAKE_DIR":rig.fake,
-                "FAKE_AUTH_FILE":dir.join("claude-auth"), "FAKE_LOGIN_CODE":"page-code"})
+                "FAKE_AUTH_FILE":dir.join("claude-auth"), "FAKE_LOGIN_CODE":"page-code",
+                "FAKE_LOGIN_CODES":dir.join("codes")})
         .to_string(),
     );
     private(
@@ -4752,7 +4762,7 @@ revision = 1
 label = "Backend"
 provider = "claude"
 principals = ["member:{MAC}"]
-env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR", "FAKE_AUTH_FILE", "FAKE_LOGIN_CODE"]
+env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR", "FAKE_AUTH_FILE", "FAKE_LOGIN_CODE", "FAKE_LOGIN_CODES"]
 env_file = {env_file:?}
 auth = ["oauth", "env"]
 model = "sonnet"
@@ -4797,11 +4807,18 @@ fn launch_state(dev: &mut Dev, r: &mut Router, rid: &str) -> Value {
 
 /// `host.agent_options` end to end (designs/agent-auth.md §3, §4): listed
 /// with hosting; the profile's modes and models; an `env` launch without a
-/// key fails `no_key`; a signed-out `oauth` launch stays `starting` through
-/// its sign-in (Claude's choice, the link, the page's code) and starts
+/// key fails `no_key`; a key in Claude Code's managed settings (under the
+/// debug hook's root) refuses an `oauth` launch `settings_key`; a
+/// signed-out `oauth` launch stays `starting` through its sign-in (Claude's
+/// choice, the link, its channel closing and another opening, the page's
+/// code, written to the login once though asked twice) and starts
 /// `signed_in` with its model; one still waiting at a restart fails
 /// `sign_in_failed`.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_MANAGED_SETTINGS hook"
+)]
 fn an_oauth_launch_waits_for_its_sign_in_and_starts_signed_in() {
     let mut rig = agent_options_rig();
     let mut r = Router::new(&rig.astation);
@@ -4864,6 +4881,17 @@ fn an_oauth_launch_waits_for_its_sign_in_and_starts_signed_in() {
             "model":"sonnet","refusal":"no_key"})
     );
     assert_eq!(launch_state(&mut dev, &mut r, &keyless), "failed");
+
+    // A key in the managed settings, which every Claude Code session reads.
+    let managed = rig.managed().join("etc/claude-code/managed-settings.json");
+    std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+    std::fs::write(&managed, r#"{"apiKeyHelper": "/opt/key"}"#).unwrap();
+    let keyed = launch(&mut dev, &mut r, "oauth", None);
+    let report = report_until(&mut dev, &mut r, &keyed, |v| {
+        v["auth"]["check"] != "pending"
+    });
+    assert_eq!(report["refusal"], "settings_key", "{report}");
+    std::fs::remove_file(&managed).unwrap();
 
     let rid = launch(&mut dev, &mut r, "oauth", Some("opus"));
     let report = report_until(&mut dev, &mut r, &rid, |v| {
@@ -4936,6 +4964,11 @@ fn an_oauth_launch_waits_for_its_sign_in_and_starts_signed_in() {
     );
     assert_eq!(again["result"]["kind"], "launch_report", "{again}");
     dev.launched(&mut r, &rid);
+    assert_eq!(
+        std::fs::read_to_string(rig.sandbox.dir.path().join("codes")).unwrap(),
+        "page-code\n",
+        "one code reached the login"
+    );
     let report = report_until(&mut dev, &mut r, &rid, |v| {
         v["auth"]["check"] != "signing_in"
     });

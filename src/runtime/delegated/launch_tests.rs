@@ -865,3 +865,160 @@ fn a_damaged_control_state_makes_a_services_launch_busy_storing_nothing() {
         assert!(rig.bridge.work.pending[&id].delegated.is_some());
     });
 }
+
+/// A scripted sign-in terminal: the state the test sets.
+struct ScriptedLogin(Arc<std::sync::Mutex<crate::runtime::sign_in::SignInState>>);
+
+impl agent_auth_bridge::Terminal for ScriptedLogin {
+    fn poll(&mut self) -> crate::runtime::sign_in::SignInState {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn submit_code(&mut self, _code: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// The phone's report of launch `id` (`host_launch_report`).
+fn phone_report(
+    rig: &mut LocalRig,
+    phone: &Authority,
+    id: &str,
+) -> atem_client::session::agent_options::LaunchReport {
+    let req = hw::Request::LaunchReport {
+        v: 1,
+        id: uuid::Uuid::new_v4().to_string(),
+        host: rig.bridge.work_host(),
+        request_id: id.into(),
+    };
+    match as_phone(rig, phone, &req) {
+        Ok(ResultBody::LaunchReport { report }) => report,
+        other => panic!("a report: {other:?}"),
+    }
+}
+
+/// designs/agent-auth.md §4 (I4'): a delegated sender's launch that came
+/// over a channel finds its CLI signed out and signs in like any channel
+/// launch, bound to its principal: no channel of the phone is open, yet it
+/// waits; neither its control generation moving on nor a reason that can
+/// clear (the gate closed) stops it; the phone drives it over a channel of
+/// its own. Signed in, it is handed on with no channel needed (the
+/// delegated rules decide at the spawn boundary), its record `pending` and
+/// its sign-in binding ended. A reason that can't clear (revoked) fails a
+/// waiting one at once, `sign_in_canceled`, with the check's detail.
+#[test]
+fn a_delegated_launch_over_a_channel_signs_in() {
+    use crate::runtime::sign_in::SignInState;
+    use atem_client::session::agent_options::{
+        AuthCheck, Refusal, SignInAction, SignInKind, SignInState as Shown,
+    };
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (phone, _) = launch_host(&mut rig, root, &os, true);
+        let login = Arc::new(std::sync::Mutex::new(SignInState::Opening));
+        let shared = login.clone();
+        rig.bridge.work.sign_ins.starter = Some(Arc::new(move |_: &agent_auth_bridge::Login| {
+            Ok(Box::new(ScriptedLogin(shared.clone())) as Box<dyn agent_auth_bridge::Terminal>)
+        }));
+        let signs_in = |rig: &mut LocalRig, id: &str| {
+            let launch = handed(rig)
+                .into_iter()
+                .find(|l| l.request_id == id)
+                .expect("handed out");
+            assert!(rig.bridge.launch_prepared(
+                id,
+                Prepared::SignIn(Box::new(SignInWait {
+                    launch,
+                    env: LaunchEnv(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+                    bin: Some("/fake/claude".into()),
+                })),
+            ));
+        };
+        let id = phone_launch(&mut rig, &phone, HOUR_MS);
+        assert!(rig.bridge.work.pending[&id].delegated.is_some());
+        assert_eq!(rig.bridge.work.pending[&id].attachment, "att-phone");
+        signs_in(&mut rig, &id);
+        let report = phone_report(&mut rig, &phone, &id);
+        assert_eq!(report.auth.check, AuthCheck::SigningIn);
+        assert_eq!(report.sign_in.unwrap().state, Shown::Choose);
+        // No channel of the phone, its control generation moved on, the
+        // gate closed: it waits.
+        let effects = rig.bridge.host.fence_principal(PHONE, 0);
+        rig.bridge.exec(
+            effects,
+            &mut Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            },
+        );
+        rig.bridge.start_view().gates.close_stations();
+        passes(&mut rig, 3);
+        assert_eq!(launch_state(&rig, &id), LaunchState::Starting);
+        assert_eq!(
+            phone_report(&mut rig, &phone, &id).auth.check,
+            AuthCheck::SigningIn
+        );
+        rig.bridge.start_view().gates.open_own_station(ORIGIN);
+        // The phone drives it; the login exits 0.
+        let start = hw::Request::LaunchSignIn {
+            v: 1,
+            id: uuid::Uuid::new_v4().to_string(),
+            host: rig.bridge.work_host(),
+            request_id: id.clone(),
+            action: SignInAction::Start,
+            kind: Some(SignInKind::Claudeai),
+            code: None,
+        };
+        as_phone(&mut rig, &phone, &start).unwrap();
+        *login.lock().unwrap() = SignInState::Exited { success: true };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let launch = loop {
+            if let Some(launch) = handed(&mut rig).into_iter().find(|l| l.request_id == id) {
+                break launch;
+            }
+            assert!(Instant::now() < deadline, "never handed on");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(launch.after_sign_in);
+        assert!(!rig.bridge.work.pending[&id].signing_in);
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        let stored = store.launch(&id).unwrap().unwrap().report.unwrap();
+        assert_eq!(stored.check, AuthCheck::Pending);
+
+        // Another, revoked while it waits on its sign-in: failed at once.
+        *login.lock().unwrap() = SignInState::Opening;
+        let id = phone_launch(&mut rig, &phone, HOUR_MS);
+        signs_in(&mut rig, &id);
+        rig.bridge.start_view().standings.insert(
+            PHONE.into(),
+            SenderStanding {
+                revoked: Some("rec-revoke".into()),
+                ..SenderStanding::default()
+            },
+        );
+        passes(&mut rig, 1);
+        assert_eq!(launch_state(&rig, &id), LaunchState::Failed);
+        let record = store_launch(&rig, &id);
+        assert_eq!(
+            record.status.detail.as_deref(),
+            Some(details::SENDER_REVOKED)
+        );
+        assert_eq!(
+            record.report.unwrap().refusal,
+            Some(Refusal::SignInCanceled)
+        );
+    });
+}
+
+/// Launch `id`'s record.
+fn store_launch(rig: &LocalRig, id: &str) -> LaunchRecord {
+    rig.bridge
+        .work
+        .store
+        .as_ref()
+        .unwrap()
+        .launch(id)
+        .unwrap()
+        .unwrap()
+}

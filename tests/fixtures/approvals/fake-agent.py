@@ -48,6 +48,8 @@ import json, os, select, signal, subprocess, sys, time, tty
 # --claudeai|--console|--sso` (its link, then $FAKE_LOGIN_CODE, default
 # fake-code, signs in) and `login --device-auth` (its link and user code, then
 # $FAKE_LOGIN_APPROVE when set); a success writes signed_in to $FAKE_AUTH_FILE.
+# With $FAKE_LOGIN_CODES set, the Claude login appends each line it read to
+# that file, waiting a second after the first for any more.
 CLAUDE_STATUS = {
     "signed_in": {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
                   "email": "dev@example.com", "orgId": "00000000-0000-0000-0000-000000000000",
@@ -87,6 +89,20 @@ def answer_login(argv):
         sys.stdout.write("Paste code here if prompted > ")
         sys.stdout.flush()
         code = sys.stdin.readline().rstrip("\r\n")
+        codes = os.environ.get("FAKE_LOGIN_CODES")
+        if codes:
+            read = [code]
+            deadline = time.time() + 1.0
+            while time.time() < deadline:
+                ready, _, _ = select.select([0], [], [], max(0.0, deadline - time.time()))
+                if not ready:
+                    break
+                more = os.read(0, 4096)
+                if not more:
+                    break
+                read.extend(l for l in more.decode("utf-8", "replace").splitlines() if l)
+            with open(codes, "a") as f:
+                f.write("".join(line + "\n" for line in read))
         if code == os.environ.get("FAKE_LOGIN_CODE", "fake-code"):
             signed_in()
             print("\nLogin successful.", flush=True)

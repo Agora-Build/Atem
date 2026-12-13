@@ -42,6 +42,13 @@ pub const CLAUDE_ENV_KEYS: &[&str] = &[
     "CLAUDE_CODE_OAUTH_TOKEN",
 ];
 
+/// The agent environment's entries that locate a provider CLI's
+/// credentials and settings. Launches share a sign-in only when these (and
+/// their binary) are equal; a relative one is made absolute against the
+/// launch's directory before Atem runs the CLI elsewhere
+/// ([`resolve_identity_paths`]).
+pub const IDENTITY_NAMES: &[&str] = &["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME"];
+
 /// The status check's default timeout.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 /// The most of each output stream the status check keeps.
@@ -186,11 +193,10 @@ impl Profile {
 
     /// Whether its `args` pass Claude Code a settings file (`--settings`,
     /// `--settings=…`): one no settings check reads, so an `oauth` launch
-    /// is refused.
+    /// is refused. At the spawn the arguments `CLAUDE_CLI_ARGS` puts first
+    /// count too ([`effective_args`]).
     pub fn passes_settings(&self) -> bool {
-        self.args
-            .iter()
-            .any(|arg| arg == "--settings" || arg.starts_with("--settings="))
+        passes_settings(&self.args)
     }
 
     /// The agent's environment under `mode` (from [`Profile::auth_mode`]):
@@ -219,7 +225,7 @@ impl Profile {
             AuthMode::Oauth => {
                 let names = key_names(provider);
                 env.0.retain(|(name, _)| !names.contains(&name.as_str()));
-                if self.passes_settings() {
+                if passes_settings(&effective_args(self, &env)) {
                     ModeCheck::SettingsArg
                 } else {
                     ModeCheck::SignIn
@@ -282,24 +288,93 @@ pub(super) fn profile_problem(p: &Profile) -> Option<String> {
             return Some(format!("model `{model}` is not in models"));
         }
     }
-    if p.model.is_some() || p.models.is_some() {
-        let codex = p.provider == "codex";
-        let flag = p.args.iter().find_map(|arg| {
-            if arg == "--model" || arg.starts_with("--model=") {
-                Some("--model")
-            } else if codex && arg.starts_with("-m") {
-                Some("-m")
-            } else {
-                None
-            }
-        });
-        if let Some(flag) = flag {
-            return Some(format!(
-                "args may not choose a model (`{flag}`) when `model` or `models` is set"
-            ));
-        }
+    if (p.model.is_some() || p.models.is_some())
+        && let Some(flag) = model_flag(&p.args, p.provider == "codex")
+    {
+        return Some(format!(
+            "args may not choose a model (`{flag}`) when `model` or `models` is set"
+        ));
     }
     None
+}
+
+/// The flag in `args` that chooses a model, if any: `--model`,
+/// `--model=…`, and for Codex `-m` and `-m…`.
+fn model_flag(args: &[String], codex: bool) -> Option<&'static str> {
+    args.iter().find_map(|arg| {
+        if arg == "--model" || arg.starts_with("--model=") {
+            Some("--model")
+        } else if codex && arg.starts_with("-m") {
+            Some("-m")
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether `args` pass Claude Code a settings file.
+fn passes_settings(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--settings" || arg.starts_with("--settings="))
+}
+
+/// The arguments the agent is spawned with before the model's, as the
+/// worker builds them: `CLAUDE_CLI_ARGS` (or `CODEX_CLI_ARGS`) from `env`
+/// first, then the profile's `args`.
+pub(super) fn effective_args(p: &Profile, env: &LaunchEnv) -> Vec<String> {
+    let os = env.to_os();
+    let first = match Provider::from_alias(&p.provider) {
+        Some(Provider::Codex) => crate::codex_client::CodexClient::from_env(&os)
+            .launch_args()
+            .to_vec(),
+        _ => crate::claude_client::ClaudeClient::from_env(&os)
+            .launch_args()
+            .to_vec(),
+    };
+    first.into_iter().chain(p.args.iter().cloned()).collect()
+}
+
+/// What is wrong with the arguments a profile's environment `env` gives
+/// the agent, if anything: with `model` or `models` set, `CLAUDE_CLI_ARGS`
+/// (or `CODEX_CLI_ARGS`) may not choose a model either (the rule `args`
+/// follows, [`profile_problem`]). Names the variable, never its value.
+pub(super) fn env_args_problem(p: &Profile, env: &LaunchEnv) -> Option<String> {
+    if p.model.is_none() && p.models.is_none() {
+        return None;
+    }
+    let codex = p.provider == "codex";
+    let name = if codex {
+        "CODEX_CLI_ARGS"
+    } else {
+        "CLAUDE_CLI_ARGS"
+    };
+    let os = env.to_os();
+    let first = if codex {
+        crate::codex_client::CodexClient::from_env(&os)
+            .launch_args()
+            .to_vec()
+    } else {
+        crate::claude_client::ClaudeClient::from_env(&os)
+            .launch_args()
+            .to_vec()
+    };
+    model_flag(&first, codex).map(|flag| {
+        format!("{name} may not choose a model (`{flag}`) when `model` or `models` is set")
+    })
+}
+
+/// `env`'s relative [`IDENTITY_NAMES`] made absolute against `cwd`, the
+/// launch's directory, where the agent resolves them: the status check and
+/// the login run elsewhere, and must find the same credentials.
+pub fn resolve_identity_paths(env: &mut LaunchEnv, cwd: &Path) {
+    for (name, value) in &mut env.0 {
+        if IDENTITY_NAMES.contains(&name.as_str())
+            && !value.is_empty()
+            && Path::new(value.as_str()).is_relative()
+        {
+            *value = cwd.join(value.as_str()).to_string_lossy().into_owned();
+        }
+    }
 }
 
 /// The arguments that choose `model`, appended after the profile's
@@ -328,26 +403,40 @@ pub const MANAGED_SETTINGS: &[&str] = &[
     "/Library/Application Support/ClaudeCode/managed-settings.json",
 ];
 
+/// [`MANAGED_SETTINGS`] under `root` in place of `/` (the debug-build hook
+/// `ATEM_TEST_MANAGED_SETTINGS`), else as they are.
+pub fn managed_settings_under(root: Option<&Path>) -> Vec<PathBuf> {
+    MANAGED_SETTINGS
+        .iter()
+        .map(|path| match root {
+            Some(root) => root.join(path.trim_start_matches('/')),
+            None => PathBuf::from(path),
+        })
+        .collect()
+}
+
+/// The managed settings this runtime reads: [`MANAGED_SETTINGS`], or in a
+/// debug build under the hook's directory (`runtime::test_hooks`), so no
+/// test reads the host's own.
+#[cfg(not(test))]
+pub fn managed_settings() -> Vec<PathBuf> {
+    managed_settings_under(super::test_hooks::managed_settings_root().as_deref())
+}
+
 /// Whether a Claude Code settings file the agent would read sets a key
 /// itself (the settings check, §2): its `env` object names a provider key
-/// name, or it sets `apiKeyHelper`. Read: the managed settings
-/// ([`MANAGED_SETTINGS`]), the user settings
+/// name, or it sets `apiKeyHelper`. Read: the managed settings (`managed`,
+/// [`managed_settings`]), the user settings
 /// (`$CLAUDE_CONFIG_DIR/settings.json` when `env` sets it, else
 /// `$HOME/.claude/settings.json`) and, when `repo_config_loads`,
 /// `<workspace>/.claude/settings.json` and `settings.local.json`. A missing,
 /// unreadable, non-JSON, over-1 MiB or not regular file is skipped. Pass
 /// whether the workspace's configuration actually loads in the agent.
-pub fn settings_key(env: &LaunchEnv, workspace: &Path, repo_config_loads: bool) -> bool {
-    let managed: Vec<&Path> = MANAGED_SETTINGS.iter().map(Path::new).collect();
-    settings_key_in(env, workspace, repo_config_loads, &managed)
-}
-
-/// [`settings_key`] with `managed` for the managed settings' paths.
-pub(super) fn settings_key_in(
+pub fn settings_key(
     env: &LaunchEnv,
     workspace: &Path,
     repo_config_loads: bool,
-    managed: &[&Path],
+    managed: &[PathBuf],
 ) -> bool {
     let user = match var(env, "CLAUDE_CONFIG_DIR") {
         Some(dir) => Some(workspace.join(dir)),
@@ -459,6 +548,21 @@ pub fn status(
     }
 }
 
+/// The private directories a runtime that stopped without cleaning up left
+/// under `root` (`run-*`, [`private_dir`]): removed when the bridge opens,
+/// before any sign-in can make a new one. Nothing else there is touched.
+pub fn clear_private_dirs(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir && entry.file_name().to_string_lossy().starts_with("run-") {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Where Atem runs a provider CLI apart from a workspace (§2, §4): a fresh
 /// private directory under `root` (made 0700 if missing), removed when
 /// dropped. The status check of a workspace whose configuration stays out
@@ -482,19 +586,24 @@ pub fn private_dir(root: &Path) -> std::io::Result<tempfile::TempDir> {
 }
 
 /// An `oauth` launch's checks (§2) with its environment
-/// ([`ModeEnv::env`]): the settings check (Claude Code), then the status
-/// check, in the workspace when `repo_config_loads`, else in a private
-/// directory under `private` ([`private_dir`]; none made: `not_checked`).
-/// Blocking, up to `timeout` and the settings files' reads.
+/// ([`ModeEnv::env`]) at `place`: the settings check (Claude Code, the
+/// managed settings `place.managed` included), then the status check, in
+/// the workspace when `place.repo_config_loads`, else in a private
+/// directory under `place.private` ([`private_dir`]; none made:
+/// `not_checked`). Blocking, up to `timeout` and the settings files' reads.
 pub fn oauth_check(
     provider: Provider,
     env: &LaunchEnv,
-    workspace: &Path,
-    repo_config_loads: bool,
-    private: &Path,
+    place: CheckPlace<'_>,
     timeout: Duration,
 ) -> Check {
-    if provider == Provider::Claude && settings_key(env, workspace, repo_config_loads) {
+    let CheckPlace {
+        workspace,
+        repo_config_loads,
+        private,
+        managed,
+    } = place;
+    if provider == Provider::Claude && settings_key(env, workspace, repo_config_loads, managed) {
         return Check::SettingsKey;
     }
     let Some(bin) = bin(provider, env) else {
@@ -527,13 +636,15 @@ pub enum Decision {
 
 /// Where a launch's checks run (§2): its workspace, whether the
 /// workspace's own agent configuration loads in the agent
-/// (`!no_repo_config`), and the root of Atem's private directories
-/// ([`private_dir`]).
+/// (`!no_repo_config`), the root of Atem's private directories
+/// ([`private_dir`]), and the managed settings to read
+/// ([`managed_settings`]).
 #[derive(Clone, Copy, Debug)]
 pub struct CheckPlace<'a> {
     pub workspace: &'a Path,
     pub repo_config_loads: bool,
     pub private: &'a Path,
+    pub managed: &'a [PathBuf],
 }
 
 /// The check `env` leaves ([`ModeEnv::check`]) carried out for a launch at
@@ -552,14 +663,7 @@ pub fn decide(
         ModeCheck::Key => Decision::Spawn(AuthCheck::Key),
         ModeCheck::NoKey => Decision::Refuse(Refusal::NoKey),
         ModeCheck::SettingsArg => Decision::Refuse(Refusal::SettingsKey),
-        ModeCheck::SignIn => match oauth_check(
-            provider,
-            &env.env,
-            place.workspace,
-            place.repo_config_loads,
-            place.private,
-            timeout,
-        ) {
+        ModeCheck::SignIn => match oauth_check(provider, &env.env, place, timeout) {
             Check::SignedIn => Decision::Spawn(AuthCheck::SignedIn),
             _ if after_sign_in => Decision::Refuse(Refusal::SignInFailed),
             Check::SettingsKey => Decision::Refuse(Refusal::SettingsKey),
@@ -721,6 +825,32 @@ fn read_capped(
         }
         let _ = tx.send((which, kept));
     });
+}
+
+/// Tests: `text` as the executable `path`. Copied into place by `cp`, so this
+/// process never holds an executable open for writing: a fork by another
+/// test's thread while it did would carry that descriptor until the child's
+/// exec, and an exec of the file meanwhile fails (`ETXTBSY`). Renamed over
+/// `path`, never rewriting a file that may be running.
+#[cfg(test)]
+pub(crate) fn write_executable(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let name = path.file_name().unwrap().to_string_lossy();
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let source = path.with_file_name(format!(".{name}.{n}.text"));
+    let fresh = path.with_file_name(format!(".{name}.{n}"));
+    std::fs::write(&source, text).unwrap();
+    let copied = std::process::Command::new("cp")
+        .arg(&source)
+        .arg(&fresh)
+        .status()
+        .unwrap();
+    assert!(copied.success(), "cp {}", fresh.display());
+    std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&fresh, path).unwrap();
+    let _ = std::fs::remove_file(&source);
 }
 
 #[cfg(test)]

@@ -912,6 +912,11 @@ impl Profile {
         let env = LaunchEnv(env.into_iter().collect());
         crate::session::check_env(&env.to_os())
             .map_err(|_| anyhow!("profile environment is invalid or too large"))?;
+        // The arguments it puts first follow `args`' model rule
+        // (designs/agent-auth.md §1).
+        if let Some(problem) = super::agent_auth::env_args_problem(self, &env) {
+            bail!("profile environment: {problem}");
+        }
         Ok(env)
     }
 

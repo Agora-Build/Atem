@@ -163,6 +163,9 @@ pub struct RemoteLaunch {
     /// its workspace's configuration stays out, and its login always
     /// (`<runtime>/sign-in`, [`crate::runtime::agent_auth::private_dir`]).
     pub private: PathBuf,
+    /// The managed settings its settings check reads
+    /// ([`crate::runtime::agent_auth::managed_settings`]).
+    pub managed: Vec<PathBuf>,
 }
 
 /// A remote launch accepted, as its record is reserved and as it is handed
@@ -517,6 +520,11 @@ impl State {
             .and_then(Path::parent)
             .unwrap_or(journal)
             .to_path_buf();
+        // Sign-ins' private directories a run that stopped left behind
+        // (designs/agent-auth.md §4): nothing of a sign-in survives it.
+        crate::runtime::agent_auth::clear_private_dirs(
+            &journal.parent().unwrap_or(journal).join("sign-in"),
+        );
         // Every background read of the workspaces: one deadline, one bound
         // on those given up.
         let budget = crate::runtime::workspace_launch::JobBudget::default();
@@ -759,6 +767,7 @@ impl HostBridge {
             model: order.model.clone(),
             after_sign_in: false,
             private: self.sign_in_root(),
+            managed: self.managed_settings(),
         };
         self.work.pending.insert(
             order.request_id.clone(),

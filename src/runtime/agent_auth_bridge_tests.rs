@@ -87,7 +87,7 @@ fn aa_configure_with(rig: &mut LocalRig, extra: &str) {
             ),
         );
     }
-    let names = r#"["HOME", "CLAUDE_CLI_BIN", "CODEX_CLI_BIN", "FAKE_AUTH_FILE", "FAKE_LOGIN_CODE", "FAKE_LOGIN_APPROVE"]"#;
+    let names = r#"["HOME", "CLAUDE_CLI_BIN", "CODEX_CLI_BIN", "FAKE_AUTH_FILE", "FAKE_LOGIN_CODE", "FAKE_LOGIN_APPROVE", "CLAUDE_CONFIG_DIR"]"#;
     let everyone = r#"["member:dev-phone", "member:other"]"#;
     let text = format!(
         "{head}[[profiles]]\nid = \"claude\"\nrevision = 1\nlabel = \"Claude\"\nprovider = \
@@ -766,15 +766,13 @@ fn aa_no_repo_config_keeps_the_checks_and_the_login_out_of_the_workspace() {
         // A CLI that says where it ran, signed out.
         let pwd = rig.root.join("pwd");
         let cli = rig.root.join("claude-pwd");
-        std::fs::write(
+        crate::runtime::agent_auth::write_executable(
             &cli,
-            format!(
+            &format!(
                 "#!/bin/sh\npwd -P > {:?}\nprintf '%s' '{{\"loggedIn\": false}}'\nexit 1\n",
                 pwd.to_str().unwrap()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let env = rig.root.join("claude.env");
         let text = std::fs::read_to_string(&env).unwrap();
         let text: String = text
@@ -1114,8 +1112,13 @@ fn aa_launches_share_a_sign_in_only_within_one_login_identity() {
         // Another principal and profile, the same identity: it joins.
         let joined = aa_launch(&mut rig, &other, "claude-other", None, None);
         aa_signs_in_with(&mut rig, &joined, Some("/fake/claude"), &home);
+        // It sees the shared sign-in only as `opening` (R2-1): no link.
         let report = aa_report(&mut rig, &other, &joined);
-        assert_eq!(aa_sign_in_state(&report), Some(ao::SignInState::Open));
+        let shown = report.sign_in.unwrap();
+        assert_eq!(
+            (shown.state, shown.url, shown.domain, shown.code),
+            (ao::SignInState::Opening, None, None, None)
+        );
         assert_eq!(aa_starts(&script, 1).len(), 1);
         // It doesn't drive it; it can't act on the first launch at all.
         for (action, kind, code) in [
@@ -1490,6 +1493,12 @@ fn aa_a_launch_signing_in_outlives_its_channel() {
         let launch = aa_take(&mut rig, &id);
         assert!(launch.after_sign_in);
         assert!(rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
+        // Handed on, it is an ordinary launch again (m1): its channel
+        // closing before the spawn fences it.
+        assert!(!rig.bridge.work.pending[&id].signing_in);
+        aa_close(&mut rig, "att-aa-3");
+        rig.bridge.work_fence_launches();
+        assert!(!rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
 
         // Another one, signed in while no channel opens until its expiry.
         let late = aa_launch(&mut rig, &phone, "codex", None, None);
@@ -1753,5 +1762,209 @@ fn aa_a_sign_in_with_the_fake_clis_launches_signed_in() {
             let report = aa_report(&mut rig, &phone, &id);
             assert_eq!(report.auth.check, AuthCheck::SignedIn);
         }
+    });
+}
+
+/// A launch whose channel closed while its status check ran (its permit
+/// taken by the attachment fence) is bound to its principal once it waits
+/// on its sign-in: its permit comes back, and it waits (I1). A §H fence of
+/// its principal while no channel of it is open fails it at once,
+/// `sign_in_canceled`, "its sender's control changed".
+#[test]
+fn aa_a_launch_fenced_by_its_closing_channel_still_signs_in() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        aa_configure(&mut rig);
+        let _script = aa_scripted(&mut rig);
+        let phone = aa_phone(&mut rig);
+        let id = aa_launch(&mut rig, &phone, "claude", None, None);
+        let launch = aa_take(&mut rig, &id);
+        // Its status check runs; its channel closes meanwhile.
+        aa_close(&mut rig, "att-aa");
+        rig.bridge.work_fence_launches();
+        assert!(!rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
+        assert!(rig.bridge.launch_prepared(
+            &id,
+            Prepared::SignIn(Box::new(SignInWait {
+                launch,
+                env: LaunchEnv(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+                bin: Some("/fake/claude".into()),
+            })),
+        ));
+        assert!(rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
+        for _ in 0..3 {
+            rig.bridge.work_fence_launches();
+            rig.bridge.sign_in_pass();
+        }
+        let report = aa_report(&mut rig, &phone, &id);
+        assert_eq!(aa_sign_in_state(&report), Some(ao::SignInState::Choose));
+        // The phone fenced through §H while away.
+        let effects = rig.bridge.host.fence_principal("member:dev-phone", 0);
+        rig.bridge.exec(
+            effects,
+            &mut Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            },
+        );
+        rig.bridge.sign_in_pass();
+        assert_eq!(aa_state(&rig, &id), LaunchState::Failed);
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        let record = store.launch(&id).unwrap().unwrap();
+        assert_eq!(
+            record.status.detail.as_deref(),
+            Some(SIGN_IN_CONTROL_CHANGED)
+        );
+        assert_eq!(
+            record.report.unwrap().refusal,
+            Some(Refusal::SignInCanceled)
+        );
+    });
+}
+
+/// A service's control state only `busy` for now (unchecked) counts as no
+/// channel: its launch keeps waiting on its sign-in, as a created
+/// workspace's launch does (m7). Revoked (`forbidden`), it fails at once.
+#[test]
+fn aa_a_busy_service_keeps_waiting_and_a_revoked_one_fails() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        aa_configure(&mut rig);
+        let _script = aa_scripted(&mut rig);
+        let phone = aa_phone(&mut rig);
+        let id = aa_launch(&mut rig, &phone, "claude", None, None);
+        aa_signs_in(&mut rig, &id, Some("/fake/claude"));
+        rig.bridge
+            .work
+            .sign_ins
+            .refused
+            .insert("member:dev-phone".into(), "busy");
+        for _ in 0..3 {
+            rig.bridge.work_fence_launches();
+            rig.bridge.sign_in_pass();
+        }
+        assert!(rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
+        assert_eq!(aa_state(&rig, &id), LaunchState::Starting);
+        rig.bridge
+            .work
+            .sign_ins
+            .refused
+            .insert("member:dev-phone".into(), "forbidden");
+        rig.bridge.work_fence_launches();
+        rig.bridge.sign_in_pass();
+        assert_eq!(aa_state(&rig, &id), LaunchState::Failed);
+        let report = aa_report(&mut rig, &phone, &id);
+        assert_eq!(report.refusal, Some(Refusal::SignInCanceled));
+    });
+}
+
+/// Only the sign-in's driver (the principal whose launch started it) and a
+/// native manager see its link and user code (R2-1); a co-waiter of
+/// another principal sees `opening` while it is open or verifying, and the
+/// terminal states as they come.
+#[test]
+fn aa_only_the_driver_and_managers_see_the_link_and_user_code() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        aa_configure(&mut rig);
+        let script = aa_scripted(&mut rig);
+        let phone = aa_phone(&mut rig);
+        let other = Sender::Remote(Box::new(aa_native("other")));
+        aa_open(&mut rig, "att-other", &other);
+        let manager = Sender::Remote(Box::new(aa_native("tablet")));
+        rig.bridge
+            .work
+            .sign_ins
+            .managers
+            .insert("member:tablet".into());
+        let first = aa_launch(&mut rig, &phone, "codex", None, None);
+        aa_signs_in(&mut rig, &first, Some("/fake/codex"));
+        let joined = aa_launch(&mut rig, &other, "codex", None, None);
+        aa_signs_in(&mut rig, &joined, Some("/fake/codex"));
+        aa_set(
+            &script,
+            SignInState::Open {
+                url: "https://auth.openai.com/codex/device".into(),
+                domain: "auth.openai.com",
+                code_required: false,
+                user_code: Some("ABCD-12345".into()),
+            },
+        );
+        aa_until(&mut rig, &phone, &first, |r| {
+            aa_sign_in_state(r) == Some(ao::SignInState::Open)
+        });
+        for (who, id) in [(&phone, &first), (&manager, &joined), (&manager, &first)] {
+            let shown = aa_report(&mut rig, who, id).sign_in.unwrap();
+            assert_eq!(shown.state, ao::SignInState::Open);
+            assert_eq!(shown.user_code.as_deref(), Some("ABCD-12345"));
+            assert!(shown.url.is_some());
+        }
+        let shown = aa_report(&mut rig, &other, &joined).sign_in.unwrap();
+        assert_eq!(
+            (shown.state, shown.url, shown.user_code),
+            (ao::SignInState::Opening, None, None)
+        );
+        // Verifying: the same.
+        aa_set(&script, SignInState::Verifying);
+        aa_until(&mut rig, &phone, &first, |r| {
+            aa_sign_in_state(r) == Some(ao::SignInState::Verifying)
+        });
+        let shown = aa_report(&mut rig, &other, &joined).sign_in.unwrap();
+        assert_eq!(shown.state, ao::SignInState::Opening);
+        // It ends badly: everyone sees the refusal.
+        aa_set(&script, SignInState::Exited { success: false });
+        aa_until(&mut rig, &phone, &first, |r| {
+            r.auth.check == AuthCheck::Refused
+        });
+        let report = aa_report(&mut rig, &other, &joined);
+        assert_eq!(
+            (report.auth.check, report.refusal),
+            (AuthCheck::Refused, Some(Refusal::SignInFailed))
+        );
+    });
+}
+
+/// The managed settings come from the bridge (R2-2: tests set them, never
+/// the host's): a key there refuses an `oauth` launch before its spawn.
+/// A relative credential location reaches the checks and the login as the
+/// launch directory's (m2).
+#[test]
+fn aa_managed_settings_and_relative_locations_reach_the_checks() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        aa_configure(&mut rig);
+        let phone = aa_phone(&mut rig);
+        std::fs::write(rig.root.join("claude-auth"), "signed_in\n").unwrap();
+        let env_file = rig.root.join("claude.env");
+        let text = std::fs::read_to_string(&env_file).unwrap();
+        aa_private(
+            &env_file,
+            &format!("{text}CLAUDE_CONFIG_DIR=.claude-agent\n"),
+        );
+        let prepare = |rig: &mut LocalRig| {
+            let id = aa_launch(rig, &phone, "claude", None, None);
+            let launch = aa_take(rig, &id);
+            assert!(launch.managed == rig.bridge.work.sign_ins.managed);
+            launch
+                .prepare(
+                    crate::runtime::adopt::SpawnWorkspace::of(&launch.workspace),
+                    crate::runtime::agent_auth::STATUS_TIMEOUT,
+                )
+                .unwrap()
+        };
+        let ready = prepare(&mut rig);
+        assert_eq!(ready.decision, Decision::Spawn(AuthCheck::SignedIn));
+        let config_dir = ready
+            .env
+            .0
+            .iter()
+            .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+            .map(|(_, v)| PathBuf::from(v));
+        assert_eq!(config_dir, Some(rig.root.join("proj/.claude-agent")));
+        let managed = rig.root.join("managed-settings.json");
+        std::fs::write(&managed, r#"{"apiKeyHelper": "/opt/key"}"#).unwrap();
+        rig.bridge.work.sign_ins.managed = vec![managed];
+        let ready = prepare(&mut rig);
+        assert_eq!(ready.decision, Decision::Refuse(Refusal::SettingsKey));
     });
 }

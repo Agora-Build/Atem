@@ -33,11 +33,27 @@ fn private(path: &Path, text: &str) {
     std::fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
 }
 
+/// A shell script `name` in `dir` running `body` (`write_executable`: never
+/// held open for writing by this process, so no exec of it fails `ETXTBSY`).
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+    write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
     path
+}
+
+/// A name no other script of this process has: each answer its own
+/// executable, never one just run.
+fn fresh_name(stem: &str) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    format!("{stem}-{}", NEXT.fetch_add(1, Ordering::SeqCst))
+}
+
+/// `provider`'s status check of a fresh script running `body`, with `env`,
+/// in `dir`: each answer its own executable, never one just run.
+fn answer_of(provider: Provider, dir: &Path, body: &str, env: &LaunchEnv) -> Check {
+    let bin = script(dir, &fresh_name(provider.as_str()), body);
+    status(provider, &bin, env, dir, Duration::from_secs(10))
 }
 
 fn env(pairs: &[(&str, &str)]) -> LaunchEnv {
@@ -52,7 +68,17 @@ fn env(pairs: &[(&str, &str)]) -> LaunchEnv {
 /// The settings check with no managed settings: the host's own aren't the
 /// test's.
 fn settings_key(env: &LaunchEnv, workspace: &Path, repo_config_loads: bool) -> bool {
-    settings_key_in(env, workspace, repo_config_loads, &[])
+    super::settings_key(env, workspace, repo_config_loads, &[])
+}
+
+/// Where a test's checks run: no managed settings (never the host's).
+fn place<'a>(workspace: &'a Path, repo_config_loads: bool, private: &'a Path) -> CheckPlace<'a> {
+    CheckPlace {
+        workspace,
+        repo_config_loads,
+        private,
+        managed: &[],
+    }
 }
 
 /// Where tests run Atem's private directories (`private_dir`).
@@ -595,7 +621,8 @@ fn managed_settings_that_set_a_key_are_found() {
     let managed = dir.path().join("managed-settings.json");
     let missing = dir.path().join("missing.json");
     let env = env(&[("HOME", home.to_str().unwrap())]);
-    let found = |loads: bool| settings_key_in(&env, &workspace, loads, &[&missing, &managed]);
+    let paths = [missing.clone(), managed.clone()];
+    let found = |loads: bool| super::settings_key(&env, &workspace, loads, &paths);
     assert!(!found(false));
     for settings in [
         r#"{"apiKeyHelper": "/opt/key"}"#,
@@ -635,17 +662,11 @@ const SIGNED_IN: &str =
     r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty"}"#;
 
 fn claude_answer(dir: &Path, json: &str, code: i32) -> Check {
-    let bin = script(
-        dir,
-        "claude",
-        &format!("printf '%s\\n' '{json}'\nexit {code}"),
-    );
-    status(
+    answer_of(
         Provider::Claude,
-        &bin,
-        &env(&[]),
         dir,
-        Duration::from_secs(10),
+        &format!("printf '%s\\n' '{json}'\nexit {code}"),
+        &env(&[]),
     )
 }
 
@@ -708,16 +729,7 @@ fn claude_status_is_read_from_its_json() {
 #[test]
 fn codex_status_is_read_from_its_exit_and_first_line() {
     let dir = tempfile::tempdir().unwrap();
-    let answer = |body: &str| {
-        let bin = script(dir.path(), "codex", body);
-        status(
-            Provider::Codex,
-            &bin,
-            &env(&[]),
-            dir.path(),
-            Duration::from_secs(10),
-        )
-    };
+    let answer = |body: &str| answer_of(Provider::Codex, dir.path(), body, &env(&[]));
     assert_eq!(
         answer("echo 'Logged in using ChatGPT' >&2"),
         Check::SignedIn
@@ -958,9 +970,7 @@ fn oauth_check_runs_the_settings_check_first() {
         oauth_check(
             provider,
             &agent,
-            &workspace,
-            true,
-            &private,
+            place(&workspace, true, &private),
             Duration::from_secs(10),
         )
     };
@@ -975,9 +985,7 @@ fn oauth_check_runs_the_settings_check_first() {
         oauth_check(
             Provider::Claude,
             &nothing,
-            &workspace,
-            true,
-            &private,
+            place(&workspace, true, &private),
             Duration::from_secs(1)
         ),
         Check::NotChecked
@@ -1015,7 +1023,12 @@ fn the_fake_clis_answer_the_status_check() {
                 ("FAKE_AUTH_STATUS", state),
             ]);
             assert_eq!(
-                oauth_check(provider, &agent, &workspace, true, &private, STATUS_TIMEOUT),
+                oauth_check(
+                    provider,
+                    &agent,
+                    place(&workspace, true, &private),
+                    STATUS_TIMEOUT
+                ),
                 want,
                 "{} {state}",
                 fake.display()
@@ -1035,9 +1048,7 @@ fn the_fake_clis_answer_the_status_check() {
         oauth_check(
             Provider::Claude,
             &hang,
-            &workspace,
-            false,
-            &private,
+            place(&workspace, false, &private),
             Duration::from_millis(500)
         ),
         Check::NotChecked
@@ -1070,9 +1081,7 @@ fn the_status_check_runs_in_the_workspace_only_when_its_configuration_loads() {
         let check = oauth_check(
             Provider::Claude,
             &agent,
-            &workspace,
-            loads,
-            &private,
+            place(&workspace, loads, &private),
             Duration::from_secs(10),
         );
         assert_eq!(check, Check::SignedIn);
@@ -1095,9 +1104,7 @@ fn the_status_check_runs_in_the_workspace_only_when_its_configuration_loads() {
         oauth_check(
             Provider::Claude,
             &agent,
-            &workspace,
-            false,
-            &private,
+            place(&workspace, false, &private),
             Duration::from_secs(10)
         ),
         Check::NotChecked
@@ -1115,11 +1122,7 @@ fn decide_carries_out_each_modes_check() {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let (dir, home, workspace) = settings_home(None);
     let private = private_root(dir.path());
-    let place = CheckPlace {
-        workspace: &workspace,
-        repo_config_loads: true,
-        private: &private,
-    };
+    let place = place(&workspace, true, &private);
     let fake = fixtures.join("chat/fake-claude.sh");
     let mode_env = |mode: AuthMode, check: ModeCheck, pairs: &[(&str, &str)]| ModeEnv {
         mode,
@@ -1258,7 +1261,7 @@ fn the_fake_clis_sign_in() {
                 SignInProvider::Codex => Provider::Codex,
             };
             assert_eq!(
-                oauth_check(p, &agent, &workspace, true, &private, STATUS_TIMEOUT),
+                oauth_check(p, &agent, place(&workspace, true, &private), STATUS_TIMEOUT),
                 Check::SignedOut
             );
             // A Codex sign-in nobody approves ends at its expiry.
@@ -1326,7 +1329,7 @@ fn the_fake_clis_sign_in() {
                 Check::SignedOut
             };
             assert_eq!(
-                oauth_check(p, &agent, &workspace, true, &private, STATUS_TIMEOUT),
+                oauth_check(p, &agent, place(&workspace, true, &private), STATUS_TIMEOUT),
                 want,
                 "{fake} {end:?}"
             );
@@ -1337,4 +1340,111 @@ fn the_fake_clis_sign_in() {
             );
         }
     }
+}
+
+/// The managed settings sit under the debug hook's directory in place of
+/// `/` (R2-2), or where Claude Code reads them.
+#[test]
+fn managed_settings_move_under_the_hook_directory() {
+    let root = Path::new("/tmp/managed-root");
+    assert_eq!(
+        managed_settings_under(Some(root)),
+        [
+            root.join("etc/claude-code/managed-settings.json"),
+            root.join("Library/Application Support/ClaudeCode/managed-settings.json"),
+        ]
+    );
+    let real: Vec<PathBuf> = MANAGED_SETTINGS.iter().map(PathBuf::from).collect();
+    assert_eq!(managed_settings_under(None), real);
+}
+
+/// A relative credential location means the launch directory's, as the
+/// agent reads it (m2): made absolute there; an absolute or empty one, and
+/// every other name, stays as it is.
+#[test]
+fn relative_credential_locations_resolve_against_the_launch_directory() {
+    let mut launch = env(&[
+        ("HOME", "home"),
+        ("CLAUDE_CONFIG_DIR", ".claude-agent"),
+        ("CODEX_HOME", "/abs/codex"),
+        ("XDG_CONFIG_HOME", ""),
+        ("OTHER", "relative"),
+    ]);
+    resolve_identity_paths(&mut launch, Path::new("/work/proj"));
+    assert_eq!(
+        launch.0,
+        env(&[
+            ("HOME", "/work/proj/home"),
+            ("CLAUDE_CONFIG_DIR", "/work/proj/.claude-agent"),
+            ("CODEX_HOME", "/abs/codex"),
+            ("XDG_CONFIG_HOME", ""),
+            ("OTHER", "relative"),
+        ])
+        .0
+    );
+}
+
+/// The arguments the worker puts first (`CLAUDE_CLI_ARGS`,
+/// `CODEX_CLI_ARGS`) count as the profile's `args` do (m3): `--settings`
+/// there refuses `oauth`, and a model flag there is refused beside `model`
+/// or `models`, naming the variable, never its value.
+#[test]
+fn the_cli_args_variables_count_as_args() {
+    let dir = tempfile::tempdir().unwrap();
+    let with_file = |provider: &str, extra: &str, file: &str| {
+        let path = dir.path().join(format!("{provider}.json"));
+        private(&path, file);
+        profile(
+            provider,
+            &format!(
+                "{extra}\nenv_names = [\"CLAUDE_CLI_ARGS\", \"CODEX_CLI_ARGS\"]\nenv_file = {:?}",
+                path.to_str().unwrap()
+            ),
+        )
+    };
+    let settings = with_file(
+        "claude",
+        r#"auth = ["oauth", "none"]"#,
+        r#"{"CLAUDE_CLI_ARGS": "--verbose --settings=/etc/agent.json"}"#,
+    );
+    assert!(!settings.passes_settings(), "not in args");
+    let oauth = settings.launch_env_with(AuthMode::Oauth, |_| None).unwrap();
+    assert_eq!(oauth.check, ModeCheck::SettingsArg);
+    let none = settings.launch_env_with(AuthMode::None, |_| None).unwrap();
+    assert_eq!(none.check, ModeCheck::None);
+    for (provider, var, flag) in [
+        ("claude", "CLAUDE_CLI_ARGS", "--model=opus"),
+        ("codex", "CODEX_CLI_ARGS", "-mo3"),
+    ] {
+        let p = with_file(
+            provider,
+            r#"model = "sonnet""#,
+            &format!(r#"{{"{var}": "--x {flag}"}}"#),
+        );
+        let error = format!("{:#}", p.env_with(|_| None).unwrap_err());
+        assert!(
+            error.contains(&format!("{var} may not choose a model")),
+            "{error}"
+        );
+        assert!(!error.contains("opus") && !error.contains("o3"), "{error}");
+        // Without `model` or `models` the CLI chooses as it likes.
+        let free = with_file(provider, "", &format!(r#"{{"{var}": "{flag}"}}"#));
+        assert!(free.env_with(|_| None).is_ok());
+    }
+}
+
+/// A runtime that stopped without cleaning up leaves `run-*` directories:
+/// cleared when the bridge opens, nothing else touched.
+#[test]
+fn stale_private_directories_are_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("sign-in");
+    let stale = private_dir(&root).unwrap().keep();
+    std::fs::write(stale.join("left"), "x").unwrap();
+    std::fs::write(root.join("run-file"), "a file, not ours").unwrap();
+    std::fs::create_dir(root.join("other")).unwrap();
+    clear_private_dirs(&root);
+    assert!(!stale.exists());
+    assert!(root.join("run-file").exists() && root.join("other").exists());
+    clear_private_dirs(&dir.path().join("missing"));
 }

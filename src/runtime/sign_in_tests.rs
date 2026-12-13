@@ -3,7 +3,6 @@
 
 use super::*;
 use std::collections::BTreeSet;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 /// The longest a "wait until" helper waits: slack for a loaded CI runner,
@@ -354,8 +353,7 @@ impl Fake {
     /// A login program running `body`.
     fn login(&self, body: &str) -> PathBuf {
         let path = self.path("login");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::runtime::agent_auth::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
         path
     }
 
@@ -929,14 +927,18 @@ fn the_login_inherits_no_stray_descriptor() {
     assert!(stray > 2);
     let login = fake.login(
         r#"
-if [ -e "/dev/fd/$STRAY" ]; then seen=open; else seen=closed; fi
+if [ "/dev/fd/$STRAY" -ef "$HELD" ]; then seen=open; else seen=closed; fi
 printf '%s\n' "$seen" > "$FD_OUT.tmp" && mv "$FD_OUT.tmp" "$FD_OUT"
 printf 'https://auth.openai.com/codex/device\n   WXYZ-9876\n'
 "#,
     );
     let fd_out = fake.path("FD_OUT");
+    let held_path = fake.path("held");
+    // The same file, not merely a descriptor of that number: the shell's own
+    // (dash keeps its script at 10 or above) could have it.
     let env = fake.env(&[
         ("STRAY", &stray.to_string()),
+        ("HELD", held_path.to_str().unwrap()),
         ("FD_OUT", fd_out.to_str().unwrap()),
     ]);
     let mut sign_in = start(

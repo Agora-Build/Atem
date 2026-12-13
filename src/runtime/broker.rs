@@ -775,6 +775,13 @@ impl BrokerSession {
         Ok(seq)
     }
 
+    /// Tests: a `model` switch's keys going, as [`BrokerSession::switch_model`]
+    /// leaves them until the worker answers.
+    #[cfg(test)]
+    pub fn model_switch_going(&mut self, seq: u64, model: &str) {
+        self.model_writes.insert(seq, model.to_string());
+    }
+
     /// Terminal input as a draft check counts it: what was typed, and each
     /// `model` switch whose keys go and whose Enter isn't written yet
     /// (designs/agent-auth.md §5).
