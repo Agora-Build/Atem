@@ -82,6 +82,19 @@ fn base_env(pairs: &[(&str, &str)]) -> LaunchEnv {
     LaunchEnv(out)
 }
 
+/// The fakes' status checks: a loaded runner may start a Python fake
+/// slowly (the Intel macOS runner read `not_checked` within
+/// [`STATUS_TIMEOUT`] while the fake answered right when asked again), and
+/// these tests are about the answers; the hang test keeps the timeout.
+const PATIENT: Duration = Duration::from_secs(90);
+
+/// [`oauth_check`] with [`PATIENT`], and how long it took.
+fn timed_check(provider: Provider, env: &LaunchEnv, place: CheckPlace<'_>) -> (Check, Duration) {
+    let started = Instant::now();
+    let check = oauth_check(provider, env, place, PATIENT);
+    (check, started.elapsed())
+}
+
 /// What `bin` says to the status check's arguments, run as `run` runs it
 /// (only `env`, in `cwd`): for an assertion's message, so a check that
 /// reads `not_checked` on a runner shows why.
@@ -1064,15 +1077,11 @@ fn the_fake_clis_answer_the_status_check() {
                 (var, fake.to_str().unwrap()),
                 ("FAKE_AUTH_STATUS", state),
             ]);
+            let (got, took) = timed_check(provider, &agent, place(&workspace, true, &private));
             assert_eq!(
-                oauth_check(
-                    provider,
-                    &agent,
-                    place(&workspace, true, &private),
-                    STATUS_TIMEOUT
-                ),
+                got,
                 want,
-                "{} {state}: {}",
+                "{} {state} after {took:?}: {}",
                 fake.display(),
                 cli_says(provider, &fake, &agent, &workspace)
             );
@@ -1303,10 +1312,11 @@ fn the_fake_clis_sign_in() {
                 SignInProvider::Claude => Provider::Claude,
                 SignInProvider::Codex => Provider::Codex,
             };
+            let (got, took) = timed_check(p, &agent, place(&workspace, true, &private));
             assert_eq!(
-                oauth_check(p, &agent, place(&workspace, true, &private), STATUS_TIMEOUT),
+                got,
                 Check::SignedOut,
-                "{fake}: {}",
+                "{fake} after {took:?}: {}",
                 cli_says(p, &bin, &agent, &workspace)
             );
             // A Codex sign-in nobody approves ends at its expiry.
@@ -1373,10 +1383,12 @@ fn the_fake_clis_sign_in() {
             } else {
                 Check::SignedOut
             };
+            let (got, took) = timed_check(p, &agent, place(&workspace, true, &private));
             assert_eq!(
-                oauth_check(p, &agent, place(&workspace, true, &private), STATUS_TIMEOUT),
+                got,
                 want,
-                "{fake} {end:?}"
+                "{fake} {end:?} after {took:?}: {}",
+                cli_says(p, &bin, &agent, &workspace)
             );
             assert_eq!(
                 end == (SignInState::Exited { success: true }),
