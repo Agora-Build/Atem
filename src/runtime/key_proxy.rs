@@ -23,7 +23,7 @@
 //! | [`ProxyRefusal::Locked`] (`cred_locked`), [`ProxyRefusal::Unavailable`] (`cred_unavailable`) | 503 | `api_error` |
 //! | upstream unreachable | 502 | `api_error` |
 //! | request body stalled for `idle_timeout` | 502 | `api_error` |
-//! | no upstream response head within `idle_timeout` of the request body's end | 504 | `api_error` |
+//! | no upstream response head within `idle_timeout` of the request body's last progress | 504 | `api_error` |
 //!
 //! Anthropic's SDKs don't retry a 401 or 403 and do retry a 503 with backoff,
 //! so a refusal that waiting can't fix ends the turn at once, while an unlock
@@ -45,9 +45,9 @@
 //! Residuals: a key is zeroized where this module owns it ([`KeyHeader`],
 //! the `Authorization` line it formats), but the header value handed to
 //! hyper and reqwest, and their and the TLS stack's transient buffers, are
-//! copies nobody wipes. The response head timeout starts when the request
-//! body has been fully handed to reqwest, not when the last byte left the
-//! socket.
+//! copies nobody wipes. The response head timeout is `idle_timeout`
+//! since the request body last moved (a chunk handed to reqwest), not since
+//! the last byte left the socket.
 //!
 //! Wiring prerequisites (the PR that starts it in a worker; recorded here,
 //! not built):
@@ -83,7 +83,9 @@ use zeroize::Zeroizing;
 /// Where the proxy gets the real key, on every request.
 pub trait KeySource: Send + Sync + 'static {
     /// The key to forward with. Called on the async runtime for each request,
-    /// so it must not block: the implementer caches and refreshes.
+    /// so it must not block: the implementer caches and refreshes. It returns
+    /// the same `Arc` while the key is unchanged: the proxy compares pointers
+    /// to know when to rebuild its upstream client.
     fn current(&self) -> Result<Arc<UpstreamKey>, ProxyRefusal>;
     /// The upstream answered 401 to `key`: refresh before the next
     /// `current()`. The proxy calls this at most once per 10 s, however many
@@ -257,14 +259,22 @@ impl Shared {
     /// A client that has only ever carried `key` (`None`: the source has no
     /// key, so the pool is dropped). A different key rebuilds it.
     fn client_for(&self, key: Option<&Arc<UpstreamKey>>) -> Option<reqwest::Client> {
-        let mut up = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        let same = match (key, &up.key) {
+        let same = |up: &Pooled| match (key, &up.key) {
             (Some(k), Some(w)) => Weak::ptr_eq(&Arc::downgrade(k), w),
             (None, None) => true,
             _ => false,
         };
-        if !same {
-            up.client = upstream_client(&self.limits).ok()?;
+        {
+            let up = self.client.lock().unwrap_or_else(|e| e.into_inner());
+            if same(&up) {
+                return Some(up.client.clone());
+            }
+        }
+        // Built outside the lock; swapped in only if nobody did meanwhile.
+        let fresh = upstream_client(&self.limits).ok()?;
+        let mut up = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        if !same(&up) {
+            up.client = fresh;
             up.key = key.map(Arc::downgrade);
         }
         Some(up.client.clone())
@@ -434,34 +444,29 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
 
     let mut upstream = client.request(parts.method, url).headers(headers);
     let over = Arc::new(AtomicBool::new(false));
-    let body_sent = Arc::new(Notify::new());
+    let progress = Arc::new(Notify::new());
     let has_body = !body.is_end_stream();
     if has_body {
         upstream = upstream.body(capped(
             body,
             limits.max_body_bytes,
             limits.idle_timeout,
-            declared_length(&parts.headers),
             over.clone(),
-            body_sent.clone(),
+            progress.clone(),
         ));
     }
     let send = upstream.send();
     tokio::pin!(send);
-    // The head timeout runs from the end of the request body, so a slow
-    // upload isn't cut as an unanswered request (the body's own gaps are
-    // bounded by `idle_timeout`).
-    let early = if has_body {
+    // `idle_timeout` with no progress: the request body moving (its own
+    // gaps are bounded in `capped`) counts, so a slow upload isn't cut as an
+    // unanswered request, but an upstream that stops reading a body, which
+    // stops hyper polling it, is.
+    let sent = loop {
         tokio::select! {
-            sent = &mut send => Some(sent),
-            _ = body_sent.notified() => None,
+            sent = &mut send => break Ok(sent),
+            _ = progress.notified() => continue,
+            _ = tokio::time::sleep(limits.idle_timeout) => break Err(()),
         }
-    } else {
-        None
-    };
-    let sent = match early {
-        Some(sent) => Ok(sent),
-        None => tokio::time::timeout(limits.idle_timeout, &mut send).await,
     };
     let resp = match sent {
         Ok(Ok(resp)) => resp,
@@ -473,7 +478,7 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
                 "Atem key proxy: the upstream could not be reached",
             );
         }
-        Err(_) => {
+        Err(()) => {
             return error(
                 StatusCode::GATEWAY_TIMEOUT,
                 "api_error",
@@ -481,7 +486,14 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
             );
         }
     };
-    if resp.status() == StatusCode::UNAUTHORIZED && shared.invalidation_due() {
+    // Only a 401 for the key the source holds now spends the 10 s gap.
+    if resp.status() == StatusCode::UNAUTHORIZED
+        && shared
+            .src
+            .current()
+            .is_ok_and(|current| Arc::ptr_eq(&current, &key))
+        && shared.invalidation_due()
+    {
         shared.src.invalidate(&key);
     }
     let mut out = Response::new(Body::empty());
@@ -628,7 +640,9 @@ fn base_url_ok(url: &str) -> bool {
         None => (authority, None),
     };
     if let Some(port) = port
-        && !(port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p != 0))
+        && !(port.bytes().all(|b| b.is_ascii_digit())
+            && !port.starts_with('0')
+            && port.parse::<u16>().is_ok())
     {
         return false;
     }
@@ -656,6 +670,10 @@ fn upstream_url(base_url: &str, target: &str, http_loopback: bool) -> Option<req
     }
     let base = reqwest::Url::parse(base_url).ok()?;
     if loopback_http && !matches!(base.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) {
+        return None;
+    }
+    // `url` reads `0x7f000001` and the like as IPv4: only a domain will do.
+    if !loopback_http && base.domain().is_none() {
         return None;
     }
     if base.cannot_be_a_base()
@@ -718,12 +736,12 @@ fn safe_segment(s: &str) -> bool {
 }
 
 /// The agent's body, chunk by chunk, failing once past `max` bytes (with
-/// `over` set) or after an `idle` gap; `done` is notified once its last byte is handed on.
+/// `over` set) or after an `idle` gap; `done` is notified on every chunk
+/// handed on and at the end.
 fn capped(
     body: Body,
     max: u64,
     idle: Duration,
-    declared: Option<u64>,
     over: Arc<AtomicBool>,
     done: Arc<Notify>,
 ) -> reqwest::Body {
@@ -738,15 +756,11 @@ fn capped(
                     None
                 }
                 Ok(Some(Ok(chunk))) => {
+                    done.notify_one();
                     let seen = seen + chunk.len() as u64;
                     if seen > max {
                         over.store(true, Ordering::SeqCst);
                         return Some((Err(io::Error::other("request body over the limit")), None));
-                    }
-                    // With a `Content-Length` (forwarded as sent) hyper stops
-                    // polling at that many bytes, so the end is the last one.
-                    if declared == Some(seen) {
-                        done.notify_one();
                     }
                     Some((Ok(chunk), Some((body, seen))))
                 }

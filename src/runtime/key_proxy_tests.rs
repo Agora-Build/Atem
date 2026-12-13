@@ -836,7 +836,7 @@ async fn a_401_for_an_old_key_names_that_key_not_the_new_one() {
     *slot.lock().unwrap() = Some((keys.clone(), fresh.clone()));
     let proxy = proxy_for(&keys, limits()).await;
     assert_eq!(post(&proxy, "/v1/messages").await.status(), 401);
-    assert_eq!(keys.invalidated(), 1);
+    assert_eq!(keys.invalidated(), 0, "a stale 401 invalidated");
     assert_eq!(
         keys.dropped.load(Ordering::SeqCst),
         0,
@@ -1187,6 +1187,10 @@ async fn a_base_url_that_is_not_https_is_refused() {
         "https://example.com:0",
         "https://example.com:65536",
         "https://example.com:",
+        "https://h:0443",
+        "https://0x7f000001",
+        "https://0x7f.0x0.0x0.0x1",
+        "https://0x",
         "https://example.com:8x",
         "https://exa mple.com",
         "https://example.com/a b",
@@ -1330,4 +1334,71 @@ async fn debug_output_holds_no_secret() {
     let printed = format!("{proxy:?} {:?}", limits());
     assert!(!printed.contains(proxy.token()), "{printed}");
     assert!(printed.contains(&proxy.port().to_string()));
+}
+
+#[tokio::test]
+async fn an_upstream_that_stops_reading_a_body_is_a_504() {
+    let up = Upstream::start(|_| async {
+        // Never reads the body.
+        sleep(Duration::from_secs(60)).await;
+        Response::new(Body::empty())
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let quick = ProxyLimits {
+        idle_timeout: Duration::from_millis(500),
+        max_body_bytes: 1 << 30,
+        ..limits()
+    };
+    let proxy = proxy_for(&keys, quick).await;
+    let (mut tx, body) = Body::channel();
+    tokio::spawn(async move {
+        for _ in 0..256 {
+            if tx.send_data(vec![b'z'; MIB].into()).await.is_err() {
+                break;
+            }
+        }
+    });
+    let sent = client()
+        .post(url(&proxy, "/v1/messages"))
+        .bearer_auth(proxy.token())
+        .body(reqwest::Body::from(body))
+        .send();
+    let resp = timeout(WAIT, sent)
+        .await
+        .expect("no timeout applied")
+        .unwrap();
+    assert_error(resp, 504, "api_error").await;
+}
+
+#[tokio::test]
+async fn a_stale_401_does_not_spend_the_gap() {
+    let slot: Arc<Mutex<Option<Swap>>> = Arc::default();
+    let swap = slot.clone();
+    let up = Upstream::start(move |_| {
+        if let Some((keys, new)) = swap.lock().unwrap().take() {
+            keys.set(Ok(new));
+        }
+        async {
+            Response::builder()
+                .status(401)
+                .body(Body::from("{}"))
+                .unwrap()
+        }
+    })
+    .await;
+    let keys = FakeKeys::new(up.base(), api_key());
+    let fresh = Arc::new(UpstreamKey {
+        base_url: up.base(),
+        header: KeyHeader::XApiKey(Zeroizing::new("sk-ant-dummy-new".to_owned())),
+    });
+    *slot.lock().unwrap() = Some((keys.clone(), fresh));
+    let proxy = proxy_for(&keys, limits()).await;
+    // The first 401 is for the old key: no invalidation, no gap spent.
+    assert_eq!(post(&proxy, "/v1/messages").await.status(), 401);
+    assert_eq!(keys.invalidated(), 0);
+    // The second is for the current key.
+    assert_eq!(post(&proxy, "/v1/messages").await.status(), 401);
+    assert_eq!(keys.invalidated(), 1);
+    assert_eq!(keys.dropped.load(Ordering::SeqCst), 1);
 }
