@@ -3495,10 +3495,19 @@ Atem's link (one authenticated WebSocket connection; an unchanged
 re-authentication over it keeps the generation, lifecycle 6): Atem keys
 channels by (link generation, handle). The router never reuses a handle
 while that link lives; a stale handle, or a delayed callback of an
-earlier link, never binds to a channel of a new link. The handle is a routing
-id only, distinct from the cryptographic `channel_id = hex(th4[0..16])`
-(R9.7); neither stands in for the other, and authentication is entirely
-`atem-ch1` (R9.7) and the principal checks (R9.6).
+earlier link, never binds to a channel of a new link. The router (the
+relay, and Astation's `:8080` proxy) keeps a link's handles across a
+re-authentication of that link and across a routed link's upgrade
+(R9.7b) on the same socket: it never resets its handle table there,
+never reuses a live handle and never sends `open` again for one. Atem
+ignores a duplicate `open` of a live handle (lifecycle 2), so a new
+client's `init` on a reused handle would reach a kept channel's
+`atem-ch1` state and fail both channels (no security impact: `atem-ch1`
+authenticates both ends). **For Astation's confirmation, both
+routers.** The handle is a routing id only, distinct from the
+cryptographic `channel_id = hex(th4[0..16])` (R9.7); neither stands in
+for the other, and authentication is entirely `atem-ch1` (R9.7) and the
+principal checks (R9.6).
 
 **Lifecycle.**
 
@@ -3545,18 +3554,35 @@ id only, distinct from the cryptographic `channel_id = hex(th4[0..16])`
    work, approvals and subscriptions. So does the link generation its
    handles are scoped to, and clients see nothing (no `close`, no
    fence). Meanwhile its envelopes are served as before, demultiplexed
-   first (item 7). The channels end only when the re-authentication
-   fails (denied, expired, no answer within 15 s, or a challenge from
-   another `astation_id`: the socket closes, link loss), when the pairing
-   changed meanwhile (an unpair or a new pairing, Atem's 5 s check
-   included: the socket closes), or when the identity the link names
-   then isn't the one the host runs under (a re-verify, a new trust
-   generation, account, genesis or `host_channel_key`, also one that
-   moved while Astation authenticated the link: each live handle's
-   `close{closed}`, then the fences, the socket kept). What else keys on
-   the link generation (Astation's operations, the Station calls of
-   host-work-v1 §11.4 and §11.5, the route proof and `host_features`)
-   takes the re-authentication as a new generation, as before.
+   first (item 7), and what the host enforces on the link holds there
+   too: relay only (R9.8a) committed in the window refuses new `open`s at
+   once and closes a local link once the result is written (or 5 s
+   later), never waiting for Astation's answer. An authenticated link's
+   channels end only:
+   - when its re-authentication fails (denied, expired, no answer within
+     15 s, or a challenge from another `astation_id`): the socket closes,
+     link loss;
+   - when the pairing changed meanwhile: a new pairing or an unpair drops
+     the link (Atem's 5 s pairing check and its `reload` take the link in
+     its window as the live one), the socket closing, link loss; an
+     unpair also removes the device list, which ends the channels as
+     above (each live handle's `close{closed}`) as soon as the removal is
+     read, whether or not Astation answered;
+   - when the identity the link names as Astation accepts it isn't the
+     one the host runs under (another account, device or trust
+     generation, e.g. a rerun's rebind the link adopted): each live
+     handle's `close{closed}`, then the fences, the socket kept. Genesis
+     and `host_channel_key` change only at a re-pin (a re-verify), which
+     ends the channels as above when the pin is read, in the window or
+     not; with the control feeds on, host-work-v1 §11.4's identity
+     reconnect then drops that socket once the re-authentication ended.
+
+   A routed link whose authentication by Astation fails, for any reason
+   (a challenge from another `astation_id` included), stays routed with
+   its channels (R9.7b). What else keys on the link generation
+   (Astation's operations, the Station calls of host-work-v1 §11.4 and
+   §11.5, the route proof and `host_features`) takes the
+   re-authentication as a new generation, as before.
 7. Dispatch order on Atem: an incoming message whose `type` is
    `channel` is demultiplexed before any other handling of the link's
    messages. Once a device list exists (R9.3), r8 admission is refused
@@ -3840,7 +3866,8 @@ r9 carrier runs on meanwhile. Once accepted, the link is an authenticated
 Astation link (a new link generation for Astation's traffic and the
 Station calls; the channels opened while it was routed stay, R9.7a
 lifecycle 6 as amended, unless the host identity it names isn't the one
-the host runs under, which ends them with `close{closed}`). If Astation
+the host runs under, which ends them with `close{closed}`; the router
+keeps their handles, R9.7a "Scope of a handle"). If Astation
 denies or expires the session, or doesn't finish in time, the link **stays routed** (an
 Astation-only reason never drops the r9 carrier): the session advice
 ("expired or was refused …") goes to runtime.log, the notices and any
@@ -4467,7 +4494,9 @@ its next `get` (not ready) and sets again.
 is `relay_only: true`, or a write is pending, or the policy can't be read),
 Atem connects only through its relay identity room and drops any local
 link that authenticates. When a set commits `relay_only: true` while the
-link is local, Atem:
+link is local (Astation authenticating it again included: its channels
+are served then, R9.7a lifecycle 6; a drop already waiting carries
+across that window, and across Astation's acceptance), Atem:
 
 1. accepts no new direct work at once: no new channel `open` on that link
    (`close{reason:"closed"}`) and no Astation operation;
@@ -4476,7 +4505,8 @@ link is local, Atem:
 3. closes the local link when that write completes or fails, or 5 s after
    no operation runs on the link, whichever comes first;
 4. checks the policy again at the close, so an intervening `false`
-   cancels it (only for that link generation).
+   cancels it (only for that link, whose re-authentication doesn't make
+   it another).
 
 A lost result never keeps direct access alive and never reverts the
 durable policy. The client reconciles with a fresh `get` on a new
