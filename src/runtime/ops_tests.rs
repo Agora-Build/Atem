@@ -2355,6 +2355,91 @@ fn relay_only_drop_waits_for_the_result_without_holding_the_pass() {
     });
 }
 
+/// Astation re-checks `app`'s link (`auth_required` on the open socket)
+/// and holds its answer: the re-authentication window, in which the link's
+/// r9 channels are served (session-v1 R9.7a item 6).
+async fn re_check(app: &mut App, peer: &Peer) {
+    peer.send_json(
+        json!({"type": "statusUpdate", "data": {"status": "auth_required",
+        "data": {"astation_id": ASTATION, "challenge": "c".repeat(64),
+                 "transport": "relay", "protocol": "2"}}}),
+    );
+    tokio::time::timeout(WAIT, async {
+        while app.astation_reauth.is_none() {
+            pass(app).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the window began");
+    assert!(!app.astation_connected && app.r9_channels_up());
+}
+
+/// §R9.8a in the re-authentication window: a drop relay only scheduled
+/// on the local link before Astation re-checks it (its result still with
+/// the writer) holds through the window, so no new channel is admitted on
+/// the link (`relay_only_drop_pending`, which the bridge's
+/// `set_refuse_opens` reads), and is carried across Astation's acceptance
+/// with its barrier; the link is dropped once the result is written. One
+/// committed in the window is dropped in the window, once its result is
+/// written, never at the window's 15 s, and the window ends with the link.
+#[test]
+fn relay_only_holds_and_drops_across_a_re_check() {
+    for during in [false, true] {
+        local(async move {
+            let profile = crate::config::AtemConfig::config_dir();
+            paired(&profile);
+            let (mut app, mut peer) = linked_app(&profile, local_via()).await;
+            if during {
+                re_check(&mut app, &peer).await;
+            }
+            let paused = app.astation_client.pause_writer_for_test();
+            commit(&mut app, &profile, true, true);
+            if !during {
+                re_check(&mut app, &peer).await;
+            }
+            for _ in 0..10 {
+                pass(&mut app).await;
+                assert!(
+                    app.relay_only_drop_pending(),
+                    "no channel opens: during {during}"
+                );
+                assert!(app.astation_reauth.is_some(), "during {during}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if !during {
+                // Astation accepts: the same link, the drop still its own.
+                peer.send_json(json!({"type": "statusUpdate",
+                    "data": {"status": "authenticated", "data": {"method": "session_proof"}}}));
+                tokio::time::timeout(WAIT, async {
+                    while !app.astation_connected {
+                        pass(&mut app).await;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("authenticated again");
+                assert!(app.relay_only_drop_pending(), "carried across");
+            }
+            assert_eq!(results(&peer), 0, "held by the writer");
+            paused.resume();
+            tokio::time::timeout(WAIT, async {
+                while app.relay_only_drop.is_some() {
+                    pass(&mut app).await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("dropped");
+            assert_eq!(app.status_message.as_deref(), Some(RELAY_ONLY_RECONNECT));
+            assert!(!app.astation_connected && app.astation_reauth.is_none());
+            assert!(!app.r9_channels_up());
+            assert!(peer.drain(WAIT).await, "the local socket closed");
+            assert_eq!(results(&peer), 1, "the result arrived before the close");
+        });
+    }
+}
+
 /// An operation running on `app`'s current link.
 fn op_on_link(app: &mut App) -> mpsc::Receiver<AstationMessage> {
     let (tx, rx) = mpsc::channel(4);

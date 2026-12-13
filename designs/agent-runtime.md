@@ -364,7 +364,8 @@ exits with `done`. `unlock.rs`'s `AstationLink` abstraction is the model.
   To confirm with Astation: (a) `verifyCommit` is accepted on a connection
   that authenticated before the re-pair; (b) re-pairing does not send
   `auth_required` over that connection (which would start re-authentication
-  and revoke terminal leases mid-ceremony); (c) whether loopback connections
+  mid-ceremony; an unchanged one keeps the link's r9 channels and their
+  leases, session-v1 R9.7a item 6); (c) whether loopback connections
   are also replaced by `atem_id`.
 
 HTTP-only commands (`atem sync`, `memory`, `skill`, `vault`) are unchanged.
@@ -388,7 +389,7 @@ sender".
 | Agent process exits | Session shows exited (final screen kept 10 min); Astation gets `exited`, chat gets `unknown` |
 | Session or client handler panics | That session or client ends; cause in `runtime.log`; others continue |
 | Runtime crashes | Workers and agents keep running; frontends report it; the next command starts a new runtime, which adopts them (receipts executing at the crash become `outcome_unknown`) |
-| Astation disconnects / re-authenticates | Sessions unaffected; the runtime reconnects as `App` does today |
+| Astation disconnects / re-authenticates | Sessions unaffected; the runtime reconnects as `App` does today. An unchanged re-authentication keeps the link's r9 channels (session-v1 R9.7a item 6, as amended) |
 | Connection replaced by another process (an older Atem binary) | Close code 4001, or two closes without a reason within 5 s of authenticating: notice naming the cause and no reconnect for 60 s, then backoff up to 10 min |
 | Connection lost during an Astation operation | Operation fails, no replay; sessions reconnect |
 | CLI gone during an operation | Operation fails (`verifyAbort` for verification) |

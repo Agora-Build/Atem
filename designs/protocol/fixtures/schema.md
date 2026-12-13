@@ -371,7 +371,7 @@ client's records unwraps them. Without `link_up` no link exists.
 
 | step | meaning |
 |---|---|
-| `{"link_up": true}` / `{"link_down": true}` | Atem's link authenticates (a new link generation) / drops (every channel on it closes) |
+| `{"link_up": true}` / `{"link_down": true}` | Atem's link authenticates on a new socket (a new link generation; an unchanged re-authentication over the same socket isn't one and keeps the channels, session-v1 R9.7a lifecycle 6 as amended) / drops (every channel on it closes) |
 | `{"connect": c, "channel": h, "transport": "relay"\|"direct", …, "expect_init_refused"?: code}` | the router opens `h` for client c, then a full handshake inside it; `expect_init_refused`: Atem answers the `init` with that clear error frame |
 | `{"envelope_in": {…}}` / `{"envelope_in_bytes": {"channel": h, "bytes": n}}` | the router sends this envelope as is / a `frame` envelope for `h` whose serialized size is exactly `n` bytes (the harness pads the frame's `ct`) |
 | `{"close_channel": h, "reason"?: r}` | the router closes `h` (the client went away) |

@@ -218,6 +218,7 @@ impl App {
         self.astation_connected_at = Some(std::time::Instant::now());
         self.astation_routed = false;
         self.astation_link_gen += 1;
+        self.r9_channel_gen += 1;
         self.pairing_code = None;
         self.last_session_refresh = Some(Instant::now());
         self.rebuild_menu();

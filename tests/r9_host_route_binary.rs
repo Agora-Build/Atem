@@ -10,7 +10,8 @@
 //! - `host_route_ok` holds the link with no Astation, well past the old
 //!   10 s authentication deadline, for r9 only: a phone is admitted over
 //!   it, an r8 `hello` and an Astation operation are not served, and a
-//!   later Astation `auth_required` makes it an authenticated link;
+//!   later Astation `auth_required` makes it an authenticated link, its
+//!   channels kept;
 //! - an `ok` that isn't for this link's proof (before the challenge,
 //!   another host, a head the host doesn't hold, a late one on a retried
 //!   link) is ignored and never holds the link;
@@ -44,7 +45,7 @@ use support::astation::{
     ASTATION, AuthReply, Event, FakeAstation, RelayEvent, Reply, auth_required,
     write_verified_pairing,
 };
-use support::r9::{Out, Router, write_pin};
+use support::r9::{Router, write_pin};
 use support::r9log::{MAC, TestLog, auth, secret};
 use support::{Sandbox, within};
 
@@ -500,7 +501,9 @@ fn a_held_host_is_reconciled_over_carrier_a() {
 
 /// (a), (d): routed with no Astation, held three times past the old
 /// deadline while a phone is admitted over it; r8 and an Astation
-/// operation are not served; Astation's later `auth_required` upgrades it.
+/// operation are not served; Astation's later `auth_required` upgrades it,
+/// and the phone's channel stays (session-v1 R9.7a item 6 as amended:
+/// Atem's amendment at Astation's request, #120 7669966860).
 #[test]
 fn a_routed_host_is_held_for_r9_only_until_astation_authenticates_it() {
     let rig = Rig::start(false, ok);
@@ -521,8 +524,9 @@ fn a_routed_host_is_held_for_r9_only_until_astation_authenticates_it() {
     // A phone is admitted over it (its identity checked as always).
     let mut router = Router::on(&rig.relay, 1);
     let phone = Identity::native("dev-phone", auth("dev-phone"));
-    let attached = router.connect("ph1", &rig.log, HOST, &phone);
-    assert!(attached.is_ok(), "{:?}", attached.err());
+    let mut attached = router
+        .connect("ph1", &rig.log, HOST, &phone)
+        .unwrap_or_else(|e| panic!("{e:?}"));
     // An r8 hello is not served on it.
     router.send_raw(
         json!({"type": "session", "data": {"v": 1, "op": "hello", "id": "r8-hello",
@@ -534,18 +538,14 @@ fn a_routed_host_is_held_for_r9_only_until_astation_authenticates_it() {
         assert_ne!(v["type"], "session", "an r8 reply on the routed link: {v}");
     }
     // Astation authenticates the same link later (granting a new session,
-    // as on a connect): it becomes Astation's, the session is saved, and
-    // the channel opened while it was routed is closed (a new link
-    // generation; the phone connects again).
+    // as on a connect): it becomes Astation's and the session is saved.
+    // The host's identity is unchanged, so the channel opened while it was
+    // routed stays and is served (no new channel generation).
     *rig.relay.auth.lock().unwrap() = AuthReply::Grant {
         session_id: "session-2".into(),
         token: "token-2".into(),
     };
     rig.relay.send(1, auth_required("relay").to_string());
-    match router.next("ph1") {
-        Out::Close(reason) => assert_eq!(reason.as_deref(), Some("closed")),
-        Out::Frame(_) => panic!("ph1 wasn't closed on the upgrade"),
-    }
     within("the granted session to be saved", || {
         support::profile::saved_session_id(&rig.sandbox.config()).as_deref() == Some("session-2")
     });
@@ -557,6 +557,12 @@ fn a_routed_host_is_held_for_r9_only_until_astation_authenticates_it() {
         rig.runtime_log()
             .contains("Astation authenticated the routed relay link")
     );
+    assert!(router.list("ph1", &mut attached).is_empty());
+    assert!(
+        router.quiet("ph1", Duration::from_millis(500)),
+        "ph1 closed"
+    );
+    assert!(!rig.runtime_log().contains("every channel ended"));
     assert!(rig.event(Duration::from_millis(500)).is_none(), "same link");
 }
 

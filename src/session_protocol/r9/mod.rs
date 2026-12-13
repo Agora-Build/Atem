@@ -1158,9 +1158,10 @@ impl R9Host {
         effects
     }
 
-    /// The link generation ends while the socket stays up (a
-    /// re-authentication, or a link no longer authenticated): every
-    /// channel ends as in [`R9Host::restart`], and its closes (with those
+    /// The link generation ends while the socket stays up (the link no
+    /// longer carries channels, e.g. a Station switch's block; never an
+    /// unchanged re-authentication, §R9.7a 6 as amended): every channel
+    /// ends as in [`R9Host::restart`], and its closes (with those
     /// already queued) are handed to `send` now, before anything of a new
     /// generation. Whatever the socket doesn't take now is dropped and
     /// counted: a handle is scoped to its generation (§R9.7a "Scope of a
@@ -1379,13 +1380,15 @@ impl R9Host {
     }
 
     /// Ends every channel while the socket stays up (a re-pin, an unpair, a
-    /// re-authentication): as [`R9Host::link_down`], but the closes already
-    /// queued stay and a `close{closed}` is queued for each live handle
-    /// (past the outside-channel bounds: they end channels the router holds
-    /// open), all sent on the same socket (§R9.7a 6). Each such close holds
-    /// its channel's slot until the link takes it, so across any number of
-    /// restarts at most 64 are pending (opens are refused `busy` while the
-    /// slots are taken). The caller brings the link up again.
+    /// re-authentication under another host identity; an unchanged one
+    /// keeps them, §R9.7a 6 as amended): as [`R9Host::link_down`], but the
+    /// closes already queued stay and a `close{closed}` is queued for each
+    /// live handle (past the outside-channel bounds: they end channels the
+    /// router holds open), all sent on the same socket (§R9.7a 6). Each
+    /// such close holds its channel's slot until the link takes it, so
+    /// across any number of restarts at most 64 are pending (opens are
+    /// refused `busy` while the slots are taken). The caller brings the
+    /// link up again.
     pub fn restart<J: Journal>(&mut self, parts: &mut Parts<'_, J>) -> Vec<Effect> {
         let live: Vec<String> = self.chans.keys().cloned().collect();
         let effects = self.end_channels(parts);

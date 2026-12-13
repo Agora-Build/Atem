@@ -1781,21 +1781,10 @@ impl Server {
                     self.app.config = config;
                 }
                 // `atem unpair` (or a re-pair) replaced the pairing this link
-                // authenticated under: drop it and its attachments.
-                let stale = self
-                    .app
-                    .astation_client
-                    .capture()
-                    .is_some_and(|capture| capture.check().is_err());
-                if (self.app.astation_connected || self.app.astation_routed) && stale {
-                    self.app.drop_astation_link(
-                        "The Astation pairing changed; the link was dropped".into(),
-                    );
-                }
-                if !self.app.astation_connected && !self.app.astation_routed {
-                    // Credentials or pairing may have changed: try again now.
-                    self.app.astation_reconnect_at = Some(Instant::now());
-                }
+                // authenticated under: drop it and its attachments. With no
+                // link, try again now; a live one (Astation authenticating it
+                // again included) is kept.
+                self.app.reload_link();
                 self.send(
                     id,
                     &RuntimeMsg::Notice {
@@ -1820,7 +1809,17 @@ impl Server {
         let connected = app.astation_connected && !app.astation_client.is_ws_closed();
         // Shown while Astation authenticates it too (§R9.7b).
         let routed = app.astation_routed && !connected && !app.astation_client.is_ws_closed();
-        let (transport, relay) = match app.astation_client.via().filter(|_| connected || routed) {
+        // Astation authenticates the authenticated link again over its open
+        // socket (`app/reauth.rs`): the link is up (its r9 channels are
+        // served, session-v1 R9.7a item 6), Astation's own traffic waits.
+        let reauth = app.astation_reauth.is_some()
+            && !app.astation_routed
+            && !app.astation_client.is_ws_closed();
+        let (transport, relay) = match app
+            .astation_client
+            .via()
+            .filter(|_| connected || routed || reauth)
+        {
             Some(LinkVia::Local) => (Some(Transport::Local), None),
             Some(LinkVia::Relay { label }) => (Some(Transport::Relay), Some(label.clone())),
             None => (None, None),
@@ -1834,14 +1833,16 @@ impl Server {
             transport,
             relay,
             retrying: !connected
+                && !reauth
                 && (app.astation_connect_rx.is_some() || app.astation_reconnect_at.is_some()),
-            reauthenticating: connected && app.astation_reauth.is_some(),
+            reauthenticating: reauth,
             routed,
             // III.5: the Station's suspension of this host's service; the
             // relay's, while the local link is up, as its last answer.
             suspended: app.service_suspension.as_ref().map(|s| {
                 s.status_text(
-                    connected && matches!(app.astation_client.via(), Some(LinkVia::Local)),
+                    (connected || reauth)
+                        && matches!(app.astation_client.via(), Some(LinkVia::Local)),
                 )
             }),
             list_pinned: self.bridge.as_ref().is_some_and(HostBridge::list_pinned),

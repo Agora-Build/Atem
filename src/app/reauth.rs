@@ -1,9 +1,15 @@
 //! Re-authentication over an already-open Astation socket.
 //!
-//! When Astation alone reconnects to the relay, the relay keeps this socket
-//! open and Astation challenges it again with `auth_required`. Until the proof
-//! is accepted the socket is alive but not authenticated: Atem shows
-//! `Astation ✗`, revokes remote terminals and ignores Astation's requests.
+//! When Astation alone reconnects to the relay, or a manager re-checks the
+//! host, Astation challenges this open socket again with `auth_required`.
+//! Until the proof is accepted the socket is alive but not authenticated:
+//! Atem shows `Astation ✗` and ignores Astation's requests. The link's r9
+//! channels go on throughout: their authority is `atem-ch1`'s and the
+//! device list's, never Astation's (session-v1 R9.7a item 6, Atem's
+//! amendment at Astation's request, #120 7669966860). They end only when
+//! the re-authentication fails, which closes the socket (denied, expired,
+//! unanswered in 15 s, another Astation, a pairing changed meanwhile), or
+//! comes with another host identity (`HostBridge::sync_identity`).
 use super::App;
 use crate::websocket_client::{
     AstationClient, AstationMessage, AuthResponse, GrantSave, is_auth_required,
@@ -19,7 +25,8 @@ pub(super) const ROUTED_AUTH_TIMEOUT: Duration = Duration::from_secs(300);
 
 impl App {
     /// Handles `auth_required` and, while re-authentication is pending, every
-    /// other message. Returns true when the message was consumed.
+    /// other message but the channel envelopes (demultiplexed before it,
+    /// §R9.7a item 7). Returns true when the message was consumed.
     pub(super) async fn intercept_astation_reauth(&mut self, message: &AstationMessage) -> bool {
         if is_auth_required(message) {
             // Only a connection that authenticated before is challenged again;
@@ -130,10 +137,11 @@ impl App {
         }
     }
 
-    /// The socket is open but no longer authenticated: offline, so the
-    /// link's r9 channels end (their leases stop renewing and their streams
-    /// and conversations end; a routed link keeps them). The local agent PTY
-    /// and anything typed into it are left alone.
+    /// The socket is open but no longer authenticated: offline for
+    /// Astation's own traffic. The link's r9 channels stay, and so does
+    /// their generation (`App::r9_channel_gen`; `App::r9_channels_up`):
+    /// their attachments, leases, streams and conversations go on. The
+    /// local agent PTY and anything typed into it are left alone.
     pub(super) fn suspend_astation(&mut self) {
         self.astation_connected = false;
         self.rebuild_menu();
@@ -176,9 +184,11 @@ impl App {
 
     /// Back online, as a new link generation: the session host re-reads the
     /// link's pairing for the host's identity (it gives the link no
-    /// attachment). The link's r9 channels ended when the re-authentication
-    /// began (`suspend_astation`; a routed link's end now, with its
-    /// generation): clients open new ones, and no lease or input is resumed.
+    /// attachment), and the Station link starts afresh. The channel layer's
+    /// generation stays (a routed link's too, which Astation's
+    /// authentication makes Astation's): the link's r9 channels go on,
+    /// unless the identity read now is another than the host runs under,
+    /// which ends them (`HostBridge::sync_identity`).
     async fn finish_astation_reauth(&mut self) {
         // A routed link (§R9.7b) is Astation's from now on.
         self.astation_client.upgrade_routed();
@@ -192,7 +202,11 @@ impl App {
         let upgraded = std::mem::take(&mut self.astation_routed);
         self.astation_connected = true;
         self.astation_connected_at = Some(Instant::now());
+        let previous = self.astation_link_gen;
         self.astation_link_gen += 1;
+        // A relay-only drop of this link (scheduled before or during the
+        // re-authentication) still applies to it.
+        self.carry_relay_only_drop(previous);
         if upgraded {
             self.astation_connect_error = None;
             eprintln!("atem runtime: r9: Astation authenticated the routed relay link");
@@ -440,8 +454,9 @@ mod tests {
         peer.send.send(auth_required(ASTATION, &challenge)).unwrap();
 
         let proof = next_auth(&mut app, &mut peer).await;
-        // Offline: the link's r9 channels end.
+        // Offline for Astation's own traffic; the link's r9 channels stay.
         assert!(!app.astation_connected, "status bar must show Astation ✗");
+        assert!(app.r9_channels_up());
         assert_eq!(app.astation_link_gen, link);
         assert_eq!(proof["session_id"], SESSION_ID);
         assert_eq!(proof["atem_id"], ATEM_ID);
@@ -458,7 +473,7 @@ mod tests {
     #[tokio::test]
     async fn authenticated_reply_restores_online_as_a_new_link() {
         let (mut app, mut peer) = connected_app().await;
-        let link = app.astation_link_gen;
+        let (link, channels) = (app.astation_link_gen, app.r9_channel_gen);
         // The pairing's session was last used long ago.
         crate::pairing::tests::edit(peer._state.path(), |record| {
             record.session.as_mut().unwrap().last_activity -= 3600;
@@ -485,8 +500,10 @@ mod tests {
         assert!(app.astation_reauth.is_none());
         assert_eq!(app.status_message.as_deref(), Some("Astation reconnected"));
         // A new link generation: the session host re-reads the pairing's
-        // identity (the link gets no attachment); no lease or input resumes.
+        // identity (the link gets no attachment). The channel layer's
+        // generation stays: the link's channels go on.
         assert_eq!(app.astation_link_gen, link + 1);
+        assert_eq!(app.r9_channel_gen, channels);
         // The existing pairing's session is refreshed.
         assert!(last_activity() > before);
         assert_eq!(
@@ -533,6 +550,8 @@ mod tests {
         until_closed(app, peer).await;
         assert!(!app.astation_connected);
         assert!(app.astation_reauth.is_none());
+        // The link's r9 channels end with the socket (link loss, §R9.7a 6).
+        assert!(!app.r9_channels_up());
         assert!(
             app.astation_reconnect_at.is_some(),
             "normal reconnect not scheduled"
@@ -677,6 +696,7 @@ mod tests {
         assert!(!frames.iter().any(is_auth), "answered a foreign Astation");
         assert!(!app.astation_connected);
         assert!(app.astation_reauth.is_none());
+        assert!(!app.r9_channels_up());
         assert!(app.astation_reconnect_at.is_some());
     }
 
@@ -744,6 +764,8 @@ mod tests {
                 until_closed(&mut app, &mut peer).await;
                 assert!(!app.astation_connected);
                 assert!(app.astation_reauth.is_none());
+                // The pairing changed: the channels end with the socket.
+                assert!(!app.r9_channels_up());
                 assert_eq!(app.astation_link_gen, link);
                 assert_eq!(
                     crate::status::tests::snapshot(&dir),
@@ -792,6 +814,8 @@ mod tests {
         let frames = until_closed(&mut app, &mut peer).await;
         assert!(!frames.iter().any(is_auth), "answered a foreign Astation");
         assert!(!app.astation_connected);
+        // Another Astation: the channels end with the socket.
+        assert!(!app.r9_channels_up());
         assert!(app.astation_reconnect_at.is_some());
         assert!(
             app.status_message
@@ -849,6 +873,134 @@ mod tests {
             "answered a request while unauthenticated"
         );
         assert!(!app.astation_connected);
+    }
+
+    /// A channel envelope (session-v1 R9.7a: `type` `channel`).
+    fn envelope(handle: &str) -> String {
+        serde_json::json!({"type": "channel", "event": "frame", "channel": handle,
+            "frame": {"ch": "atem-ch1", "op": "rec", "ct": "AAAAAAAAAAAAAAAAAAAAAA"}})
+        .to_string()
+    }
+
+    /// Runs the App's Astation step until the broker's inbox holds `n`
+    /// channel envelopes (at most 3 s); their channel generations.
+    async fn channel_gens(app: &mut App, n: usize) -> Vec<u64> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                app.process_astation_messages().await;
+                let channels = &app.hosted.as_ref().unwrap().channels;
+                if channels.len() >= n {
+                    return channels.iter().map(|(g, _)| *g).collect();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the channel envelopes reached the broker")
+    }
+
+    /// Session-v1 R9.7a item 6 as amended (Atem's amendment at Astation's
+    /// request, #120 7669966860): an unchanged re-authentication keeps the
+    /// link's r9 channels. Their envelopes, demultiplexed before anything
+    /// else (item 7), reach the broker before, during and after it, all on
+    /// one channel generation, which the re-authentication doesn't move
+    /// (the link generation moves, as before, for Astation's traffic and the
+    /// Station link).
+    #[tokio::test]
+    async fn an_unchanged_re_authentication_keeps_the_channel_generation() {
+        let (mut app, mut peer) = connected_app().await;
+        app.hosted = Some(crate::app::hosted::Hosted::default());
+        let (link, channels) = (app.astation_link_gen, app.r9_channel_gen);
+        peer.raw.send(envelope("ph-1")).unwrap();
+        assert_eq!(channel_gens(&mut app, 1).await, [channels]);
+        peer.send
+            .send(auth_required(ASTATION, &"b".repeat(64)))
+            .unwrap();
+        next_auth(&mut app, &mut peer).await;
+        // The window: served.
+        assert!(app.r9_channels_up() && !app.astation_connected);
+        peer.raw.send(envelope("ph-1")).unwrap();
+        assert_eq!(channel_gens(&mut app, 2).await, [channels; 2]);
+        peer.send
+            .send(status("authenticated", &[("method", "session_proof")]))
+            .unwrap();
+        pump(&mut app, &mut peer).await;
+        assert!(app.astation_connected);
+        assert_eq!(app.astation_link_gen, link + 1);
+        assert_eq!(app.r9_channel_gen, channels);
+        peer.raw.send(envelope("ph-1")).unwrap();
+        assert_eq!(channel_gens(&mut app, 3).await, [channels; 3]);
+    }
+
+    /// While Astation authenticates the link again it is still the live
+    /// link: a `reload` (`atem logout`, say) keeps it and starts no
+    /// parallel connect over it, nor does a reconnect already due; the
+    /// window then ends as usual, the channels' generation kept.
+    #[tokio::test]
+    async fn a_reload_in_the_window_keeps_the_link_and_starts_no_connect() {
+        let (mut app, mut peer) = connected_app().await;
+        let channels = app.r9_channel_gen;
+        peer.send
+            .send(auth_required(ASTATION, &"b".repeat(64)))
+            .unwrap();
+        next_auth(&mut app, &mut peer).await;
+        app.reload_link();
+        assert!(app.astation_reconnect_at.is_none(), "no reconnect over it");
+        app.astation_reconnect_at = Some(Instant::now());
+        app.check_astation_reconnect();
+        assert!(app.astation_connect_rx.is_none(), "no parallel connect");
+        assert!(app.astation_reconnect_at.is_none());
+        assert!(app.astation_reauth.is_some() && app.r9_channels_up());
+        peer.send
+            .send(status("authenticated", &[("method", "session_proof")]))
+            .unwrap();
+        pump(&mut app, &mut peer).await;
+        assert!(app.astation_connected);
+        assert_eq!(app.r9_channel_gen, channels);
+    }
+
+    /// An unpair while Astation authenticates the link again: its `reload`
+    /// (or the 5 s pairing check) drops the link, and the window with it:
+    /// no deadline is left to act on a later link.
+    #[tokio::test]
+    async fn an_unpair_in_the_window_drops_the_link_and_ends_the_window() {
+        let (mut app, mut peer) = connected_app().await;
+        peer.send
+            .send(auth_required(ASTATION, &"b".repeat(64)))
+            .unwrap();
+        next_auth(&mut app, &mut peer).await;
+        crate::pairing::unpair(&crate::profile::Sources::in_dir(peer._state.path())).unwrap();
+        app.reload_link();
+        until_closed(&mut app, &mut peer).await;
+        assert!(app.astation_reauth.is_none(), "the window ended with it");
+        assert!(!app.r9_channels_up());
+        assert!(app.astation_reconnect_at.is_some(), "the normal reconnect");
+    }
+
+    /// A link dropped in the window (relay only, a pairing change) takes
+    /// the window with it: a later client starts with none.
+    #[tokio::test]
+    async fn a_link_dropped_in_the_window_ends_it() {
+        let (mut app, mut peer) = connected_app().await;
+        peer.send
+            .send(auth_required(ASTATION, &"b".repeat(64)))
+            .unwrap();
+        next_auth(&mut app, &mut peer).await;
+        app.drop_astation_link("dropped".into());
+        assert!(app.astation_reauth.is_none());
+        assert!(!app.r9_channels_up() && !app.astation_link_live());
+        until_closed(&mut app, &mut peer).await;
+    }
+
+    /// A new socket's link is a new channel generation (R9.7a, "Scope of a
+    /// handle"): an old handle never binds to a channel of the new link.
+    #[tokio::test]
+    async fn a_new_link_is_a_new_channel_generation() {
+        let (mut app, peer) = connected_app().await;
+        let channels = app.r9_channel_gen;
+        let client = AstationClient::new_with_test_state(ATEM_ID, peer._state.path());
+        app.install_astation_link(client);
+        assert_eq!(app.r9_channel_gen, channels + 1);
     }
 
     #[tokio::test]

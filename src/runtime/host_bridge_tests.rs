@@ -475,6 +475,11 @@ impl Peer {
 fn inner(event: Event) -> Option<Value> {
     match event {
         Event::Session(msg) => Some(to_value(&Envelope::Session(msg))),
+        // §R9.8a: the client core takes `host_policy_result` itself.
+        Event::HostPolicy { result, .. } => Some(json!({
+            "type": "host_policy_result", "outcome": result.outcome.as_str(),
+            "relay_only": result.policy.relay_only, "request_id": result.request_id,
+        })),
         Event::Family(f) => Some(to_value(&Envelope::Family(f))),
         Event::Error(e) | Event::Fenced(e) => Some(e.to_json()),
         _ => None,
@@ -551,6 +556,28 @@ impl Runtime {
     /// `profile_at_start`: the broker reads the profile's identity at start
     /// (else it starts unpaired and takes it from the first verified link).
     async fn start_with(dir: Rc<tempfile::TempDir>, socket: &str, profile_at_start: bool) -> Self {
+        Self::start_tweaked(dir, socket, profile_at_start, |_| {}).await
+    }
+
+    /// `start_pinned`, the App's link set up by `tweak` before the broker
+    /// takes it (`set_via_for_test`, say).
+    async fn start_pinned_tweaked(tweak: impl FnOnce(&mut App)) -> Self {
+        let dir = Rc::new(short_dir());
+        profile(&dir.path().join("profile"), true);
+        let paths = crate::paths::ProfilePaths::in_dir(&dir.path().join("profile"));
+        let pinned = test_r9::pin_list(&paths, ACCOUNT, DEVICE, TRUST_GEN);
+        let mut rt = Self::start_tweaked(dir, "rt.sock", true, tweak).await;
+        rt.peer.pinned = Some(pinned);
+        rt
+    }
+
+    /// `start_with`, then `tweak` on the App before the broker takes it.
+    async fn start_tweaked(
+        dir: Rc<tempfile::TempDir>,
+        socket: &str,
+        profile_at_start: bool,
+        tweak: impl FnOnce(&mut App),
+    ) -> Self {
         let root = dir.path();
         let profile_dir = root.join("profile");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -591,6 +618,7 @@ impl Runtime {
         app.astation_link_gen = 1;
         // Never reconnect to a real Astation from a test.
         app.astation_reconnect = false;
+        tweak(&mut app);
         let socket = root.join(socket);
         let _ = std::fs::remove_file(&socket);
         let unix = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -1990,72 +2018,410 @@ fn the_link_has_no_authorization_deadline() {
     });
 }
 
-/// Astation's re-authentication of the link (`auth_required` on the open
-/// socket) ends every r9 channel on it: the router gets the channel's
-/// `close{closed}` while Atem waits for Astation. Once Astation
-/// authenticates the link again (a new link generation), a fresh channel
-/// opens on it.
+/// Astation's message `status` on the link itself (never in a channel).
+fn link_status(status: &str, data: &[(&str, &str)]) -> String {
+    serde_json::to_string(&crate::websocket_client::AstationMessage::StatusUpdate {
+        status: status.into(),
+        data: data
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    })
+    .unwrap()
+}
+
+/// `astation_id` challenges the open socket again (challenge `c`, 64
+/// times), as Astation does when a manager re-checks the host.
+fn challenge_again(to_atem: &mpsc::UnboundedSender<String>, astation_id: &str, c: &str) {
+    let challenge = c.repeat(64);
+    to_atem
+        .send(link_status(
+            "auth_required",
+            &[
+                ("astation_id", astation_id),
+                ("challenge", &challenge),
+                ("transport", "relay"),
+                ("protocol", "2"),
+            ],
+        ))
+        .unwrap();
+}
+
+/// Atem's answer to a challenge: its `auth` (the saved session's proof).
+fn is_auth(v: &Value) -> bool {
+    v["type"] == "statusUpdate" && v["data"]["status"] == "auth"
+}
+
+/// Any channel close Atem sent in `seen` (normalized: `channel_closed`).
+fn channel_closes(peer: &Peer) -> Vec<Value> {
+    peer.seen
+        .iter()
+        .filter(|v| v["type"] == "channel_closed")
+        .cloned()
+        .collect()
+}
+
+/// Everything until Atem closes the link (within [`WAIT`]).
+async fn until_link_closed(peer: &mut Peer) {
+    tokio::time::timeout(WAIT, async {
+        while let Some(message) = peer.from_atem.recv().await {
+            peer.receive(message);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the link stayed open: {:#?}", peer.seen));
+}
+
+/// Session-v1 R9.7a item 6 as amended (Atem's amendment at Astation's
+/// request, #120 7669966860): Astation re-authenticates the link
+/// (`auth_required` on the open socket, as when a manager re-checks the
+/// host) for the same pinned Astation, the pairing and the host's identity
+/// unchanged. The link's r9 channel is kept: no `close{closed}`, its
+/// attachment, lease and terminal stream stay, and it is served while
+/// Atem waits for Astation's answer and after it (its input written, its
+/// lease renewed, the registry naming it the controller).
 #[test]
-fn re_authentication_ends_the_links_channels() {
-    use crate::runtime::test_r9::Next;
-    use crate::websocket_client::AstationMessage;
-    let status = |status: &str, data: &[(&str, &str)]| {
-        serde_json::to_string(&AstationMessage::StatusUpdate {
-            status: status.into(),
-            data: data
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
+fn an_unchanged_re_authentication_keeps_the_links_channels() {
+    local(async {
+        // Astation's local link, as the Mac's re-check comes on.
+        let mut rt = Runtime::start_pinned_tweaked(|app| {
+            app.astation_client
+                .set_via_for_test(crate::websocket_client::LinkVia::Local)
         })
-        .unwrap()
-    };
+        .await;
+        let mut client = rt.client().await;
+        let agent = echo_agent(rt.dir.path());
+        let session = rt.launch(&mut client, "codex", &agent, None).await;
+        let (sid, pg) = (session.id.clone(), session.generation.clone());
+        let peer = &mut rt.peer;
+        peer.hello().await;
+        peer.terminal("subscribe", &sid, &pg, json!({}), None);
+        let attached = peer.wait(|v| is_terminal(v, "attached")).await;
+        let stream = attached["data"]["stream_id"].as_str().unwrap().to_string();
+        screen_until(peer, &sid, &pg, "READY").await;
+        let epoch = peer.acquire(&sid, &pg).await;
+        // Input under the lease, written; then the lease renewed.
+        async fn served(peer: &mut Peer, at: (&str, &str, &str), n: u64, text: &str, epoch: u64) {
+            let (sid, pg, stream) = at;
+            peer.terminal(
+                "input",
+                sid,
+                pg,
+                json!({"stream_id": stream, "sequence": n,
+                       "bytes": STANDARD.encode(format!("{text}\r"))}),
+                Some(epoch),
+            );
+            let written = peer.wait(|v| is_terminal(v, "written")).await;
+            assert_eq!(written["data"]["sequence"], n, "{written}");
+            assert_eq!(written["data"]["error"], Value::Null, "{written}");
+            screen_until(peer, sid, pg, text).await;
+            let id = peer.request(
+                "renew",
+                json!({"binding": peer.binding(sid, pg, Some(epoch))}),
+            );
+            let renewed = peer.reply(&id).await;
+            assert_eq!(renewed["op"], "lease", "{renewed}");
+            assert_eq!(renewed["binding"]["lease_epoch"], epoch, "{renewed}");
+        }
+        served(peer, (&sid, &pg, &stream), 0, "BEFORE", epoch).await;
+        // Astation challenges the open socket again and holds its answer.
+        challenge_again(&peer.to_atem, ASTATION, "b");
+        let proof = peer.wait(is_auth).await;
+        assert_eq!(proof["data"]["data"]["session_id"], "session-1", "{proof}");
+        // The window: the channel is served; `status` says Astation is
+        // authenticating the link again, the link up.
+        served(peer, (&sid, &pg, &stream), 1, "IN-THE-WINDOW", epoch).await;
+        assert_eq!(listed(peer, &sid).await["controller"]["lease_epoch"], epoch);
+        let status = runtime_status(&mut client).await;
+        assert!(status.reauthenticating && !status.astation, "{status:?}");
+        assert_eq!(
+            status.transport,
+            Some(crate::runtime::protocol::Transport::Local),
+            "{status:?}"
+        );
+        assert!(!status.retrying, "{status:?}");
+        // Astation accepts the proof: the same channel goes on.
+        let peer = &mut rt.peer;
+        peer.to_atem
+            .send(link_status("authenticated", &[("method", "session_proof")]))
+            .unwrap();
+        peer.drain(Duration::from_millis(500)).await;
+        served(peer, (&sid, &pg, &stream), 2, "AFTER", epoch).await;
+        assert_eq!(listed(peer, &sid).await["controller"]["lease_epoch"], epoch);
+        assert!(channel_closes(peer).is_empty(), "{:#?}", peer.seen);
+        let status = runtime_status(&mut client).await;
+        assert!(status.astation && !status.reauthenticating, "{status:?}");
+        rt.shutdown().await;
+    });
+}
+
+/// A re-authentication whose link names another host identity than the
+/// host runs under (here the device verified under another account
+/// meanwhile) ends the link's channels once Astation accepts it: each
+/// live handle gets `close{closed}` on the same socket, before anything
+/// is served under the new identity. Nothing ends while Astation is still
+/// to answer: the identity is read with its answer.
+#[test]
+fn a_re_authentication_under_another_host_identity_ends_the_links_channels() {
+    use crate::runtime::test_r9::Next;
     local(async {
         let mut rt = Runtime::start_pinned().await;
+        let profile = rt.dir.path().join("profile");
         let log = rt.peer.pinned.take().unwrap();
         let peer = &mut rt.peer;
+        let to_atem = peer.to_atem.clone();
         let mut channels = ChannelPeer::default();
         let mut link = Link::new(&peer.to_atem, &mut peer.from_atem, &mut peer.seen);
         let mut attached = channels
             .open(&mut link, "mac-1", &log, DEVICE, test_r9::mac_identity())
             .await
             .unwrap_or_else(|e| panic!("refused: {e:?}"));
-        // Astation challenges the open socket again.
-        let challenge = "b".repeat(64);
-        peer.to_atem
-            .send(status(
-                "auth_required",
-                &[
-                    ("astation_id", ASTATION),
-                    ("challenge", &challenge),
-                    ("transport", "relay"),
-                    ("protocol", "2"),
-                ],
-            ))
+        let list = || {
+            json!({"type": "session", "data": {"v": 1, "op": "list",
+                "id": uuid::Uuid::new_v4().to_string()}})
+        };
+        let is_sessions = |next: &Next| {
+            matches!(next, Next::Events(events) if events.iter().any(|e| matches!(e,
+                Event::Session(m) if matches!(m.op, atem_client::session::wire::Op::Sessions { .. }))))
+        };
+        challenge_again(&to_atem, ASTATION, "b");
+        // Served in the window, nothing ended yet.
+        let request = list();
+        channels.send(&link, "mac-1", &mut attached, &request);
+        let next = channels.next(&mut link, "mac-1", &mut attached, WAIT).await;
+        assert!(is_sessions(&next), "{next:?}");
+        // The device's verification now names another account.
+        let entry = json!({
+            "device_id": DEVICE, "data_account": "acct-other", "sign_gen": 1,
+            "astation_sign_pub": "", "astation_enc_pub": "", "recovery_sign_pub": "",
+            "device_pub": "", "device_sign_pub": "", "unlock_auth_pub": "",
+            "safety_code": "", "epoch_floor": 0, "account_state": null, "account_epoch": 0,
+        });
+        crate::paths::write_test_file(
+            &crate::paths::CredPaths::in_dir(&profile).trust,
+            json!({"version":1,"astations":{ASTATION: entry}}).to_string(),
+        );
+        to_atem
+            .send(link_status("authenticated", &[("method", "session_proof")]))
             .unwrap();
         match channels.next(&mut link, "mac-1", &mut attached, WAIT).await {
             Next::Closed(reason) => assert_eq!(reason.as_deref(), Some("closed")),
-            other => panic!("the channel outlived the re-authentication: {other:?}"),
+            other => panic!("the channel outlived the identity change: {other:?}"),
         }
-        // Astation authenticates the link again: a new generation, whose
-        // channels open as on any link.
+        // Nothing is served on it afterwards: its handle is unknown.
+        let request = list();
+        channels.send(&link, "mac-1", &mut attached, &request);
+        match channels.next(&mut link, "mac-1", &mut attached, WAIT).await {
+            Next::Closed(reason) => assert_eq!(reason.as_deref(), Some("unknown_channel")),
+            other => panic!("served after the close: {other:?}"),
+        }
+        assert!(matches!(
+            channels
+                .next(
+                    &mut link,
+                    "mac-1",
+                    &mut attached,
+                    Duration::from_millis(500)
+                )
+                .await,
+            Next::Timeout
+        ));
+        drop(link);
+        rt.shutdown().await;
+    });
+}
+
+/// The runtime's `status`, asked as `atem status` asks it.
+async fn runtime_status(client: &mut RuntimeClient) -> crate::runtime::protocol::RuntimeStatus {
+    client.send(&ClientMsg::Status).await.unwrap();
+    expect(client, |m| match m {
+        RuntimeMsg::Status { status } => Some(status),
+        _ => None,
+    })
+    .await
+}
+
+/// The device list pinned again (here in the next trust generation) or
+/// removed (`atem unpair`, its `reload` included) while Astation
+/// authenticates the link again: the link's channels end then, each live
+/// handle's `close{closed}` on the same socket, before Astation answers.
+/// The unpair also drops the link, the window with it, never waiting for
+/// Astation's answer or its 15 s.
+#[test]
+fn a_re_pin_or_an_unpair_in_the_window_ends_the_links_channels() {
+    for unpair in [false, true] {
+        local(async move {
+            let mut rt = Runtime::start_pinned().await;
+            let mut client = rt.client().await;
+            let profile = rt.dir.path().join("profile");
+            let paths = crate::paths::ProfilePaths::in_dir(&profile);
+            let peer = &mut rt.peer;
+            peer.hello().await;
+            challenge_again(&peer.to_atem, ASTATION, "b");
+            peer.wait(is_auth).await;
+            if unpair {
+                // As `atem unpair` removes them (the runtime journal's
+                // mirror of the applied head, kept elsewhere here, first).
+                std::fs::remove_file(rt.dir.path().join("state/journal/membership_applied"))
+                    .unwrap();
+                crate::session_protocol::membership::forget_on_unpair(&paths.pairing).unwrap();
+                crate::pairing::unpair(&crate::profile::Sources::in_dir(&profile)).unwrap();
+            } else {
+                test_r9::pin_list(&paths, ACCOUNT, DEVICE, TRUST_GEN + 1);
+            }
+            let peer = &mut rt.peer;
+            let closed = peer.wait(|v| v["type"] == "channel_closed").await;
+            assert_eq!(closed["reason"], "closed", "unpair {unpair}: {closed}");
+            if unpair {
+                let started = Instant::now();
+                client.send(&ClientMsg::Reload).await.unwrap();
+                until_link_closed(&mut rt.peer).await;
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "dropped by the reload, not at the re-authentication's deadline"
+                );
+            }
+            rt.shutdown().await;
+        });
+    }
+}
+
+/// A `reload` (`atem logout`, say) while Astation authenticates the link
+/// again: the link is still the live one, so it is kept with its channel
+/// (no parallel connect replaces it), and served after Astation answers.
+#[test]
+fn a_reload_in_the_window_keeps_the_link_and_its_channels() {
+    local(async {
+        let mut rt = Runtime::start_pinned().await;
+        let mut client = rt.client().await;
+        let peer = &mut rt.peer;
+        peer.hello().await;
+        challenge_again(&peer.to_atem, ASTATION, "b");
+        peer.wait(is_auth).await;
+        client.send(&ClientMsg::Reload).await.unwrap();
+        expect(&mut client, |m| {
+            matches!(m, RuntimeMsg::Notice { text } if text == "Reloaded").then_some(())
+        })
+        .await;
+        let peer = &mut rt.peer;
+        let id = peer.request("list", json!({}));
+        assert_eq!(peer.reply(&id).await["op"], "sessions");
         peer.to_atem
-            .send(status("authenticated", &[("method", "session_proof")]))
+            .send(link_status("authenticated", &[("method", "session_proof")]))
             .unwrap();
-        let attached = channels
-            .open(&mut link, "mac-2", &log, DEVICE, test_r9::mac_identity())
-            .await
-            .unwrap_or_else(|e| panic!("refused after the re-authentication: {e:?}"));
-        assert_eq!(attached.welcome().principal, "member:dev-mac");
-        // Atem answered the challenge with the saved session's proof.
+        peer.drain(Duration::from_millis(500)).await;
+        let id = peer.request("list", json!({}));
+        assert_eq!(peer.reply(&id).await["op"], "sessions");
+        assert!(channel_closes(peer).is_empty(), "{:#?}", peer.seen);
+        rt.shutdown().await;
+    });
+}
+
+/// §R9.8a during a re-check (session-v1 R9.7a item 6 serves the channels
+/// then): the Mac's kept channel commits `relay_only: true` on a local
+/// link while Astation authenticates it again. No new channel is admitted
+/// on that link (a late `open` is refused `close{closed}`, or finds the
+/// link gone), the result reaches the Mac, and the link is dropped once
+/// its frame was written, never waiting for Astation's answer or its 15 s.
+#[test]
+fn a_relay_only_commit_in_the_window_closes_the_local_link_after_its_result() {
+    local(async {
+        let mut rt = Runtime::start_pinned_tweaked(|app| {
+            app.astation_client
+                .set_via_for_test(crate::websocket_client::LinkVia::Local)
+        })
+        .await;
+        // Relay-only decisions read the profile the session host writes.
+        let _profile = crate::test_profile::use_dir(&rt.dir.path().join("profile"));
+        let peer = &mut rt.peer;
+        peer.hello().await;
+        challenge_again(&peer.to_atem, ASTATION, "b");
+        peer.wait(is_auth).await;
+        let started = Instant::now();
+        let rid = uuid::Uuid::new_v4().to_string();
+        let (_, frame) = peer
+            .chan
+            .as_ref()
+            .unwrap()
+            .attached
+            .borrow_mut()
+            .host_policy_set(true, &rid, test_r9::client_ms())
+            .unwrap();
+        peer.to_atem
+            .send(crate::session_protocol::r9::envelope::frame(
+                "mac-1", &frame,
+            ))
+            .unwrap();
+        let result = peer.wait(|v| v["type"] == "host_policy_result").await;
+        assert_eq!(
+            (result["outcome"].as_str(), result["relay_only"].as_bool()),
+            (Some("committed"), Some(true)),
+            "{result}"
+        );
+        // A late channel: its `open` and `init`.
+        let (_, init) = atem_client::connect::Connector::new(DEVICE)
+            .start(&peer.pinned.as_ref().unwrap().log, test_r9::client_ms())
+            .unwrap();
+        let transport = crate::session_protocol::r9::envelope::Transport::Direct;
+        let _ = peer
+            .to_atem
+            .send(crate::session_protocol::r9::envelope::open(
+                "late", transport,
+            ));
+        let _ = peer
+            .to_atem
+            .send(crate::session_protocol::r9::envelope::frame("late", &init));
+        until_link_closed(peer).await;
         assert!(
-            peer.seen.iter().any(|v| v["type"] == "statusUpdate"
-                && v["data"]["status"] == "auth"
-                && v["data"]["data"]["session_id"] == "session-1"),
-            "{:#?}",
-            peer.seen
+            started.elapsed() < Duration::from_secs(10),
+            "dropped after the result, not at the re-authentication's deadline"
+        );
+        let late: Vec<&Value> = peer
+            .seen
+            .iter()
+            .filter(|v| v["type"] == "channel" && v["channel"] == "late")
+            .collect();
+        assert!(
+            late.iter()
+                .all(|v| v["event"] == "close" && v["reason"] == "closed"),
+            "the late channel was admitted: {late:#?}"
         );
         rt.shutdown().await;
     });
+}
+
+/// A re-authentication that fails ends the link's channels with the link:
+/// Astation's denial, and a challenge from another Astation than the
+/// pinned one (never answered), close the socket (link loss, R9.7a item
+/// 6) for the normal reconnect.
+#[test]
+fn a_failed_re_authentication_ends_the_links_channels_with_the_socket() {
+    for foreign in [false, true] {
+        local(async move {
+            let mut rt = Runtime::start_pinned().await;
+            let peer = &mut rt.peer;
+            peer.hello().await;
+            if foreign {
+                challenge_again(&peer.to_atem, "astation-impostor", "b");
+            } else {
+                challenge_again(&peer.to_atem, ASTATION, "b");
+                peer.wait(is_auth).await;
+                peer.to_atem
+                    .send(link_status(
+                        "auth",
+                        &[("status", "denied"), ("message", "revoked")],
+                    ))
+                    .unwrap();
+            }
+            until_link_closed(peer).await;
+            assert!(
+                !peer.seen.iter().any(is_auth) || !foreign,
+                "answered a foreign Astation: {:#?}",
+                peer.seen
+            );
+            rt.shutdown().await;
+        });
+    }
 }
 
 /// `atem unpair` took effect without telling the runtime (no `reload`

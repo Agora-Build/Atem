@@ -617,11 +617,9 @@ pub struct AstationClient {
     /// The current socket's peer close code (0 until its reader read a
     /// close frame with one).
     peer_close: Option<std::sync::Arc<std::sync::atomic::AtomicU16>>,
-    /// Counts the sockets this client opened (`connect_raw`): a link
-    /// generation's channels live on one socket only (§R9.7a).
-    socket_gen: u64,
     /// The socket this client opened last, named across the process
-    /// ([`NEXT_SOCKET_ID`]; 0: none yet).
+    /// ([`NEXT_SOCKET_ID`]; 0: none yet): a channel generation's channels
+    /// live on one socket only (§R9.7a).
     socket_id: u64,
     connected_astation_id: Option<String>,
     /// The newest challenge answered on this socket, as (astation_id,
@@ -854,7 +852,6 @@ impl AstationClient {
             local_token_path_override: None,
             ws_closed: false,
             peer_close: None,
-            socket_gen: 0,
             socket_id: 0,
             connected_astation_id: None,
             answered_challenge: None,
@@ -1795,7 +1792,6 @@ impl AstationClient {
         self.receiver = Some(rx);
         self.transport_tasks = vec![writer_task, reader_task];
         self.ws_closed = false;
-        self.socket_gen += 1;
         self.socket_id = NEXT_SOCKET_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         Ok(())
@@ -1810,17 +1806,13 @@ impl AstationClient {
             .filter(|&code| code != 0)
     }
 
-    /// The socket the client uses now (a new one after every reconnect).
-    pub fn socket_gen(&self) -> u64 {
-        self.socket_gen
-    }
-
     /// The socket the client uses now, named across the process: no other
     /// socket any client of this process opened has it (0: none opened).
-    /// Unlike [`AstationClient::socket_gen`], which counts one client's
-    /// sockets and starts again in each new client (every reconnect makes
-    /// one), it tells two links' sockets apart (host-work-v1 §11.4: a
-    /// `control_sync` is captured with its socket and answered only there).
+    /// A count of one client's sockets would start again in each new
+    /// client (every reconnect makes one); this tells two links' sockets
+    /// apart (host-work-v1 §11.4: a `control_sync` is captured with its
+    /// socket and answered only there; §R9.7a: a channel generation's
+    /// channels live on one socket).
     pub fn socket_id(&self) -> u64 {
         self.socket_id
     }
@@ -4604,8 +4596,7 @@ mod tests {
     }
 
     /// host-work-v1 §11.4 ("Matching a page to its call"): every socket any
-    /// client of the process opens has its own id, while `socket_gen`
-    /// counts one client's sockets and starts again in each new client (a
+    /// client of the process opens has its own id, also across clients (a
     /// reconnect makes a new client).
     #[tokio::test]
     async fn every_socket_has_its_own_id() {
@@ -4632,7 +4623,6 @@ mod tests {
         a.connect_raw(&url).await.unwrap();
         let mut b = AstationClient::new();
         b.connect_raw(&url).await.unwrap();
-        assert_eq!(a.socket_gen(), b.socket_gen(), "each client counts its own");
         assert_ne!(a.socket_id(), b.socket_id());
         let first = a.socket_id();
         a.connect_raw(&url).await.unwrap();
