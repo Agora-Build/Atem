@@ -404,7 +404,7 @@ impl HostBridge {
             Ok(false) => Ok(()),
             Ok(true) => Err(HostWorkError {
                 code: "busy",
-                detail: Some(details::TOO_MANY_UNRESOLVED_OUTCOMES),
+                detail: Some(details::TOO_MANY_UNRESOLVED_OUTCOMES.into()),
             }),
             Err(_) => Err("busy".into()),
         }

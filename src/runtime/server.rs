@@ -13,6 +13,7 @@ use super::protocol::{
     ClientMsg, DecodeError, MAX_OUTPUT, PROTOCOL, RuntimeMsg, SessionSummary, b64, encode_runtime,
     input_bytes, paste_text,
 };
+use super::workspaces::lifecycle::{self, InFlight, LiveSession};
 use crate::app::App;
 use crate::session::{EXITED_KEEP, Provider, SessionId};
 use futures_util::FutureExt;
@@ -68,6 +69,18 @@ struct LaunchDone {
     request: SpawnRequest,
     /// The worker and the session's creation time.
     result: anyhow::Result<(WorkerHandle, u64)>,
+    /// Its registration in flight with the workspaces' holds (ended when
+    /// dropped: once its session is one of the holds' sessions, or it
+    /// failed).
+    in_flight: Option<InFlight>,
+}
+
+/// A launch's spawn begun (`on`) or returned: while it runs, its entry in
+/// flight outlives a task that panics or is dropped (`InFlight`).
+fn spawning(in_flight: &mut Option<InFlight>, on: bool) {
+    if let Some(in_flight) = in_flight {
+        in_flight.spawning = on;
+    }
 }
 
 /// A line read from a client.
@@ -875,6 +888,12 @@ impl Server {
         let sid = session.id.clone();
         if let Some(bridge) = self.bridge.as_mut() {
             bridge.session_added(&sid);
+            // A removal of its workspace that takes its hold from now sees
+            // it (designs/agent-workspaces.md §3, "Lifecycle").
+            bridge.workspace_holds().add_live(LiveSession {
+                workspace_id: session.workspace_id.clone(),
+                cwd: session.cwd.clone(),
+            });
         }
         if self.sessions.insert(sid.clone(), session).is_none() {
             self.order.push(sid);
@@ -903,7 +922,11 @@ impl Server {
             no_start,
             request,
             result,
+            in_flight,
         } = done;
+        // Out of flight when this ends: its session, if any, is one of the
+        // holds' sessions by then.
+        let _in_flight = in_flight;
         if let Some(id) = &remote
             && let Some(bridge) = self.bridge.as_mut()
         {
@@ -1230,41 +1253,105 @@ impl Server {
                 self.launching += 1;
                 let launcher = self.options.launcher.clone();
                 let (tx, wake) = (self.launches.clone(), self.wake.clone());
+                // In flight from now, on this task: a removal of its
+                // workspace that takes its hold later counts it as a
+                // session there (designs/agent-workspaces.md §3,
+                // "Lifecycle").
+                let mut in_flight = self.bridge.as_ref().map(|bridge| {
+                    InFlight::start(
+                        bridge.workspace_holds(),
+                        LiveSession {
+                            workspace_id: None,
+                            cwd: request.cwd.clone(),
+                        },
+                    )
+                });
+                let holds = in_flight.as_ref().map(|f| f.holds.clone());
+                let unwound = request.clone();
                 // The client's directory, the workspace it is under a root
                 // (designs/agent-workspaces.md §5), if any (only then may a
                 // route reach the session), and, recorded or not, whether
                 // an Atem clone's own agent configuration stays out there.
                 tokio::spawn(async move {
-                    let state = launcher.state().to_path_buf();
-                    let config_dir = state.parent().unwrap_or(&state).to_path_buf();
-                    let cwd = request.cwd.clone();
-                    let local = super::workspace_launch::local_launch_checked(
-                        tokio::task::spawn_blocking(move || {
-                            super::workspace_launch::local_launch(&config_dir, &state, &cwd)
+                    let body = async move {
+                        let state = launcher.state().to_path_buf();
+                        let config_dir = state.parent().unwrap_or(&state).to_path_buf();
+                        let cwd = request.cwd.clone();
+                        let joined = tokio::task::spawn_blocking(move || {
+                            let local =
+                                super::workspace_launch::local_launch(&config_dir, &state, &cwd);
+                            // Into a workspace being removed (one a removal
+                            // held before this launch was in flight): read
+                            // here, off the task (its identity walk reads
+                            // the disk).
+                            let held = holds.as_ref().is_some_and(|holds| {
+                                holds.holding(&LiveSession {
+                                    workspace_id: local.workspace.as_ref().map(|w| w.id.clone()),
+                                    cwd: cwd.clone(),
+                                })
+                            });
+                            (local, held)
                         })
-                        .await,
-                    );
-                    // A check that didn't end (it panicked) starts nothing: a
-                    // clone's own configuration never loads for a check that
-                    // failed.
-                    let result = match local {
-                        Ok(local) => {
-                            request.workspace = local
-                                .workspace
-                                .as_ref()
-                                .map(super::adopt::SpawnWorkspace::of);
-                            request.no_repo_config = local.no_repo_config;
-                            launcher.spawn(request.clone(), env).await
+                        .await;
+                        let held = joined.as_ref().is_ok_and(|(_, held)| *held);
+                        // A check that didn't end (it panicked) starts
+                        // nothing: a clone's own configuration never loads
+                        // for a check that failed.
+                        let local = super::workspace_launch::local_launch_checked(
+                            joined.map(|(local, _)| local),
+                        );
+                        let result = match local {
+                            Ok(_) if held => Err(anyhow::anyhow!("{}", lifecycle::BEING_DELETED)),
+                            // Codex in a clone whose repo's configuration is
+                            // off (owner decision 2026-12-12): refused.
+                            Ok(local)
+                                if super::workspace_launch::codex_refused(
+                                    request.provider.as_str(),
+                                    local.no_repo_config,
+                                ) =>
+                            {
+                                Err(anyhow::anyhow!(
+                                    "{}",
+                                    super::workspace_launch::CODEX_REPO_CONFIG_OFF
+                                ))
+                            }
+                            Ok(local) => {
+                                request.workspace = local
+                                    .workspace
+                                    .as_ref()
+                                    .map(super::adopt::SpawnWorkspace::of);
+                                request.no_repo_config = local.no_repo_config;
+                                spawning(&mut in_flight, true);
+                                let spawned = launcher.spawn(request.clone(), env).await;
+                                spawning(&mut in_flight, false);
+                                spawned
+                            }
+                            Err(error) => Err(error),
+                        };
+                        LaunchDone {
+                            client: id,
+                            remote: None,
+                            no_start: false,
+                            request,
+                            result,
+                            in_flight,
                         }
-                        Err(error) => Err(error),
                     };
-                    let _ = tx.send(LaunchDone {
-                        client: id,
-                        remote: None,
-                        no_start: false,
-                        request,
-                        result,
-                    });
+                    // A task that panicked is still told (the launch
+                    // failed; the counter of launches moves back), its
+                    // entry in flight kept if its spawn had begun.
+                    let done = std::panic::AssertUnwindSafe(body)
+                        .catch_unwind()
+                        .await
+                        .unwrap_or_else(|_| LaunchDone {
+                            client: id,
+                            remote: None,
+                            no_start: false,
+                            request: unwound,
+                            result: Err(anyhow::anyhow!("the launch failed unexpectedly")),
+                            in_flight: None,
+                        });
+                    let _ = tx.send(done);
                     wake.notify_one();
                 });
             }
@@ -1743,6 +1830,7 @@ impl Server {
             clock: self.bridge.as_ref().and_then(HostBridge::clock_status),
             feeds: self.bridge.as_ref().and_then(HostBridge::feeds_status),
             delegated: self.bridge.as_ref().and_then(HostBridge::delegated_status),
+            workspaces: self.bridge.as_ref().and_then(HostBridge::workspaces_status),
             host_senders: self
                 .bridge
                 .as_ref()
@@ -1754,13 +1842,26 @@ impl Server {
     /// `restart`: the runtime exits after this pass so the client can start
     /// its own build (the workers keep running; the next runtime adopts
     /// them). Never while an Astation operation runs (its link would go) or
-    /// a session is starting (its launch would be cut off). The other
-    /// frontends get `restarting` too: they reattach to the next runtime.
+    /// a session is starting (its launch would be cut off; a workspace a
+    /// launch creates included, whose Git would outlive the runtime). The
+    /// other frontends get `restarting` too: they reattach to the next
+    /// runtime.
     fn restart_for(&mut self, id: u64) {
         let busy = if self.op.is_some() || self.op_waiting.is_some() {
             Some("an Astation operation is running")
-        } else if self.launching > 0 {
+        } else if self.launching > 0
+            || self
+                .bridge
+                .as_ref()
+                .is_some_and(HostBridge::creating_workspaces)
+        {
             Some("a session is starting")
+        } else if self
+            .bridge
+            .as_ref()
+            .is_some_and(HostBridge::removing_workspaces)
+        {
+            Some("a workspace is being deleted")
         } else {
             None
         };
@@ -2097,44 +2198,84 @@ impl Server {
             self.launching += 1;
             let launcher = self.options.launcher.clone();
             let (tx, wake) = (self.launches.clone(), self.wake.clone());
+            // In flight from now, on this task, as a local launch is.
+            let launching = LiveSession {
+                workspace_id: Some(launch.workspace.id.clone()),
+                cwd: launch.workspace.dir.clone(),
+            };
+            let mut in_flight = self
+                .bridge
+                .as_ref()
+                .map(|bridge| InFlight::start(bridge.workspace_holds(), launching.clone()));
+            let held_check = in_flight.as_ref().map(|f| (f.holds.clone(), launching));
+            let (unwound, request_id) = (request.clone(), launch.request_id.clone());
             tokio::spawn(async move {
-                let (result, no_start) = match tokio::task::spawn_blocking(move || {
-                    // Its directory gone or replaced meanwhile: nothing
-                    // starts, the launch fails.
-                    launch
-                        .workspace
-                        .present()
-                        .and_then(|()| {
-                            launch.profile.launch_in(
-                                &launch.workspace.dir,
-                                launch.session_id,
-                                launch.process_gen,
-                                launch.workspace.no_repo_config,
-                            )
-                        })
-                        .map(|(mut checked, env)| {
-                            checked.workspace = Some(workspace);
-                            (checked, env)
-                        })
-                })
-                .await
-                {
-                    Ok(Ok((checked, env))) => (
-                        launcher
-                            .spawn_guarded(checked, env, launch.guard, launch.check)
-                            .await,
-                        false,
-                    ),
-                    Ok(Err(error)) => (Err(error), true),
-                    Err(_) => (Err(anyhow::anyhow!("profile preparation failed")), true),
+                let body = async move {
+                    let (result, no_start) = match tokio::task::spawn_blocking(move || {
+                        // Its workspace being removed: nothing starts, the
+                        // launch fails with why.
+                        if let Some((holds, launching)) = &held_check
+                            && holds.holding(launching)
+                        {
+                            return Err(anyhow::Error::new(super::adopt::NotSpawned::Fail(
+                                lifecycle::BEING_DELETED,
+                            )));
+                        }
+                        // Its directory gone or replaced meanwhile: nothing
+                        // starts, the launch fails.
+                        launch
+                            .workspace
+                            .present()
+                            .and_then(|()| {
+                                launch.profile.launch_in(
+                                    &launch.workspace.dir,
+                                    launch.session_id,
+                                    launch.process_gen,
+                                    launch.workspace.no_repo_config,
+                                )
+                            })
+                            .map(|(mut checked, env)| {
+                                checked.workspace = Some(workspace);
+                                (checked, env)
+                            })
+                    })
+                    .await
+                    {
+                        Ok(Ok((checked, env))) => {
+                            spawning(&mut in_flight, true);
+                            let spawned = launcher
+                                .spawn_guarded(checked, env, launch.guard, launch.check)
+                                .await;
+                            spawning(&mut in_flight, false);
+                            (spawned, false)
+                        }
+                        Ok(Err(error)) => (Err(error), true),
+                        Err(_) => (Err(anyhow::anyhow!("profile preparation failed")), true),
+                    };
+                    LaunchDone {
+                        client: 0,
+                        remote: Some(launch.request_id),
+                        no_start,
+                        request,
+                        result,
+                        in_flight,
+                    }
                 };
-                let _ = tx.send(LaunchDone {
-                    client: 0,
-                    remote: Some(launch.request_id),
-                    no_start,
-                    request,
-                    result,
-                });
+                // A task that panicked is still told (its outcome unknown;
+                // the counter of launches moves back), its entry in flight
+                // kept if its spawn had begun.
+                let done = std::panic::AssertUnwindSafe(body)
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| LaunchDone {
+                        client: 0,
+                        remote: Some(request_id),
+                        no_start: false,
+                        request: unwound,
+                        result: Err(anyhow::anyhow!("the launch failed unexpectedly")),
+                        in_flight: None,
+                    });
+                let _ = tx.send(done);
                 wake.notify_one();
             });
         }

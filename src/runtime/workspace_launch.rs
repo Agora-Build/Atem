@@ -20,10 +20,10 @@
 //! Which of these a request or a send names, and what it may do, is the
 //! bridge's (`workspace_bridge.rs`).
 use super::host_work::Config;
-use super::workspaces::git::Slots;
+use super::workspaces::git::{Groups, Slots};
 use super::workspaces::{
-    DirId, KeyRead, PROJECT_KEY_TIMEOUT, Resolved, Roots, created_clones_on, git_on_the_way,
-    project_key, project_key_in, repo_slug,
+    DirId, KeyRead, PROJECT_KEY_TIMEOUT, Resolved, Roots, bare_name, created_clones_on,
+    git_on_the_way, project_key, project_key_in,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -33,9 +33,9 @@ use std::time::{Duration, Instant};
 /// What a directory's content says, read off the async pass
 /// ([`DirFacts::read`]): its project key (none when it couldn't be read,
 /// ruling R10: never guessed), and each of Atem's clones from `/` down to
-/// it (the bare clone's `<slug>.git`; none for a `.git` file another user
-/// owns, whose repo can't be told). A list reads its workspaces' Git work
-/// on its own ([`GitWork`], `workspace_requests.rs`).
+/// it (the bare clone's `<slug>-<8 hex>.git`; none for a `.git` file
+/// another user owns, whose repo can't be told). A list reads its
+/// workspaces' Git work on its own ([`GitWork`], `workspace_requests.rs`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirFacts {
     pub project: Option<String>,
@@ -105,14 +105,90 @@ impl GitWork {
     /// whatever Git can't tell (a failure, a timeout, the deadline, no
     /// slot: a worktree whose gitdir is gone, a repository another user
     /// owns or a damaged one) is [`GitWork::UNKNOWN`], never clean; a
-    /// repository with no commit has none unpushed. Blocking.
+    /// repository with no commit has none unpushed. With `start`, a created
+    /// workspace made from a tag ([`TagStart`]), what the commit it started
+    /// from reaches counts as pushed too, while that tag (as the repository
+    /// has it now: a removal fetches it first) still names that commit (a
+    /// checkout at a tag on no branch, never moved, holds nothing unpushed);
+    /// a tag moved or gone leaves the rule without it. One made from a
+    /// branch has none: `--remotes` alone. Blocking.
     pub fn read(
         at: &Resolved,
         per_call: Duration,
         deadline: Instant,
         slots: Option<&Slots>,
+        start: Option<TagStart<'_>>,
     ) -> GitWork {
-        use super::workspaces::git::{GitError, run};
+        Self::read_into(at, per_call, deadline, slots, start, None)
+    }
+
+    /// [`GitWork::read`], with what the work is listed (a created
+    /// workspace's removal: what it would lose, `lifecycle.rs`): its
+    /// uncommitted entries and its unpushed commits, the first
+    /// [`MAX_LISTED`] of each, and how many there are. Nothing is listed
+    /// when Git couldn't tell. `start` as [`GitWork::read`] takes it. Its
+    /// Git calls counted in `groups` (killed with them at an orderly stop).
+    /// Blocking.
+    pub fn listed(
+        at: &Resolved,
+        per_call: Duration,
+        deadline: Instant,
+        groups: Option<&Groups>,
+        start: Option<TagStart<'_>>,
+    ) -> (GitWork, WorkList) {
+        let mut list = WorkList::default();
+        let work = Self::read_into(
+            at,
+            per_call,
+            deadline,
+            None,
+            start,
+            Some((&mut list, groups)),
+        );
+        if work.unknown {
+            list = WorkList::default();
+        }
+        (work, list)
+    }
+
+    /// Whether `at`'s work is still what `list` read (a removal checks just
+    /// before): the same `git status` and the same `HEAD`; never when the
+    /// listing was cut (its status beyond Git's output bound can't be
+    /// compared). Blocking.
+    pub fn still(
+        at: &Resolved,
+        list: &WorkList,
+        per_call: Duration,
+        groups: Option<&Groups>,
+    ) -> bool {
+        use super::workspaces::git::run_in;
+        if list.files_cut {
+            return false;
+        }
+        let head = ["rev-parse", "--verify", "--quiet", "HEAD"];
+        run_in(at.dir(), &STATUS, per_call, groups).is_ok_and(|status| status == list.status)
+            && run_in(at.dir(), &head, per_call, groups)
+                .ok()
+                .map(|h| h.trim().to_string())
+                == list.head
+    }
+
+    fn read_into(
+        at: &Resolved,
+        per_call: Duration,
+        deadline: Instant,
+        slots: Option<&Slots>,
+        start: Option<TagStart<'_>>,
+        listing: Option<(&mut WorkList, Option<&Groups>)>,
+    ) -> GitWork {
+        use super::workspaces::git::{GitError, MAX_OUTPUT};
+        let (mut list, groups) = match listing {
+            Some((list, groups)) => (Some(list), groups),
+            None => (None, None),
+        };
+        let run = |dir: &Path, args: &[&str], timeout: Duration| {
+            super::workspaces::git::run_in(dir, args, timeout, groups)
+        };
         if !git_on_the_way(at) {
             return GitWork::default();
         }
@@ -132,16 +208,22 @@ impl GitWork {
             // A `.git` on the way that isn't a work tree's.
             _ => return GitWork::UNKNOWN,
         }
-        let status = [
-            "-c",
-            "core.fsmonitor=false",
-            "status",
-            "--porcelain",
-            "--untracked-files=normal",
-            "--ignore-submodules=none",
-        ];
-        let dirty = match run(at.dir(), &status, left()) {
-            Ok(changes) => !changes.trim().is_empty(),
+        let dirty = match run(at.dir(), &STATUS, left()) {
+            Ok(changes) => {
+                if let Some(list) = list.as_deref_mut() {
+                    list.status = changes.clone();
+                    let entries: Vec<&str> = changes.lines().filter(|l| !l.is_empty()).collect();
+                    list.file_count = entries.len();
+                    // Cut at the output's bound: a lower bound.
+                    list.files_cut = changes.len() >= MAX_OUTPUT;
+                    list.files = entries
+                        .iter()
+                        .take(MAX_LISTED)
+                        .map(|e| e.to_string())
+                        .collect();
+                }
+                !changes.trim().is_empty()
+            }
             Err(_) => return GitWork::UNKNOWN,
         };
         let head = ["rev-parse", "--verify", "--quiet", "HEAD"];
@@ -149,11 +231,74 @@ impl GitWork {
             // No commit yet.
             Err(GitError::Failed { .. }) => false,
             Err(_) => return GitWork::UNKNOWN,
-            Ok(_) => {
-                let commits = ["rev-list", "-n", "1", "HEAD", "--not", "--remotes"];
-                match run(at.dir(), &commits, left()) {
-                    Ok(commits) => !commits.trim().is_empty(),
-                    Err(_) => return GitWork::UNKNOWN,
+            Ok(head) => {
+                // What HEAD reaches that no remote branch does, nor the
+                // commit a tag it started from still names.
+                let start = match start.filter(TagStart::well_formed) {
+                    None => None,
+                    Some(start) => {
+                        let rev = format!("refs/tags/{}^{{commit}}", start.tag);
+                        match run(
+                            at.dir(),
+                            &["rev-parse", "--verify", "--quiet", &rev],
+                            left(),
+                        ) {
+                            Ok(named) if named.trim() == start.commit => Some(start.commit),
+                            Ok(_) | Err(GitError::Failed { .. }) => None,
+                            Err(_) => return GitWork::UNKNOWN,
+                        }
+                    }
+                };
+                let not: Vec<&str> = ["HEAD", "--not", "--remotes"]
+                    .into_iter()
+                    .chain(start)
+                    .collect();
+                match list {
+                    None => {
+                        let commits: Vec<&str> = ["rev-list", "-n", "1"]
+                            .into_iter()
+                            .chain(not.iter().copied())
+                            .collect();
+                        match run(at.dir(), &commits, left()) {
+                            Ok(commits) => !commits.trim().is_empty(),
+                            Err(_) => return GitWork::UNKNOWN,
+                        }
+                    }
+                    Some(list) => {
+                        list.head = Some(head.trim().to_string());
+                        let count: Vec<&str> = ["rev-list", "--count"]
+                            .into_iter()
+                            .chain(not.iter().copied())
+                            .collect();
+                        let Some(n) = run(at.dir(), &count, left())
+                            .ok()
+                            .and_then(|n| n.trim().parse::<usize>().ok())
+                        else {
+                            return GitWork::UNKNOWN;
+                        };
+                        if n > 0 {
+                            let max = MAX_LISTED.to_string();
+                            let commits: Vec<&str> = [
+                                "-c",
+                                "log.showSignature=false",
+                                "log",
+                                "--no-color",
+                                "--no-decorate",
+                                "--format=%h %s",
+                                "-n",
+                                &max,
+                            ]
+                            .into_iter()
+                            .chain(not.iter().copied())
+                            .collect();
+                            match run(at.dir(), &commits, left()) {
+                                Ok(out) => list.commits = out.lines().map(str::to_string).collect(),
+                                Err(_) => return GitWork::UNKNOWN,
+                            }
+                        }
+                        list.commit_count = n;
+                        n > 0
+                    }
                 }
             }
         };
@@ -162,6 +307,93 @@ impl GitWork {
             unpushed,
             unknown: false,
         }
+    }
+}
+
+/// A created Git workspace made from a tag: the tag's name and the commit
+/// it named when the workspace was made (`WorkspaceRow::start`). While the
+/// tag still names that commit, what it reaches counts as pushed
+/// ([`GitWork::read`]): it came from the remote, and a tag on no branch is
+/// on no remote branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TagStart<'a> {
+    pub tag: &'a str,
+    pub commit: &'a str,
+}
+
+impl<'a> TagStart<'a> {
+    /// `row`'s: one created from a tag whose record keeps the commit it
+    /// started from (none for a branch's, or a record from before it was
+    /// kept).
+    pub fn of(row: &'a super::workspaces::WorkspaceRow) -> Option<Self> {
+        match (&row.git_ref, &row.start) {
+            (Some(atem_client::session::workspace::RefName::Tag(tag)), Some(commit)) => {
+                Some(Self { tag, commit })
+            }
+            _ => None,
+        }
+    }
+
+    /// A tag name Git may see and a full commit id.
+    fn well_formed(&self) -> bool {
+        super::workspaces::git::checked_ref(self.tag).is_ok()
+            && super::workspaces::git::is_commit_id(self.commit)
+    }
+}
+
+/// The most of a checkout's uncommitted entries, and of its unpushed
+/// commits, a [`WorkList`] names (`runtime.log` lists them so when they're
+/// discarded).
+pub const MAX_LISTED: usize = 32;
+
+/// `git status` as [`GitWork`] reads a checkout's uncommitted work.
+const STATUS: [&str; 6] = [
+    "-c",
+    "core.fsmonitor=false",
+    "status",
+    "--porcelain",
+    "--untracked-files=normal",
+    "--ignore-submodules=none",
+];
+
+/// A checkout's work, listed ([`GitWork::listed`]): its uncommitted entries
+/// (`git status --porcelain`'s lines: tracked changes and untracked files
+/// Git doesn't ignore, an untracked directory as one) and its unpushed
+/// commits (`<abbreviated id> <subject>`), the first [`MAX_LISTED`] of each,
+/// and how many there are (`files_cut`: the entries were more than Git's
+/// output bound holds, so their count is a lower bound).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkList {
+    pub files: Vec<String>,
+    pub file_count: usize,
+    pub files_cut: bool,
+    pub commits: Vec<String>,
+    pub commit_count: usize,
+    /// `git status`'s whole output and the `HEAD` commit as read
+    /// ([`GitWork::still`] compares them).
+    pub status: String,
+    pub head: Option<String>,
+}
+
+impl WorkList {
+    /// What a removal would lose, counted for people ("3 uncommitted files,
+    /// 2 unpushed commits"); none when nothing.
+    pub fn reason(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.file_count > 0 {
+            let more = if self.files_cut { "+" } else { "" };
+            parts.push(match self.file_count {
+                1 if !self.files_cut => "1 uncommitted file".to_string(),
+                n => format!("{n}{more} uncommitted files"),
+            });
+        }
+        if self.commit_count > 0 {
+            parts.push(match self.commit_count {
+                1 => "1 unpushed commit".to_string(),
+                n => format!("{n} unpushed commits"),
+            });
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
     }
 }
 
@@ -207,20 +439,18 @@ fn clones_of(at: &Resolved, repos_dir: &Path) -> Vec<Option<String>> {
 
 /// The repo's own agent configuration stays out under `config` unless
 /// every clone in `clones` is of a repo `config` lists with `agent_config =
-/// true`: off for another user's `.git` (none), a clone of no listed repo,
-/// or one whose `<slug>.git` several listed repos share with at least one
-/// of them without it.
+/// true`, each told by its bare clone's name ([`bare_name`], the one
+/// definition its clone was made under): off for another user's `.git`
+/// (none), or a clone of no listed repo.
 fn clones_off(config: &Config, clones: &[Option<String>]) -> bool {
     clones.iter().any(|clone| {
         let Some(bare) = clone else {
             return true;
         };
-        let mut repos = config
+        !config
             .repos
             .iter()
-            .filter(|r| format!("{}.git", repo_slug(&r.repo)) == *bare)
-            .peekable();
-        repos.peek().is_none() || repos.any(|r| !r.agent_config)
+            .any(|r| bare_name(&r.repo) == *bare && r.agent_config)
     })
 }
 
@@ -229,13 +459,26 @@ fn clones_off(config: &Config, clones: &[Option<String>]) -> bool {
 /// a record. Every directory from `/` down to `at` is looked at
 /// ([`created_clones_on`](super::workspaces::created_clones_on)): the
 /// configuration loads only if each of Atem's clones found there is of a
-/// repo `config` lists with `agent_config = true`. Off for a clone of no
-/// listed repo, one whose `<slug>.git` several repos share with at least
-/// one of them without it, and a `.git` file another user owns (its repo
-/// can't be told). Blocking (the disk): at the spawn boundary, and off the
-/// pass ([`DirFacts`]).
+/// repo `config` lists with `agent_config = true` (told by its bare
+/// clone's name, [`bare_name`]). Off for a clone of no listed repo and a
+/// `.git` file another user owns (its repo can't be told). Blocking (the
+/// disk): at the spawn boundary, and off the pass ([`DirFacts`]).
 pub fn repo_config_off(config: &Config, at: &Resolved, repos_dir: &Path) -> bool {
     clones_off(config, &clones_of(at, repos_dir))
+}
+
+/// The refusal of a Codex launch into a clone whose repo's own agent
+/// configuration stays out (owner decision 2026-12-12, review I1): Codex
+/// has no flag that keeps a project's configuration out, so it isn't run
+/// there until the owner opts the repo in.
+pub const CODEX_REPO_CONFIG_OFF: &str = "this repository's agent configuration is off; set agent_config = true for it in runtime.toml to run Codex there";
+
+/// Whether a launch of `provider` (a profile's) into a workspace whose
+/// `no_repo_config` is as given is refused ([`CODEX_REPO_CONFIG_OFF`]):
+/// Codex's, with the repo's configuration off.
+pub fn codex_refused(provider: &str, no_repo_config: bool) -> bool {
+    no_repo_config
+        && crate::session::Provider::from_alias(provider) == Some(crate::session::Provider::Codex)
 }
 
 /// How long a directory's facts are taken as read (ruling R7).
@@ -337,6 +580,17 @@ impl JobBudget {
             state,
             budget: self.clone(),
         })
+    }
+
+    /// A budget of its own whose jobs are given up only after `deadline`
+    /// (a workspace's preparation, which clones), at most
+    /// [`MAX_ABANDONED`] of them given up while their threads still run.
+    pub fn lasting(deadline: Duration) -> Self {
+        Self {
+            abandoned: Default::default(),
+            deadline,
+            max: MAX_ABANDONED,
+        }
     }
 
     /// A budget whose reads are given up after `deadline`, at most `max`
@@ -667,43 +921,56 @@ impl ResolvedWorkspace {
         Ok(())
     }
 
-    /// What a launch record keeps of it.
+    /// What a launch record keeps of it (one that existed: `created`
+    /// false).
     pub fn launched(&self) -> LaunchedWorkspace {
         LaunchedWorkspace {
             id: self.id.clone(),
             project: self.project.clone(),
+            created: false,
+            handed: false,
         }
     }
 }
 
 /// A launch's approval at the spawn boundary (its guard): `runtime.toml` in
 /// `config_dir` as re-read now loads with hosting on, still approves
-/// `profile` (and `route`, a launch on message's) as they were, and its
-/// `workspace` still resolves as it did ([`ResolvedWorkspace::still`]).
-/// Blocking (the disk and Git).
+/// `profile` (and `route`, a launch on message's) as they were, its
+/// `workspace` still resolves as it did ([`ResolvedWorkspace::still`]), and
+/// the profile isn't Codex's in a clone whose repo's configuration is off
+/// ([`codex_refused`]). Blocking (the disk and Git).
 pub fn still_approved(
     config_dir: &Path,
     profile: &super::host_work::Profile,
     route: Option<&super::host_work::Route>,
     workspace: &ResolvedWorkspace,
 ) -> bool {
-    Config::load(config_dir).is_ok_and(|c| {
-        c.enabled
-            && c.profile(&profile.id) == Some(profile)
-            && route.is_none_or(|route| c.route(&route.id) == Some(route))
-            && workspace.still(&c)
-    })
+    !codex_refused(&profile.provider, workspace.no_repo_config)
+        && Config::load(config_dir).is_ok_and(|c| {
+            c.enabled
+                && c.profile(&profile.id) == Some(profile)
+                && route.is_none_or(|route| c.route(&route.id) == Some(route))
+                && workspace.still(&c)
+        })
 }
 
 /// The workspace a launch runs in, as its record keeps it: the workspace's
 /// id and project key, as resolved when the launch was reserved (the
 /// project of the tasks waiting for its session; none when it couldn't be
-/// read, ruling R10).
+/// read, ruling R10), whether the launch created it (`{create}`: only such
+/// a launch's workspace can prove, at a start, that it never got ready and
+/// so that the launch never spawned), and whether such a launch was handed
+/// to the launcher (written before it is: one not handed never spawned,
+/// whatever its workspace became).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchedWorkspace {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handed: bool,
 }
 
 /// What a local launch in `cwd` (`atem agent launch`, absolute) runs with
@@ -861,42 +1128,44 @@ mod tests {
 
     /// Ruling R6 on a directory's facts: the repo's configuration loads
     /// only when every clone on the way down is of a listed repo that
-    /// allows it; a clone of no listed repo, another user's `.git`, and a
-    /// `<slug>.git` two listed repos share with one of them not allowing it
-    /// keep it out. A directory with no clone loads its own, as the owner's
-    /// own directories do.
+    /// allows it, each told by its bare clone's name (`bare_name`: two
+    /// repos sharing a last segment have clones of their own); a clone of
+    /// no listed repo, one named by the slug alone (an earlier build's) and
+    /// another user's `.git` keep it out. A directory with no clone loads
+    /// its own, as the owner's own directories do.
     #[test]
     fn the_repo_configuration_loads_only_where_every_clone_allows_it() {
+        use crate::runtime::workspaces::bare_name;
         let config = Config {
             repos: vec![
                 repo("example.com/a/allowed", true),
                 repo("example.com/a/denied", false),
                 repo("example.com/x/shared", true),
                 repo("example.com/y/shared", false),
-                repo("example.com/z/both", true),
-                repo("example.org/z/both", true),
             ],
             ..Default::default()
         };
+        let name = |key: &str| bare_name(key);
+        let (allowed, denied) = (name("example.com/a/allowed"), name("example.com/a/denied"));
+        let (x, y) = (name("example.com/x/shared"), name("example.com/y/shared"));
+        assert_ne!(x, y, "a clone per repo");
         let off = |clones: &[Option<&str>]| DirFacts::of("p", clones).repo_config_off(&config);
         assert!(!off(&[]), "no clone: the owner's own directory");
-        assert!(!off(&[Some("allowed.git")]));
+        assert!(!off(&[Some(&allowed)]));
+        assert!(off(&[Some(&denied)]));
+        assert!(!off(&[Some(&x)]), "its own repo allows it");
+        assert!(off(&[Some(&y)]), "its own repo doesn't");
         assert!(
-            !off(&[Some("both.git")]),
-            "every repo of the slug allows it"
+            off(&[Some(&name("example.com/a/unlisted"))]),
+            "a clone of no listed repo"
         );
-        assert!(off(&[Some("denied.git")]));
-        assert!(off(&[Some("unlisted.git")]), "a clone of no listed repo");
+        assert!(off(&[Some("allowed.git")]), "the slug alone names no repo");
         assert!(off(&[None]), "another user's .git");
         assert!(
-            off(&[Some("shared.git")]),
-            "one repo of the slug doesn't allow it"
-        );
-        assert!(
-            off(&[Some("allowed.git"), Some("denied.git")]),
+            off(&[Some(&allowed), Some(&denied)]),
             "a denied clone inside an allowed one"
         );
-        assert!(off(&[Some("denied.git"), Some("allowed.git")]));
+        assert!(off(&[Some(&denied), Some(&allowed)]));
     }
 
     /// A `.git` file another user owns reads as a clone no one can name
@@ -910,11 +1179,12 @@ mod tests {
         let ws = tmp.path().join("ws");
         std::fs::create_dir(&ws).unwrap();
         let repos = tmp.path().join("state/repos");
+        let bare = crate::runtime::workspaces::bare_name("example.com/a/allowed");
         std::fs::write(
             ws.join(".git"),
             format!(
                 "gitdir: {}\n",
-                repos.join("allowed.git/worktrees/ws").display()
+                repos.join(&bare).join("worktrees/ws").display()
             ),
         )
         .unwrap();
@@ -942,7 +1212,7 @@ mod tests {
         };
         // This user's: a clone of a repo that allows it.
         let own = names(&|meta: &std::fs::Metadata| meta.uid());
-        assert_eq!(own, vec![Some("allowed.git".to_string())]);
+        assert_eq!(own, vec![Some(bare.clone())]);
         assert!(!off(&own));
         // Another user's: unknown, out.
         let theirs = names(&owner);
@@ -1044,6 +1314,7 @@ mod tests {
                 Duration::from_secs(10),
                 Instant::now() + Duration::from_secs(30),
                 None,
+                None,
             )
         };
         let gone = at("gone");
@@ -1071,7 +1342,7 @@ mod tests {
         assert_eq!(read(&fresh), GitWork::default());
         // Past its deadline, inside Git: unknown.
         assert_eq!(
-            GitWork::read(&fresh, Duration::from_secs(10), Instant::now(), None),
+            GitWork::read(&fresh, Duration::from_secs(10), Instant::now(), None, None),
             GitWork::UNKNOWN
         );
     }

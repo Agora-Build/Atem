@@ -69,7 +69,7 @@ fn page_for(
 fn unknown_alert() -> Result<ResultBody, HostWorkError> {
     Err(HostWorkError {
         code: "stale_target",
-        detail: Some(crate::runtime::delegated::alerts::UNKNOWN_ALERT),
+        detail: Some(crate::runtime::delegated::alerts::UNKNOWN_ALERT.into()),
     })
 }
 
@@ -77,7 +77,7 @@ fn unknown_alert() -> Result<ResultBody, HostWorkError> {
 fn too_many() -> Result<ResultBody, HostWorkError> {
     Err(HostWorkError {
         code: "busy",
-        detail: Some(details::TOO_MANY_UNRESOLVED_OUTCOMES),
+        detail: Some(details::TOO_MANY_UNRESOLVED_OUTCOMES.into()),
     })
 }
 

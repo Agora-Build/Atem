@@ -636,7 +636,9 @@ impl HostBridge {
         // store's write lock (review M6): the workspaces its launches on
         // message may need.
         let workspaces = match &row.plain {
-            Some(EnvelopePlain::Request { message }) => self.launch_workspaces(message, sessions),
+            Some(EnvelopePlain::Request { message }) => {
+                self.launch_workspaces(&signing.list, &row.sender_host, message, sessions)
+            }
             _ => HashMap::new(),
         };
         let tx = store.immediate()?;
@@ -1407,6 +1409,7 @@ impl HostBridge {
                     session_id: SessionId::new().to_string(),
                     process_gen: uuid::Uuid::new_v4().to_string(),
                     state: LaunchState::Starting,
+                    detail: None,
                 },
                 workspace: Some(workspace.launched()),
             };
@@ -1440,15 +1443,24 @@ impl HostBridge {
     /// (`atem:<this host>/<route_id>`), that launches on message and has no
     /// agent now (`host_launches` launches on no other). Stale by the time
     /// the launch spawns, if at all: its spawn boundary checks the
-    /// workspace again ([`ResolvedWorkspace::still`]).
+    /// workspace again ([`ResolvedWorkspace::still`]). Only a route host
+    /// sender `sender` may launch on ([`host_sender_permits`] over the
+    /// committed device list `list`, as `host_launches` asks it): no
+    /// workspace is recorded for a route it can't launch on (review m3).
     ///
     /// [`ResolvedWorkspace::still`]: crate::runtime::workspace_launch::ResolvedWorkspace::still
     fn launch_workspaces(
         &self,
+        list: &Membership,
+        sender: &str,
         message: &Message,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> HashMap<String, HostLaunchWorkspace> {
         let host = self.work_host();
+        let host_sender = HostSender {
+            host_id: sender,
+            admitted: None,
+        };
         let named: HashSet<String> = message
             .recipients
             .iter()
@@ -1475,6 +1487,16 @@ impl HostBridge {
             .routes
             .iter()
             .filter(|route| named.contains(&route.id) && route.launch == RouteLaunch::OnMessage)
+            .filter(|route| {
+                host_sender_permits(
+                    list,
+                    &host.atem_device_id,
+                    &host_sender,
+                    route,
+                    HostOp::LaunchOnMessage,
+                )
+                .is_ok()
+            })
             .filter(|route| {
                 self.work
                     .config

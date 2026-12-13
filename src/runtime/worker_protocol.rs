@@ -79,10 +79,9 @@ pub struct WorkerSpec {
     pub dir_id: Option<super::workspaces::DirId>,
     /// The repo's own agent configuration stays out (§5): decided at the
     /// launch and checked again at its spawn boundary
-    /// (`ResolvedWorkspace::still`), but not applied to the agent yet: no
-    /// Claude Code or Codex flag follows from it (`agent_command`). The
-    /// flags come with created workspaces (Stage 2,
-    /// designs/agent-workspaces.md §8): Stage 1 clones nothing.
+    /// (`ResolvedWorkspace::still`), applied as the agent's flags
+    /// (`agent_command`: Claude Code's `--setting-sources user
+    /// --strict-mcp-config`; Codex has none).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_repo_config: bool,
 }

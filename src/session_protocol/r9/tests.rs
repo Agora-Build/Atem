@@ -3646,7 +3646,7 @@ mod control_records {
             &id,
             Err(HostWorkError {
                 code: code::BUSY,
-                detail: Some("device list not serving"),
+                detail: Some("device list not serving".into()),
             }),
             mono,
         );

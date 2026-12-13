@@ -242,6 +242,18 @@ service installation and boot startup. See
 [agent hosting](designs/agent-hosting.md) for the design and the
 [host-work contract](designs/protocol/atem-host-work-v1.md) for the wire.
 
+A remote launch can also create its workspace: an empty directory, or a
+fresh worktree of a repo you list under `[[repos]]` (its `repo` key, the
+`url` to clone with your own Git credentials, and the `refs` patterns it may
+start from) at an allowed ref, made under a root while the launch waits.
+A cloned repo's own agent configuration stays out unless its entry says
+`agent_config = true`: Claude Code starts with only your own settings, and
+Codex is refused there. A created workspace stays after its agent exits;
+Astation deletes it (unsaved work only when you confirm), and an idle Git
+one with nothing to save expires after `idle_days` (see
+[agent workspaces](designs/agent-workspaces.md) §3). `atem status` counts
+them on its `Workspaces:` line.
+
 Messages carry ordinary text, versioned memory/vault context, or both, to one or
 many explicit recipients. Receiving a notice does not grant agent control.
 Agent recipients still use approved routes and normal prompt receipts, and

@@ -109,7 +109,7 @@ fn ws_at(root: &Path, path: &str) -> WorkspaceSpec {
 fn ws_refused(code: &'static str, detail: &'static str) -> HostWorkError {
     HostWorkError {
         code,
-        detail: Some(detail),
+        detail: Some(detail.into()),
     }
 }
 
@@ -201,9 +201,8 @@ async fn ws_session(rig: &mut LocalRig, cwd: &Path) -> SessionId {
 /// Spec §4, §5: a `host_launch` with `{root, path}` runs in that directory
 /// (recorded as a workspace the first time), its session's project read
 /// from it; `{id}` of that record launches there again. An unknown id, a
-/// root that isn't configured, a symlinked or missing path and `{create}`
-/// (not built yet) are refused, each with its own fixed detail, nothing
-/// reserved.
+/// root that isn't configured and a symlinked or missing path are refused,
+/// each with its own fixed detail, nothing reserved.
 #[test]
 fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
     local_test(async |root| {
@@ -232,6 +231,8 @@ fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
             Some(crate::runtime::workspace_launch::LaunchedWorkspace {
                 id: ws.id.clone(),
                 project: Some("local:proj-a".into()),
+                created: false,
+                handed: false,
             })
         );
 
@@ -289,12 +290,6 @@ fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
             (
                 ws_at(root, "missing"),
                 ws_refused("forbidden", "no such directory"),
-            ),
-            (
-                WorkspaceSpec::Create {
-                    create: CreateSpec::default(),
-                },
-                ws_refused("busy", "creating workspaces isn't available yet"),
             ),
         ] {
             let (id, answer) = ws_launch(&mut rig, &phone, workspace.clone());
@@ -759,7 +754,10 @@ fn ws_a_launch_on_message_needs_a_workspace() {
             }),
         )
         .unwrap_err();
-        assert_eq!(error.to_string(), "creating workspaces isn't available yet");
+        assert_eq!(
+            error.to_string(),
+            "--create isn't available for a launch on message yet"
+        );
         refused(&error);
         // One `paths` entry that is no directory: refused, naming it.
         let config = std::fs::read_to_string(root.join("runtime.toml")).unwrap();
@@ -818,7 +816,7 @@ fn ws_a_send_checks_its_workspace_flags() {
         });
         assert_eq!(
             send(&mut rig, request),
-            "creating workspaces isn't available yet"
+            "--create isn't available for a launch on message yet"
         );
     });
 }
@@ -1012,7 +1010,8 @@ fn ws_the_repo_configuration_decision_is_checked_again_at_spawn() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let repos = crate::runtime::workspaces::repos_dir(&root.join("runtime"));
-        ws_fake_clone(&root.join("clone-a"), &repos, "repo.git");
+        let bare = crate::runtime::workspaces::bare_name("example.com/a/repo");
+        ws_fake_clone(&root.join("clone-a"), &repos, &bare);
         let repo = |allowed: bool| {
             format!(
                 "[[repos]]\nrepo = \"example.com/a/repo\"\nurl = \"file:///nowhere\"\n\
@@ -1321,7 +1320,9 @@ fn ws_a_sessions_spot_follows_its_record() {
                     last_used: 1,
                     reason: None,
                     agent_config: true,
+                    start: None,
                 },
+                usize::MAX,
             )
             .unwrap();
         let sid = ws_session(&mut rig, &ws).await;
@@ -1357,7 +1358,8 @@ fn ws_a_local_launch_decides_a_clones_configuration_without_a_record() {
         std::fs::create_dir_all(state.join(crate::runtime::workspaces::DB_FILE)).unwrap();
         let repos = crate::runtime::workspaces::repos_dir(&state);
         let clone = root.join("clone-b");
-        ws_fake_clone(&clone, &repos, "repo.git");
+        let bare = crate::runtime::workspaces::bare_name("example.com/a/repo");
+        ws_fake_clone(&clone, &repos, &bare);
         let plain = root.join("plain-b");
         std::fs::create_dir_all(&plain).unwrap();
         let launch = |cwd: &Path| crate::runtime::workspace_launch::local_launch(root, &state, cwd);
@@ -1981,5 +1983,1177 @@ fn ws_an_origin_whose_spot_isnt_noted_waits() {
         rig.bridge.note_workspaces(&rig.sessions);
         assert!(!rig.bridge.origin_unchecked(&origin, &rig.sessions));
         assert!(rig.bridge.collab_origin_live(&origin, &rig.sessions));
+    });
+}
+
+// --- created workspaces (designs/agent-workspaces.md §3, §4) ---
+
+/// The fixture repo's `[[repos]]` entry: `refs`, and its own agent
+/// configuration off.
+fn ws_repo(url: &str, refs: &str) -> String {
+    format!("[[repos]]\nrepo = \"example.com/fixture/repo\"\nurl = \"{url}\"\nrefs = {refs}\n")
+}
+
+/// `{create}` for the fixture repo at `r` (a branch), on `branch` if named.
+fn ws_clone(r: &str, branch: Option<&str>) -> CreateSpec {
+    CreateSpec {
+        repo: Some("example.com/fixture/repo".into()),
+        git_ref: Some(atem_client::session::workspace::RefName::Branch(r.into())),
+        branch: branch.map(str::to_string),
+        ..CreateSpec::default()
+    }
+}
+
+/// `a`'s (none: the runtime's own) `host_launch` creating its workspace as
+/// `create` asks.
+fn ws_create(
+    rig: &mut LocalRig,
+    a: Option<&Authority>,
+    create: CreateSpec,
+) -> (String, Result<ResultBody, HostWorkError>) {
+    ws_launch_as(rig, a, WorkspaceSpec::Create { create })
+}
+
+/// A channel of `a` open on `attachment` (the seam beside the r9 engine's
+/// channels): what a create's launch is handed on over.
+fn ws_channel(rig: &mut LocalRig, attachment: &str, a: &Authority) {
+    ws_close(rig, attachment);
+    rig.bridge
+        .work
+        .channels
+        .push((attachment.to_string(), a.clone()));
+}
+
+/// The channel on `attachment` closed.
+fn ws_close(rig: &mut LocalRig, attachment: &str) {
+    rig.bridge
+        .work
+        .channels
+        .retain(|(att, _)| att != attachment);
+}
+
+/// Another native member holding `control`, `dev-tablet`.
+fn ws_tablet() -> Authority {
+    let mut log = TestLog::genesis("acct", &secret("workspaces astation"));
+    log.add_host("host", 1, &secret("workspaces host"));
+    log.add_native("dev-tablet", &["control", "view"]);
+    Authority::resolve(
+        &log.log,
+        &Principal::Native {
+            device_id: "dev-tablet".into(),
+        },
+        None,
+        "host",
+        1,
+        &now(),
+        &|_| false,
+    )
+    .unwrap()
+}
+
+/// Passes until launch `id` no longer waits for its workspace (handed to
+/// the launcher, or failed).
+async fn ws_created(rig: &mut LocalRig, id: &str) {
+    let id = id.to_string();
+    rig.until(|r| !r.bridge.work.creates.contains_key(&id))
+        .await;
+}
+
+/// Launch `id`'s record.
+fn ws_record(rig: &LocalRig, id: &str) -> Option<LaunchRecord> {
+    rig.bridge.work.store.as_ref().unwrap().launch(id).unwrap()
+}
+
+/// The workspace record `id`.
+fn ws_row(rig: &mut LocalRig, id: &str) -> crate::runtime::workspaces::WorkspaceRow {
+    rig.bridge
+        .workspace_db()
+        .unwrap()
+        .store()
+        .by_id(id)
+        .unwrap()
+        .unwrap()
+}
+
+/// Spec §3, §4: `{create:{}}` makes an empty directory at the first root's
+/// default spot (its id), its marker in it, and launches there once it is
+/// ready, its record `starting` meanwhile and naming the workspace (its
+/// project once read); with a name, or `{root, path}`, there. A path that
+/// exists is refused `forbidden` with its detail, nothing reserved.
+#[test]
+fn ws_a_create_makes_an_empty_directory_and_launches_there() {
+    use atem_client::session::workspace::{WorkspaceKind, WorkspaceState};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let (id, answer) = ws_create(&mut rig, None, CreateSpec::default());
+        let ResultBody::Launch { launch } = answer.unwrap() else {
+            panic!("a launch result");
+        };
+        assert_eq!(launch.state, LaunchState::Starting);
+        let record = ws_record(&rig, &id).unwrap();
+        let ws_id = record.workspace.as_ref().unwrap().id.clone();
+        assert_eq!(record.workspace.as_ref().unwrap().project, None);
+        assert!(rig.bridge.take_remote_launches().is_empty(), "not yet");
+        ws_created(&mut rig, &id).await;
+        let handed = rig.bridge.take_remote_launches();
+        assert_eq!(handed.len(), 1);
+        let ws = handed[0].workspace.clone();
+        assert_eq!(
+            (ws.id.as_str(), ws.path.as_str()),
+            (ws_id.as_str(), ws_id.as_str())
+        );
+        assert_eq!(ws.dir, root.join(&ws_id));
+        assert_eq!(ws.project, Some(format!("local:{ws_id}")));
+        assert!(!ws.no_repo_config);
+        assert_eq!(
+            crate::runtime::workspaces::marker_id(&ws.dir).as_deref(),
+            Some(ws_id.as_str())
+        );
+        let row = ws_row(&mut rig, &ws_id);
+        assert_eq!(
+            (row.kind, row.state, row.created_by.as_deref()),
+            (WorkspaceKind::Created, WorkspaceState::Ready, Some("local"))
+        );
+        assert_eq!(
+            ws_record(&rig, &id).unwrap().workspace.unwrap().project,
+            Some(format!("local:{ws_id}"))
+        );
+        let sid = ws_spawn(&mut rig, &handed[0]).await.unwrap();
+        assert_eq!(rig.sessions[&sid].cwd, ws.dir);
+        assert_eq!(
+            rig.sessions[&sid].workspace_id.as_deref(),
+            Some(ws_id.as_str())
+        );
+
+        let named = CreateSpec {
+            name: Some("named".into()),
+            ..CreateSpec::default()
+        };
+        let (id, _) = ws_create(&mut rig, None, named);
+        ws_created(&mut rig, &id).await;
+        let placed = CreateSpec {
+            root: Some(root.to_str().unwrap().into()),
+            path: Some("sub/new".into()),
+            ..CreateSpec::default()
+        };
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let (id, _) = ws_create(&mut rig, None, placed);
+        ws_created(&mut rig, &id).await;
+        let dirs: Vec<PathBuf> = rig
+            .bridge
+            .take_remote_launches()
+            .iter()
+            .map(|l| l.workspace.dir.clone())
+            .collect();
+        assert_eq!(dirs, [root.join("named"), root.join("sub/new")]);
+
+        std::fs::create_dir_all(root.join("taken")).unwrap();
+        let taken = CreateSpec {
+            root: Some(root.to_str().unwrap().into()),
+            path: Some("taken".into()),
+            ..CreateSpec::default()
+        };
+        let (id, answer) = ws_create(&mut rig, None, taken);
+        assert_eq!(
+            answer.unwrap_err(),
+            ws_refused("forbidden", "the path already exists")
+        );
+        assert!(ws_record(&rig, &id).is_none());
+    });
+}
+
+/// Spec §3, §4: `{create:{repo, ref, branch}}` clones the allowed repo (a
+/// `file://` fixture) into Atem's store, adds a worktree on the new branch,
+/// and launches there when it is ready: `host_launch_query` reads
+/// `starting` meanwhile. The repo's own agent configuration is off
+/// (`agent_config = false`), so the agent is spawned with Claude Code's
+/// flags that keep it out.
+#[test]
+fn ws_a_create_of_a_repo_launches_in_its_worktree_when_ready() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"main\", \"release/*\"]"));
+        let phone = ws_phone();
+        // Its channel (a create's launch is handed on over its sender's).
+        ws_channel(&mut rig, "att-ws", &phone);
+        let (id, answer) = ws_create(
+            &mut rig,
+            Some(&phone),
+            ws_clone("release/1", Some("feature/x")),
+        );
+        assert!(
+            matches!(answer, Ok(ResultBody::Launch { .. })),
+            "{answer:?}"
+        );
+        let query = |rig: &mut LocalRig| {
+            let req = hw::Request::LaunchQuery {
+                v: 1,
+                id: uuid::Uuid::new_v4().to_string(),
+                host: rig.bridge.work_host(),
+                request_id: id.clone(),
+            };
+            match rig.bridge.work_request_as(
+                "att-ws",
+                &req,
+                Sender::Remote(Box::new(phone.clone())),
+                &mut Cx {
+                    client: &rig.app.astation_client,
+                    sessions: &mut rig.sessions,
+                },
+            ) {
+                Ok(ResultBody::Launch { launch }) => launch.state,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(query(&mut rig), LaunchState::Starting);
+        ws_created(&mut rig, &id).await;
+        assert_eq!(query(&mut rig), LaunchState::Starting, "not spawned yet");
+        let handed = rig.bridge.take_remote_launches();
+        let ws = &handed[0].workspace;
+        assert!(ws.no_repo_config, "agent_config = false");
+        let head = crate::runtime::workspaces::git_tests::fixture_git(
+            &ws.dir,
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+        );
+        assert_eq!(head.trim(), "feature/x");
+        assert!(ws.dir.join("r").exists(), "release/1's file");
+        let row = ws_row(&mut rig, &ws.id);
+        assert_eq!(row.branch.as_deref(), Some("feature/x"));
+        assert!(row.clone.is_some() && !row.agent_config);
+
+        // The runtime's own launch of a clone: spawned with the flags.
+        let (id, _) = ws_create(&mut rig, None, ws_clone("main", None));
+        ws_created(&mut rig, &id).await;
+        let handed = rig.bridge.take_remote_launches();
+        assert_eq!(handed.len(), 1);
+        let sid = ws_spawn(&mut rig, &handed[0]).await.unwrap();
+        let argv = root.join(format!("fake-{sid}/argv"));
+        rig.until(|_| argv.exists()).await;
+        let argv: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&argv).unwrap()).unwrap();
+        let at = argv.iter().position(|a| a == "--setting-sources").unwrap();
+        assert_eq!(
+            argv[at..at + 3],
+            ["--setting-sources", "user", "--strict-mcp-config"]
+        );
+        // An existing directory loads its own configuration: no flag.
+        std::fs::create_dir_all(root.join("own")).unwrap();
+        let (_, _) = ws_launch_as(&mut rig, None, ws_at(root, "own"));
+        let handed = rig.bridge.take_remote_launches();
+        let sid = ws_spawn(&mut rig, &handed[0]).await.unwrap();
+        let argv = root.join(format!("fake-{sid}/argv"));
+        rig.until(|_| argv.exists()).await;
+        let argv = std::fs::read_to_string(&argv).unwrap();
+        assert!(!argv.contains("--setting-sources") && !argv.contains("--strict-mcp-config"));
+    });
+}
+
+/// Spec §2, §3: what can be told without the disk is refused at once,
+/// nothing reserved: a repo `[[repos]]` doesn't list, a ref its patterns
+/// don't allow, a root that isn't configured (`forbidden`, each with its
+/// detail); `[workspaces] max` created workspaces made or being prepared
+/// (`busy`, with its reason). Less than `min_free_gb` free there fails the
+/// launch, with the reason as its detail.
+#[test]
+fn ws_a_create_is_refused_before_anything_is_made() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"release/*\"]"));
+        let other = tempfile::tempdir().unwrap();
+        let unlisted = CreateSpec {
+            repo: Some("example.com/fixture/other".into()),
+            ..ws_clone("release/1", None)
+        };
+        for (create, refusal) in [
+            (
+                unlisted,
+                ws_refused("forbidden", "not a repo this host may clone"),
+            ),
+            (
+                ws_clone("main", None),
+                ws_refused("forbidden", "the ref isn't one its repo's patterns allow"),
+            ),
+            (
+                CreateSpec {
+                    root: Some(other.path().to_str().unwrap().into()),
+                    path: Some("new".into()),
+                    ..CreateSpec::default()
+                },
+                ws_refused("forbidden", "not a workspace root"),
+            ),
+        ] {
+            let (id, answer) = ws_create(&mut rig, None, create.clone());
+            assert_eq!(answer.unwrap_err(), refusal, "{create:?}");
+            assert!(ws_record(&rig, &id).is_none());
+        }
+        assert!(!root.join("runtime/repos").exists(), "nothing cloned");
+
+        // `max`: one made and one being prepared count.
+        let head = rig_toml_head(root);
+        let limited = |max: u32, min_free_gb: u32| {
+            head.replace(
+                "[workspaces]\n",
+                &format!("[workspaces]\nmax = {max}\nmin_free_gb = {min_free_gb}\n"),
+            )
+        };
+        let mut config = std::fs::read_to_string(root.join("runtime.toml")).unwrap();
+        config = config.replace(&head, &limited(2, 0));
+        std::fs::write(root.join("runtime.toml"), &config).unwrap();
+        rig.bridge.work.config = Config::load(root).unwrap();
+        let (first, _) = ws_create(&mut rig, None, CreateSpec::default());
+        ws_created(&mut rig, &first).await;
+        let (_, second) = ws_create(&mut rig, None, CreateSpec::default());
+        assert!(second.is_ok(), "{second:?}");
+        let (id, full) = ws_create(&mut rig, None, CreateSpec::default());
+        assert_eq!(
+            full.unwrap_err(),
+            ws_refused("busy", "the most workspaces Atem may create exist")
+        );
+        assert!(ws_record(&rig, &id).is_none());
+
+        // `min_free_gb` above the free space (the seam): the preparation
+        // reads it (no `statvfs` on the pass, review N3), its launch fails
+        // with the reason, nothing made.
+        std::fs::write(
+            root.join("runtime.toml"),
+            config.replace(&limited(2, 0), &limited(64, 10)),
+        )
+        .unwrap();
+        rig.bridge.work.config = Config::load(root).unwrap();
+        rig.bridge.work.free_gb = Some(9);
+        let named = CreateSpec {
+            name: Some("low".into()),
+            ..CreateSpec::default()
+        };
+        let (id, low) = ws_create(&mut rig, None, named);
+        assert!(low.is_ok(), "{low:?}");
+        ws_created(&mut rig, &id).await;
+        let status = ws_record(&rig, &id).unwrap().status;
+        assert_eq!(status.state, LaunchState::Failed);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some(
+                "its workspace couldn't be created: too little free disk space for a new workspace"
+            )
+        );
+        assert!(!root.join("low").exists());
+    });
+}
+
+/// Spec §4: a preparation that fails (the clone: a URL with no repo) fails
+/// its launch, its record `failed`, nothing spawned and nothing left under
+/// the root.
+#[test]
+fn ws_a_failed_preparation_fails_its_launch() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let gone = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", gone.path().join("nothing.git").display());
+        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
+        let before: Vec<_> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let (id, answer) = ws_create(&mut rig, None, ws_clone("main", None));
+        assert!(answer.is_ok(), "{answer:?}");
+        ws_created(&mut rig, &id).await;
+        assert_eq!(
+            ws_record(&rig, &id).unwrap().status.state,
+            LaunchState::Failed
+        );
+        assert!(rig.bridge.take_remote_launches().is_empty());
+        let after: Vec<_> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(after.len(), before.len(), "nothing left under the root");
+        assert!(rig.bridge.work.pending.is_empty());
+    });
+}
+
+/// Spec §3: two creates of one repo queue behind one job and share its one
+/// bare clone; both launch.
+#[test]
+fn ws_two_creates_of_a_repo_share_one_clone() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &[], &ws_repo(&url, "[\"*\"]"));
+        let (a, _) = ws_create(&mut rig, None, ws_clone("main", None));
+        let (b, _) = ws_create(&mut rig, None, ws_clone("v2/x", None));
+        assert_eq!(rig.bridge.work.preparing.ids().len(), 2);
+        ws_created(&mut rig, &a).await;
+        ws_created(&mut rig, &b).await;
+        let handed = rig.bridge.take_remote_launches();
+        assert_eq!(handed.len(), 2);
+        let clones: Vec<_> = std::fs::read_dir(root.join("runtime/repos"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            clones,
+            [crate::runtime::workspaces::bare_name(
+                "example.com/fixture/repo"
+            )]
+        );
+    });
+}
+
+/// Spec §2, "An integration": a service scoped to `projects` creates only a
+/// workspace whose project its scope holds, compared before anything is
+/// made (`busy` while pending): an empty directory's key is
+/// `local:<name>` (one named by its new id is in no scope), a clone's its
+/// repo's.
+#[test]
+fn ws_a_scoped_create_needs_its_project_in_scope() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &["service:svc-proj"], &ws_repo(&url, "[\"*\"]"));
+        let service = ws_scoped_service(&mut rig, &["launch", "view"]);
+        // Its channel (a create's launch is handed on over its sender's).
+        ws_channel(&mut rig, "att-ws", &service);
+        let named = |name: &str| CreateSpec {
+            name: Some(name.into()),
+            ..CreateSpec::default()
+        };
+        let out = ws_refused(
+            "forbidden",
+            "the workspace's project isn't in the caller's scope",
+        );
+        let (_, unnamed) = ws_create(&mut rig, Some(&service), CreateSpec::default());
+        assert_eq!(unnamed.unwrap_err(), out);
+        for (name, entry) in [("proj-b", WS_OTHER), ("proj-a", WS_PROJECT)] {
+            let (_, first) = ws_create(&mut rig, Some(&service), named(name));
+            assert_eq!(
+                first.unwrap_err(),
+                ws_refused(
+                    "busy",
+                    "the workspace's project is being compared with the caller's scope"
+                ),
+                "{name}"
+            );
+            let key = crate::runtime::project_scope::task_project_key(&format!("local:{name}"));
+            rig.until(|r| r.bridge.projects.matches(&key, entry).is_some())
+                .await;
+        }
+        let (id, proj_b) = ws_create(&mut rig, Some(&service), named("proj-b"));
+        assert_eq!(proj_b.unwrap_err(), out);
+        assert!(ws_record(&rig, &id).is_none());
+        assert!(!root.join("proj-b").exists());
+        let (id, proj_a) = ws_create(&mut rig, Some(&service), named("proj-a"));
+        assert!(
+            matches!(proj_a, Ok(ResultBody::Launch { .. })),
+            "{proj_a:?}"
+        );
+        ws_created(&mut rig, &id).await;
+        let handed = rig.bridge.take_remote_launches();
+        assert_eq!(handed[0].workspace.project.as_deref(), Some("local:proj-a"));
+        // A clone's project is its repo's, which the scope doesn't hold.
+        let (_, repo) = ws_create(&mut rig, Some(&service), ws_clone("main", None));
+        assert!(repo.is_err(), "{repo:?}");
+    });
+}
+
+/// Review m2: a task recorded with no project (`""`: its workspace's
+/// couldn't be read) is out of a `projects` scope, never pending, once its
+/// session's hash isn't there; `""` is never hashed.
+#[test]
+fn ws_a_task_of_no_project_is_never_pending() {
+    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, task_project_key};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &["service:svc-proj"], "");
+        let service = Sender::Remote(Box::new(ws_scoped_service(&mut rig, &["view"])));
+        let host = rig.bridge.work_host().atem_device_id;
+        assert!(
+            !rig.bridge
+                .route_target_scope(&service, &host, "ses-gone", "", true)
+        );
+        assert!(
+            rig.bridge
+                .route_target_scope(&service, &host, "ses-gone", "local:proj-a", true),
+            "a project whose hash isn't made yet is pending"
+        );
+        let mut projects = ProjectScopes::new(Arc::new(CredAgentHasher {
+            agent: ws_table(),
+            astation_id: "astation-test".into(),
+        }));
+        let mut kept = KeptProjects::default();
+        kept.keep(&mut projects, "");
+        kept.probe(&mut projects, "");
+        kept.listed(&mut projects, "");
+        assert_eq!(kept.counts(), (0, 0, 0));
+        assert!(projects.key_of(&task_project_key("")).is_none());
+    });
+}
+
+/// `a`'s (none: the runtime's own) `host_launch` of profile `profile` in
+/// `workspace`: its request id and the answer.
+fn ws_launch_profile(
+    rig: &mut LocalRig,
+    a: Option<&Authority>,
+    profile: &str,
+    workspace: WorkspaceSpec,
+) -> (String, Result<ResultBody, HostWorkError>) {
+    ws_launch_until(rig, a, profile, workspace, host_now().wall_ms + 60_000)
+}
+
+/// [`ws_launch_profile`], expiring at `expires_at`.
+fn ws_launch_until(
+    rig: &mut LocalRig,
+    a: Option<&Authority>,
+    profile: &str,
+    workspace: WorkspaceSpec,
+    expires_at: u64,
+) -> (String, Result<ResultBody, HostWorkError>) {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let req = hw::Request::Launch {
+        v: 1,
+        id: uuid::Uuid::new_v4().to_string(),
+        host: rig.bridge.work_host(),
+        request_id: request_id.clone(),
+        profile_id: profile.into(),
+        profile_revision: 1,
+        expires_at,
+        workspace,
+    };
+    let (attachment, sender) = match a {
+        Some(a) => ("att-ws".to_string(), Sender::Remote(Box::new(a.clone()))),
+        None => (rig.bridge.local_attachment().to_string(), Sender::Local),
+    };
+    let answer = rig.bridge.work_request_as(
+        &attachment,
+        &req,
+        sender,
+        &mut Cx {
+            client: &rig.app.astation_client,
+            sessions: &mut rig.sessions,
+        },
+    );
+    (request_id, answer)
+}
+
+/// Review I1 (owner decision 2026-12-12): a Codex launch into a clone whose
+/// repo's agent configuration is off is refused `forbidden`, naming the
+/// opt-in, nothing reserved: by `{root, path}`, by `{id}` and by `{create}`
+/// (before anything is made); Claude Code goes ahead there, and Codex too
+/// once the repo is opted in. The spawn boundary refuses it again.
+#[test]
+fn ws_codex_is_refused_in_a_clone_whose_configuration_is_off() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        let codex = "[[profiles]]\nid = \"c\"\nrevision = 1\nlabel = \"c\"\n\
+                     provider = \"codex\"\nprincipals = [\"member:owner\", \"member:dev-phone\"]\n";
+        let config = |allowed: bool| {
+            format!(
+                "{codex}{}agent_config = {allowed}\n",
+                ws_repo(&url, "[\"*\"]")
+            )
+        };
+        ws_configure(&mut rig, &[], &config(false));
+        let repos = crate::runtime::workspaces::repos_dir(&root.join("runtime"));
+        let bare = crate::runtime::workspaces::bare_name("example.com/fixture/repo");
+        ws_fake_clone(&root.join("clone-c"), &repos, &bare);
+        let refusal = ws_refused(
+            "forbidden",
+            crate::runtime::workspace_launch::CODEX_REPO_CONFIG_OFF,
+        );
+        let (id, answer) = ws_launch_profile(&mut rig, None, "c", ws_at(root, "clone-c"));
+        assert_eq!(answer.unwrap_err(), refusal);
+        assert!(ws_record(&rig, &id).is_none());
+        let (_, claude) = ws_launch_profile(&mut rig, None, "p", ws_at(root, "clone-c"));
+        assert!(
+            matches!(claude, Ok(ResultBody::Launch { .. })),
+            "{claude:?}"
+        );
+        let handed = rig.bridge.take_remote_launches();
+        let ws_id = handed[0].workspace.id.clone();
+        assert!(handed[0].workspace.no_repo_config);
+        let (_, by_id) =
+            ws_launch_profile(&mut rig, None, "c", WorkspaceSpec::Id { id: ws_id.clone() });
+        assert_eq!(by_id.unwrap_err(), refusal);
+        let create = WorkspaceSpec::Create {
+            create: ws_clone("main", None),
+        };
+        let (id, created) = ws_launch_profile(&mut rig, None, "c", create.clone());
+        assert_eq!(created.unwrap_err(), refusal);
+        assert!(ws_record(&rig, &id).is_none());
+        assert!(rig.bridge.work.creates.is_empty());
+        assert!(!root.join("runtime/repos").exists(), "nothing cloned");
+        // The spawn boundary says so too, whatever the launch resolved.
+        let profile = rig.bridge.work.config.profile("c").unwrap().clone();
+        assert!(!crate::runtime::workspace_launch::still_approved(
+            root,
+            &profile,
+            None,
+            &handed[0].workspace
+        ));
+        // Opted in: Codex goes ahead.
+        ws_configure(&mut rig, &[], &config(true));
+        let (_, opted) = ws_launch_profile(&mut rig, None, "c", ws_at(root, "clone-c"));
+        assert!(matches!(opted, Ok(ResultBody::Launch { .. })), "{opted:?}");
+        let handed = rig.bridge.take_remote_launches();
+        assert!(!handed[0].workspace.no_repo_config);
+    });
+}
+
+/// The scoped service's hashes, with `extra` keys hashed too (a table
+/// agent: one it doesn't hold stays pending).
+fn ws_hashes(rig: &mut LocalRig, extra: &[(&str, &str)]) {
+    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
+    let agent = ws_table();
+    agent.table.lock().unwrap().extend(
+        extra
+            .iter()
+            .map(|(key, hash)| ((key.to_string(), WS_KID.to_string()), hash.to_string())),
+    );
+    rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
+        agent,
+        astation_id: "astation-test".into(),
+    }));
+}
+
+/// Review M10: a scoped caller's create is compared again, once its
+/// workspace is ready, with the project read from it: a clone whose
+/// `origin` (a `file://` URL) reads another key than the repo's fails its
+/// launch, the scope's refusal its detail, the workspace kept.
+#[test]
+fn ws_a_scoped_create_is_compared_again_with_what_it_reads() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &["service:svc-proj"], &ws_repo(&url, "[\"*\"]"));
+        let service = ws_scoped_service(&mut rig, &["launch", "view"]);
+        // Its channel (a create's launch is handed on over its sender's).
+        ws_channel(&mut rig, "att-ws", &service);
+        ws_hashes(
+            &mut rig,
+            &[
+                ("example.com/fixture/repo", WS_PROJECT),
+                ("local:named-clone", WS_OTHER),
+            ],
+        );
+        let create = CreateSpec {
+            root: Some(root.to_str().unwrap().into()),
+            path: Some("named-clone".into()),
+            ..ws_clone("main", None)
+        };
+        let key = crate::runtime::project_scope::task_project_key("example.com/fixture/repo");
+        let (_, first) = ws_create(&mut rig, Some(&service), create.clone());
+        assert!(first.is_err(), "pending first: {first:?}");
+        rig.until(|r| r.bridge.projects.matches(&key, WS_PROJECT).is_some())
+            .await;
+        let (id, answer) = ws_create(&mut rig, Some(&service), create);
+        assert!(
+            matches!(answer, Ok(ResultBody::Launch { .. })),
+            "{answer:?}"
+        );
+        ws_created(&mut rig, &id).await;
+        let status = ws_record(&rig, &id).unwrap().status;
+        assert_eq!(status.state, LaunchState::Failed);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("the workspace's project isn't in the caller's scope")
+        );
+        assert!(rig.bridge.take_remote_launches().is_empty());
+        assert!(root.join("named-clone/.git").exists(), "the workspace kept");
+    });
+}
+
+/// Review M10: a launch whose workspace isn't ready by its expiry fails
+/// (its preparation dropped if it hadn't started), the reason its detail.
+#[test]
+fn ws_a_create_past_its_expiry_fails() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let spec = WorkspaceSpec::Create {
+            create: CreateSpec {
+                name: Some("late".into()),
+                ..CreateSpec::default()
+            },
+        };
+        let (id, answer) = ws_launch_until(&mut rig, None, "p", spec, host_now().wall_ms + 1_000);
+        assert!(answer.is_ok(), "{answer:?}");
+        // No pass meanwhile: it waits for its turn.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        rig.bridge.prepare_pass();
+        assert!(!rig.bridge.work.creates.contains_key(&id));
+        let status = ws_record(&rig, &id).unwrap().status;
+        assert_eq!(status.state, LaunchState::Failed);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("it expired before its workspace was ready")
+        );
+        assert!(rig.bridge.take_remote_launches().is_empty());
+    });
+}
+
+/// Review M8: hosting switched off fails the launches waiting for their
+/// workspace and drops their preparations not started; a file that
+/// doesn't load is waited out.
+#[test]
+fn ws_hosting_switched_off_fails_the_creates() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let (waits, _) = ws_create(&mut rig, None, CreateSpec::default());
+        rig.bridge.work.config_problem = Some("runtime.toml doesn't load".into());
+        rig.bridge.work.config.enabled = false;
+        rig.bridge.prepare_pass();
+        assert!(rig.bridge.work.creates.contains_key(&waits), "waited out");
+        rig.bridge.work.config_problem = None;
+        rig.bridge.prepare_pass();
+        assert!(rig.bridge.work.creates.is_empty());
+        // None waits for its turn (one under way goes on, what it makes
+        // kept).
+        assert_eq!(rig.bridge.work.preparing.counts().1, 0);
+        let status = ws_record(&rig, &waits).unwrap().status;
+        assert_eq!(status.state, LaunchState::Failed);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("hosting was switched off before its workspace was ready")
+        );
+    });
+}
+
+/// Review M10: a new host identity drops the launches waiting for their
+/// workspace (their records went aside with the old store) and the
+/// preparations not started.
+#[test]
+fn ws_an_identity_change_drops_the_creates() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let host = rig.bridge.work_host();
+        assert!(rig.bridge.work_store_ready(&host));
+        let (id, _) = ws_create(&mut rig, None, CreateSpec::default());
+        assert!(rig.bridge.work.creates.contains_key(&id));
+        let other = HostTarget {
+            account_id: "another-account".into(),
+            ..host
+        };
+        rig.bridge.work_store_ready(&other);
+        assert!(rig.bridge.work.creates.is_empty());
+        assert!(rig.bridge.work.preparing.ids().is_empty());
+    });
+}
+
+/// Review N5 (round 2) and final review M11: at a start, a `{create}`
+/// launch found `starting` that was never handed to the launcher (its
+/// record says so before it is) provably never spawned: `failed`, not
+/// `outcome_unknown`, with why: its workspace never got ready (no record
+/// yet), or it was ready but the launch waited (here for its sender's
+/// channel; a row that can't be read likewise). A created launch handed on,
+/// and a `{root, path}` launch (its record gone too), stay unknown.
+#[test]
+fn ws_a_launch_whose_workspace_never_got_ready_recovers_failed() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let named = |name: &str| CreateSpec {
+            name: Some(name.into()),
+            ..CreateSpec::default()
+        };
+        // Handed to the launcher; and ready while its sender had no
+        // channel, never handed.
+        let (handed_create, _) = ws_create(&mut rig, None, named("handed"));
+        ws_created(&mut rig, &handed_create).await;
+        assert!(
+            ws_record(&rig, &handed_create)
+                .unwrap()
+                .workspace
+                .unwrap()
+                .handed
+        );
+        let phone = ws_phone();
+        let (waited, _) = ws_create(&mut rig, Some(&phone), named("waited"));
+        rig.until(|r| {
+            r.bridge
+                .work
+                .creates
+                .get(&waited)
+                .is_some_and(|c| c.waits_for_sender())
+        })
+        .await;
+        assert!(!ws_record(&rig, &waited).unwrap().workspace.unwrap().handed);
+        let (never, _) = ws_create(&mut rig, None, CreateSpec::default());
+        let (unreadable, _) = ws_create(&mut rig, None, CreateSpec::default());
+        std::fs::create_dir_all(root.join("ready")).unwrap();
+        let (handed, _) = ws_launch_as(&mut rig, None, ws_at(root, "ready"));
+        std::fs::create_dir_all(root.join("missing")).unwrap();
+        let (missing, _) = ws_launch_as(&mut rig, None, ws_at(root, "missing"));
+        let ws_of = |rig: &LocalRig, id: &str| ws_record(rig, id).unwrap().workspace.unwrap();
+        assert!(ws_of(&rig, &never).created && !ws_of(&rig, &missing).created);
+        // `missing`'s record gone; a row this build can't read under
+        // `unreadable`'s workspace id.
+        let db = rusqlite::Connection::open(root.join("runtime/workspaces.sqlite")).unwrap();
+        db.execute(
+            "DELETE FROM workspaces WHERE id=?1",
+            [&ws_of(&rig, &missing).id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO workspaces(id, root, path, dev, ino, kind, project, state,
+                created_at, last_used, agent_config)
+            VALUES(?1, ?2, 'gone', 1, 1, 'created', 'local:\ngone', 'preparing', 1, 1, 1)",
+            rusqlite::params![ws_of(&rig, &unreadable).id, root.to_str().unwrap()],
+        )
+        .unwrap();
+        // A new run: what memory held is gone; the start recovers.
+        rig.bridge.work.creates.clear();
+        rig.bridge.work.preparing.cancel_all();
+        rig.bridge.work.pending.clear();
+        rig.bridge.work.launches.clear();
+        rig.bridge.work.recovered = false;
+        rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+        let never = ws_record(&rig, &never).unwrap().status;
+        assert_eq!(never.state, LaunchState::Failed);
+        assert_eq!(
+            never.detail.as_deref(),
+            Some(crate::runtime::host_work::NEVER_READY)
+        );
+        for id in [&waited, &unreadable] {
+            let status = ws_record(&rig, id).unwrap().status;
+            assert_eq!(status.state, LaunchState::Failed, "{id}");
+            assert_eq!(
+                status.detail.as_deref(),
+                Some(crate::runtime::host_work::NOT_HANDED),
+                "{id}"
+            );
+        }
+        for id in [&handed_create, &handed, &missing] {
+            let status = ws_record(&rig, id).unwrap().status;
+            assert_eq!(status.state, LaunchState::OutcomeUnknown, "{id}");
+            assert_eq!(status.detail, None);
+        }
+    });
+}
+
+/// Review M3: a restart waits only while a preparation's job runs (here a
+/// fetch whose transport takes a while): not for a create waiting for its
+/// turn, nor for a ready workspace whose launch waits for its scope's
+/// comparison.
+#[test]
+fn ws_a_restart_waits_only_for_a_running_preparation() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &["service:svc-proj"], &ws_repo(&url, "[\"*\"]"));
+        assert!(!rig.bridge.creating_workspaces());
+        // Waiting for its turn (no pass yet): no wait.
+        let (first, _) = ws_create(&mut rig, None, ws_clone("main", None));
+        assert!(!rig.bridge.creating_workspaces());
+        ws_created(&mut rig, &first).await;
+        // A fetch whose transport takes a while: the restart waits.
+        let bare = root
+            .join("runtime/repos")
+            .join(crate::runtime::workspaces::bare_name(
+                "example.com/fixture/repo",
+            ));
+        let script = root.join("slow-ssh.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let git = crate::runtime::workspaces::git_tests::fixture_git;
+        git(
+            &bare,
+            &["config", "core.sshCommand", script.to_str().unwrap()],
+        );
+        git(&bare, &["config", "ssh.variant", "ssh"]);
+        ws_configure(
+            &mut rig,
+            &["service:svc-proj"],
+            &ws_repo("ssh://example.invalid/x.git", "[\"*\"]"),
+        );
+        let (slow, _) = ws_create(&mut rig, None, ws_clone("main", None));
+        rig.until(|r| r.bridge.creating_workspaces()).await;
+        ws_created(&mut rig, &slow).await;
+        rig.until(|r| !r.bridge.creating_workspaces()).await;
+        assert_eq!(
+            ws_record(&rig, &slow).unwrap().status.detail.as_deref(),
+            Some("its workspace couldn't be created: the ref couldn't be fetched")
+        );
+        // A ready workspace whose launch waits for its scope: the request
+        // compared the repo's key, the clone reads another (a `file://`
+        // origin: `local:held-clone`) that the table never hashes, so its
+        // launch is held. No wait.
+        ws_configure(&mut rig, &["service:svc-proj"], &ws_repo(&url, "[\"*\"]"));
+        let service = ws_scoped_service(&mut rig, &["launch", "view"]);
+        // Its channel (a create's launch is handed on over its sender's).
+        ws_channel(&mut rig, "att-ws", &service);
+        ws_hashes(&mut rig, &[("example.com/fixture/repo", WS_PROJECT)]);
+        let held = CreateSpec {
+            root: Some(root.to_str().unwrap().into()),
+            path: Some("held-clone".into()),
+            ..ws_clone("main", None)
+        };
+        let key = crate::runtime::project_scope::task_project_key("example.com/fixture/repo");
+        let _ = ws_create(&mut rig, Some(&service), held.clone());
+        rig.until(|r| r.bridge.projects.matches(&key, WS_PROJECT).is_some())
+            .await;
+        let (id, answer) = ws_create(&mut rig, Some(&service), held);
+        assert!(answer.is_ok(), "{answer:?}");
+        rig.until(|r| {
+            root.join("held-clone/.git").exists() && r.bridge.work.preparing.counts() == (0, 0)
+        })
+        .await;
+        for _ in 0..5 {
+            rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+        }
+        assert!(rig.bridge.work.creates.contains_key(&id), "held");
+        assert!(!rig.bridge.creating_workspaces());
+    });
+}
+
+/// Final review I1 (Atem's reading, for Astation): a `{create}` whose
+/// sender's channel closed while its workspace was prepared is handed on
+/// over another channel of the same principal open then (its authority
+/// there, checked as at a new launch), and isn't fenced; one with no channel
+/// at its hand-off waits `starting` and goes once its principal connects
+/// again; another principal's channel never takes it.
+#[test]
+fn ws_a_create_follows_its_sender_to_another_channel() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &["member:dev-tablet"], "");
+        let (phone, tablet) = (ws_phone(), ws_tablet());
+        let named = |name: &str| CreateSpec {
+            name: Some(name.into()),
+            ..CreateSpec::default()
+        };
+        // Its channel closed during the preparation, another one open.
+        ws_channel(&mut rig, "att-ws", &phone);
+        let (moved, answer) = ws_create(&mut rig, Some(&phone), named("moved"));
+        assert!(answer.is_ok(), "{answer:?}");
+        ws_close(&mut rig, "att-ws");
+        ws_channel(&mut rig, "att-phone-2", &phone);
+        ws_created(&mut rig, &moved).await;
+        let handed = rig.bridge.take_remote_launches();
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0].workspace.dir, root.join("moved"));
+        let pending = &rig.bridge.work.pending[&moved];
+        assert_eq!(pending.attachment, "att-phone-2");
+        assert!(pending.permit.load(Ordering::SeqCst), "not fenced");
+
+        // No channel of its principal at its hand-off: it waits, the
+        // tablet's channel never taking it.
+        ws_close(&mut rig, "att-phone-2");
+        ws_channel(&mut rig, "att-tablet", &tablet);
+        let (waits, answer) = ws_create(&mut rig, Some(&phone), named("waits"));
+        assert!(answer.is_ok(), "{answer:?}");
+        rig.until(|r| {
+            r.bridge
+                .work
+                .creates
+                .get(&waits)
+                .is_some_and(|c| c.waits_for_sender())
+        })
+        .await;
+        for _ in 0..5 {
+            rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+        }
+        assert!(rig.bridge.work.creates.contains_key(&waits), "it waits");
+        assert!(!rig.bridge.work.pending.contains_key(&waits));
+        assert!(rig.bridge.take_remote_launches().is_empty());
+        assert_eq!(
+            ws_record(&rig, &waits).unwrap().status.state,
+            LaunchState::Starting
+        );
+        // Its principal connects again: it goes, over that channel.
+        ws_channel(&mut rig, "att-phone-3", &phone);
+        ws_created(&mut rig, &waits).await;
+        let handed = rig.bridge.take_remote_launches();
+        assert_eq!(handed.len(), 1);
+        assert_eq!(handed[0].workspace.dir, root.join("waits"));
+        assert_eq!(rig.bridge.work.pending[&waits].attachment, "att-phone-3");
+    });
+}
+
+/// Final review I1: a `{create}` whose sender has no channel from its
+/// workspace's readiness to its expiry fails then, with its own detail
+/// (never `outcome_unknown`); another principal's channel meanwhile takes
+/// nothing; its workspace stays, as any created one.
+#[test]
+fn ws_a_create_whose_sender_never_came_back_fails_at_its_expiry() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &["member:dev-tablet"], "");
+        let (phone, tablet) = (ws_phone(), ws_tablet());
+        ws_channel(&mut rig, "att-tablet", &tablet);
+        let spec = WorkspaceSpec::Create {
+            create: CreateSpec {
+                name: Some("late".into()),
+                ..CreateSpec::default()
+            },
+        };
+        let (late, answer) = ws_launch_until(
+            &mut rig,
+            Some(&phone),
+            "p",
+            spec,
+            host_now().wall_ms + 3_000,
+        );
+        assert!(answer.is_ok(), "{answer:?}");
+        rig.until(|r| {
+            r.bridge
+                .work
+                .creates
+                .get(&late)
+                .is_some_and(|c| c.waits_for_sender())
+        })
+        .await;
+        ws_created(&mut rig, &late).await;
+        let status = ws_record(&rig, &late).unwrap().status;
+        assert_eq!(status.state, LaunchState::Failed);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("its sender wasn't connected when its workspace was ready")
+        );
+        assert!(rig.bridge.take_remote_launches().is_empty());
+        assert!(!rig.bridge.work.pending.contains_key(&late));
+        assert!(root.join("late").exists(), "its workspace stays");
+    });
+}
+
+/// Final re-review N1: a `{create}` whose sender is fenced (§H: its control
+/// generation raised) while its workspace is prepared, then reconnects on a
+/// new channel, never starts: `failed`, its detail saying why, as a launch
+/// waiting for its spawn is rejected.
+#[test]
+fn ws_a_create_whose_sender_was_fenced_meanwhile_fails() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let phone = ws_phone();
+        ws_channel(&mut rig, "att-ws", &phone);
+        let named = CreateSpec {
+            name: Some("fenced".into()),
+            ..CreateSpec::default()
+        };
+        let (id, answer) = ws_create(&mut rig, Some(&phone), named);
+        assert!(answer.is_ok(), "{answer:?}");
+        // Fenced during the preparation (its channel closed with it), then
+        // back on a new channel.
+        ws_close(&mut rig, "att-ws");
+        let accepted = rig.bridge.host.control_gen("member:dev-phone");
+        let effects = rig.bridge.host.fence_principal("member:dev-phone", 0);
+        rig.bridge.exec(
+            effects,
+            &mut Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            },
+        );
+        assert!(rig.bridge.host.control_gen("member:dev-phone") > accepted);
+        ws_channel(&mut rig, "att-phone-2", &phone);
+        ws_created(&mut rig, &id).await;
+        let status = ws_record(&rig, &id).unwrap().status;
+        assert_eq!(status.state, LaunchState::Failed);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("its sender's control changed while its workspace was prepared")
+        );
+        assert!(rig.bridge.take_remote_launches().is_empty());
+        assert!(!rig.bridge.work.pending.contains_key(&id));
+    });
+}
+
+/// Final re-review: a `{create}` rebound to a new channel of its sender is
+/// compared with that channel's scope: one narrowed meanwhile so it no
+/// longer holds the workspace's project fails the launch, the scope's
+/// refusal its detail.
+#[test]
+fn ws_a_rebound_sender_out_of_scope_fails_its_create() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &["service:svc-proj"], "");
+        let service = ws_scoped_service(&mut rig, &["launch", "view"]);
+        ws_channel(&mut rig, "att-ws", &service);
+        let named = CreateSpec {
+            name: Some("proj-a".into()),
+            ..CreateSpec::default()
+        };
+        let key = crate::runtime::project_scope::task_project_key("local:proj-a");
+        let _ = ws_create(&mut rig, Some(&service), named.clone());
+        rig.until(|r| r.bridge.projects.matches(&key, WS_PROJECT).is_some())
+            .await;
+        let (id, answer) = ws_create(&mut rig, Some(&service), named);
+        assert!(answer.is_ok(), "{answer:?}");
+        // Back on a new channel, its scope narrowed to another project.
+        let mut log = TestLog::genesis("acct", &secret("workspaces astation"));
+        log.add_host("host", 1, &secret("workspaces host"));
+        log.add_service_projects(
+            "svc-proj",
+            &["host"],
+            Some(&[WS_OTHER]),
+            None,
+            &["launch", "view"],
+            now().wall_ms + 3_600_000,
+        );
+        let narrowed = Authority::resolve(
+            &log.log,
+            &Principal::Service {
+                device_id: "svc-proj".into(),
+            },
+            None,
+            "host",
+            1,
+            &now(),
+            &|_| false,
+        )
+        .unwrap();
+        ws_close(&mut rig, "att-ws");
+        ws_channel(&mut rig, "att-svc-2", &narrowed);
+        ws_created(&mut rig, &id).await;
+        let status = ws_record(&rig, &id).unwrap().status;
+        assert_eq!(status.state, LaunchState::Failed);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("the workspace's project isn't in the caller's scope")
+        );
+        assert!(rig.bridge.take_remote_launches().is_empty());
+    });
+}
+
+/// Final re-review: a `{create}` whose workspace is ready but which can't
+/// start before its expiry (here its workspace held by a removal) fails
+/// with that said, not "before its workspace was ready".
+#[test]
+fn ws_a_ready_create_that_expires_waiting_says_so() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, &[], "");
+        let spec = WorkspaceSpec::Create {
+            create: CreateSpec {
+                name: Some("held".into()),
+                ..CreateSpec::default()
+            },
+        };
+        let (late, answer) = ws_launch_until(&mut rig, None, "p", spec, host_now().wall_ms + 3_000);
+        assert!(answer.is_ok(), "{answer:?}");
+        let ws_id = ws_record(&rig, &late).unwrap().workspace.unwrap().id;
+        let holds = rig.bridge.workspace_holds();
+        holds.hold_for_test(&ws_id, &root.join("held"));
+        ws_created(&mut rig, &late).await;
+        let status = ws_record(&rig, &late).unwrap().status;
+        assert_eq!(status.state, LaunchState::Failed);
+        assert_eq!(
+            status.detail.as_deref(),
+            Some("it expired before it could start")
+        );
+        assert!(root.join("held").exists(), "its workspace stays");
+        holds.release_for_test(&ws_id);
     });
 }

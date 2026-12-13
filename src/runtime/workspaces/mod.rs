@@ -8,7 +8,9 @@
 //! - [`created`]: whether Atem created a directory, decided by what's in it,
 //!   never by a record: a worktree linked into Atem's own bare clones
 //!   ([`atem_clone_of`], [`created_clones_on`]) or a directory holding its
-//!   workspace's marker ([`marker_id`]). That holds across reboots,
+//!   workspace's marker ([`marker_id`]; never one with a `.git` on its way
+//!   up to its root, which a repo's own tree could carry). That holds
+//!   across reboots,
 //!   remounts, restores, renames, reused inodes and any spelling;
 //! - [`WorkspaceDb`] and [`WorkspaceStore`]: the workspaces Atem has used or
 //!   made, in `runtime/workspaces.sqlite`, a file of its own (a new host
@@ -20,7 +22,14 @@
 //!   rests on a record;
 //! - [`scan`](browse::scan): one directory's subdirectories, for a
 //!   picker (`workspace_browse`);
-//! - [`git`]: Git, bounded.
+//! - [`prepare`]: the workspaces a launch creates, made off the pass (an
+//!   empty directory, or a worktree of Atem's bare clone of an allowed
+//!   repo), and what a stopped run left half made, settled at a start;
+//! - [`lifecycle`]: a created workspace's removal (`workspace_delete`, the
+//!   daily expiry of idle Git ones), the pruning of a bare clone no
+//!   worktree uses, and the tombstones a stopped removal left;
+//! - [`git`]: Git, bounded ([`git::Git`]: Atem's bare clones, one job's Git
+//!   on a clone at a time, [`git::hold`]).
 //!
 //! [`project_key`], [`scan`](browse::scan) and every check here read
 //! the disk (and Git): callers run them off the async pass
@@ -69,6 +78,14 @@ use crate::session::{ALPHABET, ID_CHARS};
 pub mod browse;
 pub mod created;
 pub mod git;
+#[cfg(test)]
+pub(crate) mod git_tests;
+pub mod lifecycle;
+#[cfg(test)]
+mod lifecycle_tests;
+pub mod prepare;
+#[cfg(test)]
+mod prepare_tests;
 mod store;
 #[cfg(test)]
 mod store_tests;
@@ -76,18 +93,15 @@ mod store_tests;
 mod tests;
 
 #[cfg(test)]
-pub use created::marker_matches;
-pub use created::{atem_clone_of, created_clones_on, marker_id};
-// Created workspaces (Stage 2, agent-workspaces.md §8): what makes a created
-// non-Git workspace Atem's.
-#[cfg_attr(not(test), allow(unused_imports))]
-pub use created::{CloneInfo, MARKER, write_marker};
-pub use store::{StoreError, Validity, WorkspaceDb, WorkspaceRow, repos_dir};
-// Created workspaces (Stage 2, agent-workspaces.md §8): a created Git workspace's clone, recorded.
-#[cfg_attr(not(test), allow(unused_imports))]
-pub use store::CloneName;
+pub use created::CloneInfo;
 #[cfg(test)]
-pub use store::{DB_FILE, UNREAD_PROJECT};
+pub use created::marker_matches;
+pub use created::{MARKER, atem_clone_of, created_clones_on, marker_id, write_marker};
+#[cfg(test)]
+pub use store::DB_FILE;
+pub use store::{
+    CloneName, StoreError, UNREAD_PROJECT, Validity, WorkspaceDb, WorkspaceRow, repos_dir,
+};
 
 /// A directory's identity on disk: its device and inode, and on Linux its
 /// birth time where the filesystem keeps one (`statx`'s `stx_btime`),
@@ -197,6 +211,80 @@ impl Resolved {
         dirs.reverse();
         dirs
     }
+}
+
+/// Where a created workspace goes, checked on disk ([`Roots::spot`]).
+#[derive(Clone, Debug)]
+pub struct NewSpot {
+    /// The root as configured.
+    pub root: String,
+    /// Relative to the root.
+    pub path: String,
+    /// The directory to make (not there yet).
+    pub dir: PathBuf,
+    /// Its last component, made in `parent`.
+    pub leaf: String,
+    /// Its parent, an existing directory under the root, checked as
+    /// [`Roots::existing`] checks one.
+    pub parent: Resolved,
+}
+
+/// Whether a new workspace may go in `parent` (as [`Roots::spot`] checked
+/// it): not when `parent`, or a directory above it up to its root, holds a
+/// `.git` of any kind (a checkout or a worktree, Atem's or another's; one
+/// that can't be read counts, [`git_entry`]) or a created workspace's
+/// marker (anything named so). Two workspaces never share a working tree,
+/// and none is made inside another (designs/agent-workspaces.md §3).
+pub fn nesting(parent: &Resolved) -> Result<(), PathRefusal> {
+    for dir in parent.dir().ancestors().take(parent.chain().len()) {
+        if git_entry(dir) != Some(false) {
+            return Err(PathRefusal::InsideCheckout);
+        }
+        match std::fs::symlink_metadata(dir.join(MARKER)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(PathRefusal::InsideWorkspace),
+        }
+    }
+    Ok(())
+}
+
+/// `spot`'s directory made with one `mkdir` (0755, before the umask) in
+/// its parent as opened (not through a symlink, and the same directory its
+/// check saw), its device and inode read from that parent: a component
+/// swapped meanwhile is refused, never followed. The caller compares them
+/// with its walk from the root ([`Roots::recorded`]).
+pub fn make_dir(spot: &NewSpot) -> std::io::Result<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(spot.parent.dir())?;
+    let meta = parent.metadata()?;
+    let id = spot.parent.id();
+    if meta.dev() != id.dev || meta.ino() != id.ino {
+        return Err(std::io::Error::other("the parent directory changed"));
+    }
+    let leaf = CString::new(spot.leaf.as_bytes()).map_err(std::io::Error::other)?;
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), leaf.as_ptr(), 0o755) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            leaf.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // Their widths differ by platform (macOS's `st_dev` is 32 bits).
+    #[allow(clippy::unnecessary_cast)]
+    Ok((st.st_dev as u64, st.st_ino as u64))
 }
 
 /// The owner's workspace roots (`[workspaces] roots`).
@@ -494,24 +582,39 @@ impl Roots {
         self.resolve(root, path)
     }
 
-    /// A new path for a created workspace, as `(root as configured,
-    /// relative path, directory)`. With `root_path`: the root configured,
-    /// a non-empty path a request may name, which must not exist (as
-    /// anything), its parent an existing directory as [`Roots::existing`]
-    /// checks it; no `name` beside it (a name only names the default
-    /// spot). With none: the first root, at `name` ([`create_name_ok`]), or
-    /// `<repo-slug>-<ws_id>` with a repo, or `<ws_id>` with neither.
-    /// Nothing is made; the caller creates it with one `mkdir`.
-    // Created workspaces (Stage 2, agent-workspaces.md §8): where `{create}` puts a new one.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn new_spot(
+    /// The directory `{root, path}` spells (the root as configured, its
+    /// path as recorded), by name alone (nothing on disk read); none for a
+    /// root not configured.
+    pub fn dir_of(&self, root: &str, path: &str) -> Option<PathBuf> {
+        self.root(root).ok().map(|r| r.dir.join(path))
+    }
+
+    /// Where a created workspace goes, by its name alone (nothing on disk
+    /// read): with `root_path`, the root configured and a non-empty path a
+    /// request may name, no `name` beside it (a name only names the default
+    /// spot); with none, the first root, at `name` ([`create_name_ok`]), or
+    /// `<repo-slug>-<ws_id>` with a repo, or `<ws_id>` with neither. As
+    /// `(root as configured, relative path, directory)`.
+    pub fn spot_of(
         &self,
         root_path: Option<&RootPath>,
         name: Option<&str>,
         repo: Option<&str>,
         ws_id: &str,
     ) -> Result<(String, String, PathBuf), PathRefusal> {
-        let (root, path) = match root_path {
+        let (root, path) = self.place(root_path, name, repo, ws_id)?;
+        Ok((root.configured.clone(), path.clone(), root.dir.join(&path)))
+    }
+
+    /// [`Roots::spot_of`]'s root and path.
+    fn place(
+        &self,
+        root_path: Option<&RootPath>,
+        name: Option<&str>,
+        repo: Option<&str>,
+        ws_id: &str,
+    ) -> Result<(&Root, String), PathRefusal> {
+        match root_path {
             Some(rp) => {
                 let root = self.root(&rp.root)?;
                 if name.is_some() {
@@ -520,7 +623,7 @@ impl Roots {
                 if !request_path_ok(&rp.path, false) {
                     return Err(PathRefusal::BadPath);
                 }
-                (root, rp.path.clone())
+                Ok((root, rp.path.clone()))
             }
             None => {
                 let root = self.roots.first().ok_or(PathRefusal::UnknownRoot)?;
@@ -532,10 +635,27 @@ impl Roots {
                     (None, Some(repo)) => format!("{}-{ws_id}", repo_slug(repo)),
                     (None, None) => ws_id.to_string(),
                 };
-                (root, path)
+                Ok((root, path))
             }
-        };
-        let (parent, _) = path.rsplit_once('/').unwrap_or(("", &path));
+        }
+    }
+
+    /// A new path for a created workspace ([`Roots::spot_of`]), checked on
+    /// disk: it must not exist (as anything), and its parent must be an
+    /// existing directory as [`Roots::existing`] checks it. Nothing is
+    /// made; the caller creates it with one `mkdir` in that parent
+    /// ([`make_dir`]), having checked nothing created is on its way
+    /// ([`nesting`]).
+    pub fn spot(
+        &self,
+        root_path: Option<&RootPath>,
+        name: Option<&str>,
+        repo: Option<&str>,
+        ws_id: &str,
+    ) -> Result<NewSpot, PathRefusal> {
+        let (root, path) = self.place(root_path, name, repo, ws_id)?;
+        let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", &path));
+        let leaf = leaf.to_string();
         let parent = self
             .resolve(root, parent)
             .map_err(|refusal| match refusal {
@@ -546,11 +666,29 @@ impl Roots {
         debug_assert!(dir.starts_with(&parent.dir));
         match std::fs::symlink_metadata(&dir) {
             Ok(_) => Err(PathRefusal::Exists),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Ok((root.configured.clone(), path, dir))
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(NewSpot {
+                root: root.configured.clone(),
+                path,
+                dir,
+                leaf,
+                parent,
+            }),
             Err(e) => Err(io_refusal(&e)),
         }
+    }
+
+    /// [`Roots::spot`] as `(root as configured, relative path, directory)`
+    /// (tests).
+    #[cfg(test)]
+    pub fn new_spot(
+        &self,
+        root_path: Option<&RootPath>,
+        name: Option<&str>,
+        repo: Option<&str>,
+        ws_id: &str,
+    ) -> Result<(String, String, PathBuf), PathRefusal> {
+        self.spot(root_path, name, repo, ws_id)
+            .map(|spot| (spot.root, spot.path, spot.dir))
     }
 
     /// Which root a directory (absolute, as `getcwd` gives it: a local
@@ -724,19 +862,13 @@ pub enum PathRefusal {
     UnknownRoot,
     /// Not a relative path a request may name.
     BadPath,
-    // Created workspaces (Stage 2, agent-workspaces.md §8): `new_spot`'s
-    // refusals, to `ParentMissing`.
     /// Not a name for a new workspace.
-    #[cfg_attr(not(test), allow(dead_code))]
     BadName,
     /// A name beside a `{root, path}` (a name only names the default spot).
-    #[cfg_attr(not(test), allow(dead_code))]
     NameWithPath,
     /// Not a repo key.
-    #[cfg_attr(not(test), allow(dead_code))]
     BadRepo,
     /// Not a workspace id.
-    #[cfg_attr(not(test), allow(dead_code))]
     BadId,
     NotFound,
     NotDirectory,
@@ -751,11 +883,13 @@ pub enum PathRefusal {
     /// Another I/O error.
     Unreadable,
     /// A created workspace's path is taken.
-    #[cfg_attr(not(test), allow(dead_code))]
     Exists,
     /// A created workspace's parent doesn't exist.
-    #[cfg_attr(not(test), allow(dead_code))]
     ParentMissing,
+    /// A created workspace's path is inside a Git checkout ([`nesting`]).
+    InsideCheckout,
+    /// A created workspace's path is inside one Atem created ([`nesting`]).
+    InsideWorkspace,
 }
 
 impl PathRefusal {
@@ -778,6 +912,8 @@ impl PathRefusal {
             Self::Unreadable => "a directory on the path can't be read",
             Self::Exists => "the path already exists",
             Self::ParentMissing => "the parent directory doesn't exist",
+            Self::InsideCheckout => "the path is inside a Git checkout",
+            Self::InsideWorkspace => "the path is inside a workspace Atem created",
         }
     }
 }
@@ -951,11 +1087,28 @@ pub(crate) fn git_entry(dir: &Path) -> Option<bool> {
 /// a created name's bound.
 const MAX_SLUG_BYTES: usize = MAX_NAME_BYTES - "-ws-".len() - ID_CHARS;
 
+/// The name of a repo's bare clone in Atem's store (`<state>/repos`, one
+/// per repo): `<repo-slug>-<8 hex>.git`, the hex the first four bytes of
+/// the SHA-256 of the repo's key, so two repos sharing a last segment have
+/// clones of their own. The one definition: a clone is made under it
+/// (`prepare.rs`) and a worktree's clone is told as a repo's by it
+/// (`workspace_launch.rs`, whether the repo's agent configuration loads).
+pub fn bare_name(repo: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(repo.as_bytes());
+    format!(
+        "{}-{}.git",
+        repo_slug(repo),
+        atem_client::encoding::hex(&digest[..4])
+    )
+}
+
 /// A repo's short, readable name for a default spot (`<repo-slug>-<ws-id>`):
 /// its key's last segment, each character outside `[a-z0-9._-]` as `-`,
 /// no leading `.`, at most [`MAX_SLUG_BYTES`] bytes; `repo` when nothing
 /// is left. Not unique across repos (two repos may share a last segment):
-/// the workspace id makes the spot unique.
+/// the workspace id makes the spot unique, and a bare clone's name adds a
+/// hash of the key ([`bare_name`]).
 pub fn repo_slug(repo: &str) -> String {
     let last = repo.rsplit('/').next().unwrap_or(repo);
     let slug: String = last
@@ -976,4 +1129,18 @@ pub fn repo_slug(repo: &str) -> String {
     } else {
         slug.to_string()
     }
+}
+
+/// `text` on one line for `runtime.log` (its control characters as spaces),
+/// at most 512 bytes of it.
+pub fn one_line(text: &str) -> String {
+    let mut line = String::new();
+    for c in text.trim().chars() {
+        if line.len() + c.len_utf8() > 512 {
+            line.push('…');
+            break;
+        }
+        line.push(if c.is_control() { ' ' } else { c });
+    }
+    line
 }

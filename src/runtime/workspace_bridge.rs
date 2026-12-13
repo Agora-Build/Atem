@@ -3,15 +3,23 @@
 //!
 //! - a launch names its workspace ([`WorkspaceSpec`]): a recorded one by
 //!   its id, or an existing directory under a root as `{root, path}`
-//!   (recorded the first time it is used); `{create}` waits for created
-//!   workspaces. It is checked on disk now, its project read from the
-//!   directory off the pass (ruling R7:
+//!   (recorded the first time it is used). It is checked on disk now, its
+//!   project read from the directory off the pass (ruling R7:
 //!   [`DirFactsCache`](crate::runtime::workspace_launch::DirFactsCache);
 //!   `busy` while
 //!   it's being read), and a scoped caller's `projects` scope must hold
 //!   that project; its guard and its worker check it again at the spawn
 //!   boundary from fresh content ([`ResolvedWorkspace::still`], the
 //!   worker's identity check);
+//! - or it asks for one to be created (`{create}`: [`HostBridge::launch_create`]):
+//!   what needs no disk is checked at once (the repo `[[repos]]` lists, a
+//!   ref its patterns allow, the place's form, the caller's scope over the
+//!   new workspace's project, `[workspaces] max`), with one look at the
+//!   place and at the free space there; the launch is reserved `starting`
+//!   and the workspace prepared off the pass
+//!   ([`prepare`](crate::runtime::workspaces::prepare)), then the launch is
+//!   handed to the launcher as any other once its workspace is `ready`, its
+//!   facts read from it, or fails with the reason;
 //! - a session's workspace is its record's id (`BrokerSession::workspace_id`,
 //!   from its worker's spec and record); a route reaches a session of its
 //!   profile's provider whose workspace is under a configured root, and,
@@ -31,17 +39,49 @@
 //! Refusals sent to a remote caller name no path: only fixed details
 //! ([`crate::runtime::workspaces::PathRefusal::detail`]'s and this
 //! module's).
+use super::workspace_lifecycle::BEING_DELETED;
 use super::*;
 use crate::runtime::collab::SendWorkspace;
-use crate::runtime::host_work::Route;
-use crate::runtime::workspace_launch::{DirFacts, locate_local};
-use crate::runtime::workspaces::{
-    Resolved, Roots, StoreError, Validity, WorkspaceDb, WorkspaceRow, repos_dir,
+use crate::runtime::host_work::{Route, ref_allowed};
+use crate::runtime::workspace_launch::{
+    CODEX_REPO_CONFIG_OFF, DirFacts, LaunchedWorkspace, codex_refused, locate_local,
 };
-use atem_client::session::workspace::{RootPath, WorkspaceSpec, WorkspaceState};
+use crate::runtime::workspaces::git::Git;
+use crate::runtime::workspaces::prepare::{CreateKind, CreatePlan, Prepared};
+use crate::runtime::workspaces::{
+    PathRefusal, Resolved, Roots, StoreError, Validity, WorkspaceDb, WorkspaceRow,
+    new_workspace_id, repos_dir,
+};
+use atem_client::session::workspace::{CreateSpec, RootPath, WorkspaceState};
 
-/// `{create}`, until created workspaces are built.
-pub(in crate::runtime) const CREATE_NOT_YET: &str = "creating workspaces isn't available yet";
+/// `atem message send --launch --create`: a local launch on message creates
+/// no workspace yet (a remote `host_launch` does).
+pub(in crate::runtime) const LOCAL_CREATE_NOT_YET: &str =
+    "--create isn't available for a launch on message yet";
+/// A workspace to create named where an existing one is looked for (only
+/// `host_launch` creates one: `launch_create`).
+const CREATE_ONLY_AT_LAUNCH: &str = "a workspace is created only by a launch";
+/// A `{create}` naming a repo `[[repos]]` doesn't list.
+const REPO_NOT_LISTED: &str = "not a repo this host may clone";
+/// A `{create}` whose ref its repo's patterns don't allow.
+const REF_NOT_ALLOWED: &str = crate::runtime::workspaces::prepare::REF_NOT_ALLOWED;
+/// A launch waiting for its workspace when hosting is switched off.
+const CREATE_HOSTING_OFF: &str = "hosting was switched off before its workspace was ready";
+/// A launch waiting for its workspace at a receipt-database fault.
+const CREATE_FAULT: &str = "the host's records failed before its workspace was ready";
+/// A launch whose workspace got ready while its sender (not a delegated
+/// one) had no channel, and none came back before its expiry.
+const SENDER_AWAY: &str = "its sender wasn't connected when its workspace was ready";
+/// A launch whose sender (not a delegated one) was fenced (§H: its control
+/// generation raised) while its workspace was prepared.
+const CONTROL_CHANGED: &str = "its sender's control changed while its workspace was prepared";
+/// A launch past its expiry, its workspace not ready.
+const EXPIRED_UNREADY: &str = "it expired before its workspace was ready";
+/// A launch past its expiry, its workspace ready, while it waited for its
+/// scope's comparison, its class or a removal's hold.
+const EXPIRED_WAITING: &str = "it expired before it could start";
+/// `[workspaces] max` created workspaces exist (or are being prepared).
+const CREATED_FULL: &str = crate::runtime::workspaces::prepare::FULL;
 /// A workspace whose directory's project is being read off the pass
 /// (ruling R7): asked again shortly, it answers.
 pub(in crate::runtime) const READING_PROJECT: &str = "reading the workspace's project";
@@ -50,7 +90,7 @@ pub(in crate::runtime) const READING_PROJECT: &str = "reading the workspace's pr
 /// again shortly, it reads again.
 pub(in crate::runtime) const PROJECT_UNREAD: &str = "the workspace's project couldn't be read";
 /// A workspace id no live record has (or whose directory is gone).
-const NO_SUCH_WORKSPACE: &str = "no such workspace";
+const NO_SUCH_WORKSPACE: &str = crate::runtime::workspaces::lifecycle::NO_SUCH_WORKSPACE;
 /// A root itself, which is never a workspace (Atem's reading; the wire's
 /// `{root, path}` never names it, and a record of one, left by an earlier
 /// build, isn't launched).
@@ -60,7 +100,7 @@ const WORKSPACE_DELETED: &str = "the workspace was deleted";
 /// A created workspace whose preparation failed.
 const WORKSPACE_FAILED: &str = "the workspace failed to be prepared";
 /// A created workspace still being prepared.
-const WORKSPACE_PREPARING: &str = "the workspace is being prepared";
+const WORKSPACE_PREPARING: &str = crate::runtime::workspaces::lifecycle::PREPARING;
 /// The workspace records can't be read or written now.
 pub(in crate::runtime) const RECORDS_UNAVAILABLE: &str = "workspace records unavailable";
 /// A record that decides which workspace a directory is can't be checked
@@ -68,13 +108,14 @@ pub(in crate::runtime) const RECORDS_UNAVAILABLE: &str = "workspace records unav
 const RECORD_UNCHECKED: &str = "the workspace's record can't be checked";
 /// A recorded workspace whose directory can't be checked on disk now
 /// (`Validity::Unusable`): asked again later, it may be.
-const WORKSPACE_UNCHECKED: &str = "the workspace can't be checked now";
+const WORKSPACE_UNCHECKED: &str = crate::runtime::workspaces::lifecycle::UNCHECKED;
 /// The configured roots don't check on disk now.
 pub(in crate::runtime) const ROOTS_UNAVAILABLE: &str = "workspace roots unavailable";
 /// A scoped caller's `projects` don't hold the workspace's project.
 const OUT_OF_SCOPE: &str = "the workspace's project isn't in the caller's scope";
 /// A scoped caller's comparison with the workspace's project is pending.
-const SCOPE_PENDING: &str = "the workspace's project is being compared with the caller's scope";
+pub(in crate::runtime) const SCOPE_PENDING: &str =
+    "the workspace's project is being compared with the caller's scope";
 /// A send with `--launch` whose route needs a workspace it doesn't name.
 pub(in crate::runtime) const LAUNCH_NEEDS_WORKSPACE: &str =
     "--launch needs --workspace, --path or --create";
@@ -82,14 +123,23 @@ pub(in crate::runtime) const LAUNCH_NEEDS_WORKSPACE: &str =
 pub(in crate::runtime) fn forbidden(detail: &'static str) -> HostWorkError {
     HostWorkError {
         code: "forbidden",
-        detail: Some(detail),
+        detail: Some(detail.into()),
     }
 }
 
 pub(in crate::runtime) fn busy(detail: &'static str) -> HostWorkError {
     HostWorkError {
         code: "busy",
-        detail: Some(detail),
+        detail: Some(detail.into()),
+    }
+}
+
+/// `error`'s fixed detail (a refusal's own text, none made for it), else
+/// its code.
+fn static_detail(error: &HostWorkError) -> &'static str {
+    match error.detail {
+        Some(std::borrow::Cow::Borrowed(detail)) => detail,
+        _ => error.code,
     }
 }
 
@@ -151,10 +201,12 @@ impl From<HostWorkError> for LaunchWorkspaceError {
     /// the rest may clear. (The read of the project, which waits, is told
     /// apart where it is asked for: `local_launch_workspace`.)
     fn from(error: HostWorkError) -> Self {
-        let detail = error.detail.unwrap_or(error.code);
         match error.code {
-            "forbidden" => Self::Refused(format!("the launch's workspace: {detail}")),
-            _ => Self::Unavailable(detail),
+            "forbidden" => Self::Refused(format!(
+                "the launch's workspace: {}",
+                error.detail.as_deref().unwrap_or(error.code)
+            )),
+            _ => Self::Unavailable(static_detail(&error)),
         }
     }
 }
@@ -175,6 +227,42 @@ pub(in crate::runtime) enum HostLaunchWorkspace {
     /// no root, a workspace the route doesn't reach, one deleted or failed):
     /// the recipient is refused `forbidden`, why in `runtime.log`.
     Refused(String),
+}
+
+/// A launch whose workspace is being created ([`HostBridge::launch_create`]):
+/// its order, its workspace's id, and, once that is ready, the directory and
+/// its facts, while what can clear holds the launch (its sender connected,
+/// its caller's scope compared, its class decided:
+/// [`HostBridge::hand_create`]).
+pub(in crate::runtime) struct CreateLaunch {
+    order: LaunchOrder,
+    id: String,
+    /// Where its workspace goes (its directory once made).
+    spot: PathBuf,
+    ready: Option<(Resolved, DirFacts)>,
+    /// Its workspace ready, its sender (not a delegated one) had no channel
+    /// at the last hand-off: it waits for one.
+    away: bool,
+}
+
+impl CreateLaunch {
+    /// Whether its workspace is ready and it waits for its sender's
+    /// channel (tests).
+    #[cfg(test)]
+    pub(in crate::runtime) fn waits_for_sender(&self) -> bool {
+        self.ready.is_some() && self.away
+    }
+
+    /// It as a session in its workspace (a removal waits for it).
+    pub(in crate::runtime) fn live(&self) -> crate::runtime::workspaces::lifecycle::LiveSession {
+        crate::runtime::workspaces::lifecycle::LiveSession {
+            workspace_id: Some(self.id.clone()),
+            cwd: match &self.ready {
+                Some((at, _)) => at.dir().to_path_buf(),
+                None => self.spot.clone(),
+            },
+        }
+    }
 }
 
 /// Why a route has no directory for a launch ([`HostBridge::route_spot`]).
@@ -257,7 +345,7 @@ impl HostBridge {
 
     /// `at`'s facts (its project, the clones on its way down), read off the
     /// pass (ruling R7): none while they're being read.
-    fn dir_facts(&self, at: &Resolved) -> Option<DirFacts> {
+    pub(in crate::runtime) fn dir_facts(&self, at: &Resolved) -> Option<DirFacts> {
         self.work
             .facts
             .lock()
@@ -315,15 +403,22 @@ impl HostBridge {
     ///   (`WorkspaceStore::validated`), its spot noted;
     /// - `{root, path}`: an existing directory under that root
     ///   ([`Roots::existing`]);
-    /// - `{create}`: `busy` until created workspaces are built.
+    /// - `{create}`: never here (`host_launch` creates it,
+    ///   [`HostBridge::launch_create`]).
     fn locate_workspace(
         &mut self,
         spec: &WorkspaceSpec,
     ) -> Result<(Roots, Resolved, Option<String>), HostWorkError> {
         let roots = self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
         let (at, recorded) = match spec {
-            WorkspaceSpec::Create { .. } => return Err(busy(CREATE_NOT_YET)),
+            // `host_launch` takes it apart (`launch_create`).
+            WorkspaceSpec::Create { .. } => return Err(forbidden(CREATE_ONLY_AT_LAUNCH)),
             WorkspaceSpec::Id { id } => {
+                // One a delete or the expiry is removing: never a session
+                // there.
+                if self.work.lifecycle.held(id) {
+                    return Err(busy(BEING_DELETED));
+                }
                 let validity = {
                     let db = self.workspace_db().ok_or(busy(RECORDS_UNAVAILABLE))?;
                     let store = db.store();
@@ -407,10 +502,14 @@ impl HostBridge {
             .record_existing(roots, at, facts.project.as_deref(), host_now().wall_ms)
             .map_err(|error| match error {
                 StoreError::Busy => busy(RECORD_UNCHECKED),
-                StoreError::Db(_) => busy(RECORDS_UNAVAILABLE),
+                StoreError::Db(_) | StoreError::Full => busy(RECORDS_UNAVAILABLE),
                 StoreError::Root => forbidden(ROOT_ITSELF),
             })?;
         launchable(&row)?;
+        // One a delete or the expiry is removing: never a session there.
+        if self.work.lifecycle.held(&row.id) {
+            return Err(busy(BEING_DELETED));
+        }
         Ok(ResolvedWorkspace::of(
             at,
             row.id,
@@ -577,7 +676,7 @@ impl HostBridge {
                     &facts,
                 )?);
             }
-            Some(SendWorkspace::Create { .. }) => return Err(Refused(CREATE_NOT_YET.into())),
+            Some(SendWorkspace::Create { .. }) => return Err(Refused(LOCAL_CREATE_NOT_YET.into())),
             Some(SendWorkspace::Path(path)) => {
                 let roots = self
                     .work_roots()
@@ -698,13 +797,14 @@ impl HostBridge {
                 return HostLaunchWorkspace::Refused(format!(
                     "route `{}`'s workspace: {}",
                     route.id,
-                    refusal.detail.unwrap_or(refusal.code)
+                    refusal.detail.as_deref().unwrap_or(refusal.code)
                 ));
             }
             Err(refusal) => {
-                return HostLaunchWorkspace::Unavailable(
-                    refusal.detail.unwrap_or(RECORDS_UNAVAILABLE),
-                );
+                return HostLaunchWorkspace::Unavailable(match refusal.detail {
+                    Some(std::borrow::Cow::Borrowed(detail)) => detail,
+                    _ => RECORDS_UNAVAILABLE,
+                });
             }
         };
         // The workspace whose record it is (a created one enclosing it,
@@ -762,6 +862,460 @@ impl HostBridge {
         }
         for id in missing {
             self.note_spot(&id);
+        }
+    }
+
+    /// `order`'s launch into the workspace `create` asks for
+    /// (designs/agent-workspaces.md §4): checked as
+    /// [`HostBridge::plan_create`] says, nothing made yet; then its record
+    /// reserved `starting` (its workspace's id known, its project once read
+    /// from the directory) and the workspace's preparation queued. A retry
+    /// of the request is answered from that record. The launch goes to the
+    /// launcher once its workspace is ready, or fails with the reason
+    /// ([`HostBridge::prepare_pass`]).
+    pub(super) fn launch_create(
+        &mut self,
+        order: LaunchOrder,
+        create: &CreateSpec,
+    ) -> Result<ResultBody, HostWorkError> {
+        let id = self.fresh_workspace_id()?;
+        let plan = self.plan_create(&order.sender, create, &id)?;
+        // Codex in a clone of a repo whose configuration stays out (owner
+        // decision 2026-12-12): refused before anything is made.
+        if let CreateKind::Git { repo, .. } = &plan.kind
+            && codex_refused(&order.profile.provider, !repo.agent_config)
+        {
+            return Err(forbidden(CODEX_REPO_CONFIG_OFF));
+        }
+        let store = self.work.store.as_ref().ok_or("busy")?;
+        let workspace = LaunchedWorkspace {
+            id: id.clone(),
+            project: None,
+            created: true,
+            handed: false,
+        };
+        // Its principal's control state is kept while it waits: the
+        // generation it was accepted under is compared at its hand-off.
+        self.host.keep_principal(&order.principal);
+        store
+            .reserve_launch(&order.record(Some(workspace)))
+            .map_err(|_| "busy")?;
+        let status = order.status.clone();
+        let spot = plan
+            .roots
+            .spot_of(
+                plan.at.as_ref(),
+                plan.name.as_deref(),
+                plan.kind.repo(),
+                &plan.id,
+            )
+            .map(|(_, _, dir)| dir)
+            .unwrap_or_default();
+        self.work.preparing.add(order.request_id.clone(), plan);
+        self.work.creates.insert(
+            order.request_id.clone(),
+            CreateLaunch {
+                order,
+                id,
+                spot,
+                ready: None,
+                away: false,
+            },
+        );
+        Ok(ResultBody::Launch { launch: status })
+    }
+
+    /// A workspace id no record has had and no preparation holds.
+    fn fresh_workspace_id(&mut self) -> Result<String, HostWorkError> {
+        let preparing = self.work.preparing.ids();
+        let db = self.workspace_db().ok_or(busy(RECORDS_UNAVAILABLE))?;
+        loop {
+            let id = new_workspace_id();
+            let taken = db
+                .store()
+                .by_id(&id)
+                .map_err(|_| busy(RECORDS_UNAVAILABLE))?
+                .is_some();
+            if !taken && !preparing.contains(&id) {
+                return Ok(id);
+            }
+        }
+    }
+
+    /// What workspace `id`, which `create` asks for `a`'s launch, will be
+    /// (its preparation's plan), checked with no walk of the disk:
+    ///
+    /// - what: a repo `[[repos]]` lists (`forbidden` else), at a ref its
+    ///   patterns allow (`forbidden` else), on a new `branch` if named (its
+    ///   form is the wire's); else an empty directory;
+    /// - where: `{root, path}` (a configured root, a path a request may
+    ///   name) or the default spot ([`Roots::spot_of`]: `forbidden` with its
+    ///   fixed detail);
+    /// - `a`'s scope over its project, before anything is made: the repo's
+    ///   key, or an empty directory's `local:<its name>` (one the default
+    ///   spot names by its new id is in no `projects` scope); read again
+    ///   from the directory once made ([`HostBridge::hand_create`]);
+    /// - one look at the place (`forbidden`, "the path already exists");
+    /// - `busy` when `[workspaces] max` created workspaces exist or are
+    ///   being prepared.
+    ///
+    /// The preparation checks the place again, walking it from its root,
+    /// and the free space there (`[workspaces] min_free_gb`: its launch
+    /// fails with the reason).
+    fn plan_create(
+        &mut self,
+        a: &Sender,
+        create: &CreateSpec,
+        id: &str,
+    ) -> Result<CreatePlan, HostWorkError> {
+        let roots = self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
+        let kind = match (&create.repo, &create.git_ref) {
+            (Some(repo), Some(r)) => {
+                let listed = self
+                    .work
+                    .config
+                    .repos
+                    .iter()
+                    .find(|listed| listed.repo == *repo)
+                    .ok_or(forbidden(REPO_NOT_LISTED))?;
+                if !ref_allowed(&listed.refs, r.name()) {
+                    return Err(forbidden(REF_NOT_ALLOWED));
+                }
+                CreateKind::Git {
+                    repo: listed.clone(),
+                    r: r.clone(),
+                    branch: create.branch.clone(),
+                }
+            }
+            _ => CreateKind::Empty,
+        };
+        let at = create
+            .root
+            .clone()
+            .zip(create.path.clone())
+            .map(|(root, path)| RootPath { root, path });
+        let (_, path, dir) = roots
+            .spot_of(at.as_ref(), create.name.as_deref(), kind.repo(), id)
+            .map_err(|refusal| forbidden(refusal.detail()))?;
+        let project = match &kind {
+            CreateKind::Git { repo, .. } => repo.repo.clone(),
+            // Named by its new id: in no `projects` scope.
+            CreateKind::Empty if at.is_none() && create.name.is_none() && projects_scoped(a) => {
+                return Err(forbidden(OUT_OF_SCOPE));
+            }
+            CreateKind::Empty => {
+                atem_client::project::local_project_key(path.rsplit('/').next().unwrap_or(&path))
+            }
+        };
+        self.workspace_in_scope(a, Some(&project))?;
+        if std::fs::symlink_metadata(&dir).is_ok() {
+            return Err(forbidden(PathRefusal::Exists.detail()));
+        }
+        let max = self.work.config.workspaces.max as usize;
+        let mut ids = self
+            .workspace_db()
+            .ok_or(busy(RECORDS_UNAVAILABLE))?
+            .store()
+            .created_ids()
+            .map_err(|_| busy(RECORDS_UNAVAILABLE))?;
+        ids.extend(self.work.preparing.ids());
+        if ids.len() >= max {
+            return Err(busy(CREATED_FULL));
+        }
+        let min_free_gb = u64::from(self.work.config.workspaces.min_free_gb);
+        Ok(CreatePlan {
+            id: id.to_string(),
+            roots,
+            at,
+            name: create.name.clone(),
+            kind,
+            state: self.workspace_state(),
+            config_dir: self.work.dir.clone(),
+            created_by: a.name(),
+            max,
+            min_free_gb,
+            git: Git::default(),
+            abandoned: Default::default(),
+            #[cfg(test)]
+            free_gb: self.work.free_gb,
+        })
+    }
+
+    /// The workspaces being created, each pass: the last run's left
+    /// `preparing` settled first (once hosting is on and its roots read:
+    /// none prepared before), what ended since collected (a ready one's directory and
+    /// facts kept for its launch, a failed one's launch failed with the
+    /// reason), and the launches whose workspace is ready handed on
+    /// ([`HostBridge::hand_create`]), those past their expiry failed.
+    pub(in crate::runtime) fn prepare_pass(&mut self) {
+        // Hosting switched off (a file that loads with `enabled = false`)
+        // or a receipt-database fault fences what waits for a workspace,
+        // as the other launches' fences do: the preparations not started
+        // dropped, the launches failed (a file that doesn't load is waited
+        // out).
+        let fenced =
+            self.work.error || (!self.work.config.enabled && self.work.config_problem.is_none());
+        if fenced && !self.work.creates.is_empty() {
+            self.work.preparing.cancel_all();
+            let why = if self.work.error {
+                CREATE_FAULT
+            } else {
+                CREATE_HOSTING_OFF
+            };
+            let requests: Vec<String> = self.work.creates.keys().cloned().collect();
+            for request in requests {
+                self.fail_create(&request, why);
+            }
+        }
+        // With hosting on, the roots as the configuration's load checked
+        // them (no check of the disk here); the sessions and launches in
+        // flight as the holds have them (the adopted workers among them: no
+        // pass runs before the start's adoptions ended).
+        if self.work.preparing.settle_due()
+            && self.hosting_enabled()
+            && let Ok(roots) = self.work_roots()
+        {
+            let state = self.workspace_state();
+            let holds = self.work.lifecycle.holds();
+            self.work
+                .preparing
+                .start_settle(state, roots, Git::default(), holds);
+        }
+        for (request, prepared) in self.work.preparing.pass() {
+            self.work.lists.records_changed();
+            match prepared {
+                Prepared::Ready { id, at, facts } => {
+                    if self.workspace_db().is_some() {
+                        self.refresh_spot(&id);
+                    }
+                    if let Some(create) = self.work.creates.get_mut(&request) {
+                        create.ready = Some((at, facts));
+                    }
+                }
+                // Its line (with Git's words) in runtime.log already.
+                Prepared::Failed { reason } => {
+                    self.fail_create(
+                        &request,
+                        &format!("its workspace couldn't be created: {reason}"),
+                    );
+                }
+            }
+        }
+        if self.work.creates.is_empty() {
+            return;
+        }
+        let now = host_now().wall_ms;
+        let due: Vec<String> = self
+            .work
+            .creates
+            .iter()
+            .filter(|(_, c)| c.ready.is_some() || now >= c.order.expires_at)
+            .map(|(request, _)| request.clone())
+            .collect();
+        for request in due {
+            self.hand_create(&request, now);
+        }
+    }
+
+    /// Launch `request`, its workspace ready, handed to the launcher as any
+    /// launch is ([`HostBridge::hand_launch`]), its record naming the
+    /// project read from the workspace, once its class is decided (waits
+    /// while it can't be: never a v1 launch in its place), its sender is
+    /// connected, and its caller's scope holds that project (a comparison
+    /// pending waits; one the scope doesn't hold, or a project that couldn't
+    /// be read for a caller scoped to `projects`, fails it). A delegated
+    /// sender's launch goes as accepted (no channel of its sender needed:
+    /// design I.4.3); any other is bound to its principal's current
+    /// authority on a live channel ([`HostBridge::create_sender`]: the one
+    /// it came on, or another, as after a reconnect), checked as at a new
+    /// launch, and with none it waits for one (Atem's reading, for
+    /// Astation); its principal's control generation must still be the one
+    /// it was accepted under ([`CONTROL_CHANGED`] else: a §H fence during
+    /// the preparation rejects it, whatever channel it would go on). Past
+    /// its expiry, still waiting, it fails ([`EXPIRED_UNREADY`], or with its
+    /// workspace ready [`SENDER_AWAY`] when it waited for its sender, else
+    /// [`EXPIRED_WAITING`]); its workspace stays, as any created one.
+    fn hand_create(&mut self, request: &str, now: u64) {
+        let Some(create) = self.work.creates.get(request) else {
+            return;
+        };
+        if now >= create.order.expires_at {
+            let why = match (create.ready.is_some(), create.away) {
+                (false, _) => EXPIRED_UNREADY,
+                (true, true) => SENDER_AWAY,
+                (true, false) => EXPIRED_WAITING,
+            };
+            return self.fail_create(request, why);
+        }
+        let Some((at, facts)) = create.ready.clone() else {
+            return;
+        };
+        // Being removed: not handed on while it is (the removal counts
+        // this launch as a session in it, so it is refused, and lets go).
+        if self.work.lifecycle.held(&create.id) {
+            return;
+        }
+        let (accepted, profile, expires_at) = (
+            create.order.sender.clone(),
+            create.order.profile.clone(),
+            create.order.expires_at,
+        );
+        let ws = ResolvedWorkspace::of(
+            &at,
+            create.id.clone(),
+            &facts,
+            &self.work.config,
+            &self.repos_dir(),
+        );
+        if codex_refused(&profile.provider, ws.no_repo_config) {
+            return self.fail_create(request, CODEX_REPO_CONFIG_OFF);
+        }
+        let permit = Arc::new(AtomicBool::new(true));
+        let Ok(delegated) = self.delegated_launch(&accepted, &profile, &ws, expires_at, &permit)
+        else {
+            return;
+        };
+        // Its sender: as accepted for a delegated one, else bound now, once
+        // its principal's control generation is still the one it was
+        // accepted under (§H: a fence meanwhile rejects it, as it does a
+        // launch waiting for its spawn).
+        if delegated.is_none() {
+            let order = &self.work.creates[request].order;
+            if self.host.control_gen(&order.principal) != order.control_gen {
+                return self.fail_create(request, CONTROL_CHANGED);
+            }
+        }
+        let bound = match delegated {
+            Some(_) => None,
+            None => match self.create_sender(request) {
+                Some(bound) => Some(bound),
+                None => {
+                    if let Some(create) = self.work.creates.get_mut(request) {
+                        create.away = true;
+                    }
+                    return;
+                }
+            },
+        };
+        if let Some(create) = self.work.creates.get_mut(request) {
+            create.away = false;
+        }
+        let sender = bound.as_ref().map_or(&accepted, |(_, a)| a);
+        if facts.project.is_none() && projects_scoped(sender) {
+            return self.fail_create(request, PROJECT_UNREAD);
+        }
+        match self.workspace_in_scope(sender, facts.project.as_deref()) {
+            Ok(()) => {}
+            Err(refusal) if refusal.code == "forbidden" => {
+                return self.fail_create(request, OUT_OF_SCOPE);
+            }
+            // Compared once the hash is made.
+            Err(_) => return,
+        }
+        let Some(store) = self.work.store.as_ref() else {
+            return;
+        };
+        let mut create = self.work.creates.remove(request).expect("checked above");
+        if let Some((attachment, sender)) = bound {
+            create.order.attachment = attachment;
+            create.order.sender = sender;
+        }
+        // Handed on from here: written before the launcher has it, so a
+        // start that finds a create's launch not marked so knows it never
+        // spawned.
+        let workspace = LaunchedWorkspace {
+            created: true,
+            handed: true,
+            ..ws.launched()
+        };
+        if store
+            .save_launch(&create.order.record(Some(workspace)))
+            .is_err()
+        {
+            self.work_fail();
+            return;
+        }
+        self.hand_launch(create.order, ws, delegated, permit);
+    }
+
+    /// Launch `request`'s sender now, a launch that isn't a delegated
+    /// sender's (final review I1): its principal's current authority on the
+    /// channel it came on, else on another live channel of that principal (a
+    /// phone that backgrounded and reconnected, or polls on a new one), each
+    /// checked as at a new launch (its profile still configured as it was
+    /// accepted, and allowed to that authority, a service not refused for
+    /// its control standing); its attachment and that authority. None while
+    /// its principal has no such channel; another principal's channel never
+    /// takes it.
+    fn create_sender(&mut self, request: &str) -> Option<(String, Sender)> {
+        let create = self.work.creates.get(request)?;
+        let (principal, profile, came_on) = (
+            create.order.principal.clone(),
+            create.order.profile.clone(),
+            create.order.attachment.clone(),
+        );
+        let attachments: Vec<String> = std::iter::once(came_on)
+            .chain(self.work_attachments())
+            .collect();
+        for attachment in attachments {
+            let Some(a) = self.work_authority(&attachment) else {
+                continue;
+            };
+            if a.name() == principal
+                && self.service_refused(&a).is_ok()
+                && self.work.config.profile(&profile.id) == Some(&profile)
+                && self.profile_allowed(&profile, &a, true)
+            {
+                return Some((attachment, a));
+            }
+        }
+        None
+    }
+
+    /// The principals of the launches waiting for the workspace they create
+    /// (their control states kept meanwhile: `SessionHost::keep_principals`).
+    pub(super) fn create_principals(&self) -> Vec<String> {
+        self.work
+            .creates
+            .values()
+            .map(|c| c.order.principal.clone())
+            .collect()
+    }
+
+    /// Whether a workspace's preparation job runs: a restart waits for it,
+    /// as for a session starting (never for a ready workspace whose launch
+    /// waits for its scope's comparison or its sender's class, nor for one
+    /// waiting for its turn).
+    pub(in crate::runtime) fn creating_workspaces(&self) -> bool {
+        self.work.preparing.busy()
+    }
+
+    /// Launch `request`, waiting for the workspace it creates, failed with
+    /// `why` (nothing started; its preparation dropped if it hadn't begun,
+    /// one under way going on, what it makes kept): its record `failed`
+    /// with `why` as its detail (`host_launch_query` shows it: a fixed text
+    /// naming no path), and in `runtime.log`.
+    fn fail_create(&mut self, request: &str, why: &str) {
+        if self.work.creates.remove(request).is_none() {
+            return;
+        }
+        self.work.preparing.cancel(request);
+        eprintln!("atem runtime: launch {request} failed: {why}");
+        let result = (|| -> anyhow::Result<()> {
+            let store = self
+                .work
+                .store
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no work store"))?;
+            let mut record = store
+                .launch(request)?
+                .ok_or_else(|| anyhow::anyhow!("missing launch"))?;
+            record.status.state = LaunchState::Failed;
+            record.status.detail = hw::failure_detail_ok(why).then(|| why.to_string());
+            store.save_launch(&record)
+        })();
+        if result.is_err() {
+            self.work_fail();
         }
     }
 

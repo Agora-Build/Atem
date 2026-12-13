@@ -1524,7 +1524,7 @@ impl HostBridge {
                 bail!("{problem}");
             }
             if matches!(workspace, collab::SendWorkspace::Create { .. }) {
-                bail!("{}", super::workspace_bridge::CREATE_NOT_YET);
+                bail!("{}", super::workspace_bridge::LOCAL_CREATE_NOT_YET);
             }
         }
         // Other hosts (host senders, with `host.senders` on): the plan

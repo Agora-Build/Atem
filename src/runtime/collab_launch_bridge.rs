@@ -182,6 +182,7 @@ impl HostBridge {
                     session_id: SessionId::new().to_string(),
                     process_gen: uuid::Uuid::new_v4().to_string(),
                     state: LaunchState::Starting,
+                    detail: None,
                 },
                 workspace: Some(workspace.launched()),
             };

@@ -3,8 +3,8 @@
 //! remount, a restore or a reused inode changes them):
 //!
 //! - a Git workspace Atem created is a worktree of one of Atem's bare
-//!   clones (`<state>/repos/<slug>.git`): its `.git` is a file whose
-//!   `gitdir:` names `<state>/repos/<slug>.git/worktrees/<name>`
+//!   clones (`<state>/repos/<slug>-<8 hex>.git`): its `.git` is a file whose
+//!   `gitdir:` names `<state>/repos/<slug>-<8 hex>.git/worktrees/<name>`
 //!   ([`atem_clone_of`]). A launch asks [`created_clones_on`] for every
 //!   such clone its directory is, or is inside (the repo's own agent
 //!   configuration loads only if each of them allows it);
@@ -27,9 +27,10 @@ const MAX_GITFILE: u64 = 4096;
 /// A worktree of one of Atem's bare clones.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloneInfo {
-    /// The bare clone (`<repos>/<slug>.git`).
+    /// The bare clone (`<repos>/<slug>-<8 hex>.git`).
     pub bare: PathBuf,
-    /// The bare clone's name in the store (`<slug>.git`; lossily UTF-8).
+    /// The bare clone's name in the store (`<slug>-<8 hex>.git`; lossily
+    /// UTF-8).
     pub bare_name: String,
     /// The worktree's name in it (`<bare>/worktrees/<name>`; lossily
     /// UTF-8).
@@ -56,8 +57,8 @@ enum GitFile {
 /// 4 KiB, read as bytes: `gitdir: <path>`, its trailing CR and LF dropped
 /// as Git drops them, one line, no NUL (a relative path read from `dir`, as
 /// `worktree.useRelativePaths` writes it), naming
-/// `<slug>.git/worktrees/<name>` under `repos_dir`, normalized by name or
-/// canonicalized (either spelling of either path: a worktree whose
+/// `<slug>-<8 hex>.git/worktrees/<name>` under `repos_dir`, normalized by
+/// name or canonicalized (either spelling of either path: a worktree whose
 /// metadata is gone still counts, the safe direction for a launch).
 pub fn atem_clone_of(dir: &Path, repos_dir: &Path) -> Option<CloneInfo> {
     match git_file(dir, repos_dir, &|meta: &Metadata| meta.uid()) {
@@ -171,7 +172,7 @@ fn normalized(path: &Path) -> Option<PathBuf> {
     out.is_absolute().then_some(out)
 }
 
-/// `target` as `<store>/<slug>.git/worktrees/<name>`, exactly.
+/// `target` as `<store>/<slug>-<8 hex>.git/worktrees/<name>`, exactly.
 fn worktree_under(store: &Path, target: &Path) -> Option<CloneInfo> {
     let rel = target.strip_prefix(store).ok()?;
     let parts: Vec<&OsStr> = rel
@@ -233,8 +234,6 @@ pub const MARKER: &str = ".atem-workspace";
 
 /// Writes `dir`'s marker (0600, exactly `ws_id`), made new (never over an
 /// existing file or through a symlink), synced with its directory entry.
-// Created workspaces (Stage 2, agent-workspaces.md §8): a created non-Git workspace's marker.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn write_marker(dir: &Path, ws_id: &str) -> std::io::Result<()> {
     if !is_workspace_id(ws_id) {
         return Err(std::io::Error::new(

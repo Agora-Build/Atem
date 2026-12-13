@@ -25,11 +25,17 @@ enabled = false
 # `~` is your home. They are checked once enabled = true.
 [workspaces]
 roots = ["~/Dev"]
-# idle_days = 14          # idle expiry of Atem-made Git workspaces; 0 = never
-# max = 64                # Atem-made workspaces
-# min_free_gb = 10        # no new workspace below this much free disk
+# idle_days = 14          # an Atem-made Git workspace idle this long with nothing
+#                         # unsaved expires (checked daily); 0 = never. An Atem-made
+#                         # empty directory never expires; the same days bound how
+#                         # long an unused bare clone is kept.
+# max = 64                # Atem-made workspaces; more is refused (busy)
+# min_free_gb = 10        # no new workspace below this much free disk (the launch fails)
 #
 # What Atem may clone into a new workspace, with your own Git credentials.
+# A clone's own agent configuration stays out unless agent_config = true
+# (Claude Code starts with --setting-sources user --strict-mcp-config; Codex
+# is refused there).
 # [[repos]]
 # repo = "github.com/your-org/backend"        # the project key (normalized origin)
 # url = "git@github.com:your-org/backend.git" # how to clone it

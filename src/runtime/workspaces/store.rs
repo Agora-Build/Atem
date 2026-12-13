@@ -13,11 +13,15 @@
 //!
 //! A record holding an identity another directory has now gives it up
 //! (re-stamped where its own path proves it, else retired, with a
-//! `runtime.log` line: [`WorkspaceStore::displace`]), so no directory waits
-//! on a record that can't be its own. Only a record whose directory can't
-//! be told from the one asked about (no birth time to compare, its own
-//! path refused now) makes a lookup wait ([`StoreError::Busy`]). Retiring a
-//! record changes nothing on disk: Atem stops managing that directory.
+//! `runtime.log` line once the retirement commits:
+//! [`WorkspaceStore::displace`]), and a record whose content is found in a
+//! directory of another identity never claims it
+//! ([`WorkspaceStore::claim`]), so no directory waits on a record that
+//! can't be its own (ruling R9). Only a record whose directory can't be
+//! told from the one asked about (the same device and inode, no birth time
+//! to compare, its own path refused now) makes a lookup wait
+//! ([`StoreError::Busy`]). Retiring a record changes nothing on disk: Atem
+//! stops managing that directory.
 use anyhow::{Result, bail};
 use atem_client::session::workspace::{
     RefName, WorkspaceKind, WorkspaceState, is_project_key, is_repo_key, is_workspace_id,
@@ -33,11 +37,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::created::CloneInfo;
-use super::{DirId, PathRefusal, Resolved, Roots, Where, atem_clone_of, marker_id};
+use super::{DirId, PathRefusal, Resolved, Roots, Where, atem_clone_of, git_on_the_way, marker_id};
 
 /// A created Git workspace's clone, as its content names it: the bare
-/// clone's name in Atem's store (`<slug>.git`) and the worktree's name in
-/// it ([`super::CloneInfo`]).
+/// clone's name in Atem's store (`<slug>-<8 hex>.git`) and the worktree's
+/// name in it ([`super::CloneInfo`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloneName {
     pub bare: String,
@@ -81,6 +85,11 @@ pub struct WorkspaceRow {
     /// The repo's own agent configuration is loaded: false only for clones
     /// of repos with `agent_config = false`.
     pub agent_config: bool,
+    /// The commit a created Git workspace's worktree started from (its ref
+    /// as fetched then). For one made from a tag, what it reaches counts as
+    /// pushed while that tag still names it (`TagStart`). None for one with
+    /// no repo, or recorded before it was kept.
+    pub start: Option<String>,
 }
 
 /// What a record's directory is now ([`WorkspaceStore::validated`]).
@@ -110,6 +119,8 @@ pub enum StoreError {
     Busy,
     /// A root itself, which is never a workspace: nothing was recorded.
     Root,
+    /// `[workspaces] max` created workspaces exist: nothing was recorded.
+    Full,
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -124,6 +135,7 @@ impl std::fmt::Display for StoreError {
             Self::Db(e) => write!(f, "workspace records: {e}"),
             Self::Busy => f.write_str("the workspace's record can't be checked"),
             Self::Root => f.write_str("a workspace root itself is no workspace"),
+            Self::Full => f.write_str("the most workspaces Atem may create exist"),
         }
     }
 }
@@ -143,7 +155,13 @@ pub fn repos_dir(state: &Path) -> PathBuf {
 /// The `workspaces` table: one live record (not `deleted`) per directory
 /// (device and inode) and per clone; deleted ones kept, so an id is never
 /// reused. `dev`, `ino` and `born` (ns since the epoch) are stored as their
-/// 64 bits (SQLite's integers are signed).
+/// 64 bits (SQLite's integers are signed). `workspace_deletes`: each
+/// `workspace_delete` that deleted a workspace, by its `request_id` (what
+/// a retry is answered from; written with the record's `deleted`).
+/// `bare_clones`: when each of Atem's bare clones was first found with no
+/// worktree in its registry (`lifecycle::prune_bare`), until it has one
+/// again or is pruned. A `workspaces` table made before `start` was kept
+/// gains it ([`prepare`]), its rows none.
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,
@@ -166,6 +184,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     last_used INTEGER NOT NULL,
     reason TEXT,
     agent_config INTEGER NOT NULL CHECK (agent_config IN (0,1)),
+    start TEXT,
     CHECK ((ref_kind IS NULL) = (ref_name IS NULL)),
     CHECK (branch IS NULL OR ref_kind IS NOT NULL),
     CHECK ((clone_bare IS NULL) = (clone_worktree IS NULL)),
@@ -178,12 +197,33 @@ CREATE UNIQUE INDEX IF NOT EXISTS workspaces_live_dir
 CREATE UNIQUE INDEX IF NOT EXISTS workspaces_live_clone
     ON workspaces(clone_bare, clone_worktree)
     WHERE state != 'deleted' AND clone_bare IS NOT NULL;
+CREATE TABLE IF NOT EXISTS workspace_deletes (
+    request_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    discard INTEGER NOT NULL CHECK (discard IN (0,1)),
+    principal TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bare_clones (
+    name TEXT PRIMARY KEY,
+    empty_since INTEGER NOT NULL
+);
 ";
 
-/// The workspaces table in `db`, made if missing.
+/// The workspaces table in `db`, made if missing (one made before `start`
+/// was kept gains that column), in one IMMEDIATE transaction: two
+/// connections opening the file at once never both add it.
 pub fn prepare(db: &Connection) -> rusqlite::Result<()> {
-    let tx = db.unchecked_transaction()?;
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     tx.execute_batch(TABLES)?;
+    let has_start: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspaces') WHERE name='start')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_start {
+        tx.execute_batch("ALTER TABLE workspaces ADD COLUMN start TEXT")?;
+    }
     tx.commit()
 }
 
@@ -227,12 +267,17 @@ impl WorkspaceDb {
     pub fn store(&self) -> WorkspaceStore<'_> {
         WorkspaceStore::new(&self.db, &self.repos)
     }
+
+    /// Atem's bare clones (`<state>/repos`).
+    pub fn repos(&self) -> &Path {
+        &self.repos
+    }
 }
 
 const COLUMNS: &str = "id, root, path, dev, ino, born, kind, project, state, ref_kind,
     ref_name, branch, repo, clone_bare, clone_worktree, created_by, created_at, last_used,
-    reason, agent_config";
-const COLUMN_COUNT: usize = 20;
+    reason, agent_config, start";
+const COLUMN_COUNT: usize = 21;
 
 fn kind_text(kind: WorkspaceKind) -> &'static str {
     match kind {
@@ -334,6 +379,7 @@ fn parse_row(v: &[Value]) -> Option<WorkspaceRow> {
         1 => true,
         _ => return None,
     };
+    let start = opt_text(20)?;
     let fields_ok = git_ref.as_ref().is_none_or(RefName::valid)
         && branch.as_deref().is_none_or(ref_name_ok)
         && (branch.is_none() || git_ref.is_some())
@@ -343,6 +389,9 @@ fn parse_row(v: &[Value]) -> Option<WorkspaceRow> {
             .as_deref()
             .is_none_or(|p| !p.is_empty() && !p.chars().any(char::is_control))
         && reason.as_deref().is_none_or(reason_ok)
+        && start
+            .as_deref()
+            .is_none_or(|c| repo.is_some() && super::git::is_commit_id(c))
         && (kind == WorkspaceKind::Created
             || (git_ref.is_none() && repo.is_none() && created_by.is_none() && agent_config));
     if !fields_ok {
@@ -365,6 +414,7 @@ fn parse_row(v: &[Value]) -> Option<WorkspaceRow> {
         last_used,
         reason,
         agent_config,
+        start,
     })
 }
 
@@ -380,6 +430,11 @@ fn first_line(kind: &'static str, id: &str) -> bool {
         .map(|mut logged| logged.insert((kind, id.to_string())))
         .unwrap_or(false)
 }
+
+/// Tests: the records whose retirement `runtime.log` was told of, in order.
+#[cfg(test)]
+pub(super) static RETIREMENTS_LOGGED: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// One `runtime.log` line per unreadable record id, in this process.
 fn log_unreadable(id: &str) {
@@ -406,6 +461,29 @@ pub const UNREAD_PROJECT: &str = "";
 /// when it gave up a directory's identity it could no longer follow (its
 /// `runtime.log` line says why).
 pub const DIRECTORY_GONE: &str = "directory gone";
+/// Why a created workspace's record became `deleted` when Atem removed it:
+/// a `workspace_delete` that discarded nothing, one with `discard: true`
+/// that discarded work, or the daily expiry (`lifecycle.rs`).
+pub const DELETED: &str = "deleted";
+pub const DISCARDED: &str = "discarded";
+pub const EXPIRED: &str = "expired";
+/// Why it became `deleted` when Atem removed it from its place but
+/// couldn't remove what it set aside whole (`runtime.log` says what
+/// remains; the next start's sweep goes on).
+pub const PARTLY_REMOVED: &str = "partly removed";
+
+/// A `workspace_delete` that deleted its workspace, as recorded
+/// (`workspace_deletes`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteRequest {
+    pub request_id: String,
+    pub workspace_id: String,
+    pub discard: bool,
+    /// Its sender.
+    pub principal: String,
+    /// Unix ms on the host's wall clock.
+    pub at: u64,
+}
 
 /// Whether `new` is `old`'s directory renumbered by a remount (Linux): the
 /// same inode and birth time (both known), only the device changed.
@@ -421,12 +499,6 @@ fn remounted(old: &DirId, new: &DirId) -> bool {
 /// time both have (Linux keeps birth times; elsewhere none is proven so).
 fn born_proven(old: &DirId, new: &DirId) -> bool {
     cfg!(target_os = "linux") && old.born.is_some() && old.same(new) && old.born == new.born
-}
-
-/// Whether `a` and `b` name the same device and inode (the slot one live
-/// record holds), whatever their birth times.
-fn same_slot(a: &DirId, b: &DirId) -> bool {
-    a.dev == b.dev && a.ino == b.ino
 }
 
 /// The live record holding a directory, checked ([`WorkspaceStore::holder`]).
@@ -452,6 +524,10 @@ pub struct WorkspaceStore<'a> {
     db: &'a Connection,
     repos: &'a Path,
     disk: RefCell<Probed>,
+    /// The records this operation retired with a reason (`retire_logged`):
+    /// their `runtime.log` lines, written once its transaction commits
+    /// ([`WorkspaceStore::commit`]), never for a retirement rolled back.
+    retired: RefCell<Vec<(String, String)>>,
 }
 
 /// What the disk said about the paths one operation looks at, read before
@@ -495,6 +571,7 @@ impl<'a> WorkspaceStore<'a> {
             db,
             repos: repos_dir,
             disk: RefCell::new(Probed::default()),
+            retired: RefCell::new(Vec::new()),
         }
     }
 
@@ -504,10 +581,33 @@ impl<'a> WorkspaceStore<'a> {
         self.disk.borrow_mut().hook = Some(std::rc::Rc::new(hook));
     }
 
-    /// An operation's facts start being kept (until its scope ends).
+    /// An operation's facts start being kept (until its scope ends); no
+    /// retirement of an earlier one that didn't commit is logged.
     fn probing(&self) -> ProbeScope<'_, 'a> {
         self.disk.borrow_mut().keeping = true;
+        self.retired.borrow_mut().clear();
         ProbeScope(self)
+    }
+
+    /// `tx` (the operation's own, if it opened one) committed, then each
+    /// retirement it holds logged ([`WorkspaceStore::retire_logged`]). In a
+    /// transaction of the caller's (none here), they are logged now: the
+    /// caller's to keep short and to commit.
+    fn commit(&self, tx: Option<Transaction<'_>>) -> rusqlite::Result<()> {
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        for (id, why) in self.retired.borrow_mut().drain(..) {
+            if first_line("retired", &id) {
+                eprintln!("atem runtime: workspaces: record {id:?} retired: {why}");
+                #[cfg(test)]
+                RETIREMENTS_LOGGED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(id);
+            }
+        }
+        Ok(())
     }
 
     /// What is read from now on isn't kept: the transaction is open.
@@ -575,13 +675,18 @@ impl<'a> WorkspaceStore<'a> {
         found
     }
 
-    /// [`marker_id`], as probed before the transaction.
-    fn marker_of(&self, dir: &Path) -> Option<String> {
+    /// [`marker_id`] of `at`'s directory, as probed before the
+    /// transaction; none when a `.git` is on its way up to its root
+    /// ([`git_on_the_way`]): a repo's tree (a marker committed to it, a
+    /// worktree checked out over one) never makes a directory look
+    /// Atem-made (review M9).
+    fn marker_of(&self, at: &Resolved) -> Option<String> {
+        let dir = at.dir();
         if let Some(hit) = self.disk.borrow().markers.get(dir) {
             return hit.clone();
         }
         self.before_read();
-        let found = marker_id(dir);
+        let found = marker_id(dir).filter(|_| !git_on_the_way(at));
         if self.disk.borrow().keeping {
             self.disk
                 .borrow_mut()
@@ -606,7 +711,7 @@ impl<'a> WorkspaceStore<'a> {
         }
         let found = match self.where_of(roots, &row.root, &row.path) {
             Ok(at) => {
-                self.proves(row, at.dir());
+                self.proves(row, &at);
                 Some(at)
             }
             Err((PathRefusal::UnknownRoot, _)) => roots.configured().iter().find_map(|root| {
@@ -631,7 +736,7 @@ impl<'a> WorkspaceStore<'a> {
     fn prefetch_spot(&self, roots: &Roots, at: &Resolved) -> rusqlite::Result<()> {
         for k in 0..at.chain().len() {
             let spot = at.upto(k);
-            if let Some(row) = self.content_row(spot.dir())? {
+            if let Some(row) = self.content_row(&spot)? {
                 self.prefetch_row(roots, &row, 0)?;
             }
             if let Some(holder) = self.by_dir(spot.id())? {
@@ -647,6 +752,15 @@ impl<'a> WorkspaceStore<'a> {
         self.one(
             &format!("SELECT {COLUMNS} FROM workspaces WHERE id=?1"),
             [Value::Text(id.to_string())],
+        )
+    }
+
+    /// Whether a row with id `id` is stored, readable or not.
+    pub fn has_row(&self, id: &str) -> rusqlite::Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id=?1)",
+            [id],
+            |r| r.get(0),
         )
     }
 
@@ -705,14 +819,21 @@ impl<'a> WorkspaceStore<'a> {
             let _scope = self.probing();
             self.prefetch_row(roots, &row, 0)?;
             self.probed();
-            let Some(tx) = self.begin()? else {
-                // The caller's transaction is open: its own to keep short.
-                return self.check(roots, &row, None);
-            };
+            let tx = self.begin()?;
+            // Read again inside the transaction: the caller's copy is never
+            // the one decided on.
             let now = self.by_id(&row.id)?;
             if now.as_ref() == Some(&row) {
                 let validity = self.check(roots, &row, None)?;
-                tx.commit()?;
+                self.commit(tx)?;
+                return Ok(validity);
+            }
+            if tx.is_none() {
+                // The caller's transaction (its own to keep short): the row
+                // as it is in it.
+                let Some(now) = now else { break };
+                let validity = self.check(roots, &now, None)?;
+                self.commit(None)?;
                 return Ok(validity);
             }
             drop(tx);
@@ -785,7 +906,7 @@ impl<'a> WorkspaceStore<'a> {
             });
         }
         let follows = match row.kind {
-            WorkspaceKind::Created => self.proves(row, at.dir()),
+            WorkspaceKind::Created => self.proves(row, &at),
             WorkspaceKind::Existing => remounted(&row.dir_id, &at.id()),
         };
         let wins = row.kind == WorkspaceKind::Created;
@@ -819,8 +940,6 @@ impl<'a> WorkspaceStore<'a> {
     ///    ([`WorkspaceStore::holder`]).
     ///
     /// `Busy` when a record that decides the answer can't be checked now.
-    // Created workspaces (Stage 2, agent-workspaces.md §8): no workspace created inside another.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn enclosing(
         &self,
         roots: &Roots,
@@ -831,9 +950,7 @@ impl<'a> WorkspaceStore<'a> {
         self.probed();
         let tx = self.begin()?;
         let row = self.enclosing_in(roots, at)?;
-        if let Some(tx) = tx {
-            tx.commit()?;
-        }
+        self.commit(tx)?;
         Ok(row)
     }
 
@@ -845,7 +962,7 @@ impl<'a> WorkspaceStore<'a> {
     ) -> Result<Option<WorkspaceRow>, StoreError> {
         for k in 0..at.chain().len() {
             let spot = at.upto(k);
-            if let Some(row) = self.content_row(spot.dir())?
+            if let Some(row) = self.content_row(&spot)?
                 && let Some(row) = self.claim(roots, row, &spot)?
             {
                 return Ok(Some(row));
@@ -908,6 +1025,7 @@ impl<'a> WorkspaceStore<'a> {
                         last_used: now,
                         reason: None,
                         agent_config: true,
+                        start: None,
                     };
                     self.insert(
                         &row,
@@ -918,41 +1036,49 @@ impl<'a> WorkspaceStore<'a> {
                 }
             },
         };
-        if let Some(tx) = tx {
-            tx.commit()?;
-        }
+        self.commit(tx)?;
         Ok(row)
     }
 
-    /// Records a workspace Atem creates, as given: a live record holding
-    /// its device and inode with another birth time gives them up first
+    /// Records a workspace Atem creates, as given, its directory just made
+    /// (`mkdir`). A live record holding that device and inode gives them up
+    /// first: one with another birth time at once
     /// ([`WorkspaceStore::displace`]: re-stamped where its own path proves
-    /// it, else retired); an error when its id is taken, or a live record
-    /// holds its directory or its clone.
-    // Created workspaces (Stage 2, agent-workspaces.md §8): a workspace Atem creates, recorded.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn insert_created(&self, roots: &Roots, row: &WorkspaceRow) -> Result<(), StoreError> {
+    /// it, else retired); one with no birth time to compare is checked by
+    /// its own path (review N5: a stale one whose directory is gone, or
+    /// whose path holds another, retired or re-stamped,
+    /// [`WorkspaceStore::check`]). `Full` (nothing recorded) when `max`
+    /// created workspaces exist ([`WorkspaceStore::created_count`]); an
+    /// error when its id is taken, or a live record holds its directory (as
+    /// its own path proves) or its clone.
+    pub fn insert_created(
+        &self,
+        roots: &Roots,
+        row: &WorkspaceRow,
+        max: usize,
+    ) -> Result<(), StoreError> {
         let _scope = self.probing();
         if let Some(holder) = self.by_dir(row.dir_id)? {
             self.prefetch_row(roots, &holder, 0)?;
         }
         self.probed();
         let tx = self.begin()?;
-        if let Some(holder) = self.by_dir(row.dir_id)?
-            && !holder.dir_id.same(&row.dir_id)
-        {
-            self.displace(roots, &holder, &mut Vec::new())?;
+        if self.created_count()? >= max {
+            return Err(StoreError::Full);
+        }
+        if let Some(holder) = self.by_dir(row.dir_id)? {
+            if !holder.dir_id.same(&row.dir_id) {
+                self.displace(roots, &holder, &mut Vec::new())?;
+            } else if !born_proven(&holder.dir_id, &row.dir_id) {
+                self.check(roots, &holder, None)?;
+            }
         }
         self.insert(row, "")?;
-        if let Some(tx) = tx {
-            tx.commit()?;
-        }
+        self.commit(tx)?;
         Ok(())
     }
 
     /// Sets `id`'s state and reason (an error when there's no such record).
-    // Created workspaces (Stage 2, agent-workspaces.md §8): one prepared, failed or deleted.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_state(
         &self,
         id: &str,
@@ -969,16 +1095,167 @@ impl<'a> WorkspaceStore<'a> {
         Ok(())
     }
 
+    /// Created workspace `id`, still `preparing`, is `ready`, with what its
+    /// content proves (its clone's names, for one with a repo): an error
+    /// when no such record is preparing (retired meanwhile), or a live
+    /// record holds that clone.
+    pub fn prepared(&self, id: &str, clone: Option<&CloneName>) -> rusqlite::Result<()> {
+        let n = self.db.execute(
+            "UPDATE workspaces SET state='ready', reason=NULL, clone_bare=?2, clone_worktree=?3
+            WHERE id=?1 AND state='preparing' AND kind='created'",
+            params![
+                id,
+                clone.map(|c| c.bare.as_str()),
+                clone.map(|c| c.worktree.as_str())
+            ],
+        )?;
+        if n == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
     /// A session ran in `id` at `now`: its last use, never moved back (an
-    /// error when there's no such record).
+    /// error when there's no such record). A `ready` one's reason (why the
+    /// last expiry kept it: `lifecycle.rs`) goes, its work having moved
+    /// since; the next expiry that finds it idle judges it again.
     pub fn touch(&self, id: &str, now: u64) -> rusqlite::Result<()> {
         let n = self.db.execute(
-            "UPDATE workspaces SET last_used=max(last_used, ?2) WHERE id=?1",
+            "UPDATE workspaces SET last_used=max(last_used, ?2),
+                reason=CASE WHEN state='ready' THEN NULL ELSE reason END
+            WHERE id=?1",
             params![id, now],
         )?;
         if n == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
+        Ok(())
+    }
+
+    /// Created workspace `id`, still `ready`, takes `reason` (why the expiry
+    /// kept it: its work, counted), or none.
+    pub fn set_reason(&self, id: &str, reason: Option<&str>) -> rusqlite::Result<()> {
+        self.db.execute(
+            "UPDATE workspaces SET reason=?2 WHERE id=?1 AND state='ready' AND kind='created'",
+            params![id, reason],
+        )?;
+        Ok(())
+    }
+
+    /// Created workspace `id`, which Atem just removed from disk, is
+    /// `deleted` with `reason` ([`DELETED`], [`DISCARDED`] or [`EXPIRED`]),
+    /// and the `workspace_delete` that asked for it (if one did) recorded
+    /// with it, in one IMMEDIATE transaction (never held across the disk's
+    /// or Git's work, done before). A record retired meanwhile because its
+    /// directory was found gone (Atem's own removal, read by a list) takes
+    /// the precise reason. Whether it was marked (false: no such record,
+    /// or one deleted for another reason; the request is recorded either
+    /// way: its workspace is gone).
+    pub fn mark_deleted(
+        &self,
+        id: &str,
+        reason: &str,
+        request: Option<&DeleteRequest>,
+    ) -> rusqlite::Result<bool> {
+        let tx = self.begin()?;
+        let n = self.db.execute(
+            "UPDATE workspaces SET state='deleted', reason=?2
+            WHERE id=?1 AND kind='created' AND (state!='deleted' OR reason=?3)",
+            params![id, reason, DIRECTORY_GONE],
+        )?;
+        // The request is recorded whatever the record's state, so a retry
+        // gets the same answer.
+        if let Some(r) = request {
+            self.db.execute(
+                "INSERT INTO workspace_deletes(request_id, workspace_id, discard, principal, at)
+                VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![r.request_id, r.workspace_id, r.discard, r.principal, r.at],
+            )?;
+        }
+        self.commit(tx)?;
+        Ok(n == 1)
+    }
+
+    /// The `workspace_delete` recorded under `request_id`, if one deleted
+    /// its workspace.
+    pub fn delete_request(&self, request_id: &str) -> rusqlite::Result<Option<DeleteRequest>> {
+        self.db
+            .query_row(
+                "SELECT request_id, workspace_id, discard, principal, at
+                FROM workspace_deletes WHERE request_id=?1",
+                [request_id],
+                |r| {
+                    Ok(DeleteRequest {
+                        request_id: r.get(0)?,
+                        workspace_id: r.get(1)?,
+                        discard: r.get(2)?,
+                        principal: r.get(3)?,
+                        at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Every created record of no repo, whatever its state (what a start
+    /// looks for tombstones of: `lifecycle::sweep`); one this build can't
+    /// read is left out.
+    pub fn created_plain(&self) -> rusqlite::Result<Vec<WorkspaceRow>> {
+        let mut q = self.db.prepare(&format!(
+            "SELECT {COLUMNS} FROM workspaces WHERE kind='created' AND repo IS NULL ORDER BY id"
+        ))?;
+        let raws = q.query_map([], raw_row)?;
+        let mut rows = Vec::new();
+        for raw in raws {
+            if let Some(row) = parse_row(&raw?) {
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Whether a live record names bare clone `bare` (`<slug>-<8 hex>.git`)
+    /// as its workspace's clone.
+    pub fn clone_named(&self, bare: &str) -> rusqlite::Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspaces WHERE clone_bare=?1 AND state!='deleted')",
+            [bare],
+            |r| r.get(0),
+        )
+    }
+
+    /// When bare clone `name` was first found with no worktree, recorded
+    /// now (`now`) if it wasn't.
+    pub fn clone_empty_since(&self, name: &str, now: u64) -> rusqlite::Result<u64> {
+        self.db.execute(
+            "INSERT INTO bare_clones(name, empty_since) VALUES(?1, ?2)
+            ON CONFLICT(name) DO NOTHING",
+            params![name, now],
+        )?;
+        self.db.query_row(
+            "SELECT empty_since FROM bare_clones WHERE name=?1",
+            [name],
+            |r| r.get(0),
+        )
+    }
+
+    /// The `bare_clones` rows of clones no longer in the store dropped (only
+    /// `names` are).
+    pub fn clone_rows_only(&self, names: &[String]) -> rusqlite::Result<()> {
+        let mut q = self.db.prepare("SELECT name FROM bare_clones")?;
+        let rows: Vec<String> = q
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for name in rows.iter().filter(|n| !names.contains(n)) {
+            self.clone_not_empty(name)?;
+        }
+        Ok(())
+    }
+
+    /// Bare clone `name` has a worktree again, or is gone: no longer empty.
+    pub fn clone_not_empty(&self, name: &str) -> rusqlite::Result<()> {
+        self.db
+            .execute("DELETE FROM bare_clones WHERE name=?1", [name])?;
         Ok(())
     }
 
@@ -1024,39 +1301,50 @@ impl<'a> WorkspaceStore<'a> {
         Ok(rows)
     }
 
-    /// The created workspaces not deleted (`[workspaces] max` counts them).
-    // Created workspaces (Stage 2, agent-workspaces.md §8): `[workspaces] max`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The created workspaces being prepared or ready (`[workspaces] max`
+    /// counts them): not a failed one (its directory removed, or kept as
+    /// the owner's, unmanaged), nor a deleted one.
     pub fn created_count(&self) -> rusqlite::Result<usize> {
         self.db.query_row(
-            "SELECT count(*) FROM workspaces WHERE kind='created' AND state!='deleted'",
+            "SELECT count(*) FROM workspaces WHERE kind='created'
+                AND state IN ('preparing','ready')",
             [],
             |r| r.get(0),
         )
     }
 
-    /// Whether `dir`'s content proves it is created workspace `row`: its
+    /// The ids of the records [`WorkspaceStore::created_count`] counts.
+    pub fn created_ids(&self) -> rusqlite::Result<std::collections::HashSet<String>> {
+        let mut q = self.db.prepare(
+            "SELECT id FROM workspaces WHERE kind='created' AND state IN ('preparing','ready')",
+        )?;
+        let ids = q.query_map([], |r| r.get::<_, String>(0))?;
+        ids.collect()
+    }
+
+    /// Whether `at`'s content proves it is created workspace `row`: its
     /// clone's names (one with a repo), or its marker naming the record
-    /// (one without).
-    fn proves(&self, row: &WorkspaceRow, dir: &Path) -> bool {
+    /// (one without; none with a `.git` on its way, `marker_of`).
+    fn proves(&self, row: &WorkspaceRow, at: &Resolved) -> bool {
         if row.kind != WorkspaceKind::Created {
             return false;
         }
         match &row.repo {
-            Some(_) => match (self.clone_of(dir), &row.clone) {
+            Some(_) => match (self.clone_of(at.dir()), &row.clone) {
                 (Some(info), Some(clone)) => {
                     info.bare_name == clone.bare && info.worktree_name == clone.worktree
                 }
                 _ => false,
             },
-            None => is_workspace_id(&row.id) && self.marker_of(dir).as_deref() == Some(&row.id),
+            None => is_workspace_id(&row.id) && self.marker_of(at).as_deref() == Some(&row.id),
         }
     }
 
-    /// The live created record `dir`'s content names: one of Atem's clones
-    /// by its names, else its marker by the record's id.
-    fn content_row(&self, dir: &Path) -> rusqlite::Result<Option<WorkspaceRow>> {
-        if let Some(info) = self.clone_of(dir) {
+    /// The live created record `at`'s content names: one of Atem's clones
+    /// by its names, else its marker by the record's id (none with a
+    /// `.git` on its way, `marker_of`).
+    fn content_row(&self, at: &Resolved) -> rusqlite::Result<Option<WorkspaceRow>> {
+        if let Some(info) = self.clone_of(at.dir()) {
             return self.one(
                 &format!(
                     "SELECT {COLUMNS} FROM workspaces
@@ -1066,7 +1354,7 @@ impl<'a> WorkspaceStore<'a> {
                 [Value::Text(info.bare_name), Value::Text(info.worktree_name)],
             );
         }
-        let Some(id) = self.marker_of(dir) else {
+        let Some(id) = self.marker_of(at) else {
             return Ok(None);
         };
         Ok(self.by_id(&id)?.filter(|row| {
@@ -1094,8 +1382,11 @@ impl<'a> WorkspaceStore<'a> {
     ///   isn't moved by content alone (one holding `spot`'s device and inode
     ///   with another birth time gives them up by identity,
     ///   [`WorkspaceStore::holder`]);
-    /// - its own path refused otherwise: `Busy` (a copy can't be told from
-    ///   a move now).
+    /// - its own path refused and `spot` of another identity (another device
+    ///   and inode, or another birth time): none, `spot` proven not its
+    ///   directory (ruling R9);
+    /// - its own path refused and `spot` of its identity with no birth time
+    ///   to compare: `Busy` (a copy can't be told from a move now).
     fn claim(
         &self,
         roots: &Roots,
@@ -1103,7 +1394,7 @@ impl<'a> WorkspaceStore<'a> {
         spot: &Resolved,
     ) -> Result<Option<WorkspaceRow>, StoreError> {
         match self.where_of(roots, &row.root, &row.path) {
-            Ok(own) if self.proves(&row, own.dir()) => {
+            Ok(own) if self.proves(&row, &own) => {
                 if !own.id().same(&spot.id()) {
                     return Ok(None);
                 }
@@ -1124,11 +1415,10 @@ impl<'a> WorkspaceStore<'a> {
                 self.follow(roots, &row, spot)
             }
             Err(_) if born_proven(&row.dir_id, &spot.id()) => self.follow(roots, &row, spot),
-            // Its device and inode with another birth time: not `spot`'s
-            // record, whatever its path holds.
-            Err(_) if same_slot(&row.dir_id, &spot.id()) && !row.dir_id.same(&spot.id()) => {
-                Ok(None)
-            }
+            // Another device and inode, or its own with another birth time:
+            // `spot` is proven another directory (a copy or a restore), not
+            // this record's, whatever its path holds (ruling R9).
+            Err(_) if !row.dir_id.same(&spot.id()) => Ok(None),
             Err(_) => Err(StoreError::Busy),
         }
     }
@@ -1223,7 +1513,7 @@ impl<'a> WorkspaceStore<'a> {
                 Err("its path shows the same device and inode".to_string())
             }
             Ok(at) => match holder.kind {
-                WorkspaceKind::Created if self.proves(holder, at.dir()) => Ok(at),
+                WorkspaceKind::Created if self.proves(holder, &at) => Ok(at),
                 WorkspaceKind::Existing if remounted(&holder.dir_id, &at.id()) => Ok(at),
                 _ => Err("its path holds another directory".to_string()),
             },
@@ -1265,7 +1555,9 @@ impl<'a> WorkspaceStore<'a> {
     /// - one of the same directory (the same birth time, or none to
     ///   compare; or re-stamped onto it, its own path leading there) is
     ///   retired when `wins` (`row` a created workspace its content proves
-    ///   there: the content decides), else `row` can't.
+    ///   there: the content decides), else `row` can't;
+    /// - one this build can't read (its raw row): `row` can't (its stamp
+    ///   would break the one live record per directory).
     fn free_for(
         &self,
         roots: &Roots,
@@ -1277,7 +1569,8 @@ impl<'a> WorkspaceStore<'a> {
         let mut displaced = false;
         loop {
             let Some(holder) = self.by_dir(dir)? else {
-                return Ok(true);
+                // None readable: free only if no raw row holds it either.
+                return Ok(!self.slot_held(dir)?);
             };
             if holder.id == row.id {
                 return Ok(true);
@@ -1302,6 +1595,16 @@ impl<'a> WorkspaceStore<'a> {
         }
     }
 
+    /// Whether a live row, readable or not, holds `dir`'s device and inode.
+    fn slot_held(&self, dir: DirId) -> rusqlite::Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspaces
+                WHERE dev=?1 AND ino=?2 AND state!='deleted')",
+            params![dir.dev as i64, dir.ino as i64],
+            |r| r.get(0),
+        )
+    }
+
     /// `id`'s record becomes `deleted` ("directory gone"): whether it was
     /// live.
     fn retire(&self, id: &str) -> rusqlite::Result<bool> {
@@ -1313,10 +1616,13 @@ impl<'a> WorkspaceStore<'a> {
     }
 
     /// [`WorkspaceStore::retire`], with a `runtime.log` line saying why
-    /// (once per record, in this process).
+    /// once its transaction commits (once per record, in this process:
+    /// [`WorkspaceStore::commit`]).
     fn retire_logged(&self, id: &str, why: &str) -> rusqlite::Result<()> {
-        if self.retire(id)? && first_line("retired", id) {
-            eprintln!("atem runtime: workspaces: record {id:?} retired: {why}");
+        if self.retire(id)? {
+            self.retired
+                .borrow_mut()
+                .push((id.to_string(), why.to_string()));
         }
         Ok(())
     }
@@ -1349,7 +1655,8 @@ impl<'a> WorkspaceStore<'a> {
     /// first ([`WorkspaceStore::free_for`]: one of the same directory
     /// retired). A created record never moves onto a root itself (deleting
     /// the workspace would take the root) nor onto a directory holding
-    /// another live created record: it is retired instead (logged; Atem
+    /// another live created record, and no record onto a directory a record
+    /// this build can't read holds: it is retired instead (logged; Atem
     /// stops managing it, nothing on disk changes), false. False too when
     /// it is no longer live.
     fn relocate(
@@ -1371,7 +1678,14 @@ impl<'a> WorkspaceStore<'a> {
                 return Ok(false);
             }
         }
-        self.free_for(roots, row, spot.id(), true, &mut vec![row.id.clone()])?;
+        if !self.free_for(roots, row, spot.id(), true, &mut vec![row.id.clone()])? {
+            // A record this build can't read holds its directory.
+            self.retire_logged(
+                &row.id,
+                "a record this build can't read holds its directory",
+            )?;
+            return Ok(false);
+        }
         let dir = spot.id();
         let n = self.db.execute(
             "UPDATE workspaces SET root=?2, path=?3, dev=?4, ino=?5, born=?6
@@ -1431,7 +1745,8 @@ impl<'a> WorkspaceStore<'a> {
         self.db.execute(
             &format!(
                 "INSERT INTO workspaces({COLUMNS})
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)\
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,\
+                    ?21)\
                 {on_conflict}"
             ),
             params![
@@ -1455,6 +1770,7 @@ impl<'a> WorkspaceStore<'a> {
                 row.last_used,
                 row.reason,
                 row.agent_config,
+                row.start,
             ],
         )?;
         Ok(())

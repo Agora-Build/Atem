@@ -2,8 +2,7 @@
 //! (designs/agent-workspaces.md §3, "Finding workspaces", and §4; feature
 //! `host.workspaces`): how Astation finds the workspaces a launch may use.
 //! Both are reads under the `launch` op, and need the caller to be allowed
-//! to launch some profile; `workspace_delete` waits for created
-//! workspaces.
+//! to launch some profile (`workspace_delete` is `workspace_lifecycle.rs`').
 //!
 //! - `workspace_list` ([`ListReads`]): one ask starts a read that the
 //!   runtime's pass drives to its end, whatever the client's retry
@@ -73,11 +72,9 @@ const COMPARING_PROJECTS: &str = "the projects are being compared with the calle
 /// A caller allowed to launch no profile (`workspace_list`,
 /// `workspace_browse`).
 const NO_PROFILE: &str = "the caller may launch no profile";
-/// `workspace_delete`, until created workspaces are built.
-pub(in crate::runtime) const DELETE_NOT_YET: &str = "deleting workspaces isn't available yet";
 /// A workspace whose Git work couldn't be read: both flags are set, and
 /// this is its reason.
-const GIT_WORK_UNKNOWN: &str = "its Git state couldn't be read";
+const GIT_WORK_UNKNOWN: &str = crate::runtime::workspaces::lifecycle::GIT_UNREAD;
 /// The most records one list reads, the most recently used first.
 const MAX_LIST_SCAN: usize = 1024;
 /// The subdirectories a scoped caller's browse compares with its scope, by
@@ -633,7 +630,13 @@ fn log_unread(id: &str) {
 fn read_work(rows: &[Listed], slots: &Slots) -> Vec<GitWork> {
     let deadline = Instant::now() + LIST_GIT_OVERALL;
     read_all(rows, LIST_READERS, |l| {
-        GitWork::read(&l.at, LIST_GIT_PER_CALL, deadline, Some(slots))
+        GitWork::read(
+            &l.at,
+            LIST_GIT_PER_CALL,
+            deadline,
+            Some(slots),
+            crate::runtime::workspace_launch::TagStart::of(&l.row),
+        )
     })
 }
 
@@ -995,6 +998,7 @@ impl HostBridge {
             #[cfg(test)]
             if self.work.lists.inline {
                 let works = read_work(rows, &self.work.lists.git);
+                note_safety(&mut self.work.lifecycle, rows, &works);
                 read.stage = ListStage::Done {
                     at: Instant::now(),
                     given: None,
@@ -1017,6 +1021,7 @@ impl HostBridge {
         match running.poll() {
             Polled::Running => {}
             Polled::Ready(works) => {
+                note_safety(&mut self.work.lifecycle, rows, &works);
                 read.stage = ListStage::Done {
                     at: Instant::now(),
                     given: None,
@@ -1155,6 +1160,25 @@ impl HostBridge {
         }
         eprintln!("atem runtime: {op} answered busy: {reason}");
         logged.insert(key, now);
+    }
+}
+
+/// What a list read of each created Git workspace's work (`rows`, `works`)
+/// says of it, for `atem status`: not safe to remove when uncommitted,
+/// unpushed or unknown.
+fn note_safety(
+    lifecycle: &mut crate::runtime::workspaces::lifecycle::Lifecycle,
+    rows: &[Listed],
+    works: &[GitWork],
+) {
+    use atem_client::session::workspace::{WorkspaceKind, WorkspaceState};
+    for (l, work) in rows.iter().zip(works) {
+        if l.row.kind == WorkspaceKind::Created
+            && l.row.repo.is_some()
+            && l.row.state == WorkspaceState::Ready
+        {
+            lifecycle.note_safety(&l.row.id, work.dirty || work.unpushed || work.unknown);
+        }
     }
 }
 

@@ -4254,3 +4254,465 @@ fn atem_status_names_the_clock_fix_on_the_hooks_readings() {
         "{log}"
     );
 }
+
+/// `git -C <dir> <args…>` for a fixture, steered by nothing of the user's
+/// (no global or system configuration), with an author.
+fn fixture_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Agent workspaces (designs/agent-workspaces.md §3, §4): a native's
+/// `host_launch` with `{create:{repo, ref, branch}}` of an allowed repo (a
+/// `file://` fixture) reads `starting` while Atem clones the repo into its
+/// store and adds the worktree, then `started`: the agent runs in the
+/// worktree on that branch, a worktree of Atem's clone, with Claude Code's
+/// flags that keep the repo's own agent configuration out (`agent_config`
+/// is off by default). A retry is answered from the launch's record.
+#[test]
+fn a_launch_creates_a_worktree_of_an_allowed_repo_and_runs_there() {
+    let src = tempfile::tempdir().unwrap();
+    let repo = src.path().join("src");
+    std::fs::create_dir_all(&repo).unwrap();
+    fixture_git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a"), "a\n").unwrap();
+    fixture_git(&repo, &["add", "a"]);
+    fixture_git(&repo, &["commit", "-q", "-m", "main"]);
+    fixture_git(&repo, &["checkout", "-q", "-b", "release/1"]);
+    std::fs::write(repo.join("r"), "r\n").unwrap();
+    fixture_git(&repo, &["add", "r"]);
+    fixture_git(&repo, &["commit", "-q", "-m", "release"]);
+    let bare = src.path().join("fixture.git");
+    fixture_git(
+        src.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            repo.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    let mut rig = Rig::prepared("claude", |_| {});
+    let toml = rig.sandbox.config().join("runtime.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    private(
+        &toml,
+        &format!(
+            "{text}[[repos]]\nrepo = \"example.com/fixture/repo\"\nurl = \"file://{}\"\n\
+             refs = [\"main\", \"release/*\"]\n",
+            bare.display()
+        ),
+    );
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
+    let rid = uuid();
+    let request = json!({"op":"host_launch","host":host(),"request_id":rid,
+        "profile_id":"backend","profile_revision":1,
+        "expires_at":r9log::host_now().wall_ms + 120_000,
+        "workspace":{"create":{"repo":"example.com/fixture/repo",
+            "ref":{"branch":"release/1"},"branch":"feature/x"}}});
+    let first = dev.request(&mut r, request.clone());
+    assert_eq!(first["result"]["launch"]["state"], "starting", "{first}");
+    let launch = dev.launched(&mut r, &rid);
+    let record = rig
+        .sandbox
+        .records()
+        .into_iter()
+        .find(|w| w["session_id"] == launch["session_id"])
+        .unwrap();
+    let pid = record["agent_pid"].as_u64().unwrap();
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+    let root = PathBuf::from(support::workspace_root(&rig.sandbox.home));
+    assert_eq!(cwd.parent(), Some(root.as_path()), "{}", cwd.display());
+    assert!(
+        cwd.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("repo-ws-"),
+        "{}",
+        cwd.display()
+    );
+    assert_eq!(
+        fixture_git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "feature/x"
+    );
+    assert!(cwd.join("r").exists(), "release/1's file");
+    let link = std::fs::read_to_string(cwd.join(".git")).unwrap();
+    let repos = rig.sandbox.config().join("runtime/repos");
+    assert!(
+        link.trim()
+            .strip_prefix("gitdir: ")
+            .is_some_and(|gitdir| Path::new(gitdir).starts_with(&repos)),
+        "{link}"
+    );
+    let argv = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    let argv: Vec<&[u8]> = argv.split(|b| *b == 0).collect();
+    assert!(
+        argv.windows(3).any(|w| w
+            == [
+                b"--setting-sources".as_slice(),
+                b"user".as_slice(),
+                b"--strict-mcp-config".as_slice()
+            ]),
+        "{argv:?}"
+    );
+    assert_eq!(dev.request(&mut r, request)["result"]["launch"], launch);
+    rig.sandbox.track();
+}
+
+/// A bare fixture repo in `dir` (`main`): its `file://` URL.
+fn fixture_repo(dir: &Path) -> String {
+    let repo = dir.join("src");
+    std::fs::create_dir_all(&repo).unwrap();
+    fixture_git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a"), "a\n").unwrap();
+    fixture_git(&repo, &["add", "a"]);
+    fixture_git(&repo, &["commit", "-q", "-m", "main"]);
+    let bare = dir.join("fixture.git");
+    fixture_git(
+        dir,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            repo.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    format!("file://{}", bare.display())
+}
+
+/// The rig's `runtime.toml` with `repos` appended.
+fn with_repos(rig: &Rig, repos: &str) {
+    let toml = rig.sandbox.config().join("runtime.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    private(&toml, &format!("{text}{repos}"));
+}
+
+/// Review I1 (owner decision 2026-12-12): a native's Codex launch that
+/// would create a clone of a repo whose agent configuration is off is
+/// refused `forbidden`, the detail naming the opt-in, nothing made; and a
+/// create that fails (a repo with nothing at its URL) reads `failed` on
+/// `host_launch_query` with its detail (review M1), a text naming no path.
+#[test]
+fn codex_is_refused_in_a_clone_and_a_failed_create_says_why() {
+    let src = tempfile::tempdir().unwrap();
+    let url = fixture_repo(src.path());
+    let gone = format!("file://{}", src.path().join("nothing.git").display());
+    let mut rig = Rig::prepared("codex", |_| {});
+    with_repos(
+        &rig,
+        &format!(
+            "[[repos]]\nrepo = \"example.com/fixture/repo\"\nurl = \"{url}\"\n\
+             [[repos]]\nrepo = \"example.com/fixture/gone\"\nurl = \"{gone}\"\nagent_config = true\n"
+        ),
+    );
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
+    let launch = |repo: &str| {
+        json!({"op":"host_launch","host":host(),"request_id":uuid(),
+            "profile_id":"backend","profile_revision":1,
+            "expires_at":r9log::host_now().wall_ms + 120_000,
+            "workspace":{"create":{"repo":repo,"ref":{"branch":"main"}}}})
+    };
+    let refused = dev.request(&mut r, launch("example.com/fixture/repo"));
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+    assert_eq!(
+        refused["detail"],
+        "this repository's agent configuration is off; set agent_config = true for it in runtime.toml to run Codex there"
+    );
+    assert!(!rig.sandbox.config().join("runtime/repos").exists());
+    let request = launch("example.com/fixture/gone");
+    let rid = request["request_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        dev.request(&mut r, request)["result"]["launch"]["state"],
+        "starting"
+    );
+    let deadline = Instant::now() + WAIT;
+    let failed = loop {
+        let value = dev.request(
+            &mut r,
+            json!({"op":"host_launch_query","host":host(),"request_id":rid}),
+        );
+        if value["result"]["launch"]["state"] == "failed" {
+            break value["result"]["launch"].clone();
+        }
+        assert!(Instant::now() < deadline, "{value}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        failed["detail"], "its workspace couldn't be created: the repo couldn't be cloned",
+        "{failed}"
+    );
+    rig.sandbox.track();
+}
+
+/// `dev`'s `request` asked again until `done` takes its answer (a delete is
+/// `busy` while its job runs off the pass): the answer.
+fn asked_until(
+    dev: &mut Dev,
+    r: &mut Router,
+    request: &Value,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let answer = dev.request(r, request.clone());
+        if done(&answer) {
+            return answer;
+        }
+        assert!(Instant::now() < deadline, "{answer}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Agent workspaces (designs/agent-workspaces.md §3, "Explicit delete";
+/// §4, `workspace_delete`): a native creates a worktree of an allowed repo
+/// with its launch, and a commit is made there without pushing. Its delete
+/// is refused while the session runs, then, the session stopped, `busy`
+/// with the commit counted; with `discard: true` it goes (the directory
+/// gone), and runtime.log names the workspace, its repo, who deleted it,
+/// and the commit discarded.
+#[test]
+fn a_created_workspace_with_unpushed_work_goes_only_with_discard() {
+    let src = tempfile::tempdir().unwrap();
+    let url = fixture_repo(src.path());
+    let mut rig = Rig::prepared("claude", |_| {});
+    with_repos(
+        &rig,
+        &format!("[[repos]]\nrepo = \"example.com/fixture/repo\"\nurl = \"{url}\"\n"),
+    );
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
+    let rid = uuid();
+    let launch = json!({"op":"host_launch","host":host(),"request_id":rid,
+        "profile_id":"backend","profile_revision":1,
+        "expires_at":r9log::host_now().wall_ms + 120_000,
+        "workspace":{"create":{"repo":"example.com/fixture/repo","ref":{"branch":"main"}}}});
+    assert_eq!(
+        dev.request(&mut r, launch)["result"]["launch"]["state"],
+        "starting"
+    );
+    let launched = dev.launched(&mut r, &rid);
+    let sid = launched["session_id"].as_str().unwrap().to_string();
+    let record = rig
+        .sandbox
+        .records()
+        .into_iter()
+        .find(|w| w["session_id"] == launched["session_id"])
+        .unwrap();
+    let pid = record["agent_pid"].as_u64().unwrap();
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+    // The default spot: `<repo-slug>-<ws-id>`.
+    let ws_id = cwd
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("repo-")
+        .unwrap()
+        .to_string();
+    std::fs::write(cwd.join("work.txt"), "work\n").unwrap();
+    fixture_git(&cwd, &["add", "work.txt"]);
+    fixture_git(&cwd, &["commit", "-q", "-m", "unpushed work"]);
+    let delete = |request_id: &str, discard: bool| {
+        let mut request = json!({"op":"workspace_delete","host":host(),
+            "request_id":request_id,"workspace_id":ws_id});
+        if discard {
+            request["discard"] = json!(true);
+        }
+        request
+    };
+    let checking = |v: &Value| v["detail"] == "the workspace is being checked and deleted";
+    let live = asked_until(&mut dev, &mut r, &delete(&uuid(), false), |v| !checking(v));
+    assert_eq!(
+        (&live["code"], &live["detail"]),
+        (&json!("busy"), &json!("a session runs in it")),
+        "{live}"
+    );
+    let stopped = local_request(&rig, json!({"op":"stop","session_id":sid}), "stopped");
+    assert_eq!(stopped["op"], "stopped", "{stopped}");
+    // Asked again (a fresh request each time) until the session is gone.
+    let unpushed = loop {
+        let answer = asked_until(&mut dev, &mut r, &delete(&uuid(), false), |v| !checking(v));
+        if answer["detail"] != "a session runs in it" {
+            break answer;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        (&unpushed["code"], &unpushed["detail"]),
+        (&json!("busy"), &json!("1 unpushed commit")),
+        "{unpushed}"
+    );
+    assert!(cwd.exists());
+    let discard_id = uuid();
+    let deleted = asked_until(&mut dev, &mut r, &delete(&discard_id, true), |v| {
+        !checking(v)
+    });
+    assert_eq!(
+        deleted["result"],
+        json!({"kind":"workspace_deleted","request_id":discard_id,"workspace_id":ws_id}),
+        "{deleted}"
+    );
+    assert!(!cwd.exists());
+    within("the discard in runtime.log", || {
+        let log = runtime_log(&rig);
+        log.contains("discarding: unpushed: ") && log.contains(" unpushed work")
+    });
+    let log = runtime_log(&rig);
+    assert!(
+        log.lines()
+            .any(|l| l.contains(&format!("workspace {ws_id} at "))
+                && l.contains("created for member:")),
+        "{log}"
+    );
+    let line = log
+        .lines()
+        .find(|l| l.contains(&format!("workspace {ws_id} at ")) && l.contains("deleted"))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(
+        line.contains("repo example.com/fixture/repo, ref branch main")
+            && line.contains("its work discarded, by member:")
+            && line.contains("created by member:"),
+        "{line}"
+    );
+    rig.sandbox.track();
+}
+
+/// Review I-1 and M12 in the real runtime: while a delete runs (its fetch's
+/// transport takes a few seconds), a local `atem agent launch` into that
+/// workspace is refused ("the workspace is being deleted") and a `restart`
+/// is refused too ("a workspace is being deleted"); the delete then goes
+/// (`discard`: its remote couldn't be fetched).
+#[test]
+fn a_workspace_being_deleted_takes_no_local_launch_and_holds_a_restart() {
+    let src = tempfile::tempdir().unwrap();
+    let url = fixture_repo(src.path());
+    let mut rig = Rig::prepared("claude", |_| {});
+    with_repos(
+        &rig,
+        &format!("[[repos]]\nrepo = \"example.com/fixture/repo\"\nurl = \"{url}\"\n"),
+    );
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
+    let rid = uuid();
+    let launch = json!({"op":"host_launch","host":host(),"request_id":rid,
+        "profile_id":"backend","profile_revision":1,
+        "expires_at":r9log::host_now().wall_ms + 120_000,
+        "workspace":{"create":{"repo":"example.com/fixture/repo","ref":{"branch":"main"}}}});
+    dev.request(&mut r, launch);
+    let launched = dev.launched(&mut r, &rid);
+    let sid = launched["session_id"].as_str().unwrap().to_string();
+    let record = rig
+        .sandbox
+        .records()
+        .into_iter()
+        .find(|w| w["session_id"] == launched["session_id"])
+        .unwrap();
+    let pid = record["agent_pid"].as_u64().unwrap();
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+    let ws_id = cwd
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("repo-")
+        .unwrap()
+        .to_string();
+    local_request(&rig, json!({"op":"stop","session_id":sid}), "stopped");
+    // Its remote reached through a transport that takes 5 s, then fails.
+    let bare = rig.sandbox.config().join("runtime/repos").join(
+        std::fs::read_dir(rig.sandbox.config().join("runtime/repos"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name(),
+    );
+    let script = src.path().join("slow-ssh.sh");
+    std::fs::write(&script, "#!/bin/sh\nsleep 5\nexit 1\n").unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    fixture_git(
+        &bare,
+        &["config", "core.sshCommand", script.to_str().unwrap()],
+    );
+    fixture_git(&bare, &["config", "ssh.variant", "ssh"]);
+    fixture_git(
+        &bare,
+        &["config", "remote.origin.url", "ssh://example.invalid/x.git"],
+    );
+    // The session gone: then the delete runs its fetch.
+    within("the session exited", || {
+        local_request(&rig, json!({"op":"list"}), "sessions")["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"] != sid.as_str() || s["state"] != "running")
+    });
+    let checking = |v: &Value| v["detail"] == "the workspace is being checked and deleted";
+    let delete_id = uuid();
+    let delete = json!({"op":"workspace_delete","host":host(),
+        "request_id":delete_id,"workspace_id":ws_id,"discard":true});
+    let first = dev.request(&mut r, delete.clone());
+    assert!(checking(&first), "{first}");
+    let fake = rig.sandbox.dir.path().join("late");
+    std::fs::create_dir_all(&fake).unwrap();
+    let refused = local_request(
+        &rig,
+        json!({"op":"launch","provider":"claude","cwd":cwd,
+            "env":agent_env(&rig, &fake),"rows":24,"cols":80}),
+        "launched",
+    );
+    assert_eq!(refused["op"], "error", "{refused}");
+    assert!(
+        refused["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("the workspace is being deleted")),
+        "{refused}"
+    );
+    let restart = local_request(&rig, json!({"op":"restart"}), "restarting");
+    assert_eq!(restart["op"], "error", "{restart}");
+    assert!(
+        restart["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("a workspace is being deleted")),
+        "{restart}"
+    );
+    let deleted = asked_until(&mut dev, &mut r, &delete, |v| !checking(v));
+    assert_eq!(
+        deleted["result"],
+        json!({"kind":"workspace_deleted","request_id":delete_id,"workspace_id":ws_id}),
+        "{deleted}"
+    );
+    assert!(!cwd.exists());
+    rig.sandbox.track();
+}

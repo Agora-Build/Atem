@@ -2235,7 +2235,7 @@ check("host work: request vectors and result correlation (§11.2, §11.5)", () =
     if (!requests.cases.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
   }
   eq(m.hostWorkRequestValid("not json"), false);
-  eq(requests.answers.length, 65);
+  eq(requests.answers.length, 67);
   for (const c of requests.answers) eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), c.answers, c.name);
   // Read as strictly as the connection reads a record: a duplicate key
   // (here a wrong `re` before the right one) is no result.
@@ -2360,6 +2360,7 @@ check("host work: workspace results read as the core reads them (host.workspaces
     ["workspaces", "workspace_list", 73],
     ["browse", "workspace_browse_subdirectory", 44],
     ["workspace_deleted", "workspace_delete", 6],
+    ["launch", "recover_launch", 22],
   ]) {
     const request = requests.cases.find((c) => c.name === name).message;
     eq(m.hostWorkRequestValid(str(request)), true, name);

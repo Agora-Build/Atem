@@ -467,19 +467,23 @@ pub enum Resolution {
 /// The longest `detail` of a status or a `failed` resolution.
 pub const MAX_DETAIL_BYTES: usize = 1024;
 
+/// A `failed` resolution's detail, and a failed launch's: shown to people
+/// as it is (a client never compares it), but never blank, at most
+/// [`MAX_DETAIL_BYTES`], and no control or Cf character.
+pub fn failure_detail_ok(detail: &str) -> bool {
+    !detail.trim().is_empty()
+        && detail.len() <= MAX_DETAIL_BYTES
+        && !detail
+            .chars()
+            .any(|c| c.is_control() || super::framing::is_format(c))
+}
+
 impl Resolution {
     pub fn valid(&self) -> bool {
         match self {
             // Kept exactly as given (the host shows it as the task's
-            // detail; a client never compares it), but never blank, and no
-            // control or Cf character.
-            Self::Failed { detail } => {
-                !detail.trim().is_empty()
-                    && detail.len() <= MAX_DETAIL_BYTES
-                    && !detail
-                        .chars()
-                        .any(|c| c.is_control() || super::framing::is_format(c))
-            }
+            // detail).
+            Self::Failed { detail } => failure_detail_ok(detail),
             Self::Done { result } => result.valid(),
         }
     }
@@ -1068,6 +1072,31 @@ pub struct LaunchStatus {
     pub session_id: String,
     pub process_gen: String,
     pub state: LaunchState,
+    /// Why a `failed` launch failed, when the host says (agent workspaces,
+    /// Stage 2: a workspace it couldn't create, a refusal at its spawn):
+    /// a text for people ([`failure_detail_ok`]), only on a `failed` launch,
+    /// omitted otherwise, never `null` (**Atem's reading**, for Astation).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub detail: Option<String>,
+}
+
+impl LaunchStatus {
+    /// Each field of its form: its request a UUID v4, its session id and
+    /// process generation, and a detail only on a `failed` launch, of
+    /// [`failure_detail_ok`]'s form.
+    pub fn valid(&self) -> bool {
+        is_uuid_v4(&self.request_id)
+            && is_session_id(&self.session_id)
+            && is_uuid_v4(&self.process_gen)
+            && self
+                .detail
+                .as_deref()
+                .is_none_or(|detail| self.state == LaunchState::Failed && failure_detail_ok(detail))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1380,11 +1409,7 @@ impl Response {
                 request_id,
                 workspace_id,
             } => is_uuid_v4(request_id) && workspace::is_workspace_id(workspace_id),
-            ResultBody::Launch { launch } => {
-                is_uuid_v4(&launch.request_id)
-                    && is_session_id(&launch.session_id)
-                    && is_uuid_v4(&launch.process_gen)
-            }
+            ResultBody::Launch { launch } => launch.valid(),
             ResultBody::Work { work } => work.valid(),
             ResultBody::Reply { reply } => reply.as_ref().is_none_or(ResultReply::valid),
             ResultBody::Message { message } => message.valid(),
@@ -2111,6 +2136,9 @@ mod tests {
             ),
             ("a_launch_answers_a_launch_into_a_workspace", true),
             ("workspaces_do_not_answer_workspace_browse", false),
+            // A failed launch's status, its detail with it (Stage 2).
+            ("a_failed_launch_with_its_detail_answers_its_query", true),
+            ("another_launchs_failure_does_not_answer", false),
         ] {
             assert!(
                 cases
@@ -2131,6 +2159,73 @@ mod tests {
                 case["name"]
             );
         }
+    }
+
+    /// A launch's status (agent workspaces, Stage 2): a `detail` only on a
+    /// `failed` launch, of a failed resolution's form (never blank, at
+    /// most 1024 bytes, no control or Cf character), omitted otherwise,
+    /// never `null`; each `launch` result of the vectors reads as it says.
+    #[test]
+    fn shared_launch_results_carry_a_detail_only_when_failed() {
+        let fixtures: Value = serde_json::from_str(include_str!(
+            "../../../../designs/protocol/fixtures/host-work/requests-v1.json"
+        ))
+        .unwrap();
+        let cases: Vec<&Value> = fixtures["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["result"]["result"]["kind"] == "launch")
+            .collect();
+        for (name, valid) in [
+            ("launch_failed", true),
+            ("launch_failed_with_its_detail", true),
+            ("launch_failed_detail_1024_bytes", true),
+            ("launch_failed_detail_1025_bytes", false),
+            // Counted in bytes: a two-byte character at the bound.
+            ("launch_failed_detail_multibyte_at_1024_bytes", true),
+            ("launch_failed_detail_multibyte_over_1024_bytes", false),
+            ("launch_failed_detail_control_character", false),
+            ("launch_failed_detail_format_character", false),
+            ("launch_failed_detail_blank", false),
+            ("launch_failed_detail_null", false),
+            ("launch_detail_on_a_started_launch", false),
+            ("launch_detail_on_a_starting_launch", false),
+        ] {
+            assert!(
+                cases
+                    .iter()
+                    .any(|c| c["name"] == name && c["valid"] == valid),
+                "{name}"
+            );
+        }
+        for case in cases {
+            assert_eq!(
+                Response::from_data(&case["result"]).is_ok(),
+                case["valid"].as_bool().unwrap(),
+                "{}",
+                case["name"]
+            );
+        }
+        // Built by the host: omitted when absent, kept when failed.
+        let mut status = LaunchStatus {
+            request_id: super::super::new_id(),
+            session_id: "ses-aaaaaaaaaaaa".into(),
+            process_gen: super::super::new_id(),
+            state: LaunchState::Failed,
+            detail: None,
+        };
+        assert!(status.valid());
+        assert!(
+            serde_json::to_value(&status)
+                .unwrap()
+                .get("detail")
+                .is_none()
+        );
+        status.detail = Some("its workspace couldn't be created".into());
+        assert!(status.valid());
+        status.state = LaunchState::Started;
+        assert!(!status.valid());
     }
 
     #[test]
@@ -2154,6 +2249,7 @@ mod tests {
                 session_id: "ses-aaaaaaaaaaaa".into(),
                 process_gen: super::super::new_id(),
                 state: LaunchState::Starting,
+                detail: None,
             },
         };
         let json = result(
@@ -4713,6 +4809,7 @@ mod tests {
                 session_id: SES_A.into(),
                 process_gen: GEN_A.into(),
                 state: LaunchState::Starting,
+                detail: None,
             },
         };
         assert!(answer(&launch, status).unwrap().answers(&launch));

@@ -777,8 +777,8 @@ impl Adoption {
     }
 }
 
-/// `pid` runs and started at `start_time`.
-fn same_process(pid: Option<u32>, start_time: Option<u64>) -> bool {
+/// `pid` runs and started at `start_time` (both known).
+pub fn same_process(pid: Option<u32>, start_time: Option<u64>) -> bool {
     match (pid, start_time) {
         (Some(pid), Some(start)) => process_start_time(pid) == Some(start),
         _ => false,

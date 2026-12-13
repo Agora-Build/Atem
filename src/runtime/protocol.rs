@@ -481,6 +481,11 @@ pub struct RuntimeStatus {
     /// open, or an outcome unresolved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated: Option<DelegatedStatus>,
+    /// The created workspaces' line (designs/agent-workspaces.md §3,
+    /// "Lifecycle"; `HostBridge::workspaces_status`): only with hosting on
+    /// and a created workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspaces: Option<WorkspacesStatus>,
     /// The host senders' line (host-work-v1 §11, `HostBridge::
     /// host_senders_status`): only on a host that runs the control feeds
     /// without having opted in (`HostMode::ControlsOnly`), what it keeps
@@ -500,6 +505,20 @@ pub struct RuntimeStatus {
 pub struct DelegatedStatus {
     /// Delegated tasks of unknown outcome nobody resolved yet.
     pub unresolved: u32,
+}
+
+/// What `atem status`'s `Workspaces:` line shows, as the runtime last read
+/// it (no Git for it: what the daily expiry and the lists last read of each
+/// workspace's work).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacesStatus {
+    /// The created workspaces, being prepared or ready.
+    pub total: u32,
+    /// Those not safe to remove: uncommitted, unpushed or unknown work.
+    pub unsafe_to_remove: u32,
+    /// Those idle past `idle_days` and safe to remove: due at the next
+    /// daily expiry.
+    pub expiring: u32,
 }
 
 /// `atem message cancel` or `complete` of a task on another host (host

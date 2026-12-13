@@ -39,6 +39,14 @@ pub const RESULT_PUBLISHED: &str = "explicit correlated result published";
 /// A task whose sender's authorization (a service or browser grant) expired
 /// since it was accepted: a renewal or a new grant never revives it.
 pub const AUTHORIZATION_EXPIRED: &str = "sender's authorization expired";
+/// The detail of a launch found `starting` at a start whose workspace (one
+/// it was creating) never got ready: nothing was spawned.
+pub const NEVER_READY: &str = "its workspace was never ready; nothing was started";
+/// The detail of a launch found `starting` at a start whose workspace (one
+/// it created) was ready but which was never handed to the launcher (it
+/// waited for its sender, its scope's comparison or its class): nothing was
+/// spawned.
+pub const NOT_HANDED: &str = "its workspace was ready, but it never started; nothing was started";
 /// The detail of a task whose record this build can't read
 /// (`Store::fail_unreadable`).
 pub const RECORD_UNREADABLE: &str = "record unreadable";
@@ -129,8 +137,6 @@ fn every_ref() -> Vec<String> {
 /// Whether a branch or tag named `name` is one `patterns` allow
 /// (`[[repos]].refs`): an exact name; `prefix/*`, any name under the
 /// prefix at any depth (not the prefix itself); `*`, every name.
-// Created workspaces (Stage 2, agent-workspaces.md §8): a `{create}`'s ref is checked with it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn ref_allowed(patterns: &[String], name: &str) -> bool {
     patterns.iter().any(|pattern| {
         pattern == "*"
@@ -2961,8 +2967,13 @@ impl Store {
     }
 
     /// At a start: a launch still starting is started (its worker is
-    /// live) or of unknown outcome, and a task found submitting is of unknown
-    /// outcome; neither is ever retried. Identities stay for the life of
+    /// live), failed when it created its workspace (`{create}`,
+    /// `LaunchedWorkspace::created`) and was never handed to the launcher
+    /// (`LaunchedWorkspace::handed`, written before it is): [`NEVER_READY`]
+    /// when that workspace never got ready (`never_ready` of its id: its
+    /// record still `preparing`, `failed`, or missing), else
+    /// [`NOT_HANDED`]; else of unknown outcome; and a
+    /// task found submitting is of unknown outcome; neither is ever retried. Identities stay for the life of
     /// the database (`drop_payloads` drops payloads only), so a retry is
     /// always answered from its record, never turned into new work. A
     /// delegated task (one with an admission record) is left to its own
@@ -2971,6 +2982,7 @@ impl Store {
     pub fn recover(
         &self,
         sessions: &BTreeMap<crate::session::SessionId, super::broker::BrokerSession>,
+        never_ready: &dyn Fn(&str) -> bool,
     ) -> Result<()> {
         // A launch still starting is open (it closes only once settled).
         for mut record in self.open_launches()? {
@@ -2979,13 +2991,21 @@ impl Store {
             }
             let session = crate::session::SessionId::parse(&record.status.session_id)
                 .and_then(|id| sessions.get(&id));
-            record.status.state = if session
-                .is_some_and(|s| s.process_gen == record.status.process_gen && s.is_live())
-            {
-                LaunchState::Started
+            if session.is_some_and(|s| s.process_gen == record.status.process_gen && s.is_live()) {
+                record.status.state = LaunchState::Started;
+            } else if let Some(w) = record.workspace.as_ref().filter(|w| w.created && !w.handed) {
+                // A launch that creates its workspace goes to the launcher
+                // only once its record says so: this one never did, so
+                // nothing was spawned.
+                let detail = match never_ready(&w.id) {
+                    true => NEVER_READY,
+                    false => NOT_HANDED,
+                };
+                record.status.state = LaunchState::Failed;
+                record.status.detail = Some(detail.into());
             } else {
-                LaunchState::OutcomeUnknown
-            };
+                record.status.state = LaunchState::OutcomeUnknown;
+            }
             self.save_launch(&record)?;
         }
         for mut record in self.tasks_in(WorkState::Submitting)? {
@@ -3451,9 +3471,9 @@ fn route_lines(route: &Route, named: &dyn Fn(&[String]) -> String) -> Vec<String
 
 /// What `atem runtime check` prints of the owner's bounds: the workspace
 /// roots (and, while hosting is off, why they wouldn't do once it is on),
-/// the limits, and the repos Atem may clone with their ref patterns; the
-/// limits and the repos marked as not used before created workspaces
-/// (Stage 2, designs/agent-workspaces.md §8).
+/// the limits on created workspaces (with what `idle_days` does), and the
+/// repos Atem may clone with their ref patterns, warning for a repo whose
+/// key isn't its url's normalized key.
 fn bounds_lines(config: &Config) -> Vec<String> {
     let w = &config.workspaces;
     let mut lines = vec![format!("Workspace roots: {}", w.roots.join(", "))];
@@ -3462,15 +3482,15 @@ fn bounds_lines(config: &Config) -> Vec<String> {
     {
         lines.push(format!("  not usable once hosting is on: {error:#}"));
     }
+    let expiry = match w.idle_days {
+        0 => "created workspaces never expire".to_string(),
+        n => format!("a created Git workspace idle {n} days, with nothing unsaved, expires"),
+    };
     lines.push(format!(
-        "Created workspaces' limits (not used before created workspaces, Stage 2): \
-         idle_days = {}; max = {}; min_free_gb = {}",
-        w.idle_days, w.max, w.min_free_gb
+        "Created workspaces' limits: max = {}; min_free_gb = {}; idle_days = {} ({expiry})",
+        w.max, w.min_free_gb, w.idle_days
     ));
-    lines.push(format!(
-        "{} repo(s) Atem may clone (not used before created workspaces, Stage 2).",
-        config.repos.len()
-    ));
+    lines.push(format!("{} repo(s) Atem may clone.", config.repos.len()));
     for r in &config.repos {
         lines.push(format!(
             "  {}: refs {}; agent_config = {}",
@@ -3478,6 +3498,20 @@ fn bounds_lines(config: &Config) -> Vec<String> {
             r.refs.join(", "),
             r.agent_config
         ));
+        // A clone's project is read from its `origin` (its url): a key
+        // that isn't the url's makes its workspaces another project than
+        // the one a scope was compared with at the request (review N7).
+        match atem_client::project::project_key_of_remote(&r.url) {
+            Some(key) if key == r.repo => {}
+            Some(key) => lines.push(format!(
+                "    warning: its url's project key is {key:?}, not {:?}: its clones' sessions take the url's",
+                r.repo
+            )),
+            None => lines.push(format!(
+                "    warning: its url names no host and path: its clones' sessions take a `local:` key, not {:?}",
+                r.repo
+            )),
+        }
     }
     lines
 }
@@ -3593,6 +3627,7 @@ mod tests {
                 session_id: crate::session::SessionId::new().to_string(),
                 process_gen: uuid::Uuid::new_v4().to_string(),
                 state: LaunchState::Starting,
+                detail: None,
             },
             workspace: None,
         }
@@ -3665,7 +3700,7 @@ mod tests {
         drop(store);
         let store = Store::open(dir.path()).unwrap();
         assert!(!store.reserve_launch(&record).unwrap());
-        store.recover(&BTreeMap::new()).unwrap();
+        store.recover(&BTreeMap::new(), &|_| false).unwrap();
         assert_eq!(
             store
                 .launch(&record.status.request_id)
@@ -3770,7 +3805,7 @@ mod tests {
         store.save_work(&record).unwrap();
         drop(store);
         let store = Store::open(dir.path()).unwrap();
-        store.recover(&BTreeMap::new()).unwrap();
+        store.recover(&BTreeMap::new(), &|_| false).unwrap();
         assert_eq!(
             store
                 .work(&record.task.task_id)
@@ -6104,7 +6139,7 @@ mod tests {
         store.save_work(&submitted).unwrap();
         drop(store);
         let store = Store::open(dir.path()).unwrap();
-        store.recover(&BTreeMap::new()).unwrap();
+        store.recover(&BTreeMap::new(), &|_| false).unwrap();
         record = store.message(&message.message_id).unwrap().unwrap();
         let receipt = store.message_receipt(&record).unwrap();
         assert!(
@@ -6617,18 +6652,45 @@ profile_id = "backend-codex"
             "{:?}",
             bounds_lines(&config)
         );
-        // The limits and the repos act only once created workspaces are
-        // built (Stage 2): said so.
+        // A repo whose key isn't its url's: warned.
+        let mut repos = config.clone();
+        repos.repos = vec![
+            RepoConfig {
+                repo: "github.com/agora-build/atem".into(),
+                url: "git@github.com:Agora-Build/Atem.git".into(),
+                refs: vec!["*".into()],
+                agent_config: false,
+            },
+            RepoConfig {
+                repo: "github.com/agora-build/other".into(),
+                url: "https://github.com/agora-build/atem".into(),
+                refs: vec!["*".into()],
+                agent_config: false,
+            },
+            RepoConfig {
+                repo: "example.com/local/fixture".into(),
+                url: "file:///srv/fixture.git".into(),
+                refs: vec!["*".into()],
+                agent_config: false,
+            },
+        ];
+        let warned: Vec<String> = bounds_lines(&repos)
+            .into_iter()
+            .filter(|l| l.contains("warning:"))
+            .collect();
+        assert_eq!(warned.len(), 2, "{warned:?}");
+        assert!(
+            warned[0].contains("\"github.com/agora-build/atem\""),
+            "{warned:?}"
+        );
+        assert!(warned[1].contains("names no host and path"), "{warned:?}");
+        // The limits on created workspaces (what `idle_days` does) and the repos.
         let lines = bounds_lines(&config);
         for what in [
-            "idle_days = 14; max = 64; min_free_gb = 10",
-            "repo(s) Atem may clone",
+            "max = 64; min_free_gb = 10; idle_days = 14 (a created Git workspace idle 14 days, with nothing unsaved, expires)",
+            "0 repo(s) Atem may clone.",
         ] {
-            assert!(
-                lines.iter().any(|line| line.contains(what)
-                    && line.contains("not used before created workspaces, Stage 2")),
-                "{lines:?}"
-            );
+            assert!(lines.iter().any(|line| line.contains(what)), "{lines:?}");
         }
     }
 

@@ -1,13 +1,17 @@
 # Agent workspaces: profile, workspace and route
 
-**Status: Stage 1 built** (§8, "Stages"): `runtime.toml` version 2,
+**Status: Stages 1 and 2 built** (§8, "Stages"): `runtime.toml` version 2,
 launches into existing workspaces (`{id}` or `{root, path}`), routes that
 cover any workspace, local launches inside a root, launch on message into
 an existing workspace, `workspace_list` and `workspace_browse` (feature
 `host.workspaces`). The Stage 1 wire was agreed
 with Astation on #120 comment 7476817767, with `host_routes` gaining the
-opt-in form `include_workspace: true`. Stage 2 (created workspaces) isn't
-built: `{create}` and `workspace_delete` answer `busy`. The owner's
+opt-in form `include_workspace: true`. Stage 2 adds created workspaces
+(`{create}` in `host_launch`: an empty directory or a worktree of an
+allowed repo), `workspace_delete`, idle expiry, the pruning of bare clones
+and the `Workspaces:` line in `atem status`; its wire still needs
+Astation's agreement before release. Not built: the sandbox (§9) and launch
+on message with `{create}` (a local `--create` is refused). The owner's
 decisions of 2026-12-06 and 2026-12-07 are marked **(owner)**; the wire is
 [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §3,
 "Workspaces", which marks Atem's readings for Astation.
@@ -216,17 +220,64 @@ today. A fresh workspace per task is the default that avoids conflicts.
   `<root>/<name>` (or `<root>/<repo-slug>-<ws-id>` without a name).
 - **Bare clones.** A Git workspace is a worktree of one bare clone per repo.
   The bare clones are kept in Atem's own state, at
-  `<config>/runtime/repos/<repo-slug>.git`. They aren't workspaces, and any
-  number of worktrees under any of the roots share them.
+  `<config>/runtime/repos/<repo-slug>-<8 hex>.git`, the hex the first four
+  bytes of the SHA-256 of the repo's key (two repos sharing a last segment
+  get clones of their own). They aren't workspaces, and any number of
+  worktrees under any of the roots share them. A clone is made under
+  `<name>.git.partial` and renamed once whole.
 
-- **Preparing a Git workspace:**
-  1. Clone the repo bare from the policy's `url`, if not yet cloned.
-  2. Fetch only the requested ref.
-  3. Check the ref name against the patterns.
-  4. Add a worktree at that ref, as a detached checkout by default. With a
-     `branch` in the request, add it on that new branch instead: the name
-     is checked as refs are, and must not already be checked out in another
-     workspace.
+- **Preparing a Git workspace**, in this order:
+  1. Check the place: its parent exists under its root, the path is free,
+     no `.git` and no created workspace is on its way, and at least
+     `min_free_gb` is free there.
+  2. Read `runtime.toml` again: the repo must still be listed, at the URL
+     the launch was accepted with, and the ref must still be one its
+     patterns allow. Otherwise the launch fails with that reason ("its repo
+     is no longer one this host may clone", "its repo's URL changed in
+     runtime.toml", "the ref isn't one its repo's patterns allow", or
+     "runtime.toml doesn't load"). Then check the ref name against the
+     patterns and as Git takes it, clone the repo bare from the policy's
+     `url` if not yet cloned (its `origin` is that URL), and fetch only the
+     requested ref. A named `branch` must not already exist in the clone,
+     nor be checked out in another workspace.
+  3. Unless the launch was given up meanwhile (past 30 minutes), make the
+     directory with one `mkdir` in its parent, and find it again from the
+     root as the same directory.
+  4. Write its record, `preparing`, within `max`, with the commit the
+     worktree starts from (its ref as fetched).
+  5. Add the worktree (locked, `git worktree add --lock`) at that ref, as a
+     detached checkout by default; with a `branch` in the request, on that
+     new branch. The name is checked as ref names are (their format, no
+     leading `-`), not against the `refs` patterns (Atem's reading, for
+     Astation). An empty directory gets its marker instead (below).
+  6. Mark the record `ready`, with what its content proves. A launch given
+     up meanwhile never gets a `ready` workspace: the record is `failed`
+     and what was made is removed.
+
+  A step after 3 that fails removes what this preparation made (while it is
+  still that directory and holds no work) and leaves the record `failed`.
+  A step that fails because an orderly stop of the runtime killed its Git
+  removes nothing and leaves the record `preparing`: the next start
+  settles it (below). The record is written right after the `mkdir`. A
+  crash between the two leaves an empty directory no record names, which
+  Atem leaves alone as the owner's (the one residual).
+- **At a start**, before any preparation, Atem settles what the last run
+  left: `*.git.partial` clones removed; each record still `preparing`
+  becomes `failed`, and what it made is removed only when it is still the
+  recorded directory and clean and proven (empty but for its marker, or a
+  worktree of Atem's clone with nothing uncommitted or unpushed), else kept
+  and no longer managed; the tombstones a stopped removal left (below) swept.
+  A record still `preparing` that a session runs in (at its directory or
+  under it, or recorded in it: a worker adopted at the start, or a launch
+  in flight) is kept `preparing`, nothing removed, with a `runtime.log`
+  line; a later start settles it. A launch that creates its workspace is
+  marked handed on in its record before the launcher gets it, so one found
+  `starting` at a start that was never handed on fails (its workspace never
+  got ready, or it was ready while the launch waited); one handed on is of
+  unknown outcome, as any launch.
+- **An empty created directory** holds a marker file, `.atem-workspace`,
+  naming its record. Only a marker with no `.git` from the directory up to
+  its root proves Atem made it, so a repo can't plant one.
 - **Two workspaces** never share a working tree or a checked-out branch.
   Git allows a branch checked out in only one worktree at a time, and all of a
   repo's workspaces share one clone. So a workspace starts detached by
@@ -236,7 +287,17 @@ today. A fresh workspace per task is the default that avoids conflicts.
 - **Git runs** with `GIT_TERMINAL_PROMPT=0`, a timeout, and the host's own
   credentials (SSH keys, a credential helper). A clone URL comes only from
   `[[repos]]`, never from a request.
-- **At most one clone or fetch job per repo** runs at a time.
+- **At most one clone or fetch job per repo** runs at a time (creates
+  behind it share its clone; an empty directory's goes at once), and Atem's
+  Git on one clone runs for one job at a time, a removal's and a pruning's
+  included. Timeouts: the first clone 10 minutes (it fetches every branch),
+  a fetch of one ref 2, the safety fetch of every branch 10 (a delete's, the
+  expiry's and a pruning's), a worktree's checkout 2, a removal 5, any
+  other Git call 30 seconds; a preparation the pass gives up after 30
+  minutes fails its launch. A runtime `restart` is refused while a
+  preparation, a delete or an expiry job runs, as while a session starts.
+- **Worktrees are added locked**, so neither Git's own prune nor anyone
+  else's drops the entry of one whose disk isn't mounted.
 
 ### Lifecycle
 
@@ -246,28 +307,47 @@ explicitly, or expired.
 
 #### Safe to remove
 
-A Git workspace is safe to remove when all of these hold, judged after a
-fetch so the view of the remote is current:
+A Git workspace is safe to remove when all of these hold, judged after
+`fetch --prune` of all the branches of its remote, so the view of the
+remote is current:
 
-- no session runs in it;
+- no session runs in it (an interrupted session counts until its worker
+  and its agent are confirmed gone, by the pid and start-time check
+  adoption uses);
 - it has no uncommitted work: no tracked changes, and no untracked files that
   aren't ignored (so `target/` or `node_modules/` don't count);
 - every commit reachable from its checkout is on some remote branch (on a
-  branch or detached alike).
+  branch or detached alike). For a workspace made from a tag, a commit
+  reachable from the commit it started from counts as pushed too, while
+  that tag, fetched again just before, still names that commit (it came
+  from the remote, and a tag on no branch is on no remote branch). So a
+  checkout at a tag on no branch, never moved, holds nothing unpushed; a
+  tag moved or deleted upstream leaves the rule without it. A workspace
+  made from a branch relies on the remote's branches alone. A record from
+  before Atem kept that commit is judged without it.
+
+Work Git couldn't tell is unknown, never clean, and counts as not safe, as
+does a remote that couldn't be fetched. A plain (non-Git) workspace is safe
+to remove when it is empty but for its marker. A listing cut at its bound
+(more uncommitted entries than Git's output bound holds, or a plain
+workspace with more than 100,000 entries) can't be compared just before the
+removal, so it is never removed, with `discard` or not: `busy`, "too much
+uncommitted work to list; delete with the owner at the host".
 
 #### Expiry
 
-Expiry applies to created Git workspaces only. Once a day, each one idle for
-`idle_days` (no session in it; any session restarts the count) is checked:
+Expiry applies to created Git workspaces only. With hosting on, five
+minutes after a start (once the last run's workspaces are settled) and then
+once a day, each one idle for `idle_days` (no session in it; any session
+restarts the count; `idle_days = 0` never) is checked:
 
-- **Safe to remove:** `git worktree remove` deletes its directory, its local
-  branch (if the request named one) is deleted from the shared clone, the
-  record becomes `deleted` (expired), and `runtime.log` gets a line naming the
-  workspace, path, repo, ref and the principal that created it.
+- **Safe to remove:** it is removed as an explicit delete is (below), its
+  record becomes `deleted` (`expired`), and `runtime.log` gets a line naming
+  the workspace, path, repo, ref and the principal that created it.
 - **Not safe to remove:** it is kept, and nothing is lost. It shows as such in
   `workspace_list`, and in `atem status`'s count, for example `Workspaces: 12
-  (2 with unpushed work)`. It's checked again the next day, so it expires once
-  its work is pushed.
+  (2 with work to save)` (uncommitted, unpushed, or work Git couldn't tell).
+  It's checked again the next day, so it expires once its work is pushed.
 
 A created non-Git directory never expires, since Atem can't tell whether its
 contents exist anywhere else. It goes only by an explicit delete.
@@ -275,24 +355,127 @@ contents exist anywhere else. It goes only by an explicit delete.
 #### Explicit delete
 
 - **`workspace_delete` from Astation** removes a created workspace that is safe
-  to remove (`busy`, with the reason, if it isn't).
+  to remove (`busy`, with the reason, if it isn't). It is idempotent by its
+  `request_id`, with one gap: if the runtime dies between the removal and
+  the record's write, a retry finds the directory gone and answers
+  `forbidden`, "no such workspace", rather than `workspace_deleted`.
 - **With `discard: true`** it removes the workspace even with uncommitted or
   unpushed work, but never while a session runs in it. Astation asks the user
-  to confirm first, and `runtime.log` records what was discarded (the
-  uncommitted files and the unpushed commits).
+  to confirm first. Before anything is removed, `runtime.log` records what
+  is discarded: the uncommitted files and the unpushed commits (a plain
+  directory's files), the first 32 of each, then "and N more"; and that its
+  remote couldn't be fetched, when so. Just before the removal the content
+  is listed again, and a change since the listing is `busy`, "it changed
+  while being checked", with nothing removed. Nothing is discarded when Git
+  couldn't tell what the workspace holds, nor when the listing was cut at
+  its bound ("too much uncommitted work to list; delete with the owner at
+  the host").
 - **A created non-Git directory** is removed by an explicit delete. It needs
   `discard: true` when it isn't empty.
+- **The refusals, in the order the code runs them (Atem's reading, for
+  Astation):**
+  1. *Scope.* A caller scoped to `projects` whose scope doesn't hold the
+     workspace's project, read from its directory now, is answered as for a
+     missing workspace (`forbidden`, "no such workspace"). A project that
+     can't be read is `busy`, never guessed.
+  2. *Created, by record, content and identity.* The workspace must be one
+     Atem created: by its record (kind `created`, state `ready`;
+     `preparing` is `busy`), under a root configured now, its directory the
+     recorded one (its identity), and its content proving it: a worktree of
+     Atem's clone of its repo whose names are the record's, or the record's
+     marker with no `.git` from the directory up to its root. Else
+     `forbidden`, "not a workspace Atem created" (an existing directory, a
+     record whose content no longer proves it).
+  3. *Live.* A session in the workspace or in a directory under it (by
+     record, path or identity), a launch waiting for it or starting in it,
+     a session whose worker can't be trusted, or an interrupted one whose
+     worker or agent isn't confirmed gone, is `busy`, "a session runs in
+     it", even with `discard: true`. It is checked before the clone is
+     held, so a delete that will refuse waits for no preparation.
+  4. *Created, by the worktree registry.* Under the clone's hold, the
+     clone's worktree registry must list a Git workspace at its path
+     (`forbidden`, "not a workspace Atem created", else).
+  5. *Safety.* Without `discard`, work it holds is `busy`, with its counts;
+     with it or without, a listing cut at its bound is `busy`.
+- **What a client can see.** `forbidden`: "no such workspace", "not a
+  workspace Atem created". `busy`, each with its text: "a session runs in
+  it"; the work counted ("3 uncommitted files, 2 unpushed commits", "3
+  files in it"), "its Git state couldn't be read", "its remote couldn't be
+  fetched to check its work", "its content couldn't be read", "too much
+  uncommitted work to list; delete with the owner at the host"; "it changed
+  while being checked", "the workspace changed while it was checked", "a
+  filesystem is mounted in it", "it couldn't be removed"; "the workspace is
+  being prepared", "the workspace is being deleted", "the workspace can't
+  be checked now", "its project changed" (a scoped caller's, since its
+  scope was compared), "reading the workspace's project", "the workspace's
+  project couldn't be read", "the workspace's project is being compared
+  with the caller's scope"; "the last run's workspaces are being settled",
+  "the workspace is being checked and deleted", "its delete didn't end",
+  "too many workspaces are being deleted", "too many workspace jobs",
+  "workspace records unavailable", "the workspace records are
+  unavailable", "workspace roots unavailable".
+- **Holds and jobs.** The workspace is held from the first ask, so no
+  launch goes in while it is checked and removed (`busy`, "the workspace is
+  being deleted"; a launch waiting for the workspace it creates counts as a
+  session in it). No delete runs before the last run's workspaces are
+  settled (`busy`, "the last run's workspaces are being settled"). The
+  first ask starts the job and is `busy`, "the workspace is being checked
+  and deleted"; asked again with the same `request_id` it gets the job's
+  answer, kept 10 seconds after it was first given. At most 16 deletes are
+  kept at once.
 - **The owner can also just delete the directory.** Atem notices and marks
-  the record `deleted`. Git's worktree metadata is pruned only by Atem's own
-  delete or expiry of a workspace it created (Stage 2), never because a
-  record was retired.
+  the record `deleted`. Git's worktree metadata is never pruned because a
+  record was retired (see "What Atem never removes").
+
+#### How a workspace is removed
+
+- **A Git workspace:** its worktree is unlocked and removed by Git
+  (`--force` only for a discard of uncommitted work); its branch is deleted
+  when the create named one, its tip still the workspace's commit and no
+  other worktree on it.
+- **A plain directory** is renamed to a hidden tombstone beside it,
+  `.atem-removing-<id>`, then removed, its marker last, so a removal stopped
+  half way never reads as a workspace. A start sweeps a tombstone whose
+  content proves Atem made it. A directory that changed while being removed
+  and can't be put back where it was is kept as `.atem-kept-<id>` beside
+  it, never swept.
+- **Mounts.** A removal is refused (`busy`, "a filesystem is mounted in
+  it") when a mount point lies at or under the workspace; the check reads
+  `/proc/self/mountinfo` and so exists on Linux only. Elsewhere, a plain
+  directory's removal still stops at a device boundary (it never enters a
+  directory on another filesystem), but a Git workspace is removed by `git
+  worktree remove`, which has no such guard: on macOS a filesystem mounted
+  inside a Git workspace isn't seen, so unmount it before deleting.
+- **A partial removal** (what it set aside couldn't be removed whole) is
+  recorded as "partly removed", with a `runtime.log` line.
+- **The record** is marked `deleted` (`deleted`, `discarded`, `expired` or
+  `partly removed`) in one transaction after the disk's work, with the
+  request that asked for it, and one `runtime.log` line names the
+  workspace, its place, repo, ref and who.
 
 #### What Atem never removes
 
 - **The owner's existing directories:** Atem never deletes them. A record
   whose directory disappears becomes `deleted`.
-- **A repo's bare clone** is removed only once it has had no worktree for
-  `idle_days`; the next workspace of that repo clones again.
+- **What a retired record leaves.** A directory the owner removed leaves its
+  worktree's metadata in the clone, locked (an unmounted disk keeps its
+  link to the clone's objects), and that entry keeps the clone. This is a
+  deliberate disk leak: nothing is pruned because a record was retired.
+- **A repo's bare clone** is pruned (with the daily expiry) only after its
+  worktree registry has been empty for `idle_days`, tracked in the
+  `bare_clones` table, and never while a local branch has commits on no
+  remote or a stash exists (kept, with a `runtime.log` line naming what it
+  holds). A clone with a local branch is judged after every branch of its
+  remote is fetched, gone ones pruned, so a branch deleted upstream unmerged
+  or force-pushed never reads as pushed; one whose fetch fails is kept,
+  with a `runtime.log` line. The trade-off: a branch squash-merged and
+  deleted upstream keeps its clone until the owner deletes the branch. A
+  clone with no local branch is judged without a fetch. The clone is
+  renamed to a tombstone in the store, then removed; the next workspace of
+  that repo clones again. `idle_days = 0` never prunes.
+- **A created empty workspace in which an agent ran `git init`** no longer
+  proves Atem made it (a `.git` on its way). It can't be deleted through
+  Atem (`forbidden`, "not a workspace Atem created"); the owner removes it.
 
 #### Limits of the records
 
@@ -302,15 +485,28 @@ contents exist anywhere else. It goes only by an explicit delete.
   record, that reads its old path empty retires the record (`deleted`).
 - **An unmounted mount point under a root** reads as directories gone, so
   its records are retired. Nothing on disk is removed because a record was
-  retired: Git's worktree metadata is pruned only by Atem's own delete or
-  expiry of a workspace it created (Stage 2).
+  retired.
+
+#### `atem status`
+
+`Workspaces:` shows the created workspaces being prepared or ready, then
+those not safe to remove and those due at the next expiry, when there are
+any: `Workspaces: 3 (1 with work to save, 1 expiring)`, "work to save"
+being uncommitted, unpushed, or work Git couldn't tell. It counts from the
+records and what the expiry and the lists last read of each workspace's
+work (no Git runs for it), refreshed at most every 10 seconds. There is no
+line with hosting off or no created workspace.
 
 ### Limits
 
-- **Count:** at most `max` created workspaces.
+- **Count:** at most `max` created workspaces, those being prepared
+  included. A `host_launch` over it is refused `busy` at the request, "the
+  most workspaces Atem may create exist".
 - **Disk:** no new workspace while the filesystem it would go on has less than
-  `min_free_gb` free.
-- **Refusals:** each limit refuses `busy`, with its reason.
+  `min_free_gb` free. This is checked in the preparation, so the launch
+  fails (`failed`, with `detail` "its workspace couldn't be created: too
+  little free disk space for a new workspace"); a free space that can't be
+  read fails it too.
 
 ## 4. The wire (host-work v1, feature `host.workspaces`)
 
@@ -344,7 +540,7 @@ Commands, arguments and environment values still never come over the wire.
 |---|---|
 | `workspace_list {root?, project?}` | **The host's bounds:** the roots, and the repos Atem may clone, each with its ref patterns. **The workspaces Atem knows** that the caller may use, each with its id, root and path, kind, project, the ref a created Git workspace started from, state, live sessions, last use, and whether it has uncommitted or unpushed work. |
 | `workspace_browse {root, path}` | The subdirectories of one directory under a root (the root itself when `path` is empty), at most 256, sorted by name. Each says whether it's a Git checkout (with its project key), whether it's a workspace Atem knows (with its id), and whether an agent runs there. The path follows the rules above; hidden directories are left out. |
-| `workspace_delete {request_id, workspace_id, discard?}` | `deleted`; or `busy` with the reason (a live session, or uncommitted or unpushed work without `discard: true`); or `forbidden` for a directory Atem didn't create. Idempotent by `request_id`. |
+| `workspace_delete {request_id, workspace_id, discard?}` | `workspace_deleted`; or `busy` with the reason (a live session, or uncommitted or unpushed work without `discard: true`, a first ask while the job runs, and the others in §3, "Explicit delete"); or `forbidden` for a directory Atem didn't create or one out of the caller's scope. Idempotent by `request_id` (the same id with another workspace, `discard` or sender is `request_id_reused`). `discard` is `true` or absent. |
 
 Creating a workspace happens only through `host_launch`. Astation's flow is
 always to pick or make a workspace and then launch an agent in it.
@@ -361,12 +557,45 @@ always to pick or make a workspace and then launch an agent in it.
     worktree, detached at the ref or on a new `branch` if one is named.
     Without them, an empty directory.
   - **Scope:** an integration may create only a workspace whose project is in
-    its scope.
+    its scope. An empty directory the host would name by its new id (no
+    `name`, no `{root, path}`) is in no `projects` scope, so a scoped
+    caller's create of one is `forbidden` (Atem's reading, for Astation).
+  - **Refused at the request**, before anything is made: `forbidden` for a
+    repo `[[repos]]` doesn't list, a ref its patterns don't allow, a place
+    that the path rules of "Paths on the wire" refuse, a path that exists
+    or one out of scope (a place inside a Git checkout or a workspace Atem
+    created fails the launch in its preparation), and a Codex launch into a repo whose agent configuration is
+    off (§5); `busy` when `max` created workspaces exist.
 
 The launch stays `starting` while its workspace is prepared.
 `host_launch_query`, which already exists, reports that. If preparing fails,
-the launch fails with the reason (a clone error, a ref the patterns refuse, a
-limit), and the half-made workspace is removed.
+the launch becomes `failed` with a `detail`, why (a fixed text naming no path
+or URL: "its workspace couldn't be created: the repo couldn't be cloned", a
+ref the patterns refuse, `min_free_gb`); the half-made workspace is
+removed, and Git's own words go to `runtime.log` only. A launch whose
+workspace isn't ready by its expiry fails too. The `detail` is on
+`LaunchStatus` of a `failed` launch only (at most 1024 bytes, not blank, no
+control or Cf character; Atem's reading, for Astation).
+
+**Once the workspace is ready (Atem's reading, for Astation).** A clone
+can take minutes, and a phone may background or poll on a new channel
+meanwhile. A launch by a sender that isn't a delegated one (design I.4.3)
+is handed on over its principal's current authority on any live channel:
+the one it came on, or another after a reconnect, checked again as at a
+new launch (a service not refused for its control standing, the profile
+as approved and allowed to that authority, the scope over the workspace's
+project). Its principal's control generation must still be the one the
+launch was accepted under: a §H fence during the preparation (`control`
+removed and given back, a service held and released, or unchecked then
+checked) fails it, "its sender's control changed while its workspace was
+prepared", whatever channel it would go on, as it rejects a launch waiting
+for its spawn. With no channel, the launch stays `starting` and goes once
+the principal connects again, until its expiry; then it is `failed`, "its
+sender wasn't connected when its workspace was ready", never
+`outcome_unknown`. Another principal's channel never takes it. A ready
+workspace's launch that expires waiting for anything else (its scope's
+comparison, its class, a removal's hold) fails "it expired before it could
+start". A delegated sender's launch is unchanged: it needs no channel.
 
 `host_profiles` and `work_enqueue` are unchanged. `host_routes` gains each
 session's `workspace_id` as an opt-in: a request with `include_workspace:
@@ -380,18 +609,32 @@ The ordinary reply is unchanged (§8).
   the workspace's, checked again at spawn. Service `projects` scopes and
   project grants keep working unchanged.
 - **A cloned repo's own agent configuration is not loaded** unless its
-  `[[repos]]` entry says `agent_config = true` **(owner)**:
-  - for Claude Code: project settings and their hooks, and the repo's
-    `.mcp.json` servers (`--setting-sources user`, MCP from user configuration
-    only);
-  - for Codex: the repo's project configuration.
-
-  `CLAUDE.md` and `AGENTS.md` instructions are still read, as from any repo,
-  and the agent's own tool approvals apply. The exact flags are verified
-  against Claude Code and Codex when this is built. Stage 1 makes the
-  decision at the launch and checks it again at the spawn; applying it to
-  the agent (the flags) comes with created workspaces in Stage 2, the
-  first clones Atem makes.
+  `[[repos]]` entry says `agent_config = true` **(owner)**. The decision is
+  made at the launch and checked again at the spawn, and applied as the
+  agents' `--help` names their flags:
+  - **Claude Code** (2.1.302) is started with `--setting-sources user
+    --strict-mcp-config`. `--setting-sources user` loads the user's own
+    configuration only (`~/.claude`: its settings, `CLAUDE.md`, skills,
+    commands and agents), and with the project's and local sources it also
+    leaves out the repo's instructions: its `CLAUDE.md` and `.claude/`
+    (settings, hooks, permissions, skills, commands, agents),
+    `CLAUDE.local.md` (where Atem Memory writes its per-repo block) and the
+    `CLAUDE.md` of every directory above it. `--strict-mcp-config` takes
+    MCP servers only from `--mcp-config`, and Atem gives none, so no MCP
+    server starts, the user's included. Atem's own hooks still load: they
+    come with `--settings`, which no setting source governs. The agent's
+    own tool approvals apply. The flags go before the profile's own `args`,
+    which can override them: that is the owner's choice, since the owner
+    wrote the profile.
+  - **Codex** (0.173.0) is refused **(owner, 2026-12-12)**: its `--help`
+    shows no flag that keeps a project's configuration out of the
+    interactive CLI Atem starts (only `codex exec` has
+    `--ignore-user-config`, the user's `config.toml`, and `--ignore-rules`,
+    the user's and the project's `.rules`). A Codex launch into such a
+    clone (a `host_launch` by `{id}`, `{root, path}` or `{create}`, or a
+    local `atem agent launch codex` there) is `forbidden`, "this
+    repository's agent configuration is off; set agent_config = true for it
+    in runtime.toml to run Codex there", and refused again at the spawn.
 - **Existing directories load their configuration as usual.** They're the
   owner's own, as today.
 - **Local launches.** `atem agent launch` from a directory keeps working. A
@@ -413,8 +656,9 @@ A route stays what the owner writes: consent (`principals`) and addressing
   existing features; Astation, #120 comment 7476817767). The ordinary reply
   is unchanged.
 - **Launch on message** (`launch = "on_message"`) needs a workspace. The send
-  names it with `--workspace ws-…` or `--path <root>/<path>` (Stage 1), or
-  asks for a new one with `--create [--repo … --ref …]` (Stage 2). A send
+  names it with `--workspace ws-…` or `--path <root>/<path>`. `--create` is
+  refused (`--create isn't available for a launch on message yet`): a
+  created workspace comes only from `host_launch`. A send
   that names none falls back to the route's own: its one `paths` entry,
   the existing directory it names under the first root where it is one. A
   route with no `paths` entry or several refuses such a send (`--launch
@@ -430,8 +674,10 @@ A route stays what the owner writes: consent (`principals`) and addressing
 | A cloned repo running code when its agent starts | The cloned repo's agent configuration is off by default **(owner)** (§5). Instruction files are still read, as from any repo, and the agent's tool approvals apply. |
 | Credentials | Clones use the host's own git credentials. No credential or clone URL ever comes from a request. |
 | Ref injection | Ref names are validated (`check-ref-format`, no leading `-`) and matched against the patterns before any git command sees them, and git gets them after `--`. |
+| Git running repo-supplied code | Every Git call runs with hooks off (the clone's own and the user's `core.hooksPath`), fsmonitor off, no askpass, no terminal prompt and no stdin, `--git-dir` for a bare clone, the runtime's own `GIT_*` removed, and, on Linux, `PR_SET_PDEATHSIG` so a call dies with the thread that started it. Git LFS filters come from the owner's own Git configuration, and a repo's `.lfsconfig` can point LFS at another server (Atem's reading, for Astation). |
 | Exhausting the host | A limit on created workspaces, a free-disk floor, one git job per repo, and clone and fetch timeouts. |
-| Losing work | Atem never deletes an existing directory, nor a created one that has a live session. It removes uncommitted changes or unpushed commits only on `workspace_delete` with `discard: true`. It never expires a non-Git one. |
+| A repo planting a marker | A marker proves Atem made a directory only with no `.git` from it up to its root, so a cloned repo that carries a marker file proves nothing. |
+| Losing work | Atem never deletes an existing directory, nor a created one that has a live session. It removes uncommitted changes or unpushed commits only on `workspace_delete` with `discard: true`, and logs what it discards first. It never expires a non-Git one. A workspace is removed only when its record, content, identity and the clone's worktree registry agree that Atem made it. |
 | Who did what | `runtime.log` gets a line per workspace created, failed, deleted or expired, naming the workspace, path, repo, ref and principal. |
 
 ## 8. Rollout
@@ -444,7 +690,23 @@ A route stays what the owner writes: consent (`principals`) and addressing
   `atem status` and `runtime.log` say which line or field is wrong and point to
   this design's §2. The owner rewrites the file; Atem never does.
 - **Downgrading:** an older build refuses a version 2 file, so hosting stays
-  off until the file is put back.
+  off until the file is put back. An older build also can't read a launch
+  record that carries a `detail` (no backward compatibility): move
+  `runtime/host-work.sqlite` aside to downgrade.
+- **Compatibility of `LaunchStatus.detail`.** There is no gate: Atem and
+  Astation update together (the project's rule of no backward
+  compatibility). A reader built before `detail` (the SDK pin
+  `atem-client-sdk-caa75156e9ad` and earlier) refuses a `failed` launch
+  that carries one and drops the channel. A host of this build writes it
+  on a create's failure (its workspace couldn't be created, wasn't ready
+  by the launch's expiry, its sender wasn't connected then, its sender's
+  control changed meanwhile, or it couldn't start before its expiry), on a launch
+  the runtime refused to start (`launch_refused`: the live-session limit, a
+  restart), on a delegated launch failed before its spawn, and at a
+  start's recovery of a create's launch that was never handed on (its
+  workspace never ready, or ready while it waited). So Astation's SDK must
+  ship from this merge before, or with, a host of this build
+  (host-work-v1 §3, "Compatibility").
 - **The wire needs Astation's agreement before release:** `host_launch`'s
   required `workspace` field, paths on the wire and the new requests.
 - **`host_routes` and the strict reader.** The SDK's strict reader refuses
@@ -465,13 +727,15 @@ A route stays what the owner writes: consent (`principals`) and addressing
    - local launches inside a root;
    - launch on message with an existing workspace: `--workspace` or
      `--path`, else the route's one `paths` entry (a host sender's too).
-2. **Created workspaces:**
-   - `host_launch` with `{"create"}`, and `--create` for launch on message;
+2. **Created workspaces (built):**
+   - `host_launch` with `{"create"}`;
    - `workspace_delete`;
    - empty directories, bare clones and worktrees;
    - the agent flags that keep a clone's own configuration out (§5);
-   - idle expiry and limits;
-   - the `Workspaces:` line in `atem status`.
+   - idle expiry, the pruning of bare clones and limits;
+   - the `Workspaces:` line in `atem status`;
+   - not built: launch on message with a created workspace (`--create`),
+     which stays refused.
 3. **Astation's side:** the composer and launcher pick the agent, path or
    repo, ref and workspace. Astation builds it; Atem provides the SDK pin.
 4. **Later:** a sandbox per workspace (§9).

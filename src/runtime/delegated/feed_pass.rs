@@ -433,17 +433,17 @@ impl HostBridge {
         records: &[atem_client::control::ControlRecord],
     ) -> Result<Vec<atem_client::session::r9::RecordResult>, HostWorkError> {
         use atem_client::session::r9::RecordResult;
-        let busy = HostWorkError {
+        let busy = || HostWorkError {
             code: "busy",
-            detail: Some(RECORDS_NOT_APPLIED),
+            detail: Some(RECORDS_NOT_APPLIED.into()),
         };
         if !(self.features.delegated && self.features.senders) {
-            return Err(busy);
+            return Err(busy());
         }
-        let list = self.start_view().list.clone().ok_or(busy)?;
+        let list = self.start_view().list.clone().ok_or_else(busy)?;
         if !FeedStore::serves(&list) || loaded(&self.work, Some(&list), &self.work_host()).is_none()
         {
-            return Err(busy);
+            return Err(busy());
         }
         let applied_seq = self.host_applied_seq(&list);
         let State {
@@ -452,7 +452,7 @@ impl HostBridge {
             ..
         } = &mut self.work
         else {
-            return Err(busy);
+            return Err(busy());
         };
         let applied = (|| -> anyhow::Result<(Vec<RecordResult>, Vec<Followup>)> {
             let tx = feeds.begin(store)?;
@@ -475,7 +475,7 @@ impl HostBridge {
                 eprintln!(
                     "atem runtime: control records carried by {carrier} couldn't be applied ({error:#}); nothing of them applied"
                 );
-                Err(busy)
+                Err(busy())
             }
         }
     }

@@ -368,11 +368,13 @@ pub struct HostWorkRequest {
 }
 
 /// A host-work request refused (host-work-v1 §7): its code, and the
-/// `detail` its session `error` carries (none unless a refusal names one).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `detail` its session `error` carries (none unless a refusal names one):
+/// a fixed text, or one made for the refusal (a workspace's uncommitted
+/// files and unpushed commits counted, `workspace_delete`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostWorkError {
     pub code: &'static str,
-    pub detail: Option<&'static str>,
+    pub detail: Option<std::borrow::Cow<'static, str>>,
 }
 
 impl From<&'static str> for HostWorkError {
@@ -823,7 +825,7 @@ impl R9Host {
                     .to_string()
                     .into_bytes()
             }
-            Err(e) => error(e.code, Some(re), e.detail).to_bytes(),
+            Err(e) => error(e.code, Some(re), e.detail.as_deref()).to_bytes(),
         };
         self.seal_to(attachment, &bytes, now);
     }
@@ -895,7 +897,7 @@ impl R9Host {
             )
             .to_string()
             .into_bytes(),
-            Err(e) => error(e.code, Some(request.id()), e.detail).to_bytes(),
+            Err(e) => error(e.code, Some(request.id()), e.detail.as_deref()).to_bytes(),
         };
         self.seal_to(attachment, &bytes, now);
     }
