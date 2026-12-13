@@ -166,8 +166,10 @@ impl Need {
         Ok(match (family, op) {
             ("session", "list" | "receipt_query") => Need::Op(Op::View),
             ("session", "acquire" | "renew" | "release") => Need::Lease,
+            // A model switch needs what a prompt needs (designs/agent-auth.md
+            // §5).
             ("session", "submit") => Need::Op(match data.get("kind").and_then(Value::as_str) {
-                Some("prompt") => Op::Prompt,
+                Some("prompt" | "model") => Op::Prompt,
                 Some("interrupt") => Op::Interrupt,
                 Some("stop") => Op::Stop,
                 Some("approval") => Op::Approval,
@@ -184,11 +186,20 @@ impl Need {
             // Agent workspaces (`host.workspaces`, designs/agent-workspaces.md
             // §4): listing and browsing them, and choosing or creating one
             // with `host_launch`, need what launching needs; deleting one
-            // Atem created, only `view` (owner decision).
+            // Atem created, only `view` (owner decision). A launch's agent
+            // options, report and sign-in (`host.agent_options`,
+            // designs/agent-auth.md §3) too; the host narrows who may drive
+            // a sign-in.
             (
                 "session",
-                "host_profiles" | "host_launch" | "host_launch_query" | "workspace_list"
-                | "workspace_browse",
+                "host_profiles"
+                | "host_launch"
+                | "host_launch_query"
+                | "workspace_list"
+                | "workspace_browse"
+                | "host_agent_options"
+                | "host_launch_report"
+                | "host_launch_sign_in",
             ) => Need::Op(Op::Launch),
             ("session", "workspace_delete") => Need::Op(Op::View),
             // Directed work. `work_interrupt` and `work_resolve` (delegated

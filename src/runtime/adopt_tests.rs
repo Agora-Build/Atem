@@ -57,6 +57,8 @@ async fn start_with(
     let state = dir.path().join("state");
     let sid = SessionId::new();
     let spec = WorkerSpec {
+        model: None,
+        models: Vec::new(),
         session_id: sid.to_string(),
         process_gen: uuid::Uuid::new_v4().to_string(),
         provider: "codex".into(),
@@ -426,6 +428,9 @@ fn gone_record(state: &Path) -> WorkerRecord {
     let pid = child.id();
     child.wait().unwrap();
     WorkerRecord {
+        model: None,
+        models: Vec::new(),
+        sign_in: false,
         session_id: SessionId::new().to_string(),
         process_gen: uuid::Uuid::new_v4().to_string(),
         provider: "claude".into(),
@@ -510,6 +515,8 @@ fn records_and_specs_are_private_files() {
     std::os::unix::fs::symlink(&path, &link).unwrap();
     assert!(read_record(&link).is_err());
     let spec = WorkerSpec {
+        model: None,
+        models: Vec::new(),
         session_id: record.session_id.clone(),
         process_gen: record.process_gen.clone(),
         provider: "claude".into(),
@@ -580,6 +587,8 @@ async fn a_silent_connection_does_not_use_up_the_first_connect_window() {
         .unwrap();
     let sid = SessionId::new();
     let spec = WorkerSpec {
+        model: None,
+        models: Vec::new(),
         session_id: sid.to_string(),
         process_gen: uuid::Uuid::new_v4().to_string(),
         provider: "codex".into(),

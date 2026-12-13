@@ -1,6 +1,7 @@
 //! Host-approved launch profiles, directed-work routes and durable outcomes.
 use anyhow::{Context, Result, anyhow, bail};
 use atem_client::principal::{Authority, Need, Op};
+use atem_client::session::agent_options;
 use atem_client::session::host_work::{
     ContextKind, ContextSnapshot, HostTarget, LaunchState, LaunchStatus, ProfileInfo, WorkState,
     WorkStatus, WorkTask,
@@ -14,6 +15,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use super::adopt::SpawnRequest;
+use super::agent_auth::{AuthMode, ModeEnv};
 use super::delegated::details::DEADLINE_PASSED_OUTCOME_UNKNOWN;
 use super::protocol::LaunchEnv;
 use super::test_hooks::HostFeatures;
@@ -331,8 +333,17 @@ pub struct Profile {
     pub principals: Vec<String>,
     #[serde(default)]
     pub env_names: Vec<String>,
-    /// Private JSON object of environment names to values. Never sourced.
+    /// Private JSON object of environment names to values, or a dotenv
+    /// file when its name ends in `.env` and it doesn't begin with `{`.
+    /// Never sourced.
     pub env_file: Option<PathBuf>,
+    /// Sign-in modes a launch may choose, the first the default
+    /// (designs/agent-auth.md §1); none: `none` only.
+    pub auth: Option<Vec<String>>,
+    /// The default model.
+    pub model: Option<String>,
+    /// The models a launch may pick and a session may switch to.
+    pub models: Option<Vec<String>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -717,7 +728,7 @@ impl Config {
             {
                 Some("env_names must be at most 128 variable names".into())
             } else {
-                None
+                super::agent_auth::profile_problem(p)
             };
             if let Some(problem) = problem {
                 bail!("profile `{}`: {problem}", p.id);
@@ -822,10 +833,39 @@ impl Profile {
         }
     }
 
+    /// Its modes and models as `host_agent_options` lists them
+    /// (designs/agent-auth.md §3): the modes in its order, `["none"]`
+    /// without `auth`; the models offered; the default model (one of them).
+    pub fn agent_option(&self) -> agent_options::AgentOption {
+        let models = self.models_offered();
+        agent_options::AgentOption {
+            profile_id: self.id.clone(),
+            profile_revision: self.revision,
+            auth: self.auth_modes().into_iter().map(Into::into).collect(),
+            model: self.model.clone().filter(|m| models.contains(m)),
+            models,
+        }
+    }
+
+    /// The mode and model a launch that names neither runs with: the first
+    /// mode and `model`.
+    pub fn launch_defaults(&self) -> (AuthMode, Option<String>) {
+        (
+            self.auth_mode(None).unwrap_or(AuthMode::None),
+            self.model.clone(),
+        )
+    }
+
     /// The launch environment this profile approves: the runtime's basic
     /// variables, then its `env_names` from the runtime's own environment,
-    /// then its `env_file`'s values (only names it approves).
+    /// then its `env_file`'s values (only names it approves). This is mode
+    /// `none`'s; [`Profile::launch_env`] gives each mode's.
     pub fn env(&self) -> Result<LaunchEnv> {
+        self.env_with(|name| std::env::var(name).ok())
+    }
+
+    /// [`Profile::env`] with `var` for the runtime's environment.
+    pub(super) fn env_with(&self, var: impl Fn(&str) -> Option<String>) -> Result<LaunchEnv> {
         let mut env = BTreeMap::new();
         for name in [
             "HOME",
@@ -843,23 +883,26 @@ impl Profile {
         .into_iter()
         .chain(self.env_names.iter().map(String::as_str))
         {
-            if let Ok(value) = std::env::var(name) {
+            if let Some(value) = var(name) {
                 env.insert(name.to_owned(), value);
             }
         }
         if let Some(path) = &self.env_file {
             let bytes =
                 private_read(path, 256 * 1024).context("reading profile environment file")?;
-            let values: BTreeMap<String, String> =
-                serde_json::from_slice(&bytes).map_err(|_| {
-                    anyhow!("profile environment file must be a JSON object of string values")
-                })?;
-            for (name, value) in values {
-                if !self.env_names.contains(&name) {
+            let values = if super::agent_auth::reads_as_dotenv(path, &bytes) {
+                super::agent_auth::parse_dotenv(&bytes, &self.env_names)?
+            } else {
+                let values: BTreeMap<String, String> =
+                    serde_json::from_slice(&bytes).map_err(|_| {
+                        anyhow!("profile environment file must be a JSON object of string values")
+                    })?;
+                if values.keys().any(|name| !self.env_names.contains(name)) {
                     bail!("profile environment file contains an unapproved variable name");
                 }
-                env.insert(name, value);
-            }
+                values
+            };
+            env.extend(values);
         }
         let env = LaunchEnv(env.into_iter().collect());
         crate::session::check_env(&env.to_os())
@@ -869,9 +912,11 @@ impl Profile {
 
     /// This profile launched in `dir` (its workspace's directory, resolved
     /// and checked by the launch, and again by its guard and its worker at
-    /// the spawn boundary) as `session_id`: the worker request and the
-    /// launch environment. `no_repo_config`: the repo's own agent
-    /// configuration stays out (designs/agent-workspaces.md §5).
+    /// the spawn boundary) as `session_id` with its defaults, its first
+    /// sign-in mode and its `model` ([`Profile::launch_with`]): the worker
+    /// request and the launch environment. An `env` launch without a key is
+    /// refused (`no_key`); an `oauth` launch's checks don't run here.
+    #[cfg(test)]
     pub fn launch_in(
         &self,
         dir: &Path,
@@ -879,7 +924,42 @@ impl Profile {
         process_gen: String,
         no_repo_config: bool,
     ) -> Result<(SpawnRequest, LaunchEnv)> {
-        let env = self.env()?;
+        let mode = self.auth_mode(None)?;
+        let (request, env) = self.launch_with(
+            dir,
+            session_id,
+            process_gen,
+            no_repo_config,
+            mode,
+            self.model.as_deref(),
+        )?;
+        if env.check == super::agent_auth::ModeCheck::NoKey {
+            bail!(
+                "no_key: auth mode `env` needs ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN or \
+                 CLAUDE_CODE_OAUTH_TOKEN in the profile's environment"
+            );
+        }
+        Ok((request, env.env))
+    }
+
+    /// [`Profile::launch_in`] in `mode` ([`Profile::auth_mode`]) with
+    /// `model` ([`Profile::launch_model`]): the worker request, and the
+    /// mode's environment with the check it leaves to the caller
+    /// (`no_key`, or an `oauth` launch's [`oauth_check`]).
+    /// `no_repo_config`: the repo's own agent configuration stays out
+    /// (designs/agent-workspaces.md §5).
+    ///
+    /// [`oauth_check`]: super::agent_auth::oauth_check
+    pub fn launch_with(
+        &self,
+        dir: &Path,
+        session_id: String,
+        process_gen: String,
+        no_repo_config: bool,
+        mode: AuthMode,
+        model: Option<&str>,
+    ) -> Result<(SpawnRequest, ModeEnv)> {
+        let env = self.launch_env(mode)?;
         Ok((
             SpawnRequest {
                 session_id: crate::session::SessionId::parse(&session_id)
@@ -887,12 +967,14 @@ impl Profile {
                 process_gen,
                 provider: crate::session::Provider::from_alias(&self.provider)
                     .ok_or_else(|| anyhow!("unknown provider"))?,
-                args: self.args.clone(),
+                args: self.launch_args(model),
                 cwd: dir.to_path_buf(),
                 rows: 24,
                 cols: 100,
                 workspace: None,
                 no_repo_config,
+                model: model.map(str::to_owned),
+                models: self.models_offered(),
             },
             env,
         ))
@@ -910,6 +992,81 @@ pub struct LaunchRecord {
     /// The workspace it launches in, as resolved when it was reserved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<super::workspace_launch::LaunchedWorkspace>,
+    /// Its mode, model and latest check (designs/agent-auth.md §3,
+    /// `host_launch_report`); none in a record from before them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<LaunchAuth>,
+}
+
+/// What a launch's report says, as stored. A sign-in in progress (its
+/// `sign_in`) is the runtime's alone: only `check: "signing_in"` is kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchAuth {
+    pub mode: agent_options::AuthMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub check: agent_options::AuthCheck,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<agent_options::Refusal>,
+}
+
+impl LaunchAuth {
+    /// A launch reserved in `mode` with `model`, nothing checked yet.
+    pub fn pending(mode: AuthMode, model: Option<String>) -> Self {
+        Self {
+            mode: mode.into(),
+            model,
+            check: agent_options::AuthCheck::Pending,
+            refusal: None,
+        }
+    }
+
+    /// Checked: `check`, or refused for `refusal`.
+    pub fn checked(&mut self, check: agent_options::AuthCheck) {
+        self.check = check;
+        self.refusal = None;
+    }
+
+    pub fn refused(&mut self, refusal: agent_options::Refusal) {
+        self.check = agent_options::AuthCheck::Refused;
+        self.refusal = Some(refusal);
+    }
+}
+
+impl LaunchRecord {
+    /// `host_launch_report`'s report, with `sign_in` while it signs in. A
+    /// record from before reports is `none`. A launch no longer `starting`
+    /// whose check never ran (it failed or was adopted first) is
+    /// `not_checked`, never `pending`.
+    pub fn report(&self, sign_in: Option<agent_options::SignIn>) -> agent_options::LaunchReport {
+        use agent_options::AuthCheck;
+        let stored = self
+            .report
+            .clone()
+            .unwrap_or(LaunchAuth::pending(AuthMode::None, None));
+        let starting = self.status.state == LaunchState::Starting;
+        // A stored `signing_in` with no live sign-in at hand reads as `pending`.
+        let (check, sign_in) = match (stored.check, sign_in) {
+            (AuthCheck::SigningIn, Some(sign_in)) if starting => {
+                (AuthCheck::SigningIn, Some(sign_in))
+            }
+            (AuthCheck::SigningIn | AuthCheck::Pending, _) if starting => {
+                (AuthCheck::Pending, None)
+            }
+            (AuthCheck::SigningIn | AuthCheck::Pending, _) => (AuthCheck::NotChecked, None),
+            (check, _) => (check, None),
+        };
+        agent_options::LaunchReport {
+            request_id: self.status.request_id.clone(),
+            auth: agent_options::ReportAuth {
+                mode: stored.mode,
+                check,
+            },
+            model: stored.model,
+            refusal: stored.refusal,
+            sign_in,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3022,6 +3179,18 @@ impl Store {
             if record.status.state != LaunchState::Starting {
                 continue;
             }
+            // Waiting for its sign-in, nothing started: that sign-in ended
+            // with the runtime (designs/agent-auth.md §4).
+            if let Some(report) = record
+                .report
+                .as_mut()
+                .filter(|r| r.check == agent_options::AuthCheck::SigningIn)
+            {
+                report.refused(agent_options::Refusal::SignInFailed);
+                record.status.state = LaunchState::Failed;
+                self.save_launch(&record)?;
+                continue;
+            }
             let session = crate::session::SessionId::parse(&record.status.session_id)
                 .and_then(|id| sessions.get(&id));
             if session.is_some_and(|s| s.process_gen == record.status.process_gen && s.is_live()) {
@@ -3455,6 +3624,34 @@ pub fn validate(dir: &Path) -> Result<Config> {
     Ok(config)
 }
 
+/// What `atem runtime check` prints of `profile` (`named` renders a list of
+/// principals): who may launch with it, then its sign-in modes (the first
+/// the default; `none` without `auth`) and models (designs/agent-auth.md
+/// §6).
+fn profile_lines(profile: &Profile, named: &dyn Fn(&[String]) -> String) -> Vec<String> {
+    let modes: Vec<&str> = profile
+        .auth_modes()
+        .into_iter()
+        .map(AuthMode::as_str)
+        .collect();
+    let models = match (&profile.model, &profile.models) {
+        (Some(model), Some(models)) => format!("; model: {model} of {}", models.join(", ")),
+        (Some(model), None) => format!("; model: {model}"),
+        (None, Some(models)) => format!("; models: {} (no default)", models.join(", ")),
+        (None, None) => String::new(),
+    };
+    vec![
+        format!(
+            "  {}: {} (revision {}); may launch: {}",
+            profile.id,
+            profile.provider,
+            profile.revision,
+            named(&profile.principals)
+        ),
+        format!("    sign-in: {}{models}", modes.join(", ")),
+    ]
+}
+
 /// What `atem runtime check` prints of `route` (`named` renders a list of
 /// principals): who may send through it (consent), then how agents address
 /// it (labels), on lines of their own. A host-sender principal (design
@@ -3609,13 +3806,9 @@ pub fn check(dir: &Path) -> Result<()> {
     }
     println!("{} launch profile(s).", config.profiles.len());
     for profile in &config.profiles {
-        println!(
-            "  {}: {} (revision {}); may launch: {}",
-            profile.id,
-            profile.provider,
-            profile.revision,
-            named(&profile.principals)
-        );
+        for line in profile_lines(profile, &named) {
+            println!("{line}");
+        }
     }
     println!("{} notification route(s).", config.routes.len());
     for route in &config.routes {
@@ -3677,6 +3870,7 @@ mod tests {
                 detail: None,
             },
             workspace: None,
+            report: None,
         }
     }
     fn task() -> WorkRecord {
@@ -3761,6 +3955,102 @@ mod tests {
         let mut other = host();
         other.host_trust_gen += 1;
         assert!(store.bind(&other).is_err());
+    }
+
+    /// A launch's mode, model and latest check survive a reopen; a launch
+    /// left waiting for its sign-in (nothing started) is `failed` at the
+    /// start's recovery, `sign_in_failed`; one checked and starting is of
+    /// unknown outcome as before.
+    #[test]
+    fn launch_reports_survive_reopen_and_a_sign_in_ends_with_the_runtime() {
+        use agent_options::{AuthCheck, AuthMode as Wire, Refusal};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.bind(&host()).unwrap();
+        let mut signing_in = launch();
+        signing_in.report = Some(LaunchAuth::pending(AuthMode::Oauth, Some("opus".into())));
+        assert!(store.reserve_launch(&signing_in).unwrap());
+        signing_in
+            .report
+            .as_mut()
+            .unwrap()
+            .checked(AuthCheck::SigningIn);
+        store.save_launch(&signing_in).unwrap();
+        let mut checked = launch();
+        checked.report = Some(LaunchAuth::pending(AuthMode::Env, None));
+        checked.report.as_mut().unwrap().checked(AuthCheck::Key);
+        assert!(store.reserve_launch(&checked).unwrap());
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        let read = |id: &str| store.launch(id).unwrap().unwrap();
+        let report = read(&checked.status.request_id).report.unwrap();
+        assert_eq!(
+            (report.mode, report.model, report.check, report.refusal),
+            (Wire::Env, None, AuthCheck::Key, None)
+        );
+        store.recover(&BTreeMap::new(), &|_| false).unwrap();
+        let after = read(&signing_in.status.request_id);
+        assert_eq!(after.status.state, LaunchState::Failed);
+        let report = after.report.clone().unwrap();
+        assert_eq!(
+            (
+                report.mode,
+                report.model.as_deref(),
+                report.check,
+                report.refusal
+            ),
+            (
+                Wire::Oauth,
+                Some("opus"),
+                AuthCheck::Refused,
+                Some(Refusal::SignInFailed)
+            )
+        );
+        let wire = after.report(None);
+        assert!(wire.valid(), "{wire:?}");
+        assert_eq!(
+            read(&checked.status.request_id).status.state,
+            LaunchState::OutcomeUnknown
+        );
+    }
+
+    /// A launch recorded before reports reads as `none`, nothing checked
+    /// (`pending` while it starts); `signing_in` without a sign-in at hand
+    /// reads `pending`. The report is always one a reader takes.
+    #[test]
+    fn a_report_from_a_record_reads_as_its_reader_needs() {
+        use agent_options::{AuthCheck, AuthMode as Wire};
+        let mut old = launch();
+        let report = old.report(None);
+        assert!(report.valid());
+        assert_eq!(
+            (report.auth.mode, report.auth.check, report.model),
+            (Wire::None, AuthCheck::Pending, None)
+        );
+        old.status.state = LaunchState::Started;
+        assert_eq!(old.report(None).auth.check, AuthCheck::NotChecked);
+        let mut record = launch();
+        record.report = Some(LaunchAuth::pending(AuthMode::Oauth, None));
+        record
+            .report
+            .as_mut()
+            .unwrap()
+            .checked(AuthCheck::SigningIn);
+        let report = record.report(None);
+        assert_eq!(
+            (report.auth.check, report.sign_in),
+            (AuthCheck::Pending, None)
+        );
+        // Settled before its check ran.
+        for state in [LaunchState::Failed, LaunchState::OutcomeUnknown] {
+            record.status.state = state;
+            assert_eq!(record.report(None).auth.check, AuthCheck::NotChecked);
+        }
+        // A JSON record from before reports reads, and writes back without one.
+        let text = serde_json::to_string(&launch()).unwrap();
+        assert!(!text.contains("report"));
+        let read: LaunchRecord = serde_json::from_str(&text).unwrap();
+        assert!(read.report.is_none());
     }
 
     #[test]
@@ -6212,6 +6502,9 @@ mod tests {
             principals: vec!["member:phone".into()],
             env_names: vec!["CUSTOM_BASE_URL".into()],
             env_file: Some(env_file.clone()),
+            auth: None,
+            model: None,
+            models: None,
         };
         let launch = |p: &Profile| {
             p.launch_in(
@@ -6779,6 +7072,34 @@ profile_id = "backend-codex"
         assert_eq!(
             config.opted_in_by(),
             Some("runtime.toml [host_senders] enabled = true")
+        );
+    }
+
+    /// The example's commented profiles load once uncommented: each
+    /// `# [[profiles]]` block up to its lone `#`.
+    #[test]
+    fn the_example_profiles_load_uncommented() {
+        let mut text = "version = 2\n[workspaces]\nroots = [\"~\"]\n".to_string();
+        let mut lines = EXAMPLE.lines();
+        let mut blocks = 0;
+        while let Some(line) = lines.next() {
+            if line == "# [[profiles]]" {
+                blocks += 1;
+                text.push_str("\n[[profiles]]\n");
+                for line in lines.by_ref().take_while(|l| *l != "#") {
+                    text.push_str(line.strip_prefix("# ").unwrap());
+                    text.push('\n');
+                }
+            }
+        }
+        assert_eq!(blocks, 2);
+        let config: Config = toml::from_str(&text).unwrap();
+        config.validate().unwrap();
+        let claude = config.profile("mobile-claude").unwrap();
+        assert_eq!(claude.auth_modes(), [AuthMode::Oauth, AuthMode::Env]);
+        assert_eq!(
+            claude.launch_args(claude.model.as_deref()),
+            ["--model", "sonnet"]
         );
     }
 
@@ -7950,6 +8271,42 @@ enabled = true
                 "    workspaces: under proj-a, team/b",
                 "    labels: ; launch: off; results: false; auto_report: status",
             ]
+        );
+    }
+
+    /// `atem runtime check` prints a profile's sign-in modes (the first the
+    /// default; `none` without `auth`) and its models on a line of its own.
+    #[test]
+    fn check_prints_profile_modes_and_models() {
+        let plain = |list: &[String]| list.join(", ");
+        let mut config: Config = toml::from_str(PROFILE).unwrap();
+        config.inherit(Some("member:owner".into()));
+        let profile = &mut config.profiles[0];
+        assert_eq!(
+            profile_lines(profile, &plain),
+            [
+                "  backend-codex: codex (revision 1); may launch: member:owner",
+                "    sign-in: none",
+            ]
+        );
+        profile.auth = Some(vec!["oauth".into(), "env".into()]);
+        profile.model = Some("sonnet".into());
+        profile.models = Some(vec!["sonnet".into(), "opus".into()]);
+        assert_eq!(
+            profile_lines(profile, &plain)[1],
+            "    sign-in: oauth, env; model: sonnet of sonnet, opus"
+        );
+        profile.models = None;
+        assert_eq!(
+            profile_lines(profile, &plain)[1],
+            "    sign-in: oauth, env; model: sonnet"
+        );
+        profile.auth = Some(vec!["env".into()]);
+        profile.model = None;
+        profile.models = Some(vec!["o3".into(), "o4-mini".into()]);
+        assert_eq!(
+            profile_lines(profile, &plain)[1],
+            "    sign-in: env; models: o3, o4-mini (no default)"
         );
     }
 

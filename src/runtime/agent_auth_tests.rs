@@ -1,0 +1,1252 @@
+//! Sign-in modes and models: the profile rules, dotenv files, each mode's
+//! environment, the settings check and the status check (temp shell
+//! scripts and the fake CLIs as the provider binaries).
+use super::*;
+use crate::runtime::host_work::Config;
+use std::collections::BTreeMap;
+use std::fs::Permissions;
+
+const SECRET: &str = "sk-secret-value";
+
+/// A version 2 file with one profile `agent` of `provider`, `extra`
+/// appended to it.
+fn config(provider: &str, extra: &str) -> String {
+    format!(
+        "version = 2\n[workspaces]\nroots = [\"~\"]\n\n[[profiles]]\nid = \"agent\"\nrevision = \
+         1\nlabel = \"Agent\"\nprovider = \"{provider}\"\nprincipals = [\"member:owner\"]\n{extra}\n"
+    )
+}
+
+fn problem(provider: &str, extra: &str) -> Option<String> {
+    let config: Config = toml::from_str(&config(provider, extra)).unwrap();
+    config.validate().err().map(|e| e.to_string())
+}
+
+fn profile(provider: &str, extra: &str) -> Profile {
+    let mut config: Config = toml::from_str(&config(provider, extra)).unwrap();
+    config.validate().unwrap();
+    config.profiles.remove(0)
+}
+
+fn private(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+}
+
+fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn env(pairs: &[(&str, &str)]) -> LaunchEnv {
+    LaunchEnv(
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    )
+}
+
+fn names(env: &LaunchEnv) -> BTreeSet<&str> {
+    env.0.iter().map(|(k, _)| k.as_str()).collect()
+}
+
+#[test]
+fn auth_lists_one_to_three_distinct_modes() {
+    for auth in [
+        r#"["env"]"#,
+        r#"["oauth", "env"]"#,
+        r#"["none", "oauth", "env"]"#,
+    ] {
+        assert_eq!(problem("claude", &format!("auth = {auth}")), None, "{auth}");
+    }
+    let count = "profile `agent`: auth must list 1 to 3 modes of `env`, `oauth` and `none`";
+    for (auth, error) in [
+        ("[]", count.to_string()),
+        (r#"["env", "oauth", "none", "env"]"#, count.to_string()),
+        (
+            r#"["oauth", "credentials"]"#,
+            "profile `agent`: auth mode `credentials` is not available yet".into(),
+        ),
+        (
+            r#"["native"]"#,
+            "profile `agent`: auth mode \"native\" is not one of `env`, `oauth` and `none`".into(),
+        ),
+        (
+            r#"["default"]"#,
+            "profile `agent`: auth mode \"default\" is not one of `env`, `oauth` and `none`".into(),
+        ),
+        (
+            r#"["env", "env"]"#,
+            "profile `agent`: auth lists `env` twice".into(),
+        ),
+    ] {
+        assert_eq!(
+            problem("claude", &format!("auth = {auth}")).as_deref(),
+            Some(error.as_str()),
+            "{auth}"
+        );
+    }
+}
+
+#[test]
+fn model_names_follow_the_rule() {
+    let longest = "m".repeat(128);
+    for model in [
+        "sonnet",
+        "opus[1m]",
+        "us.anthropic.claude-x:0/v@1",
+        &longest,
+    ] {
+        assert_eq!(
+            problem("claude", &format!("model = {model:?}")),
+            None,
+            "{model}"
+        );
+    }
+    let too_long = "m".repeat(129);
+    for model in ["", "son net", "opus\u{e9}", "a;b", "a\"b", &too_long] {
+        let error = problem("claude", &format!("model = {model:?}")).unwrap();
+        assert!(
+            error.starts_with("profile `agent`: model ") && error.contains("a model name is 1-128"),
+            "{error}"
+        );
+        let error = problem("claude", &format!("models = [{model:?}]")).unwrap();
+        assert!(error.contains("a model name is 1-128"), "{error}");
+    }
+}
+
+#[test]
+fn models_list_one_to_32_distinct_names_holding_model() {
+    let many = |n: usize| {
+        (0..n)
+            .map(|i| format!("\"m{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    assert_eq!(problem("claude", &format!("models = [{}]", many(32))), None);
+    for models in ["[]".to_string(), format!("[{}]", many(33))] {
+        assert_eq!(
+            problem("claude", &format!("models = {models}")).as_deref(),
+            Some("profile `agent`: models must list 1 to 32 model names")
+        );
+    }
+    assert_eq!(
+        problem("claude", r#"models = ["sonnet", "opus", "sonnet"]"#).as_deref(),
+        Some("profile `agent`: models lists `sonnet` twice")
+    );
+    assert_eq!(
+        problem(
+            "claude",
+            "model = \"haiku\"\nmodels = [\"sonnet\", \"opus\"]"
+        )
+        .as_deref(),
+        Some("profile `agent`: model `haiku` is not in models")
+    );
+    assert_eq!(
+        problem(
+            "claude",
+            "model = \"opus\"\nmodels = [\"sonnet\", \"opus\"]"
+        ),
+        None
+    );
+}
+
+/// With `model` or `models` set, `args` doesn't choose a model: `--model`
+/// and `--model=…`, and for Codex `-m` and `-m…`. Without them it may.
+#[test]
+fn args_may_not_choose_a_model_beside_model_or_models() {
+    for (provider, args, flag) in [
+        ("claude", r#"["--model", "opus"]"#, "--model"),
+        ("claude", r#"["--verbose", "--model=opus"]"#, "--model"),
+        ("codex", r#"["--model", "o3"]"#, "--model"),
+        ("codex", r#"["-m", "o3"]"#, "-m"),
+        ("codex", r#"["-mo3"]"#, "-m"),
+    ] {
+        for setting in ["model = \"sonnet\"", "models = [\"sonnet\"]"] {
+            assert_eq!(
+                problem(provider, &format!("args = {args}\n{setting}")),
+                Some(format!(
+                    "profile `agent`: args may not choose a model (`{flag}`) when `model` or \
+                     `models` is set"
+                )),
+                "{provider} {args} {setting}"
+            );
+        }
+        assert_eq!(problem(provider, &format!("args = {args}")), None);
+    }
+    // Claude Code's `-m` isn't its model flag.
+    assert_eq!(
+        problem("claude", "args = [\"-m\"]\nmodel = \"sonnet\""),
+        None
+    );
+    assert_eq!(
+        problem("claude", "args = [\"--models\"]\nmodel = \"sonnet\""),
+        None
+    );
+}
+
+#[test]
+fn a_mode_resolves_from_what_the_profile_approves() {
+    let plain = profile("claude", "");
+    assert_eq!(plain.auth_modes(), [AuthMode::None]);
+    assert_eq!(plain.auth_mode(None), Ok(AuthMode::None));
+    assert_eq!(plain.auth_mode(Some(AuthMode::None)), Ok(AuthMode::None));
+    for mode in [AuthMode::Env, AuthMode::Oauth] {
+        assert_eq!(plain.auth_mode(Some(mode)), Err(Unapproved::Auth));
+    }
+    let both = profile("claude", r#"auth = ["oauth", "env"]"#);
+    assert_eq!(both.auth_modes(), [AuthMode::Oauth, AuthMode::Env]);
+    assert_eq!(both.auth_mode(None), Ok(AuthMode::Oauth));
+    assert_eq!(both.auth_mode(Some(AuthMode::Env)), Ok(AuthMode::Env));
+    assert_eq!(both.auth_mode(Some(AuthMode::None)), Err(Unapproved::Auth));
+    assert_eq!(
+        Unapproved::Auth.to_string(),
+        "auth mode is not approved by the profile"
+    );
+    for mode in [AuthMode::None, AuthMode::Env, AuthMode::Oauth] {
+        assert_eq!(AuthMode::parse(mode.as_str()), Some(mode));
+    }
+    assert_eq!(AuthMode::parse("credentials"), None);
+}
+
+#[test]
+fn a_model_resolves_from_what_the_profile_offers() {
+    let plain = profile("claude", "");
+    assert!(plain.models_offered().is_empty());
+    assert_eq!(plain.launch_model(None), Ok(None));
+    assert_eq!(plain.launch_model(Some("sonnet")), Err(Unapproved::Model));
+    // `model` alone offers itself.
+    let one = profile("claude", "model = \"sonnet\"");
+    assert_eq!(one.models_offered(), ["sonnet"]);
+    assert_eq!(one.launch_model(None), Ok(Some("sonnet".into())));
+    assert_eq!(one.launch_model(Some("sonnet")), Ok(Some("sonnet".into())));
+    assert_eq!(one.launch_model(Some("opus")), Err(Unapproved::Model));
+    let list = profile(
+        "claude",
+        "model = \"sonnet\"\nmodels = [\"sonnet\", \"opus\"]",
+    );
+    assert_eq!(list.launch_model(Some("opus")), Ok(Some("opus".into())));
+    assert_eq!(list.launch_model(Some("haiku")), Err(Unapproved::Model));
+    let no_default = profile("codex", "models = [\"o3\", \"o4-mini\"]");
+    assert_eq!(no_default.launch_model(None), Ok(None));
+    assert_eq!(no_default.launch_model(Some("o3")), Ok(Some("o3".into())));
+    assert_eq!(
+        Unapproved::Model.to_string(),
+        "model is not approved by the profile"
+    );
+}
+
+#[test]
+fn the_model_argument_follows_the_profile_args() {
+    assert_eq!(
+        model_args(Provider::Claude, "opus[1m]"),
+        ["--model", "opus[1m]"]
+    );
+    assert_eq!(model_args(Provider::Codex, "o3"), ["-m", "o3"]);
+    let claude = profile("claude", "args = [\"--verbose\"]\nmodel = \"sonnet\"");
+    assert_eq!(
+        claude.launch_args(Some("sonnet")),
+        ["--verbose", "--model", "sonnet"]
+    );
+    assert_eq!(claude.launch_args(None), ["--verbose"]);
+    let codex = profile("codex", "args = [\"--profile\", \"oss\"]");
+    assert_eq!(
+        codex.launch_args(Some("o3")),
+        ["--profile", "oss", "-m", "o3"]
+    );
+}
+
+/// `launch_in` launches with the profile's defaults: its `model`, and its
+/// first mode, refusing an `env` launch with no key.
+#[test]
+fn launch_in_takes_the_profile_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let launch = |p: &Profile| {
+        p.launch_in(
+            dir.path(),
+            crate::session::SessionId::new().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            true,
+        )
+    };
+    let (request, _) = launch(&profile("claude", "model = \"sonnet\"")).unwrap();
+    assert_eq!(request.args, ["--model", "sonnet"]);
+    let (request, _) = launch(&profile("claude", "")).unwrap();
+    assert!(request.args.is_empty());
+    // No key name is approved, so the environment holds none.
+    let error = launch(&profile("claude", r#"auth = ["env"]"#))
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with("no_key: "), "{error}");
+    assert!(launch(&profile("codex", r#"auth = ["env"]"#)).is_ok());
+}
+
+#[test]
+fn dotenv_lines_are_literal_values() {
+    let approved: Vec<String> = ["A", "B", "C", "D", "E", "F", "G", "H"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let text = "\n# a comment\n   # an indented one\n\t\nA=plain value\nB=\"double quoted\"\nC='single \
+                quoted'\nD=x=y=z\nE=\nF=\"mismatched'\nG=\"\r\nH= spaced #not a comment ";
+    let values = parse_dotenv(text.as_bytes(), &approved).unwrap();
+    let expected: BTreeMap<String, String> = [
+        ("A", "plain value"),
+        ("B", "double quoted"),
+        ("C", "single quoted"),
+        ("D", "x=y=z"),
+        ("E", ""),
+        ("F", "\"mismatched'"),
+        ("G", "\""),
+        ("H", " spaced #not a comment "),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    assert_eq!(values, expected);
+    assert_eq!(
+        parse_dotenv(b"A=\"\"", &approved).unwrap()["A"],
+        "",
+        "the quotes only"
+    );
+    assert!(parse_dotenv(b"", &approved).unwrap().is_empty());
+}
+
+/// Each refusal names the line, never its text or value.
+#[test]
+fn dotenv_refusals_name_the_line_not_the_value() {
+    let approved = vec!["KEY".to_string(), "OTHER".to_string()];
+    for (text, error) in [
+        (
+            format!("# key\nexport KEY={SECRET}"),
+            "line 2: `export` isn't supported, only NAME=value",
+        ),
+        (
+            format!("KEY=a\n  export\tOTHER={SECRET}"),
+            "line 2: `export` isn't supported",
+        ),
+        (
+            format!("KEY={SECRET}\nKEY=again"),
+            "line 2: the name repeats",
+        ),
+        (
+            format!("UNLISTED={SECRET}"),
+            "line 1: the name is not in the profile's env_names",
+        ),
+        (format!("\n\n{SECRET}"), "line 3 is not NAME=value"),
+        (format!("={SECRET}"), "line 1 has no name before `=`"),
+        (format!(" KEY={SECRET}"), "line 1: spaces around the name"),
+        (format!("KEY ={SECRET}"), "line 1: spaces around the name"),
+        (format!("KEY={SECRET}\0"), "line 1 holds a NUL byte"),
+        (
+            format!("# key\n{{\"KEY\": \"{SECRET}\"}}"),
+            "line 2 is not NAME=value (a JSON environment file must begin with `{`)",
+        ),
+    ] {
+        let got = parse_dotenv(text.as_bytes(), &approved)
+            .unwrap_err()
+            .to_string();
+        assert!(got.contains(error), "{got}");
+        assert!(got.starts_with("profile environment file "), "{got}");
+        assert!(!got.contains(SECRET) && !got.contains("UNLISTED"), "{got}");
+    }
+    let got = parse_dotenv(b"KEY=\xff", &approved)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(got, "profile environment file is not UTF-8");
+}
+
+/// A `.env` file is read as dotenv unless it begins with `{` (JSON, as
+/// files from before dotenv hold), any other name as JSON; both private.
+#[test]
+fn env_file_format_follows_its_name_and_first_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let dotenv = dir.path().join("agent.env");
+    private(&dotenv, "# provider\nKEY=\"from dotenv\"\n");
+    let json = dir.path().join("agent.json");
+    private(&json, r#"{"KEY": "from json"}"#);
+    let with_file = |path: &Path| {
+        profile(
+            "claude",
+            &format!(
+                "env_names = [\"KEY\"]\nenv_file = {:?}",
+                path.to_str().unwrap()
+            ),
+        )
+    };
+    let runtime = |name: &str| (name == "KEY").then(|| "from runtime".to_string());
+    let got = with_file(&dotenv).env_with(runtime).unwrap();
+    assert!(got.0.contains(&("KEY".into(), "from dotenv".into())));
+    let got = with_file(&json).env_with(runtime).unwrap();
+    assert!(got.0.contains(&("KEY".into(), "from json".into())));
+    // JSON in a `.env` file, whitespace before it too, is read as JSON.
+    for text in [r#"{"KEY": "from json"}"#, " \n\t{\"KEY\": \"from json\"}\n"] {
+        private(&dotenv, text);
+        let got = with_file(&dotenv).env_with(runtime).unwrap();
+        assert!(
+            got.0.contains(&("KEY".into(), "from json".into())),
+            "{text:?}"
+        );
+    }
+    // A JSON file must be JSON whatever its name.
+    private(&dotenv, "{KEY=v\n");
+    let error = format!("{:#}", with_file(&dotenv).env_with(runtime).unwrap_err());
+    assert!(error.contains("JSON object"), "{error}");
+    // Dotenv after a comment, never JSON.
+    private(&dotenv, "# {\nKEY={not json}\n");
+    let got = with_file(&dotenv).env_with(runtime).unwrap();
+    assert!(got.0.contains(&("KEY".into(), "{not json}".into())));
+    assert!(reads_as_dotenv(Path::new("a.env"), b"KEY=v"));
+    assert!(reads_as_dotenv(Path::new("a.env"), b""));
+    assert!(!reads_as_dotenv(Path::new("a.env"), b"\r\n {}"));
+    assert!(!reads_as_dotenv(Path::new("a.json"), b"KEY=v"));
+    assert!(!reads_as_dotenv(Path::new("env"), b"KEY=v"));
+    private(&dotenv, "KEY=v\n");
+    std::fs::set_permissions(&dotenv, Permissions::from_mode(0o644)).unwrap();
+    let error = format!("{:#}", with_file(&dotenv).env_with(runtime).unwrap_err());
+    assert!(error.contains("mode 0600"), "{error}");
+}
+
+/// A test profile approving every provider key name and `OTHER`, its
+/// `.env` file holding some, the runtime the rest.
+fn keyed(dir: &Path, provider: &str, auth: &str) -> (Profile, BTreeMap<String, String>) {
+    let names: Vec<&str> = CLAUDE_KEY_NAMES
+        .iter()
+        .chain(CODEX_KEY_NAMES)
+        .copied()
+        .chain(["OTHER"])
+        .collect();
+    let file = dir.join(format!("{provider}.env"));
+    let in_file: Vec<String> = names
+        .iter()
+        .step_by(2)
+        .map(|n| format!("{n}={SECRET}"))
+        .collect();
+    private(&file, &in_file.join("\n"));
+    let runtime: BTreeMap<String, String> = names
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|n| (n.to_string(), SECRET.to_string()))
+        .chain([("HOME".to_string(), "/home/agent".to_string())])
+        .collect();
+    let profile = profile(
+        provider,
+        &format!(
+            "auth = {auth}\nenv_names = {names:?}\nenv_file = {:?}",
+            file.to_str().unwrap()
+        ),
+    );
+    (profile, runtime)
+}
+
+/// `oauth` removes every provider key name of the profile's provider,
+/// whether from the env file or the runtime's environment; `none` is
+/// exactly `env()`.
+#[test]
+fn oauth_removes_the_provider_key_names() {
+    let dir = tempfile::tempdir().unwrap();
+    for (provider, removed, kept) in [
+        ("claude", CLAUDE_KEY_NAMES, CODEX_KEY_NAMES),
+        ("codex", CODEX_KEY_NAMES, CLAUDE_KEY_NAMES),
+    ] {
+        let (profile, runtime) = keyed(dir.path(), provider, r#"["oauth", "none"]"#);
+        let var = |name: &str| runtime.get(name).cloned();
+        let full = profile.env_with(var).unwrap();
+        for name in removed.iter().chain(kept).chain(&["OTHER", "HOME"]) {
+            assert!(names(&full).contains(name), "{provider} {name}");
+        }
+        let oauth = profile.launch_env_with(AuthMode::Oauth, var).unwrap();
+        assert_eq!(
+            (oauth.mode, oauth.check),
+            (AuthMode::Oauth, ModeCheck::SignIn)
+        );
+        for name in removed {
+            assert!(!names(&oauth.env).contains(name), "{provider} {name}");
+        }
+        for name in kept.iter().chain(&["OTHER", "HOME"]) {
+            assert!(names(&oauth.env).contains(name), "{provider} {name}");
+        }
+        let none = profile.launch_env_with(AuthMode::None, var).unwrap();
+        assert_eq!(none.check, ModeCheck::None);
+        assert_eq!(none.env.0, full.0);
+    }
+}
+
+/// `env` for Claude Code needs an Anthropic key (a third-party platform's
+/// variable is none); Codex isn't checked.
+#[test]
+fn env_mode_needs_an_anthropic_key_for_claude() {
+    let names = CLAUDE_KEY_NAMES
+        .iter()
+        .chain(CODEX_KEY_NAMES)
+        .map(|n| format!("{n:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let claude = profile(
+        "claude",
+        &format!("auth = [\"env\"]\nenv_names = [{names}]"),
+    );
+    let check = |p: &Profile, set: &[(&str, &str)]| {
+        let set: BTreeMap<String, String> = set
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let got = p
+            .launch_env_with(AuthMode::Env, |n| set.get(n).cloned())
+            .unwrap();
+        // `env` keeps the environment as built.
+        assert_eq!(got.env.0, p.env_with(|n| set.get(n).cloned()).unwrap().0);
+        got.check
+    };
+    for key in CLAUDE_ENV_KEYS {
+        assert_eq!(check(&claude, &[(key, SECRET)]), ModeCheck::Key, "{key}");
+        assert_eq!(check(&claude, &[(key, "")]), ModeCheck::NoKey, "{key}");
+    }
+    for name in [
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "ANTHROPIC_BASE_URL",
+        "OPENAI_API_KEY",
+    ] {
+        assert_eq!(check(&claude, &[(name, "1")]), ModeCheck::NoKey, "{name}");
+    }
+    assert_eq!(check(&claude, &[]), ModeCheck::NoKey);
+    let codex = profile("codex", &format!("auth = [\"env\"]\nenv_names = [{names}]"));
+    assert_eq!(check(&codex, &[]), ModeCheck::NotChecked);
+    assert_eq!(
+        check(&codex, &[("OPENAI_API_KEY", SECRET)]),
+        ModeCheck::NotChecked
+    );
+}
+
+/// A home with `.claude/settings.json` holding `settings`, and a workspace.
+fn settings_home(settings: Option<&str>) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    if let Some(settings) = settings {
+        std::fs::write(home.join(".claude/settings.json"), settings).unwrap();
+    }
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(workspace.join(".claude")).unwrap();
+    (dir, home, workspace)
+}
+
+#[test]
+fn user_settings_that_set_a_key_are_found() {
+    for (settings, found) in [
+        (r#"{"env": {"ANTHROPIC_API_KEY": "x"}}"#, true),
+        (r#"{"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}}"#, true),
+        (
+            r#"{"env": {"ANTHROPIC_BASE_URL": "https://example.com"}}"#,
+            true,
+        ),
+        (r#"{"apiKeyHelper": "/usr/local/bin/key"}"#, true),
+        (r#"{"apiKeyHelper": null}"#, false),
+        (
+            r#"{"env": {"DISABLE_TELEMETRY": "1"}, "model": "opus"}"#,
+            false,
+        ),
+        (r#"{"env": ["ANTHROPIC_API_KEY"]}"#, false),
+        (r#"["apiKeyHelper"]"#, false),
+        (r#"{"apiKeyHelper": "#, false),
+        ("", false),
+    ] {
+        let (_dir, home, workspace) = settings_home(Some(settings));
+        let env = env(&[("HOME", home.to_str().unwrap())]);
+        assert_eq!(settings_key(&env, &workspace, false), found, "{settings}");
+    }
+    for name in CLAUDE_KEY_NAMES {
+        let (_dir, home, workspace) =
+            settings_home(Some(&format!(r#"{{"env": {{"{name}": ""}}}}"#)));
+        let env = env(&[("HOME", home.to_str().unwrap())]);
+        assert!(settings_key(&env, &workspace, false), "{name}");
+    }
+}
+
+/// The workspace's settings count only when its configuration loads.
+#[test]
+fn workspace_settings_count_when_repo_config_loads() {
+    for file in ["settings.json", "settings.local.json"] {
+        let (_dir, home, workspace) = settings_home(None);
+        std::fs::write(
+            workspace.join(".claude").join(file),
+            r#"{"apiKeyHelper": "k"}"#,
+        )
+        .unwrap();
+        let env = env(&[("HOME", home.to_str().unwrap())]);
+        assert!(!settings_key(&env, &workspace, false), "{file}");
+        assert!(settings_key(&env, &workspace, true), "{file}");
+    }
+}
+
+/// `CLAUDE_CONFIG_DIR` in the agent's environment replaces `~/.claude`.
+#[test]
+fn claude_config_dir_replaces_the_home_settings() {
+    let (dir, home, workspace) = settings_home(Some(r#"{"apiKeyHelper": "k"}"#));
+    let config = dir.path().join("claude-config");
+    std::fs::create_dir_all(&config).unwrap();
+    let with_config = env(&[
+        ("HOME", home.to_str().unwrap()),
+        ("CLAUDE_CONFIG_DIR", config.to_str().unwrap()),
+    ]);
+    assert!(!settings_key(&with_config, &workspace, false));
+    std::fs::write(
+        config.join("settings.json"),
+        r#"{"env": {"ANTHROPIC_AUTH_TOKEN": "t"}}"#,
+    )
+    .unwrap();
+    assert!(settings_key(&with_config, &workspace, false));
+    // An empty one is unset.
+    let empty = env(&[("HOME", home.to_str().unwrap()), ("CLAUDE_CONFIG_DIR", "")]);
+    assert!(settings_key(&empty, &workspace, false));
+}
+
+#[test]
+fn oversized_and_unreadable_settings_are_skipped() {
+    let padding = " ".repeat(1024 * 1024);
+    let (_dir, home, workspace) =
+        settings_home(Some(&format!(r#"{{"apiKeyHelper": "k"}}{padding}"#)));
+    let env = env(&[("HOME", home.to_str().unwrap())]);
+    assert!(!settings_key(&env, &workspace, false));
+    let head = r#"{"apiKeyHelper": "k"}"#;
+    let fits = format!("{head}{}", " ".repeat(1024 * 1024 - head.len()));
+    std::fs::write(home.join(".claude/settings.json"), &fits).unwrap();
+    assert!(settings_key(&env, &workspace, false));
+    std::fs::set_permissions(
+        home.join(".claude/settings.json"),
+        Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    // Root reads it anyway.
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(!settings_key(&env, &workspace, false));
+    }
+    std::fs::remove_file(home.join(".claude/settings.json")).unwrap();
+    std::fs::create_dir(home.join(".claude/settings.json")).unwrap();
+    assert!(!settings_key(&env, &workspace, false));
+}
+
+const SIGNED_IN: &str =
+    r#"{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty"}"#;
+
+fn claude_answer(dir: &Path, json: &str, code: i32) -> Check {
+    let bin = script(
+        dir,
+        "claude",
+        &format!("printf '%s\\n' '{json}'\nexit {code}"),
+    );
+    status(
+        Provider::Claude,
+        &bin,
+        &env(&[]),
+        dir,
+        Duration::from_secs(10),
+    )
+}
+
+#[test]
+fn claude_status_is_read_from_its_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    assert_eq!(claude_answer(d, SIGNED_IN, 0), Check::SignedIn);
+    assert_eq!(
+        claude_answer(d, r#"{"loggedIn": true, "authMethod": "oauth_token"}"#, 0),
+        Check::SignedIn
+    );
+    // Signed out at any exit.
+    for code in [0, 1] {
+        assert_eq!(
+            claude_answer(
+                d,
+                r#"{"loggedIn": false, "authMethod": "none", "apiProvider": "firstParty"}"#,
+                code
+            ),
+            Check::SignedOut
+        );
+    }
+    for json in [
+        r#"{"loggedIn": true, "authMethod": "api_key", "apiKeySource": "ANTHROPIC_API_KEY"}"#,
+        r#"{"loggedIn": true, "authMethod": "api_key_helper", "apiKeySource": "apiKeyHelper"}"#,
+        r#"{"loggedIn": true, "authMethod": "third_party", "apiProvider": "bedrock"}"#,
+        r#"{"loggedIn": true, "authMethod": "third_party", "apiKeySource": "/login managed key"}"#,
+    ] {
+        assert_eq!(claude_answer(d, json, 0), Check::SettingsKey, "{json}");
+    }
+    // Any other key source is the CLI's own sign-in: a Console login's
+    // managed key, or a source Atem doesn't know.
+    for json in [
+        r#"{"loggedIn": true, "apiKeySource": null}"#,
+        r#"{"loggedIn": true, "authMethod": "console", "apiKeySource": "/login managed key"}"#,
+        r#"{"loggedIn": true, "authMethod": "claude.ai", "apiKeySource": "none"}"#,
+        r#"{"loggedIn": true, "apiKeySource": "anthropic_api_key"}"#,
+        r#"{"loggedIn": true, "apiKeySource": 1}"#,
+    ] {
+        assert_eq!(claude_answer(d, json, 0), Check::SignedIn, "{json}");
+    }
+    for (json, code) in [
+        (SIGNED_IN, 1),
+        (SIGNED_IN, 2),
+        (r#"{"authMethod": "claude.ai"}"#, 0),
+        (r#"{"loggedIn": "yes"}"#, 0),
+        (r#"["loggedIn"]"#, 0),
+        ("Logged in", 0),
+        ("", 0),
+    ] {
+        assert_eq!(
+            claude_answer(d, json, code),
+            Check::NotChecked,
+            "{json} {code}"
+        );
+    }
+}
+
+#[test]
+fn codex_status_is_read_from_its_exit_and_first_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = |body: &str| {
+        let bin = script(dir.path(), "codex", body);
+        status(
+            Provider::Codex,
+            &bin,
+            &env(&[]),
+            dir.path(),
+            Duration::from_secs(10),
+        )
+    };
+    assert_eq!(
+        answer("echo 'Logged in using ChatGPT' >&2"),
+        Check::SignedIn
+    );
+    assert_eq!(
+        answer("echo 'Logged in using an API key - sk-proj-***ABCDE' >&2"),
+        Check::SignedIn
+    );
+    assert_eq!(answer("echo 'Not logged in' >&2\nexit 1"), Check::SignedOut);
+    assert_eq!(answer("echo 'Not logged in'\nexit 1"), Check::SignedOut);
+    for body in [
+        "echo 'Not logged in' >&2\nexit 2",
+        "echo 'Error checking login status: denied' >&2\nexit 1",
+        "printf 'warning\\nNot logged in\\n' >&2\nexit 1",
+        "exit 1",
+        "kill -9 $$",
+    ] {
+        assert_eq!(answer(body), Check::NotChecked, "{body}");
+    }
+}
+
+/// The child gets exactly the given environment (nothing of this
+/// process's), runs in the given directory, and reads no stdin.
+#[test]
+fn status_runs_with_exactly_the_given_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir(&workspace).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let exported = dir.path().join("exported");
+    let pwd = dir.path().join("pwd");
+    let bin = script(
+        dir.path(),
+        "claude",
+        &format!(
+            "export -p > \"$EXPORTED\"\npwd -P > \"$PWD_FILE\"\nif read line; then exit 3; fi\n\
+             printf '%s' '{SIGNED_IN}'"
+        ),
+    );
+    let given = env(&[
+        ("EXPORTED", exported.to_str().unwrap()),
+        ("PWD_FILE", pwd.to_str().unwrap()),
+        ("GIVEN", "yes"),
+    ]);
+    assert_eq!(
+        status(
+            Provider::Claude,
+            &bin,
+            &given,
+            &workspace,
+            Duration::from_secs(10)
+        ),
+        Check::SignedIn
+    );
+    let seen: BTreeSet<String> = std::fs::read_to_string(&exported)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.strip_prefix("export ").or(l.strip_prefix("declare -x ")))
+        .map(|rest| rest.split('=').next().unwrap().to_string())
+        .collect();
+    assert!(seen.contains("GIVEN"), "{seen:?}");
+    // What the shell sets itself.
+    let shell = ["PWD", "OLDPWD", "SHLVL", "_", "PATH"];
+    let ours: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| !shell.contains(&k.as_str()) && !names(&given).contains(k.as_str()))
+        .collect();
+    assert!(!ours.is_empty());
+    for name in ours {
+        assert!(!seen.contains(&name), "{name} leaked into the status check");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&pwd).unwrap().trim(),
+        workspace.to_str().unwrap()
+    );
+}
+
+/// A status command that doesn't finish is killed with what it started,
+/// within the timeout: not checked.
+#[test]
+fn a_status_check_that_hangs_is_not_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = env(&[("PATH", "/usr/bin:/bin")]);
+    let bin = script(dir.path(), "claude", "sleep 30");
+    let started = Instant::now();
+    assert_eq!(
+        status(
+            Provider::Claude,
+            &bin,
+            &path,
+            dir.path(),
+            Duration::from_millis(300)
+        ),
+        Check::NotChecked
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    // It answered, but left a child holding its output open. A fresh
+    // script's first exec can take a while on a busy macOS host.
+    let pid_file = dir.path().join("pid");
+    let bin = script(
+        dir.path(),
+        "codex",
+        &format!(
+            "sleep 30 &\necho $! > {:?}\nexit 0",
+            pid_file.to_str().unwrap()
+        ),
+    );
+    let started = Instant::now();
+    assert_eq!(
+        status(
+            Provider::Codex,
+            &bin,
+            &path,
+            dir.path(),
+            Duration::from_secs(3)
+        ),
+        Check::NotChecked
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+    let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let gone = (0..200).any(|_| {
+        let gone = unsafe { libc::kill(pid, 0) } != 0;
+        if !gone {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        gone
+    });
+    assert!(gone, "the status check's child {pid} outlived it");
+}
+
+#[test]
+fn status_output_is_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    // 160 KB, then the answer: past the cap, so not read.
+    let bin = script(
+        dir.path(),
+        "claude",
+        &format!(
+            "i=0\nwhile [ $i -lt 20000 ]; do printf '        '; i=$((i+1)); done\nprintf '%s' \
+             '{SIGNED_IN}'"
+        ),
+    );
+    assert_eq!(
+        status(
+            Provider::Claude,
+            &bin,
+            &env(&[]),
+            dir.path(),
+            Duration::from_secs(20)
+        ),
+        Check::NotChecked
+    );
+    let missing = dir.path().join("missing");
+    assert_eq!(
+        status(
+            Provider::Claude,
+            &missing,
+            &env(&[]),
+            dir.path(),
+            Duration::from_secs(1)
+        ),
+        Check::NotChecked
+    );
+}
+
+#[test]
+fn the_binary_comes_from_the_agent_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(a.join("claude"), "not executable").unwrap();
+    let claude = script(&b, "claude", "exit 0");
+    let codex = script(&b, "codex", "exit 0");
+    let path = format!("{}::{}", a.display(), b.display());
+    assert_eq!(
+        bin(Provider::Claude, &env(&[("PATH", &path)])),
+        Some(claude)
+    );
+    assert_eq!(bin(Provider::Codex, &env(&[("PATH", &path)])), Some(codex));
+    assert_eq!(
+        bin(Provider::Claude, &env(&[("PATH", a.to_str().unwrap())])),
+        None
+    );
+    assert_eq!(bin(Provider::Claude, &env(&[])), None);
+    let custom = env(&[
+        ("PATH", &path),
+        ("CLAUDE_CLI_BIN", "/opt/agent/claude-wrapper"),
+        ("CODEX_CLI_BIN", "my-codex"),
+    ]);
+    assert_eq!(
+        bin(Provider::Claude, &custom),
+        Some(PathBuf::from("/opt/agent/claude-wrapper"))
+    );
+    // A bare name is looked up on PATH too.
+    assert_eq!(bin(Provider::Codex, &custom), None);
+    script(&b, "my-codex", "exit 0");
+    assert_eq!(bin(Provider::Codex, &custom), Some(b.join("my-codex")));
+}
+
+/// A settings key refuses before the status check runs (Claude Code);
+/// Codex has no settings check; no binary is not checked.
+#[test]
+fn oauth_check_runs_the_settings_check_first() {
+    let (dir, home, workspace) = settings_home(Some(r#"{"apiKeyHelper": "k"}"#));
+    let ran = dir.path().join("ran");
+    let claude = script(
+        dir.path(),
+        "claude",
+        &format!(": > {:?}\nprintf '%s' '{SIGNED_IN}'", ran.to_str().unwrap()),
+    );
+    let codex = script(dir.path(), "codex", "exit 0");
+    let agent = env(&[
+        ("HOME", home.to_str().unwrap()),
+        ("CLAUDE_CLI_BIN", claude.to_str().unwrap()),
+        ("CODEX_CLI_BIN", codex.to_str().unwrap()),
+    ]);
+    let check = |provider| oauth_check(provider, &agent, &workspace, true, Duration::from_secs(10));
+    assert_eq!(check(Provider::Claude), Check::SettingsKey);
+    assert!(!ran.exists());
+    assert_eq!(check(Provider::Codex), Check::SignedIn);
+    std::fs::remove_file(home.join(".claude/settings.json")).unwrap();
+    assert_eq!(check(Provider::Claude), Check::SignedIn);
+    assert!(ran.exists());
+    let nothing = env(&[("HOME", home.to_str().unwrap()), ("PATH", "/nonexistent")]);
+    assert_eq!(
+        oauth_check(
+            Provider::Claude,
+            &nothing,
+            &workspace,
+            true,
+            Duration::from_secs(1)
+        ),
+        Check::NotChecked
+    );
+}
+
+/// The fake CLIs the tests launch answer the status check as the real ones
+/// do, by `FAKE_AUTH_STATUS`.
+#[test]
+fn the_fake_clis_answer_the_status_check() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let (_dir, home, workspace) = settings_home(None);
+    let fakes = [
+        (Provider::Claude, "CLAUDE_CLI_BIN", "chat/fake-claude.sh"),
+        (
+            Provider::Claude,
+            "CLAUDE_CLI_BIN",
+            "approvals/fake-agent.py",
+        ),
+        (Provider::Codex, "CODEX_CLI_BIN", "chat/fake-codex.py"),
+        (Provider::Codex, "CODEX_CLI_BIN", "approvals/fake-agent.py"),
+    ];
+    for (provider, var, fake) in fakes {
+        let fake = fixtures.join(fake);
+        let keyed = match provider {
+            Provider::Claude => Check::SettingsKey,
+            Provider::Codex => Check::SignedIn,
+        };
+        for (state, want) in [
+            ("signed_in", Check::SignedIn),
+            ("signed_out", Check::SignedOut),
+            ("key", keyed),
+            ("third_party", keyed),
+        ] {
+            let agent = env(&[
+                ("HOME", home.to_str().unwrap()),
+                (var, fake.to_str().unwrap()),
+                ("FAKE_AUTH_STATUS", state),
+            ]);
+            assert_eq!(
+                oauth_check(provider, &agent, &workspace, true, STATUS_TIMEOUT),
+                want,
+                "{} {state}",
+                fake.display()
+            );
+        }
+    }
+    let hang = env(&[
+        ("PATH", "/usr/bin:/bin"),
+        (
+            "CLAUDE_CLI_BIN",
+            fixtures.join("chat/fake-claude.sh").to_str().unwrap(),
+        ),
+        ("FAKE_AUTH_STATUS", "hang"),
+    ]);
+    let started = Instant::now();
+    assert_eq!(
+        oauth_check(
+            Provider::Claude,
+            &hang,
+            &workspace,
+            false,
+            Duration::from_millis(500)
+        ),
+        Check::NotChecked
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// Each mode's check carried out (§2): `none` and Codex `env` launch
+/// unchecked, Claude `env` launches with a key and is refused without;
+/// `oauth` launches signed in, refuses a settings key, signs in when signed
+/// out and launches unchecked when the status is unknown; after a sign-in
+/// only `signed_in` launches.
+#[test]
+fn decide_carries_out_each_modes_check() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let (_dir, home, workspace) = settings_home(None);
+    let fake = fixtures.join("chat/fake-claude.sh");
+    let mode_env = |mode: AuthMode, check: ModeCheck, pairs: &[(&str, &str)]| ModeEnv {
+        mode,
+        env: env(pairs),
+        check,
+    };
+    let quick = Duration::from_millis(500);
+    for (check, want) in [
+        (ModeCheck::None, Decision::Spawn(AuthCheck::NotChecked)),
+        (
+            ModeCheck::NotChecked,
+            Decision::Spawn(AuthCheck::NotChecked),
+        ),
+        (ModeCheck::Key, Decision::Spawn(AuthCheck::Key)),
+        (ModeCheck::NoKey, Decision::Refuse(Refusal::NoKey)),
+    ] {
+        let env = mode_env(AuthMode::Env, check, &[]);
+        for after in [false, true] {
+            assert_eq!(
+                decide(Provider::Claude, &env, &workspace, after, quick),
+                want,
+                "{check:?}"
+            );
+        }
+    }
+    for (state, want, after_sign_in) in [
+        (
+            "signed_in",
+            Decision::Spawn(AuthCheck::SignedIn),
+            Decision::Spawn(AuthCheck::SignedIn),
+        ),
+        (
+            "signed_out",
+            Decision::SignIn,
+            Decision::Refuse(Refusal::SignInFailed),
+        ),
+        (
+            "key",
+            Decision::Refuse(Refusal::SettingsKey),
+            Decision::Refuse(Refusal::SignInFailed),
+        ),
+        (
+            "hang",
+            Decision::Spawn(AuthCheck::NotChecked),
+            Decision::Refuse(Refusal::SignInFailed),
+        ),
+    ] {
+        let env = mode_env(
+            AuthMode::Oauth,
+            ModeCheck::SignIn,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("CLAUDE_CLI_BIN", fake.to_str().unwrap()),
+                ("FAKE_AUTH_STATUS", state),
+            ],
+        );
+        // Only the hang waits out its (short) timeout; a loaded runner may
+        // take a while to answer.
+        let timeout = if state == "hang" {
+            quick
+        } else {
+            STATUS_TIMEOUT
+        };
+        assert_eq!(
+            decide(Provider::Claude, &env, &workspace, false, timeout),
+            want,
+            "{state}"
+        );
+        assert_eq!(
+            decide(Provider::Claude, &env, &workspace, true, timeout),
+            after_sign_in,
+            "{state} after a sign-in"
+        );
+    }
+}
+
+/// The fake CLIs sign in as `runtime::sign_in` expects of the real ones
+/// (designs/agent-auth.md §4): Claude's link on claude.ai, its code pasted
+/// back; Codex's device link with its user code, then approved; each then
+/// reports signed in. A wrong code doesn't sign in.
+#[test]
+fn the_fake_clis_sign_in() {
+    use crate::runtime::sign_in::{SignIn, SignInConfig, SignInKind, SignInProvider, SignInState};
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let wait = |sign_in: &mut SignIn, done: &dyn Fn(&SignInState) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let state = sign_in.poll().clone();
+            if done(&state) {
+                return state;
+            }
+            assert!(Instant::now() < deadline, "still {state:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let config = SignInConfig {
+        link_timeout: Duration::from_secs(60),
+        expiry: Duration::from_secs(120),
+        cols: 1000,
+    };
+    let claude_fakes = ["chat/fake-claude.sh", "approvals/fake-agent.py"];
+    let codex_fakes = ["chat/fake-codex.py", "approvals/fake-agent.py"];
+    let cases = claude_fakes
+        .iter()
+        .map(|f| (SignInProvider::Claude, *f))
+        .chain(codex_fakes.iter().map(|f| (SignInProvider::Codex, *f)));
+    for (provider, fake) in cases {
+        for right in [true, false] {
+            let (_dir, home, workspace) = settings_home(None);
+            let auth = home.join("auth");
+            std::fs::write(&auth, "signed_out\n").unwrap();
+            let approve = home.join("approve");
+            let bin = fixtures.join(fake);
+            let var = match provider {
+                SignInProvider::Claude => "CLAUDE_CLI_BIN",
+                SignInProvider::Codex => "CODEX_CLI_BIN",
+            };
+            let agent = env(&[
+                ("PATH", "/usr/bin:/bin"),
+                ("HOME", home.to_str().unwrap()),
+                (var, bin.to_str().unwrap()),
+                ("FAKE_AUTH_FILE", auth.to_str().unwrap()),
+                ("FAKE_LOGIN_CODE", "page-code-1"),
+                ("FAKE_LOGIN_APPROVE", approve.to_str().unwrap()),
+                ("FAKE_DIR", home.to_str().unwrap()),
+                ("CODEX_HOME", home.to_str().unwrap()),
+            ]);
+            let p = match provider {
+                SignInProvider::Claude => Provider::Claude,
+                SignInProvider::Codex => Provider::Codex,
+            };
+            assert_eq!(
+                oauth_check(p, &agent, &workspace, true, STATUS_TIMEOUT),
+                Check::SignedOut
+            );
+            let mut sign_in = SignIn::start_with(
+                config,
+                provider,
+                Some(SignInKind::Console),
+                bin.to_str().unwrap(),
+                &agent,
+                &workspace,
+                1,
+            )
+            .unwrap();
+            let open = wait(&mut sign_in, &|s| {
+                matches!(
+                    s,
+                    SignInState::Open {
+                        user_code: Some(_),
+                        ..
+                    }
+                ) || matches!(
+                    s,
+                    SignInState::Open {
+                        code_required: true,
+                        ..
+                    }
+                ) || s.is_finished()
+            });
+            match provider {
+                SignInProvider::Claude => {
+                    let SignInState::Open { url, domain, .. } = open else {
+                        panic!("{fake}: {open:?}");
+                    };
+                    assert_eq!(domain, "claude.ai");
+                    assert_eq!(
+                        url,
+                        "https://claude.ai/oauth/authorize?code=true&client_id=fake&state=fake-state"
+                    );
+                    let code = if right { "page-code-1" } else { "wrong" };
+                    sign_in.submit_code(code).unwrap();
+                }
+                SignInProvider::Codex => {
+                    assert_eq!(
+                        open,
+                        SignInState::Open {
+                            url: "https://auth.openai.com/codex/device".into(),
+                            domain: "auth.openai.com",
+                            code_required: false,
+                            user_code: Some("FAKE-12345".into()),
+                        },
+                        "{fake}"
+                    );
+                    if right {
+                        std::fs::write(&approve, "").unwrap();
+                    } else {
+                        sign_in.cancel().unwrap();
+                    }
+                }
+            }
+            let end = wait(&mut sign_in, &SignInState::is_finished);
+            let want = if right {
+                Check::SignedIn
+            } else {
+                Check::SignedOut
+            };
+            assert_eq!(
+                oauth_check(p, &agent, &workspace, true, STATUS_TIMEOUT),
+                want,
+                "{fake} {end:?}"
+            );
+            assert_eq!(
+                end == (SignInState::Exited { success: true }),
+                right,
+                "{fake}: {end:?}"
+            );
+        }
+    }
+}

@@ -111,7 +111,10 @@ who may give it work.
 | `args` | Extra CLI arguments (≤ 256, ≤ 64 KiB, no NUL) |
 | `principals` | Who may launch with it, and list and browse workspaces (below); ≤ 64 |
 | `env_names` | Variable names the agent may receive (≤ 128) |
-| `env_file` | Optional absolute path to a private JSON object of names to string values |
+| `env_file` | Optional absolute path to a private JSON object of names to string values, or a dotenv file when its name ends in `.env` |
+| `auth` | Optional sign-in modes a launch may choose, 1–3 of `env`, `oauth` and `none`, the first the default; absent: `none` only ([agent-auth.md](agent-auth.md) §1) |
+| `model` | Optional default model, passed as `--model` (Claude) or `-m` (Codex) after `args`; in `models` when both are set |
+| `models` | Optional models a launch may pick and a session may switch to (1–32); absent with `model` set: `[model]`. With `model` or `models`, `args` may not choose a model |
 
 A profile names no directory and no project: a launch names its workspace,
 and the session's project key is the workspace directory's (its normalized
@@ -303,10 +306,23 @@ environment values. The agent gets `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL`,
 `LANG`, `LC_ALL`, `TERM`, `TMPDIR`, `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME` and
 the profile's `env_names`, as far as the runtime's own environment has them.
 Values from `env_file` override those. The file follows the same private-file
-rules as `runtime.toml`, is parsed as JSON and never sourced, and may hold only
-names listed in `env_names`. Name what the CLI needs: a provider's API key and
-base URL, `CODEX_HOME`, and so on. Values never appear in results, journals or
-logs.
+rules as `runtime.toml`, is never sourced, and may hold only names listed in
+`env_names`. It is parsed as JSON unless its name ends in `.env` and its first
+non-whitespace byte isn't `{`: then each line
+is blank, a comment (first non-space character `#`) or `NAME=value`, the value
+taken literally but for one pair of matching surrounding quotes, with no
+escapes, expansion, `export` or repeated name; an error names the line, never
+its text. Name what the CLI needs: a provider's API key and base URL,
+`CODEX_HOME`, and so on. Values never appear in results, journals or logs.
+
+The launch's sign-in mode then shapes it ([agent-auth.md](agent-auth.md) §2):
+`none` (a profile without `auth`) leaves it as built; `env` refuses a Claude
+launch whose environment holds no `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`
+or `CLAUDE_CODE_OAUTH_TOKEN` (`no_key`); `oauth` removes the provider's key
+names, refuses a key set in Claude Code's settings (`settings_key`) and checks
+the CLI's own sign-in first: signed out, the launch stays `starting` while the
+person launching signs the CLI in through Astation (agent-auth.md §4). The
+model argument follows the profile's `args`.
 
 The runtime's environment depends on how it started:
 
@@ -326,13 +342,13 @@ approvals change: requests name the revision they were made under, a mismatch
 is `forbidden`, and work queued under an older revision, or under a route that
 no longer lists its sender, fails at once for every sender (`route changed`;
 [agent collaboration](agent-collaboration.md) section 10, "Lifecycle"). A
-profile edit that keeps its id and revision (a changed `provider` or
-`args`) is no change of approval: its queued work stays blocked until it
-expires. A file that fails to load turns hosting off while it fails: launches
-that haven't started wait, requests are `busy`, queued work waits (nothing
-dispatches, fails or expires), and `runtime.log` names the problem once (the
-parser's reason and line, or the profile and rule); within a second of the
-file being fixed hosting follows it again, no restart needed. A host-work
+profile edit that keeps its id and revision (a changed `provider`, `args`,
+`auth`, `model` or `models`) is no change of approval: its queued work stays
+blocked until it expires. A file that fails to load turns hosting off while it
+fails: launches that haven't started wait, requests are `busy`, queued work
+waits (nothing dispatches, fails or expires), and `runtime.log` names the
+problem once (the parser's reason and line, or the profile and rule); within a
+second of the file being fixed hosting follows it again, no restart needed. A host-work
 database fault (it can't be opened or recovered, or a write failed) turns
 hosting off until `atem runtime restart`, since a failed write leaves that
 step's outcome unknown (`runtime.log` names the database), and fences launches
@@ -343,7 +359,7 @@ that haven't started.
 | Command | Effect |
 |---|---|
 | `atem runtime start` | Create the disabled `runtime.toml` if missing, then start the runtime detached or reuse the running one (another build is kept; it says so and points to `atem runtime restart`) |
-| `atem runtime check` | Validate `runtime.toml`, its roots on disk (with `enabled = true`) and each profile's env file; list who may launch; start nothing |
+| `atem runtime check` | Validate `runtime.toml`, its roots on disk (with `enabled = true`) and each profile's env file; list who may launch and each profile's sign-in modes and models; start nothing |
 | `atem runtime restart` | Run the check first, then replace the runtime with this build; workers are adopted |
 | `atem runtime` | The runtime in the foreground (e.g. in tmux); exits if another one serves the profile |
 
@@ -499,6 +515,9 @@ owner's local consent in `runtime.toml`.
    preparation is `failed` with a `detail`; once it is ready, the launch
    goes on over its sender's current channel, one opened after a reconnect
    included, or waits for one until its expiry: agent-workspaces.md §4).
+   With `host.agent_options` it may name a sign-in mode and a model the
+   profile approves (`host_agent_options` lists them;
+   [agent-auth.md](agent-auth.md) §3).
 2. The runtime checks the workspace on disk (protocol host-work-v1 §3,
    "Workspaces": a fixed detail for each refusal, naming no path) and reads
    its project off its pass: a directory not read in the last minute answers
@@ -518,6 +537,9 @@ owner's local consent in `runtime.toml`.
    when `[codex] hooks = true`.
 5. The client polls `host_launch_query` until `started`, `failed` or
    `outcome_unknown`, then finds the session in the session-v1 registry.
+   `host_launch_report` tells it the sign-in check and why a launch was
+   refused; a signed-out `oauth` launch waits in `starting` for
+   `host_launch_sign_in` (agent-auth.md §4).
 
 `started` means the worker launched the agent, not that chat is ready. Readiness
 comes from the session's normal status. Send a first prompt through the usual
@@ -547,6 +569,13 @@ spawn boundary: a file that doesn't load or hosting off fences it there too.
 A remote session is an ordinary session: `atem agent list` shows it, `atem
 agent attach` opens it locally, and remote terminal and chat work as for any
 session.
+
+Its descriptor carries the launch's `model` and, for a Claude profile with two
+or more `models`, the list: a controller switches the model with a session-v1
+`model` submission while the agent is idle ([agent-auth.md](agent-auth.md)
+§5). A Claude session that answers `Not logged in · Please run /login` shows
+`sign_in: "needed"` until it answers normally or restarts (§4 there). Both
+survive a runtime restart in the worker record.
 
 ## 6. Messages and notices
 
@@ -941,7 +970,10 @@ scoped and local consent, drafts, leases, approvals, cancel and expiry, sender
 fencing and the failures it causes, route changes, a task composer's
 `host_routes` read and read again after a revision change, launches that
 wait out a pause, message fanout, uploads, mark tasks, replies read with
-`reply_query`, and records kept with their payloads dropped. Shared request vectors are
+`reply_query`, records kept with their payloads dropped, and sign-in modes and
+models (an `env` launch refused for no key, a signed-out `oauth` launch
+signed in through the fake CLI's login, one failed by a restart while it
+waits). Shared request vectors are
 `protocol/fixtures/host-work/requests-v1.json`. Real provider APIs, OS services
 and Station delivery are not exercised.
 

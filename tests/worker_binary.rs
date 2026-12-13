@@ -120,12 +120,24 @@ impl Env {
         provider: &str,
         extra: &[(&str, &Path)],
     ) -> (Child, PathBuf) {
+        self.start_worker_spec(sid, process_gen, provider, json!({}), extra)
+    }
+
+    /// `start_worker_with`, with `fields` added to the spec.
+    fn start_worker_spec(
+        &self,
+        sid: &str,
+        process_gen: &str,
+        provider: &str,
+        fields: Value,
+        extra: &[(&str, &Path)],
+    ) -> (Child, PathBuf) {
         let socket = self
             .run
             .join("atem")
             .join("workers")
             .join(format!("{sid}.sock"));
-        let spec = json!({
+        let mut spec = json!({
             "session_id": sid,
             "process_gen": process_gen,
             "provider": provider,
@@ -135,6 +147,9 @@ impl Env {
             "cols": 80,
             "socket": socket,
         });
+        for (k, v) in fields.as_object().unwrap() {
+            spec[k] = v.clone();
+        }
         std::fs::create_dir_all(self.state.parent().unwrap()).unwrap();
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -429,6 +444,89 @@ fn a_worker_owns_its_agent_survives_the_broker_and_is_adopted_by_a_new_one() {
     assert!(!alive(agent_pid) || start_time(agent_pid) != cleanup.agent.map(|a| a.1));
     assert!(!record_path.exists());
     assert!(!socket.exists());
+}
+
+/// designs/agent-auth.md §4, §5 through the real worker: a `model` switch
+/// to a name the spec doesn't offer is refused with nothing written; an
+/// offered one is typed as `/model <name>` and its own Enter, and the
+/// record keeps it. Claude's signed-out line after input marks the record.
+/// A new broker hears both in `hello`.
+#[test]
+fn a_model_switch_and_a_signed_out_answer_are_kept_for_the_next_broker() {
+    let env = Env::new();
+    let mut cleanup = Cleanup::default();
+    let sid = "ses-mmmmmmmm2345";
+    let process_gen = "6f1c2a9e-4b7d-4c3e-9a51-0d2b8e7f6a15";
+    let agent = env.home.join("claude.sh");
+    std::fs::write(
+        &agent,
+        "#!/bin/sh\necho ready\nwhile read l; do\n  case \"$l\" in\n    hi) echo 'Not logged in \u{b7} Please run /login' ;;\n    *) echo \"got:$l\" ;;\n  esac\ndone\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let models = json!({"model": "sonnet", "models": ["sonnet", "opus[1m]"]});
+    let (worker, socket) = env.start_worker_spec(sid, process_gen, "claude", models, &[]);
+    cleanup.children.push(worker);
+    let mut broker = Broker::connect(&socket);
+    let agent_env = json!([
+        ["PATH", "/usr/bin:/bin"],
+        ["CLAUDE_CLI_BIN", agent.to_str().unwrap()]
+    ]);
+    broker.send(json!({"op": "start", "env": agent_env}));
+    let hello = broker.recv();
+    assert_eq!(hello["op"], "hello", "{hello}");
+    assert_eq!(hello["model"], "sonnet");
+    assert_eq!(hello["models"], json!(["sonnet", "opus[1m]"]));
+    assert!(hello.get("sign_in").is_none(), "{hello}");
+    let agent_pid = hello["agent_pid"].as_u64().unwrap() as u32;
+    cleanup.agent = Some((agent_pid, start_time(agent_pid).unwrap()));
+    broker.shows("ready");
+    broker.send(json!({"op": "set_input_epoch", "epoch": 1}));
+
+    broker.send(json!({"op": "model", "seq": 1, "model": "haiku", "input_epoch": 1}));
+    let refused = broker.result(1);
+    assert_eq!(
+        (&refused["ok"], &refused["no_effect"], &refused["error"]),
+        (
+            &json!(false),
+            &json!(true),
+            &json!("model is not offered by this session")
+        ),
+        "{refused}"
+    );
+    broker.send(json!({"op": "model", "seq": 2, "model": "opus[1m]", "input_epoch": 1}));
+    let written = broker.result(2);
+    assert_eq!(written["ok"], true, "{written}");
+    assert_eq!(written["bytes_written"], "/model opus[1m]".len() + 1);
+    broker.shows("got:/model opus[1m]");
+    assert!(!broker.output.contains("haiku"), "{:?}", broker.output);
+    let record_path = env.workers().join(format!("{sid}.json"));
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(record["model"], "opus[1m]");
+    assert_eq!(record["models"], json!(["sonnet", "opus[1m]"]));
+
+    broker.write(3, b"hi\r", 1);
+    broker.until(|m, _| m["op"] == "sign_in" && m["needed"] == true);
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(record["sign_in"], true);
+    drop(broker);
+
+    let (mut broker, hello) = Broker::adopt(&socket);
+    assert_eq!(hello["op"], "hello", "{hello}");
+    assert_eq!(
+        (&hello["model"], &hello["sign_in"]),
+        (&json!("opus[1m]"), &json!(true))
+    );
+    broker.write(4, b"\x04", 1);
+    broker.until(|m, _| m["op"] == "exited");
+    broker.send(json!({"op": "stop"}));
+    let mut worker = cleanup.children.remove(0);
+    assert!(
+        within(10, || worker.try_wait().unwrap().is_some()),
+        "the worker kept running"
+    );
 }
 
 #[test]

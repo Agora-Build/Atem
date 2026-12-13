@@ -195,6 +195,11 @@ pub struct SpawnRequest {
     pub workspace: Option<SpawnWorkspace>,
     /// The repo's own agent configuration stays out (§5).
     pub no_repo_config: bool,
+    /// The model it launches with (in `args` already) and the models its
+    /// profile offers (designs/agent-auth.md §2, §5); none and empty for a
+    /// local launch.
+    pub model: Option<String>,
+    pub models: Vec<String>,
 }
 
 /// What a session's worker is told of its workspace: its record's id, the
@@ -237,6 +242,11 @@ pub struct WorkerInfo {
     pub chat: bool,
     /// The worker's atem build, when its hello says.
     pub build: Option<String>,
+    /// Its record's model, offered models and sign-in state
+    /// (designs/agent-auth.md §4, §5).
+    pub model: Option<String>,
+    pub models: Vec<String>,
+    pub sign_in: bool,
 }
 
 /// The broker's connection to one worker. Messages to it go out in the order
@@ -313,6 +323,22 @@ impl WorkerHandle {
             input_epoch,
             not_after,
             release_approvals,
+        })
+    }
+
+    /// A `model` switch to `model` under the same rules → `write_result`.
+    pub fn model_until(
+        &self,
+        seq: u64,
+        model: &str,
+        input_epoch: u64,
+        not_after: Option<u64>,
+    ) -> Result<()> {
+        self.send(&BrokerMsg::Model {
+            seq,
+            model: model.into(),
+            input_epoch,
+            not_after,
         })
     }
 
@@ -487,6 +513,9 @@ impl WorkerHandle {
                 exited,
                 chat,
                 build,
+                model,
+                models,
+                sign_in,
             } => WorkerInfo {
                 session_id,
                 process_gen,
@@ -500,6 +529,9 @@ impl WorkerHandle {
                 exited,
                 chat,
                 build,
+                model,
+                models,
+                sign_in,
             },
             WorkerMsg::Error { text } => bail!("the worker refused: {text}"),
             other => bail!("the worker sent {other:?} before hello"),

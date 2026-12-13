@@ -6654,6 +6654,1260 @@
           "force": true
         }
       }
+    },
+    {
+      "name": "agent_options",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_agent_options"
+        }
+      }
+    },
+    {
+      "name": "agent_options_unknown_field",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_agent_options",
+          "profile_id": "backend"
+        }
+      }
+    },
+    {
+      "name": "agent_options_version",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 2,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_agent_options"
+        }
+      }
+    },
+    {
+      "name": "agent_options_needs_a_host",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "op": "host_agent_options"
+        }
+      }
+    },
+    {
+      "name": "launch_report",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_report",
+          "request_id": "22222222-2222-4222-8222-222222222222"
+        }
+      }
+    },
+    {
+      "name": "launch_report_needs_a_request_id",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_report"
+        }
+      }
+    },
+    {
+      "name": "launch_report_request_id_must_be_uuid_v4",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_report",
+          "request_id": "22222222-2222-1222-8222-222222222222"
+        }
+      }
+    },
+    {
+      "name": "launch_report_request_id_null",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_report",
+          "request_id": null
+        }
+      }
+    },
+    {
+      "name": "launch_report_unknown_field",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_report",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "session_id": "ses-aaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_start_claudeai",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "start",
+          "kind": "claudeai"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_start_console",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "start",
+          "kind": "console"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_start_sso",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "start",
+          "kind": "sso"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_code",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code",
+          "code": "Xy7_k2-PqR9sTuV0wZ#3f9a1c2e"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_code_4096_bytes",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code",
+          "code": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_code_non_ascii",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code",
+          "code": "code\u00e9"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_cancel",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "cancel"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_start_needs_a_kind",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "start"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_start_kind_null",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "start",
+          "kind": null
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_start_kind_unknown",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "start",
+          "kind": "bedrock"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_start_with_a_code",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "start",
+          "kind": "claudeai",
+          "code": "Xy7_k2-PqR9sTuV0wZ#3f9a1c2e"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_code_needs_a_code",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_code_null",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code",
+          "code": null
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_code_with_a_kind",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code",
+          "code": "Xy7_k2-PqR9sTuV0wZ#3f9a1c2e",
+          "kind": "claudeai"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_code_empty",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code",
+          "code": ""
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_code_4097_bytes",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code",
+          "code": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_code_with_a_space",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code",
+          "code": "abc def"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_code_with_a_newline",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code",
+          "code": "abc\ndef"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_code_with_a_control_character",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code",
+          "code": "abc\u0001def"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_code_with_delete",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code",
+          "code": "abc\u007f"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_code_with_unicode_space",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code",
+          "code": "abc\u00a0def"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_code_not_a_string",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code",
+          "code": 123456
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_cancel_with_a_kind",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "cancel",
+          "kind": "claudeai"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_cancel_with_a_code",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "cancel",
+          "code": "Xy7_k2-PqR9sTuV0wZ#3f9a1c2e"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_action_unknown",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "restart"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_needs_an_action",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_needs_a_request_id",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "action": "cancel"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_request_id_must_be_uuid_v4",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "not-a-uuid",
+          "action": "cancel"
+        }
+      }
+    },
+    {
+      "name": "launch_sign_in_unknown_field",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "cancel",
+          "provider": "claude"
+        }
+      }
+    },
+    {
+      "name": "launch_with_auth_env",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "auth": "env"
+        }
+      }
+    },
+    {
+      "name": "launch_with_auth_oauth",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "auth": "oauth"
+        }
+      }
+    },
+    {
+      "name": "launch_with_auth_none",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "auth": "none"
+        }
+      }
+    },
+    {
+      "name": "launch_with_model",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "model": "opus[1m]"
+        }
+      }
+    },
+    {
+      "name": "launch_with_auth_and_model",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "auth": "oauth",
+          "model": "claude-sonnet-4-5@20250929"
+        }
+      }
+    },
+    {
+      "name": "launch_model_128_bytes",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "model": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"
+        }
+      }
+    },
+    {
+      "name": "launch_auth_null",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "auth": null
+        }
+      }
+    },
+    {
+      "name": "launch_auth_credentials",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "auth": "credentials"
+        }
+      }
+    },
+    {
+      "name": "launch_auth_native",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "auth": "native"
+        }
+      }
+    },
+    {
+      "name": "launch_auth_default",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "auth": "default"
+        }
+      }
+    },
+    {
+      "name": "launch_auth_upper_case",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "auth": "OAuth"
+        }
+      }
+    },
+    {
+      "name": "launch_auth_empty",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "auth": ""
+        }
+      }
+    },
+    {
+      "name": "launch_auth_a_list",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "auth": [
+            "oauth"
+          ]
+        }
+      }
+    },
+    {
+      "name": "launch_auth_without_workspace",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "auth": "oauth"
+        }
+      }
+    },
+    {
+      "name": "launch_model_null",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "model": null
+        }
+      }
+    },
+    {
+      "name": "launch_model_empty",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "model": ""
+        }
+      }
+    },
+    {
+      "name": "launch_model_with_a_space",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "model": "opus 4"
+        }
+      }
+    },
+    {
+      "name": "launch_model_bad_character",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "model": "opus!"
+        }
+      }
+    },
+    {
+      "name": "launch_model_non_ascii",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "model": "opus\u00e9"
+        }
+      }
+    },
+    {
+      "name": "launch_model_129_bytes",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "model": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"
+        }
+      }
+    },
+    {
+      "name": "launch_model_a_list",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "model": [
+            "opus"
+          ]
+        }
+      }
     }
   ],
   "results": [
@@ -39472,6 +40726,3972 @@
           }
         }
       }
+    },
+    {
+      "name": "agent_options_listed",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "codex-default",
+              "profile_revision": 1,
+              "auth": [
+                "none"
+              ],
+              "models": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_empty",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": []
+        }
+      }
+    },
+    {
+      "name": "agent_options_every_mode",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "none",
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_models_without_a_default",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "models": [
+                "sonnet",
+                "opus[1m]"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_in_host_order",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "zeta",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "alpha",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_32_models",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "m0",
+              "models": [
+                "m0",
+                "m1",
+                "m2",
+                "m3",
+                "m4",
+                "m5",
+                "m6",
+                "m7",
+                "m8",
+                "m9",
+                "m10",
+                "m11",
+                "m12",
+                "m13",
+                "m14",
+                "m15",
+                "m16",
+                "m17",
+                "m18",
+                "m19",
+                "m20",
+                "m21",
+                "m22",
+                "m23",
+                "m24",
+                "m25",
+                "m26",
+                "m27",
+                "m28",
+                "m29",
+                "m30",
+                "m31"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_auth_empty",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_auth_repeated",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "env",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_auth_credentials",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "credentials"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_auth_native",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "native"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_auth_default",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "default"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_auth_a_string",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": "oauth",
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_needs_auth",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_model_not_in_models",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "haiku",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_model_without_models",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_model_null",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": null,
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_needs_models",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_models_null",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "models": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_models_repeated",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "sonnet"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_33_models",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "m0",
+              "models": [
+                "m0",
+                "m1",
+                "m2",
+                "m3",
+                "m4",
+                "m5",
+                "m6",
+                "m7",
+                "m8",
+                "m9",
+                "m10",
+                "m11",
+                "m12",
+                "m13",
+                "m14",
+                "m15",
+                "m16",
+                "m17",
+                "m18",
+                "m19",
+                "m20",
+                "m21",
+                "m22",
+                "m23",
+                "m24",
+                "m25",
+                "m26",
+                "m27",
+                "m28",
+                "m29",
+                "m30",
+                "m31",
+                "m32"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_model_name_bad_character",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "models": [
+                "opus 4"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_profile_twice",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 5,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_revision_zero",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 0,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_profile_id_form",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_option_unknown_field",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ],
+              "label": "Claude"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_65_profiles",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "p0",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p1",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p2",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p3",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p4",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p5",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p6",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p7",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p8",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p9",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p10",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p11",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p12",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p13",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p14",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p15",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p16",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p17",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p18",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p19",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p20",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p21",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p22",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p23",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p24",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p25",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p26",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p27",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p28",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p29",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p30",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p31",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p32",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p33",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p34",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p35",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p36",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p37",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p38",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p39",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p40",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p41",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p42",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p43",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p44",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p45",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p46",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p47",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p48",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p49",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p50",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p51",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p52",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p53",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p54",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p55",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p56",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p57",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p58",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p59",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p60",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p61",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p62",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p63",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            },
+            {
+              "profile_id": "p64",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agent_options_body_unknown_field",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "agent_options",
+          "options": [],
+          "more": false
+        }
+      }
+    },
+    {
+      "name": "launch_report_oauth_signed_in",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signed_in"
+            },
+            "model": "sonnet"
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_env_key",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "env",
+              "check": "key"
+            },
+            "model": "opus[1m]"
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_env_not_checked",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "env",
+              "check": "not_checked"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_none_not_checked",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "none",
+              "check": "not_checked"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_pending",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "pending"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_refused_no_key",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "env",
+              "check": "refused"
+            },
+            "refusal": "no_key"
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_refused_settings_key",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "refused"
+            },
+            "refusal": "settings_key"
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_refused_sign_in_canceled",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "refused"
+            },
+            "refusal": "sign_in_canceled"
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_signing_in_choose",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "choose",
+              "expires_at": 1793620800000,
+              "kinds": [
+                "claudeai",
+                "console",
+                "sso"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_signing_in_choose_one_kind",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "choose",
+              "expires_at": 1793620800000,
+              "kinds": [
+                "sso"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_signing_in_opening",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "opening",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_signing_in_open",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://claude.ai/oauth/authorize?code=true",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_signing_in_open_console",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://console.anthropic.com/oauth/authorize?code=true",
+              "domain": "console.anthropic.com",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_signing_in_open_platform",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://platform.claude.com/oauth/authorize#code",
+              "domain": "platform.claude.com",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_signing_in_open_codex",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "codex",
+              "state": "open",
+              "url": "https://auth.openai.com/codex/device",
+              "domain": "auth.openai.com",
+              "code": "none",
+              "expires_at": 1793620800000,
+              "user_code": "ABCD-12345"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_signing_in_verifying",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "verifying",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_sign_in_url_without_a_path",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://claude.ai",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_sign_in_url_4096_bytes",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://claude.ai/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_mode_default",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "default",
+              "check": "not_checked"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_mode_credentials",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "credentials",
+              "check": "key"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_mode_native",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "native",
+              "check": "signed_in"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_check_unknown",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signed_out"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_refusal_without_refused",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signed_in"
+            },
+            "refusal": "no_key"
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_refused_needs_a_refusal",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "env",
+              "check": "refused"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_refusal_unknown",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "refused"
+            },
+            "refusal": "not_signed_in"
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_refusal_null",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "refused"
+            },
+            "refusal": null
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_sign_in_without_signing_in",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "pending"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "opening",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_signing_in_needs_a_sign_in",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_sign_in_null",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": null
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_model_null",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signed_in"
+            },
+            "model": null
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_model_empty",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signed_in"
+            },
+            "model": ""
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_model_bad_character",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signed_in"
+            },
+            "model": "opus 4"
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_result_request_id_must_be_uuid_v4",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-1222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signed_in"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_auth_unknown_field",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signed_in",
+              "provider": "claude"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_needs_auth",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222"
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_report_result_unknown_field",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signed_in"
+            },
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_url_host_mismatch",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://example.com/oauth/authorize",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_url_not_https",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "http://claude.ai/oauth/authorize",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_url_scheme_upper_case",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "HTTPS://claude.ai/oauth/authorize",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_url_with_a_port",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://claude.ai:443/oauth/authorize",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_url_with_userinfo",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://claude.ai@example.com/oauth/authorize",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_url_with_a_space",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://claude.ai/oauth authorize",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_url_4097_bytes",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://claude.ai/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_url_null",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": null,
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_domain_on_no_list",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://example.com/oauth/authorize",
+              "domain": "example.com",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_domain_a_subdomain",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://login.claude.ai/oauth/authorize",
+              "domain": "login.claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_domain_of_the_other_provider",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "codex",
+              "state": "open",
+              "url": "https://claude.ai/oauth/authorize",
+              "domain": "claude.ai",
+              "code": "none",
+              "expires_at": 1793620800000,
+              "user_code": "ABCD-12345"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_open_needs_a_link",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_url_needs_its_domain",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://claude.ai/oauth/authorize?code=true",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_link_only_when_open",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "opening",
+              "url": "https://claude.ai/oauth/authorize?code=true",
+              "domain": "claude.ai",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_kinds_only_in_choose",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://claude.ai/oauth/authorize?code=true",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000,
+              "kinds": [
+                "claudeai"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_choose_needs_kinds",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "choose",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_codex_has_no_choose",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "codex",
+              "state": "choose",
+              "expires_at": 1793620800000,
+              "kinds": [
+                "claudeai",
+                "console",
+                "sso"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_kinds_empty",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "choose",
+              "expires_at": 1793620800000,
+              "kinds": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_kinds_repeated",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "choose",
+              "expires_at": 1793620800000,
+              "kinds": [
+                "sso",
+                "sso"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_kind_unknown",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "choose",
+              "expires_at": 1793620800000,
+              "kinds": [
+                "bedrock"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_code_only_when_open",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "verifying",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_open_needs_code",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://claude.ai/oauth/authorize?code=true",
+              "domain": "claude.ai",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_user_code_with_code_required",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://claude.ai/oauth/authorize?code=true",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000,
+              "user_code": "ABCD-12345"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_code_none_needs_a_user_code",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "codex",
+              "state": "open",
+              "url": "https://auth.openai.com/codex/device",
+              "domain": "auth.openai.com",
+              "code": "none",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_user_code_with_a_space",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "codex",
+              "state": "open",
+              "url": "https://auth.openai.com/codex/device",
+              "domain": "auth.openai.com",
+              "code": "none",
+              "expires_at": 1793620800000,
+              "user_code": "ABCD 12345"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_user_code_65_bytes",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "codex",
+              "state": "open",
+              "url": "https://auth.openai.com/codex/device",
+              "domain": "auth.openai.com",
+              "code": "none",
+              "expires_at": 1793620800000,
+              "user_code": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_needs_expires_at",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://claude.ai/oauth/authorize?code=true",
+              "domain": "claude.ai",
+              "code": "required"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_expires_at_unsafe",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://claude.ai/oauth/authorize?code=true",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 9007199254740992
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_provider_unknown",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "gemini",
+              "state": "open",
+              "url": "https://claude.ai/oauth/authorize?code=true",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_state_unknown",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "waiting",
+              "url": "https://claude.ai/oauth/authorize?code=true",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sign_in_unknown_field",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "open",
+              "url": "https://claude.ai/oauth/authorize?code=true",
+              "domain": "claude.ai",
+              "code": "required",
+              "expires_at": 1793620800000,
+              "terminal": "t1"
+            }
+          }
+        }
+      }
     }
   ],
   "result_ids": [
@@ -47849,6 +53069,626 @@
             "process_gen": "66666666-6666-4666-8666-666666666666",
             "state": "failed",
             "detail": "its workspace couldn't be created: the repo couldn't be cloned"
+          }
+        }
+      }
+    },
+    {
+      "name": "agent_options_answer_host_agent_options",
+      "answers": true,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_agent_options"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "agent_options",
+          "options": [
+            {
+              "profile_id": "claude-default",
+              "profile_revision": 4,
+              "auth": [
+                "oauth",
+                "env"
+              ],
+              "model": "sonnet",
+              "models": [
+                "sonnet",
+                "opus"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "empty_agent_options_answer_host_agent_options",
+      "answers": true,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_agent_options"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "agent_options",
+          "options": []
+        }
+      }
+    },
+    {
+      "name": "agent_options_with_another_re_do_not_answer",
+      "answers": false,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_agent_options"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "55555555-5555-4555-8555-555555555555",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "agent_options",
+          "options": []
+        }
+      }
+    },
+    {
+      "name": "agent_options_do_not_answer_host_profiles",
+      "answers": false,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_profiles"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "agent_options",
+          "options": []
+        }
+      }
+    },
+    {
+      "name": "profiles_do_not_answer_host_agent_options",
+      "answers": false,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_agent_options"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "profiles",
+          "profiles": []
+        }
+      }
+    },
+    {
+      "name": "agent_options_do_not_answer_a_launch_report_request",
+      "answers": false,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_report",
+          "request_id": "22222222-2222-4222-8222-222222222222"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "agent_options",
+          "options": []
+        }
+      }
+    },
+    {
+      "name": "a_launch_report_answers_its_report_request",
+      "answers": true,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_report",
+          "request_id": "22222222-2222-4222-8222-222222222222"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signed_in"
+            },
+            "model": "sonnet"
+          }
+        }
+      }
+    },
+    {
+      "name": "a_launch_report_answers_its_sign_in",
+      "answers": true,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "start",
+          "kind": "claudeai"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "opening",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a_launch_report_answers_its_sign_in_code",
+      "answers": true,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "code",
+          "code": "Xy7_k2-PqR9sTuV0wZ#3f9a1c2e"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "signing_in"
+            },
+            "sign_in": {
+              "provider": "claude",
+              "state": "verifying",
+              "expires_at": 1793620800000
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a_launch_report_answers_its_sign_in_cancel",
+      "answers": true,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "cancel"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "refused"
+            },
+            "refusal": "sign_in_canceled"
+          }
+        }
+      }
+    },
+    {
+      "name": "a_report_of_another_launch_does_not_answer",
+      "answers": false,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_report",
+          "request_id": "22222222-2222-4222-8222-222222222222"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "55555555-5555-4555-8555-555555555555",
+            "auth": {
+              "mode": "oauth",
+              "check": "signed_in"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a_report_of_another_launch_does_not_answer_a_sign_in",
+      "answers": false,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_sign_in",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "action": "cancel"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "55555555-5555-4555-8555-555555555555",
+            "auth": {
+              "mode": "oauth",
+              "check": "refused"
+            },
+            "refusal": "sign_in_canceled"
+          }
+        }
+      }
+    },
+    {
+      "name": "a_launch_report_does_not_answer_host_launch",
+      "answers": false,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "auth": "oauth"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "launch_report",
+          "report": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "auth": {
+              "mode": "oauth",
+              "check": "pending"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a_launch_status_does_not_answer_a_launch_report_request",
+      "answers": false,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch_report",
+          "request_id": "22222222-2222-4222-8222-222222222222"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "launch",
+          "launch": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "session_id": "ses-aaaaaaaaaaaa",
+            "process_gen": "66666666-6666-4666-8666-666666666666",
+            "state": "starting"
+          }
+        }
+      }
+    },
+    {
+      "name": "a_launch_answers_a_launch_with_auth_and_model",
+      "answers": true,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "auth": "oauth",
+          "model": "sonnet"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "launch",
+          "launch": {
+            "request_id": "22222222-2222-4222-8222-222222222222",
+            "session_id": "ses-aaaaaaaaaaaa",
+            "process_gen": "66666666-6666-4666-8666-666666666666",
+            "state": "starting"
           }
         }
       }

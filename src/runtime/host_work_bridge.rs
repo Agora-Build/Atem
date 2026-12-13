@@ -6,8 +6,8 @@ use crate::runtime::delegated::start::StartView;
 use crate::runtime::delegated::{Admission, NoFeeds, SenderClass, classify, details};
 use crate::runtime::host_clock::HostClock;
 use crate::runtime::host_work::{
-    AUTHORIZATION_EXPIRED, Accepted, Config, KEPT_REPLY_BUDGET, LaunchRecord, MessageFrame,
-    Profile, Store, WorkRecord,
+    AUTHORIZATION_EXPIRED, Accepted, Config, KEPT_REPLY_BUDGET, LaunchAuth, LaunchRecord,
+    MessageFrame, Profile, Store, WorkRecord,
 };
 use crate::runtime::workspace_launch::ResolvedWorkspace;
 use crate::session_protocol::r9::{HostWorkError, ProjectScope};
@@ -51,6 +51,9 @@ const RECEIPT_GONE: &str = "receipt no longer available";
 /// the outcome `interrupted`): it awaits its result like any other.
 const TURN_INTERRUPTED: &str = "turn interrupted";
 
+#[path = "agent_auth_bridge.rs"]
+mod agent_auth_bridge;
+pub use agent_auth_bridge::{Prepared, Ready, SignInWait};
 #[path = "collab_bridge.rs"]
 mod collab_bridge;
 #[path = "collab_launch_bridge.rs"]
@@ -149,6 +152,13 @@ pub struct RemoteLaunch {
     /// of `guard` there (design I.4.3, "Launches"); none for every other
     /// launch, whose guard decides there as before.
     pub check: Option<super::super::adopt::PreSpawnCheck>,
+    /// Its sign-in mode and model (designs/agent-auth.md §2), as approved
+    /// when it was reserved.
+    pub auth: crate::runtime::agent_auth::AuthMode,
+    pub model: Option<String>,
+    /// A sign-in it waited on just ended (§4 step 5): only `signed_in`
+    /// launches it now.
+    pub after_sign_in: bool,
 }
 
 /// A remote launch accepted, as its record is reserved and as it is handed
@@ -169,6 +179,9 @@ pub(super) struct LaunchOrder {
     expires_at: u64,
     digest: String,
     status: LaunchStatus,
+    /// Its sign-in mode and model (designs/agent-auth.md §2), as approved.
+    auth: crate::runtime::agent_auth::AuthMode,
+    model: Option<String>,
 }
 
 impl LaunchOrder {
@@ -185,6 +198,7 @@ impl LaunchOrder {
             digest: self.digest.clone(),
             status: self.status.clone(),
             workspace,
+            report: Some(LaunchAuth::pending(self.auth, self.model.clone())),
         }
     }
 }
@@ -333,6 +347,8 @@ pub(super) struct State {
     /// Why the runtime refused to start a launch it was handed (the
     /// live-session limit, a restart): the detail of its local tasks.
     refused: HashMap<String, String>,
+    /// The sign-ins launches wait on (designs/agent-auth.md §4).
+    sign_ins: agent_auth_bridge::SignIns,
     /// The delegated clock (host-work-v1 §11.6), beside the store whose
     /// `clock` table holds its record: built with the control feeds on
     /// (`HostFeatures::controls`: opted in, or controls only), or while the
@@ -535,6 +551,7 @@ impl State {
             recheck_grants: true,
             named: HashSet::new(),
             refused: HashMap::new(),
+            sign_ins: Default::default(),
             // Constructed once the store is open (`ensure_clock`): with the
             // control feeds on, or while the store holds a delegated task.
             clock: None,
@@ -730,6 +747,9 @@ impl HostBridge {
             process_gen: order.status.process_gen.clone(),
             guard,
             check,
+            auth: order.auth,
+            model: order.model.clone(),
+            after_sign_in: false,
         };
         self.work.pending.insert(
             order.request_id.clone(),
@@ -1839,6 +1859,8 @@ impl HostBridge {
                 );
             }
             self.work_fence_launches();
+            // Fenced launches stop waiting on their sign-ins.
+            self.sign_in_pass();
             // A control state this host keeps for its identity loads
             // whatever hosting's state (ruling T35d, A): a revoked service
             // stays refused while hosting is off. Never a store moved aside
@@ -1981,6 +2003,8 @@ impl HostBridge {
         // I.5.5), the store recovered.
         self.effects_pass(cx);
         self.feeds_tick();
+        // Launches' sign-ins as they stand, before this pass answers.
+        self.sign_in_pass();
         for request in self.r9.take_host_work() {
             let reply = self.work_request(&request.attachment, &request.request, cx);
             self.r9.host_work_reply(
@@ -2367,6 +2391,8 @@ impl HostBridge {
                 profile_revision,
                 expires_at,
                 workspace,
+                auth,
+                model,
                 ..
             } => {
                 let p = self
@@ -2378,17 +2404,35 @@ impl HostBridge {
                     })
                     .cloned()
                     .ok_or("forbidden")?;
-                let digest = hw::digest(
-                    serde_json::to_vec(&(
+                // Its mode and model, as the profile approves them
+                // (designs/agent-auth.md §3).
+                let unapproved = |u: crate::runtime::agent_auth::Unapproved| HostWorkError {
+                    code: "forbidden",
+                    detail: Some(u.text().into()),
+                };
+                let mode = p.auth_mode(auth.map(Into::into)).map_err(unapproved)?;
+                let launch_model = p.launch_model(model.as_deref()).map_err(unapproved)?;
+                // A launch naming neither digests as before them.
+                let digest = match (auth, model) {
+                    (None, None) => serde_json::to_vec(&(
                         req.host(),
                         profile_id,
                         profile_revision,
                         expires_at,
                         workspace,
-                    ))
-                    .map_err(|_| "invalid_request")?
-                    .as_slice(),
-                );
+                    )),
+                    _ => serde_json::to_vec(&(
+                        req.host(),
+                        profile_id,
+                        profile_revision,
+                        expires_at,
+                        workspace,
+                        auth,
+                        model,
+                    )),
+                }
+                .map(|bytes| hw::digest(&bytes))
+                .map_err(|_| "invalid_request")?;
                 if let Some(old) = store.launch(request_id).map_err(|_| "busy")? {
                     if old.principal != principal || old.digest != digest {
                         return Err("request_id_reused".into());
@@ -2421,6 +2465,8 @@ impl HostBridge {
                         state: LaunchState::Starting,
                         detail: None,
                     },
+                    auth: mode,
+                    model: launch_model,
                 };
                 // A workspace to create: its launch reserved now, handed to
                 // the launcher once the workspace is ready
@@ -2455,20 +2501,9 @@ impl HostBridge {
                 self.hand_launch(order, ws, delegated, permit);
                 Ok(ResultBody::Launch { launch: status })
             }
-            Request::LaunchQuery { request_id, .. } => {
-                let old = store
-                    .launch(request_id)
-                    .map_err(|_| "busy")?
-                    .ok_or("forbidden")?;
-                if old.principal != principal
-                    || self.work.config.profile(&old.profile_id).is_none_or(|p| {
-                        p.revision != old.profile_revision || !self.profile_allowed(p, &a, true)
-                    })
-                {
-                    return Err("forbidden".into());
-                }
-                Ok(ResultBody::Launch { launch: old.status })
-            }
+            Request::LaunchQuery { request_id, .. } => Ok(ResultBody::Launch {
+                launch: self.queryable_launch(&a, request_id)?.status,
+            }),
             Request::Enqueue {
                 route_id,
                 route_revision,
@@ -2749,6 +2784,18 @@ impl HostBridge {
                 *discard == Some(true),
                 cx.sessions,
             ),
+            // Sign-in modes and models (designs/agent-auth.md §3,
+            // `host.agent_options`): reads under the `launch` op, and a
+            // launch's sign-in.
+            Request::AgentOptions { .. } => self.agent_options(&a),
+            Request::LaunchReport { request_id, .. } => self.launch_report(&a, request_id),
+            Request::LaunchSignIn {
+                request_id,
+                action,
+                kind,
+                code,
+                ..
+            } => self.launch_sign_in(&a, request_id, *action, *kind, code.as_ref()),
             Request::Publish { .. }
             | Request::MessageQuery { .. }
             | Request::AttachmentPut { .. } => unreachable!(),
@@ -4096,6 +4143,11 @@ mod local_tests {
         use super::*;
         include!("host_routes_tests.rs");
     }
+    /// Sign-in modes and models (`host.agent_options`), beside the rig.
+    mod agent_auth_tests {
+        use super::*;
+        include!("agent_auth_bridge_tests.rs");
+    }
     /// Launches into workspaces, routes by workspace, listing, browsing and
     /// deleting workspaces, and their expiry, beside the rig.
     mod workspace_tests {
@@ -4140,6 +4192,8 @@ mod local_tests {
         let workspace =
             crate::runtime::workspace_launch::workspace_in(config, &root.join("runtime"), cwd);
         SpawnRequest {
+            model: None,
+            models: Vec::new(),
             session_id,
             process_gen,
             provider: crate::session::Provider::Claude,
@@ -7352,6 +7406,7 @@ launch = "on_message"
                             detail: None,
                         },
                         workspace: None,
+                        report: None,
                     };
                     tx.execute(
                         "INSERT INTO launches(id,record) VALUES(?1,?2)",

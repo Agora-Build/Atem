@@ -8853,8 +8853,24 @@ fn welcome_cases(log: &Membership) -> Vec<Value> {
     use atem_client::membership::{VerifierInventory, known_actions};
     use atem_client::principal::{ClientKind, Permission};
     use atem_client::session::r9::{PendingRecovery, R9_FEATURES, REVISION, Welcome};
-    use atem_client::session::revision::KNOWN_FEATURES;
+    use atem_client::session::revision::{
+        APPROVAL_CARD_REASON, APPROVAL_LEASE_FREE, APPROVAL_SESSION_RULES, CHAT_COVERAGE,
+        CHAT_HISTORY, CHAT_HISTORY_END, CHAT_LOOKUP, CHAT_SEND_ACQUIRE, RECEIPT_RESULT,
+    };
     use serde_json::json;
+    // The r8 features, pinned: the published welcome cases keep their bytes
+    // as features are added since (`session.model`).
+    const FEATURES: &[&str] = &[
+        CHAT_HISTORY_END,
+        CHAT_HISTORY,
+        CHAT_LOOKUP,
+        CHAT_COVERAGE,
+        RECEIPT_RESULT,
+        APPROVAL_SESSION_RULES,
+        APPROVAL_CARD_REASON,
+        CHAT_SEND_ACQUIRE,
+        APPROVAL_LEASE_FREE,
+    ];
     let base = Welcome {
         id: WIRE_ID.into(),
         re: Some(WIRE_RE.into()),
@@ -8869,7 +8885,7 @@ fn welcome_cases(log: &Membership) -> Vec<Value> {
         authorization_ms_left: 86_400_000,
         server_time: 1_793_620_800_000,
         revision: REVISION,
-        features: KNOWN_FEATURES
+        features: FEATURES
             .iter()
             .chain(R9_FEATURES)
             .map(|f| f.to_string())

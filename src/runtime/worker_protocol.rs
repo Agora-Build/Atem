@@ -84,6 +84,14 @@ pub struct WorkerSpec {
     /// --strict-mcp-config`; Codex has none).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_repo_config: bool,
+    /// The model the agent was launched with (its `--model`/`-m`;
+    /// designs/agent-auth.md §2); none: the CLI's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The models its profile offers (`Profile::models_offered`): what a
+    /// `model` switch may name (§5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
 }
 
 impl WorkerSpec {
@@ -107,6 +115,8 @@ impl WorkerSpec {
             workspace_id: request.workspace.as_ref().map(|w| w.id.clone()),
             dir_id: request.workspace.as_ref().map(|w| w.dir_id),
             no_repo_config: request.no_repo_config,
+            model: request.model.clone(),
+            models: request.models.clone(),
         }
     }
 }
@@ -138,6 +148,16 @@ pub struct WorkerRecord {
     /// §5): what the runtime's session registry knows it by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
+    /// The model as Atem last set it: the spec's, then each acknowledged
+    /// `model` switch (designs/agent-auth.md §5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The spec's offered models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// The agent said it is signed out (§4), until it answers normally.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sign_in: bool,
 }
 
 /// Broker → worker.
@@ -177,6 +197,17 @@ pub enum BrokerMsg {
         not_after: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         release_approvals: bool,
+    },
+    /// A `model` switch (designs/agent-auth.md §5): `/model <model>` typed
+    /// as keys, then Enter (`PtyInput::keys_fenced`), under the same rules
+    /// and held like a paste → `write_result`, after the record keeps
+    /// the model. A model the record doesn't offer is refused.
+    Model {
+        seq: u64,
+        model: String,
+        input_epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_after: Option<u64>,
     },
     /// Raises the current input epoch (a lower one is ignored).
     SetInputEpoch {
@@ -295,6 +326,12 @@ impl std::fmt::Debug for BrokerMsg {
                 "Paste(seq {seq}, epoch {input_epoch}, {} bytes)",
                 text.len()
             ),
+            BrokerMsg::Model {
+                seq,
+                model,
+                input_epoch,
+                ..
+            } => write!(f, "Model(seq {seq}, epoch {input_epoch}, {model})"),
             BrokerMsg::SetInputEpoch { epoch } => write!(f, "SetInputEpoch({epoch})"),
             BrokerMsg::Resize { rows, cols } => write!(f, "Resize({rows}x{cols})"),
             BrokerMsg::Stop => f.write_str("Stop"),
@@ -391,6 +428,14 @@ pub enum WorkerMsg {
         /// worker started by an atem from before the field.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         build: Option<String>,
+        /// The record's model, offered models and sign-in state
+        /// (designs/agent-auth.md §4, §5); absent from older workers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sign_in: bool,
     },
     /// Raw PTY output (base64) starting at stream position `offset`.
     Output {
@@ -484,6 +529,11 @@ pub enum WorkerMsg {
     /// For the session's frontend (e.g. where the session log was saved).
     Notice {
         text: String,
+    },
+    /// The agent said it is signed out (`needed`), or answered normally
+    /// since (designs/agent-auth.md §4): kept in the record first.
+    SignIn {
+        needed: bool,
     },
     /// The agent's permission prompt waits for a decision (its hook runs):
     /// what the card shows, redacted (`worker_approvals`). Sent only while a
@@ -623,6 +673,9 @@ pub fn decode_broker(line: &str) -> Result<BrokerMsg, String> {
         BrokerMsg::KnownApprovals { request_ids } if request_ids.len() > 1024 => {
             return Err("too many approvals".into());
         }
+        BrokerMsg::Model { model, .. } if !super::agent_auth::model_name_ok(model) => {
+            return Err("not a model name".into());
+        }
         _ => {}
     }
     Ok(message)
@@ -714,6 +767,12 @@ mod tests {
             BrokerMsg::KnownApprovals {
                 request_ids: vec!["a1".into()],
             },
+            BrokerMsg::Model {
+                seq: 5,
+                model: "opus[1m]".into(),
+                input_epoch: 2,
+                not_after: Some(9),
+            },
         ];
         for message in messages {
             let line = encode_broker(&message);
@@ -743,7 +802,11 @@ mod tests {
                 exited: None,
                 chat: true,
                 build: Some("0.7.1+1".into()),
+                model: Some("opus[1m]".into()),
+                models: vec!["sonnet".into(), "opus[1m]".into()],
+                sign_in: true,
             },
+            WorkerMsg::SignIn { needed: false },
             WorkerMsg::output(b"x", 9),
             WorkerMsg::Screen {
                 restore: b64(b"\x1bc"),
@@ -859,6 +922,19 @@ mod tests {
         };
         assert!(decode_broker(&encode_broker(&paste(MAX_PASTE))).is_ok());
         assert!(decode_broker(&encode_broker(&paste(MAX_PASTE + 1))).is_err());
+        let model = |name: &str| BrokerMsg::Model {
+            seq: 1,
+            model: name.into(),
+            input_epoch: 0,
+            not_after: None,
+        };
+        assert!(decode_broker(&encode_broker(&model("opus[1m]"))).is_ok());
+        for bad in ["", "opus 4", "opus\r", "a/model b\x1b"] {
+            assert!(
+                decode_broker(&encode_broker(&model(bad))).is_err(),
+                "{bad:?}"
+            );
+        }
         let many = (0..513).map(|i| (format!("K{i}"), "v".into())).collect();
         let start = BrokerMsg::Start {
             env: Some(LaunchEnv(many)),
@@ -904,5 +980,40 @@ mod tests {
         for secret in ["sk-secret", "API_KEY", "hunter2", "aHVudGVyMg"] {
             assert!(!text.contains(secret), "{text}");
         }
+    }
+
+    /// Spec and record files from before the model fields still load, and
+    /// a session without them writes the bytes it wrote before.
+    #[test]
+    fn spec_and_record_files_without_model_fields_load() {
+        let spec: WorkerSpec = serde_json::from_str(
+            r#"{"session_id":"ses-abcdefgh2345","process_gen":"g","provider":"claude",
+                "cwd":"/w","rows":24,"cols":80,"socket":"/s"}"#,
+        )
+        .unwrap();
+        assert_eq!((spec.model, spec.models.len()), (None, 0));
+        let record: WorkerRecord = serde_json::from_str(
+            r#"{"session_id":"ses-abcdefgh2345","process_gen":"g","provider":"claude",
+                "cwd":"/w","created_at_ms":1,"socket":"/s","worker_pid":2,"start_time":3,
+                "agent_pid":4,"agent_start_time":5,"exited":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (&record.model, record.models.len(), record.sign_in),
+            (&None, 0, false)
+        );
+        let bytes = serde_json::to_string(&record).unwrap();
+        for key in ["model", "sign_in"] {
+            assert!(!bytes.contains(key), "{bytes}");
+        }
+        let switched = WorkerRecord {
+            model: Some("opus".into()),
+            models: vec!["sonnet".into(), "opus".into()],
+            sign_in: true,
+            ..record
+        };
+        let back: WorkerRecord =
+            serde_json::from_str(&serde_json::to_string(&switched).unwrap()).unwrap();
+        assert_eq!(back, switched);
     }
 }

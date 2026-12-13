@@ -636,6 +636,9 @@ impl ClientConnection {
                     controller_session: d.controller.as_ref().map(|c| c.controller_session.clone()),
                     lease_epoch: d.controller.as_ref().map(|c| c.lease_epoch),
                     capabilities: d.capabilities.clone(),
+                    model: d.model.clone(),
+                    models: d.models.clone(),
+                    sign_in: d.sign_in.clone(),
                     json: canonical_lossy(&value),
                 }
             })
@@ -719,6 +722,19 @@ impl ClientConnection {
                 now_ms,
             )
         })
+    }
+
+    /// A model switch (needs the lease, like a prompt): only to a host
+    /// listing `session.model`, and only a name in the session's `models`
+    /// is taken (designs/agent-auth.md §5).
+    pub fn submit_model(
+        &self,
+        session_id: String,
+        request_id: String,
+        model: String,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.submit_model(&session_id, &request_id, &model, now_ms))
     }
 
     /// `stop` (needs the lease).

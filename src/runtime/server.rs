@@ -7,7 +7,7 @@
 
 use super::adopt::{Adoption, SpawnRequest, WorkerHandle};
 use super::broker::{BrokerSession, Launcher, SessionState};
-use super::host_bridge::{Clock, HostBridge};
+use super::host_bridge::{Clock, HostBridge, Prepared, Ready, SignInWait};
 use super::ops::{BUSY, ClientUi, OpCall, OpEnv};
 use super::protocol::{
     ClientMsg, DecodeError, MAX_OUTPUT, PROTOCOL, RuntimeMsg, SessionSummary, b64, encode_runtime,
@@ -69,6 +69,9 @@ struct LaunchDone {
     request: SpawnRequest,
     /// The worker and the session's creation time.
     result: anyhow::Result<(WorkerHandle, u64)>,
+    /// A remote launch's sign-in mode before its spawn
+    /// (designs/agent-auth.md §2); none when its preparation failed.
+    auth: Option<Prepared>,
     /// Its registration in flight with the workspaces' holds (ended when
     /// dropped: once its session is one of the holds' sessions, or it
     /// failed).
@@ -82,6 +85,19 @@ fn spawning(in_flight: &mut Option<InFlight>, on: bool) {
         in_flight.spawning = on;
     }
 }
+
+/// A remote launch its sign-in mode refused before its spawn (its report
+/// says why).
+#[derive(Debug)]
+struct AuthRefused;
+
+impl std::fmt::Display for AuthRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("refused by its sign-in mode")
+    }
+}
+
+impl std::error::Error for AuthRefused {}
 
 /// A line read from a client.
 enum Incoming {
@@ -923,6 +939,7 @@ impl Server {
             request,
             result,
             in_flight,
+            auth,
         } = done;
         // Out of flight when this ends: its session, if any, is one of the
         // holds' sessions by then.
@@ -930,6 +947,10 @@ impl Server {
         if let Some(id) = &remote
             && let Some(bridge) = self.bridge.as_mut()
         {
+            // Waiting for a sign-in: nothing started, nothing settled.
+            if auth.is_some_and(|auth| bridge.launch_prepared(id, auth)) {
+                return;
+            }
             bridge.launch_finished(id, result.as_ref().map(|_| ()), no_start);
         }
         match result {
@@ -947,11 +968,12 @@ impl Server {
                     self.send(client, &RuntimeMsg::Launched { session: summary });
                 }
             }
-            // Refused by a delegated launch's check before the spawn:
-            // nothing started, and the bridge said why.
+            // Refused by a delegated launch's check or by its sign-in mode
+            // before the spawn: nothing started, and the bridge said why.
             Err(error)
                 if remote.is_some()
-                    && error.downcast_ref::<super::adopt::NotSpawned>().is_some() => {}
+                    && (error.downcast_ref::<super::adopt::NotSpawned>().is_some()
+                        || error.downcast_ref::<AuthRefused>().is_some()) => {}
             Err(_) if remote.is_some() => eprintln!(
                 "atem runtime: remote launch did not confirm a start; query its durable outcome"
             ),
@@ -1240,6 +1262,8 @@ impl Server {
                 #[cfg(not(debug_assertions))]
                 let session_id = SessionId::new();
                 let mut request = SpawnRequest {
+                    model: None,
+                    models: Vec::new(),
                     session_id,
                     process_gen: uuid::Uuid::new_v4().to_string(),
                     provider,
@@ -1335,6 +1359,7 @@ impl Server {
                             request,
                             result,
                             in_flight,
+                            auth: None,
                         }
                     };
                     // A task that panicked is still told (the launch
@@ -1350,6 +1375,7 @@ impl Server {
                             request: unwound,
                             result: Err(anyhow::anyhow!("the launch failed unexpectedly")),
                             in_flight: None,
+                            auth: None,
                         });
                     let _ = tx.send(done);
                     wake.notify_one();
@@ -2183,12 +2209,15 @@ impl Server {
             // In its workspace's directory (designs/agent-workspaces.md
             // §5), which its guard and its worker check again.
             let workspace = super::adopt::SpawnWorkspace::of(&launch.workspace);
+            let provider =
+                Provider::from_alias(&launch.profile.provider).expect("validated provider");
             let request = SpawnRequest {
+                model: None,
+                models: Vec::new(),
                 session_id: SessionId::parse(&launch.session_id).expect("reserved session id"),
                 process_gen: launch.process_gen.clone(),
-                provider: Provider::from_alias(&launch.profile.provider)
-                    .expect("validated provider"),
-                args: launch.profile.args.clone(),
+                provider,
+                args: launch.profile.launch_args(launch.model.as_deref()),
                 cwd: launch.workspace.dir.clone(),
                 rows: 24,
                 cols: 100,
@@ -2210,8 +2239,12 @@ impl Server {
             let held_check = in_flight.as_ref().map(|f| (f.holds.clone(), launching));
             let (unwound, request_id) = (request.clone(), launch.request_id.clone());
             tokio::spawn(async move {
+                let prepared = launch.clone();
                 let body = async move {
-                    let (result, no_start) = match tokio::task::spawn_blocking(move || {
+                    use super::agent_auth::Decision;
+                    // Off the async threads: an `oauth` launch's checks run
+                    // its provider's CLI (designs/agent-auth.md §2).
+                    let ready = tokio::task::spawn_blocking(move || {
                         // Its workspace being removed: nothing starts, the
                         // launch fails with why.
                         if let Some((holds, launching)) = &held_check
@@ -2221,36 +2254,61 @@ impl Server {
                                 lifecycle::BEING_DELETED,
                             )));
                         }
-                        // Its directory gone or replaced meanwhile: nothing
-                        // starts, the launch fails.
-                        launch
-                            .workspace
-                            .present()
-                            .and_then(|()| {
-                                launch.profile.launch_in(
-                                    &launch.workspace.dir,
-                                    launch.session_id,
-                                    launch.process_gen,
-                                    launch.workspace.no_repo_config,
-                                )
-                            })
-                            .map(|(mut checked, env)| {
-                                checked.workspace = Some(workspace);
-                                (checked, env)
-                            })
+                        // Its directory gone or replaced meanwhile (checked
+                        // first by `prepare`): nothing starts, the launch fails.
+                        prepared.prepare(workspace, super::agent_auth::STATUS_TIMEOUT)
                     })
-                    .await
-                    {
-                        Ok(Ok((checked, env))) => {
+                    .await;
+                    let (request, result, no_start, auth) = match ready {
+                        Ok(Ok(Ready {
+                            request: checked,
+                            env,
+                            decision: Decision::Spawn(check),
+                            ..
+                        })) => {
                             spawning(&mut in_flight, true);
                             let spawned = launcher
-                                .spawn_guarded(checked, env, launch.guard, launch.check)
+                                .spawn_guarded(
+                                    checked.clone(),
+                                    env,
+                                    launch.guard.clone(),
+                                    launch.check.clone(),
+                                )
                                 .await;
                             spawning(&mut in_flight, false);
-                            (spawned, false)
+                            (checked, spawned, false, Some(Prepared::Checked(check)))
                         }
-                        Ok(Err(error)) => (Err(error), true),
-                        Err(_) => (Err(anyhow::anyhow!("profile preparation failed")), true),
+                        Ok(Ok(Ready {
+                            decision: Decision::Refuse(refusal),
+                            ..
+                        })) => (
+                            request,
+                            Err(AuthRefused.into()),
+                            true,
+                            Some(Prepared::Refused(refusal)),
+                        ),
+                        Ok(Ok(Ready {
+                            env,
+                            decision: Decision::SignIn,
+                            bin,
+                            ..
+                        })) => (
+                            request,
+                            Err(AuthRefused.into()),
+                            true,
+                            Some(Prepared::SignIn(Box::new(SignInWait {
+                                launch: launch.clone(),
+                                env,
+                                bin,
+                            }))),
+                        ),
+                        Ok(Err(error)) => (request, Err(error), true, None),
+                        Err(_) => (
+                            request,
+                            Err(anyhow::anyhow!("profile preparation failed")),
+                            true,
+                            None,
+                        ),
                     };
                     LaunchDone {
                         client: 0,
@@ -2259,6 +2317,7 @@ impl Server {
                         request,
                         result,
                         in_flight,
+                        auth,
                     }
                 };
                 // A task that panicked is still told (its outcome unknown;
@@ -2274,6 +2333,7 @@ impl Server {
                         request: unwound,
                         result: Err(anyhow::anyhow!("the launch failed unexpectedly")),
                         in_flight: None,
+                        auth: None,
                     });
                 let _ = tx.send(done);
                 wake.notify_one();

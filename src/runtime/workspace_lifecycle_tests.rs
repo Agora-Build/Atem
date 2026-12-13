@@ -617,6 +617,9 @@ fn wl_an_interrupted_session_counts_until_its_processes_are_gone() {
                 exited: None,
                 project_key: None,
                 workspace_id: None,
+                model: None,
+                models: Vec::new(),
+                sign_in: false,
             };
             BrokerSession::from_adoption(Adoption::Interrupted { record }).unwrap()
         };

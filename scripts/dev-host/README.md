@@ -79,7 +79,7 @@ unpacks into the host's ROOT:
 | `run` | `XDG_RUNTIME_DIR`, mode 0700 |
 | `work/<profile>` | the agent's directory; its project is `local:<profile>` |
 | `fake/<profile>` | `FAKE_DIR`, the fake agent's control directory |
-| `<profile>.env` | the profile's `env_file` (`CLAUDE_CLI_BIN`, `FAKE_DIR`): a private JSON object, never sourced |
+| `<profile>.env` | the profile's `env_file` (`CLAUDE_CLI_BIN`, `FAKE_DIR`): a private dotenv file (`NAME=value` lines), never sourced |
 
 ## The two profiles
 

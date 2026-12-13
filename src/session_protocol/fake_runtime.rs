@@ -464,6 +464,9 @@ impl<J: Journal> FakeRuntime<J> {
                 chat: s.chat,
                 rows: 24,
                 cols: 80,
+                model: None,
+                models: Vec::new(),
+                sign_in: false,
             })?;
             rt.apply(fx);
             rt.sessions.push(s.session_id.clone());

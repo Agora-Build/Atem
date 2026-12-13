@@ -117,7 +117,9 @@ enabled = false
 # principals = ["member:YOUR_ASTATION_ID", "service:YOUR_SERVICE_ID"]  # optional; replaces the paired Astation
 # env_names = ["OSS_API_KEY"]
 #
-# Optional private JSON object of variable names to string values (never sourced).
+# Optional private JSON object of variable names to string values (never sourced),
+# or, when its name ends in .env (and it doesn't begin with `{`), NAME=value lines
+# taken literally (no export or expansion; one pair of surrounding quotes is removed).
 # Only names in this profile's env_names may appear; file values override exports.
 # Keep the environment file private (0600); do not put credential values here.
 # env_file = "/absolute/private/backend-env.json"
@@ -128,10 +130,18 @@ enabled = false
 # revision = 1
 # label = "Mobile Claude"
 # provider = "claude"
-# args = ["--model", "sonnet"]
+# model = "sonnet"             # the default model, passed as --model (args may not set one)
+# models = ["sonnet", "opus"]  # optional: what a launch may pick and a session switch to
+# auth = ["oauth", "env"]      # optional: how the agent signs in, the first the default:
+#                              # "oauth" this host's own `claude` sign-in, provider keys
+#                              # removed (signed out, Astation gets the sign-in link);
+#                              # "env" a key from env_names/env_file (ANTHROPIC_API_KEY,
+#                              # ANTHROPIC_AUTH_TOKEN or CLAUDE_CODE_OAUTH_TOKEN);
+#                              # "none" (also no auth) the CLI as this host set it up,
+#                              # unchecked (Bedrock, Vertex AI or Foundry use it)
 # principals = ["member:YOUR_ASTATION_ID", "service:YOUR_SERVICE_ID"]  # optional; replaces the paired Astation
 # env_names = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"]
-# env_file = "/absolute/private/mobile-env.json"
+# env_file = "/absolute/private/mobile.env"
 #
 # Remote callers select a profile and a workspace under the roots; they cannot
 # supply commands, args or environment values. List the provider variables your setup needs in env_names.

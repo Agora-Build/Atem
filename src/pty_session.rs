@@ -62,6 +62,9 @@ struct WriteRequest {
     prompt: bool,
     /// Write half of it, then fail (`runtime::test_hooks`, debug builds).
     partial: bool,
+    /// Typed keys (`keys_fenced`): Enter follows this long after them, its own
+    /// read for the agent, once the fence still admits it.
+    enter_after: Option<Duration>,
 }
 
 /// Nanoseconds on `CLOCK_MONOTONIC`, which every process of the machine
@@ -119,11 +122,28 @@ fn write_fenced_request(
             .and_then(|()| writer.flush());
         return FencedOutcome::Failed("write interrupted (test fault)".into());
     }
-    match writer.write_all(data).and_then(|()| writer.flush()) {
-        Ok(()) => FencedOutcome::Written(data.len()),
+    if let Err(error) = writer.write_all(data).and_then(|()| writer.flush()) {
+        return FencedOutcome::Failed(error.to_string());
+    }
+    let Some(delay) = request.enter_after else {
+        return FencedOutcome::Written(data.len());
+    };
+    std::thread::sleep(delay);
+    // The keys are in: whatever stops the Enter now leaves them typed.
+    let stale = fence < current.load(Ordering::SeqCst)
+        || not_after.is_some_and(|deadline| monotonic_ns() >= deadline)
+        || prompts_held.load(Ordering::SeqCst);
+    if stale {
+        return FencedOutcome::Failed(KEYS_WITHOUT_ENTER.into());
+    }
+    match writer.write_all(b"\r").and_then(|()| writer.flush()) {
+        Ok(()) => FencedOutcome::Written(data.len() + 1),
         Err(error) => FencedOutcome::Failed(error.to_string()),
     }
 }
+
+/// Typed keys whose Enter wasn't written (`keys_fenced`).
+pub const KEYS_WITHOUT_ENTER: &str = "typed, but the Enter was not written";
 
 #[derive(Clone, Debug)]
 pub struct PtyInput {
@@ -210,6 +230,38 @@ impl PtyInput {
         self.enqueue_fenced_request(bytes, epoch, sequence, not_after, partial, true)
     }
 
+    /// `text` typed as keystrokes (never a paste), then Enter `enter_after`
+    /// later, as one fenced write (not counted as terminal input) held back
+    /// like a chat prompt: a session-v1 `model` switch's `/model <name>`
+    /// (designs/agent-auth.md §5). Its outcome is `Written` only once the
+    /// Enter is. Control characters are refused.
+    pub fn keys_fenced(
+        &self,
+        text: &str,
+        epoch: u64,
+        sequence: u64,
+        not_after: Option<u64>,
+        enter_after: Duration,
+    ) -> Result<()> {
+        if text.chars().any(char::is_control) {
+            bail!("Typed keys may hold no control characters");
+        }
+        if text.is_empty() || text.len() >= MAX_FENCED {
+            bail!("Input must contain 1..{MAX_FENCED} bytes");
+        }
+        self.tx
+            .try_send(WriteRequest {
+                data: text.as_bytes().to_vec(),
+                sequence: Some(sequence),
+                fence: Some(epoch),
+                not_after,
+                prompt: true,
+                partial: false,
+                enter_after: Some(enter_after),
+            })
+            .map_err(|_| anyhow!("Terminal input queue full or closed; input was not queued"))
+    }
+
     fn enqueue_fenced_request(
         &self,
         data: Vec<u8>,
@@ -230,6 +282,7 @@ impl PtyInput {
                 not_after,
                 prompt,
                 partial,
+                enter_after: None,
             })
             .map_err(|_| anyhow!("Terminal input queue full or closed; input was not queued"))
     }
@@ -246,6 +299,7 @@ impl PtyInput {
                 not_after: None,
                 prompt: false,
                 partial: false,
+                enter_after: None,
             })
             .map_err(|_| anyhow!("Terminal input queue full or closed; input was not queued"))
     }
@@ -969,6 +1023,80 @@ mod tests {
             queued.try_recv().unwrap(),
             "\x1b[200~line one\n\tline two\x1b[201~\r"
         );
+    }
+
+    /// Each write on its own, as the agent may read it; `raise` moves the
+    /// input epoch on the first one.
+    struct Writes<'a> {
+        writes: Vec<Vec<u8>>,
+        raise: Option<&'a AtomicU64>,
+    }
+
+    impl Write for Writes<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes.push(buf.to_vec());
+            if let Some(epoch) = self.raise.take() {
+                epoch.fetch_max(9, Ordering::SeqCst);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn typed_keys_get_their_enter_as_a_write_of_its_own() {
+        let (input, mut queued) = PtyInput::test_channel();
+        for bad in ["", "/model a\r", "/model\ta", "\x1b[200~"] {
+            assert!(
+                input.keys_fenced(bad, 0, 1, None, Duration::ZERO).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(queued.try_recv().is_err(), "nothing was queued");
+        let mut next = |input: &PtyInput, writer: &mut Writes| {
+            let request = queued.0.try_recv().unwrap();
+            write_fenced_request(writer, &input.input_epoch, &input.prompts_held, &request)
+        };
+        let mut writer = Writes {
+            writes: Vec::new(),
+            raise: None,
+        };
+        input
+            .keys_fenced("/model opus", 0, 1, None, Duration::ZERO)
+            .unwrap();
+        assert_eq!(next(&input, &mut writer), FencedOutcome::Written(12));
+        assert_eq!(writer.writes, [b"/model opus".to_vec(), b"\r".to_vec()]);
+        // Not terminal input: a draft check never mistakes it for typing.
+        assert_eq!(input.input_count(), 0);
+        // Held like a prompt (an approval dialog would take the Enter).
+        input.hold_prompts(true);
+        input
+            .keys_fenced("/model opus", 0, 2, None, Duration::ZERO)
+            .unwrap();
+        assert_eq!(next(&input, &mut writer), FencedOutcome::Held);
+        input.hold_prompts(false);
+        // An older epoch writes nothing.
+        input.raise_input_epoch(1);
+        input
+            .keys_fenced("/model opus", 0, 3, None, Duration::ZERO)
+            .unwrap();
+        assert_eq!(next(&input, &mut writer), FencedOutcome::Dropped);
+        assert_eq!(writer.writes.len(), 2);
+        // Control moved once the keys were in: no Enter, and it says so.
+        let mut raising = Writes {
+            writes: Vec::new(),
+            raise: Some(&input.input_epoch),
+        };
+        input
+            .keys_fenced("/model opus", 1, 4, None, Duration::ZERO)
+            .unwrap();
+        assert_eq!(
+            next(&input, &mut raising),
+            FencedOutcome::Failed(KEYS_WITHOUT_ENTER.into())
+        );
+        assert_eq!(raising.writes, [b"/model opus".to_vec()]);
     }
 
     #[test]

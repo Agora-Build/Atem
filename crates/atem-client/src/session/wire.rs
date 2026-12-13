@@ -208,6 +208,9 @@ pub enum ReceiptKind {
     Approval,
     /// Revokes one of the session's Atem session rules (r7.2).
     ApprovalRuleRevoke,
+    /// Switches the session's model (`session.model`, designs/agent-auth.md
+    /// §5): only to a host listing the feature.
+    Model,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,8 +289,11 @@ pub struct Controller {
     pub lease_epoch: u64,
 }
 
-/// A session descriptor (§4). Every field is required; `controller` is `null`
-/// when no lease is held.
+/// A session descriptor (§4). Every v1 field is required; `controller` is
+/// `null` when no lease is held. `model`, `models` and `sign_in`
+/// (designs/agent-auth.md §4, §5) are optional, omitted when absent (and
+/// `models` when empty); no feature gates them, since readers ignore
+/// unknown descriptor fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Descriptor {
     pub session_id: String,
@@ -301,7 +307,27 @@ pub struct Descriptor {
     pub controller: Option<Controller>,
     pub capabilities: Vec<String>,
     pub created_at: u64,
+    /// The model as Atem last set it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model: Option<String>,
+    /// The models a controller may switch to (`model` submissions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// `"needed"` once a `claude` session's output shows it is signed out.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sign_in: Option<String>,
 }
+
+/// The one `sign_in` value a descriptor carries.
+pub const SIGN_IN_NEEDED: &str = "needed";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
@@ -910,10 +936,17 @@ impl Controller {
 
 impl Descriptor {
     fn validate(&self) -> Result<(), String> {
+        use super::agent_options::{is_model_name, models_valid};
         check(is_session_id(&self.session_id), "session_id")?;
         uuid(&self.process_gen, "process_gen")?;
         safe(self.activity_since, "activity_since")?;
         safe(self.created_at, "created_at")?;
+        check(self.model.as_deref().is_none_or(is_model_name), "model")?;
+        check(models_valid(&self.models), "models")?;
+        check(
+            self.sign_in.as_deref().is_none_or(|s| s == SIGN_IN_NEEDED),
+            "sign_in",
+        )?;
         self.controller
             .as_ref()
             .map_or(Ok(()), Controller::validate)
@@ -1014,8 +1047,9 @@ pub const RULE_REVOKE_FIELD: &str = "approval_rule_revoke";
 
 /// v1 payload shapes (§6): `prompt` is exactly `{"text": string}` (≤ 32 768
 /// bytes), `interrupt`/`stop` exactly `{}`, `approval` an `ApprovalAnswer`
-/// (r7), `approval_rule_revoke` exactly `{"rule_id"}` (r7.2). The
-/// canonical form is ≤ 64 KiB.
+/// (r7), `approval_rule_revoke` exactly `{"rule_id"}` (r7.2), `model`
+/// exactly `{"model"}`, a model name (`session.model`). The canonical form
+/// is ≤ 64 KiB.
 fn validate_payload(kind: ReceiptKind, payload: &Value) -> Result<(), String> {
     let canonical = canonical::jcs(payload).map_err(|e| format!("payload: {e:?}"))?;
     check(canonical.len() <= MAX_PAYLOAD_BYTES, "payload size")?;
@@ -1032,6 +1066,12 @@ fn validate_payload(kind: ReceiptKind, payload: &Value) -> Result<(), String> {
         }
         ReceiptKind::Approval => ApprovalAnswer::parse(payload).map(|_| ()),
         ReceiptKind::ApprovalRuleRevoke => RuleRevoke::parse(payload).map(|_| ()),
+        ReceiptKind::Model => match obj.and_then(|o| o.get("model")) {
+            Some(Value::String(m)) if obj.is_some_and(|o| o.len() == 1) => {
+                check(super::agent_options::is_model_name(m), "model name")
+            }
+            _ => Err("model payload must be {\"model\": string}".into()),
+        },
     }
 }
 

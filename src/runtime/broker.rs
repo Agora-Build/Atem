@@ -210,6 +210,14 @@ pub struct BrokerSession {
     /// asked for: the retained message before the gap and the first one
     /// after it. A reload that fails reports it as a hole.
     pending_gap: Option<(Option<String>, Option<String>)>,
+    /// The model as Atem last set it, the models its profile offers, and
+    /// whether the agent said it is signed out (designs/agent-auth.md §4,
+    /// §5): the worker's record, as its `hello` and `sign_in` tell them.
+    pub model: Option<String>,
+    pub models: Vec<String>,
+    pub sign_in: bool,
+    /// `model` switches sent and not answered yet: seq → model.
+    model_writes: std::collections::BTreeMap<u64, String>,
     /// An interrupted session's worker and agent as last known, until both
     /// are confirmed gone ([`BrokerSession::may_still_run`]).
     processes: Option<Processes>,
@@ -305,6 +313,10 @@ impl BrokerSession {
             pending_gap: None,
             processes: None,
             gone: std::sync::atomic::AtomicBool::new(false),
+            model: None,
+            models: Vec::new(),
+            sign_in: false,
+            model_writes: Default::default(),
         }
     }
 
@@ -349,7 +361,7 @@ impl BrokerSession {
     pub fn from_adoption(adoption: Adoption) -> Option<Self> {
         let sid = SessionId::parse(adoption.session_id())?;
         let from_record = |record: &WorkerRecord| {
-            Self::new(
+            let mut session = Self::new(
                 sid.clone(),
                 record.process_gen.clone(),
                 record.provider.clone(),
@@ -359,7 +371,11 @@ impl BrokerSession {
                 },
                 record.created_at_ms,
                 UNKNOWN_SIZE,
-            )
+            );
+            session.model = record.model.clone();
+            session.models = record.models.clone();
+            session.sign_in = record.sign_in;
+            session
         };
         Some(match adoption {
             Adoption::Adopted(mut handle, record) => {
@@ -425,6 +441,9 @@ impl BrokerSession {
         self.tap.restart_at(self.offset);
         self.synced = synced;
         self.chat_offered = handle.info.chat;
+        self.model = handle.info.model.clone();
+        self.models = handle.info.models.clone();
+        self.sign_in = handle.info.sign_in;
         let exited = handle.info.exited.clone();
         self.worker = Some(handle);
         if !synced {
@@ -465,6 +484,7 @@ impl BrokerSession {
         self.exited_at = Some(Instant::now());
         // The host's writes in flight get no answer now (the agent exited).
         self.in_flight.clear();
+        self.model_writes.clear();
         let outs = self.chat.on_process_exit(now_ms());
         self.chat_out.extend(outs);
         self.activity = Activity::Unknown;
@@ -751,6 +771,24 @@ impl BrokerSession {
         worker.paste_until(seq, text, self.input_epoch, not_after, release)?;
         self.next_seq += 1;
         self.in_flight.insert(seq, (text.len(), WriteTag::Host));
+        self.last_used = Instant::now();
+        Ok(seq)
+    }
+
+    /// A switch to `model` for the session host (designs/agent-auth.md §5)
+    /// under the current input epoch (and `not_after`, as `write_tagged`):
+    /// the worker types `/model <model>` and Enter; its sequence number.
+    /// Not terminal input. `model` follows once the worker answers it.
+    pub fn switch_model(&mut self, model: &str, not_after: Option<u64>) -> anyhow::Result<u64> {
+        if !self.is_live() {
+            anyhow::bail!("The session has ended");
+        }
+        let worker = self.worker.as_ref().expect("live");
+        let seq = self.next_seq;
+        worker.model_until(seq, model, self.input_epoch, not_after)?;
+        self.next_seq += 1;
+        self.in_flight.insert(seq, (model.len(), WriteTag::Host));
+        self.model_writes.insert(seq, model.to_string());
         self.last_used = Instant::now();
         Ok(seq)
     }
@@ -1068,6 +1106,11 @@ impl BrokerSession {
                 ..
             } => {
                 let (bytes, tag) = self.in_flight.remove(&seq).unwrap_or((0, WriteTag::Local));
+                if let Some(model) = self.model_writes.remove(&seq)
+                    && ok
+                {
+                    self.model = Some(model);
+                }
                 if tag == WriteTag::Host {
                     self.host_results.push(WriteOutcome {
                         seq,
@@ -1097,6 +1140,7 @@ impl BrokerSession {
                 eprintln!("atem runtime: worker of {}: {text}", self.id);
             }
             WorkerMsg::Notice { text } => pumped.notices.push(text),
+            WorkerMsg::SignIn { needed } => self.sign_in = needed,
             // For the session host (`take_approvals`).
             WorkerMsg::ApprovalRequest {
                 request_id,

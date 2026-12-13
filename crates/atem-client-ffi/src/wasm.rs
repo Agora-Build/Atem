@@ -3046,6 +3046,18 @@ impl ClientConnection {
     ) -> JsResult<JsValue> {
         ok(self.0.submit_interrupt(session_id, request_id, ms(now_ms)?))
     }
+    #[wasm_bindgen(js_name = submitModel)]
+    pub fn submit_model(
+        &self,
+        session_id: String,
+        request_id: String,
+        model: String,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .submit_model(session_id, request_id, model, ms(now_ms)?))
+    }
     #[wasm_bindgen(js_name = submitStop)]
     pub fn submit_stop(
         &self,

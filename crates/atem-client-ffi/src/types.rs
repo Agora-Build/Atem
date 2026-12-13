@@ -1179,6 +1179,12 @@ record! {
         pub controller_session: Option<String>,
         pub lease_epoch: Option<u64>,
         pub capabilities: Vec<String>,
+        /// The model as Atem last set it (designs/agent-auth.md §5).
+        pub model: Option<String>,
+        /// The models `submit_model` may switch to; empty when none.
+        pub models: Vec<String>,
+        /// `"needed"` when the session turned out signed out (§4).
+        pub sign_in: Option<String>,
         pub json: String,
     }
 }

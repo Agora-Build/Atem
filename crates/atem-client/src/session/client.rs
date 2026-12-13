@@ -1116,6 +1116,9 @@ mod tests {
             controller: None,
             capabilities: vec![],
             created_at: 1,
+            model: None,
+            models: vec![],
+            sign_in: None,
         }
     }
 

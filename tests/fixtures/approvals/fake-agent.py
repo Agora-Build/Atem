@@ -33,8 +33,98 @@
 # output).
 # With --settings each bracketed paste is a prompt (chat hooks and a
 # transcript as Claude Code writes them); a turn ends when $FAKE_DIR/complete
-# appears.
+# appears. Signed out ($FAKE_AUTH_STATUS=signed_out) it answers each prompt at
+# once with Claude Code's "Not logged in · Please run /login" ("signed_out
+# <turn>"). A typed "/model <name>" line switches the model: "Set model to
+# <name>" on the screen, the name in $FAKE_DIR/model, "model <name>".
 import json, os, select, signal, subprocess, sys, time, tty
+
+# `auth status --json` (Claude Code) and `login status` (Codex) are answered
+# first, as the real CLIs answer them (Claude Code 2.1.346, Codex CLI
+# 0.177.3), by $FAKE_AUTH_STATUS: signed_in (default), signed_out, key,
+# third_party (Codex: a key), or hang (sleeps past Atem's 15 s timeout); the
+# content of $FAKE_AUTH_FILE instead, when that file exists. The logins are
+# chat/fake-claude.sh's and chat/fake-codex.py's: `auth login
+# --claudeai|--console|--sso` (its link, then $FAKE_LOGIN_CODE, default
+# fake-code, signs in) and `login --device-auth` (its link and user code, then
+# $FAKE_LOGIN_APPROVE when set); a success writes signed_in to $FAKE_AUTH_FILE.
+CLAUDE_STATUS = {
+    "signed_in": {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                  "email": "dev@example.com", "orgId": "00000000-0000-0000-0000-000000000000",
+                  "orgName": "Example", "subscriptionType": "max"},
+    "signed_out": {"loggedIn": False, "authMethod": "none", "apiProvider": "firstParty"},
+    "key": {"loggedIn": True, "authMethod": "api_key", "apiProvider": "firstParty",
+            "apiKeySource": "ANTHROPIC_API_KEY"},
+    "third_party": {"loggedIn": True, "authMethod": "third_party", "apiProvider": "bedrock"},
+}
+CODEX_STATUS = {
+    "signed_in": "Logged in using ChatGPT",
+    "signed_out": "Not logged in",
+    "key": "Logged in using an API key - sk-proj-***ABCDE",
+    "third_party": "Logged in using an API key - sk-proj-***ABCDE",
+}
+def fake_auth():
+    path = os.environ.get("FAKE_AUTH_FILE")
+    if path and os.path.isfile(path):
+        return open(path).read().strip()
+    return os.environ.get("FAKE_AUTH_STATUS", "signed_in")
+def signed_in():
+    if os.environ.get("FAKE_AUTH_FILE"):
+        with open(os.environ["FAKE_AUTH_FILE"], "w") as f:
+            f.write("signed_in\n")
+def answer_login(argv):
+    if argv[:2] == ["auth", "login"]:
+        if argv[2:3] not in (["--claudeai"], ["--console"], ["--sso"]):
+            print("error: unknown option", file=sys.stderr)
+            sys.exit(1)
+        domain = os.environ.get("FAKE_LOGIN_DOMAIN", "claude.ai")
+        url = "https://" + domain + "/oauth/authorize?code=true&client_id=fake&state=fake-state"
+        short = "https://" + domain + "/oauth/authorize?code=true..."
+        print("Opening browser to sign in...\n"
+              "\033[2mBrowser did not open? Use the url below to sign in:\033[22m\n\n"
+              "\033]8;;" + url + "\033\\\033[36m" + short + "\033[39m\033]8;;\033\\\n",
+              flush=True)
+        sys.stdout.write("Paste code here if prompted > ")
+        sys.stdout.flush()
+        code = sys.stdin.readline().rstrip("\r\n")
+        if code == os.environ.get("FAKE_LOGIN_CODE", "fake-code"):
+            signed_in()
+            print("\nLogin successful.", flush=True)
+            sys.exit(0)
+        print("\nOAuth error: Invalid code", flush=True)
+        sys.exit(1)
+    if argv[:2] == ["login", "--device-auth"]:
+        print("\nFollow these steps to sign in with ChatGPT using device code authorization:\n\n"
+              "1. Open this link in your browser and sign in to your account\n"
+              "   https://auth.openai.com/codex/device\n\n"
+              "2. Enter this one-time code (expires in 15 minutes)\n"
+              "   " + os.environ.get("FAKE_LOGIN_USER_CODE", "FAKE-12345") + "\n",
+              flush=True)
+        approve = os.environ.get("FAKE_LOGIN_APPROVE")
+        deadline = time.time() + 600
+        while approve and not os.path.exists(approve) and time.time() < deadline:
+            time.sleep(0.05)
+        if approve and not os.path.exists(approve):
+            sys.exit(1)
+        signed_in()
+        print("Successfully logged in", flush=True)
+        sys.exit(0)
+answer_login(sys.argv[1:])
+def answer_auth_status(argv):
+    claude = argv[:2] == ["auth", "status"]
+    if not claude and argv[:2] != ["login", "status"]:
+        return
+    state = fake_auth()
+    if state == "hang":
+        time.sleep(60)
+        sys.exit(1)
+    if claude:
+        status = CLAUDE_STATUS.get(state, CLAUDE_STATUS["signed_in"])
+        print(json.dumps(status, indent=2))
+        sys.exit(0 if status["loggedIn"] else 1)
+    print(CODEX_STATUS.get(state, CODEX_STATUS["signed_in"]), file=sys.stderr)
+    sys.exit(1 if state == "signed_out" else 0)
+answer_auth_status(sys.argv[1:])
 
 args = sys.argv[1:]
 settings = session = None
@@ -141,6 +231,17 @@ def answered(n, ask):
         # Claude Code writes the hook's message as it is (checked live).
         tool_result(n, message, True)
 
+SIGNED_OUT = "Not logged in \u00b7 Please run /login"
+def signed_out(turn):
+    """Claude Code 2.1.x without a login: a synthetic API error message, no
+    model call."""
+    os.write(1, (SIGNED_OUT + "\r\n").encode("utf-8"))
+    log({"type": "assistant", "uuid": "a-" + turn, "promptId": turn, "isApiErrorMessage": True,
+         "message": {"id": "msg-" + turn, "model": "<synthetic>", "role": "assistant",
+                     "content": [{"type": "text", "text": SIGNED_OUT}], "stop_reason": "stop_sequence"}})
+    fire("Stop", {})
+    events.write("signed_out %s\n" % turn)
+
 transcribed = 0
 commands_run = set()
 START, END = b"\x1b[200~", b"\x1b[201~\r"
@@ -174,7 +275,21 @@ while True:
             fire("UserPromptSubmit", {"prompt": text, "prompt_id": turn})
             log({"type": "user", "uuid": "u-%d" % n_turns, "promptId": turn,
                  "message": {"role": "user", "content": text}})
+            if os.environ.get("FAKE_AUTH_STATUS") == "signed_out":
+                signed_out(turn)
+                continue
             turns.append(turn)
+        while True:
+            m = buf.find(b"/model ")
+            r = buf.find(b"\r", m) if m >= 0 else -1
+            if r < 0 or START in buf[m:r]:
+                break
+            name = buf[m + len(b"/model "):r].decode("utf-8", "replace")
+            buf = buf[:m] + buf[r + 1:]
+            with open(os.path.join(ctl, "model"), "w") as f:
+                f.write(name + "\n")
+            os.write(1, ("Set model to %s\r\n" % name).encode("utf-8"))
+            events.write("model %s\n" % name)
     if os.path.exists(os.path.join(ctl, "exit")):
         break
     # A real child of the agent exercises the runtime's peer-pid ancestry.

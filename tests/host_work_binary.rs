@@ -4723,3 +4723,225 @@ fn a_workspace_being_deleted_takes_no_local_launch_and_holds_a_restart() {
     assert!(!cwd.exists());
     rig.sandbox.track();
 }
+
+/// A Claude profile approving `oauth` and `env` with two models, its CLI the
+/// fake agent signed out (`claude-auth`) until the page's code signs it in.
+fn agent_options_rig() -> Rig {
+    let mut rig = Rig::prepared("claude", |_| {});
+    let dir = rig.sandbox.dir.path().to_path_buf();
+    std::fs::write(dir.join("claude-auth"), "signed_out\n").unwrap();
+    let bin =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/approvals/fake-agent.py");
+    let env_file = dir.join("provider.json");
+    private(
+        &env_file,
+        &json!({"CLAUDE_CLI_BIN":bin, "FAKE_DIR":rig.fake,
+                "FAKE_AUTH_FILE":dir.join("claude-auth"), "FAKE_LOGIN_CODE":"page-code"})
+        .to_string(),
+    );
+    private(
+        &rig.sandbox.config().join("runtime.toml"),
+        &format!(
+            r#"
+version = 2
+enabled = true
+{workspaces}
+[[profiles]]
+id = "backend"
+revision = 1
+label = "Backend"
+provider = "claude"
+principals = ["member:{MAC}"]
+env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR", "FAKE_AUTH_FILE", "FAKE_LOGIN_CODE"]
+env_file = {env_file:?}
+auth = ["oauth", "env"]
+model = "sonnet"
+models = ["sonnet", "opus"]
+"#,
+            workspaces = support::workspaces_toml(&rig.sandbox.home),
+            env_file = env_file.to_str().unwrap()
+        ),
+    );
+    rig.start();
+    rig
+}
+
+fn launch_report(dev: &mut Dev, r: &mut Router, rid: &str) -> Value {
+    dev.request(
+        r,
+        json!({"op":"host_launch_report","host":host(),"request_id":rid}),
+    )
+}
+
+/// `rid`'s report once `done` takes it.
+fn report_until(dev: &mut Dev, r: &mut Router, rid: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let answer = launch_report(dev, r, rid);
+        let report = &answer["result"]["report"];
+        if done(report) {
+            return report.clone();
+        }
+        assert!(Instant::now() < deadline, "report never came: {answer}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn launch_state(dev: &mut Dev, r: &mut Router, rid: &str) -> Value {
+    dev.request(
+        r,
+        json!({"op":"host_launch_query","host":host(),"request_id":rid}),
+    )["result"]["launch"]["state"]
+        .clone()
+}
+
+/// `host.agent_options` end to end (designs/agent-auth.md §3, §4): listed
+/// with hosting; the profile's modes and models; an `env` launch without a
+/// key fails `no_key`; a signed-out `oauth` launch stays `starting` through
+/// its sign-in (Claude's choice, the link, the page's code) and starts
+/// `signed_in` with its model; one still waiting at a restart fails
+/// `sign_in_failed`.
+#[test]
+fn an_oauth_launch_waits_for_its_sign_in_and_starts_signed_in() {
+    let mut rig = agent_options_rig();
+    let mut r = Router::new(&rig.astation);
+    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
+    assert!(
+        dev.a
+            .welcome()
+            .features
+            .iter()
+            .any(|f| f == "host.agent_options")
+    );
+    let options = dev.request(&mut r, json!({"op":"host_agent_options","host":host()}));
+    assert_eq!(
+        options["result"],
+        json!({"kind":"agent_options","options":[{"profile_id":"backend",
+            "profile_revision":1,"auth":["oauth","env"],"model":"sonnet",
+            "models":["sonnet","opus"]}]}),
+        "{options}"
+    );
+    let home = rig.sandbox.home.clone();
+    let launch = |dev: &mut Dev, r: &mut Router, auth: &str, model: Option<&str>| {
+        let rid = uuid();
+        let mut request = json!({"op":"host_launch","host":host(),"request_id":rid,
+            "profile_id":"backend","profile_revision":1,
+            "expires_at":r9log::host_now().wall_ms+15*60_000,
+            "workspace":home_workspace(&home),"auth":auth});
+        if let Some(model) = model {
+            request["model"] = json!(model);
+        }
+        let answer = launch_answer(|| dev.request(r, request.clone()));
+        assert_eq!(answer["result"]["launch"]["state"], "starting", "{answer}");
+        rid
+    };
+
+    let unapproved = dev.request(
+        &mut r,
+        json!({"op":"host_launch","host":host(),"request_id":uuid(),
+            "profile_id":"backend","profile_revision":1,
+            "expires_at":r9log::host_now().wall_ms+60_000,
+            "workspace":home_workspace(&home),"auth":"oauth","model":"haiku"}),
+    );
+    assert_eq!(
+        (&unapproved["code"], &unapproved["detail"]),
+        (
+            &json!("forbidden"),
+            &json!("model is not approved by the profile")
+        ),
+        "{unapproved}"
+    );
+    let unknown = launch_report(&mut dev, &mut r, &uuid());
+    assert_eq!(unknown["code"], "forbidden", "{unknown}");
+
+    let keyless = launch(&mut dev, &mut r, "env", None);
+    let report = report_until(&mut dev, &mut r, &keyless, |v| {
+        v["auth"]["check"] != "pending"
+    });
+    assert_eq!(
+        report,
+        json!({"request_id":keyless,"auth":{"mode":"env","check":"refused"},
+            "model":"sonnet","refusal":"no_key"})
+    );
+    assert_eq!(launch_state(&mut dev, &mut r, &keyless), "failed");
+
+    let rid = launch(&mut dev, &mut r, "oauth", Some("opus"));
+    let report = report_until(&mut dev, &mut r, &rid, |v| {
+        v["auth"]["check"] == "signing_in"
+    });
+    assert_eq!(report["sign_in"]["state"], "choose", "{report}");
+    assert_eq!(
+        report["sign_in"]["kinds"],
+        json!(["claudeai", "console", "sso"])
+    );
+    let mut other = Dev::new(&mut r, &rig.log, "unapproved", false);
+    let refused = other.request(
+        &mut r,
+        json!({"op":"host_launch_sign_in","host":host(),"request_id":rid,"action":"cancel"}),
+    );
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+    let sign_in = |dev: &mut Dev, r: &mut Router, action: Value| {
+        let mut request = json!({"op":"host_launch_sign_in","host":host(),"request_id":rid});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(action.as_object().unwrap().clone());
+        dev.request(r, request)
+    };
+    let early = sign_in(
+        &mut dev,
+        &mut r,
+        json!({"action":"code","code":"page-code"}),
+    );
+    assert_eq!(early["code"], "invalid_request", "{early}");
+    let started = sign_in(
+        &mut dev,
+        &mut r,
+        json!({"action":"start","kind":"claudeai"}),
+    );
+    assert_eq!(started["result"]["kind"], "launch_report", "{started}");
+    let report = report_until(&mut dev, &mut r, &rid, |v| v["sign_in"]["state"] == "open");
+    assert_eq!(
+        (&report["sign_in"]["domain"], &report["sign_in"]["code"]),
+        (&json!("claude.ai"), &json!("required")),
+        "{report}"
+    );
+    assert!(
+        report["sign_in"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://claude.ai/oauth/authorize?")
+    );
+    assert_eq!(launch_state(&mut dev, &mut r, &rid), "starting");
+    let coded = sign_in(
+        &mut dev,
+        &mut r,
+        json!({"action":"code","code":"page-code"}),
+    );
+    assert_eq!(coded["result"]["kind"], "launch_report", "{coded}");
+    dev.launched(&mut r, &rid);
+    let report = report_until(&mut dev, &mut r, &rid, |v| {
+        v["auth"]["check"] != "signing_in"
+    });
+    assert_eq!(
+        report,
+        json!({"request_id":rid,"auth":{"mode":"oauth","check":"signed_in"},"model":"opus"})
+    );
+    assert!(!runtime_log(&rig).contains("page-code"));
+
+    std::fs::write(rig.sandbox.dir.path().join("claude-auth"), "signed_out\n").unwrap();
+    let waiting = launch(&mut dev, &mut r, "oauth", None);
+    report_until(&mut dev, &mut r, &waiting, |v| {
+        v["auth"]["check"] == "signing_in"
+    });
+    drop((dev, other));
+    rig.restart();
+    let mut r = Router::new(&rig.astation);
+    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
+    assert_eq!(launch_state(&mut dev, &mut r, &waiting), "failed");
+    assert_eq!(
+        launch_report(&mut dev, &mut r, &waiting)["result"]["report"],
+        json!({"request_id":waiting,"auth":{"mode":"oauth","check":"refused"},
+            "model":"sonnet","refusal":"sign_in_failed"})
+    );
+}

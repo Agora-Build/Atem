@@ -49,8 +49,9 @@ hosts, so it comes with host senders (§11.5, agreed with Astation
 | `host.messages` | `message_publish`, `message_query` |
 | `host.attachments` | `attachment_put` |
 | `host.workspaces` | `workspace_list`, `workspace_browse`, `workspace_delete`, and `host_launch`'s required `workspace` (§3, "Workspaces") |
+| `host.agent_options` | `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and `host_launch`'s optional `auth` and `model` (§3, "Sign-in modes and models") |
 
-A host lists all seven in r9 `welcome.features` when hosting is enabled and
+A host lists all eight in r9 `welcome.features` when hosting is enabled and
 healthy and its work database is open, else none; a host without a pinned list serves no remote client at all.
 `host.routes` is listed with the others, in release builds too, never tied
 to `host.delegated` or `host.senders`.
@@ -87,7 +88,7 @@ R9.6 gains three ops for service `scope.ops` and browser grant `ops`:
 
 | Op | Requests | Control op |
 |---|---|---|
-| `launch` | `host_profiles`, `host_launch`, `host_launch_query`, `workspace_list`, `workspace_browse` | yes |
+| `launch` | `host_profiles`, `host_launch`, `host_launch_query`, `workspace_list`, `workspace_browse`, `host_agent_options`, `host_launch_report`, `host_launch_sign_in` (the last three: `host.agent_options`, §3) | yes |
 | `notify` | `host_routes`, `work_enqueue`, `work_query`, `reply_query`, `work_cancel`, `work_complete`, `work_interrupt`, `work_resolve` (the last two: `host.delegated`, §11.2) | yes |
 | `message` | `message_publish`, `message_query`, `attachment_put` | no |
 
@@ -132,8 +133,11 @@ sender is `forbidden`.
 | Op | Fields | Result `kind` |
 |---|---|---|
 | `host_profiles` | — | `profiles` |
-| `host_launch` | `request_id`, `profile_id`, `profile_revision`, `expires_at`, `workspace` | `launch` |
+| `host_launch` | `request_id`, `profile_id`, `profile_revision`, `expires_at`, `workspace`, `auth`?, `model`? | `launch` |
 | `host_launch_query` | `request_id` | `launch` |
+| `host_agent_options` | — | `agent_options` |
+| `host_launch_report` | `request_id` | `launch_report` |
+| `host_launch_sign_in` | `request_id`, `action`, `kind`?, `code`? | `launch_report` |
 
 ```json
 {"type":"session","data":{"v":1,"op":"host_launch","id":"11111111-1111-4111-8111-111111111111",
@@ -151,12 +155,14 @@ sender is `forbidden`.
 - `workspace` (required, `host.workspaces`): where the agent runs, a
   recorded workspace or an existing directory under a root ("Workspaces"
   below). A launch without it is `invalid_request` before anything is read.
+- `auth`, `model` (optional, `host.agent_options`): the sign-in mode and
+  the model ("Sign-in modes and models" below).
 - Commands, arguments and environment values are never accepted; a path
   only as a workspace's root-relative path.
 
 The host checks, in order: the profile and the caller's permission
 (`forbidden`); an existing `request_id` (the same principal and the same
-digest over host, profile id, revision, expiry and workspace return the
+digest over host, profile id, revision, expiry, workspace, `auth` and `model` return the
 recorded status, even after expiry; anything else is `request_id_reused`);
 the expiry (`invalid_request`); the live-session limit (`busy`); the
 workspace ("Workspaces" below: `forbidden` or `busy` with its fixed detail,
@@ -181,7 +187,8 @@ handed on in its record before the launcher gets it; one not marked never
 spawned: its workspace never got ready, "its workspace was never ready;
 nothing was started", or it was ready while the launch waited, "its
 workspace was ready, but it never started; nothing was started"), else
-`outcome_unknown`.
+`outcome_unknown`; a launch still waiting for its agent's sign-in
+(`host.agent_options`) becomes `failed`, as nothing was started.
 
 A `failed` launch may carry `detail`, why it failed, for people (agent
 workspaces, Stage 2: **Atem's reading, for Astation**): never blank, at most
@@ -227,6 +234,44 @@ loads again ([Observable behaviour](#observable-behaviour)).
 A started session appears in the registry (`list`, `session_changed`) under
 the returned `session_id` and `process_gen`. Send prompts through the normal
 receipts once its activity is `ready`.
+
+### Sign-in modes and models (`host.agent_options`)
+
+How a launched agent authenticates and which model it runs, as
+[../agent-auth.md](../agent-auth.md) §3 and §4 define them. A client uses
+these only with a host that lists `host.agent_options`; a launch with `auth`
+or `model` also needs `host.workspaces`, and the client core gates both. No
+existing result gains a field.
+
+- `host_launch`'s `auth` is `env`, `oauth` or `none`; `model` is a model
+  name, 1–128 bytes of `[A-Za-z0-9._:/@\[\]-]`. Both are omitted when
+  absent, never `null` or empty. `credentials` is reserved and refused.
+- `host_agent_options` answers `agent_options`: the profiles `host_profiles`
+  lists, in its order, each once and at most 64. Each has exactly
+  `profile_id`, `profile_revision`, `auth` (1–3 distinct modes, `["none"]`
+  for a profile without modes), `models` (0–32 distinct names), and the
+  default `model` only when it is one of `models`.
+- `host_launch_report` names a launch's `request_id` and answers
+  `launch_report`: `request_id`, `auth` (`mode` and `check`), and optional
+  `model`, `refusal` (exactly with `check: "refused"`) and `sign_in`
+  (exactly with `check: "signing_in"`). A report answers a request only for
+  the same `request_id`. An unknown `request_id`, another principal's
+  launch or a changed profile is `forbidden`, as for `host_launch_query`.
+- `host_launch_sign_in` names a launch's `request_id` and an `action`:
+  `start` with exactly a `kind` (`claudeai`, `console` or `sso`), `code`
+  with exactly a `code` (1–4096 bytes, no White_Space or control character;
+  never logged, and redacted in the client core's `Debug`), or `cancel` with
+  neither. It answers `launch_report`.
+- `sign_in` has `provider`, `state` and `expires_at` always; `kinds` (1–3
+  distinct, Claude only) exactly in `choose`; `url`, `domain` and `code`
+  (`required` or `none`) exactly in `open`; `user_code` exactly with `code:
+  "none"`. **Atem's reading:** `url` is at most 4096 bytes of printable
+  ASCII and starts `https://`; its host, up to the first `/`, `?` or `#`,
+  equals `domain` exactly (a port or userinfo never matches), and `domain`
+  is on the provider's list. `user_code` is 1–64 bytes of printable ASCII.
+  `expires_at` is the earlier of the sign-in's own end (ten minutes after
+  it began) and the launch's `expires_at`; a launch waiting on it fails at
+  either (`sign_in_expired`).
 
 ### Workspaces (`host.workspaces`)
 
@@ -1414,7 +1459,7 @@ Every success is a `host_work_result`:
 ```json
 {"type":"session","data":{"v":1,"op":"host_work_result","id":"<fresh UUID v4>","re":"<request id>",
   "host":{…},"attachment_gen":"<the channel's>","channel_id":"<the channel's>",
-  "result":{"kind":"profiles|routes|launch|work|reply|message|attachment",…}}}
+  "result":{"kind":"profiles|routes|launch|agent_options|launch_report|work|reply|message|attachment",…}}}
 ```
 
 A failure is the ordinary encrypted session `error` with `re` set to the
@@ -1437,13 +1482,16 @@ new `request_id`, `task_id` or `message_id` for the same intent.
 
 `Attached::send` decodes these requests with the host's rules, checks the host
 triple and the feature against `welcome` (for `host_routes` with
-`include_workspace`, `host.workspaces` too), refuses a duplicate exchange `id`
+`include_workspace`, `host.workspaces` too; for `host_launch` with `auth` or
+`model`, `host.agent_options` too), refuses a duplicate exchange `id`
 and keeps at most 64 exchanges outstanding. A `host_work_result` is accepted
 only on the channel's `attachment_gen` and `channel_id`, for an outstanding
 exchange it answers (same host and ids; for a `reply_query` a `reply` result,
 bounded as above; for a `host_routes` a `routes` result, or a
 `workspace_routes` result for one with `include_workspace`, every route
-listing the session asked for, at its process generation; for a message the digest, sender and
+listing the session asked for, at its process generation; for
+`host_launch_report` and `host_launch_sign_in` a `launch_report` of the
+`request_id` asked; for a message the digest, sender and
 this host's recipient ids in order; for an upload the descriptor and progress
 past the chunk; for `work_complete` the same result), and is emitted as
 `Event::Family` (family `session`). A session `error` with `re` ends the

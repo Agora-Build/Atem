@@ -75,6 +75,8 @@ fn phone_launch(rig: &mut LocalRig, phone: &Authority, ms: u64) -> String {
         profile_revision: 1,
         expires_at: host_now().wall_ms + ms,
         workspace: rig.workspace(),
+        auth: None,
+        model: None,
     };
     let ResultBody::Launch { launch } = as_phone(rig, phone, &req).unwrap() else {
         panic!("a launch result");
@@ -118,6 +120,8 @@ fn verdict(rig: &LocalRig, id: &str) -> LaunchVerdict {
 /// The worker request a launch is spawned with.
 fn spawn_request(launch: &RemoteLaunch) -> SpawnRequest {
     SpawnRequest {
+        model: None,
+        models: Vec::new(),
         session_id: SessionId::parse(&launch.session_id).unwrap(),
         process_gen: launch.process_gen.clone(),
         provider: crate::session::Provider::Claude,
@@ -589,7 +593,8 @@ fn hosting_off_and_a_halted_journal_alone_still_fence_a_delegated_launch() {
 /// `host.delegated` off the phone's `host_launch` is v1's (no check, no
 /// delegated record), so its sender's absent channel fences it at once
 /// and it is handed out to fail at its guard, `outcome_unknown`, as
-/// before; its stored record has v1's fields only, and its workspace. With
+/// before; its stored record has v1's fields only, and its workspace and
+/// sign-in report (designs/agent-auth.md §3). With
 /// the hook on, a
 /// `local` launch on message has no check either and its guard decides at
 /// the spawn boundary, as before.
@@ -637,6 +642,7 @@ fn v1_launches_unchanged() {
                 "principal",
                 "profile_id",
                 "profile_revision",
+                "report",
                 "status",
                 "workspace"
             ]
@@ -832,6 +838,8 @@ fn a_damaged_control_state_makes_a_services_launch_busy_storing_nothing() {
                 profile_revision: 1,
                 expires_at: host_now().wall_ms + HOUR_MS,
                 workspace: rig.workspace(),
+                auth: None,
+                model: None,
             };
             (request_id, req)
         };
