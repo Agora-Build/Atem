@@ -1106,7 +1106,7 @@ def build():
     for g in grants:
         verify_statement(members, "grant", bytes.fromhex(g["statement"]), bytes.fromhex(g["signature"]), context)
 
-    refusals = build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir_entries, grant_bytes,
+    refusals, at_cap = build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir_entries, grant_bytes,
                               device_pub)
     reads = build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, directory, grants)
     floor = build_floor(scopes, pins, directory)
@@ -1204,6 +1204,7 @@ def build():
         "directory": directory_vector,
         "grants": grants,
         "refusals": refusals,
+        "at_cap": at_cap,
         "reads": reads,
         "floor": floor,
         "resolve_anthropic": build_resolve_cases(),
@@ -1220,7 +1221,7 @@ def flip_s(signature):
 def build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir_entries, grant_bytes, device_pub):
     """Single statements a reader must refuse. Each is signed, so only the
     rule refuses it; its class and effect are derived by the reader above."""
-    out = []
+    out, at_cap = [], []
     p_scope = scopes["project"]
     p_kid = SCOPE_KEYS["project"][1]
     entries = sorted(by_scope["project"], key=lambda e: e[0])
@@ -1331,8 +1332,15 @@ def build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir
     case("directory pin of a manifest counter above 2^62", "directory", s, sign(s), "malformed")
     s = grant(dir_counter=over)
     case("grant with dir_counter above 2^62", "grant", s, sign(s), "malformed")
-    s = directory(good, counter=COUNTER_MAX)
-    assert expected_effect(members, "directory", s, sign(s), context) == {"accepted": True}, "2^62 itself is a counter"
+    for name, kind, s in [
+        ("a directory at exactly 2^62: accepted", "directory", directory(good, counter=COUNTER_MAX)),
+        ("a manifest at exactly 2^62: accepted", "manifest", manifest(entries_of(entries), counter=COUNTER_MAX)),
+        ("a grant with dir_counter exactly 2^62: accepted", "grant", grant(dir_counter=COUNTER_MAX)),
+    ]:
+        effect = expected_effect(members, kind, s, sign(s), context)
+        assert effect == {"accepted": True}, (name, effect)
+        at_cap.append({"name": name, "kind": kind, "statement": s.hex(), "signature": sign(s).hex(),
+                       "expect": effect})
 
     # signatures
     s = bytes.fromhex(row["statement"])
@@ -1384,7 +1392,7 @@ def build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir
     s = enc(row_fields(kid=SCOPE_KEYS["global"][1]))
     case("row kid differs from its value's c1. kid", "row", s, sign(s), "mismatch",
          {"value_c1": row["value_c1"]})
-    return out
+    return out, at_cap
 
 
 def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, directory, grants):

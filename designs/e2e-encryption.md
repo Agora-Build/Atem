@@ -2029,8 +2029,15 @@ account, one floor: `(counter, hash or none)`, starting at `(0, none)`.
   reset would let it roll the host back.
 - Counters are capped (re-review N-I1): a directory counter, a manifest
   counter (in a manifest or a directory's pin) or a `dir_counter` above
-  2^62 is malformed. So no jam can sit at the top of the range, and a
-  takeover's 2^32 margin always fits in a `u64`.
+  2^62 is malformed; exactly 2^62 is a valid counter. A takeover's 2^32
+  margin therefore always fits in a `u64`, and no honest takeover reaches
+  the cap. A manager refuses to sign a counter more than 2^33 above the
+  highest it can verify (a takeover uses exactly +2^32).
+- What remains: a rogue or broken manager can still sign a valid counter at
+  or near 2^62 and jam the hosts that accept it, since nothing above it
+  can follow. With no local reset, recovering such a host means editing
+  its floor in `cred/state.json` by hand (and removing that manager from
+  the device list).
 - What stays (withholding): the relay can withhold anything newer, but
   can't serve anything older than a host's floor. A global fallback stays
   possible for a project scope created after the newest grant or directory
@@ -2219,7 +2226,9 @@ constant time.
 - `cred_unavailable` keeps the last credential for at most 10 minutes after
   the last refresh that resolved, then drops it (Atem's reading: a Station
   outage doesn't stop a running session at once, and a removed grant still
-  ends it within that bound).
+  ends it within that bound once the Station serves the new state; a
+  Station that withholds it keeps the old one resolving: withholding, see
+  "Floors").
 - `atem cred lock` tells a running runtime (never starting one), which tells
   every worker holding a credential to drop it at once; without a runtime,
   or if that message is lost, the next refresh drops it.
@@ -2932,8 +2941,10 @@ by the script's reader and rules, not typed):
   `device_pub`; a `ct_hash` over the decoded bytes; a row kid that isn't
   its value's). The combined faults follow the check order of "What a
   reader refuses" (a malformed statement by an absent signer is exit 6).
-  Every grant refusal's effect is "ignored". A directory counter of exactly
-  2^62 is accepted (checked by the script);
+  Every grant refusal's effect is "ignored";
+- 3 statements at the cap, each accepted (`at_cap`, so a shared core tests
+  `>` against `>=`): a directory at exactly 2^62, a manifest at exactly
+  2^62, and a grant whose `dir_counter` is exactly 2^62;
 - 13 whole reads of the project's `ANTHROPIC_API_KEY`, each from this
   read's grants (indexes into `grants`), the floor, the directory (and the
   directory fetched again once, where the case says), the manifest and the
