@@ -35,8 +35,9 @@ credential formats are pinned, with vectors, in "Credentials formats (build
 step 5)" and "Test vectors (build step 5)"; the `credentials` launch mode's
 contract, which agent-auth.md will reference, is in "The `credentials`
 launch mode"; Atem's answers to #236's seven questions are in "Credentials:
-open questions (#236)", two of them (who signs, and recovery) the owner's
-to decide.
+open questions (#236)": two of them (who signs, and recovery) are owner
+decisions of 2026-12-13, the other five Atem's readings, for Astation's
+agreement.
 **Planned (owner decision 2026-11-08), not implemented:** encryption of memory, skills and
 vault notes stops being optional (see "Encryption becomes the only mode"), with
 performance requirements (see "Performance").
@@ -60,7 +61,7 @@ content. Two kinds of data, one foundation:
 | Data | Key | Encryption | Who writes |
 |---|---|---|---|
 | Memory, skills, vault notes | account key `K` | **optional**, off by default, switched in Astation's settings (**Planned (owner decision 2026-11-08), not implemented:** the only mode, see "Encryption becomes the only mode") | any verified atem; each write signed by its device signing key (**Not implemented:** build step 3, writes are unsigned today) |
-| Credentials (`atem cred`) | one scope key per project, plus global | **always on**, no plain-text mode | a manager's Astation app, with the owner's biometric confirmation (which manager: "Credentials: open questions (#236)", question 2) |
+| Credentials (`atem cred`) | one scope key per project, plus global | **always on**, no plain-text mode | any current manager's Astation app (owner decision 2026-12-13: "Credentials: open questions (#236)", question 2), with the owner's biometric confirmation |
 
 Both share the same trust root (Astation), device verification, sealed
 device key, unlock policy and recovery kit, described once below.
@@ -128,7 +129,7 @@ only while the signed mode is `on`; see "Injection into agents by mode" and
 | Credentials encryption | Always on. |
 | Offline credential reads | Grants per device. A device decrypts on its own while Astation is offline. |
 | Credential grant granularity | Per project scope. `global` is a scope. |
-| Who writes credentials | A manager's Astation app, with the owner's biometric confirmation for every create, update, delete, grant and revoke. Which manager signs is the owner's decision (open question 2 in "Credentials: open questions (#236)"); Atem recommends any current manager by the device list, with one custodian per account in v1 (Astation's proposal). |
+| Who writes credentials | A manager's Astation app, with the owner's biometric confirmation for every create, update, delete, grant and revoke. Which manager signs (owner decision 2026-12-13, question 2 in "Credentials: open questions (#236)"): any current manager by the device list, whose P-256 `auth_key` holds `manage` at the host's committed head (#234's custodian rule). A single custodian per account is only an operating rule the Station enforces (Astation's proposal for v1). |
 | Who writes memory | Any verified device. Every write is signed by that device's signing key, certified by Astation. |
 | Signing key | Secure Enclave P-256. It can't be extracted, and each signature needs Touch ID. **Astation's to fix (#236):** the Mac's Secure Enclave key is created with `.privateKeyUsage` only, so Touch ID is enforced by the app before it signs, not by the key. Astation will either add the biometric access-control flag or propose a change to this text. |
 | Device verification | Required once per device, before any sync: commit-then-reveal safety code, confirmed on **both** sides (`atem pair` asks `codes match? [y/N]`, Astation asks for Touch ID). |
@@ -139,7 +140,7 @@ only while the signed mode is `on`; see "Injection into agents by mode" and
 | Credential names | `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. Spelling kept for display; unique and looked up case-insensitively. |
 | Forked repos | A fork is a separate project, with no credential grants until you add them. |
 | Fetch log | The relay records (device, credential, version, time) for every credential fetch. Best effort: revocation treats every value in the device's scopes as exposed. |
-| Recovery | One kit, one secret `R`, Astation's account recovery. A recovery enrollment waits **24 hours** on each host's clock unless a manager approves or vetoes it; the kit is replaceable (`set_recovery_key`). See "Recovery kit". |
+| Recovery | One kit, one secret `R`, Astation's account recovery. A recovery enrollment waits **24 hours** on each host's clock unless a manager approves or vetoes it; the kit is replaceable (`set_recovery_key`). The kit holds `K` only: never storage keys (owner decision 2026-12-12) and, for v1, never credential scope or index keys (owner decision 2026-12-13, #236 question 3). See "Recovery kit". |
 | `atem cred add` | Optional, not required for v1. |
 
 **Not implemented:** the decisions on device-signed memory writes, on
@@ -160,7 +161,7 @@ holding `K` never opens a credential.
 | Account key `K` | 256-bit random, short id `kid` | Root of memory, skills and vault encryption: the AEAD key of `e1.` fields and the HMAC key of `h1.` hashes (directly, see below) | Astation Keychain; every verified device, sealed |
 | Scope key | 256-bit random, one per credential scope, short id `kid` (8 lowercase hex) | Encrypts the credential values of one project (or global) | The custodian manager's keystore; granted devices, sealed |
 | Index key | 256-bit random, short id `index_kid` (8 lowercase hex) | HMACs credential names and project keys, so the relay can look up rows without learning names | The custodian manager's keystore; every verified device, sealed |
-| Signing key | P-256, Secure Enclave, generation `sign_gen` | Signs every grant, mode change, device certificate, revocation list, credential row and manifest. Credential statements name their `signer` instead of a `sign_gen`: Atem recommends verifying them with that manager's device-list `auth_key` (open question 2, the owner's) | Astation only; atems pin the public half |
+| Signing key | P-256, Secure Enclave, generation `sign_gen` | Signs every grant, mode change, device certificate, revocation list, credential row and manifest. Credential statements name their `signer` instead of a `sign_gen` and are verified with that manager's device-list `auth_key`, which must hold `manage` at the host's committed head (owner decision 2026-12-13, #236 question 2) | Astation only; atems pin the public half |
 | Astation encryption key | X25519 | Receives keys sealed *to* Astation (storage keys) | Astation Keychain, sealed by the Secure Enclave; public half certified by the signing key and covered by the safety code |
 | Device key | X25519, generated on the device | Opens keys sealed to this device | The device only, inside `device_keys.sealed` |
 | Device signing key | Ed25519, generated on the device | Signs this device's memory, skill and vault writes, ticket rolls and storage-key rotations | The device only, inside `device_keys.sealed`; public half certified by Astation |
@@ -275,7 +276,7 @@ exact fields are in "Credentials formats (build step 5)".
 | `atem-account-state-v1` | signing key | account, sign_gen, mode, kid, epoch | Memory encryption mode. atem keeps the highest epoch and never moves toward plain text without one. |
 | `atem-device-verified-v1` | signing key | account, sign_gen, device_id, device_pub, device_sign_pub, unlock_auth_pub, transcript, epoch | Certifies a device after the safety code; gives the device its first epoch floor. `transcript` binds it to one ceremony (see "Verification"). |
 | `atem-grant-v1` | signing key | account, sign_gen, type (`K`), device_id, device_pub, kid, scope_hmac (empty), SHA-256(sealed key) | Proves Astation, not the relay, sealed `K` to this device. The `index` and `scope` types this row planned moved to `atem-cred-grant-v1` (#236). |
-| `atem-cred-grant-v1` | a manager's `auth_key` (open question 2) | account, signer, type (`index` / `scope`), device_id, device_pub, kid, scope_hmac, dir_counter, SHA-256(sealed key) | Proves a manager, not the relay, sealed a credential key to this device, and gives the device a directory floor (`dir_counter`). |
+| `atem-cred-grant-v1` | a current manager's `auth_key` (owner decision 2026-12-13) | account, signer, type (`index` / `scope`), device_id, device_pub, kid, scope_hmac, dir_counter, SHA-256(sealed key) | Proves a manager, not the relay, sealed a credential key to this device, and gives the device a directory floor (`dir_counter`). |
 | `atem-scope-directory-v1` | a manager's `auth_key` | account, signer, counter, index_kid, [(scope_hmac, manifest counter)] | Every credential scope that exists and its manifest's counter, so a missing project scope can't be faked and no manifest can be older than the directory. |
 | `atem-cred-row-v1` | a manager's `auth_key` | account, signer, scope_hmac, kid, name_hmac, version, ct_hash (SHA-256 of the value's `c1.` text), name_ct_hash (SHA-256 of the display name's `c1.` text) | One credential version. |
 | `atem-cred-manifest-v1` | a manager's `auth_key` | account, signer, scope_hmac, kid, counter, [(name_hmac, version, ct_hash)] | Every credential in a scope; counter is monotonic across `kid` rotations and equals the directory's for that scope. |
@@ -1018,7 +1019,10 @@ flowchart LR
   also rotates `K`. With no manager and no kit, each host is re-paired.
 
 Rules:
-1. `R` is a fresh random secret, **never `K`**.
+1. `R` is a fresh random secret, **never `K`**. The kit backs up `K`
+   only: never storage keys (owner decision 2026-12-12) and, for v1, never
+   credential scope or index keys (owner decision 2026-12-13, #236 question
+   3; a manager-to-manager handoff of those keys comes later).
 2. Astation never keeps `R`; it needs only the kit's public key, which is
    in the device list.
 3. The kit is shown behind Touch ID or the Mac password, and turning on
@@ -1721,8 +1725,8 @@ named after it was sealed is sealed again, never sent under that hash.
 scope or index keys, credential rows, manifests or `atem cred get|list|add`
 yet (build steps 5 and 8). The formats, the read rules and the `credentials`
 launch mode below were updated for Atem #236 (2026-12-13) and are proposed
-for Astation's agreement; questions 2 and 3 of "Credentials: open questions
-(#236)" wait for the owner.
+for Astation's agreement; the owner decided questions 2 and 3 of
+"Credentials: open questions (#236)" on 2026-12-13.
 
 Credentials store API keys and other secrets with a value that can differ
 per project: `openai` in DialF and `openai` in convo-demo are two
@@ -1812,7 +1816,8 @@ atem's signature check anyway.
 
 **Before a manager seals a grant to a host** it must hold that host's
 device key authenticated, not as the Station's `cred_devices` row says.
-Under Atem's recommendation for question 2 the custodian may not be the
+With any current manager as a signer (owner decision 2026-12-13, question
+2) the custodian may not be the
 manager that verified the host, so Atem proposes: the custodian checks the
 host's `atem-device-verified-v1` against the P-256 `auth_key` of the member
 that signed the host's newest `add_host` in the device list (the verifying
@@ -1845,7 +1850,7 @@ sequenceDiagram
 ```
 
 (Updated for #236; the formats are in "Credentials formats (build step
-5)", the signer rule is open question 2's recommendation.)
+5)", the signer rule is the owner's decision of 2026-12-13 on question 2.)
 
 1. `require_pairing`, a verified device (`cred/state.json`) and a pinned
    device list (`pairing/membership.json`, read as committed: it says which
@@ -2063,12 +2068,11 @@ its own settings, not out of reach of the user's own processes.
 ### Credentials: open questions (#236)
 
 Astation's seven questions, with the options, Atem's answer and why.
-Questions 2 and 3 are the owner's to decide; the others are Atem's readings,
-for Astation's agreement. The formats above follow these answers; a
-different decision on question 2 changes the statements' `signer` field and
-their vectors.
+Questions 2 and 3 are owner decisions of 2026-12-13, each as Atem
+recommended; the other five are Atem's readings, for Astation's agreement.
+The formats above follow these answers.
 
-**1. Freshness** (Atem's reading). *Question:* with the directory floor at
+**1. Freshness** (Atem's reading, for Astation's agreement). *Question:* with the directory floor at
 the certificate epoch, the directory must be re-signed after every device
 verification, and a fresh device has no floor for manifests; could the
 directory pin `(scope_hmac, manifest counter)` pairs instead?
@@ -2099,7 +2103,7 @@ directory pin `(scope_hmac, manifest counter)` pairs instead?
   What stays is withholding: the relay can serve nothing newer than a
   device has seen, as for memory.
 
-**2. Signer** (**owner decision needed**; ties to #234). *Question:* hosts
+**2. Signer** (**owner decision 2026-12-13**; ties to #234). *Question:* hosts
 pin one Astation and its `sign_gen`, while any manager (Mac, iPhone,
 Android) can be the account's only manager (Astation #327); which pinned
 Astation verifies when a host trusts several for one account? Astation
@@ -2111,7 +2115,8 @@ the Mac first.
   paired can't read what a Mac custodian wrote, and several pinned
   Astations for one account have no common counter. It doesn't meet the
   2026-12-07 decision that any manager does everything the Mac does.
-- (B) Any current manager by the device list (**Atem's recommendation**).
+- (B) Any current manager by the device list (**the owner's decision**, as
+  Atem recommended).
   Each statement names its `signer`, a device-list `device_id`; the host
   verifies with that member's P-256 `auth_key` and requires `manage` at its
   committed head. That is #234's custodian rule for unlock custody, so one
@@ -2132,12 +2137,13 @@ the Mac first.
   device); and a custodian that didn't verify a host authenticates the
   host's device key as "Writing" says. `K` grants and account states keep
   their model; only credential statements move.
-- For the owner: **who may sign credential statements: (A) only an Astation
-  that verified the reading host, (B) any current manager by the device
-  list, or (C) only a custodian the device list names?** Atem recommends
-  (B), with Astation's single custodian as an operating rule for v1.
+- **Owner decision 2026-12-13: (B).** Any current manager by the device
+  list signs credential statements: the host checks that the `signer`'s
+  P-256 `auth_key` holds `manage` at its committed head (#234's custodian
+  rule). A single custodian per account is only an operating rule the
+  Station enforces.
 
-**3. Recovery** (**owner decision needed**). *Question:* do scope and index
+**3. Recovery** (**owner decision 2026-12-13**). *Question:* do scope and index
 keys go into the Recovery Kit backup? Otherwise losing the custodian means
 re-entering every credential.
 - (a) Into the kit's backup, beside the `K` backup, sealed to the kit's
@@ -2147,7 +2153,8 @@ re-entering every credential.
   every credential value at once (as it already gives `K`, and with it
   memory, skills and vault notes), and credential values (provider API
   keys) are worth more to a thief than memory.
-- (b) Not in the kit (**Atem's recommendation for v1**). Losing every
+- (b) Not in the kit (**the owner's decision for v1**, as Atem
+  recommended). Losing every
   manager that holds them means entering each credential again, which the
   provider's console gives back, and after such a loss rotating them at the
   provider is the advice anyway. It keeps the owner's 2026-12-12 rule that
@@ -2158,12 +2165,11 @@ re-entering every credential.
   Astation's write path; hosts don't change.
 - Hosts are no backup: they hold their granted scope keys sealed to their
   own device keys and have no write path.
-- For the owner: **do credential keys go into the Recovery Kit's backup
-  (a), stay out of it (b), or stay out with a manager-to-manager handoff
-  (c)?** Atem recommends (b) now and (c) when an account has a second
-  manager.
+- **Owner decision 2026-12-13: (b) for v1.** Credential scope and index
+  keys stay out of the Recovery Kit; a manager-to-manager handoff (c) comes
+  later.
 
-**4. Index grant delivery** (Atem's reading). *Question:* in
+**4. Index grant delivery** (Atem's reading, for Astation's agreement). *Question:* in
 `deviceVerified.grants` and on the Station, or on the Station only?
 - Answer: the Station only, for index and scope grants; `deviceVerified`
   keeps `K` only, as built. The manager that verifies a host may not hold
@@ -2174,7 +2180,7 @@ re-entering every credential.
   owner ticks projects). Until then the host answers exit 3 or
   `cred_no_grant`, "this device has no credentials grant yet".
 
-**5. A locked cred agent at launch** (Atem's reading). *Question:* wait for
+**5. A locked cred agent at launch** (Atem's reading, for Astation's agreement). *Question:* wait for
 an unlock (bounded, `check: "unlocking"`) or refuse at once with
 `cred_locked`?
 - Answer: refuse at once with `cred_locked`; the detail names `atem cred
@@ -2187,7 +2193,7 @@ an unlock (bounded, `check: "unlocking"`) or refuse at once with
   launch may opt in to an unlock asked of the launching manager, with
   `check: "unlocking"` until it ends. Atem proposes that with #234, not now.
 
-**6. Cred agent protocol** (Atem's reading). *Question:* bump to v3, which
+**6. Cred agent protocol** (Atem's reading, for Astation's agreement). *Question:* bump to v3, which
 forces a re-unlock on every host after the upgrade, or add ops to v2?
 - Answer: add ops to v2. v2 already gained `credential_projects`,
   `migration_complete` and binary frames without a bump. A v3 bump would
@@ -2209,7 +2215,7 @@ forces a re-unlock on every host after the upgrade, or add ops to v2?
   nothing from a grant it forged, since a key it sealed itself opens only
   what it already knows.
 
-**7. `atem cred get` inside an agent session** (Atem's reading). *Question:*
+**7. `atem cred get` inside an agent session** (Atem's reading, for Astation's agreement). *Question:*
 should it refuse there, as a soft guard only?
 - Answer: no. Agents are meant to run it: Memory names a credential so an
   agent fetches it ("Commands"). The owner's rule is that a principal
@@ -2358,8 +2364,9 @@ vectors (build step 5)".
 - `account`: the data account id, UTF-8, as in every statement above.
 - `signer`: the device-list `device_id` of the manager whose `auth_key`
   signed (1–128 bytes of `[A-Za-z0-9._:-]`, the device list's own id
-  rule). That `auth_key` must be P-256. Who may be a signer is open
-  question 2 (the owner's); these formats carry Atem's recommendation.
+  rule). That `auth_key` must be P-256 and hold `manage` at the reading
+  host's committed head: any current manager may sign (owner decision
+  2026-12-13, #236 question 2).
 - `device_id`: the host's `atem_device_id`, which is also its device-list
   `host_id` and the `device_id` of its `atem-device-verified-v1`.
   `device_pub`: the host's pinned X25519 device key, 32 bytes.
@@ -2552,10 +2559,8 @@ and `hpke`, at Cargo.lock's versions): every hmac, associated data, `c1.`
 value, `ct_hash` and signature, and each seal from an RNG that yields its
 `ikm_e`. That throwaway check isn't in the repository; the shared core's
 tests (to be written) replace it and must reproduce every value, and Swift
-reaches them through the bindings. Until the owner decides
-question 2 the statements carry `signer` (Atem's recommendation); another
-decision changes the statements and their signatures, and the script is run
-again.
+reaches them through the bindings. The statements carry `signer`, as the
+owner decided on 2026-12-13 (question 2).
 
 Inputs (the device key and the signer's P-256 scalar are the step 0–1
 inputs, so `device_pub` and the signer's public key are the ones listed
