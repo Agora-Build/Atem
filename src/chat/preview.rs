@@ -173,8 +173,11 @@ pub fn one_line(text: &str) -> String {
 }
 
 /// `line`'s whole characters (extended grapheme clusters) that fit in
-/// [`MAX_PREVIEW_CHARS`] Unicode scalar values, no space at the end; `None`
-/// when that leaves nothing.
+/// [`MAX_PREVIEW_CHARS`] Unicode scalar values, no space at the end; when
+/// its first character alone is longer than that (combining marks piled on
+/// one letter), its first [`MAX_PREVIEW_CHARS`] scalar values instead, so
+/// the message still shows (passing it over would show an older one's id,
+/// a wrong unread signal). `None` when nothing is left.
 fn cut(line: &str) -> Option<String> {
     let mut scalars = 0;
     let mut end = 0;
@@ -184,6 +187,9 @@ fn cut(line: &str) -> Option<String> {
             break;
         }
         end = at + grapheme.len();
+    }
+    if end == 0 {
+        end = prefix(line, MAX_PREVIEW_CHARS).len();
     }
     let kept = line[..end].trim_end_matches(' ');
     (!kept.is_empty()).then(|| kept.to_string())

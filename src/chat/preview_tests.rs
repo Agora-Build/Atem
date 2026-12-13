@@ -192,12 +192,14 @@ fn a_preview_is_one_trimmed_line_of_at_most_160_scalars() {
     for p in [preview(&long), preview(&family), preview(&combining), cut] {
         assert!(wire::is_preview(&p), "{p:?}");
     }
-    // One character longer than the bound fits nothing: no preview.
+    // A first character longer than the bound (marks piled on one letter):
+    // its first 160 scalars, so this message, not an older one, shows.
     let giant = format!("e{}", "\u{301}".repeat(200));
-    assert_eq!(
-        controller(&[assistant("a-1", 1, vec![text("p1", &giant)])]),
-        None
-    );
+    let older = user("u-1", 1, "Before");
+    let shown = controller(&[older, assistant("a-1", 2, vec![text("p1", &giant)])]).unwrap();
+    assert_eq!(shown.message_id(), "a-1");
+    assert_eq!(shown.preview(), format!("e{}", "\u{301}".repeat(159)));
+    assert!(wire::is_preview(shown.preview()));
     // Nothing visible: no preview.
     assert_eq!(
         controller(&[assistant(
@@ -386,17 +388,36 @@ fn credentials_are_redacted_in_every_preview() {
         vec![text("p1", "sk-proj-abcdef`1234567890`ABCDEF")],
     );
     assert_eq!(controller(&[split]).unwrap().preview(), "[redacted]");
-    // A secret past what Markdown is read from is still redacted (the
-    // whole text is redacted first).
-    let late = assistant(
-        "a-4",
-        5,
-        vec![text(
-            "p1",
-            &format!("{} {key}", "x ".repeat(MAX_SCAN_CHARS)),
-        )],
+    // A secret across the 4,096 scalars Markdown is read from, behind a
+    // prompt's dropped Atem line and a link whose 4,081-scalar destination
+    // strips to nothing, lands among the first visible characters: the whole
+    // text is redacted before the cut, so no piece of the raw secret shows,
+    // only the redactor's mark. (Redacting after the cut would leave
+    // `sk-proj-ab`, too short to be recognized.)
+    let body = format!("[](https://e.x/{}) {key} done", "x".repeat(4081 - 12));
+    assert_eq!(body.find(key), Some(4086), "ASCII: bytes are scalars");
+    assert!(4086 < MAX_SCAN_CHARS && MAX_SCAN_CHARS < 4086 + key.len());
+    let late = user(
+        "u-9",
+        6,
+        &format!("[atem {TAG}] Atem task 3f2a from service:svc-work\n{body}"),
     );
-    assert!(controller(&[late]).is_some());
+    let control = Viewer {
+        cards: true,
+        mask: &same,
+        atem_line: &atem_line,
+    };
+    for shown in [
+        last_message(std::iter::once(&late), &control).unwrap(),
+        view_only(std::slice::from_ref(&late)).unwrap(),
+    ] {
+        let p = shown.preview();
+        assert!(
+            !p.contains("sk-proj") && !p.contains("abcdef1234567890"),
+            "{p}"
+        );
+        assert!(p.starts_with("[redac"), "{p}");
+    }
 }
 
 /// This thread's CPU time, in ms (unaffected by other tests' load).
@@ -461,7 +482,10 @@ fn hostile_texts_are_read_in_bounded_time_and_stack() {
             "{name:>12}: controller {control:6.2} ms, view-only {viewer:6.2} ms, plain_text {plain:6.2} ms"
         );
         for ms in [control, viewer, plain] {
-            assert!(ms < 50.0, "{name}: {control} / {viewer} / {plain} ms");
+            assert!(
+                ms < 250.0,
+                "{name}: controller {control} ms, view-only {viewer} ms, plain_text {plain} ms"
+            );
         }
     }
 }

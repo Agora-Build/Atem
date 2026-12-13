@@ -327,7 +327,10 @@ Descriptor:
     carries its own value; a change reaches each attachment whose own value
     changed and whose scope covers the session as its `session_changed`, in
     its sequence, and no other attachment (an attachment out of scope is
-    sent nothing and spends no `seq`). *Atem's reading, for Astation's
+    sent no `last_message` update and spends no `seq` on one; the host's own
+    descriptor changes, such as `activity` or `model`, still spend a `seq`
+    on an attachment out of scope, which its `session_changed` never
+    reaches: a known follow-up). *Atem's reading, for Astation's
     agreement:* a pending card isn't final and doesn't count; a final card
     previews as `<tool>: <summary>`; a running session whose chat isn't open
     (chat-v1 serves it no history) shows none, while an exited agent's
