@@ -799,21 +799,20 @@ IPV4_NUMBER_RE = re.compile(r"[0-9]+|0[xX][0-9A-Fa-f]*")
 
 
 def dns_name_ok(host):
-    """A DNS name only: labels of 1-63 letters, digits and hyphens, neither
-    starting nor ending with a hyphen, joined by single dots, at most 253
-    bytes, the last label holding a letter, and no label a WHATWG IPv4
-    number (all decimal digits, which covers a leading-zero octal label,
-    or `0x`/`0X` followed only by hex digits, none included). So no IP
-    literal (IPv4 in any WHATWG form, or bracketed IPv6), no empty label,
-    no trailing dot."""
+    """A host a WHATWG URL parser classifies as a domain, within the label
+    rules: labels of 1-63 letters, digits and hyphens, neither starting nor
+    ending with a hyphen, joined by single dots, at most 253 bytes (so no
+    empty label, no trailing dot); and WHATWG's "ends in a number" test on
+    the last label: not decimal digits only (which covers a leading-zero
+    octal label) and not `0x`/`0X` followed only by hex digits, none
+    included. Other labels may be all digits. So no IPv4 literal in any
+    WHATWG form, and no bracketed IPv6 one."""
     if not (1 <= len(host) <= 253):
         return False
     labels = host.split(".")
     if not all(LABEL_RE.fullmatch(label) for label in labels):
         return False
-    if any(IPV4_NUMBER_RE.fullmatch(label) for label in labels):
-        return False
-    return any(c.isalpha() for c in labels[-1])
+    return not IPV4_NUMBER_RE.fullmatch(labels[-1])
 
 
 def base_url_ok(value):
@@ -1604,6 +1603,8 @@ def build_resolve_cases():
                  S(entries=KEY_G)),
         scenario("a base URL with port 0", P,
                  S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://gateway.example.com:0/"}), S(entries=KEY_G)),
+        scenario("a base URL with an all-digit middle label (a WHATWG domain)", P,
+                 S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://api.123.example.com/v1"}), S(entries=KEY_G)),
         scenario("a base URL with a port and a path", P,
                  S(entries={**KEY_P, "ANTHROPIC_BASE_URL": "https://gateway.example.com:8443/v1"}),
                  S(entries=KEY_G)),
