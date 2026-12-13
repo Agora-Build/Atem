@@ -302,9 +302,9 @@ a slow start. Its report has `check: "signing_in"` and `sign_in`:
    success before any code, or prints no link, is `sign_in_failed` at once.
 6. A sign-in runs at most ten minutes. A launch waiting on it still fails at
    its own `expires_at` if that comes first (host-work §3: the host spawns
-   nothing after it), so the `sign_in.expires_at` its report shows is the
-   earlier of the sign-in's start plus ten minutes and the launch's
-   `expires_at`. Either way the launch fails with `sign_in_expired`. A
+   nothing after it; a delegated sender's on the delegated clock, see §4's
+   readings), so the `sign_in.expires_at` its report shows is the earlier
+   of the sign-in's start plus ten minutes and the launch's `expires_at`. Either way the launch fails with `sign_in_expired`. A
    client choosing `oauth` gives its launch room for a sign-in (Astation
    sends `expires_at` 15 minutes ahead for `oauth`, 5 otherwise).
 7. `cancel` fails the launch that sent it (`sign_in_canceled`).
@@ -357,10 +357,13 @@ rules fence it again, its sign-in's binding over. **Atem's reading:**
   launch rules, never its control generation or a channel: hosting §5's
   fences, then the spawn boundary's check (host-work-v1 §11.6, "Launches"),
   a reason that can clear keeping it waiting and one that can't failing it
-  `sign_in_canceled` with the check's detail (past its expiry on the
-  delegated clock, `sign_in_expired`). Let through, it is handed on with no
-  channel needed, its spawn boundary's check deciding as for any delegated
-  launch.
+  `sign_in_canceled` with the check's detail. Its `expires_at` is compared
+  on the delegated clock only, never the wall clock: past it there,
+  `sign_in_expired`; while the delegated clock holds deadlines back, it
+  keeps waiting, and its report's `sign_in.expires_at` shows that deadline
+  as the wall clock reads it (now plus what remains on the delegated
+  clock). Let through, it is handed on with no channel needed, its spawn
+  boundary's check deciding as for any delegated launch.
 - While the status check runs again after the login exits 0, the report
   stays `signing_in` with `state: "verifying"`; the record holds `pending`.
   A launch whose `expires_at` passes then fails as any expired launch does
