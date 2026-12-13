@@ -321,8 +321,9 @@ launch whose environment holds no `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`
 or `CLAUDE_CODE_OAUTH_TOKEN` (`no_key`); `oauth` removes the provider's key
 names, refuses a key set in Claude Code's settings (`settings_key`) and checks
 the CLI's own sign-in first: signed out, the launch stays `starting` while the
-person launching signs the CLI in through Astation (agent-auth.md §4). The
-model argument follows the profile's `args`.
+person launching signs the CLI in through Astation (agent-auth.md §4); a
+launch nobody holds a channel for (a local or delegated one) fails instead.
+The model argument follows the profile's `args`.
 
 The runtime's environment depends on how it started:
 
@@ -337,14 +338,17 @@ never reach it. After changing `env_names`, run `atem runtime restart` from a
 shell that has the values, or use `env_file`.
 
 **Reloads.** The runtime rereads `runtime.toml` every second. A changed or
-removed profile fences launches that haven't started. Raise `revision` when
-approvals change: requests name the revision they were made under, a mismatch
-is `forbidden`, and work queued under an older revision, or under a route that
-no longer lists its sender, fails at once for every sender (`route changed`;
-[agent collaboration](agent-collaboration.md) section 10, "Lifecycle"). A
-profile edit that keeps its id and revision (a changed `provider`, `args`,
-`auth`, `model` or `models`) is no change of approval: its queued work stays
-blocked until it expires. A file that fails to load turns hosting off while it
+removed profile fences launches that haven't started, a launch waiting for
+its agent's sign-in included (`sign_in_canceled`, [agent-auth.md](agent-auth.md)
+§4). Raise `revision` when approvals or launch settings (`provider`, `args`,
+`auth`, `model`, `models`) change: requests name the revision they were made
+under, a mismatch is `forbidden`, and work queued under an older revision, or
+under a route that no longer lists its sender, fails at once for every sender
+(`route changed`; [agent collaboration](agent-collaboration.md) section 10,
+"Lifecycle"). A profile edit that keeps its id and revision is no change of
+approval: its queued work stays blocked until it expires, and clients keep
+reading the profile's options under the old revision. Running sessions keep
+what their launch had (their `models` too). A file that fails to load turns hosting off while it
 fails: launches that haven't started wait, requests are `busy`, queued work
 waits (nothing dispatches, fails or expires), and `runtime.log` names the
 problem once (the parser's reason and line, or the profile and rule); within a

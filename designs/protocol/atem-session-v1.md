@@ -271,8 +271,9 @@ Descriptor:
   never `null`: `model` (the model Atem last set, a model name), `models`
   (1–32 distinct names a controller may switch to) and `sign_in` (only
   `"needed"`). No feature gates them; readers ignore descriptor fields they
-  don't know, and the client core refuses a descriptor whose known optional
-  fields break these rules.
+  don't know, and read a value of these three they don't know (an unknown
+  `sign_in`, a name that isn't a model name, `null`) as absent: the client
+  core never refuses a descriptor for them.
 - `state`: `running`, `exited`, `interrupted`, `recovery_required`, `closed`,
   `removed`. `activity`: `ready`, `working`, `waiting`, `unknown`.
 - **Runtime fencing.** `runtime_epoch` is a host-persisted counter incremented

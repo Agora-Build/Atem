@@ -245,7 +245,12 @@ existing result gains a field.
 
 - `host_launch`'s `auth` is `env`, `oauth` or `none`; `model` is a model
   name, 1–128 bytes of `[A-Za-z0-9._:/@\[\]-]`. Both are omitted when
-  absent, never `null` or empty. `credentials` is reserved and refused.
+  absent, never `null` or empty. `credentials` is reserved and refused. A
+  mode or model the profile doesn't approve is `forbidden` with its detail
+  (`auth mode is not approved by the profile`, `model is not approved by the
+  profile`), and so is `oauth` (named, or the profile's default) for a
+  profile whose `args` pass `--settings` ("auth mode `oauth` is not
+  available: the profile's args pass `--settings`").
 - `host_agent_options` answers `agent_options`: the profiles `host_profiles`
   lists, in its order, each once and at most 64. Each has exactly
   `profile_id`, `profile_revision`, `auth` (1–3 distinct modes, `["none"]`
@@ -256,12 +261,29 @@ existing result gains a field.
   `model`, `refusal` (exactly with `check: "refused"`) and `sign_in`
   (exactly with `check: "signing_in"`). A report answers a request only for
   the same `request_id`. An unknown `request_id`, another principal's
-  launch or a changed profile is `forbidden`, as for `host_launch_query`.
+  launch or a changed profile is `forbidden`, as for `host_launch_query`;
+  a native manager of the account holding `control` also reads any launch's
+  report while it signs in, or once its sign-in failed it (the actions'
+  rule, below). A launch its sign-in failed is `failed` with a `detail` (§3),
+  "the agent's sign-in ended (<refusal>)", or "its sender's control changed"
+  after a §H fence of its sender while it waited; a launch nobody holds a
+  channel for that finds its CLI signed out fails at once, `sign_in_failed`,
+  "the agent's CLI is signed out: sign in on the host (`claude auth login` /
+  `codex login`) and launch again".
 - `host_launch_sign_in` names a launch's `request_id` and an `action`:
   `start` with exactly a `kind` (`claudeai`, `console` or `sso`), `code`
   with exactly a `code` (1–4096 bytes, no White_Space or control character;
   never logged, and redacted in the client core's `Debug`), or `cancel` with
-  neither. It answers `launch_report`.
+  neither. It answers `launch_report`. It comes from the launch's own
+  principal, over any of its channels (a launch waiting on its sign-in
+  outlives the channel it came on), or a native manager holding `control`.
+  `start` and `code` come only from the launcher whose launch started the
+  sign-in, or a manager: launches of one login identity share a sign-in
+  (../agent-auth.md §4), and another launcher's are `forbidden`; `cancel`
+  fails only the launch named. A repeat of the last `start` or `code`, or of
+  a `cancel` that took effect, is answered with the report and does nothing
+  again (**Atem's reading**); any other action that doesn't fit is
+  `invalid_request`.
 - `sign_in` has `provider`, `state` and `expires_at` always; `kinds` (1–3
   distinct, Claude only) exactly in `choose`; `url`, `domain` and `code`
   (`required` or `none`) exactly in `open`; `user_code` exactly with `code:
