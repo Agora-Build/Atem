@@ -1840,15 +1840,20 @@ mod tests {
         .await;
     }
 
-    /// After a read error, and with the exit watcher late, the reader is the
-    /// one that reaps the agent: it kills the group first.
+    /// With the exit watcher late, the reader is the one that reaps the
+    /// agent: it kills the group first. It gets there by each OS's own path:
+    /// on macOS the agent's exit revokes the terminal and the master reads
+    /// its end without the watcher's byte; on Linux the master ends only
+    /// after the watcher's byte, so a read error is what lets the reader go
+    /// first. (A read error on macOS leaves the agent's `bye` unread, and its
+    /// exit drains it until the master closes, `MasterHold`: never a zombie.)
     #[tokio::test]
     async fn the_reader_that_reaps_a_stopped_agent_kills_its_group_first() {
         member_dies_with_an_agent_that_exits_on_the_hangup(
-            "read-error",
+            "reader-first",
             "</dev/null >/dev/null 2>&1",
             ReaderFaults {
-                fail_first_read: true,
+                fail_first_read: !cfg!(target_os = "macos"),
                 watch_delay: WAIT,
                 ..ReaderFaults::default()
             },
