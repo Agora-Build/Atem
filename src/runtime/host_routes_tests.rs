@@ -1052,3 +1052,59 @@ fn a_native_enqueues_through_direct_with_no_route_and_its_dispatch_checks_pass()
         );
     });
 }
+
+/// `direct`'s target need not be live (designs/task-results.md §2.3, as
+/// for a configured route, host-work-v1 §4): `work_enqueue` queues a task
+/// for a registered session at its process generation that has ended,
+/// though `host_routes` no longer lists it (named, `forbidden`); its
+/// dispatch checks still pass, and the session's readiness holds it (a
+/// delegated task: `agent is busy, unavailable or readiness is unknown`),
+/// so it waits until its deadline, never failed.
+#[test]
+fn a_direct_task_for_a_session_that_isnt_live_is_queued_and_waits() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let c = callers(&rig);
+        let sid = rig.sid.to_string();
+        let pg = rig.sessions[&rig.sid].process_gen.clone();
+        rig.sessions[&rig.sid].stop().unwrap();
+        rig.until(|r| !r.sessions[&r.sid].is_live()).await;
+        assert!(rig.bridge.projects.project_of(&sid).is_some());
+        assert_eq!(
+            listed(&host_routes(&mut rig, &c.phone, None).unwrap()),
+            [("direct", vec![])]
+        );
+        assert_eq!(
+            host_routes(&mut rig, &c.phone, Some((&sid, &pg))),
+            Err("forbidden".into())
+        );
+        let reply = enqueue(&mut rig, &c.phone, "direct", 1).unwrap();
+        let ResultBody::Work { work } = reply else {
+            panic!("a work result: {reply:?}");
+        };
+        assert_eq!(work.state, WorkState::Queued);
+        let record = stored_record(&rig, &work.task_id);
+        let phone = Sender::Remote(Box::new(c.phone.clone()));
+        assert!(rig.bridge.work_allowed(&record, &phone, &rig.sessions));
+        let blocker = rig.bridge.delegated_session_blocker(
+            &record,
+            &Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            },
+        );
+        assert_eq!(
+            blocker,
+            Some("agent is busy, unavailable or readiness is unknown")
+        );
+        for _ in 0..3 {
+            rig.bridge.work.scheduled = Instant::now();
+            rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+        }
+        let state = stored_record(&rig, &work.task_id).status.state;
+        assert!(
+            matches!(state, WorkState::Queued | WorkState::Blocked),
+            "{state:?}"
+        );
+    });
+}

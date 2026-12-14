@@ -898,8 +898,10 @@ route, `direct`, and no other:
   configured route whose `principals` name the native (tasks composed
   before).
 - **What still applies**, in `work_enqueue`'s order: the request names this
-  host; an existing `task_id`; the target live at the task's `process_gen`,
-  its launch record read (so the task records its project); the expiry,
+  host; an existing `task_id`; the target a registered session at the
+  task's `process_gen`, its launch record read (so the task records its
+  project); not necessarily live, as for a configured route: a session that
+  ended still gets the task queued, and it waits until it expires; the expiry,
   storage and the unresolved-outcome capacity (§11.6); at dispatch the
   session's readiness, unsent input, the lease and open approvals; a v1
   sender's `control_gen`; the device list's state.
