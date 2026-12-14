@@ -1281,12 +1281,13 @@ impl WorkRecord {
     /// sender's (`member:`, `service:`, `browser:`), v1 or delegated, with
     /// no message frame. It completes at its turn's end, with the turn's
     /// final answer as its result. A message's agent recipient and a host
-    /// sender's task carry a frame, and the runtime's own tasks (local
+    /// sender's task carry a frame (a `host:` principal is never a task's,
+    /// whatever its record holds), and the runtime's own tasks (local
     /// collaboration, result deliveries) are `local`'s: they keep explicit
     /// replies and completion. Records written before this build read the
     /// same.
     pub fn is_task(&self) -> bool {
-        self.message.is_none() && self.principal != "local"
+        self.message.is_none() && self.principal != "local" && !self.principal.starts_with("host:")
     }
 
     /// The route principal the task was admitted under (condition 4 of the
@@ -4249,6 +4250,9 @@ mod tests {
         assert!(!message.is_task());
         message.principal = "host:other-host".into();
         assert!(!message.is_task());
+        // A host sender's principal is never a task's, even without a frame.
+        record.principal = "host:other-host".into();
+        assert!(!record.is_task());
 
         let before = serde_json::to_value(task()).unwrap();
         assert!(before.get("user_message_id").is_none(), "{before}");

@@ -667,7 +667,12 @@ impl HostBridge {
     /// (`deadline_passed`). A reply then is refused, `expired`, whatever the
     /// task's state, so a task of unknown outcome past its deadline stays
     /// so until it is resolved (design I.4.4, I.4.6).
-    fn reply_past_deadline(&self, task: &WorkRecord, wall: u64, d: &mut Option<u64>) -> bool {
+    pub(super) fn reply_past_deadline(
+        &self,
+        task: &WorkRecord,
+        wall: u64,
+        d: &mut Option<u64>,
+    ) -> bool {
         if task.delegated.is_none() {
             return wall >= task.task.expires_at;
         }

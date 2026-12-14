@@ -47,9 +47,9 @@ use crate::runtime::delegated::details::AUTHORITY_CHANGED;
 /// (evicted or lost): its outcome can't be known any more.
 const RECEIPT_GONE: &str = "receipt no longer available";
 
-/// A turn that ended interrupted (its prompt receipt completed with the
-/// outcome `interrupted`): a message's task awaits its result like any
-/// other; a task fails with it (designs/task-results.md §1.4).
+// A turn that ended interrupted (its prompt receipt completed with the
+// outcome `interrupted`): a message's task awaits its result like any
+// other; a task fails with it (designs/task-results.md §1.4).
 use crate::runtime::turn_results::{self as turn_end, TURN_INTERRUPTED};
 
 /// A task completed at its turn's end (designs/task-results.md §1.4,
@@ -3451,18 +3451,19 @@ impl HostBridge {
                 if r.user_message_id.is_none() {
                     r.user_message_id = self.collab_task_user_message(&r, cx.sessions);
                 }
-                let ended = self.reconcile_at(&mut r, Some(&*cx.sessions))?;
+                let receipt = self.task_receipt(&r);
                 // A turn that ended (or an outcome no longer known) under a
                 // sender's authority, a route or a profile approval that is
                 // gone: the task fails, whatever its turn's answer or its
                 // explicit reply (a task completes at its turn's end, or by
                 // its reply after an unknown outcome). A turn that runs is
                 // left to its end, never interrupted.
-                let task_ended = r.is_task()
-                    && (r.status.state == WorkState::Completed
-                        || self
-                            .task_receipt(&r)
-                            .is_some_and(|rc| rc.state == wire::ReceiptState::Completed));
+                let turn_ended = receipt
+                    .as_ref()
+                    .is_some_and(|rc| rc.state == wire::ReceiptState::Completed);
+                let ended = self.reconcile_receipt(&mut r, receipt, Some(&*cx.sessions))?;
+                let task_ended =
+                    r.is_task() && (turn_ended || r.status.state == WorkState::Completed);
                 if (task_ended
                     || matches!(
                         r.status.state,
@@ -3808,8 +3809,20 @@ impl HostBridge {
         r: &mut WorkRecord,
         sessions: Option<&BTreeMap<SessionId, BrokerSession>>,
     ) -> anyhow::Result<Option<TurnEnd>> {
+        let receipt = self.task_receipt(r);
+        self.reconcile_receipt(r, receipt, sessions)
+    }
+
+    /// [`Self::reconcile_at`] with `r`'s prompt's receipt as the caller
+    /// read it ([`Self::task_receipt`]).
+    fn reconcile_receipt(
+        &self,
+        r: &mut WorkRecord,
+        receipt: Option<wire::Receipt>,
+        sessions: Option<&BTreeMap<SessionId, BrokerSession>>,
+    ) -> anyhow::Result<Option<TurnEnd>> {
         use crate::session_protocol::wire::ReceiptState;
-        let Some(receipt) = self.task_receipt(r) else {
+        let Some(receipt) = receipt else {
             // Submitted, and its receipt gone (evicted or lost): what became
             // of it can't be known any more. A delegated task says so with
             // §11.6's reason, the one its alert names (no turn state proves
@@ -3897,7 +3910,8 @@ impl HostBridge {
         } else if interrupted {
             TURN_INTERRUPTED
         } else if r.is_task() {
-            // Its turn hasn't ended: it completes at the end.
+            // A task needs no explicit result (its turn's end completes it):
+            // its turn not yet known, or its outcome no longer known.
             "agent submission receipt reconciled"
         } else {
             "agent submission receipt reconciled; task completion requires an explicit result"
@@ -3962,10 +3976,17 @@ impl HostBridge {
                 .and_then(|sid| sessions.get(&sid))
                 .filter(|s| s.process_gen == r.task.target.process_gen)
         });
+        // Its deadline bounds the wait (on `D` for a delegated task): past
+        // it, a history still settling isn't read, and the answer couldn't
+        // be (a worker that never answers holds neither the task nor its
+        // session's queue).
+        let settled = |s: &BrokerSession| {
+            !s.history_settling() || self.reply_past_deadline(r, host_now().wall_ms, &mut None)
+        };
         let session = match session {
             // Read where the sessions are, once its history settled.
             None => None,
-            Some(Some(s)) if s.history_settling() => None,
+            Some(Some(s)) if !settled(s) => None,
             Some(session) => Some(session),
         };
         let Some(session) = session else {
@@ -3983,11 +4004,13 @@ impl HostBridge {
             None => (r.turn_id.clone(), r.user_message_id.clone()),
         };
         let answer = match (session, &turn_id) {
-            (Some(s), Some(turn)) => {
+            (Some(s), Some(turn)) if !s.history_settling() => {
                 turn_answer(&s.chat, turn, user_message_id.as_deref().unwrap_or(""))
             }
-            // Its session or process gone, or its turn never named: no
-            // history of it to read.
+            // Its session or process gone, its turn never named, or its
+            // history still settling at its deadline (a reload's gap may
+            // hold the answer; an adopted chat never arrived): no history
+            // of it to read.
             _ => Answer::Unreadable,
         };
         let refused = explicit.filter(|row| row.state == ReplyState::Refused);

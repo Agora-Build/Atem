@@ -562,13 +562,16 @@ impl BrokerSession {
     }
 
     /// The retained history is about to change: a reload of the worker's
-    /// history is in flight (its backlog dropped items, r8 §C), or an
-    /// adopted worker's `chat_snapshot` hasn't come yet. What a turn left
-    /// in it is read once it settles (designs/task-results.md §1.3: the
-    /// reload is answered, or fails and leaves a hole; a worker gone sends
-    /// nothing more).
+    /// history is in flight (its backlog dropped items, r8 §C), or a live
+    /// adopted worker that offers chat hasn't sent its `chat_snapshot` yet
+    /// (as `reconcile_host_work` reads its arrival). What a turn left in it
+    /// is read once it settles (designs/task-results.md §1.3: the reload is
+    /// answered, or fails and leaves a hole), and never waited on for a
+    /// worker offering no chat, one gone or one whose agent ended: none of
+    /// them sends a snapshot. The caller bounds the wait by the task's
+    /// deadline.
     pub fn history_settling(&self) -> bool {
-        self.history_requested || (self.worker.is_some() && !self.chat_synced)
+        self.history_requested || (self.is_live() && self.chat_offered && !self.chat_synced)
     }
 
     /// Tests: a reload of the worker's history asked for (`asked`) or

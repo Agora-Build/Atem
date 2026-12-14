@@ -47,16 +47,64 @@ async fn tr_v1_task(rig: &mut LocalRig, prompt: &str) -> String {
     if !consents.iter().any(|p| p == "service:holder") {
         consents.push("service:holder".into());
     }
-    let control_gen = rig.bridge.host.control_gen("service:holder");
+    tr_v1_task_on(rig, &att, "service:holder", "r", prompt).await
+}
+
+/// The phone's v1 `work_enqueue` task (the device list pinned with the
+/// phone and its route `rm`, `host.delegated` off), its prompt submitted
+/// on the phone's attachment as [`tr_v1_task`] does: its id and the
+/// phone's authority, as its channel resolves it (what its requests carry).
+async fn tr_v1_phone_task(rig: &mut LocalRig, root: &Path, prompt: &str) -> (String, Authority) {
+    let (_, phone) = pin_phone(rig, root);
+    let att = uuid::Uuid::new_v4().to_string();
+    rig.bridge
+        .host
+        .connect(Attach {
+            client: "test-phone".into(),
+            principal: PHONE.into(),
+            attachment_gen: att.clone(),
+            permissions: vec![Permission::View, Permission::Control],
+            client_kind: ClientKind::Native,
+            authorization_ms: 60_000,
+        })
+        .unwrap();
+    rig.bridge
+        .host
+        .welcome_r9(&att, rig.bridge.clock.now())
+        .unwrap();
+    let id = tr_v1_task_on(rig, &att, PHONE, "rm", prompt).await;
+    (id, phone)
+}
+
+/// `principal`'s v1 task through `route` (`submitted`, as the v1 enqueue
+/// writes it), its prompt submitted on `att` as the v1 dispatch submits
+/// it: its id, once the agent has the prompt and its turn is known.
+async fn tr_v1_task_on(
+    rig: &mut LocalRig,
+    att: &str,
+    principal: &str,
+    route: &str,
+    prompt: &str,
+) -> String {
+    let control_gen = rig.bridge.host.control_gen(principal);
     let id = insert_task(
         rig,
-        "service:holder",
+        principal,
         control_gen,
         WorkState::Submitted,
         host_now().wall_ms + 600_000,
     );
-    let record = stored_record(rig, &id);
+    let mut record = stored_record(rig, &id);
+    record.route_id = route.into();
+    rig.bridge
+        .work
+        .store
+        .as_ref()
+        .unwrap()
+        .save_work(&record)
+        .unwrap();
     assert!(record.is_task());
+    let att = att.to_string();
     let (binding, _) = rig
         .bridge
         .host
@@ -668,5 +716,212 @@ fn a_restart_mid_turn_reconciled_to_done_completes_from_the_history() {
             attempts(&rig, &task),
             [(attempt, Some("started".into()), true)]
         );
+    });
+}
+
+/// Decision 8 (§1.4's crash row: the history "restored from the worker's
+/// snapshot"): while a live worker that offers chat hasn't sent its
+/// `chat_snapshot` (an adopted worker's, after a restart), the capture
+/// waits, `turn ended; reading its answer`, holding its session; once the
+/// snapshot arrived it completes with the answer.
+#[test]
+fn the_capture_waits_for_an_adopted_workers_chat() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let task = tr_v1_task(&mut rig, "TR_V1_SNAPSHOT").await;
+        let sid = rig.sid.clone();
+        assert!(rig.sessions[&sid].chat_offered && rig.sessions[&sid].is_live());
+        // Its chat not the worker's yet, as an adopted worker's is until
+        // its snapshot comes.
+        rig.sessions.get_mut(&sid).unwrap().chat_synced = false;
+        tr_finish(&rig, tr_text("read from the snapshot"));
+        rig.until(|r| stored_record(r, &task).status.detail == turn_end::READING_ITS_ANSWER)
+            .await;
+        idle(&mut rig, 300).await;
+        let waiting = stored_record(&rig, &task);
+        assert_eq!(waiting.status.state, WorkState::Submitted);
+        assert!(tr_reply(&rig, &task).is_none());
+        // The snapshot arrives.
+        rig.sessions.get_mut(&sid).unwrap().chat_synced = true;
+        let record = tr_state(&mut rig, &task, WorkState::Completed).await;
+        assert_eq!(record.status.detail, turn_end::ANSWER_IS_THE_REPLY);
+        assert_eq!(
+            tr_reply(&rig, &task).unwrap().reply.text,
+            "read from the snapshot"
+        );
+    });
+}
+
+/// The capture wait is bounded by the task's deadline: past it, a history
+/// still settling isn't read and the task completes, `turn done; its
+/// answer could not be read`, with no reply (`reply_query` answers `null`),
+/// so a worker that never answers holds neither the task nor its session.
+/// A v1 task's deadline on the wall clock.
+#[test]
+fn the_capture_wait_ends_at_the_deadline() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let task = tr_v1_task(&mut rig, "TR_V1_WAIT_DEADLINE").await;
+        let sid = rig.sid.clone();
+        rig.sessions
+            .get_mut(&sid)
+            .unwrap()
+            .set_history_requested(true);
+        tr_finish(&rig, tr_text("never read"));
+        rig.until(|r| stored_record(r, &task).status.detail == turn_end::READING_ITS_ANSWER)
+            .await;
+        // Its deadline passes, the reload still in flight.
+        let mut record = stored_record(&rig, &task);
+        record.task.expires_at = host_now().wall_ms - 1;
+        rig.bridge
+            .work
+            .store
+            .as_ref()
+            .unwrap()
+            .save_work(&record)
+            .unwrap();
+        let record = tr_state(&mut rig, &task, WorkState::Completed).await;
+        assert_eq!(record.status.detail, turn_end::ANSWER_UNREADABLE);
+        assert_eq!(record.status.result, tr_naming(&task, None));
+        assert!(tr_reply(&rig, &task).is_none());
+        tr_reads(&rig, &record.status);
+    });
+}
+
+/// The same for a delegated task, its deadline on the delegated clock `D`:
+/// the deadline's intent finds the turn ended (nothing written), and the
+/// capture decides.
+#[test]
+fn the_capture_wait_ends_at_a_delegated_tasks_deadline_on_d() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let task = phone_task(&mut rig, &phone, "TR_DELEGATED_DEADLINE", start + HOUR);
+        rig.until(|r| input(r).contains("TR_DELEGATED_DEADLINE"))
+            .await;
+        let sid = rig.sid.clone();
+        rig.sessions
+            .get_mut(&sid)
+            .unwrap()
+            .set_history_requested(true);
+        tr_finish(&rig, tr_text("never read"));
+        rig.until(|r| stored_record(r, &task).status.detail == turn_end::READING_ITS_ANSWER)
+            .await;
+        passes(&mut rig, 3);
+        assert_eq!(
+            stored_record(&rig, &task).status.state,
+            WorkState::Submitted
+        );
+        os.pass(HOUR + 1_000);
+        let record = tr_state(&mut rig, &task, WorkState::Completed).await;
+        assert_eq!(record.status.detail, turn_end::ANSWER_UNREADABLE);
+        assert!(tr_reply(&rig, &task).is_none());
+        assert_eq!(escs(&rig), 0, "no Esc: its turn had ended");
+    });
+}
+
+/// §1.3: a task whose session is gone by the time its answer is read (its
+/// worker stopped while the capture waited) has no history to read it
+/// from: `turn done; its answer could not be read`, `reply_query` `null`.
+#[test]
+fn an_answer_whose_session_is_gone_could_not_be_read() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let task = tr_v1_task(&mut rig, "TR_V1_GONE").await;
+        let sid = rig.sid.clone();
+        rig.sessions
+            .get_mut(&sid)
+            .unwrap()
+            .set_history_requested(true);
+        tr_finish(&rig, tr_text("lost with its session"));
+        rig.until(|r| stored_record(r, &task).status.detail == turn_end::READING_ITS_ANSWER)
+            .await;
+        let session = rig.sessions.remove(&sid).unwrap();
+        let _ = session.stop();
+        let record = tr_state(&mut rig, &task, WorkState::Completed).await;
+        assert_eq!(record.status.detail, turn_end::ANSWER_UNREADABLE);
+        assert_eq!(record.status.result, tr_naming(&task, None));
+        assert!(tr_reply(&rig, &task).is_none());
+    });
+}
+
+/// Decision 1: an answer over 16 KiB replacing a reply refused for good
+/// reads the matchable cut text, not the refusal's.
+#[test]
+fn a_cut_answer_replacing_a_refused_reply_reads_the_cut_text() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let task = tr_v1_task(&mut rig, "TR_V1_CUT_REFUSED").await;
+        reply(&mut rig, &task, "the agent's reply", &[]).unwrap();
+        tr_publishing(&rig, &task, false);
+        tr_finish(&rig, tr_text(&"x".repeat(20_000)));
+        tr_state(&mut rig, &task, WorkState::AwaitingResult).await;
+        rig.bridge
+            .collab_reply_refused(&task, "context changed", &rig.sessions)
+            .unwrap();
+        let record = stored_record(&rig, &task);
+        assert_eq!(
+            (record.status.state, record.status.detail.as_str()),
+            (WorkState::Completed, turn_end::ANSWER_CUT)
+        );
+        let row = tr_reply(&rig, &task).unwrap();
+        assert_eq!((row.reply.text.len(), row.reply.turn), (16 * 1024, true));
+        assert_eq!(record.status.result, tr_naming(&task, Some(&row.digest)));
+    });
+}
+
+/// §1.5 for a v1 task: its sender reads it completed (`work_query`) and
+/// its answer (`reply_query`); `work_complete` can't carry the naming
+/// result, so every one of it is `request_id_reused`, never the status.
+#[test]
+fn a_v1_tasks_work_complete_after_its_turn_is_request_id_reused() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let (task, phone) = tr_v1_phone_task(&mut rig, root, "TR_V1_PHONE").await;
+        tr_finish(&rig, tr_text("the phone's answer"));
+        let record = tr_state(&mut rig, &task, WorkState::Completed).await;
+        assert_eq!(record.delegated, None, "a v1 task");
+        let host = rig.bridge.work_host();
+        let id = || uuid::Uuid::new_v4().to_string();
+        let query = hw::Request::WorkQuery {
+            v: 1,
+            id: id(),
+            host: host.clone(),
+            task_id: task.clone(),
+        };
+        let Ok(ResultBody::Work { work }) = as_phone(&mut rig, &phone, &query) else {
+            panic!("a work result");
+        };
+        assert_eq!(work, record.status);
+        let read = hw::Request::ReplyQuery {
+            v: 1,
+            id: id(),
+            host: host.clone(),
+            task_id: task.clone(),
+        };
+        let Ok(ResultBody::Reply { reply: Some(reply) }) = as_phone(&mut rig, &phone, &read) else {
+            panic!("a reply");
+        };
+        assert_eq!(reply.text, "the phone's answer");
+        let complete = hw::Request::Complete {
+            v: 1,
+            id: id(),
+            host,
+            task_id: task.clone(),
+            result: hw::ContextSnapshot {
+                kind: hw::ContextKind::Memory,
+                id: "m".into(),
+                version: 1,
+                digest: hw::digest(b"done"),
+                text: "done".into(),
+            },
+        };
+        assert_eq!(
+            as_phone(&mut rig, &phone, &complete).unwrap_err().code,
+            "request_id_reused"
+        );
+        assert_eq!(stored_record(&rig, &task).status, record.status);
     });
 }

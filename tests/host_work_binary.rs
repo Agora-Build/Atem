@@ -3946,6 +3946,41 @@ fn a_remote_task_whose_route_changes_in_its_turn_fails_at_its_end() {
     assert_eq!(stored(&rig, &t["task_id"])["result"], Value::Null);
 }
 
+/// A remote sender's message task awaiting its result whose route changed
+/// fails ("route changed"), as a local one does: it can't be completed
+/// under the old approval (a message's task keeps explicit completion,
+/// designs/task-results.md §1.1).
+#[test]
+fn a_remote_message_task_awaiting_its_result_fails_when_its_route_changes() {
+    let rig = Rig::new("claude");
+    let mut r = Router::new(&rig.astation);
+    let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
+    let rid = uuid();
+    dev.launch(&mut r, &rid, &rig.sandbox.home);
+    let launch = dev.launched(&mut r, &rid);
+    let message = notice(
+        "service:svc-work",
+        "awaits its result",
+        vec![
+            json!({"kind":"agent","route_id":"backend","route_revision":1,"target":task(&launch,"unused")["target"]}),
+        ],
+    );
+    publish(&mut dev, &mut r, &message);
+    let tid = message["recipients"][0]["recipient_id"].clone();
+    within("the prompt", || input(&rig).contains("awaits its result"));
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
+    wait_state(&mut dev, &mut r, &tid, "awaiting_result");
+    let path = rig.sandbox.config().join("runtime.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let route = "[[routes]]\nid = \"backend\"\nrevision = 1";
+    assert!(text.contains(route));
+    private(
+        &path,
+        &text.replace(route, "[[routes]]\nid = \"backend\"\nrevision = 2"),
+    );
+    wait_stored(&rig, &tid, "failed", "route changed");
+}
+
 /// `dev`'s `host_routes` (for the session `named` with its process
 /// generation): the reply, a `routes` result or an error.
 fn host_routes(dev: &mut Dev, r: &mut Router, named: Option<&Value>) -> Value {
