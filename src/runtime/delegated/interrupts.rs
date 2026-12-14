@@ -398,7 +398,7 @@ impl HostBridge {
             .as_ref()
             .ok_or("busy")?
             .work(task_id)
-            .map_err(|_| "busy")?
+            .map_err(crate::runtime::store_busy::store_busy("work"))?
             .ok_or("forbidden")?;
         let adm = r.delegated.as_ref().ok_or("forbidden")?;
         // As every request about the task (PR 11): its launch project
@@ -409,9 +409,9 @@ impl HostBridge {
             .map_err(crate::runtime::delegated::authority::Refused::code)?;
         let status = r.status;
         let attempt = status.receipt_id.clone();
-        let now = self
-            .attempt_state(task_id, &attempt, cx)
-            .map_err(|_| "busy")?;
+        let now = self.attempt_state(task_id, &attempt, cx).map_err(
+            crate::runtime::store_busy::store_busy("attempt state"),
+        )?;
         let (AttemptNow::Running { turn }, Some(sid)) = (
             now,
             self.host

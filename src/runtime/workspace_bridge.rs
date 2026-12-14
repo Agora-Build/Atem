@@ -899,7 +899,7 @@ impl HostBridge {
         self.host.keep_principal(&order.principal);
         store
             .reserve_launch(&order.record(Some(workspace)))
-            .map_err(|_| "busy")?;
+            .map_err(crate::runtime::store_busy::store_busy("record"))?;
         let status = order.status.clone();
         let spot = plan
             .roots

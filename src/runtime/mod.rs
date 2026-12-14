@@ -25,6 +25,7 @@ pub mod project_scope;
 pub mod prompt_tags;
 pub mod protocol;
 pub mod refusal_log;
+pub mod store_busy;
 pub mod server;
 pub mod session_log;
 pub mod session_model;
