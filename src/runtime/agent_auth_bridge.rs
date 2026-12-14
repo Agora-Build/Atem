@@ -713,7 +713,7 @@ impl HostBridge {
         let store = self.work.store.as_ref().ok_or("busy")?;
         let record = store
             .launch(request_id)
-            .map_err(|_| "busy")?
+            .map_err(crate::runtime::store_busy::store_busy("launch"))?
             .ok_or("forbidden")?;
         let ended_by_sign_in = record
             .report
@@ -823,7 +823,7 @@ impl HostBridge {
         let store = self.work.store.as_ref().ok_or("busy")?;
         let record = store
             .launch(request_id)
-            .map_err(|_| "busy")?
+            .map_err(crate::runtime::store_busy::store_busy("launch"))?
             .ok_or("forbidden")?;
         let viewer = self.viewer(a);
         self.report_result(&record, &viewer)
@@ -1496,7 +1496,7 @@ impl HostBridge {
         let store = self.work.store.as_ref().ok_or("busy")?;
         let record = store
             .launch(request_id)
-            .map_err(|_| "busy")?
+            .map_err(crate::runtime::store_busy::store_busy("launch"))?
             .ok_or("forbidden")?;
         if record.principal != a.name()
             || self

@@ -42,7 +42,12 @@ impl Store {
         {
             return Err("invalid_request");
         }
-        let tx = self.db.unchecked_transaction().map_err(|_| "busy")?;
+        let tx =
+            self.db
+                .unchecked_transaction()
+                .map_err(crate::runtime::store_busy::store_busy(
+                    "store unchecked transaction",
+                ))?;
         let old: Option<(String, Vec<u8>)> = tx
             .query_row(
                 "SELECT descriptor,bytes FROM attachments WHERE owner=?1 AND id=?2",
@@ -50,7 +55,7 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(|_| "busy")?;
+            .map_err(crate::runtime::store_busy::store_busy("optional"))?;
         let descriptor = serde_json::to_string(attachment).map_err(|_| "invalid_request")?;
         let mut bytes = if let Some((old_descriptor, bytes)) = old {
             if old_descriptor != descriptor {
@@ -67,7 +72,7 @@ impl Store {
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .map_err(|_| "busy")?;
+                .map_err(crate::runtime::store_busy::store_busy("get"))?;
             if count >= 256 || reserved + attachment.size > MAX_CACHE_BYTES {
                 return Err("busy");
             }
@@ -99,8 +104,9 @@ impl Store {
                 bytes
             ],
         )
-        .map_err(|_| "busy")?;
-        tx.commit().map_err(|_| "busy")?;
+        .map_err(crate::runtime::store_busy::store_busy("query"))?;
+        tx.commit()
+            .map_err(crate::runtime::store_busy::store_busy("commit"))?;
         Ok(AttachmentStatus {
             attachment: attachment.clone(),
             received: bytes.len() as u64,

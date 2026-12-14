@@ -2467,7 +2467,10 @@ impl HostBridge {
                 }
                 .map(|bytes| hw::digest(&bytes))
                 .map_err(|_| "invalid_request")?;
-                if let Some(old) = store.launch(request_id).map_err(|_| "busy")? {
+                if let Some(old) = store
+                    .launch(request_id)
+                    .map_err(crate::runtime::store_busy::store_busy("launch"))?
+                {
                     if old.principal != principal || old.digest != digest {
                         return Err("request_id_reused".into());
                     }
@@ -2530,7 +2533,7 @@ impl HostBridge {
                 let delegated = self.delegated_launch(&a, &p, &ws, *expires_at, &permit)?;
                 store
                     .reserve_launch(&order.record(Some(ws.launched())))
-                    .map_err(|_| "busy")?;
+                    .map_err(crate::runtime::store_busy::store_busy("launched"))?;
                 let status = order.status.clone();
                 self.hand_launch(order, ws, delegated, permit);
                 Ok(ResultBody::Launch { launch: status })
@@ -2584,7 +2587,10 @@ impl HostBridge {
                     },
                     turn_id: None,
                 };
-                if let Some(old) = store.work(&task.task_id).map_err(|_| "busy")? {
+                if let Some(old) = store
+                    .work(&task.task_id)
+                    .map_err(crate::runtime::store_busy::store_busy("work"))?
+                {
                     if old.principal != record.principal || old.digest != record.digest {
                         return Err("request_id_reused".into());
                     }
@@ -2650,7 +2656,9 @@ impl HostBridge {
                 // with it before the reply (design I.4.1).
                 record.delegated =
                     self.admission(&a, route_id, *route_revision, &task.target.session_id)?;
-                store.enqueue(&record).map_err(|_| "busy")?;
+                store
+                    .enqueue(&record)
+                    .map_err(crate::runtime::store_busy::store_busy("enqueue"))?;
                 self.host.keep_principal(&record.principal);
                 self.keep_task_project(&record);
                 // A scoped sender's task stays in its scope by its project
@@ -2676,7 +2684,7 @@ impl HostBridge {
                 self.selector_task_named(&a, task_id)?;
                 let mut r = store
                     .work(task_id)
-                    .map_err(|_| "busy")?
+                    .map_err(crate::runtime::store_busy::store_busy("work"))?
                     .ok_or("forbidden")?;
                 match &r.delegated {
                     // A delegated task (design I.4.5): its sender with
@@ -2732,9 +2740,14 @@ impl HostBridge {
                 // receipt decided writes nothing (as `follow_receipt`).
                 if r.status.state == WorkState::OutcomeUnknown {
                     let before = r.status.clone();
-                    self.reconcile_work(&mut r).map_err(|_| "busy")?;
+                    self.reconcile_work(&mut r)
+                        .map_err(crate::runtime::store_busy::store_busy(
+                            "store reconcile work",
+                        ))?;
                     if r.status != before {
-                        store.save_work(&r).map_err(|_| "busy")?;
+                        store
+                            .save_work(&r)
+                            .map_err(crate::runtime::store_busy::store_busy("save work"))?;
                     }
                 }
                 // A delegated task's cancel withdraws a live attempt first.
@@ -2748,7 +2761,7 @@ impl HostBridge {
                     // for the task: the check above is `work_query`'s.
                     Request::ReplyQuery { .. } => {
                         let reply = crate::runtime::collab::results::load(&store.db, task_id)
-                            .map_err(|_| "busy")?;
+                            .map_err(crate::runtime::store_busy::store_busy("query"))?;
                         return Ok(ResultBody::Reply {
                             reply: reply.map(|row| row.wire()),
                         });
@@ -2779,7 +2792,9 @@ impl HostBridge {
                     }
                     _ => return Ok(ResultBody::Work { work: r.status }),
                 }
-                store.save_work(&r).map_err(|_| "busy")?;
+                store
+                    .save_work(&r)
+                    .map_err(crate::runtime::store_busy::store_busy("save work"))?;
                 Ok(ResultBody::Work { work: r.status })
             }
             // `host.alerts`' op (design I.4.6, §11.3): the unresolved
@@ -2960,7 +2975,10 @@ impl HostBridge {
             hw::Request::MessageQuery { message_id, .. } => message_id,
             _ => return Err("invalid_request".into()),
         };
-        if let Some(old) = store.message(message_id).map_err(|_| "busy")? {
+        if let Some(old) = store
+            .message(message_id)
+            .map_err(crate::runtime::store_busy::store_busy("message"))?
+        {
             // Its delegated tasks (a delegated sender's agent recipients):
             // their caller rule decides (design I.4.5, Decision 15), and the
             // owner reads it but never publishes it again. None to look for
@@ -2970,7 +2988,11 @@ impl HostBridge {
                     .recipients
                     .iter()
                     .filter(|p| matches!(p.delivery, Delivery::Work { .. }))
-                    .map(|p| store.work(&p.recipient_id).map_err(|_| "busy"))
+                    .map(|p| {
+                        store
+                            .work(&p.recipient_id)
+                            .map_err(crate::runtime::store_busy::store_busy("work"))
+                    })
                     .collect::<Result<Vec<_>, _>>()?
                     .into_iter()
                     .flatten()
@@ -3034,7 +3056,7 @@ impl HostBridge {
                 let kept = match delivery {
                     Delivery::Work { .. } => store
                         .work(&r.recipient_id)
-                        .map_err(|_| "busy")?
+                        .map_err(crate::runtime::store_busy::store_busy("work"))?
                         .map(|task| task.project),
                     _ => None,
                 };
@@ -3056,7 +3078,9 @@ impl HostBridge {
             }
             let store = self.work.store.as_ref().ok_or("busy")?;
             return Ok(ResultBody::Message {
-                message: store.message_receipt(&old).map_err(|_| "busy")?,
+                message: store.message_receipt(&old).map_err(
+                    crate::runtime::store_busy::store_busy("message receipt"),
+                )?,
             });
         }
         let hw::Request::Publish { message, .. } = req else {
@@ -3167,7 +3191,11 @@ impl HostBridge {
                 recipients,
             },
         };
-        store.accept_message(&record, &tasks).map_err(|_| "busy")?;
+        store
+            .accept_message(&record, &tasks)
+            .map_err(crate::runtime::store_busy::store_busy(
+                "store accept message",
+            ))?;
         // Its delegated tasks' launch projects, kept hashed (T20c).
         for task in &tasks {
             self.keep_task_project(task);

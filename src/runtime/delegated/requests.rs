@@ -67,10 +67,12 @@ impl HostBridge {
         let store = self.work.store.as_ref().ok_or("busy")?;
         let r = store
             .work(task_id)
-            .map_err(|_| "busy")?
+            .map_err(crate::runtime::store_busy::store_busy("work"))?
             .ok_or_else(missing)?;
         let message = match &r.message {
-            Some(frame) => store.message(&frame.message_id).map_err(|_| "busy")?,
+            Some(frame) => store
+                .message(&frame.message_id)
+                .map_err(crate::runtime::store_busy::store_busy("message"))?,
             None => None,
         };
         if host_selector_task(&r, message.as_ref(), &self.work_host()) {
@@ -241,7 +243,7 @@ impl HostBridge {
             .as_ref()
             .ok_or("busy")?
             .live_attempt(&task_id)
-            .map_err(|_| "busy")?;
+            .map_err(crate::runtime::store_busy::store_busy("live attempt"))?;
         let Some(attempt) = live else {
             match r.status.state {
                 WorkState::Cancelled => {}
@@ -249,7 +251,9 @@ impl HostBridge {
                     r.status.state = WorkState::Cancelled;
                     r.status.detail = CANCELLED_BEFORE_SUBMISSION.into();
                     let store = self.work.store.as_ref().ok_or("busy")?;
-                    store.save_work(&r).map_err(|_| "busy")?;
+                    store
+                        .save_work(&r)
+                        .map_err(crate::runtime::store_busy::store_busy("save work"))?;
                 }
                 _ => return Err("busy"),
             }
@@ -299,7 +303,7 @@ impl HostBridge {
             end,
             (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION),
         )
-        .map_err(|_| "busy")?;
+        .map_err(crate::runtime::store_busy::store_busy("query"))?;
         Ok(r.status)
     }
 
@@ -336,13 +340,15 @@ impl HostBridge {
             .as_ref()
             .ok_or("busy")?
             .work(task_id)
-            .map_err(|_| "busy")?
+            .map_err(crate::runtime::store_busy::store_busy("work"))?
             .ok_or("forbidden")?;
         let adm = r.delegated.as_ref().ok_or("forbidden")?;
         self.keep_task_project(&r);
         self.delegated_caller(a, &r, adm).map_err(Refused::code)?;
         let store = self.work.store.as_ref().ok_or("busy")?;
-        let tx = store.immediate().map_err(|_| "busy")?;
+        let tx = store
+            .immediate()
+            .map_err(crate::runtime::store_busy::store_busy("immediate"))?;
         let work = resolve(
             store,
             &tx,
@@ -352,7 +358,8 @@ impl HostBridge {
             host_now().wall_ms,
         )
         .map_err(ResolveRefusal::error)?;
-        tx.commit().map_err(|_| "busy")?;
+        tx.commit()
+            .map_err(crate::runtime::store_busy::store_busy("commit"))?;
         Ok(ResultBody::Work { work })
     }
 
