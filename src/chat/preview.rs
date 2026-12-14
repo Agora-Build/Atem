@@ -1,9 +1,9 @@
 //! Session v1 feature `session.last_message`: a session's newest message as
 //! one viewer's chat history shows it, as a one-line preview for a chat
-//! list. Pure: the runtime hands it the retained history and the viewer
-//! (`Viewer`: whether it is shown approval cards, how the prompt tags are
-//! masked for it, `runtime/prompt_tags.rs`, and which of a prompt's lines
-//! are Atem's own); the credential redactor applies here.
+//! list. Pure: the runtime hands it the retained history with which of a
+//! prompt's lines are Atem's own (`History`), then each viewer (`Viewer`:
+//! whether it is shown approval cards, how the prompt tags are masked for
+//! it, `runtime/prompt_tags.rs`); the credential redactor applies here.
 //!
 //! The newest message is chosen among those the viewer may see: an approval
 //! card only for a viewer shown cards (as history pages leave them out for
@@ -20,16 +20,19 @@
 //! most 160 Unicode scalar values, back to the last whole character (an
 //! extended grapheme cluster), with no ellipsis.
 //!
-//! Bounded on the runtime's pass: the whole text is only redacted, masked
-//! and searched for Atem's lines (each one linear scan); Markdown is read
-//! from its first [`MAX_SCAN_CHARS`] scalar values only, in time linear in
-//! them (bracket and code-span matches found in one pass each, link labels
-//! nested at most [`MAX_LINK_DEPTH`] deep, emphasis paired with one stack
-//! per delimiter).
+//! Bounded on the runtime's pass: the whole text is only searched for
+//! Atem's lines and redacted, once per message whatever the number of
+//! viewers (neither depends on the viewer: `History` keeps the result for
+//! the next viewer), and masked, once per viewer (each one linear scan);
+//! Markdown is read from its first [`MAX_SCAN_CHARS`] scalar values only,
+//! in time linear in them (bracket and code-span matches found in one pass
+//! each, link labels nested at most [`MAX_LINK_DEPTH`] deep, emphasis
+//! paired with one stack per delimiter).
 use super::adapter::{ApprovalCardState, Part};
 use super::session::{ChatMessage, Role, TRUNCATED_ID, redact};
 use atem_client::canonical::MAX_SAFE_INTEGER;
 use atem_client::session::wire::{self, LastMessage, MAX_PREVIEW_CHARS, MessageRole};
+use std::cell::OnceCell;
 use std::collections::{HashMap, VecDeque};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -49,37 +52,90 @@ pub struct Viewer<'a> {
     pub cards: bool,
     /// Its prompt tags' masking (the identity for a viewer with `control`).
     pub mask: &'a dyn Fn(&str) -> String,
+}
+
+/// A session's retained history (oldest first), to preview for each
+/// viewer in turn: what doesn't depend on the viewer (a user message's own
+/// lines of Atem's left out, the credential redactor over the whole text)
+/// is done once per message, by the first viewer that reaches it, and kept
+/// for the others.
+pub struct History<'a> {
+    messages: Vec<&'a ChatMessage>,
     /// Whether a line of a user message is Atem's own: it holds one of the
     /// session's tags.
-    pub atem_line: &'a dyn Fn(&str) -> bool,
+    atem_line: &'a dyn Fn(&str) -> bool,
+    /// Each message's texts, redacted, once a viewer reached it.
+    redacted: Vec<OnceCell<Redacted>>,
 }
 
-/// The newest message of `history` (oldest first) `viewer` may see, as its
-/// `last_message`.
-pub fn last_message<'a>(
-    history: impl DoubleEndedIterator<Item = &'a ChatMessage>,
-    viewer: &Viewer,
-) -> Option<LastMessage> {
-    history.rev().find_map(|m| of(m, viewer))
+/// A message's texts with the credential redactor gone over each whole:
+/// its text parts joined (a user message's own lines of Atem's left out),
+/// and its last tool's line (`<title>: <summary>`, a card's tool's).
+struct Redacted {
+    text: Option<String>,
+    tool: Option<String>,
 }
 
-fn of(m: &ChatMessage, viewer: &Viewer) -> Option<LastMessage> {
-    if !wire::is_opaque_id(&m.message_id) {
-        return None;
+impl<'a> History<'a> {
+    pub fn new(
+        messages: impl IntoIterator<Item = &'a ChatMessage>,
+        atem_line: &'a dyn Fn(&str) -> bool,
+    ) -> Self {
+        let messages: Vec<&ChatMessage> = messages.into_iter().collect();
+        let redacted = messages.iter().map(|_| OnceCell::new()).collect();
+        Self {
+            messages,
+            atem_line,
+            redacted,
+        }
     }
-    let preview = preview_of(m, viewer)?;
-    let role = match m.role {
-        Role::User => MessageRole::User,
-        Role::Assistant => MessageRole::Assistant,
-    };
-    let at = u64::try_from(m.created_at_ms)
-        .unwrap_or(0)
-        .min(MAX_SAFE_INTEGER);
-    LastMessage::new(m.message_id.clone(), role, at, preview).ok()
+
+    /// The newest message `viewer` may see, as its `last_message`.
+    pub fn last_message(&self, viewer: &Viewer) -> Option<LastMessage> {
+        (0..self.messages.len())
+            .rev()
+            .find_map(|i| self.of(i, viewer))
+    }
+
+    /// How many messages were redacted so far (each at most once).
+    #[cfg(test)]
+    fn redacted(&self) -> usize {
+        self.redacted.iter().filter(|r| r.get().is_some()).count()
+    }
+
+    fn of(&self, i: usize, viewer: &Viewer) -> Option<LastMessage> {
+        let m = self.messages[i];
+        if !wire::is_opaque_id(&m.message_id) || !shown(m, viewer) {
+            return None;
+        }
+        let redacted = self.redacted[i].get_or_init(|| redact_message(m, self.atem_line));
+        let preview = redacted
+            .text
+            .as_deref()
+            .and_then(|text| finish(text, true, viewer))
+            .or_else(|| finish(redacted.tool.as_deref()?, false, viewer))?;
+        let role = match m.role {
+            Role::User => MessageRole::User,
+            Role::Assistant => MessageRole::Assistant,
+        };
+        let at = u64::try_from(m.created_at_ms)
+            .unwrap_or(0)
+            .min(MAX_SAFE_INTEGER);
+        LastMessage::new(m.message_id.clone(), role, at, preview).ok()
+    }
 }
 
-/// `m`'s preview for this viewer, if it shows it one.
-fn preview_of(m: &ChatMessage, viewer: &Viewer) -> Option<String> {
+/// Whether `viewer` may see `m` at all: a card only when it is shown
+/// cards, and only once final.
+fn shown(m: &ChatMessage, viewer: &Viewer) -> bool {
+    m.parts.iter().all(|part| match part {
+        Part::Approval(card) => viewer.cards && card.state != ApprovalCardState::Pending,
+        _ => true,
+    })
+}
+
+/// `m`'s texts, each redacted over its whole length, whoever views it.
+fn redact_message(m: &ChatMessage, atem_line: &dyn Fn(&str) -> bool) -> Redacted {
     let mut texts = Vec::new();
     let mut tool = None;
     for part in &m.parts {
@@ -87,44 +143,38 @@ fn preview_of(m: &ChatMessage, viewer: &Viewer) -> Option<String> {
             Part::Text { id, markdown } if id != TRUNCATED_ID => texts.push(markdown.as_str()),
             Part::Text { .. } => {}
             Part::Tool { name, summary, .. } => tool = Some((name.as_str(), summary.as_str())),
-            Part::Approval(card) => {
-                if !viewer.cards || card.state == ApprovalCardState::Pending {
-                    return None;
-                }
-                tool = Some((card.tool.as_str(), card.summary.as_str()));
-            }
+            Part::Approval(card) => tool = Some((card.tool.as_str(), card.summary.as_str())),
         }
     }
-    if !texts.is_empty() {
+    let text = (!texts.is_empty()).then(|| {
         let mut text = texts.join("\n");
         if m.role == Role::User {
             text = text
                 .lines()
-                .filter(|l| !(viewer.atem_line)(l))
+                .filter(|l| !atem_line(l))
                 .collect::<Vec<_>>()
                 .join("\n");
         }
-        if let Some(preview) = finish(&text, true, viewer) {
-            return Some(preview);
+        redact(&text)
+    });
+    let tool = tool.map(|(name, summary)| {
+        if summary.trim().is_empty() {
+            redact(name)
+        } else {
+            redact(&format!("{name}: {summary}"))
         }
-    }
-    let (name, summary) = tool?;
-    let line = if summary.trim().is_empty() {
-        name.to_string()
-    } else {
-        format!("{name}: {summary}")
-    };
-    finish(&line, false, viewer)
+    });
+    Redacted { text, tool }
 }
 
-/// `raw` as a preview: credentials redacted and tags masked over the whole
-/// text; then from its first [`MAX_SCAN_CHARS`] scalar values Markdown's
-/// markers removed (`markdown`), one line, tags masked and credentials
-/// redacted again (a removed marker can join a tag or a secret; removing
-/// markers never drops a tag's own characters), cut; `None` when nothing
-/// is left.
-fn finish(raw: &str, markdown: bool, viewer: &Viewer) -> Option<String> {
-    let text = (viewer.mask)(&redact(raw)).replace(
+/// `redacted` (a text the credential redactor went over whole) as a
+/// preview: tags masked over the whole text; then from its first
+/// [`MAX_SCAN_CHARS`] scalar values Markdown's markers removed
+/// (`markdown`), one line, tags masked and credentials redacted again (a
+/// removed marker can join a tag or a secret; removing markers never drops
+/// a tag's own characters), cut; `None` when nothing is left.
+fn finish(redacted: &str, markdown: bool, viewer: &Viewer) -> Option<String> {
+    let text = (viewer.mask)(redacted).replace(
         crate::runtime::prompt_tags::PLACEHOLDER,
         &MASKED.to_string(),
     );

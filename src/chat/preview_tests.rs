@@ -69,25 +69,27 @@ fn atem_line(line: &str) -> bool {
     line.contains(TAG)
 }
 
-/// The preview a controller (shown cards, tags as they are) gets.
+/// A controller: shown cards, tags as they are.
+const CONTROLLER: Viewer = Viewer {
+    cards: true,
+    mask: &same,
+};
+
+/// A view-only viewer: no cards, `TAG` masked.
+const VIEW_ONLY: Viewer = Viewer {
+    cards: false,
+    mask: &masked,
+};
+
+/// The preview a controller gets.
 fn controller(history: &[ChatMessage]) -> Option<LastMessage> {
-    let viewer = Viewer {
-        cards: true,
-        mask: &same,
-        atem_line: &no_line,
-    };
-    last_message(history.iter(), &viewer)
+    History::new(history, &no_line).last_message(&CONTROLLER)
 }
 
-/// The preview a view-only viewer (no cards, `TAG` masked) gets of a
-/// session whose prompts `TAG` framed.
+/// The preview a view-only viewer gets of a session whose prompts `TAG`
+/// framed.
 fn view_only(history: &[ChatMessage]) -> Option<LastMessage> {
-    let viewer = Viewer {
-        cards: false,
-        mask: &masked,
-        atem_line: &atem_line,
-    };
-    last_message(history.iter(), &viewer)
+    History::new(history, &atem_line).last_message(&VIEW_ONLY)
 }
 
 fn preview(markdown: &str) -> String {
@@ -315,12 +317,9 @@ fn atem_lines_go_and_tags_are_masked_where_the_viewer_masks_them() {
              Run the **relay** tests\n[atem {TAG}] Answer with: atem message reply"
         ),
     );
-    let viewer = Viewer {
-        cards: true,
-        mask: &same,
-        atem_line: &atem_line,
-    };
-    let control = last_message(std::iter::once(&prompt), &viewer).unwrap();
+    let control = History::new([&prompt], &atem_line)
+        .last_message(&CONTROLLER)
+        .unwrap();
     assert_eq!(control.preview(), "Run the relay tests");
     assert_eq!(view_only(std::slice::from_ref(&prompt)).unwrap(), control);
     // Only Atem's lines: nothing of the prompt to show.
@@ -402,13 +401,10 @@ fn credentials_are_redacted_in_every_preview() {
         6,
         &format!("[atem {TAG}] Atem task 3f2a from service:svc-work\n{body}"),
     );
-    let control = Viewer {
-        cards: true,
-        mask: &same,
-        atem_line: &atem_line,
-    };
     for shown in [
-        last_message(std::iter::once(&late), &control).unwrap(),
+        History::new([&late], &atem_line)
+            .last_message(&CONTROLLER)
+            .unwrap(),
         view_only(std::slice::from_ref(&late)).unwrap(),
     ] {
         let p = shown.preview();
@@ -418,6 +414,46 @@ fn credentials_are_redacted_in_every_preview() {
         );
         assert!(p.starts_with("[redac"), "{p}");
     }
+}
+
+/// What doesn't depend on the viewer is done once per message: viewers
+/// previewing one history in turn search a prompt for Atem's lines and
+/// redact each message they reach once between them. The controller stops
+/// at the final card; a viewer not shown cards passes it for the framed
+/// prompt, done then, which the view-only viewer reuses; the reply before
+/// them is never reached.
+#[test]
+fn each_message_is_redacted_once_whatever_the_viewers() {
+    let history = [
+        assistant("a-1", 1, vec![text("p1", "All `42` tests pass.")]),
+        user(
+            "u-2",
+            2,
+            &format!("[atem {TAG}] Atem task 3f2a\nRun the **relay** tests"),
+        ),
+        assistant("approval-3", 3, vec![card("3", ApprovalCardState::Allowed)]),
+    ];
+    let lines = std::cell::Cell::new(0);
+    let counted = |line: &str| {
+        lines.set(lines.get() + 1);
+        atem_line(line)
+    };
+    let shown = History::new(&history, &counted);
+    let id = |m: Option<LastMessage>| m.unwrap().message_id().to_string();
+    assert_eq!(id(shown.last_message(&CONTROLLER)), "approval-3");
+    assert_eq!((shown.redacted(), lines.get()), (1, 0));
+    let live = Viewer {
+        cards: false,
+        mask: &same,
+    };
+    assert_eq!(id(shown.last_message(&live)), "u-2");
+    assert_eq!((shown.redacted(), lines.get()), (2, 2));
+    let masked = shown.last_message(&VIEW_ONLY).unwrap();
+    assert_eq!(
+        (masked.message_id(), masked.preview()),
+        ("u-2", "Run the relay tests")
+    );
+    assert_eq!((shown.redacted(), lines.get()), (2, 2), "done once");
 }
 
 /// This thread's CPU time, in ms (unaffected by other tests' load).

@@ -22,8 +22,7 @@
 //! session (its r9 scope) and was sent something else. So a final message
 //! read with the activity change it came with goes out in that one update.
 use super::*;
-use crate::chat::preview::{self, Viewer};
-use crate::chat::session::ChatMessage;
+use crate::chat::preview::{History, Viewer};
 use crate::session_protocol::wire::{LastMessage, Op};
 
 /// What a viewer is shown of a session's chat.
@@ -187,20 +186,17 @@ impl HostBridge {
         }) {
             return;
         }
-        let history: Vec<&ChatMessage> = session.chat.retained().collect();
+        // Atem's lines and the redactor once per message for all three
+        // views (neither depends on the viewer), then each view's masking.
         let atem_line = |line: &str| tags.own_line(sid, line);
+        let history = History::new(session.chat.retained(), &atem_line);
         let live = |text: &str| text.to_string();
         let masked = |text: &str| {
             tags.redact_text(sid, text)
                 .unwrap_or_else(|| text.to_string())
         };
         let shown = |cards: bool, mask: &dyn Fn(&str) -> String| {
-            let viewer = Viewer {
-                cards,
-                mask,
-                atem_line: &atem_line,
-            };
-            open.then(|| preview::last_message(history.iter().copied(), &viewer))
+            open.then(|| history.last_message(&Viewer { cards, mask }))
                 .flatten()
         };
         let views = Views {
