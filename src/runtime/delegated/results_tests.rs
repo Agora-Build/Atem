@@ -166,6 +166,7 @@ fn a_refused_reply_sends_nothing_until_a_corrected_one_is_submitted() {
                 }],
                 context: vec![],
                 dropped: false,
+                turn: false,
             },
             host_now().wall_ms,
         );

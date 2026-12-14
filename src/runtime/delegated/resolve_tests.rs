@@ -776,6 +776,7 @@ fn no_reply_moves_a_task_past_its_deadline() {
                 references: vec![],
                 context: vec![],
                 dropped: false,
+                turn: false,
             },
             start,
         );
@@ -936,6 +937,7 @@ fn a_reply_publishing_past_the_deadline_on_d_is_refused_and_the_task_stays_unres
                 }],
                 context: vec![],
                 dropped: false,
+                turn: false,
             },
             start,
         );

@@ -783,6 +783,7 @@ fn the_owner_reads_a_host_senders_selector_tasks_reply() {
                 }],
                 context: vec![],
                 dropped: false,
+                turn: false,
             },
             host_now().wall_ms,
         );
@@ -984,6 +985,7 @@ fn the_owners_reply_query_of_an_unknown_outcome_writes_nothing() {
                 }],
                 context: vec![],
                 dropped: false,
+                turn: false,
             },
             host_now().wall_ms,
         );

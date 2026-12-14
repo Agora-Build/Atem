@@ -869,6 +869,7 @@ async fn exits_with_a_reply(root: &Path, refused: bool) {
             }],
             context: vec![],
             dropped: false,
+            turn: false,
         },
         start,
     );
@@ -1020,6 +1021,7 @@ fn a_reply_never_becomes_a_delegated_unknown_outcomes_detail() {
                 references: vec![],
                 context: vec![],
                 dropped: false,
+                turn: false,
             },
             start,
         );

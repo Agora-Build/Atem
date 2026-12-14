@@ -361,6 +361,7 @@ impl HostBridge {
             references,
             context: vec![],
             dropped: false,
+            turn: false,
         };
         let digest = reply.digest();
         let store = self.work.store.as_ref().unwrap();
