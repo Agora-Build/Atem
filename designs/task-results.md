@@ -1,6 +1,6 @@
 # Task bundle: results at the turn's end, the direct route, task turns in the history
 
-Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken 2026-12-14). Built: task 1 (#252), task 5 (§2, the `direct` route) and task 6 (§3, task turns in the history; as built, §3.7); the rest is planned (§4). Read on main `4915bee3`; every `file:line` cites that tree.
+Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken 2026-12-14). Built: tasks 1 to 6 (task 1 #252, task 5 #256, task 6 #258, §3, task turns in the history, as built in §3.7; tasks 2–4 with this change). Read on main `4915bee3`; every `file:line` cites that tree.
 
 **Owner decisions, 2026-12-13 (#120 7676079373):**
 - A task completes at its turn's end, with the turn's final answer as its
