@@ -417,7 +417,7 @@ owner's local consent in `runtime.toml`.
 | List routes (`host_routes`) | `control` role (`direct` alone) | `notify` op (routes listed only with `prompt` too) | `notify` op (routes listed only with `prompt` too) |
 | Enqueue and manage work | `control` role | `notify` and `prompt` ops | `notify` and `prompt` ops |
 | Host or project notices, uploads | any member | `message` op | refused |
-| Local consent | profile `principals`; tasks need no route (`direct`) | profile or route `principals` | same |
+| Local consent | profile or route `principals` (messages); tasks need no route (`direct`) | profile or route `principals` | same |
 
 - **Natives' tasks need no route** (owner decision 2026-12-13; agreed with
   Astation, #120 7689758065; [task-results.md](task-results.md) §2). A
