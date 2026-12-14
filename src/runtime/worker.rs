@@ -562,11 +562,15 @@ struct Worker {
     dialog_on_screen: bool,
     /// The agent asks a question on the canonical screen
     /// (`chat::claude::question_on_screen`, `chat::codex::question_on_screen`):
-    /// chat prompts are held (an Enter would pick an answer).
+    /// force sends are held (an Enter would pick an answer).
     question_on_screen: bool,
-    /// Why chat prompts are held, as last told to the broker
-    /// (`WorkerMsg::PromptsHeld`).
-    held: Option<Held>,
+    /// The agent asks one while it may read ready
+    /// (`chat::codex::ready_question_on_screen`): every chat prompt and
+    /// `model` switch is held.
+    ready_question_on_screen: bool,
+    /// Why chat prompts are held, and whether every one is, as last told to
+    /// the broker (`WorkerMsg::PromptsHeld`).
+    held: (Option<Held>, bool),
     /// Force sends written to the agent (`paste` with `force_send`): seq →
     /// (text, when), until their write's outcome.
     force_pastes: std::collections::HashMap<u64, (String, i64)>,
@@ -756,7 +760,8 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         parser: vt100::Parser::new(rows, cols, crate::pty_session::SCROLLBACK_ROWS),
         dialog_on_screen: false,
         question_on_screen: false,
-        held: None,
+        ready_question_on_screen: false,
+        held: (None, false),
         force_pastes: Default::default(),
         offset: 0,
         dropped: 0,
@@ -827,8 +832,12 @@ impl Worker {
             state: self.activity.0,
             detail: self.activity.1.clone(),
         });
-        self.held = self.held_why();
-        conn.send(&WorkerMsg::PromptsHeld { why: self.held });
+        self.held = self.holds_now();
+        let (why, all) = self.held;
+        conn.send(&WorkerMsg::PromptsHeld {
+            why,
+            all: all && why == Some(Held::Question),
+        });
         self.conn = Some(conn);
         if self.adapter.is_some() || !self.chat_backlog.is_empty() {
             // The snapshot covers what the backlog held (the worker's chat
@@ -990,22 +999,27 @@ impl Worker {
                 let text = self.share.process(&mut self.parser, &self.input, &bytes);
                 self.log.append(&text);
                 type Check = fn(&str) -> bool;
-                let on_screen: Option<(Check, Check)> = match &self.adapter {
+                let on_screen: Option<(Check, Check, Check)> = match &self.adapter {
                     Some(ChatAdapter::Codex(_)) => Some((
                         crate::chat::codex::dialog_on_screen,
                         crate::chat::codex::question_on_screen,
+                        crate::chat::codex::ready_question_on_screen,
                     )),
+                    // Claude asks only during a turn (`AskUserQuestion`,
+                    // `ExitPlanMode`).
                     Some(ChatAdapter::Claude(_)) => Some((
                         crate::chat::claude::dialog_on_screen,
                         crate::chat::claude::question_on_screen,
+                        |_| false,
                     )),
                     None => None,
                 };
                 if on_screen.is_some() || self.sign_in_watch.is_some() {
                     let contents = self.parser.screen().contents();
-                    if let Some((dialog, question)) = on_screen {
+                    if let Some((dialog, question, ready_question)) = on_screen {
                         self.dialog_on_screen = dialog(&contents);
                         self.question_on_screen = question(&contents);
+                        self.ready_question_on_screen = ready_question(&contents);
                         self.hold_prompts();
                     }
                     if self
@@ -1149,8 +1163,8 @@ impl Worker {
             }
         );
         if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
-            && let Some(why) = self.held_why()
-            && (why == Held::Approval || force)
+            && let (Some(why), all) = self.holds_now()
+            && (all || force)
         {
             self.send(&consumed(*seq, why.consumed_text()));
             return false;
@@ -1357,15 +1371,29 @@ impl Worker {
     /// waits for an approval, or while its approval dialog or a question is
     /// on the screen; the broker hears why on every change.
     fn hold_prompts(&mut self) {
-        let why = self.held_why();
-        // An approval holds every chat prompt; a question force sends only
-        // (a prompt to a ready agent keeps today's holds).
-        self.input.hold_prompts(why == Some(Held::Approval));
+        let (why, all) = self.holds_now();
+        // An approval, or a question shown while the agent may read ready,
+        // holds every chat prompt and `model` switch; any other question
+        // force sends only (a prompt to a ready agent keeps today's holds).
+        self.input.hold_prompts(all);
         self.input.hold_force_sends(why == Some(Held::Question));
-        if why != self.held {
-            self.held = why;
-            self.send(&WorkerMsg::PromptsHeld { why });
+        if (why, all) != self.held {
+            self.held = (why, all);
+            self.send(&WorkerMsg::PromptsHeld {
+                why,
+                all: all && why == Some(Held::Question),
+            });
         }
+    }
+
+    /// Why chat prompts are held now, and whether every one is (`holds`).
+    fn holds_now(&self) -> (Option<Held>, bool) {
+        let why = self.held_why();
+        holds(
+            why == Some(Held::Approval),
+            why == Some(Held::Question),
+            self.ready_question_on_screen,
+        )
     }
 
     /// A chat prompt must not be written now: the agent waits for an
@@ -1388,6 +1416,7 @@ impl Worker {
                 None => false,
             };
         let question = self.question_on_screen
+            || self.ready_question_on_screen
             || matches!(&self.adapter, Some(ChatAdapter::Claude(claude)) if claude.question_open());
         if approval {
             Some(Held::Approval)
@@ -1957,6 +1986,20 @@ pub async fn run_worker(state: PathBuf, session_id: String) -> Result<()> {
     served
 }
 
+/// Why chat prompts are held, and whether every one (and every `model`
+/// switch) is: an approval always; a question shown while the agent may
+/// read ready (`ready_question`) too; any other question holds force sends
+/// only.
+fn holds(approval: bool, question: bool, ready_question: bool) -> (Option<Held>, bool) {
+    if approval {
+        (Some(Held::Approval), true)
+    } else if question || ready_question {
+        (Some(Held::Question), ready_question)
+    } else {
+        (None, false)
+    }
+}
+
 #[cfg(test)]
 mod approval_settings_tests {
     use super::*;
@@ -2097,5 +2140,23 @@ mod approval_settings_tests {
         );
         assert!(matches!(bad.adapter, Some(ChatAdapter::Codex(_))));
         assert_eq!(std::fs::read_to_string(&hooks).unwrap(), "not json");
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    /// An approval holds every chat prompt and `model` switch; a question
+    /// shown while the agent may read ready (Codex's plan and rate-limit
+    /// prompts) too; any other question force sends only.
+    #[test]
+    fn what_each_sign_holds() {
+        assert_eq!(holds(false, false, false), (None, false));
+        assert_eq!(holds(true, false, false), (Some(Held::Approval), true));
+        assert_eq!(holds(true, true, true), (Some(Held::Approval), true));
+        assert_eq!(holds(false, true, false), (Some(Held::Question), false));
+        assert_eq!(holds(false, true, true), (Some(Held::Question), true));
+        assert_eq!(holds(false, false, true), (Some(Held::Question), true));
     }
 }

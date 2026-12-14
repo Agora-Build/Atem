@@ -43,7 +43,9 @@ pub const QUESTION_IN_TERMINAL: &str =
     "the agent is asking a question in the terminal; answer it there; not written";
 
 /// Why the worker holds chat prompts back now (`prompts_held`): an Enter
-/// would answer what the agent shows.
+/// would answer what the agent shows. Read by name: a value a broker
+/// doesn't know fails the line, so a new kind of hold is a flag beside it
+/// (`all`), never a new value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Held {
@@ -578,6 +580,15 @@ pub enum WorkerMsg {
     /// meanwhile (`busy`) rather than have it consumed.
     PromptsHeld {
         why: Option<Held>,
+        /// A question that holds every chat prompt and `model` switch, to
+        /// a ready agent too (Codex's plan and rate-limit prompts, shown
+        /// after a turn ended), which the broker refuses too; else a
+        /// question holds force sends only (an approval always holds every
+        /// one). Written only when on: a worker from before it never says
+        /// it, and a broker from before it ignores it (the worker still
+        /// holds every prompt at the write boundary).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
     },
     /// The agent's permission prompt waits for a decision (its hook runs):
     /// what the card shows, redacted (`worker_approvals`). Sent only while a
@@ -859,8 +870,16 @@ mod tests {
             WorkerMsg::SignIn { needed: false },
             WorkerMsg::PromptsHeld {
                 why: Some(Held::Question),
+                all: false,
             },
-            WorkerMsg::PromptsHeld { why: None },
+            WorkerMsg::PromptsHeld {
+                why: Some(Held::Question),
+                all: true,
+            },
+            WorkerMsg::PromptsHeld {
+                why: None,
+                all: false,
+            },
             WorkerMsg::output(b"x", 9),
             WorkerMsg::Screen {
                 restore: b64(b"\x1bc"),
@@ -943,6 +962,49 @@ mod tests {
             let line = encode_worker(&message);
             assert_eq!(decode_worker(&line).unwrap(), message, "{line}");
         }
+    }
+
+    /// `prompts_held` across builds: a worker from before `all` (a
+    /// question holding force sends only) decodes with it off; a question
+    /// holding every prompt decodes in a broker from before `all` (its
+    /// unknown field ignored: it refuses force sends, and the worker still
+    /// holds every prompt at the write boundary); `all` is written only when
+    /// on, so the line is otherwise unchanged.
+    #[test]
+    fn prompts_held_reads_across_builds() {
+        let older = r#"{"v":1,"op":"prompts_held","why":"question"}"#;
+        assert_eq!(
+            decode_worker(older).unwrap(),
+            WorkerMsg::PromptsHeld {
+                why: Some(Held::Question),
+                all: false,
+            }
+        );
+        assert_eq!(
+            encode_worker(&WorkerMsg::PromptsHeld {
+                why: Some(Held::Question),
+                all: false,
+            })
+            .trim_end(),
+            older
+        );
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum Before {
+            PromptsHeld { why: Option<Held> },
+        }
+        let line = encode_worker(&WorkerMsg::PromptsHeld {
+            why: Some(Held::Question),
+            all: true,
+        });
+        assert!(line.contains(r#""all":true"#), "{line}");
+        let value = parse_line(&line).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Before>(value).unwrap(),
+            Before::PromptsHeld {
+                why: Some(Held::Question)
+            }
+        );
     }
 
     #[test]

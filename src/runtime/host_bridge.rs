@@ -555,6 +555,9 @@ struct PerSession {
     /// What the host was last told refuses a force send
     /// (`set_force_send_block`).
     force_block: Option<&'static str>,
+    /// What the host was last told refuses every chat prompt and `model`
+    /// switch (`set_prompt_block`).
+    prompt_block: Option<&'static str>,
 }
 
 /// An approval the host opened, as the worker knows it.
@@ -3749,6 +3752,7 @@ impl HostBridge {
                 activity: None,
                 remote: VecDeque::new(),
                 force_block: None,
+                prompt_block: None,
             },
         );
     }
@@ -3796,6 +3800,15 @@ impl HostBridge {
         if per.force_block != block {
             per.force_block = block;
             self.host.set_force_send_block(sid, block);
+        }
+        // Why every chat prompt and `model` switch is refused now: a
+        // question an Enter would answer while the agent may read ready.
+        let block = (state == BrokerState::Running)
+            .then(|| prompt_block(session))
+            .flatten();
+        if per.prompt_block != block {
+            per.prompt_block = block;
+            self.host.set_prompt_block(sid, block);
         }
         if state == BrokerState::Running && per.activity != Some(activity) {
             per.activity = Some(activity);
@@ -5470,10 +5483,12 @@ fn reconciled(s: Option<&BrokerSession>, r: &Reconciling, expired: bool) -> Reco
 /// Why a force send to `session` is refused now (`busy`): a task's turn
 /// may run there (`task`: a framed task prompt's pause holds, durable
 /// across a restart); an approval waits, or the agent's own dialog is on
-/// the screen; while the agent works (a prompt to a ready one is today's,
-/// with today's holds), a question on the screen, or a worker from a build
-/// before force send (it never said why it holds prompts, and can't hold a
-/// force send for a question). `None` while nothing would take the Enter.
+/// the screen; a question shown while the agent may read ready
+/// (`prompt_block`); while the agent works (a prompt to a ready one is
+/// today's, with today's holds), any other question on the screen, or a
+/// worker from a build before force send (it never said why it holds
+/// prompts, and can't hold a force send for a question). `None` while
+/// nothing would take the Enter.
 fn force_send_block(session: &BrokerSession, task: bool) -> Option<&'static str> {
     use super::worker_protocol::Held;
     if task {
@@ -5485,11 +5500,21 @@ fn force_send_block(session: &BrokerSession, task: bool) -> Option<&'static str>
     let busy = !session.chat.takes_prompt();
     match session.held {
         Some(Held::Approval) => Some(DETAIL_APPROVAL_WAITING),
-        Some(Held::Question) if busy => Some(DETAIL_QUESTION_ON_SCREEN),
+        Some(Held::Question) if busy || session.held_all => Some(DETAIL_QUESTION_ON_SCREEN),
         _ if session.chat.status().state == ChatState::Waiting => Some(DETAIL_APPROVAL_WAITING),
         _ if busy && !session.prompts_announced => Some(DETAIL_RESTART_TO_FORCE_SEND),
         _ => None,
     }
+}
+
+/// Why every chat prompt and `model` switch to `session` is refused now
+/// (`busy`), as an approval dialog holds them: the agent asks a question an
+/// Enter would answer while it may read ready (Codex's plan and rate-limit
+/// prompts: `prompts_held`'s `all`). Any other question holds force sends
+/// only (`force_send_block`).
+pub(super) fn prompt_block(session: &BrokerSession) -> Option<&'static str> {
+    use super::worker_protocol::Held;
+    (session.held == Some(Held::Question) && session.held_all).then_some(DETAIL_QUESTION_ON_SCREEN)
 }
 
 /// §6: what a failed host write proves (`None`: it was written).

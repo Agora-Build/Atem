@@ -219,6 +219,10 @@ pub struct BrokerSession {
     /// Why the worker holds chat prompts back now (`prompts_held`), as it
     /// last said: a force send is refused meanwhile.
     pub held: Option<super::worker_protocol::Held>,
+    /// The held question holds every chat prompt and `model` switch, to a
+    /// ready agent too (`prompts_held`'s `all`: Codex's plan and rate-limit
+    /// prompts): each is refused `busy` meanwhile.
+    pub held_all: bool,
     /// The worker said why it holds prompts (`prompts_held`) since it was
     /// attached: one of a build from before force send never does, nor
     /// holds a force send for a question, so none goes to it while the
@@ -325,6 +329,7 @@ impl BrokerSession {
             models: Vec::new(),
             sign_in: false,
             held: None,
+            held_all: false,
             prompts_announced: false,
             model_writes: Default::default(),
         }
@@ -456,6 +461,7 @@ impl BrokerSession {
         self.sign_in = handle.info.sign_in;
         // A worker says on connecting (an older one never does).
         self.held = None;
+        self.held_all = false;
         self.prompts_announced = false;
         let exited = handle.info.exited.clone();
         self.worker = Some(handle);
@@ -1197,8 +1203,9 @@ impl BrokerSession {
             }
             WorkerMsg::Notice { text } => pumped.notices.push(text),
             WorkerMsg::SignIn { needed } => self.sign_in = needed,
-            WorkerMsg::PromptsHeld { why } => {
+            WorkerMsg::PromptsHeld { why, all } => {
                 self.held = why;
+                self.held_all = all && why == Some(super::worker_protocol::Held::Question);
                 self.prompts_announced = true;
             }
             // For the session host (`take_approvals`).

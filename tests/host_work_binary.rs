@@ -5580,6 +5580,154 @@ fn a_steered_codex_turn_completes_its_prompt_and_shows_the_force_send() {
     );
 }
 
+/// A Codex session past its first turn (typed in its terminal, as Codex
+/// reports nothing before it), ready, its lease held by `mac`: the session
+/// id and the lease's binding.
+fn codex_ready(rig: &Rig, fake: &Path, r: &mut Router, mac: &mut Dev) -> (String, Value) {
+    let rid = uuid();
+    mac.launch(r, &rid, &rig.sandbox.home);
+    let launched = mac.launched(r, &rid);
+    let sid = launched["session_id"].as_str().unwrap().to_string();
+    let pg = launched["process_gen"].as_str().unwrap().to_string();
+    mac.list(r, &sid);
+    within("fake codex started", || {
+        fake_events(fake).contains("started")
+    });
+    let lease = mac.request(
+        r,
+        json!({"op": "acquire", "binding": mac.read(&sid), "takeover": false}),
+    );
+    let mut binding = mac.read(&sid);
+    binding["lease_epoch"] = lease["binding"]["lease_epoch"].clone();
+    mac.send_raw(
+        r,
+        json!({"type":"terminal","data":{"v":1,"op":"subscribe","terminal_id":sid,
+            "generation":pg,"binding":mac.read(&sid)}}),
+    );
+    let attached = mac.wait(r, |v| v["__type"] == "terminal" && v["op"] == "attached");
+    {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD.encode(b"first prompt\r");
+        mac.send_raw(
+            r,
+            json!({"type":"terminal","data":{"v":1,"op":"input","terminal_id":sid,
+                "generation":pg,"stream_id":attached["stream_id"],"sequence":0,"bytes":bytes,
+                "binding":binding}}),
+        );
+    }
+    within("the first prompt", || {
+        fake_events(fake).contains("prompt turn-1 first prompt")
+    });
+    std::fs::write(fake.join("complete"), "").unwrap();
+    within("the first turn ends", || {
+        fake_events(fake).contains("completed turn-1")
+    });
+    (sid, binding)
+}
+
+/// Codex 0.173's "Implement this plan?" and rate-limit prompts show after a
+/// turn ended, while Codex reads ready: a plain prompt, a `model` switch and
+/// a force send are each refused `busy` with the question's text, nothing
+/// typed, and a task waits until the prompt is answered. Its
+/// `request_user_input` view (shown during a turn) holds force sends only:
+/// a plain prompt to a ready Codex goes as before.
+#[test]
+fn codexs_prompts_shown_while_ready_hold_every_chat_prompt() {
+    let (rig, fake) = codex_rig();
+    let mut r = Router::new(&rig.astation);
+    let mut mac = Dev::new(&mut r, &rig.log, MAC, false);
+    let (sid, binding) = codex_ready(&rig, &fake, &mut r, &mut mac);
+    let question = "the agent is asking a question in the terminal; answer it there, then send";
+    let busy = |dev: &mut Dev, r: &mut Router, data: Value| {
+        let id = dev.send(r, data);
+        let reply = dev.wait(r, |v| v["re"] == id.as_str());
+        assert_eq!(
+            (&reply["op"], &reply["code"], &reply["detail"]),
+            (&json!("error"), &json!("busy"), &json!(question)),
+            "{reply}"
+        );
+    };
+    let submit = |kind: &str, payload: Value, deliver: Option<&str>| {
+        let mut data = json!({"op": "submit", "binding": binding, "request_id": uuid(),
+            "kind": kind, "payload": payload});
+        if let Some(d) = deliver {
+            data["deliver"] = json!(d);
+        }
+        data
+    };
+    for view in ["plan", "limits"] {
+        std::fs::write(fake.join("question"), view).unwrap();
+        within("asked", || {
+            fake_events(&fake).contains(&format!("question {view}"))
+        });
+        std::thread::sleep(Duration::from_millis(800));
+        busy(
+            &mut mac,
+            &mut r,
+            submit("prompt", json!({"text": "go on"}), None),
+        );
+        busy(
+            &mut mac,
+            &mut r,
+            submit("model", json!({"model": "gpt-5"}), None),
+        );
+        busy(
+            &mut mac,
+            &mut r,
+            submit("prompt", json!({"text": "go on"}), Some("force_send")),
+        );
+        std::fs::remove_file(fake.join("question")).unwrap();
+        within("answered", || {
+            fake_events(&fake).matches("answered").count() == if view == "plan" { 1 } else { 2 }
+        });
+    }
+    let events = fake_events(&fake);
+    assert!(
+        !events.contains("prompt turn-2") && !events.contains("model "),
+        "{events}"
+    );
+    // The request_user_input view: force sends only.
+    std::fs::write(fake.join("question"), "").unwrap();
+    within("asked", || {
+        fake_events(&fake).lines().any(|l| l == "question")
+    });
+    std::thread::sleep(Duration::from_millis(800));
+    let plain = submit("prompt", json!({"text": "Say hello"}), None);
+    let p1 = plain["request_id"].as_str().unwrap().to_string();
+    mac.send(&mut r, plain);
+    within("the plain prompt", || {
+        fake_events(&fake).contains("prompt turn-2 Say hello")
+    });
+    std::fs::remove_file(fake.join("question")).unwrap();
+    std::fs::write(fake.join("complete"), "").unwrap();
+    receipt_in(&mut mac, &mut r, &p1, "completed");
+    // A task waits while the plan prompt shows, then runs.
+    std::fs::write(fake.join("question"), "plan").unwrap();
+    within("asked again", || {
+        fake_events(&fake).matches("question plan").count() == 2
+    });
+    std::thread::sleep(Duration::from_millis(800));
+    mac.request(&mut r, json!({"op": "release", "binding": binding}));
+    let mut work_dev = Dev::new(&mut r, &rig.log, "svc-work", true);
+    work_dev.list(&mut r, &sid);
+    let launch = json!({"session_id": sid, "process_gen":
+        work_dev.a.target(&sid).unwrap().process_gen});
+    let t = long_task(&launch, "Run the migration");
+    let accepted = enqueue(&mut work_dev, &mut r, &t);
+    assert_eq!(accepted["result"]["work"]["state"], "queued", "{accepted}");
+    wait_detail(
+        &mut work_dev,
+        &mut r,
+        &t["task_id"],
+        "waiting for the question in the terminal to be answered",
+    );
+    std::fs::remove_file(fake.join("question")).unwrap();
+    wait_state(&mut work_dev, &mut r, &t["task_id"], "submitted");
+    within("the task's turn", || {
+        fake_events(&fake).contains("prompt turn-3")
+    });
+}
+
 /// After a broker restart while a task's turn runs (the adopted worker's
 /// turn goes on, its receipt no longer `executing`), a force send is still
 /// refused `busy`: the task prompt's pause, durable across the restart,

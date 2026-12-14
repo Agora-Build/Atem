@@ -1537,4 +1537,30 @@ mod script {
             assert!(!question_on_screen(screen), "{screen}");
         }
     }
+
+    /// The plan-implementation and rate-limit prompts show after a turn
+    /// ended, while Codex reads ready: they hold every chat prompt and
+    /// model switch. The others show only during a turn (force sends only).
+    #[test]
+    fn codexs_prompts_shown_while_ready_hold_every_prompt() {
+        use crate::chat::codex::{question_on_screen, ready_question_on_screen};
+        for screen in [
+            "Implement this plan?\n\u{203a} 1. Yes, implement this plan\n  2. No, stay in Plan mode",
+            "Approaching rate limits\n\u{203a} 1. Switch to another model now\n  2. Keep current model",
+        ] {
+            assert!(ready_question_on_screen(screen), "{screen}");
+            assert!(question_on_screen(screen), "{screen}");
+        }
+        for screen in [
+            "Question 1/1\n  3. None of the above\n  Optionally, add details in notes (tab)",
+            "Would you like to grant these permissions?\n\u{203a} 1. Yes",
+            "Do you want to approve network access to example.com?",
+            "Would you like to send input to terminal 3?",
+            // Every string of a pattern, or none of it.
+            "Yes, implement this plan, I said.",
+            "Approaching rate limits. Keep current model.",
+        ] {
+            assert!(!ready_question_on_screen(screen), "{screen}");
+        }
+    }
 }

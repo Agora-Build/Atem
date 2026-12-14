@@ -558,3 +558,77 @@ async fn an_older_worker_takes_force_sends_only_while_its_agent_is_ready() {
     );
     stopped(sessions.remove(&id).unwrap()).await;
 }
+
+/// Codex's plan-implementation and rate-limit prompts show while the agent
+/// reads ready (`prompts_held` with `all`): a plain prompt, a `model`
+/// switch and a force send are all refused `busy` with the question's text
+/// at admission, nothing recorded. A question that holds force sends only
+/// (one shown during a turn) leaves a plain prompt to a ready agent as it
+/// was.
+#[tokio::test]
+async fn a_question_shown_while_ready_holds_every_prompt_and_model_switch() {
+    use crate::runtime::worker_protocol::Held;
+    let _profile = crate::test_profile::temp();
+    let dir = short_dir();
+    let dir = dir.path();
+    let session = claude(dir, None, &["sonnet", "opus"], &[]).await;
+    let id = session.id.clone();
+    let sid = id.to_string();
+    let mut app = idle_app();
+    let mut rig = Rig::open(dir, &mut app);
+    let mut sessions = BTreeMap::from([(id.clone(), session)]);
+    let mut cx = Cx {
+        client: &app.astation_client,
+        sessions: &mut sessions,
+    };
+    let lease = rig.serve(&id, &mut cx);
+    {
+        let session = cx.sessions.get_mut(&id).unwrap();
+        until(session, "its worker's word", |s| s.prompts_announced).await;
+        session.held = Some(Held::Question);
+        session.held_all = true;
+        assert_eq!(
+            force_send_block(session, false),
+            Some(DETAIL_QUESTION_ON_SCREEN),
+            "ready too"
+        );
+    }
+    rig.bridge.sync_state(&id, &mut cx);
+    let binding = rig.binding(&sid, Some(lease));
+    let submit = |kind: &str, payload: Value, deliver: Option<&str>| {
+        let mut data = json!({"v": 1, "op": "submit", "id": uuid::Uuid::new_v4().to_string(),
+               "binding": binding,
+               "request_id": uuid::Uuid::new_v4().to_string(), "kind": kind, "payload": payload});
+        if let Some(d) = deliver {
+            data["deliver"] = json!(d);
+        }
+        data
+    };
+    for data in [
+        submit("prompt", json!({"text": "go on"}), None),
+        submit("model", json!({"model": "opus"}), None),
+        submit("prompt", json!({"text": "go on"}), Some("force_send")),
+    ] {
+        let request_id = data["request_id"].as_str().unwrap().to_string();
+        let reply = submit_reply(&mut rig, data, &mut cx);
+        assert_eq!(
+            (&reply["code"], &reply["detail"]),
+            (&json!("busy"), &json!(DETAIL_QUESTION_ON_SCREEN)),
+            "{reply}"
+        );
+        assert!(rig.bridge.host().receipt(&request_id).is_none(), "recorded");
+    }
+    // A question shown during a turn holds force sends only: today's prompt
+    // to a ready agent goes.
+    cx.sessions.get_mut(&id).unwrap().held_all = false;
+    rig.bridge.sync_state(&id, &mut cx);
+    let data = submit("prompt", json!({"text": "say hi"}), None);
+    let request_id = data["request_id"].as_str().unwrap().to_string();
+    rig.send(data, &mut cx);
+    assert!(
+        rig.bridge.prompts.contains_key(&request_id),
+        "a plain prompt"
+    );
+    cx.sessions.get_mut(&id).unwrap().held = None;
+    stopped(sessions.remove(&id).unwrap()).await;
+}

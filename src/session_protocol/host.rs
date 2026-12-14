@@ -837,6 +837,9 @@ struct Session {
     /// (`set_force_send_block`): an Enter would answer something on the
     /// agent's screen.
     force_block: Option<&'static str>,
+    /// Why every prompt and `model` switch is refused now, as the runtime
+    /// last said (`set_prompt_block`).
+    prompt_block: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -1308,6 +1311,7 @@ impl<J: Journal> SessionHost<J> {
                 input_epoch: 0,
                 queued: VecDeque::new(),
                 force_block: None,
+                prompt_block: None,
             },
         );
         self.registry_changed(&sid);
@@ -4016,6 +4020,15 @@ impl<J: Journal> SessionHost<J> {
             self.refused.detail = Some(detail);
             return Err(ErrorCode::Busy);
         }
+        // Nor any prompt's or `model` switch's, while the agent asks
+        // something an Enter would answer as it may read ready (Codex's
+        // plan and rate-limit prompts).
+        if matches!(kind, ReceiptKind::Prompt | ReceiptKind::Model)
+            && let Some(detail) = self.prompt_block(&sid)
+        {
+            self.refused.detail = Some(detail);
+            return Err(ErrorCode::Busy);
+        }
         let held = self.by_session.get(&sid).map_or(0, BTreeSet::len);
         if held >= self.config.max_receipts_per_session {
             return Err(ErrorCode::ReceiptLimit);
@@ -4256,6 +4269,22 @@ impl<J: Journal> SessionHost<J> {
         if let Some(s) = self.sessions.get_mut(sid) {
             s.force_block = block;
         }
+    }
+
+    /// The runtime's word on `sid`'s screen for every prompt and `model`
+    /// switch: `Some(detail)` while the agent asks something an Enter would
+    /// answer as it may read ready, refused `busy` with `detail`; `None`
+    /// once it doesn't.
+    pub fn set_prompt_block(&mut self, sid: &str, block: Option<&'static str>) {
+        if let Some(s) = self.sessions.get_mut(sid) {
+            s.prompt_block = block;
+        }
+    }
+
+    /// Why a prompt or `model` switch to `sid` is refused now
+    /// (`set_prompt_block`); host work waits while it is.
+    pub fn prompt_block(&self, sid: &str) -> Option<&'static str> {
+        self.sessions.get(sid).and_then(|s| s.prompt_block)
     }
 
     /// Host work's dispatch: the prompt `rid` is a task's (a local, remote

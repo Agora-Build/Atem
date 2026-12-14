@@ -23,8 +23,11 @@
 #                  input into it (UserPromptSubmit with the running turn's
 #                  turn_id, then its UserMessage item in that turn: "steered
 #                  <turn> <text>"); without it, such input is dropped
-#   question       Codex 0.173's question view is drawn ("question");
-#                  removing the file clears the screen ("answered")
+#   question       a Codex 0.173 prompt is drawn ("question <view>"), by
+#                  the file's content: empty, the request_user_input view;
+#                  "plan", "Implement this plan?"; "limits", the rate-limit
+#                  model switch; removing the file clears the screen
+#                  ("answered")
 #   exit           the agent exits (SessionEnd)
 # What it saw, in $FAKE_DIR/events: "started", "new <session>",
 # "prompt <turn> <text>", "model <name>",
@@ -202,6 +205,15 @@ def switch_model(name):
     events.write("model %s\n" % name)
 
 
+# Codex 0.173's prompts an Enter would answer (its UI strings).
+VIEWS = {
+    "": "Question 1/1\r\nWhich one?\r\n\u203a 1. Red\r\n  2. Blue\r\n"
+        "  3. None of the above\r\n     Optionally, add details in notes (tab)\r\n",
+    "plan": "Implement this plan?\r\n\u203a 1. Yes, implement this plan\r\n"
+            "  2. No, stay in Plan mode\r\n",
+    "limits": "Approaching rate limits\r\n\u203a 1. Switch to another model now\r\n"
+              "  2. Keep current model\r\n",
+}
 events.write("started\n")
 os.write(1, b"READY\r\n")
 START, END = b"\x1b[200~", b"\x1b[201~"
@@ -258,9 +270,9 @@ while True:
     if question != asking:
         asking = question
         if question:
-            os.write(1, "Question 1/1\r\nWhich one?\r\n\u203a 1. Red\r\n  2. Blue\r\n"
-                        "  3. None of the above\r\n     Optionally, add details in notes (tab)\r\n".encode("utf-8"))
-            events.write("question\n")
+            view = open(os.path.join(ctl, "question")).read().strip()
+            os.write(1, VIEWS.get(view, VIEWS[""]).encode("utf-8"))
+            events.write(("question %s" % view).strip() + "\n")
         else:
             os.write(1, b"\x1b[2J\x1b[H")
             events.write("answered\n")
