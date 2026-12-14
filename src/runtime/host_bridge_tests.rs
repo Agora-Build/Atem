@@ -4555,6 +4555,7 @@ fn message(
             id: "text".into(),
             markdown: "x".into(),
         }],
+        task: None,
     }
 }
 

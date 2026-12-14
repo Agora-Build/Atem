@@ -502,6 +502,7 @@ fn text_message(id: &str, turn: &str) -> crate::chat::session::ChatMessage {
             id: "p1".into(),
             markdown: id.into(),
         }],
+        task: None,
     }
 }
 

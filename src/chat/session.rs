@@ -81,18 +81,62 @@ pub struct ChatMessage {
     pub request_id: Option<String>,
     pub created_at_ms: i64,
     pub parts: Vec<Part>,
+    /// The user message of a task's prompt: its task (`chat.task_turns`,
+    /// designs/task-results.md §3.1). Set by the session host only (the
+    /// worker's own history never carries it), so the worker protocol
+    /// is unchanged: absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskMark>,
+}
+
+/// What marks a task turn's user message (designs/task-results.md §3.1):
+/// the task's id and the sender's own text, without Atem's framing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskMark {
+    pub task_id: String,
+    /// The task's prompt as stored, redacted as chat-v1 redacts; none when
+    /// it is blank or no longer kept (its payloads dropped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+impl TaskMark {
+    /// The mark of the task `task_id` whose stored prompt is `prompt`:
+    /// redacted, none when blank, cut to 32 KiB at a character boundary (a
+    /// task's prompt is within it; the cut bounds what redaction adds).
+    pub fn of(task_id: &str, prompt: &str) -> Self {
+        let prompt = (!prompt.trim().is_empty()).then(|| {
+            let mut text = redact(prompt);
+            let cut = truncate_at(&text, MAX_PROMPT_BYTES).len();
+            text.truncate(cut);
+            text
+        });
+        Self {
+            task_id: task_id.to_string(),
+            prompt,
+        }
+    }
+
+    /// What the mark adds to its message's size: its strings and one
+    /// part's overhead (designs/task-results.md §3.5).
+    fn bytes(&self) -> usize {
+        PART_OVERHEAD + self.task_id.len() + self.prompt.as_ref().map_or(0, String::len)
+    }
 }
 
 impl ChatMessage {
     /// A message's size as history counts it (retention, and r8 §B's
     /// `content_bytes`): every string it carries (its ids, each part's id
-    /// and text) plus a fixed overhead per part. Messages stay within
-    /// `MAX_MESSAGE_BYTES` (plus the final marker part): JSON escapes a
-    /// byte to at most 6, so with ids under 1 KiB a message serializes to
-    /// under 6 × 132 KiB + its envelope, well below 1 MiB however escaped.
+    /// and text, a task mark's id and prompt) plus a fixed overhead per
+    /// part and for a task mark. Messages stay within `MAX_MESSAGE_BYTES`
+    /// (plus the final marker part and a task mark's at most 32 KiB): JSON
+    /// escapes a byte to at most 6, so with ids under 1 KiB a message
+    /// serializes to under 6 × 164 KiB + its envelope, below 1 MiB however
+    /// escaped.
     pub fn bytes(&self) -> usize {
         id_bytes(&self.message_id, &self.turn_id, self.request_id.as_deref())
             + self.parts.iter().map(part_bytes).sum::<usize>()
+            + self.task.as_ref().map_or(0, TaskMark::bytes)
     }
 }
 
@@ -637,6 +681,7 @@ fn user_message(
         request_id,
         created_at_ms,
         parts,
+        task: None,
     }
 }
 
@@ -949,7 +994,8 @@ impl ChatSession {
 
     /// The worker's whole history replaces this one after its backlog
     /// dropped items (r8 §C). This history's approval cards win over the
-    /// worker's copies of them (an update may have crossed the request).
+    /// worker's copies of them (an update may have crossed the request),
+    /// and its task marks stay on the messages it retains.
     /// Returns what the reload recovered, in timeline order: each message
     /// that is new or changed here, with the retained message it follows.
     /// Positions are numbered anew, so every `next` token goes stale.
@@ -968,6 +1014,15 @@ impl ChatSession {
         for card in cards {
             if self.retains(&card.message_id) {
                 self.put_card(card);
+            }
+        }
+        // So do its task marks, which the worker's history never carries
+        // (designs/task-results.md §3.2).
+        for m in old.values() {
+            if let Some(mark) = &m.task
+                && self.task_mark(&m.message_id).is_none()
+            {
+                self.mark_task(&m.message_id, mark.clone());
             }
         }
         let mut recovered = Vec::new();
@@ -1011,6 +1066,41 @@ impl ChatSession {
     /// `message_id` is still in the retained history.
     pub fn retains(&self, message_id: &str) -> bool {
         self.history.iter().any(|m| m.message_id == message_id)
+    }
+
+    /// The retained user message `message_id` is a task's prompt: it
+    /// carries `mark` from now on (designs/task-results.md §3.1, §3.2),
+    /// counted in its size and in the history's (§3.5; retention trims the
+    /// oldest messages if it grew past the bounds). True when it changed;
+    /// false, nothing changed, for a message not retained, an assistant
+    /// message, or one that carries `mark` already.
+    pub fn mark_task(&mut self, message_id: &str, mark: TaskMark) -> bool {
+        let Some(m) = self
+            .history
+            .iter_mut()
+            .find(|m| m.role == Role::User && m.message_id == message_id)
+        else {
+            return false;
+        };
+        if m.task.as_ref() == Some(&mark) {
+            return false;
+        }
+        let old = m.bytes();
+        m.task = Some(mark);
+        let new = m.bytes();
+        self.history_bytes = self.history_bytes - old + new;
+        self.version = next_version();
+        self.trim_history();
+        true
+    }
+
+    /// The task mark of the retained message `message_id`, if any.
+    pub fn task_mark(&self, message_id: &str) -> Option<&TaskMark> {
+        self.history
+            .iter()
+            .rev()
+            .find(|m| m.message_id == message_id)
+            .and_then(|m| m.task.as_ref())
     }
 
     /// Catches up with the worker's `snapshot` state (its history replaced
@@ -1913,6 +2003,7 @@ impl ChatSession {
                     request_id,
                     created_at_ms,
                     parts: new_parts,
+                    task: None,
                 };
                 self.push_message(message.clone());
                 out.push(Out::Message(message));
@@ -1946,6 +2037,7 @@ impl ChatSession {
             request_id: None,
             created_at_ms,
             parts: vec![Part::Approval(card)],
+            task: None,
         };
         self.push_message(message.clone());
         Out::Message(message)
@@ -4778,6 +4870,7 @@ mod tests {
                 id: "p1".into(),
                 markdown: id.into(),
             }],
+            task: None,
         }
     }
 
@@ -4933,5 +5026,128 @@ mod tests {
         moved(&s, "a replacement");
         let other = ready();
         assert!(!seen.contains(&other.history_version()), "another session");
+    }
+
+    // ── Task turns (designs/task-results.md §3) ──
+
+    /// §3.1: a mark names the task and the sender's text as chat-v1 shows
+    /// text (redacted); a blank or dropped prompt leaves only the id, and
+    /// the text is bounded at 32 KiB.
+    #[test]
+    fn a_task_mark_names_the_task_and_its_redacted_prompt() {
+        assert_eq!(
+            TaskMark::of("t-1", "Tell me time"),
+            TaskMark {
+                task_id: "t-1".into(),
+                prompt: Some("Tell me time".into()),
+            }
+        );
+        assert_eq!(
+            TaskMark::of("t-1", "key is sk-proj-abcdef1234567890ABCDEF ok").prompt,
+            Some("key is [redacted] ok".into())
+        );
+        for blank in ["", " \n\t"] {
+            assert_eq!(TaskMark::of("t-1", blank).prompt, None, "{blank:?}");
+        }
+        let long = TaskMark::of("t-1", &"é".repeat(MAX_PROMPT_BYTES));
+        let prompt = long.prompt.unwrap();
+        assert!(prompt.len() <= MAX_PROMPT_BYTES && prompt.len() > MAX_PROMPT_BYTES - 2);
+    }
+
+    /// §3.2, §3.5: a retained user message takes its task's mark, counted
+    /// in its size and the history's, the history's version moving; marking
+    /// it again with the same mark, an assistant message or a message not
+    /// retained changes nothing. A new mark replaces the old one (a prompt
+    /// dropped with its task's payloads).
+    #[test]
+    fn a_retained_user_message_takes_its_tasks_mark() {
+        let mut s = ready();
+        s.on_log(user("u1", "t1", "framed text"), 2, 0);
+        s.on_log(asst("m1", text_part("p1", "hi"), "t1"), 3, 0);
+        let before = s.task_mark("u1").cloned();
+        assert_eq!(before, None);
+        let (bytes, total, version) = (
+            s.retained().next().unwrap().bytes(),
+            s.history_bytes,
+            s.history_version(),
+        );
+        let mark = TaskMark::of("task-1", "Tell me time");
+        assert!(s.mark_task("u1", mark.clone()));
+        let marked = s.retained().next().unwrap();
+        assert_eq!(marked.task.as_ref(), Some(&mark));
+        let grew = PART_OVERHEAD + "task-1".len() + "Tell me time".len();
+        assert_eq!(marked.bytes(), bytes + grew);
+        assert_eq!(s.history_bytes, total + grew);
+        assert_ne!(s.history_version(), version);
+        let version = s.history_version();
+        assert!(!s.mark_task("u1", mark.clone()), "the same mark");
+        assert!(!s.mark_task("m1", mark.clone()), "an assistant message");
+        assert!(!s.mark_task("gone", mark.clone()), "not retained");
+        assert_eq!(s.history_version(), version);
+        assert_eq!(s.task_mark("m1"), None);
+        // The prompt dropped: only the id stays, the size with it.
+        assert!(s.mark_task("u1", TaskMark::of("task-1", "")));
+        assert_eq!(s.task_mark("u1").unwrap().prompt, None);
+        assert_eq!(
+            s.history_bytes,
+            total + PART_OVERHEAD + "task-1".len(),
+            "the history's bytes follow"
+        );
+        let counted: usize = s.retained().map(ChatMessage::bytes).sum();
+        assert_eq!(s.history_bytes, counted);
+    }
+
+    /// §3.2: a reload replaces the history with the worker's, which never
+    /// carries marks: the messages it retains keep theirs, also in what it
+    /// recovered.
+    #[test]
+    fn a_reload_keeps_the_task_marks_of_what_it_retains() {
+        let mut s = ChatSession::new("g".into(), 0);
+        let mut u1 = plain("u1", "t1");
+        u1.role = Role::User;
+        s.put_message(u1.clone());
+        s.put_message(plain("m1", "t1"));
+        let mark = TaskMark::of("task-1", "Tell me time");
+        assert!(s.mark_task("u1", mark.clone()));
+        let mut changed = u1.clone();
+        changed.parts.push(Part::Text {
+            id: "p2".into(),
+            markdown: "more".into(),
+        });
+        let recovered = s.reload(vec![changed, plain("m0", "t1"), plain("m1", "t1")]);
+        assert_eq!(s.task_mark("u1"), Some(&mark));
+        let back: Vec<(String, Option<TaskMark>)> = recovered
+            .into_iter()
+            .map(|(m, _)| (m.message_id, m.task))
+            .collect();
+        assert_eq!(
+            back,
+            [
+                ("u1".to_string(), Some(mark.clone())),
+                ("m0".to_string(), None)
+            ]
+        );
+        let counted: usize = s.retained().map(ChatMessage::bytes).sum();
+        assert_eq!(s.history_bytes, counted);
+        // One the worker no longer has is gone with it.
+        s.reload(vec![plain("m1", "t1")]);
+        assert_eq!(s.task_mark("u1"), None);
+    }
+
+    /// The worker protocol carries messages unchanged: an unmarked message
+    /// serializes without `task` and reads back without it (a message from
+    /// a worker of an earlier build too); a marked one round-trips.
+    #[test]
+    fn a_task_mark_is_absent_from_an_unmarked_messages_record() {
+        let plain = plain("u1", "t1");
+        let text = serde_json::to_string(&plain).unwrap();
+        assert!(!text.contains("task"), "{text}");
+        let back: ChatMessage = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, plain);
+        let mut marked = plain.clone();
+        marked.task = Some(TaskMark::of("task-1", ""));
+        let text = serde_json::to_string(&marked).unwrap();
+        assert!(text.contains(r#""task":{"task_id":"task-1"}"#), "{text}");
+        assert_eq!(serde_json::from_str::<ChatMessage>(&text).unwrap(), marked);
     }
 }
