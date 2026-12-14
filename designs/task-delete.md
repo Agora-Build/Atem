@@ -1,9 +1,10 @@
 # Delete a running task: interrupt, roll back, cancel
 
-Status: proposal, 2026-12-14, for Astation's agreement (#120). Nothing here
-is built. Read on main `d5593d0c`; every `file:line` cites that tree, except
-`task-results.md`, which is PR #242's (`origin/docs/task-results`,
-`9e712ebd`).
+Status: proposal, 2026-12-14; agreed with Astation, #120 7689759379 (notes
+taken 2026-12-14). Nothing here is built. Read on main `d5593d0c`; every
+`file:line` cites that tree, except `task-results.md`, which is PR #242's
+(`origin/docs/task-results`, `339fec5f`). The session-v1, chat-v1 and
+terminal-v1 fields §1.6 names read the same on main `49b7d6a2`.
 
 **The owner's rule (2026-12-13):** "delete current working tasks will cancel
 and rollback".
@@ -40,6 +41,9 @@ completes at its turn's end), [agent-workspaces.md](agent-workspaces.md)
 | Who may | The task's sender with current authority, holding `interrupt`; for a delegated task also the owner (a native member holding `control`), as for `work_interrupt` |
 | Which tasks | `work_enqueue` tasks (task-results.md §1.1's `is_task`), v1 and delegated. Not message tasks, local tasks or host senders' tasks |
 | Idempotency | By `task_id`, as `work_cancel`: a task has one deletion; a repeat answers its status. No `request_id` (the request has no content but the task) |
+| A settled task, or a turn already ended | No deletion: the status as it is, the task's changes kept. `completed`, `failed`, `expired`, and also `awaiting_result` and task-results.md's capture wait (§1.5) |
+| Texts clients may match | The `deleting: ` prefix, every `cancelled` text of §1.6, and the refusal of remote input during a rollback, with vectors (§1.6, §1.7) |
+| Other ops during a deletion | Refused, or the status unchanged; none races the deletion (§1.9) |
 | The checkpoint | Taken off the pass when the task is otherwise ready to dispatch, before its prompt is written: HEAD, the index as a tree, and the working tree as a tree (changed and untracked files as raw bytes), in a private object store under `<config>/runtime/checkpoints/` with the repository's objects as an alternate. Nothing is written to the owner's repository |
 | Scope | The Git worktree holding the session's workspace, from its top level; ignored files, nested repositories and submodules left out |
 | "Something else changed it" | Refuse the whole rollback, never part of it, on any signal Atem has: another live session in the same repository, terminal input to the session, another turn in the session, a Git operation in progress. Changes from outside Atem can't be seen: the task's changes are kept 24 h before anything is overwritten |
@@ -84,6 +88,10 @@ is new, and `work_cancel` keeps its meaning.
   scope op, so no membership verifier needs an upgrade.
 - The name says what Astation's button says. It deletes no record: every
   task record is kept (host-work-v1 §9, `:1528-1547`).
+- The op, under `notify`, its feature and its keying by `task_id` are
+  agreed with Astation (#120 7689759379). So are the tasks it takes
+  (§1.4): the phone sends only delegated `work_enqueue` tasks, gives
+  message tasks no Delete and sends no v1 tasks.
 
 ### 1.4 Who may
 
@@ -92,10 +100,12 @@ is new, and `work_cancel` keeps its meaning.
 | Delegated | Its sender with current authority whose grant holds `interrupt`, or the owner | `work_interrupt`'s rule (`delegated/authority.rs:20-22`, `interrupter`), applied with `delegated_caller_by` as `delegated/interrupts.rs:410-412` does |
 | v1 (a browser grant, a service no feed covers, every sender while `host.delegated` is off) | Its sender only: the principal and key that enqueued it, under a route that still allows it (`host_work_bridge.rs:2706-2724`), its `control_gen` unchanged (host-work-v1 `:1091-1095`), its grant holding `interrupt` | v1's caller rule, plus `interrupt` |
 
-- **Why not the owner for a v1 task (Atem's reading, for Astation).** A v1
-  task is visible to its sender only: the owner's `work_query` of it is
-  `forbidden` today (`host_work_bridge.rs:2720-2725`). The owner can still
-  stop its turn with a takeover and a session-v1 `interrupt`.
+- **Why not the owner for a v1 task** (agreed with Astation, #120
+  7689759379). A v1 task is visible to its sender only: the owner's
+  `work_query` of it is `forbidden` today (`host_work_bridge.rs:2720-2725`).
+  The owner can still stop its turn with a takeover and a session-v1
+  `interrupt`. The phone is a native member holding `control` that sends
+  delegated tasks only, so it is both sender and owner of its tasks.
 - **`interrupt`, because a delete interrupts.** A native member holding
   `control` has it.
 - Anything else is `forbidden`, as for `work_query`. A message task, a local
@@ -107,9 +117,12 @@ is new, and `work_cancel` keeps its meaning.
 |---|---|---|
 | `queued`, `blocked` (a delegated one with no live attempt, or one `blocked` while its checkpoint is taken) | Cancelled at once, as `work_cancel` does | `cancelled`, `cancelled before submission` |
 | A delegated attempt still `accepted` | Withdrawn, as `delegated_cancel` does (`delegated/requests.rs:266-287`) | `cancelled`, `cancelled before submission` |
-| `submitting` | Nothing (transient within one pass) | `busy` |
-| `submitted`, or `awaiting_result` (task-results.md §1.5: only while its reply's context publishes) | A deletion is recorded (§3) | The status with `detail` `deleting: stopping its turn` |
+| `submitting` | Nothing (transient within one pass) | `busy` (agreed, #120 7689759379: Astation sends again on its next poll) |
+| `submitted`, its prompt's receipt not completed (the turn may run) | A deletion is recorded (§3) | The status with `detail` `deleting: stopping its turn` |
 | `outcome_unknown`, its session's process confirmed gone (the session `exited`, or `interrupted` with worker and agent gone, `BrokerSession::may_still_run`, `broker.rs:513-525`) | A deletion is recorded, with nothing to interrupt | The status with `detail` `deleting: rolling back its changes` |
+| A deletion already recorded | Nothing | Its status as it is, its `deleting: …` detail |
+| `submitted`, its receipt completed (task-results.md §1.3's capture wait, `turn ended; reading its answer`) | Nothing: its turn has ended | Its status as it is |
+| `awaiting_result` (task-results.md §1.5: only while its reply's context publishes) | Nothing: its turn has ended | Its status as it is |
 | `outcome_unknown`, its process possibly alive | Nothing: its turn can't be identified (design I.6.3) | Its status as it is |
 | `cancelled` (by a delete or a cancel) | Nothing | Its status as it is |
 | `completed`, `failed`, `expired` | Nothing: the delete came too late | Its status as it is |
@@ -117,24 +130,41 @@ is new, and `work_cancel` keeps its meaning.
 - A deletion, once recorded, is a stop: it finishes whatever the sender's
   authority does afterwards, as `work_interrupt`'s stop does (§11.2). A
   revoke, a route change or a narrowing doesn't end it.
-- **A settled task answers its status unchanged**, as `work_interrupt`
-  answers a task not running (host-work-v1 `:3375-3380`). The state tells
-  the client what happened: `completed` means the turn ended first.
-- **`outcome_unknown` with the process gone** (Atem's reading, for
-  Astation): an agent that crashed mid-task leaves its changes, and nothing
-  else writes there. A delegated task settled `cancelled` this way ends its
-  alert (§11.3), as a resolution does. Nothing treats it as success.
+- **A task whose turn ended answers its status unchanged, with no
+  rollback**, as `work_interrupt` answers a task not running (host-work-v1
+  `:3375-3380`). That holds for `completed`, `failed` and `expired`, and
+  also for `awaiting_result` and the capture wait (agreed with Astation,
+  #120 7689759379). The owner's rule rolls back running tasks. Were
+  `awaiting_result` rolled back, whether one tap rolls back would depend on
+  a publishing window no client can see. Such a task then settles as
+  task-results.md §1.4 says, its changes kept. The state tells the client
+  what happened: `completed` means the turn ended first.
+- **`outcome_unknown` with the process gone** (agreed with Astation, #120
+  7689759379): an agent that crashed mid-task leaves its changes, and
+  nothing else writes there. A delegated task settled `cancelled` this way
+  ends its alert (§11.3), as a resolution does. Nothing treats it as
+  success. Whether the phone's Delete uses it is Astation's choice: for
+  now the phone keeps the owner's earlier rule and drops such a task from
+  its list locally.
 
-### 1.6 The result and its details
+### 1.6 The result, its details and the refusal
 
 The result is a `work` result (host-work-v1 `:1031-1058`). Nothing new in
-its shape. `detail` stays display text that clients don't parse; these texts
-are exact.
+its shape. These texts are exact.
+
+**Texts clients may match** (agreed with Astation, #120 7689759379). The
+`deleting: ` prefix, the two texts that carry it, and every `cancelled`
+text below, each `<reason>` and `<why>` included, are contract texts:
+clients may match them, and the vectors pin them (§1.7). A change to one
+needs a new feature name, not a quiet edit. During a deletion the state
+stays `submitted` or `outcome_unknown`, so the detail is the only way to
+show Deleting and hide Stop and Delete, and to tell a recorded deletion
+from an unchanged answer. The `blocked` text stays display text.
 
 | State | `detail` | When |
 |---|---|---|
 | `blocked` | `taking a checkpoint of its workspace` | the checkpoint job runs (§2.1) |
-| `submitted`, `awaiting_result`, `outcome_unknown` | `deleting: stopping its turn` | a deletion waits for the turn's end |
+| `submitted`, `outcome_unknown` | `deleting: stopping its turn` | a deletion waits for the turn's end |
 | the same | `deleting: rolling back its changes` | the checks and the rollback run |
 | `cancelled` | `cancelled before submission` | an unstarted task (today's text) |
 | `cancelled` | `deleted; changes rolled back` | done |
@@ -166,6 +196,44 @@ are exact.
 `<reason>` for **rollback failed**: `a file couldn't be written`, `Git
 failed`.
 
+- **The `deleting: …` detail is stored on the task.** It is written with the
+  deletion in the transaction that records it, and again when the turn's
+  end moves it to `rolling back its changes` (§3.1). So `work_query`
+  returns it, as a repeated `work_delete` does. No event announces a phase:
+  clients learn progress by polling `work_query`. Nothing else replaces the
+  detail while the deletion runs (§1.8).
+- **How a client reads a delete's answer.** A detail starting `deleting: `:
+  a deletion is recorded; poll until the task is `cancelled`. `cancelled`
+  with a text above: deleted (`cancelled before submission`: it hadn't
+  started). Anything else: nothing was recorded, and the state says why
+  (`completed`: the turn ended first, its changes kept).
+
+**The refusal of remote input during a rollback** (§3.4). While a
+deletion's detail reads `deleting: rolling back its changes`, remote input
+to its session is refused with code `busy` and the text `the workspace is
+being rolled back`. Clients may match it to tell it from other `busy`
+answers (agreed with Astation, #120 7689759379); the vectors pin it (§1.7).
+Nothing is recorded and no lease moves, so a client keeps the user's draft
+and sends again once the task settles. Each family carries the text in its
+own field (session-v1 §7, `:807-816`):
+
+| Family | Refused request | The refusal | The text's field |
+|---|---|---|---|
+| session-v1 | `submit` of kind `prompt` (a force send included, session-v1 §J on main `49b7d6a2`) or `model` | `error{re, code: "busy", detail}` | `detail` |
+| chat-v1 | `submit` with `text` | `error{requestId, code: "busy", text}` (agent-chat-api.md `:235`) | `text` |
+| terminal-v1 | `input` | `error{terminal_id, stream_id, code: "busy", message}` (shared-terminal.md `:296`) | `message` |
+
+- **terminal-v1's `message` changes for this refusal only.** Today it is
+  fixed text per code (session-v1 §7, `:813-815`): `busy; try again`
+  (`code_text`, `session_protocol/host.rs:5085`, used by `family_error`,
+  `:4707`). For this refusal it carries the text instead, as chat-v1's
+  `text` already carries a refusal's detail (`:4735`). Every other
+  terminal-v1 refusal keeps its fixed text. The build amends session-v1 §7
+  (§9 task 8).
+- **Not the `written` ack's `error`** (shared-terminal.md `:292-296`): that
+  reports a write dropped at the write boundary. This input is refused at
+  admission, before any write.
+
 ### 1.7 Client core, vectors, compatibility
 
 - **Client core.** `Attached::send` refuses `work_delete` unless the welcome
@@ -178,6 +246,25 @@ failed`.
   in each state; a status of another task answering nothing), the
   independent checker (`scripts/check-r9-vectors.py`), the Swift, Kotlin and
   JS suites.
+- **The contract texts as vector cases** (§1.6; the build adds them to
+  `requests-v1.json`, the refusal's three forms to a host fixture beside
+  `fixtures/family-errors-and-chat-results.json`; the files come with the
+  build):
+
+  | Case | State, `detail` (or the refusal) |
+  |---|---|
+  | A delete of a `queued` or `blocked` task, or of a delegated attempt still `accepted` | `cancelled`, `cancelled before submission` |
+  | A deletion recorded while the turn may run | `submitted`, `deleting: stopping its turn` |
+  | The turn ended, the checks and the rollback run | `submitted`, `deleting: rolling back its changes` |
+  | A deletion of an `outcome_unknown` task whose process is gone | `outcome_unknown`, `deleting: rolling back its changes` |
+  | Rolled back | `cancelled`, `deleted; changes rolled back` |
+  | Nothing differed from the checkpoint | `cancelled`, `deleted; nothing to roll back` |
+  | Terminal input after the first write | `cancelled`, `deleted; changes rolled back while its terminal had input` |
+  | Each reason of §1.6's table, each `no checkpoint (<why>)` included | `cancelled`, `deleted; not rolled back: <reason>` |
+  | A write failed, the changes put back, each reason | `cancelled`, `deleted; rollback failed: <reason>; its changes are kept` |
+  | A write failed, the undo failed too, each reason | `cancelled`, `deleted; rollback failed: <reason>; the workspace is partly restored` |
+  | A delete of an `awaiting_result` task, of one in the capture wait, of a `completed` one | the status unchanged, no `deleting: ` prefix |
+  | Remote input during a rollback, in each family | `busy`, `the workspace is being rolled back` in session-v1's `detail`, chat-v1's `text`, terminal-v1's `message` |
 - **The feature** is listed with the eight host-work features when hosting
   is enabled and healthy (host-work-v1 `:54-58`), in release builds, tied to
   neither `host.delegated` nor `host.turn_results`. It means the host takes
@@ -186,19 +273,27 @@ failed`.
 
 | Combination | Effect |
 |---|---|
-| A host of this build, an SDK before `work_delete` | The SDK can't send it (its own decode refuses the op). A task it queries may read `cancelled` with a `deleted; …` detail, or `submitted` with a `deleting: …` detail, after another client deleted it: known states, display details. Nothing drops a channel. No compatibility gate |
+| A host of this build, an SDK before `work_delete` | The SDK can't send it (its own decode refuses the op). A task it queries may read `cancelled` with a `deleted; …` detail, or `submitted` with a `deleting: …` detail, after another client deleted it: known states, and details it shows as text. Nothing drops a channel. No compatibility gate |
 | A new SDK, an older host | No `host.work_rollback` in the welcome: the client core refuses the send |
 | A downgrade | An older build doesn't read the new tables: move `runtime/host-work.sqlite` aside, as for every downgrade |
+
+No compatibility gate (agreed with Astation, #120 7689759379): the pinned
+core's `WorkStatus::valid` (`host_work.rs` at `d5593d0c`) bounds only the
+detail, and Astation reads the state as a string.
 
 ### 1.8 With the rest of the lifecycle
 
 - **The task bundle** (task-results.md §1.4). With a deletion recorded, the
   turn's end doesn't settle the task: an interrupted turn doesn't make it
   `failed`, `turn interrupted`, and a turn ending `done` doesn't complete it.
-  The deletion settles it. A turn that ended before the deletion was
-  recorded settled the task already, and the delete answers that status.
-  No automatic answer is captured for a deleted task. An explicit reply
-  stays readable with `reply_query`.
+  Nor does a reply's submission complete an `outcome_unknown` one. The
+  deletion settles it. Until then the state stays `submitted` or
+  `outcome_unknown`, with no capture wait and no `awaiting_result`, and its
+  detail stays the deletion's. A turn that ended before the deletion was
+  recorded (its receipt completed) takes no deletion: the delete answers
+  the status as it is, and the task settles as task-results.md §1.4 says
+  (§1.5). No automatic answer is captured for a deleted task. An explicit
+  reply stays readable with `reply_query`.
 - **The session's queue.** The deleted task holds its session until it
   settles, so no host-work task is dispatched there during the rollback.
 - **The deadline.** A delegated task's deadline interrupt and the
@@ -212,6 +307,68 @@ failed`.
   was switched off`. One already rolling back finishes.
 - **A receipt-database fault or a halted session journal:** `busy`.
   Recorded deletions wait for the restart (§3.5).
+
+### 1.9 Other ops during a deletion
+
+Another device, or an older phone, may still press Stop, cancel, complete
+or resolve a task being deleted (Astation's gap, #120 7689759379). The
+answers follow each op's own rules (host-work-v1 §4 "Query, cancel,
+complete", `:1087-1102`; §11.2, `:3375-3386`), with two additions for a
+task with a deletion recorded: `work_interrupt` writes nothing, and
+`work_resolve` is `forbidden`. For such a task (its detail `deleting: …`),
+and once that deletion settled it (`cancelled`, `deleted; …`):
+
+| Op | While the deletion runs | Once it settled |
+|---|---|---|
+| `work_query` | The status, its stored `deleting: …` detail | The `cancelled` status |
+| `reply_query` | A read, as today | The same |
+| `work_delete` | The status as it is (§1.5) | The same |
+| `work_interrupt` | Writes nothing and revokes no lease. The answer is the status as it is, its `deleting: …` detail, never `not running` | Today's rule: `not running`, the task no longer runs (a turn that didn't stop, §3.3, is no longer the task's) |
+| `work_cancel` | `busy`, as for any `submitted` or `outcome_unknown` task | The `cancelled` status, as a cancel of a cancelled task answers |
+| `work_complete` | `busy`, as for those states | `busy`, as for every state but `awaiting_result` and `completed` (host-work-v1 `:1100-1102`) |
+| `work_resolve` | `forbidden` | `forbidden`, as for any task not `outcome_unknown` |
+
+- **Nothing races the deletion.** Each answer changes nothing: it is the
+  status as it is, or a refusal. The deletion's own steps
+  (§3.1) stay the only writes: its interrupt is the turn's one Esc from
+  host-work (§3.2), and after the turn's end the rollback runs with the
+  agent at its prompt, where another Esc would only land on it.
+- **`work_interrupt`** answers the status, not `not running`, so a Stop
+  pressed on another device shows Deleting. A v1 task's is `forbidden`, as
+  today (host-work-v1 `:3420-3424`): only `work_delete` interrupts a v1
+  turn (§3.2).
+- **`work_cancel`** keeps today's `busy`. A client retrying it on its next
+  poll gets the `cancelled` status once the deletion settled.
+- **`work_resolve`** is `forbidden` from the moment the deletion is
+  recorded, not `busy`. A recorded deletion is final and settles the task
+  itself (§1.5), so nothing invites a retry, and the answer is the same
+  before and after the settle. The task's alert ends at the settle (§1.5).
+  The owner's `atem task resolve` refuses it too, naming the deletion.
+- **`work_complete`** of a `work_enqueue` task takes effect only in the
+  publishing window, `awaiting_result` (task-results.md §1.5), which takes
+  no deletion (§1.5). So nothing changes.
+
+### 1.10 What Astation builds
+
+As Astation wrote it (#120 7689759379), on task 1's SDK pin (§9):
+
+- `work_delete` gated on `host.work_rollback`, its answer stored like
+  `work_query`'s.
+- **With the feature:** Delete sends `work_delete` for any unstarted or
+  running task, so there is no cancel-then-`busy` race.
+- **Without it:** an unstarted task uses `work_cancel`, and a running task
+  offers Stop only. Finished tasks are dropped locally, as now.
+- **A running task** shows Stop (keeps its changes) and Delete (undoes them,
+  after a confirmation, §6). While the detail is `deleting: …`, it shows
+  Deleting and no actions.
+- **A deleted task** shows one of: changes undone; nothing to undo; not
+  undone, with the reason; or undo failed (amber). A delete answered
+  `completed` shows "finished first; changes kept".
+- **The refusal** (§1.6): Astation keeps only a refusal's code today
+  (`Sources/Menubar/AtemSessionJournal.swift`). It will show the text and
+  keep the user's draft.
+- **`outcome_unknown`:** the phone keeps the owner's earlier rule and drops
+  such a task from its list locally (§1.5).
 
 ## 2. The checkpoint
 
@@ -360,7 +517,9 @@ touched.
 - **When none can be taken**, the task still runs. Its status doesn't say so
   (its detail is the turn's); `runtime.log` gets one line naming the task,
   workspace and why. A later delete interrupts and cancels, and its detail
-  says `no checkpoint (<why>)`.
+  says `no checkpoint (<why>)`. Later, as an option (Astation, #120
+  7689759379): a running task's detail could say no checkpoint was taken.
+  Not in this version.
 - **Files over 32 MiB that aren't ignored** stop checkpoints in that
   worktree until ignored or committed. Large outputs are usually ignored.
 
@@ -413,7 +572,9 @@ never waits behind a clone or fetch.
    (`delegated/intents.rs:1-14`).
 2. **Interrupt** the turn (§3.2).
 3. **Wait for the turn's end**, bounded (§3.3): the receipt completed, or
-   the chat showing no turn running.
+   the chat showing no turn running. The task's stored detail then becomes
+   `deleting: rolling back its changes` (§1.6), and remote input to the
+   session is refused from then until the settle (§3.4).
 4. **Check** what Atem can know, on the pass (§4.1). A refusal settles the
    task `cancelled` with its reason.
 5. **Roll back**, off the pass, in a job (§5): the task's changes kept
@@ -429,9 +590,9 @@ never waits behind a clone or fetch.
   authority (`SessionHost::host_interrupt`, `session_protocol/host.rs:1773-1797`):
   the turn check, the input epoch, another controller's lease revoked, then
   the Esc, with no receipt (atem-session-v1 `:5454-5466`).
-- **A v1 task (Atem's reading, for Astation).** Today the turn check takes
-  only the `host-work` principal's prompt (`host.rs:1832`), since only a
-  delegated turn runs under it. A v1 task's prompt is the bridge's own
+- **A v1 task** (agreed with Astation, #120 7689759379). Today the turn
+  check takes only the `host-work` principal's prompt (`host.rs:1832`),
+  since only a delegated turn runs under it. A v1 task's prompt is the bridge's own
   submit on the sender's attachment (`host_work_bridge.rs:3516-3535`). For
   `work_delete` only, the check also takes a prompt receipt the bridge
   submitted for a v1 task, by its `receipt_id`. The sender's own lease is
@@ -461,10 +622,13 @@ rule is about tasks, and the session may hold other work.
 The rollback runs with the agent's process alive, once its turn ended:
 Claude Code and Codex write nothing at their prompts.
 
-- **Remote input to the session is refused during the rollback** (Atem's
-  reading, for Astation): a session-v1 `prompt` or `input` submit, a chat-v1
-  `submit` and a terminal-v1 `input` are `busy`, "the workspace is being
-  rolled back". Host-work dispatches nothing there (§1.8).
+- **Remote input to the session is refused during the rollback** (agreed
+  with Astation, #120 7689759379): while the deletion's detail reads
+  `deleting: rolling back its changes`, a session-v1 `submit` of kind
+  `prompt` or `model`, a chat-v1 `submit` with `text` and a terminal-v1
+  `input` are `busy`, with the text and fields of §1.6 ("The refusal of
+  remote input during a rollback"). Host-work dispatches nothing there
+  (§1.8).
 - **Local terminal input isn't fenced**: local input wins (atem-session-v1
   `:455`; `SessionHost::local_input`, `host.rs:1740-1752`). The job checks a
   stop flag just before its first write. The pass raises the flag when the
@@ -487,7 +651,7 @@ anything is dispatched:
 | Phase | At the start |
 |---|---|
 | `stopping`, the task's turn (`WorkRecord::turn_id`, `host_work.rs:1096-1099`) shown ended by the restored chat (its last completed turn, none running), or its process confirmed gone | Go on to the checks. `Runs` is gone with the run (`intents.rs:39-43`), so host-work's own interrupt writes can't all be accounted for: any rise in the input count refuses (§4.1) |
-| `stopping`, anything else (a v1 receipt is `outcome_unknown` after a restart, r8 §I, and its turn may run on) | `cancelled`, `deleted; not rolled back: its turn couldn't be identified after a restart` (Atem's reading, for Astation) |
+| `stopping`, anything else (a v1 receipt is `outcome_unknown` after a restart, r8 §I, and its turn may run on) | `cancelled`, `deleted; not rolled back: its turn couldn't be identified after a restart` (agreed with Astation, #120 7689759379) |
 | `rolling_back` | Finished forward: the same plan from `W` and the kept commit, with no new checks (the decision was made, and part of it may be on disk); hidden temporary files the job left (`.atem-rollback-<task_id>-*`) removed |
 
 - **An orderly stop** kills the job's Git (its `Groups`). The phase stays,
@@ -534,6 +698,8 @@ The docs say so. The safety net is §4.4.
 | Restore only the paths the task's turn changed, each only if it still matches what the task left | Needs a second snapshot at the turn's end. For a delete of a running turn, that end is the delete itself: the snapshot is taken at the same moment as the restore, so it tells the task's changes from nobody else's. It helps only in the publishing window, which the task bundle makes rare. And a partial restore leaves a half-reverted tree (half a refactor) |
 | Ask the user, then overwrite | Not this version: a refusal is final (owner decision 2026-12-14) |
 | **Refuse the whole rollback on any signal** | A rollback is refused where an overwrite might have been fine |
+
+This rule is agreed with Astation (#120 7689759379).
 
 Refusing loses nothing: the task is cancelled either way, its turn stopped,
 and the workspace stays as the task left it, with the checkpoint kept 24 h
@@ -660,11 +826,12 @@ database or a service the task changed.
   on, and its next task gets a checkpoint.
 - **Outside the roots** Atem writes nothing: the roots are the owner's
   bounds (agent-workspaces.md §2).
-- **Astation** can tell beforehand: `workspace_browse` says whether a
-  directory is a Git checkout, and a plain workspace's project key is
-  `local:<name>` (agent-workspaces.md `:168-170`, `:541-542`). So the
-  confirmation can say "stops the task" or "stops the task and undoes its
-  changes".
+- **Astation's confirmation stays neutral** (agreed with Astation, #120
+  7689759379): its task list knows the session, not whether its workspace
+  uses Git, and §4.1's refusals surface only at the delete. So it says
+  "stops it and undoes its changes if Atem can", and the final detail
+  (§1.6) reports the outcome. A running task's detail saying that no
+  checkpoint was taken is a later option (§2.6).
 
 ## 7. Limits to state in the docs
 
@@ -704,43 +871,62 @@ database or a service the task changed.
 
 | # | Task | Files | Size |
 |---|---|---|---|
-| 1 | The wire: `work_delete`, `WORK_ROLLBACK_FEATURE`, `Attached::send`'s gate, the answer's binding; vectors and the independent checker; publish the SDK pin | `crates/atem-client/src/session/host_work.rs`, `designs/protocol/fixtures/host-work/requests-v1.json`, `scripts/check-r9-vectors.py`, the bindings' suites | S |
+| 1 | The wire: `work_delete`, `WORK_ROLLBACK_FEATURE`, `Attached::send`'s gate, the answer's binding; vectors (the contract texts of §1.7 among them) and the independent checker; publish the SDK pin | `crates/atem-client/src/session/host_work.rs`, `designs/protocol/fixtures/host-work/requests-v1.json`, `scripts/check-r9-vectors.py`, the bindings' suites | S |
 | 2 | The checkpoint (blocking): locate, refuse, `status` parsed, raw reads, `fast-import`, `I` and `W`, the store, bounds, pinned configuration. Tests on temp repositories: tracked, staged, untracked, ignored, symlinks, a nested repository, a submodule, a 33 MiB file, a merge in progress, a sparse checkout, a filter that would change bytes, a hook that would leave a marker (never runs), a partial clone (never fetches), a linked worktree, an unborn branch, the owner's repository unchanged byte for byte | `src/runtime/workspaces/checkpoint.rs`, `checkpoint_tests.rs`, `workspaces/git.rs` (a larger output bound) | M |
 | 3 | The restore (blocking): the plan from two checkpoints, files (raw and through Git), deletions under `W`'s ignore rules, the identity guard, the index, HEAD and its branch, the undo from `A`, redo after a crash. Tests: each row of §5.4, directory and file swapped, a symlink in the way, a case-only rename (a case-insensitive filesystem where the runner has one), an un-ignored file never deleted, a write that fails then undone, a redo after each step | `src/runtime/workspaces/rollback.rs`, `rollback_tests.rs` | L |
 | 4 | Records: the `checkpoints` and `work_deletions` tables, retention, orphans at a start, the 2 GiB budget | `src/runtime/host_work.rs` | S |
 | 5 | Dispatch: the checkpoint job before the submit (v1 and delegated), the re-check, the attempt's checkpoint, the first-turn check, the shared mark on session changes | `src/runtime/host_work_bridge.rs`, `delegated/dispatch.rs`, `delegated/attempts.rs`, `workspace_lifecycle.rs`, `workspaces/lifecycle.rs` (`contains` both ways), `collab_bridge.rs` | M |
-| 6 | The delete: the request and its authority, the states of §1.5, the recorded deletion, the interrupt (the v1 receipt in the turn check), shared `Runs`, the pass's phases, the 2-minute bound, the turn's end deferring to the deletion (with the task bundle), remote input refused during a rollback, the stop flag, the settle and its details, recovery (§3.5), `restart` refused | a new `src/runtime/work_delete.rs`, `host_work_bridge.rs`, `delegated/authority.rs`, `delegated/intents.rs`, `delegated/recovery.rs`, `session_protocol/host.rs` (and `host_work_tests.rs`), `host_bridge.rs`, `server.rs` | L |
-| 7 | Binary tests with a fake agent editing a temp Git workspace: a v1 and a delegated delete mid-turn rolled back (an edit, a new file, a deletion, a commit on its branch, a symlink); terminal input refuses; another session refuses; a plain directory cancels without a rollback; a crash point `crash_during_rollback` finished forward; a read-only file undone; an agent that doesn't stop | a new `tests/work_delete_binary.rs`, `tests/support/delegated.rs`, `runtime/test_hooks.rs` | M |
-| 8 | Documents | host-work-v1 (§1's table, §2's ops, §4 a "Delete" part and the Status table's `cancelled`, §7, §11.6 details), atem-session-v1 R9.14 item 5, agent-workspaces.md (§3 "Checkpoints", §7's table), agent-hosting.md, task-results.md §1.4 (the deletion's precedence), AGENTS.md, designs/README.md | M |
+| 6 | The delete: the request and its authority, the states of §1.5 (a task whose turn ended answered unchanged), the recorded deletion and its stored detail, the interrupt (the v1 receipt in the turn check), shared `Runs`, the pass's phases, the 2-minute bound, the turn's end deferring to the deletion (with the task bundle), remote input refused during a rollback with §1.6's text in each family's field (the refusal fixture), the other ops during a deletion (§1.9), the stop flag, the settle and its details, recovery (§3.5), `restart` refused | a new `src/runtime/work_delete.rs`, `host_work_bridge.rs`, `delegated/authority.rs`, `delegated/intents.rs`, `delegated/interrupts.rs`, `delegated/resolve.rs`, `delegated/owner.rs`, `delegated/recovery.rs`, `session_protocol/host.rs` (and `host_work_tests.rs`), `host_bridge.rs`, `server.rs` | L |
+| 7 | Binary tests with a fake agent editing a temp Git workspace: a v1 and a delegated delete mid-turn rolled back (an edit, a new file, a deletion, a commit on its branch, a symlink); terminal input refuses; another session refuses; a plain directory cancels without a rollback; a crash point `crash_during_rollback` finished forward; a read-only file undone; an agent that doesn't stop; a delete of an `awaiting_result` task changes nothing; remote input refused with the text in each family; `work_interrupt`, `work_cancel`, `work_resolve` and `work_complete` during a deletion and after it | a new `tests/work_delete_binary.rs`, `tests/support/delegated.rs`, `runtime/test_hooks.rs` | M |
+| 8 | Documents | host-work-v1 (§1's table, §2's ops, §4 a "Delete" part, the Status table's `cancelled` and the contract texts, "Query, cancel, complete" during a deletion, §7, §11.2's `work_interrupt` and `work_resolve` during a deletion, §11.6 details), atem-session-v1 (R9.14 item 5; §7: terminal-v1's `message` for the rollback's refusal), agent-chat-api.md and shared-terminal.md (the refusal), agent-workspaces.md (§3 "Checkpoints", §7's table), agent-hosting.md, task-results.md §1.4 (the deletion's precedence), AGENTS.md, designs/README.md | M |
 
 Task 1 lands first, as its own PR, so its SDK pin precedes a host with task
 6. Tasks 2 to 4 are independent of the wire.
 
 ## 10. Readings and questions
 
-**For Astation's agreement** (marked above):
+**Answered by Astation, #120 7689759379:** every reading is agreed. Items
+4 and 7 came with requests and item 9 with a note, all taken above; the
+gap Astation named is filled in §1.9.
 1. `work_delete {task_id}` under `notify`, feature `host.work_rollback`;
-   keyed by `task_id`, no `request_id`.
+   keyed by `task_id`, no `request_id`. Agreed (a repeat while one is
+   pending is already deduplicated).
 2. Who: the sender with current authority holding `interrupt`; the owner for
-   delegated tasks only (§1.4).
+   delegated tasks only (§1.4). Agreed: the phone is both sender and owner,
+   and §3.2's revocation of its chat lease is fine.
 3. Which tasks: `work_enqueue` tasks only; host senders' selector tasks
-   (UUID v5) not in this version.
-4. The answer is a `work` status: a settled task's unchanged; `submitting`
-   `busy`; the `deleting: …` details while it runs; `cancelled` for a
-   started task, with the detail texts of §1.6.
+   (UUID v5) not in this version. Agreed.
+4. The answer is a `work` status: `submitting` `busy`; the `deleting: …`
+   details while it runs; `cancelled` for a started task, with the detail
+   texts of §1.6. Agreed, with two changes, taken: the `deleting: ` prefix
+   and every `cancelled` text are contract texts with vectors, the
+   `deleting: …` detail stored so `work_query` returns it (§1.6, §1.7); and
+   `awaiting_result`, like a settled task and the capture wait, answers its
+   status unchanged, with no rollback (§1.5).
 5. An `outcome_unknown` task whose process is confirmed gone may be deleted,
-   ending its alert (§1.5).
+   ending its alert (§1.5). Agreed as host behaviour; whether the phone
+   uses it is Astation's choice (§1.10).
 6. The interrupt of a v1 task's turn with host authority, for `work_delete`
-   only (session-v1 R9.14 item 5 extended, §3.2).
+   only (session-v1 R9.14 item 5 extended, §3.2). Agreed.
 7. Remote input to a session refused `busy` during its rollback (§3.4).
+   Agreed, with a request, taken: the text and the field carrying it in
+   each family (§1.6).
 8. A deletion's turn not identified after a restart cancels without a
-   rollback (§3.5).
+   rollback (§3.5). Agreed.
 9. No rollback without Git or outside a workspace; the delete still cancels
-   (§6).
+   (§6). Agreed, with a note, taken: the confirmation stays neutral and the
+   detail reports the outcome (§6); a running task's detail saying no
+   checkpoint was taken is a later option (§2.6).
 10. The rule of §4.3: refuse the whole rollback on any signal; no partial
-    rollback.
-11. No compatibility gate: an older SDK sees known states and display
-    details only (§1.7).
+    rollback. Agreed.
+11. No compatibility gate: an older SDK sees known states and details only
+    (§1.7). Agreed.
+12. The gap: what `work_interrupt`, `work_cancel`, `work_resolve` and
+    `work_complete` answer for a task being deleted. Atem's answer, §1.9:
+    the status unchanged or the op's refusal, never a write that races the
+    deletion.
+
+Open: none.
 
 **Owner decisions (2026-12-14):**
 1. **A refused rollback is final.** When something else may have changed the workspace (§4.1), the task is cancelled with its changes kept, and the detail says why. No later op overwrites. `runtime.log` names the kept commits for a manual restore.
