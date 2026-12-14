@@ -3863,6 +3863,11 @@ fn bounds_lines(config: &Config) -> Vec<String> {
     lines
 }
 
+/// What `atem runtime check` says of the implied route, before the routes
+/// (designs/task-results.md §2.5): natives' tasks need none of them.
+const DIRECT_ROUTE_LINE: &str = "Tasks from native members holding control: any live session \
+     (route direct; no route needed).";
+
 pub fn check(dir: &Path) -> Result<()> {
     let paired = paired_member(dir);
     let config = validate(dir)?;
@@ -3912,6 +3917,7 @@ pub fn check(dir: &Path) -> Result<()> {
             println!("{line}");
         }
     }
+    println!("{DIRECT_ROUTE_LINE}");
     println!("{} notification route(s).", config.routes.len());
     for route in &config.routes {
         for line in route_lines(route, &named) {

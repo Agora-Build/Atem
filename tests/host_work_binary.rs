@@ -541,6 +541,11 @@ fn wait_detail(dev: &mut Dev, r: &mut Router, tid: &Value, expected: &str) {
 /// Task `tid`'s status as `runtime/host-work.sqlite` stores it (whether
 /// or not its sender may still read it).
 fn stored(rig: &Rig, tid: &Value) -> Value {
+    stored_work(rig, tid)["status"].clone()
+}
+
+/// The task's whole record, as the host-work store keeps it.
+fn stored_work(rig: &Rig, tid: &Value) -> Value {
     let db =
         rusqlite::Connection::open(rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
@@ -551,7 +556,7 @@ fn stored(rig: &Rig, tid: &Value) -> Value {
             |r| r.get(0),
         )
         .unwrap();
-    serde_json::from_str::<Value>(&record).unwrap()["status"].clone()
+    serde_json::from_str::<Value>(&record).unwrap()
 }
 
 fn wait_stored(rig: &Rig, tid: &Value, state: &str, detail: &str) {
@@ -2644,7 +2649,41 @@ fn runtime_check_lists_collaboration_consent_and_labels() {
     ] {
         assert!(out.contains(text), "missing {text}: {out}");
     }
+    // Natives' tasks need no route (designs/task-results.md §2.5): said
+    // before the routes.
+    let direct = out
+        .find(
+            "Tasks from native members holding control: any live session (route direct; no route needed).",
+        )
+        .unwrap_or_else(|| panic!("no direct line: {out}"));
+    assert!(
+        direct < out.find("notification route(s).").unwrap(),
+        "{out}"
+    );
     assert!(rig.sandbox.runtime_pid().is_none());
+
+    // `direct` is reserved: a route or a profile of that id is refused,
+    // naming it (hosting stays off until the owner renames it).
+    for (from, to, error) in [
+        (
+            "[[routes]]\nid = \"backend\"",
+            "[[routes]]\nid = \"direct\"",
+            "route `direct`: the id is reserved for native members' tasks; rename the route",
+        ),
+        (
+            "\"backend\"",
+            "\"direct\"",
+            "profile `direct`: the id is reserved for native members' tasks; rename the profile",
+        ),
+    ] {
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "{text}");
+        private(&path, &text.replace(from, to));
+        let (out, err, ok) = rig.sandbox.atem(&["runtime", "check"]);
+        assert!(!ok, "{out}{err}");
+        assert!(err.contains(error), "{err}");
+        private(&path, &text);
+    }
 }
 
 #[test]
@@ -3777,14 +3816,18 @@ fn host_routes(dev: &mut Dev, r: &mut Router, named: Option<&Value>) -> Value {
 
 /// `host_routes` (`host.routes`, agreed with Astation, #120 comment
 /// 7370905131) over an r9 channel, as a task composer uses it: the welcome
-/// lists it; a native holding `control` that the route names reads the
-/// route, its current revision, its profile's label and the live session
-/// it matches (also asked for that session alone; another process
-/// generation `forbidden`), never the route's principals; a native the
-/// route doesn't name reads none, one with `view` only is `forbidden`.
-/// The owner approves a new revision in `runtime.toml`: the next read
-/// shows it, `work_enqueue` with the old one is `forbidden` (the client
-/// reads again) and with the new one is queued.
+/// lists it; a service the route names reads the route, its current
+/// revision, its profile's label and the live session it matches (also
+/// asked for that session alone; another process generation `forbidden`),
+/// never the route's principals. A native holding `control` reads the
+/// implied route `direct` alone, whether a route names it or not
+/// (designs/task-results.md §2.2, agreed with Astation, #120 7689758065);
+/// one with `view` only is `forbidden`. The owner approves a new revision
+/// in `runtime.toml`: the service's next read shows it, its `work_enqueue`
+/// with the old one is `forbidden` (the client reads again) and with the
+/// new one is queued; the owner's read is `direct` as before, and its
+/// `work_enqueue` through a route that names it still queues (a task
+/// composed before).
 #[test]
 fn a_composer_reads_its_routes_and_reads_again_after_a_revision_change() {
     let rig = Rig::new("claude");
@@ -3808,10 +3851,13 @@ fn a_composer_reads_its_routes_and_reads_again_after_a_revision_change() {
         json!({"kind":"routes","routes":[{"id":"backend","revision":revision,
             "profile_id":"backend","label":"Backend","sessions":session}]})
     };
+    let direct = json!({"kind":"routes","routes":[{"id":"direct","revision":1,
+        "profile_id":"direct","label":"Any session","sessions":session}]});
+    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
     // Its session is listed once the host knows its launch project.
     let deadline = Instant::now() + WAIT;
     loop {
-        let read = host_routes(&mut owner, &mut r, None);
+        let read = host_routes(&mut service, &mut r, None);
         if read["result"] == route(1) {
             assert!(!read.to_string().contains("principals"), "{read}");
             break;
@@ -3820,24 +3866,28 @@ fn a_composer_reads_its_routes_and_reads_again_after_a_revision_change() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(
-        host_routes(&mut owner, &mut r, Some(&launch))["result"],
+        host_routes(&mut service, &mut r, Some(&launch))["result"],
         route(1)
     );
     let mut other = launch.clone();
     other["process_gen"] = json!(uuid());
     assert_eq!(
+        host_routes(&mut service, &mut r, Some(&other))["code"],
+        "forbidden"
+    );
+    // Natives holding `control`, the route naming them or not: `direct`
+    // alone. `view` alone is no `notify`.
+    assert_eq!(host_routes(&mut owner, &mut r, None)["result"], direct);
+    assert_eq!(
+        host_routes(&mut owner, &mut r, Some(&launch))["result"],
+        direct
+    );
+    assert_eq!(
         host_routes(&mut owner, &mut r, Some(&other))["code"],
         "forbidden"
     );
-    // A service the route names reads it too; a native it doesn't name
-    // reads none; `view` alone is no `notify`.
-    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    assert_eq!(host_routes(&mut service, &mut r, None)["result"], route(1));
     let mut unnamed = Dev::new(&mut r, &rig.log, "unapproved", false);
-    assert_eq!(
-        host_routes(&mut unnamed, &mut r, None)["result"],
-        json!({"kind":"routes","routes":[]})
-    );
+    assert_eq!(host_routes(&mut unnamed, &mut r, None)["result"], direct);
     let mut viewer = Dev::new(&mut r, &rig.log, "messenger", false);
     assert_eq!(host_routes(&mut viewer, &mut r, None)["code"], "forbidden");
 
@@ -3852,22 +3902,89 @@ fn a_composer_reads_its_routes_and_reads_again_after_a_revision_change() {
     );
     let deadline = Instant::now() + WAIT;
     loop {
-        let read = host_routes(&mut owner, &mut r, Some(&launch));
+        let read = host_routes(&mut service, &mut r, Some(&launch));
         if read["result"] == route(2) {
             break;
         }
         assert!(Instant::now() < deadline, "never revision 2: {read}");
         std::thread::sleep(Duration::from_millis(100));
     }
+    assert_eq!(host_routes(&mut owner, &mut r, None)["result"], direct);
     // The revision read before is refused; the one read again is taken.
-    let stale = enqueue(&mut owner, &mut r, &task(&launch, "under revision one"));
+    let stale = enqueue(&mut service, &mut r, &task(&launch, "under revision one"));
     assert_eq!(stale["code"], "forbidden", "{stale}");
-    let current = owner.request(
+    let current = service.request(
         &mut r,
         json!({"op":"work_enqueue","host":host(),"route_id":"backend","route_revision":2,
             "task":task(&launch, "under revision two")}),
     );
     assert_eq!(current["result"]["work"]["state"], "queued", "{current}");
+    let composed_before = owner.request(
+        &mut r,
+        json!({"op":"work_enqueue","host":host(),"route_id":"backend","route_revision":2,
+            "task":task(&launch, "the owner's, through the route")}),
+    );
+    assert_eq!(
+        composed_before["result"]["work"]["state"], "queued",
+        "{composed_before}"
+    );
+}
+
+/// A native holding `control` sends a task with no route
+/// (designs/task-results.md §2, agreed with Astation, #120 7689758065):
+/// `host_routes` lists `direct` with its session, `work_enqueue` names it
+/// at revision 1 and the task runs over the native's own channel (v1),
+/// awaiting its result at its turn's end; another revision is `forbidden`,
+/// and so is `direct` from a service, which reads only its configured
+/// route.
+#[test]
+fn a_native_sends_a_task_through_direct() {
+    let rig = Rig::new("claude");
+    let mut r = Router::new(&rig.astation);
+    let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
+    let rid = uuid();
+    owner.launch(&mut r, &rid, &rig.sandbox.home);
+    let launch = owner.launched(&mut r, &rid);
+    let session = json!({"session_id":launch["session_id"],"process_gen":launch["process_gen"]});
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let read = host_routes(&mut owner, &mut r, None);
+        if read["result"]["routes"][0]["sessions"] == json!([session]) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never listed: {read}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let direct = |revision: u64, text: &str| {
+        json!({"op":"work_enqueue","host":host(),"route_id":"direct","route_revision":revision,
+            "task":task(&launch, text)})
+    };
+    let refused = owner.request(&mut r, direct(2, "under revision two"));
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
+    let refused = service.request(&mut r, direct(1, "the service's"));
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+    let routes = host_routes(&mut service, &mut r, None);
+    assert_eq!(routes["result"]["routes"][0]["id"], "backend", "{routes}");
+    let t = direct(1, "a task with no route");
+    let queued = owner.request(&mut r, t.clone());
+    assert_eq!(queued["result"]["work"]["state"], "queued", "{queued}");
+    within("the prompt", || {
+        input(&rig).contains("a task with no route")
+    });
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
+    wait_state(&mut owner, &mut r, &t["task"]["task_id"], "awaiting_result");
+    let stored = stored_work(&rig, &t["task"]["task_id"]);
+    assert_eq!(
+        (
+            &stored["route_id"],
+            &stored["route_revision"],
+            &stored["profile_id"],
+            &stored["profile_revision"]
+        ),
+        (&json!("direct"), &json!(1), &json!("direct"), &json!(1)),
+        "{stored}"
+    );
 }
 
 /// `ask()` again while its answer is `busy` with `detail` (what the
@@ -3989,39 +4106,47 @@ fn a_native_browses_launches_into_a_workspace_and_finds_its_session() {
         home(&again),
         json!({"name":"home","git":false,"workspace_id":workspace["id"],"in_use":true})
     );
-    // `host_routes` still lists the route with the session, the ordinary
-    // reply exactly as before; asked for the workspace form (the welcome
-    // lists both features), each session names its workspace.
+    // `host_routes` lists the session on `direct` to the owner, a native
+    // holding `control` (designs/task-results.md §2.2), and on the route
+    // to the service it names, the ordinary reply exactly as before; asked
+    // for the workspace form (the welcome lists both features), each
+    // session names its workspace.
     let session = json!({"session_id":launch["session_id"],"process_gen":launch["process_gen"]});
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let read = host_routes(&mut owner, &mut r, None);
-        if read["result"]["routes"][0]["sessions"] == json!([session]) {
-            assert_eq!(
-                read["result"],
-                json!({"kind":"routes","routes":[{"id":"backend","revision":1,
-                    "profile_id":"backend","label":"Backend","sessions":[session]}]})
-            );
-            break;
+    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
+    let routed = |id: &str, label: &str, sessions: Value| json!([{"id":id,"revision":1,"profile_id":id,"label":label,"sessions":sessions}]);
+    for (dev, id, label) in [
+        (&mut owner, "direct", "Any session"),
+        (&mut service, "backend", "Backend"),
+    ] {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let read = host_routes(dev, &mut r, None);
+            if read["result"]["routes"][0]["sessions"] == json!([session]) {
+                assert_eq!(
+                    read["result"],
+                    json!({"kind":"routes","routes":routed(id, label, json!([session]))})
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "never routed: {read}");
+            std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(Instant::now() < deadline, "never routed: {read}");
-        std::thread::sleep(Duration::from_millis(100));
+        let mut placed = session.clone();
+        placed["workspace_id"] = workspace["id"].clone();
+        let expected =
+            json!({"kind":"workspace_routes","routes":routed(id, label, json!([placed]))});
+        let opted = dev.request(
+            &mut r,
+            json!({"op":"host_routes","host":host(),"include_workspace":true}),
+        );
+        assert_eq!(opted["result"], expected, "{opted}");
+        let named = dev.request(
+            &mut r,
+            json!({"op":"host_routes","host":host(),"include_workspace":true,
+                "session_id":launch["session_id"],"process_gen":launch["process_gen"]}),
+        );
+        assert_eq!(named["result"], expected, "{named}");
     }
-    let mut placed = session.clone();
-    placed["workspace_id"] = workspace["id"].clone();
-    let expected = json!({"kind":"workspace_routes","routes":[{"id":"backend","revision":1,
-        "profile_id":"backend","label":"Backend","sessions":[placed]}]});
-    let opted = owner.request(
-        &mut r,
-        json!({"op":"host_routes","host":host(),"include_workspace":true}),
-    );
-    assert_eq!(opted["result"], expected, "{opted}");
-    let named = owner.request(
-        &mut r,
-        json!({"op":"host_routes","host":host(),"include_workspace":true,
-            "session_id":launch["session_id"],"process_gen":launch["process_gen"]}),
-    );
-    assert_eq!(named["result"], expected, "{named}");
     // `view` alone is no `launch`.
     let mut viewer = Dev::new(&mut r, &rig.log, "messenger", false);
     let refused = viewer.request(&mut r, json!({"op":"workspace_list","host":host()}));
@@ -4201,9 +4326,11 @@ fn a_projects_scoped_service_browses_lists_and_launches_only_its_projects() {
 
 /// Reviews M5 and M8 in the real runtime: a local session in a workspace
 /// root itself, and one outside every root, run in no workspace, and no
-/// route lists either (one in a workspace under the root is listed). A
-/// runtime that adopts them says so, once each, in runtime.log: they run
-/// in no workspace, and no route reaches them until launched again in one.
+/// configured route lists either (one in a workspace under the root is
+/// listed). `direct`, a native's (designs/task-results.md §2.2), lists all
+/// three, and its workspace form only the one in a workspace. A runtime
+/// that adopts them says so, once each, in runtime.log: they run in no
+/// workspace, and no route reaches them until launched again in one.
 #[test]
 fn sessions_in_no_workspace_are_in_no_route_and_said_so_at_adoption() {
     let mut rig = Rig::new("claude");
@@ -4217,17 +4344,21 @@ fn sessions_in_no_workspace_are_in_no_route_and_said_so_at_adoption() {
     let inside = local_session_in(&rig, "inside", &rig.sandbox.home);
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
-    let deadline = Instant::now() + WAIT;
-    let listed = loop {
-        let read = host_routes(&mut owner, &mut r, None);
-        let sessions: Vec<String> = read["result"]["routes"][0]["sessions"]
+    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
+    let sessions_of = |read: &Value| -> Vec<String> {
+        read["result"]["routes"][0]["sessions"]
             .as_array()
             .map(|s| {
                 s.iter()
                     .map(|s| s["session_id"].as_str().unwrap().to_string())
                     .collect()
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    };
+    let deadline = Instant::now() + WAIT;
+    let listed = loop {
+        let read = host_routes(&mut service, &mut r, None);
+        let sessions = sessions_of(&read);
         if sessions.contains(&inside) {
             break sessions;
         }
@@ -4236,7 +4367,26 @@ fn sessions_in_no_workspace_are_in_no_route_and_said_so_at_adoption() {
     };
     assert!(!listed.contains(&in_root), "{listed:?}");
     assert!(!listed.contains(&elsewhere), "{listed:?}");
-    drop((r, owner));
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let read = host_routes(&mut owner, &mut r, None);
+        let sessions = sessions_of(&read);
+        if [&in_root, &elsewhere, &inside]
+            .iter()
+            .all(|sid| sessions.contains(sid))
+        {
+            assert_eq!(read["result"]["routes"][0]["id"], "direct", "{read}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "never on direct: {read}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let placed = owner.request(
+        &mut r,
+        json!({"op":"host_routes","host":host(),"include_workspace":true}),
+    );
+    assert_eq!(sessions_of(&placed), [inside.clone()], "{placed}");
+    drop((r, owner, service));
     rig.restart();
     within("the adoptions said", || {
         let log = runtime_log(&rig);
