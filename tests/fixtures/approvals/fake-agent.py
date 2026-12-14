@@ -25,6 +25,21 @@
 #                       arriving that the shared fixtures name (event
 #                       "transcribed <n>")
 #   run-<n>.json        {argv}: run as its own child, to its end (run-<n>.out)
+#   queue               Claude Code 2.1.302's queue (its content "tool", the
+#                       default, or "text"): a paste while a turn runs is no
+#                       new turn; its UserPromptSubmit fires at once (its
+#                       prompt_id the running turn's) with a queue-operation
+#                       enqueue line ("queued <text>"). When the running turn
+#                       completes, "tool" input was taken at a tool boundary:
+#                       a queue-operation remove and a queued_command
+#                       attachment in that turn, before its end; "text" input
+#                       waits for the end, then is a user entry of its own
+#                       (promptSource "queued", no hook), the next turn
+#                       ("dequeued <turn> <text>")
+#   question-<n>        Claude's AskUserQuestion: its PreToolUse fires and its
+#                       selector is drawn ("question <n>"); answer-<n> ends
+#                       the call (PostToolUse, the screen cleared; "answered
+#                       <n>")
 # What it saw, in $FAKE_DIR: argv (its arguments, a JSON list), input (every
 # byte its terminal delivered),
 # events (one line per thing it did: "started", "input <bytes>", "asked <n>", "answer <n>
@@ -260,6 +275,12 @@ def signed_out(turn):
 
 transcribed = 0
 commands_run = set()
+queued = []  # (text, stamp, mode) of input Claude queued during the turn
+asked, questions = set(), set()
+
+def stamp_now():
+    now = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + ".%03dZ" % (int(now * 1000) % 1000)
 START, END = b"\x1b[200~", b"\x1b[201~\r"
 buf = b""
 while True:
@@ -286,6 +307,17 @@ while True:
             # (only when the test asks: `echo` in the control directory).
             if os.path.exists(os.path.join(ctl, "echo")):
                 os.write(1, text.replace("\n", "\r\n").encode("utf-8") + b"\r\n")
+            queue = os.path.join(ctl, "queue")
+            if settings and turns and os.path.exists(queue):
+                # Claude Code 2.1.302 queues input written during a turn.
+                mode = open(queue).read().strip() or "tool"
+                stamp = stamp_now()
+                fire("UserPromptSubmit", {"prompt": text, "prompt_id": turns[0]})
+                log({"type": "queue-operation", "operation": "enqueue", "timestamp": stamp,
+                     "content": text})
+                queued.append((text, stamp, mode))
+                events.write("queued %s\n" % text)
+                continue
             n_turns += 1
             turn = "turn-%d" % n_turns
             fire("UserPromptSubmit", {"prompt": text, "prompt_id": turn})
@@ -340,11 +372,47 @@ while True:
     if turns and os.path.exists(complete):
         os.remove(complete)
         turn = turns.pop(0)
+        later = [q for q in queued if q[2] == "text"]
+        for k, (text, stamp, _) in enumerate([q for q in queued if q[2] != "text"]):
+            # Taken at a tool boundary, inside the turn: no user entry.
+            log({"type": "queue-operation", "operation": "remove", "content": text,
+                 "reason": "absorbed_mid_turn"})
+            log({"type": "attachment", "uuid": "q-%s-%d" % (turn, k), "timestamp": stamp,
+                 "attachment": {"type": "queued_command", "prompt": text, "commandMode": "prompt",
+                                "timestamp": stamp, "humanTurn": True}})
+        queued = []
         log({"type": "assistant", "uuid": "a-" + turn, "promptId": turn,
              "message": {"id": "msg-" + turn, "role": "assistant",
                          "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"}})
         fire("Stop", {})
         events.write("completed %s\n" % turn)
+        for text, _, _ in later:
+            # Queued during the text: the next turn's prompt, no hook.
+            log({"type": "queue-operation", "operation": "dequeue"})
+            n_turns += 1
+            turn = "turn-%d" % n_turns
+            log({"type": "user", "uuid": "u-%d" % n_turns, "promptId": turn, "promptSource": "queued",
+                 "message": {"role": "user", "content": text}})
+            turns.append(turn)
+            events.write("dequeued %s %s\n" % (turn, text))
+    for name in sorted(os.listdir(ctl)):
+        if name.startswith("question-") and name[9:] not in asked:
+            n = name[9:]
+            asked.add(n)
+            questions.add(n)
+            fire("PreToolUse", {"tool_name": "AskUserQuestion", "tool_use_id": "toolu-q" + n,
+                                "tool_input": {"questions": [{"question": "Which one?"}]}})
+            os.write(1, "Which one?\r\n\u276f 1. Red\r\n  2. Blue\r\n  3. Chat about this\r\n\r\n"
+                        "Enter to select \u00b7 \u2191/\u2193 to navigate \u00b7 Esc to cancel\r\n".encode("utf-8"))
+            events.write("question %s\n" % n)
+        if name.startswith("answer-") and name[7:] in questions:
+            n = name[7:]
+            questions.discard(n)
+            os.remove(os.path.join(ctl, name))
+            fire("PostToolUse", {"tool_name": "AskUserQuestion", "tool_use_id": "toolu-q" + n,
+                                 "tool_response": {"answers": {"Which one?": "Red"}}})
+            os.write(1, b"\x1b[2J\x1b[H")
+            events.write("answered %s\n" % n)
     for name in sorted(os.listdir(ctl)):
         if name.startswith("ask-") and name.endswith(".json"):
             n = int(name[4:-5])
