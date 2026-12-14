@@ -1419,9 +1419,10 @@ impl HostBridge {
     }
 
     /// The keyed hashes of the sessions' launch projects (never waiting
-    /// for the cred agent): once a session's become known, its descriptor
-    /// goes out again, so attachments whose `projects` scope now holds it
-    /// see it (§R9.6; out-of-scope ones still get nothing).
+    /// for the cred agent): once a session's hashes change, the session
+    /// host is given them and its descriptor goes out again, so attachments
+    /// whose `projects` scope now holds it see it (§R9.6; out-of-scope ones
+    /// still get nothing).
     fn project_pass(&mut self, cx: &mut Cx) {
         if !self.project_unread.is_empty()
             && let Some(state) = self.dir.parent()
@@ -1457,7 +1458,8 @@ impl HostBridge {
             ));
         }
         for sid in self.projects.pass(&kids, Instant::now()) {
-            self.host.registry_resend(&sid);
+            let hashes = self.projects.hashes_of(&sid);
+            self.host.registry_rescope(&sid, hashes);
             let effects = self.host.take_effects();
             self.r9_exec(effects, cx);
         }

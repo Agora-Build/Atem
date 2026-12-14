@@ -1869,6 +1869,9 @@ impl R9Host {
             self.reply_and_close(handle, frame, reason::CLOSED);
             return effects;
         }
+        // Its scope decides which sessions' changes the session host
+        // announces to it (`scoped`'s rule, §R9.6).
+        parts.host.scope_attachment(&attachment, authority.clone());
         let (controller_session, _) = match parts.host.welcome_r9(&attachment, parts.now.mono) {
             Ok(welcomed) => welcomed,
             Err(code) => {
@@ -3377,20 +3380,6 @@ impl R9Host {
                     .map(|(kid, _)| kid.to_string())
             })
             .collect()
-    }
-
-    /// Whether the r9 attachment `att` may see session `sid` (`scoped`'s
-    /// rule: an unscoped principal sees every session, a scoped one those
-    /// its scope covers). False for an attachment that isn't open.
-    pub fn sees_session(
-        &self,
-        att: &str,
-        sid: &str,
-        projects: &dyn ProjectScope,
-        host_id: &str,
-    ) -> bool {
-        self.authority_of(att)
-            .is_some_and(|a| a.session_in_scope(host_id, sid, &|e| projects.matches(sid, e)))
     }
 
     /// Whether the r9 attachment `att` may see approvals (cards, rules):

@@ -534,10 +534,20 @@ fn welcome(rig: &mut Rig, handle: &str) -> Welcome {
 
 // ── Admission ──
 
-/// `sees_session`, `scoped`'s rule for one session (`session.last_message`
-/// sends an update only to an attachment that may see it): a native sees
-/// every session, a service scoped to `SID` only that one, and an
-/// attachment that isn't open none.
+/// The r9 attachment `principal` speaks for.
+fn attachment_of(rig: &Rig, principal: &str) -> String {
+    rig.engine
+        .attachments()
+        .into_iter()
+        .find(|(_, p)| p == principal)
+        .map(|(a, _)| a)
+        .unwrap()
+}
+
+/// The session host's `sees_session`, `scoped`'s rule for one session,
+/// with the authority r9 admission gave each attachment: a native sees
+/// every session, a service scoped to `SID` only that one, an attachment
+/// that isn't there none.
 #[test]
 fn an_attachment_sees_only_the_sessions_its_scope_covers() {
     let mut rig = Rig::new();
@@ -545,32 +555,115 @@ fn an_attachment_sees_only_the_sessions_its_scope_covers() {
     rig.connect("ch-phone", phone());
     rig.advance(1000);
     rig.connect("ch-bot", bot());
-    let attachment = |rig: &Rig, principal: &str| {
-        rig.engine
-            .attachments()
-            .into_iter()
-            .find(|(_, p)| p == principal)
-            .map(|(a, _)| a)
-            .unwrap()
-    };
-    let phone = attachment(&rig, "member:dev-phone");
-    let bot = attachment(&rig, "service:svc-bot");
+    let phone = attachment_of(&rig, "member:dev-phone");
+    let bot = attachment_of(&rig, "service:svc-bot");
     for sid in [SID, SID_B] {
-        assert!(
-            rig.engine.sees_session(&phone, sid, &NoProjects, HOST),
-            "{sid}"
-        );
+        assert!(rig.rt.host.sees_session(&phone, sid), "{sid}");
     }
-    assert!(rig.engine.sees_session(&bot, SID, &NoProjects, HOST));
-    assert!(!rig.engine.sees_session(&bot, SID_B, &NoProjects, HOST));
-    assert!(
-        !rig.engine
-            .sees_session(&bot, SID, &NoProjects, "host-other")
+    assert!(rig.rt.host.sees_session(&bot, SID));
+    assert!(!rig.rt.host.sees_session(&bot, SID_B));
+    assert!(!rig.rt.host.sees_session("no-such-attachment", SID));
+}
+
+/// Every `session_changed` the host makes (an activity, a model, a lease)
+/// goes only to the subscribed attachments whose scope covers the session
+/// (§4: `seq` counts what this attachment received, so changes to
+/// sessions it can't see never create gaps): the bot, scoped to `SID`,
+/// spends no `seq` on `SID_B`'s, and gets `SID`'s next change at its
+/// snapshot's `seq` + 1; the phone, which sees both, gets each once.
+#[test]
+fn host_changes_spend_no_seq_of_an_attachment_out_of_scope() {
+    let mut rig = Rig::new();
+    rig.link_up();
+    rig.connect("ch-phone", phone());
+    rig.advance(1000);
+    rig.connect("ch-bot", bot());
+    let snapshot = |rig: &mut Rig, handle: &str| -> u64 {
+        let mono = rig.now.host.mono_ms;
+        let (_, frame) = rig.attached(handle).list(mono).unwrap();
+        rig.send_frame(handle, &frame);
+        rig.events(handle)
+            .into_iter()
+            .find_map(|e| match e {
+                CEvent::Session(m) => match m.op {
+                    R8Op::Sessions { seq, .. } => Some(seq),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("a sessions reply")
+    };
+    let changes = |rig: &mut Rig, handle: &str| -> Vec<(String, u64)> {
+        rig.pump();
+        rig.events(handle)
+            .into_iter()
+            .filter_map(|e| match e {
+                CEvent::Session(m) => match m.op {
+                    R8Op::SessionChanged {
+                        seq, descriptor, ..
+                    } => Some((descriptor.session_id, seq)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    let phone_seq = snapshot(&mut rig, "ch-phone");
+    let bot_seq = snapshot(&mut rig, "ch-bot");
+    let wall = rig.now.host.wall_ms;
+
+    // `SID_B`'s activity, then its model: the phone gets each, the bot
+    // nothing.
+    let fx = rig
+        .rt
+        .host
+        .set_activity(SID_B, r8::Activity::Working, wall)
+        .unwrap();
+    rig.run(|_, _| ((), fx));
+    let fx = rig
+        .rt
+        .host
+        .set_model_state(SID_B, Some("sonnet".into()), false);
+    rig.run(|_, _| ((), fx));
+    assert_eq!(
+        changes(&mut rig, "ch-phone"),
+        vec![
+            (SID_B.to_string(), phone_seq + 1),
+            (SID_B.to_string(), phone_seq + 2)
+        ]
     );
-    assert!(
-        !rig.engine
-            .sees_session("no-such-attachment", SID, &NoProjects, HOST)
+    assert_eq!(changes(&mut rig, "ch-bot"), vec![]);
+
+    // `SID`'s: exactly one update each, in each one's own sequence.
+    let fx = rig
+        .rt
+        .host
+        .set_activity(SID, r8::Activity::Working, wall)
+        .unwrap();
+    rig.run(|_, _| ((), fx));
+    assert_eq!(
+        changes(&mut rig, "ch-phone"),
+        vec![(SID.to_string(), phone_seq + 3)]
     );
+    assert_eq!(
+        changes(&mut rig, "ch-bot"),
+        vec![(SID.to_string(), bot_seq + 1)]
+    );
+    // The phone takes `SID_B`'s lease: a lease change the bot never hears
+    // of either.
+    let binding = rig.binding("ch-phone", SID_B);
+    let phone_seq = snapshot(&mut rig, "ch-phone");
+    rig.send(
+        "ch-phone",
+        &json!({"type": "session", "data": {"v": 1, "op": "acquire",
+            "id": uuid::Uuid::new_v4().to_string(), "binding": binding, "takeover": false}}),
+    );
+    assert_eq!(
+        changes(&mut rig, "ch-phone"),
+        vec![(SID_B.to_string(), phone_seq + 1)]
+    );
+    assert_eq!(snapshot(&mut rig, "ch-bot"), bot_seq + 2);
+    assert_eq!(changes(&mut rig, "ch-bot"), vec![]);
 }
 
 /// A phone (native, P-256), a bot (service, scoped, expiring) and a
@@ -2215,7 +2308,8 @@ fn a_project_scoped_bot_sees_its_projects_sessions_only_after_an_unlock() {
     fresh.sort();
     assert_eq!(fresh, vec![SID.to_string(), SID_B.to_string()]);
     for sid in fresh {
-        rig.rt.host.registry_resend(&sid);
+        let hashes = rig.projects.as_ref().unwrap().hashes_of(&sid);
+        rig.rt.host.registry_rescope(&sid, hashes);
         let effects = rig.rt.host.take_effects();
         rig.run(|_, _| ((), effects));
     }

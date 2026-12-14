@@ -105,19 +105,6 @@ impl HostBridge {
         }
     }
 
-    /// Whether `attachment` may see session `sid`: an r9 attachment by its
-    /// scope (as `R9Host::deliver` filters what it is sent), an internal one
-    /// always.
-    fn sees_session(&self, attachment: &str, sid: &str) -> bool {
-        !self.r9.owns(attachment)
-            || self.r9.sees_session(
-                attachment,
-                sid,
-                &self.projects,
-                &self.host.context().atem_device_id,
-            )
-    }
-
     /// The pass: each subscribed attachment that may see a session and was
     /// sent another `last_message` than its kind's now gets the session's
     /// descriptor again (`last_message_effects`).
@@ -153,7 +140,7 @@ impl HostBridge {
             };
             let to: HashSet<&String> = subscribers
                 .iter()
-                .filter(|a| self.sees_session(a, &sid))
+                .filter(|a| self.host.sees_session(a, &sid))
                 .filter(|a| {
                     let sent = self
                         .last_messages

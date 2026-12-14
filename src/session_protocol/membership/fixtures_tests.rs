@@ -84,7 +84,8 @@ fn settle_projects(host: &mut HostRt) {
     loop {
         let fresh = host.projects.pass(&kids, std::time::Instant::now());
         for sid in fresh {
-            host.rt.host.registry_resend(&sid);
+            let hashes = host.projects.hashes_of(&sid);
+            host.rt.host.registry_rescope(&sid, hashes);
             let effects = host.rt.host.take_effects();
             host.rt.apply(effects);
             host.route();

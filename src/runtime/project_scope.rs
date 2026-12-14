@@ -488,6 +488,18 @@ impl ProjectScopes {
             .any(|sid| !self.hashes.contains_key(&(sid.clone(), kid.to_string())))
     }
 
+    /// Session `sid`'s hashes known now (`h1.<kid>.<hash>`, one per kid):
+    /// what the session host compares a `projects` scope with when it
+    /// decides who a session's changes go to
+    /// (`SessionHost::registry_rescope`).
+    pub fn hashes_of(&self, sid: &str) -> BTreeSet<String> {
+        self.hashes
+            .iter()
+            .filter(|((s, _), _)| s == sid)
+            .map(|(_, hash)| hash.clone())
+            .collect()
+    }
+
     /// The hashes known now, by (session, kid): what the delegated start
     /// check compares a scope's `projects` entries with (`StartView`).
     pub fn known_hashes(&self) -> HashMap<(String, String), String> {
