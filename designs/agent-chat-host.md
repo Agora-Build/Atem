@@ -503,8 +503,11 @@ so it neither starts nor ends a turn by mistake:
   expired link's) whose entry lands there completes with that turn: the
   turn's request when it has none, else a rider `complete` ends with the
   same outcome. An entry naming the turn that just ended (a log lagging
-  the hooks) is placed in that turn. Any entry that starts a turn sets
-  `working`. Before, the second message took the turn
+  the hooks) is placed in that turn. An entry that starts a turn on a
+  prompt the agent took (it pairs a waiting hook, a pasted prompt or a
+  force send: Claude runs input it queued during its text with no hook of
+  its own) sets `working`; one pairing none (a transcript turn no hook
+  announced) changes no status. Before, the second message took the turn
   over, so the remote prompt that began a steered Codex turn never
   completed (its receipt stayed `executing`); a terminal user typing during
   a Codex turn hit the same.

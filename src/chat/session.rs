@@ -1680,9 +1680,11 @@ impl ChatSession {
                 };
                 let first_request = messages[0].2.clone();
                 let started = !mid_turn && !late;
+                let mut took = first_request.is_some();
                 let mark = PromptMark::new(&text, created_at_ms, Some(turn_id.clone()));
                 if started {
                     self.turn_hook_at = self.entry_read(mark);
+                    took |= self.turn_hook_at.is_some();
                     self.current_turn = Some((turn_id.clone(), first_request));
                     self.riders.clear();
                     // A turn of its own: what a turn end held waited for it.
@@ -1718,9 +1720,12 @@ impl ChatSession {
                     self.push_message(message.clone());
                     out.push(Out::Message(message));
                 }
-                // A turn started: the agent works (Claude runs input it
-                // queued without a hook of its own).
-                if started && self.live() {
+                // A turn started on a prompt the agent took (a waiting hook,
+                // a pasted prompt, a force send): it works. Claude runs input
+                // it queued during its text with no hook of its own; its hook
+                // fired at the enqueue. An entry pairing none (a transcript
+                // turn no hook announced) changes no status.
+                if started && took && self.live() {
                     self.set_status(State::Working, None, now_ms, &mut out);
                 }
                 self.check_accepted(&mut out);

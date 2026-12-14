@@ -921,6 +921,46 @@ fn a_turn_starts_at_its_first_message() {
     assert_eq!(s.status().state, State::Ready);
 }
 
+/// A turn starting on a prompt the agent took (its hook waiting: Claude
+/// queued it during the last turn's text) reads working from its entry; a
+/// transcript turn no hook announced and no prompt pairs changes no status
+/// (the shared fixtures' runner writes such turns, their status events
+/// exactly as listed).
+#[test]
+fn only_a_turn_on_a_prompt_the_agent_took_reads_working_from_its_entry() {
+    let mut s = ChatSession::new("g1".into(), 0);
+    s.on_event(started(), 1, 0);
+    let ready = s.status().state;
+    let outs = pass(
+        &mut s,
+        vec![],
+        vec![user_entry("u1", "T1", "written", 1_000_050)],
+        1,
+    );
+    assert_eq!(s.status().state, ready, "{outs:?}");
+    assert!(
+        !outs.iter().any(|o| matches!(o, Out::Status(_))),
+        "{outs:?}"
+    );
+    pass(&mut s, vec![hook("typed", None, 1_000_500)], vec![], 2);
+    pass(
+        &mut s,
+        vec![AgentEvent::TurnEnded {
+            at_ms: Some(1_001_010),
+        }],
+        vec![log_end("T1", 1_001_000)],
+        3,
+    );
+    assert_eq!(s.status().state, State::Ready);
+    pass(
+        &mut s,
+        vec![],
+        vec![user_entry("u2", "T2", "typed", 1_001_050)],
+        4,
+    );
+    assert_eq!(s.status().state, State::Working, "T2 runs");
+}
+
 /// A record stamped 0 (its time unknown) never pairs a force send by its
 /// text alone; one the worker wrote carries its request (an adopted
 /// worker's force-sent messages are the sender's).
