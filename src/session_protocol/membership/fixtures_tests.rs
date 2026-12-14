@@ -177,7 +177,6 @@ impl HostRt {
                 mono,
                 host: self.now.clone(),
             },
-            projects: &self.projects,
         };
         f(&mut self.engine, &mut parts)
     }

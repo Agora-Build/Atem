@@ -981,12 +981,14 @@ fn a_project_scope_learns_its_hash_once_the_key_is_there() {
 }
 
 /// A session's removal reaches a project-scoped bot that saw it, at its
-/// next `seq` (§4, §R9.6): the runtime forgets the session's launch project
-/// only once the removal went out, filtered with the same hashes the
-/// session host decided it with. The bot sees the session once its hash
-/// is known; the worker dies (`interrupted`), the owner stops the session
-/// (removed), and every change of it reaches the bot in an unbroken run
-/// of its `seq`s, the last `state:"removed"`.
+/// next `seq`, and so does its chat's close (§4, §R9.6): the runtime
+/// forgets the session's launch project only once every effect of the
+/// removal went out, filtered with the same hashes the session host
+/// decided it with. The bot sees the session once its hash is known and
+/// opens its chat; the worker dies (`interrupted`), the owner stops the
+/// session (removed), and every change of it reaches the bot in an
+/// unbroken run of its `seq`s, the last `state:"removed"`, then its
+/// conversation's `close{restarted}`.
 #[test]
 #[cfg_attr(not(debug_assertions), ignore = "debug-only test hooks")]
 fn a_project_scoped_bot_gets_its_sessions_removal_at_its_next_seq() {
@@ -1033,6 +1035,7 @@ fn a_project_scoped_bot_gets_its_sessions_removal_at_its_next_seq() {
         |v: &Value| v["op"] == "session_changed" && v["descriptor"]["session_id"] == sid.as_str();
     let seen = proj.wait(&mut router, mine);
     let mut seqs = vec![seen["seq"].as_u64().unwrap()];
+    let conversation = proj.open_chat(&mut router, &sid);
     // The worker dies: the session is interrupted.
     rig.sandbox.track();
     let worker = rig
@@ -1052,6 +1055,16 @@ fn a_project_scoped_bot_gets_its_sessions_removal_at_its_next_seq() {
             break;
         }
     }
+    // Its chat stays open until the removal.
+    let closed = |v: &Value| {
+        v["__type"] == "agentChat" && v["op"] == "close" && v["conversationId"] == conversation
+    };
+    for v in proj.gather(&mut router, Duration::from_millis(1_500)) {
+        assert!(!closed(&v), "closed before the removal: {v}");
+        if mine(&v) {
+            seqs.push(v["seq"].as_u64().unwrap());
+        }
+    }
     // The owner stops it (once its agent is gone too): removed.
     within("the session stopped and removed", || {
         rig.sandbox.atem(&["agent", "stop", &sid]).2
@@ -1065,6 +1078,8 @@ fn a_project_scoped_bot_gets_its_sessions_removal_at_its_next_seq() {
     }
     let unbroken: Vec<u64> = (seqs[0]..seqs[0] + seqs.len() as u64).collect();
     assert_eq!(seqs, unbroken, "no gap");
+    let close = proj.wait(&mut router, closed);
+    assert_eq!(close["reason"], "restarted", "{close}");
 }
 
 // ── Astation's re-authentication of the link (R9.7a item 6) ──

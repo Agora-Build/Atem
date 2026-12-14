@@ -116,6 +116,12 @@ impl LastMessages {
     pub(super) fn forget_attachment(&mut self, attachment: &str) {
         self.sent.retain(|(a, _), _| a != attachment);
     }
+
+    /// How many attachments' sent values of session `sid` are kept (tests).
+    #[cfg(test)]
+    pub(super) fn sent_of(&self, sid: &str) -> usize {
+        self.sent.keys().filter(|(_, s)| s == sid).count()
+    }
 }
 
 impl HostBridge {

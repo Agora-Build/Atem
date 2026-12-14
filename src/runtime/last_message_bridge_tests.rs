@@ -515,7 +515,16 @@ async fn each_viewer_gets_its_own_last_message_when_a_message_is_final() {
     };
     assert_eq!(listed[0].last_message, None);
     assert_eq!(listed[1].last_message.as_ref().unwrap().preview(), "Thanks");
+    assert_eq!(rig.bridge.last_messages.sent_of(&sid), 2);
 
+    // The session removed: its removal goes out, then what each attachment
+    // was sent of it goes (none left behind by the removal's own fill).
     let session = sessions.remove(&id).unwrap();
+    let mut cx = Cx {
+        client: &app.astation_client,
+        sessions: &mut sessions,
+    };
+    rig.bridge.sync_sessions(&mut cx);
+    assert_eq!(rig.bridge.last_messages.sent_of(&sid), 0);
     session.stop().unwrap();
 }

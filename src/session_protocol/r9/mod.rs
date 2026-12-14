@@ -30,6 +30,14 @@
 //! attachment like any other: the runtime runs its effects, and hands the
 //! messages for an r9 attachment back here ([`R9Host::deliver`]) to be
 //! filtered by scope, sealed and queued.
+//!
+//! A `projects` scope (§R9.6) is compared with one copy of the sessions'
+//! launch-project hashes, the session host's ([`HostProjects`]): a
+//! request's authorization here, [`R9Host::deliver`]'s filter (the
+//! runtime passes it) and the session host's own `session_changed`
+//! decisions. Only chat-v1 and terminal-v1 delivery
+//! ([`R9Host::deliver_family`]) and `host_routes` read the runtime's
+//! `ProjectScopes`, which the runtime keeps in step with it.
 pub mod envelope;
 #[cfg(test)]
 mod fixtures_tests;
@@ -316,7 +324,6 @@ pub struct Parts<'a, J: Journal> {
     pub host: &'a mut SessionHost<J>,
     pub list: DeviceList<'a>,
     pub now: Now,
-    pub projects: &'a dyn ProjectScope,
 }
 
 struct Attached {
@@ -2310,7 +2317,9 @@ impl R9Host {
                 // Out of scope and nonexistent take the same path: the
                 // scope is evaluated either way, then existence decides.
                 let host_id = parts.host.context().atem_device_id.clone();
-                let projects = parts.projects;
+                // The session host's copy of the launch projects, the one
+                // its registry is listed and announced with.
+                let projects = HostProjects(&*parts.host);
                 let matches = |entry: &str| projects.matches(sid, entry);
                 let r = SessionRef {
                     host_id: &host_id,

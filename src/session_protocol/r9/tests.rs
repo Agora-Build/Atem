@@ -52,8 +52,9 @@ pub(super) struct Rig {
     pub stalled: bool,
     pub link_gen: u64,
     pub host_id: String,
-    /// The runtime's project scopes (none: `NoProjects`, a rig that needs
-    /// no cred agent).
+    /// The runtime's project scopes, whose hashes a test hands to the
+    /// session host as the runtime's pass does (none: a rig that needs no
+    /// cred agent).
     pub projects: Option<crate::runtime::project_scope::ProjectScopes>,
     /// What Atem sent the relay (§R9.9), in order, not taken yet.
     pub relay: std::collections::VecDeque<Value>,
@@ -221,10 +222,6 @@ impl Rig {
             host: &mut self.rt.host,
             list,
             now: self.now.clone(),
-            projects: match &self.projects {
-                Some(p) => p,
-                None => &NoProjects,
-            },
         };
         f(&mut self.engine, &mut parts)
     }

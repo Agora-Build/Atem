@@ -1313,7 +1313,6 @@ impl HostBridge {
                 mono: self.clock.now(),
                 host: host_now(),
             },
-            projects: &self.projects,
         };
         let out = f(&mut self.r9, &mut parts);
         // A channel opened or closed: the natives' gates follow it.
@@ -3515,22 +3514,25 @@ impl HostBridge {
             .collect();
         for sid in gone {
             self.project_unread.remove(&sid);
-            self.last_messages.forget_session(&sid);
             self.approvals.retain(|_, a| a.sid != sid);
             let registered = self.per.remove(&sid).is_some_and(|p| p.registered);
             if registered {
                 let effects = self.host.remove_session(&sid);
                 self.exec(effects, cx);
             }
-            // Only now: the removal went out filtered by the session host's
-            // copy of its launch project, so whoever saw it got it.
-            self.projects.forget(&sid);
-            self.host.forget_projects(&sid);
             self.end_conversations(&sid, CloseReason::Restarted, cx);
             self.streams.retain(|(_, s), _| s != &sid);
             self.interrupts.remove(&sid);
             self.host_interrupts_unanswered(&sid);
             self.revokes.retain(|_, (s, _)| s != &sid);
+            // Only now, after every effect of the removal (its descriptor,
+            // filtered by the session host's copy of its launch project, and
+            // its chat closes, by the runtime's): whoever saw it got them,
+            // and what each attachment was sent of it (filled in as the
+            // removal went out) goes with it.
+            self.last_messages.forget_session(&sid);
+            self.projects.forget(&sid);
+            self.host.forget_projects(&sid);
         }
         let ids: Vec<SessionId> = cx.sessions.keys().cloned().collect();
         for id in ids {
