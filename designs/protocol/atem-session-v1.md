@@ -17,6 +17,13 @@ on the Astation link (removed in v0.9.0, #128; owner decision
 are served only over r9 (appendix "r9", "No r8 admission"), and r8's rules
 are the inner protocol the channel carries.
 The shared fixtures and where they run: [README.md](README.md).
+**`chat.force_send` (2026-12-14):** a `prompt` submit may carry `deliver:
+"force_send"`: while the agent works it is written to its input instead of
+being refused, its receipt `completed` with `delivered while busy` once
+written; refused `busy` where its Enter would answer something on the
+agent's screen, or during a task's turn (appendix "r8", §J; the contract,
+#120 7669873033, confirmed by Astation, 7670129358 and 7670006426; the
+value named by the owner 2026-12-14).
 **r9 (signed off 2026-10-19; implemented by Atem 2026-10-20, PR #89, merged
 into `main` and released in v0.8.0 on 2026-10-31; joint live tests with
 Astation passed):** the appendix "r9" at the end specifies remote clients that
@@ -520,6 +527,11 @@ Kinds and payloads (v1):
 - A duplicate `submit` names the current target: one naming an earlier
   `process_gen` of the session is `stale_target`, while `receipt_query` for
   that earlier target still returns its receipts.
+- **Force send** (feature `chat.force_send`, appendix §J): a `prompt` may
+  carry `deliver: "force_send"`, an admission parameter like §F's: to a
+  ready agent it is the prompt above; to a working one it is written at
+  once and `completed` with `detail` `delivered while busy` and no
+  `result`.
 - **Scheduling**: `prompt`s are serialized per session (one paste at a time;
   later ones stay `accepted` until the previous one leaves `executing`);
   `interrupt`, `stop`, `approval` and `approval_rule_revoke` are dispatched
@@ -1085,6 +1097,7 @@ the refusal is explicit at admission rather than a silent misreading later.
 | `approval.lease_free` | approval answers need `control`, never the lease (§G) |
 | `session.model` | a `model` submission (§6; [../agent-auth.md](../agent-auth.md) §5). Every host lists it; a session without `models` in its descriptor rejects every `model` submission (`model is not offered by this session`) |
 | `session.last_message` | each descriptor's `last_message`, per viewer (§4). Every host lists it; a client that doesn't know it reads the descriptor without it |
+| `chat.force_send` | a `prompt` submit's `deliver: "force_send"` (§J): written to a working agent instead of refused. Every host lists it; a client sends `deliver: "X"` only when the welcome lists `chat.X` |
 
 - **Removed in r8**, refused explicitly with `unsupported_version` and no
   effect (never read as another form): chat `open.before`, `open.generation`
@@ -1824,6 +1837,102 @@ executed, the same id returns the receipt),
 crash before the grant: no lease, and after the restart `rejected`
 "authorization history unknown", never executed).
 
+### J. Chat force send (`chat.force_send`)
+
+Agreed with Astation: Atem's proposal (#120 comment 7669873033),
+confirmed by Astation (#120 comments 7670129358 and 7670006426); the value
+`force_send` named by the owner (2026-12-14); a task's turn refuses it
+(owner decision 2026-12-13). Implemented by Atem (2026-12-14). Where the
+message shows in history, and the refusal texts below, are **Atem's
+readings, for Astation's agreement**.
+
+A chat message typed while the agent works no longer waits in the
+composer: Astation marks every chat prompt `deliver: "force_send"` when
+the welcome lists `chat.force_send`, and sends a plain `prompt` otherwise.
+
+**Wire.** A §6 `submit` of kind `prompt` may carry `deliver`, a JSON
+string naming how the prompt meets a busy agent:
+
+```json
+{"type":"session","data":{"v":1,"op":"submit","id":"…",
+ "binding":{"target":{…},"attachment_gen":"33333333-…"},
+ "request_id":"44444444-…","kind":"prompt","payload":{"text":"also run the linter"},
+ "acquire":true,"deliver":"force_send"}}
+```
+
+- `force_send` (feature `chat.force_send`) is the only value a host takes.
+  `queue` is **reserved** for a future feature `chat.queue`. The rule for
+  clients: send `deliver: "X"` only when the welcome lists `chat.X`
+  (atem-client refuses before sealing otherwise, "host feature not
+  available").
+- **Field rules** (`invalid_request`, nothing recorded, checked before any
+  lease or session state, as §F's are): a value this host doesn't take
+  (`queue` and any other string), or `deliver` beside a kind other than
+  `prompt`. A `deliver` that isn't a JSON string doesn't decode
+  (`unsupported_version`). Without `deliver` the prompt is §6's (refused
+  while the agent works).
+- **Request identity.** `deliver` is an admission parameter like
+  `acquire`: in neither the payload digest nor the immutable request. A
+  duplicate `request_id` returns the recorded receipt whatever it carries.
+  It combines with §F: `acquire` (and a confirmed `takeover`) work as for
+  any Send; ownership (§F step 6) is checked before the refusals below,
+  and a refused force send moves no lease.
+- chat-v1's text `submit` takes no `deliver` (Astation sends chat through
+  session-v1): a body field it doesn't read, as before.
+- Vectors: `fixtures/session/submit-v1.json` (each case decoded or not,
+  `deliver` as read, the payload digest, a host's verdict).
+
+**What the host does**, decided when it dispatches the request, which it
+does at once (a force send never waits in §6's prompt queue behind the
+executing prompt):
+
+| the agent | the force send | its receipt |
+|---|---|---|
+| ready, no prompt pending | exactly §6's prompt: accepted when the agent records it | follows the turn: `completed` with `done`/`interrupted` and its `result` (§D) |
+| working, or a prompt pending | its text written as one paste plus Enter, through the same fenced write (input epoch, lease deadline) | `completed`, `detail` `delivered while busy`, no `result`, once the worker reports the write; `outcome_unknown` (`write interrupted`) when the write's fate is unknown; `rejected` when nothing was written (`could not write to the terminal`, or the worker's reason when it held the write at the write boundary because an approval or a question took the screen meanwhile) |
+
+The receipt makes no claim about which turn handles the text (below).
+
+**Refused** `busy` at admission with its own `detail` (§7), nothing
+recorded, no lease moved, because the Enter would answer something on the
+agent's screen, or the turn isn't the user's. Astation shows the text and
+keeps the message in its composer; the user sends again.
+
+| when | `detail` (Atem's reading, for Astation's agreement) |
+|---|---|
+| a task's turn runs on the session: a `host-work` or task prompt's turn, or a local collaboration task's (its prompt `executing`) | `a task is running; send when it ends` (owner decision 2026-12-13; the text agreed) |
+| an approval waits, or the agent's own approval dialog is on the screen (the status `waiting`) | `an approval is waiting; answer it, then send` |
+| the agent asks a question on the screen: Claude's `AskUserQuestion` or `ExitPlanMode` selector (its PreToolUse read and its call not ended, backed by a screen check), Codex's `request_user_input` view or its "Implement this plan?" prompt (a screen check: Codex 0.173's hooks and rollout record none of it; Codex 0.163 has no such view) | `the agent is asking a question in the terminal; answer it there, then send` |
+
+Still refused as a prompt is (§6, §F): view-only callers (`forbidden`),
+the lease (`lease_held`, `stale_lease`), the 32 KiB limit and a `/` or `!`
+first character (`invalid_request` with `acquire`, else `rejected` at
+dispatch), a session that isn't running and the end and respawn fences
+(`session_closed`, `rejected`), no chat for this agent (`busy`, §F); and at
+dispatch, `rejected` with the chat's text: unsent terminal input (the text
+would join it), a terminal viewer holding control, and Codex before its
+first hook (its startup dialogs would take the Enter).
+
+**Where the message shows** (chat-v1 history and `session.last_message`;
+Atem's reading, for Astation's agreement). The agent records the text as
+the user's message, `origin: "remote"` with the force send's `requestId`,
+wherever the agent put it; the message neither starts nor ends a turn by
+mistake, and the turn's own prompt still completes at that turn's end:
+
+- **Claude Code 2.1.302** queues it (its `UserPromptSubmit` hook fires at
+  once). Written during a tool, Claude takes it at the next tool boundary:
+  a message **inside the running turn** (its record is a `queued_command`
+  attachment), answered in the same reply. Written while Claude writes
+  text, it waits for the turn's end and becomes **a new turn** of its own
+  (that turn's `requestId` is the force send's); the session stays
+  `working` across that end (at most 10 s without the entry).
+- **Codex CLI 0.173** steers it **into the running turn**: a user message
+  of that turn, answered in the same reply; one `task_complete` ends both.
+
+After a restart a force send recorded `accepted` that never started runs
+as a plain prompt (the mark is kept in memory only); one `executing` is
+reconciled as §6 says (`outcome_unknown`).
+
 ### E. Errors (r8 additions)
 
 | code | when |
@@ -1831,7 +1940,7 @@ crash before the grant: no lease, and after the restart `rejected`
 | `unsupported_version` | also: `hello` without `revision: 8`; anything before such a `welcome`; `open.before`/`open.generation`; an op of an unadvertised feature; `acquire` on an approval answer (§G) |
 | `invalid_request` | new: a well-formed message of a known op whose fields break its rules (history selector count, field formats or lengths; §F's `acquire`/`takeover`/`expected_controller` rules and a prompt's static checks) |
 | `stale_target` | also: a `next` token used out of its context or stale; a `before` no longer retained |
-| `busy` | also: more than 8 history requests a second in a conversation; an acquiring Send to a session without `chat-v1` (§F); a failed admission write (`detail:"acceptance not recorded"`, a definitive refusal) and every request after it, or after any other failed journal write such as a revocation's (§H), until restart (`journal halted; restart Atem`) (§I) |
+| `busy` | also: a force send while a task's turn runs, an approval waits or a question is on the screen, each with its `detail` (§J); more than 8 history requests a second in a conversation; an acquiring Send to a session without `chat-v1` (§F); a failed admission write (`detail:"acceptance not recorded"`, a definitive refusal) and every request after it, or after any other failed journal write such as a revocation's (§H), until restart (`journal halted; restart Atem`) (§I) |
 | `rejected` receipt details | new: `control revoked` (the submitter principal lost `control`, §H), `control not confirmed` (recovered work whose principal wasn't confirmed within 60 s after a clean close, §H), `authorization history unknown` (recovered work not yet executing after a run that didn't end with a clean close, §H; it also covers a lost or older `principals` file: a recovered request whose principal the host's durable control history doesn't name at the request's `control_gen` or higher), `acceptance not confirmed` (a request refused `busy` for a failed write, resolved at restart, §I) |
 | `lease_held` | now carries `controller{controller_session, lease_epoch}` (also for §5 `acquire`); also: an acquiring Send while another holds the lease, or a takeover whose `expected_controller` is no longer the holder (§F) |
 | `forbidden` | also: a Send or approval answer from an attachment without `control`, checked before any lease state (§F, §G) |
@@ -4417,8 +4526,8 @@ and key). The relay replies and the notices are checked by
   the channel and its attachment as they were). A client that wants a fresh
   attachment opens a new channel; §3's second-`hello` replacement (r7.1)
   isn't r9's.
-- `features`: the nine r8 features, `session.model` and
-  `session.last_message`, plus `membership.carry`,
+- `features`: the nine r8 features, `session.model`,
+  `session.last_message` and `chat.force_send`, plus `membership.carry`,
   `push.sealed`, `approval.seen`, `grant.revoke`, `recovery.wait`,
   `host.policy`, and `host.senders.status` (every r9 welcome, hosting on
   or off; host-work-v1 §11.5 "Host sender status").

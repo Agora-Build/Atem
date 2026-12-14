@@ -338,6 +338,19 @@ Two equivalent forms; the chat form answers in chat ops.
   `interrupt`, `stop` and rule revokes with `acquire` are
   `invalid_request`. A duplicate `requestId` returns its receipt and never
   acquires.
+- **Force send** (`chat.force_send`, session-v1 form only): `"deliver":
+  "force_send"` beside a `prompt`, sent only when the welcome lists
+  `chat.force_send` (the rule for any `deliver: "X"`: the welcome lists
+  `chat.X`; `queue` is reserved for a future `chat.queue`). A ready agent
+  runs it as any prompt. A working one gets it written at once: the
+  receipt is `completed` with `detail: "delivered while busy"` and no
+  `result` (show it as **Delivered**); `outcome_unknown` means it may not
+  have reached the agent. Refused `busy`, nothing recorded and the lease
+  untouched, with a `detail` to show (keep the text in the composer and let
+  the user send again): `an approval is waiting; answer it, then send`,
+  `the agent is asking a question in the terminal; answer it there, then
+  send`, `a task is running; send when it ends` (Atem's readings, for
+  Astation's agreement). A chat-v1 `submit` takes no `deliver`.
 
 ### 3.3 Receipt states and their chat form
 
@@ -575,7 +588,16 @@ a tap returns `stale_target`.
 | First remote prompt | allowed when `ready` | refused until a first prompt was typed locally (the "type a first prompt" text) |
 | Always allow | agent's `permission_suggestions` as `always_rules` | an Atem session rule, shell commands only (section 5.5) |
 | Approval `waiting` | from Notification and open approvals | only from approvals this session has open (no native event) |
+| A message written during a turn (force send, or typed in the terminal) | queued: during a tool, a message **in the running turn** (answered in the same reply); during text, **a turn of its own** once the turn ends (the status stays `working` across that end) | steered **into the running turn** (answered in the same reply) |
+| A question that refuses a force send | `AskUserQuestion`/`ExitPlanMode` (hooks and screen) | `request_user_input`, "Implement this plan?" (screen only; 0.173) |
 | `expires_at` | 600 s | 300 s |
+
+A message written during a turn shows as the user's, `origin: "remote"` with
+the force send's `requestId` (`"local"` when typed in the terminal), where
+the agent put it (the table's row; Atem's reading, for Astation's
+agreement): it neither starts nor ends a turn by mistake, and the prompt that
+began a turn still completes at that turn's end. A turn may therefore hold
+more than one user message.
 
 A message that gains a part (for example a tool part after text) is sent again
 whole by the shared chat state (`ChatSession`) for both agents, replacing the
