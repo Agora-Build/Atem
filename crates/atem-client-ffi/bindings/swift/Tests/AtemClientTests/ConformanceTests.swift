@@ -3153,7 +3153,7 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(hostWorkRequestValid(messageJson: "not json"), false)
             let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 82)
+            try eq(answers.count, 86)
             for c in answers {
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
             }
@@ -3261,6 +3261,43 @@ final class ConformanceTests: XCTestCase {
                 }
             }
             try eq(moved, 13)
+        }
+
+        // Every work result of the vectors (results, host-work-v1 §4
+        // "Status") through hostWorkResultAnswers, as the answer to the
+        // work_query of its own task (work_query, whose id and host every
+        // result names, with the result's task_id): it answers exactly when
+        // it is valid. Among them a completed status whose result is the
+        // snapshot naming its task's own reply, with the reply's digest and
+        // without, a selector task's too (designs/task-results.md §1.2,
+        // agreed with Astation, #120 7689758065), and every other result
+        // snapshot refused.
+        check("host work: work results read as the core reads them (task results)") {
+            guard let queryCase = a(requests["cases"]).map(o).first(where: { s($0["name"]) == "work_query" }) else {
+                throw Failure(description: "work_query missing")
+            }
+            let query = o(queryCase["message"])
+            try eq(hostWorkRequestValid(messageJson: js(query)), true, "work_query")
+            let works = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "work" }
+            try eq(works.count, 48)
+            var naming = 0
+            for c in works {
+                let valid = c["valid"] as! Bool
+                let result = o(c["result"])
+                let work = o(o(result["result"])["work"])
+                var data = o(query["data"])
+                data["task_id"] = work["task_id"]
+                var request = query
+                request["data"] = data
+                try eq(hostWorkResultAnswers(requestJson: js(request), resultJson: js(result)), valid, s(c["name"]))
+                if valid, let named = work["result"] as? [String: Any], s(named["kind"]) == "result" {
+                    naming += 1
+                }
+            }
+            try eq(naming, 5)
+            for name in ["work_completed_naming_another_tasks_reply", "work_completed_result_copies_the_reply", "work_completed_naming_another_version"] {
+                try eq(works.contains { s($0["name"]) == name && !($0["valid"] as! Bool) }, true, name)
+            }
         }
 
         // Every routes result of the vectors (results; host_routes, agreed

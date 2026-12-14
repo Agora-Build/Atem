@@ -8,8 +8,10 @@
 //! every request case, the owner's ops naming a host sender's selector task
 //! (§11.2) among them; and its result correlation
 //! (`host_work_result_answers`) over every `answers` case, the owner's
-//! `reply_query` of a selector task in each reply state among them, and
-//! `host_routes` (`host.routes`, agreed with Astation, #120 comment
+//! `reply_query` of a selector task in each reply state among them, every
+//! `work` result as the answer to its own task's `work_query` (a completed
+//! status naming its task's own reply among them, designs/task-results.md
+//! §1.2), and `host_routes` (`host.routes`, agreed with Astation, #120 comment
 //! 7370905131) with every `routes` result, and agent workspaces
 //! (`host.workspaces`: `host_launch` with its required `workspace`,
 //! `workspace_list`, `workspace_browse`, `workspace_delete`) with every
@@ -148,7 +150,7 @@ fn every_answers_case_correlates_as_the_vectors_say() {
     use atem_client_ffi::host_work::host_work_result_answers;
     let file = vectors();
     let cases = file["answers"].as_array().unwrap();
-    assert_eq!(cases.len(), 82);
+    assert_eq!(cases.len(), 86);
     for case in cases {
         assert_eq!(
             host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
@@ -318,6 +320,66 @@ fn every_reply_result_reads_as_the_vectors_say() {
         }
     }
     assert_eq!(moved_cases, 13);
+}
+
+/// Every `work` result of the vectors (`results`, host-work-v1 §4
+/// "Status") through `host_work_result_answers`, as the answer to the
+/// `work_query` of its own task (`work_query`, whose `id` and `host` every
+/// result names, with the result's `task_id`): it answers exactly when it
+/// is valid. Among them a `completed` status whose `result` is the snapshot
+/// naming its task's own reply, with the reply's digest and without, a
+/// selector task's too (designs/task-results.md §1.2, agreed with
+/// Astation, #120 7689758065), and every other `result` snapshot refused:
+/// the form reaches an app as the core reads it.
+#[test]
+fn every_work_result_reads_as_the_vectors_say() {
+    use atem_client_ffi::host_work::{host_work_request_valid, host_work_result_answers};
+    let file = vectors();
+    let query = file["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "work_query")
+        .unwrap()["message"]
+        .clone();
+    assert!(host_work_request_valid(query.to_string()));
+    let works: Vec<&Value> = file["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["result"]["result"]["kind"] == "work")
+        .collect();
+    assert_eq!(works.len(), 48);
+    let mut naming = 0;
+    for case in works {
+        let work = &case["result"]["result"]["work"];
+        let mut request = query.clone();
+        request["data"]["task_id"] = work["task_id"].clone();
+        assert_eq!(
+            host_work_result_answers(request.to_string(), case["result"].to_string()),
+            case["valid"].as_bool().unwrap(),
+            "{}",
+            case["name"]
+        );
+        if case["valid"] == true && work["result"]["kind"] == "result" {
+            naming += 1;
+        }
+    }
+    assert_eq!(naming, 5);
+    for name in [
+        "work_completed_naming_another_tasks_reply",
+        "work_completed_result_copies_the_reply",
+        "work_completed_naming_another_version",
+    ] {
+        assert!(
+            file["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == name && c["valid"] == false),
+            "{name}"
+        );
+    }
 }
 
 /// `host_work_result_answers` reads a result as strictly as the connection

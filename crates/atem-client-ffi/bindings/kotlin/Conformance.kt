@@ -2641,7 +2641,7 @@ fun main(args: Array<String>) {
         }
         eq(hostWorkRequestValid("not json"), false)
         val answers = requests["answers"].arr()
-        eq(answers.size, 82)
+        eq(answers.size, 86)
         for (c in answers) {
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), c["answers"] as Boolean, c["name"].s())
         }
@@ -2729,6 +2729,36 @@ fun main(args: Array<String>) {
             }
         }
         eq(moved, 13)
+    }
+
+    // Every work result of the vectors (results, host-work-v1 §4 "Status")
+    // through hostWorkResultAnswers, as the answer to the work_query of its
+    // own task (work_query, whose id and host every result names, with the
+    // result's task_id): it answers exactly when it is valid. Among them a
+    // completed status whose result is the snapshot naming its task's own
+    // reply, with the reply's digest and without, a selector task's too
+    // (designs/task-results.md §1.2, agreed with Astation, #120 7689758065),
+    // and every other result snapshot refused.
+    check("host work: work results read as the core reads them (task results)") {
+        val query = Json.write(requests["cases"].arr().first { it["name"] == "work_query" }["message"])
+        eq(hostWorkRequestValid(query), true, "work_query")
+        val asked = "\"task_id\":\"22222222-2222-4222-8222-222222222222\""
+        eq(query.contains(asked), true, "work_query's task")
+        val works = requests["results"].arr().filter { it["result"]["result"]["kind"] == "work" }
+        eq(works.size, 48)
+        var naming = 0
+        for (c in works) {
+            val valid = c["valid"] as Boolean
+            val work = c["result"]["result"]["work"]
+            val request = query.replace(asked, "\"task_id\":\"${work["task_id"].s()}\"")
+            eq(hostWorkResultAnswers(request, Json.write(c["result"])), valid, c["name"].s())
+            val result = work["result"]
+            if (valid && result != null && result["kind"] == "result") naming++
+        }
+        eq(naming, 5)
+        for (name in listOf("work_completed_naming_another_tasks_reply", "work_completed_result_copies_the_reply", "work_completed_naming_another_version")) {
+            eq(works.any { it["name"] == name && it["valid"] == false }, true, name)
+        }
     }
 
     // Every routes result of the vectors (results; host_routes, agreed with

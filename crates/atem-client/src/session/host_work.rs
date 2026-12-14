@@ -1802,6 +1802,11 @@ mod tests {
             ("work_resolve_task_id_variant", false),
             ("work_cancel_task_id_must_be_uuid_v4", false),
             ("work_complete_task_id_must_be_uuid_v4", false),
+            // Requests don't change with results at the turn's end
+            // (designs/task-results.md §1.2): a request's result is still a
+            // `memory` or `vault` snapshot, never the one naming a reply.
+            ("work_complete_result_naming_its_reply", false),
+            ("work_resolve_done_naming_its_reply", false),
         ] {
             assert!(
                 cases
@@ -2084,12 +2089,41 @@ mod tests {
             );
         }
         // A host sender's selector task's status (its UUID v5), as strict.
+        // And a `completed` status whose `result` names its task's own
+        // reply, with the reply's digest or without one (designs/task-results.md
+        // §1.2, agreed with Astation, #120 7689758065); any other `result`
+        // snapshot refused, the naming one on another state too.
         for (name, valid) in [
             ("work_status_selector_task", true),
             ("work_resolved_selector_task_by_the_owner", true),
             ("work_status_selector_task_upper_case", false),
             ("work_status_task_id_version_3", false),
             ("work_status_task_id_variant", false),
+            ("work_completed_naming_its_reply", true),
+            ("work_completed_naming_its_reply_cut", true),
+            ("work_completed_naming_no_reply", true),
+            ("work_completed_naming_no_reply_unreadable", true),
+            ("work_completed_selector_task_naming_its_reply", true),
+            ("work_completed_naming_another_tasks_reply", false),
+            (
+                "work_completed_naming_another_tasks_reply_under_its_id",
+                false,
+            ),
+            ("work_completed_naming_another_result_id", false),
+            ("work_completed_result_copies_the_reply", false),
+            ("work_completed_naming_another_version", false),
+            ("work_completed_naming_not_canonical", false),
+            ("work_completed_naming_with_spaces", false),
+            ("work_completed_naming_an_extra_member", false),
+            ("work_completed_naming_digest_upper_case", false),
+            ("work_completed_naming_digest_null", false),
+            ("work_completed_naming_id_is_the_task_id", false),
+            ("work_completed_naming_digest_mismatch", false),
+            ("work_completed_naming_unknown_field", false),
+            ("work_completed_result_kind_under_another_id", false),
+            ("work_awaiting_result_with_the_naming_result", false),
+            ("work_failed_with_the_naming_result", false),
+            ("work_completed_without_a_result", false),
         ] {
             assert!(
                 cases
@@ -2382,6 +2416,20 @@ mod tests {
             // A failed launch's status, its detail with it (Stage 2).
             ("a_failed_launch_with_its_detail_answers_its_query", true),
             ("another_launchs_failure_does_not_answer", false),
+            // A status naming its task's own reply answers that task's
+            // `work_query`, the owner's of a selector task too; never a
+            // `work_complete`, whose answer carries the asked result
+            // (designs/task-results.md §1.2, §1.5).
+            ("a_status_naming_its_reply_answers_its_work_query", true),
+            ("a_status_naming_no_reply_answers_its_work_query", true),
+            (
+                "a_selector_tasks_status_naming_its_reply_answers_the_owners_work_query",
+                true,
+            ),
+            (
+                "a_status_naming_its_reply_does_not_answer_a_work_complete",
+                false,
+            ),
         ] {
             assert!(
                 cases

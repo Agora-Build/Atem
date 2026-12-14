@@ -2236,7 +2236,7 @@ check("host work: request vectors and result correlation (§11.2, §11.5)", () =
     if (!requests.cases.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
   }
   eq(m.hostWorkRequestValid("not json"), false);
-  eq(requests.answers.length, 82);
+  eq(requests.answers.length, 86);
   for (const c of requests.answers) eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), c.answers, c.name);
   // Read as strictly as the connection reads a record: a duplicate key
   // (here a wrong `re` before the right one) is no result.
@@ -2322,6 +2322,33 @@ check("host work: reply results read as the core reads them (§4, §11.2)", () =
     }
   }
   eq(moved, 13);
+});
+
+// Every work result of the vectors (results, host-work-v1 §4 "Status")
+// through hostWorkResultAnswers, as the answer to the work_query of its own
+// task (work_query, whose id and host every result names, with the result's
+// task_id): it answers exactly when it is valid. Among them a completed
+// status whose result is the snapshot naming its task's own reply, with the
+// reply's digest and without, a selector task's too (designs/task-results.md
+// §1.2, agreed with Astation, #120 7689758065), and every other result
+// snapshot refused.
+check("host work: work results read as the core reads them (task results)", () => {
+  const query = requests.cases.find((c) => c.name === "work_query").message;
+  eq(m.hostWorkRequestValid(str(query)), true, "work_query");
+  const works = requests.results.filter((c) => c.result.result.kind === "work");
+  eq(works.length, 48);
+  let naming = 0;
+  for (const c of works) {
+    const request = JSON.parse(str(query));
+    request.data.task_id = c.result.result.work.task_id;
+    eq(m.hostWorkResultAnswers(str(request), str(c.result)), c.valid, c.name);
+    const result = c.result.result.work.result;
+    if (c.valid && result && result.kind === "result") naming++;
+  }
+  eq(naming, 5);
+  for (const name of ["work_completed_naming_another_tasks_reply", "work_completed_result_copies_the_reply", "work_completed_naming_another_version"]) {
+    if (!works.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
+  }
 });
 
 // Every routes result of the vectors (results; host_routes, agreed with
