@@ -3333,6 +3333,7 @@ impl<J: Journal> SessionHost<J> {
                     acquire,
                     takeover,
                     expected_controller,
+                    ..
                 } => {
                     let send = SendParams {
                         acquire,

@@ -207,6 +207,7 @@ fn selected_relay_switch_preserves_worker_input_receipts_and_pairing() {
             &sid,
             &rid,
             "one prompt across a Station switch",
+            None,
             client_ms(),
         )
         .unwrap();

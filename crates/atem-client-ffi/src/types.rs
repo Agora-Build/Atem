@@ -1232,6 +1232,24 @@ unit_enum! {
 }
 
 unit_enum! {
+    /// A prompt's delivery mode (`deliver`, session-v1 §6): sent only to a
+    /// host whose welcome lists its feature (`chat.<mode>`).
+    pub enum Deliver {
+        /// `force_send` (`chat.force_send`): written to a working agent's
+        /// input instead of being refused.
+        ForceSend,
+    }
+}
+
+impl From<Deliver> for atem_client::session::wire::Deliver {
+    fn from(d: Deliver) -> Self {
+        match d {
+            Deliver::ForceSend => atem_client::session::wire::Deliver::ForceSend,
+        }
+    }
+}
+
+unit_enum! {
     pub enum ApprovalChoice {
         AllowOnce,
         AllowAlways,

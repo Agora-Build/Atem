@@ -48,7 +48,7 @@ use crate::session::host_policy::{
 use crate::session::new_id;
 use crate::session::r9::{Incoming, PendingRecovery, REVISION, SessionError, Welcome, code};
 use crate::session::wire::{
-    self, Binding, Envelope, FamilyMessage, Op, ReceiptKind, SessionMessage, Target,
+    self, Binding, Deliver, Envelope, FamilyMessage, Op, ReceiptKind, SessionMessage, Target,
 };
 
 /// Who connects, and with which key (behind the platform's provider).
@@ -902,14 +902,22 @@ impl Attached {
 
     /// A prompt: under the held lease, or with `acquire` (r8 §F: the
     /// acceptance and the grant are one step; the admitting receipt carries
-    /// the lease).
+    /// the lease). With `deliver` it carries that mode, only to a host whose
+    /// welcome lists its feature (`chat.<mode>`): `Deliver::ForceSend`
+    /// (`chat.force_send`) is written to a working agent's input and
+    /// completes once written (`delivered while busy`, no `result`), and to
+    /// a ready one is today's prompt.
     pub fn submit_prompt(
         &mut self,
         session_id: &str,
         request_id: &str,
         text: &str,
+        deliver: Option<Deliver>,
         now_ms: u64,
     ) -> Result<(String, Vec<u8>), ConnectError> {
+        if deliver.is_some_and(|d| !self.lists(d.feature())) {
+            return Err(ConnectError::Request("host feature not available"));
+        }
         let id = new_id();
         let held = self
             .binding(session_id, now_ms)
@@ -926,6 +934,7 @@ impl Attached {
             acquire: acquire.then_some(true),
             takeover: None,
             expected_controller: None,
+            deliver: deliver.map(|d| d.as_str().to_string()),
         };
         let frame = self.seal_op(&id, op, now_ms)?;
         Ok((id, frame))
@@ -954,7 +963,11 @@ impl Attached {
     }
 
     fn lists_session_model(&self) -> bool {
-        let feature = crate::session::revision::SESSION_MODEL;
+        self.lists(crate::session::revision::SESSION_MODEL)
+    }
+
+    /// The host's welcome lists `feature`.
+    fn lists(&self, feature: &str) -> bool {
         self.welcome.features.iter().any(|f| f == feature)
     }
 
@@ -985,6 +998,7 @@ impl Attached {
             acquire: None,
             takeover: None,
             expected_controller: None,
+            deliver: None,
         };
         let frame = self.seal_op(&id, op, now_ms)?;
         Ok((id, frame))

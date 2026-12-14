@@ -23,6 +23,9 @@ pub const SESSION_MODEL: &str = "session.model";
 /// Each descriptor's `last_message`: the session's newest message as the
 /// viewer's chat history shows it.
 pub const SESSION_LAST_MESSAGE: &str = "session.last_message";
+/// A `prompt` submit's `deliver: "now"`: written to a busy agent's input
+/// instead of being refused (chat force send).
+pub const CHAT_FORCE_SEND: &str = "chat.force_send";
 
 /// Every feature the r8 contract names (§A), and the session features
 /// added since.
@@ -38,12 +41,13 @@ pub const KNOWN_FEATURES: &[&str] = &[
     APPROVAL_LEASE_FREE,
     SESSION_MODEL,
     SESSION_LAST_MESSAGE,
+    CHAT_FORCE_SEND,
 ];
 
 /// What this host implements and advertises in `welcome.features`, in the
 /// appendix's order. A feature is added here only once its fixtures pass
-/// (§A). Every r8 feature is implemented, and `session.model` and
-/// `session.last_message`.
+/// (§A). Every r8 feature is implemented, and `session.model`,
+/// `session.last_message` and `chat.force_send`.
 pub const FEATURES: &[&str] = &[
     CHAT_HISTORY_END,
     CHAT_HISTORY,
@@ -56,6 +60,7 @@ pub const FEATURES: &[&str] = &[
     APPROVAL_LEASE_FREE,
     SESSION_MODEL,
     SESSION_LAST_MESSAGE,
+    CHAT_FORCE_SEND,
 ];
 
 /// Host work an r8 fixture may need that is not a wire feature.
@@ -263,7 +268,8 @@ mod tests {
         assert!(r8_fixture_runnable("r8-open-with-before-is-refused").is_ok());
         assert_eq!(
             FEATURES, KNOWN_FEATURES,
-            "every r8 feature, in the appendix's order, then session.model and session.last_message"
+            "every r8 feature, in the appendix's order, then session.model, session.last_message \
+             and chat.force_send"
         );
         assert!(r8_fixture_runnable("r8-unknown").is_err());
         assert!(r8_fixture_runnable("r8-failed-fence-write-rejects-queued-work-at-once").is_ok());

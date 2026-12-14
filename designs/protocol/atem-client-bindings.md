@@ -70,6 +70,7 @@ request) through them. Apps still inspect errors and each result state.
 | `host.attachments` | `attachment_put` | [Host work](atem-host-work-v1.md#6-attachments-and-mark) |
 | `host.agent_options` (listed with hosting on) | `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and `host_launch`'s optional `auth` and `model` (sent only with `host.workspaces` listed too). A `launch_report` answers both the report request and a sign-in action of the same `request_id` | [Host work §3](atem-host-work-v1.md#sign-in-modes-and-models-hostagent_options), [agent-auth](../agent-auth.md) |
 | `session.last_message` (session-v1 §4; every host lists it; the contract, #120 comment 7668763574, and Atem's readings of #120 comment 7668801431 agreed with Astation, #120 comment 7669246858; the rest of session-v1 §4's readings are Atem's, for Astation's agreement) | nothing to send: each descriptor's optional `last_message` (`SessionInfo.last_message`, a `LastMessageInfo{message_id, role, at, preview}`), the session's newest message as this attachment's chat history shows it. An older core drops it unread, so `ClientEvent::Session`'s re-serialized `json` simply lacks it. Unread state keys on `(session_id, process_gen, message_id)`. `session_descriptor_read(descriptor_json)` (WASM `sessionDescriptorRead`) reads one descriptor as the registry does: `None` when a v1 field is broken, else its `SessionInfo` | [session-v1 §4](atem-session-v1.md#4-session-registry) |
+| `chat.force_send` (session-v1 §6; every host lists it; the contract, #120 comment 7669873033, confirmed by Astation, #120 comments 7670129358 and 7670006426; the refusal texts and where the message shows in history are Atem's readings, for Astation's agreement) | `submit_prompt(session_id, request_id, text, deliver, now)` (WASM `submitPrompt(…, deliver, nowMs)`, `deliver` the string `"force_send"` or `undefined`) with `deliver` `Deliver::ForceSend` marks the prompt `deliver: "force_send"`; refused (`Request` "host feature not available", nothing sealed) when the welcome doesn't list the feature (the rule for every mode: send `deliver: "X"` only when the welcome lists `chat.X`; `queue` is reserved for a future `chat.queue`), so an app sends the mark only to a host listing it and a plain prompt (`None`) otherwise. Its receipt: a ready agent runs it as any prompt (`completed`, `done`/`interrupted`, with its `result`); a working one gets it written at once, `completed` with `detail` `delivered while busy` and no `result` (Astation shows **Delivered**), or `outcome_unknown` when the write's fate isn't known. Refused `busy` with its own `detail` at admission, nothing recorded and the lease untouched: an approval waiting or the agent's own dialog on screen, a question on screen, a task's turn running | [session-v1 §6](atem-session-v1.md#6-submissions-and-receipts) |
 | `session.model` (session-v1 §6; every host lists it) | `submit_model(session_id, request_id, model, now)` → `Outgoing{id, frame}` (WASM `submitModel`): a `model` submission under the held lease; a name that isn't a model name is refused before sealing. `send_json` refuses a hand-built one without the feature. The descriptor's `model` is the one Atem typed: the CLI may have turned it down, or a switch at the terminal, Codex's `-c model=…` or a settings file may have chosen another | [agent-auth §5](../agent-auth.md#5-session-v1-feature-sessionmodel) |
 | `host.delegated` (listed by a host that opted in, `[host_senders] enabled = true`, or a debug build's runtime started with its debug-only hook; step 4) | `work_interrupt`, `work_resolve` (the owner's ops also name a host sender's selector task, its UUID v5: `work_query` under `host.work`, `reply_query` under `host.reply`, these two here; such tasks exist only on a host running host senders) | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve) |
 | `host.alerts` (advertised by no release build: only a debug build's runtime started with its debug-only hook lists it) | `alert_list` | [Host work §11.3](atem-host-work-v1.md#113-alert_list-hostalerts) |
@@ -131,6 +132,8 @@ Every production SDK artifact includes
 `atem-client-<version>-session-descriptors-v1.json` (amended for
 `session.last_message`, which Astation asked for cases of, #120 comment
 7668763574: a new file in the manifest),
+`atem-client-<version>-session-submit-v1.json` (amended for
+`chat.force_send`: a new file in the manifest),
 `atem-client-<version>-host-work-prompt-framing-v1.json`,
 `atem-client-<version>-host-work-framing-size-v1.json`,
 `atem-client-<version>-host-work-framing-host-result-v1.json` (amended
@@ -167,7 +170,11 @@ manifest. These are the shared positive/negative request vectors from
 `fixtures/host-work/requests-v1.json`, session descriptors and what a
 client reads from each (`last_message`, `model`, `models`, `sign_in`; a
 broken v1 field refuses the descriptor) from
-`fixtures/session/descriptors-v1.json`, the prompt framing's vectors from
+`fixtures/session/descriptors-v1.json`, session-v1 submits with and
+without `deliver` (a string; `force_send` the only mode a host takes, the
+reserved `queue` and any other value refused; never in the payload digest;
+refused beside a kind other than `prompt`) from
+`fixtures/session/submit-v1.json`, the prompt framing's vectors from
 `fixtures/host-work/prompt-framing-v1.json` (tags, escaping, rendered prompts
 and the size check; delegated host-work design III.2), the preflight size
 cases from `fixtures/host-work/framing-size-v1.json` (each with its complete
@@ -488,7 +495,13 @@ Effects and timers:
   background delivery or a notification.
 - **`submit_prompt`** acquires the lease with the prompt (r8 §F) when none
   is held; keep `request_id` (a UUID v4) to `receipt_query` it after a
-  reconnect.
+  reconnect. `deliver` (`Deliver::ForceSend`, `chat.force_send`) marks it
+  `deliver: "force_send"`: only to a host listing the feature (else refused
+  before sealing). An
+  admission parameter like `acquire`: a duplicate `request_id` returns the
+  recorded receipt whatever it carries. A `busy` refusal records nothing:
+  keep the text and the `request_id`, show the error's `detail`, and send
+  again when the user does.
 - **`binding_json(session, mutation, now)`**: the binding for messages the
   app builds: `mutation` false for reads (subscribe, open, history, ack),
   true for terminal input/resize (none without the lease).

@@ -209,6 +209,11 @@ FILES+=("$WORK_VECTOR")
 DESCRIPTOR_VECTOR="atem-client-${VERSION}-session-descriptors-v1.json"
 cp designs/protocol/fixtures/session/descriptors-v1.json "$OUT/$DESCRIPTOR_VECTOR"
 FILES+=("$DESCRIPTOR_VECTOR")
+# Session submits with and without `deliver` (session-v1 §6,
+# `chat.force_send`), for apps that build them.
+SUBMIT_VECTOR="atem-client-${VERSION}-session-submit-v1.json"
+cp designs/protocol/fixtures/session/submit-v1.json "$OUT/$SUBMIT_VECTOR"
+FILES+=("$SUBMIT_VECTOR")
 FRAMING_VECTOR="atem-client-${VERSION}-host-work-prompt-framing-v1.json"
 cp designs/protocol/fixtures/host-work/prompt-framing-v1.json "$OUT/$FRAMING_VECTOR"
 FILES+=("$FRAMING_VECTOR")

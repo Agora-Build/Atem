@@ -44,9 +44,9 @@ use crate::error::{AtemError, Result};
 use crate::log::{MembershipLog, objects_of};
 use crate::provider::sign_request;
 use crate::types::{
-    ApprovalChoice, ClientEvent, ClientIdentity, ConnectionState, LastMessageInfo, LeaseInfo,
-    LogHead, NextStep, Outgoing, PendingRecoveryInfo, PrincipalKind, SessionInfo, SignRequest,
-    WelcomeInfo,
+    ApprovalChoice, ClientEvent, ClientIdentity, ConnectionState, Deliver, LastMessageInfo,
+    LeaseInfo, LogHead, NextStep, Outgoing, PendingRecoveryInfo, PrincipalKind, SessionInfo,
+    SignRequest, WelcomeInfo,
 };
 
 impl From<&CoreNextStep> for NextStep {
@@ -720,15 +720,22 @@ impl ClientConnection {
 
     /// A prompt: under the held lease, or with Send `acquire` when none is
     /// held (r8 §F). `request_id` is a UUID v4 the app keeps for
-    /// `receipt_query`.
+    /// `receipt_query`. `deliver` names its delivery mode (refused
+    /// `Request` "host feature not available" unless the welcome lists
+    /// `chat.<mode>`): `ForceSend` (`deliver: "force_send"`,
+    /// `chat.force_send`) is written to a working agent at once, its receipt
+    /// `completed` with `delivered while busy` and no `result`, and to a
+    /// ready one is today's prompt; `None`, today's prompt.
     pub fn submit_prompt(
         &self,
         session_id: String,
         request_id: String,
         text: String,
+        deliver: Option<Deliver>,
         now_ms: u64,
     ) -> Result<Outgoing> {
-        self.request(|a| a.submit_prompt(&session_id, &request_id, &text, now_ms))
+        let deliver = deliver.map(Into::into);
+        self.request(|a| a.submit_prompt(&session_id, &request_id, &text, deliver, now_ms))
     }
 
     /// `interrupt` (needs the lease).

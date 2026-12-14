@@ -29,7 +29,7 @@ use atem_client::push::{
 };
 use atem_client::restore::{Enrollment, Freshness, RestoreError, RestoreFlow, UserNotice};
 use atem_client::session::client::ReplyOutcome;
-use atem_client::session::wire::{Op, ReceiptState};
+use atem_client::session::wire::{Deliver, Op, ReceiptState};
 use atem_client::{KeyId, SignedObject};
 use serde_json::{Value, json};
 use support::host::{HostConn, HostCore, HostSession};
@@ -403,6 +403,7 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
             SES_A,
             "bbbbbbbb-0000-4000-8000-000000000001",
             "npm test",
+            None,
             now(),
         )
         .unwrap();
@@ -444,6 +445,7 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
             SES_B,
             "bbbbbbbb-0000-4000-8000-000000000002",
             "status?",
+            None,
             now(),
         )
         .unwrap();
@@ -481,6 +483,7 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
             SES_A,
             "bbbbbbbb-0000-4000-8000-000000000003",
             "status?",
+            None,
             now(),
         )
         .unwrap();
@@ -624,6 +627,69 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
 /// before judging the phone, fences the bot's open channel, and the bot's
 /// next connection is refused `removed`. A device whose log is behind
 /// learns the host's newer head from the welcome (fetch, never adopt).
+/// `chat.force_send` (session-v1 §6): a prompt marked `deliver:
+/// "force_send"` goes only to a host listing the feature; the receipt a working agent
+/// gives it (`delivered while busy`, no `result`) reads as any other.
+#[test]
+fn a_force_send_goes_only_to_a_host_listing_it() {
+    let world = World::new(&L);
+    let log = world.log(&L);
+    let now = || world.mono();
+    let phone = Device::native(&world, "dev-phone", log);
+    let mut wire = world.tcp();
+    let mut p = phone.connect(&mut wire).unwrap();
+    assert!(p.welcome().features.iter().any(|f| f == "chat.force_send"));
+    list(&mut p, &mut wire, now());
+    let (_, frame) = p
+        .submit_prompt(
+            SES_A,
+            "bbbbbbbb-0000-4000-8000-0000000000f1",
+            "also run the linter",
+            Some(Deliver::ForceSend),
+            now(),
+        )
+        .unwrap();
+    let ev = exchange(&mut p, &mut wire, &frame, now(), |e| {
+        has_receipt(e, ReceiptState::Completed)
+    });
+    assert!(ev.iter().any(|e| matches!(e, Event::Session(m)
+        if matches!(&m.op, Op::Receipt(r) if r.state == ReceiptState::Completed
+            && r.detail.as_deref() == Some("delivered while busy") && r.result.is_none()))));
+    // A host without it is never sent the mark: refused before anything is
+    // sealed, and the channel carries on.
+    world.core.lock().unwrap().welcome_override =
+        Some(|w| w.features.retain(|f| f != "chat.force_send"));
+    let mut wire = world.tcp();
+    let mut p = phone.connect(&mut wire).unwrap();
+    list(&mut p, &mut wire, now());
+    assert_eq!(
+        p.submit_prompt(
+            SES_A,
+            "bbbbbbbb-0000-4000-8000-0000000000f2",
+            "also run the linter",
+            Some(Deliver::ForceSend),
+            now(),
+        )
+        .err(),
+        Some(ConnectError::Request("host feature not available"))
+    );
+    // (The first connection still holds SES_A's lease.)
+    let (_, frame) = p
+        .submit_prompt(
+            SES_B,
+            "bbbbbbbb-0000-4000-8000-0000000000f3",
+            "also run the linter",
+            None,
+            now(),
+        )
+        .unwrap();
+    let ev = exchange(&mut p, &mut wire, &frame, now(), |e| {
+        has_receipt(e, ReceiptState::Completed)
+    });
+    assert!(ev.iter().any(|e| matches!(e, Event::Session(m)
+        if matches!(&m.op, Op::Receipt(r) if r.detail.as_deref() == Some("done")))));
+}
+
 #[test]
 fn a_carried_removal_refuses_the_removed_devices_next_connection() {
     let world = World::new(&L);

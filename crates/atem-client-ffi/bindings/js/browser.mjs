@@ -107,7 +107,7 @@ async function main() {
   const ses = "ses-aaaaaaaaaaaa";
   const lease = await exchange(conn.acquire(ses, false, mono()), (ev) => ev.some((e) => e.type === "lease"));
   console.log(`LEASE ${lease.find((e) => e.type === "lease").outcome}`);
-  const prompt = await exchange(conn.submitPrompt(ses, crypto.randomUUID(), "ls", mono()), (ev) => receipts(ev).includes("completed"));
+  const prompt = await exchange(conn.submitPrompt(ses, crypto.randomUUID(), "ls", undefined, mono()), (ev) => receipts(ev).includes("completed"));
   console.log(`PROMPT ${receipts(prompt).join(" ")}`);
   const renewed = await exchange(conn.renew(ses, mono()), (ev) => ev.some((e) => e.type === "lease" || e.type === "error"));
   expect(renewed.some((e) => e.type === "lease" && e.outcome === "applied"), `renew applied: ${JSON.stringify(renewed)}`);

@@ -108,8 +108,14 @@ private fun run(args: Array<String>) {
     expect(conn.lease(ses, mono())!!.controls, "controls after acquire")
 
     val requestId = UUID.randomUUID().toString()
-    val prompt = exchange(conn.submitPrompt(ses, requestId, "npm test", mono())) { ev -> receipts(ev).contains("completed") }
+    val prompt = exchange(conn.submitPrompt(ses, requestId, "npm test", null, mono())) { ev -> receipts(ev).contains("completed") }
     println("PROMPT ${receipts(prompt).joinToString(" ")}")
+    // chat.force_send: `deliver: "force_send"`, written to a working agent; its
+    // receipt says so (`delivered while busy`, no `result`).
+    val forced = exchange(conn.submitPrompt(ses, UUID.randomUUID().toString(), "also lint", Deliver.FORCE_SEND, mono())) { ev -> receipts(ev).contains("completed") }
+    val delivered = forced.filterIsInstance<ClientEvent.Session>().filter { it.op == "receipt" }
+        .map { Json.parse(it.json)["data"] }.last()
+    println("FORCE_SEND ${delivered["state"].s()} ${delivered["detail"].s()} result=${delivered.obj().containsKey("result")}")
     val query = exchange(conn.receiptQuery(ses, listOf(requestId), mono())) { ev -> ev.any { it is ClientEvent.Session && it.op == "receipts" } }
     expect(query.any { it is ClientEvent.Session && it.json.contains(requestId) }, "receipt_query names the request")
 
