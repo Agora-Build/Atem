@@ -1864,7 +1864,9 @@ string naming how the prompt meets a busy agent:
   `queue` is **reserved** for a future feature `chat.queue`. The rule for
   clients: send `deliver: "X"` only when the welcome lists `chat.X`
   (atem-client refuses before sealing otherwise, "host feature not
-  available").
+  available", a hand-built submit too). A host from before the feature
+  reads a submit carrying `deliver` as a plain prompt (its decoder ignores
+  unknown fields): safe, never a force send.
 - **Field rules** (`invalid_request`, nothing recorded, checked before any
   lease or session state, as §F's are): a value this host doesn't take
   (`queue` and any other string), or `deliver` beside a kind other than
@@ -1878,7 +1880,8 @@ string naming how the prompt meets a busy agent:
   any Send; ownership (§F step 6) is checked before the refusals below,
   and a refused force send moves no lease.
 - chat-v1's text `submit` takes no `deliver` (Astation sends chat through
-  session-v1): a body field it doesn't read, as before.
+  session-v1): one carrying it is refused `invalid_request`, nothing
+  recorded.
 - Vectors: `fixtures/session/submit-v1.json` (each case decoded or not,
   `deliver` as read, the payload digest, a host's verdict).
 
@@ -1900,9 +1903,10 @@ keeps the message in its composer; the user sends again.
 
 | when | `detail` (Atem's reading, for Astation's agreement) |
 |---|---|
-| a task's turn runs on the session: a `host-work` or task prompt's turn, or a local collaboration task's (its prompt `executing`) | `a task is running; send when it ends` (owner decision 2026-12-13; the text agreed) |
+| a task's turn may run on the session: a `host-work` or task prompt's turn, or a local collaboration task's or a result delivery's (the task prompt's terminal pause holds, kept across a restart; or its prompt `executing` in this run) | `a task is running; send when it ends` (owner decision 2026-12-13; the text agreed) |
 | an approval waits, or the agent's own approval dialog is on the screen (the status `waiting`) | `an approval is waiting; answer it, then send` |
-| the agent asks a question on the screen: Claude's `AskUserQuestion` or `ExitPlanMode` selector (its PreToolUse read and its call not ended, backed by a screen check), Codex's `request_user_input` view or its "Implement this plan?" prompt (a screen check: Codex 0.173's hooks and rollout record none of it; Codex 0.163 has no such view) | `the agent is asking a question in the terminal; answer it there, then send` |
+| while the agent works, it asks something on the screen that an Enter would answer: Claude's `AskUserQuestion` or `ExitPlanMode` selector (its PreToolUse read and its call not ended, backed by a screen check); Codex 0.173's `request_user_input` view, its "Implement this plan?" prompt, its "Approaching rate limits" model switch, its permissions and network-access requests and its prompt to send input to a terminal (a screen check from the binary's UI strings, not a captured screen: Codex's hooks and rollout record none of them; Codex 0.163 has the approval dialogs only). A prompt to a ready agent keeps today's holds | `the agent is asking a question in the terminal; answer it there, then send` |
+| while the agent works, its worker is from a build before force send (adopted across an upgrade: it never says why it holds prompts, nor holds a force send for a question); a force send to its ready agent goes as §6's prompt | `restart the agent to send while it works` |
 
 Still refused as a prompt is (§6, §F): view-only callers (`forbidden`),
 the lease (`lease_held`, `stale_lease`), the 32 KiB limit and a `/` or `!`
@@ -1924,23 +1928,36 @@ mistake, and the turn's own prompt still completes at that turn's end:
   a message **inside the running turn** (its record is a `queued_command`
   attachment), answered in the same reply. Written while Claude writes
   text, it waits for the turn's end and becomes **a new turn** of its own
-  (that turn's `requestId` is the force send's); the session stays
-  `working` across that end (at most 10 s without the entry).
+  (that turn's `requestId` is the force send's); for a force send the
+  session stays `working` across that end (at most 10 s without the
+  entry). Several force sends queued during text may come back as one
+  entry, their texts joined by newlines (Atem's reading of the 2.1.302
+  binary, not captured): one message each, its own sender's.
 - **Codex CLI 0.173** steers it **into the running turn**: a user message
   of that turn, answered in the same reply; one `task_complete` ends both.
+
+A prompt (§6) the agent takes into a running turn the same way (pasted as
+the agent was ready, but a turn had begun) completes with that turn: the
+turn's own prompt, or beside it, with the same outcome.
 
 After a restart a force send recorded `accepted` that never started runs
 as a plain prompt (the mark is kept in memory only); one `executing` is
 reconciled as §6 says (`outcome_unknown`).
+
+Known limits, pending a capture: Esc in Claude's terminal while a force
+send is queued may put it back in Claude's composer (no record of it
+comes; its mark is forgotten 10 s after a turn's end held for it); a
+long, multi-line force send may come back in Claude's `queued_command` as
+a paste placeholder rather than its text (it then shows as `local`).
 
 ### E. Errors (r8 additions)
 
 | code | when |
 |---|---|
 | `unsupported_version` | also: `hello` without `revision: 8`; anything before such a `welcome`; `open.before`/`open.generation`; an op of an unadvertised feature; `acquire` on an approval answer (§G) |
-| `invalid_request` | new: a well-formed message of a known op whose fields break its rules (history selector count, field formats or lengths; §F's `acquire`/`takeover`/`expected_controller` rules and a prompt's static checks) |
+| `invalid_request` | new: a well-formed message of a known op whose fields break its rules (history selector count, field formats or lengths; §F's `acquire`/`takeover`/`expected_controller` rules and a prompt's static checks; §J's `deliver` rules, and `deliver` on a chat-v1 `submit`) |
 | `stale_target` | also: a `next` token used out of its context or stale; a `before` no longer retained |
-| `busy` | also: a force send while a task's turn runs, an approval waits or a question is on the screen, each with its `detail` (§J); more than 8 history requests a second in a conversation; an acquiring Send to a session without `chat-v1` (§F); a failed admission write (`detail:"acceptance not recorded"`, a definitive refusal) and every request after it, or after any other failed journal write such as a revocation's (§H), until restart (`journal halted; restart Atem`) (§I) |
+| `busy` | also: a force send while a task's turn runs, an approval waits, a question is on the screen or an older worker's agent works, each with its `detail` (§J); more than 8 history requests a second in a conversation; an acquiring Send to a session without `chat-v1` (§F); a failed admission write (`detail:"acceptance not recorded"`, a definitive refusal) and every request after it, or after any other failed journal write such as a revocation's (§H), until restart (`journal halted; restart Atem`) (§I) |
 | `rejected` receipt details | new: `control revoked` (the submitter principal lost `control`, §H), `control not confirmed` (recovered work whose principal wasn't confirmed within 60 s after a clean close, §H), `authorization history unknown` (recovered work not yet executing after a run that didn't end with a clean close, §H; it also covers a lost or older `principals` file: a recovered request whose principal the host's durable control history doesn't name at the request's `control_gen` or higher), `acceptance not confirmed` (a request refused `busy` for a failed write, resolved at restart, §I) |
 | `lease_held` | now carries `controller{controller_session, lease_epoch}` (also for §5 `acquire`); also: an acquiring Send while another holds the lease, or a takeover whose `expected_controller` is no longer the holder (§F) |
 | `forbidden` | also: a Send or approval answer from an attachment without `control`, checked before any lease state (§F, §G) |

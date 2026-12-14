@@ -349,8 +349,12 @@ Two equivalent forms; the chat form answers in chat ops.
   untouched, with a `detail` to show (keep the text in the composer and let
   the user send again): `an approval is waiting; answer it, then send`,
   `the agent is asking a question in the terminal; answer it there, then
-  send`, `a task is running; send when it ends` (Atem's readings, for
-  Astation's agreement). A chat-v1 `submit` takes no `deliver`.
+  send` (while the agent works), `a task is running; send when it ends`,
+  `restart the agent to send while it works` (its worker from a build
+  before force send, while the agent works) (Atem's readings, for
+  Astation's agreement). A chat-v1 `submit` carrying `deliver` is refused
+  `invalid_request`. A host from before the feature reads `deliver` as a
+  plain prompt (its decoder ignores unknown fields).
 
 ### 3.3 Receipt states and their chat form
 
@@ -588,8 +592,8 @@ a tap returns `stale_target`.
 | First remote prompt | allowed when `ready` | refused until a first prompt was typed locally (the "type a first prompt" text) |
 | Always allow | agent's `permission_suggestions` as `always_rules` | an Atem session rule, shell commands only (section 5.5) |
 | Approval `waiting` | from Notification and open approvals | only from approvals this session has open (no native event) |
-| A message written during a turn (force send, or typed in the terminal) | queued: during a tool, a message **in the running turn** (answered in the same reply); during text, **a turn of its own** once the turn ends (the status stays `working` across that end) | steered **into the running turn** (answered in the same reply) |
-| A question that refuses a force send | `AskUserQuestion`/`ExitPlanMode` (hooks and screen) | `request_user_input`, "Implement this plan?" (screen only; 0.173) |
+| A message written during a turn (force send, or typed in the terminal) | queued: during a tool, a message **in the running turn** (answered in the same reply); during text, **a turn of its own** once the turn ends (for a force send the status stays `working` across that end; force sends queued together may come back as one entry, shown as one message each) | steered **into the running turn** (answered in the same reply) |
+| What refuses a force send while the agent works (an Enter would answer it) | `AskUserQuestion`/`ExitPlanMode` (hooks and screen) | `request_user_input`, "Implement this plan?", the rate-limit model switch, the permissions and network-access requests, sending input to a terminal (screen only, 0.173's UI strings) |
 | `expires_at` | 600 s | 300 s |
 
 A message written during a turn shows as the user's, `origin: "remote"` with
