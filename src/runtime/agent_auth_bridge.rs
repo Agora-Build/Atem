@@ -499,10 +499,33 @@ impl Active {
         self.driver = Some(Driver::start(starter, login));
     }
 
-    /// Its `sign_in` (§4): `choose` until a Claude `start`; a Codex link
-    /// without its user code yet is still `opening`; once the code was
-    /// written or the login ended, `verifying`.
+    /// Its `sign_in` (§4) as its terminal shows it now: `choose` until a
+    /// Claude `start`; a Codex link without its user code yet is still
+    /// `opening`; once the code was written or the login ended,
+    /// `verifying`. A link a reader would refuse is never shown: such an
+    /// `open` reads as `opening`, with no link or user code, until the next
+    /// pass refuses its launches for it ([`Self::ended`]). The terminal's
+    /// thread sets its state on its own time, so a report can come between
+    /// that thread showing the link and the pass judging it.
     fn wire(&self) -> ao::SignIn {
+        let wire = self.wire_as(self.driver.as_ref().map(Driver::state).as_ref());
+        if wire.valid() {
+            return wire;
+        }
+        ao::SignIn {
+            state: ao::SignInState::Opening,
+            kinds: None,
+            url: None,
+            domain: None,
+            code: None,
+            user_code: None,
+            ..wire
+        }
+    }
+
+    /// Its `sign_in` with its terminal in `state` (none: no login yet), its
+    /// link as the login printed it, unchecked.
+    fn wire_as(&self, state: Option<&SignInState>) -> ao::SignIn {
         let mut wire = ao::SignIn {
             provider: self.key.provider.into(),
             state: ao::SignInState::Opening,
@@ -513,12 +536,12 @@ impl Active {
             user_code: None,
             expires_at: self.expires_at,
         };
-        let Some(driver) = &self.driver else {
+        let Some(state) = state else {
             wire.state = ao::SignInState::Choose;
             wire.kinds = Some(SignInKind::ALL.to_vec());
             return wire;
         };
-        match driver.state() {
+        match state {
             SignInState::Open {
                 url,
                 domain,
@@ -528,16 +551,16 @@ impl Active {
                 (true, _) if self.code_sent => wire.state = ao::SignInState::Verifying,
                 (true, _) => {
                     wire.state = ao::SignInState::Open;
-                    wire.url = Some(url);
-                    wire.domain = Some(domain.into());
+                    wire.url = Some(url.clone());
+                    wire.domain = Some((*domain).into());
                     wire.code = Some(ao::CodeEntry::Required);
                 }
                 (false, Some(user_code)) => {
                     wire.state = ao::SignInState::Open;
-                    wire.url = Some(url);
-                    wire.domain = Some(domain.into());
+                    wire.url = Some(url.clone());
+                    wire.domain = Some((*domain).into());
                     wire.code = Some(ao::CodeEntry::None);
-                    wire.user_code = Some(user_code);
+                    wire.user_code = Some(user_code.clone());
                 }
                 (false, None) => {}
             },
@@ -568,14 +591,14 @@ impl Active {
             return Some(Err(Refusal::SignInExpired));
         }
         let state = self.driver.as_ref()?.state();
-        match state {
+        match &state {
             SignInState::Exited { success: true } => Some(Ok(())),
             SignInState::Exited { success: false } => Some(Err(Refusal::SignInFailed)),
             SignInState::Failed(failure) => Some(Err(failure.refusal())),
             // A link a reader would refuse (Atem's reading of §3: printable
             // ASCII, at most 4096 bytes, its host exactly the domain) is
-            // never sent.
-            SignInState::Open { .. } if !self.wire().valid() => {
+            // never sent: judged on this one reading of the terminal.
+            SignInState::Open { .. } if !self.wire_as(Some(&state)).valid() => {
                 Some(Err(Refusal::SignInLinkRejected))
             }
             _ => None,

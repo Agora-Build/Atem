@@ -239,6 +239,9 @@ struct AaScript {
     starts: Vec<(SignInProvider, Option<SignInKind>, PathBuf, PathBuf)>,
     dropped: usize,
     fail_start: bool,
+    /// How often a terminal was polled (its thread sets the state a poll
+    /// read before it polls again).
+    polls: usize,
 }
 
 type AaShared = Arc<std::sync::Mutex<AaScript>>;
@@ -247,7 +250,8 @@ struct AaTerminal(AaShared);
 
 impl Terminal for AaTerminal {
     fn poll(&mut self) -> SignInState {
-        let script = self.0.lock().unwrap();
+        let mut script = self.0.lock().unwrap();
+        script.polls += 1;
         script.state.clone().unwrap_or(SignInState::Opening)
     }
 
@@ -322,7 +326,9 @@ fn aa_signs_in(rig: &mut LocalRig, request_id: &str, bin: Option<&str>) {
 }
 
 /// Passes until `request_id`'s report is `done` (the sign-in's thread polls
-/// its terminal on its own time).
+/// its terminal on its own time). Each report, also one its thread changed
+/// the terminal's state before, is one its reader takes: never retried on
+/// `busy`, which here would hide a report the host built wrong.
 fn aa_until(
     rig: &mut LocalRig,
     a: &Sender,
@@ -1337,6 +1343,68 @@ fn aa_a_sign_in_that_ends_badly_refuses_its_launches() {
             );
             assert!(rig.bridge.work.sign_ins.is_empty());
         }
+    });
+}
+
+/// Waits until the scripted terminals were polled `n` times.
+fn aa_polled(script: &AaShared, n: usize) {
+    let deadline = Instant::now() + WAIT;
+    while script.lock().unwrap().polls < n {
+        assert!(Instant::now() < deadline, "the terminal was never polled");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A link a reader would refuse never reaches a report, also one asked
+/// after the login printed it and before a pass ended the sign-in for it
+/// (the terminal's thread polls on its own time, so on a slow host a report
+/// often comes in between): the sign-in shows `opening`, with no link or
+/// user code, a report its reader takes; the next pass refuses the launch
+/// `sign_in_link_rejected`.
+#[test]
+fn aa_a_link_a_reader_would_refuse_never_reaches_a_report() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        aa_configure(&mut rig);
+        let script = aa_scripted(&mut rig);
+        let phone = aa_phone(&mut rig);
+        let manager = Sender::Remote(Box::new(aa_native("tablet")));
+        rig.bridge
+            .work
+            .sign_ins
+            .managers
+            .insert("member:tablet".into());
+        aa_set(
+            &script,
+            SignInState::Open {
+                url: "https://Auth.OpenAI.com/codex/device".into(),
+                domain: "auth.openai.com",
+                code_required: false,
+                user_code: Some("ABCD-12345".into()),
+            },
+        );
+        let id = aa_launch(&mut rig, &phone, "codex", None, None);
+        aa_signs_in(&mut rig, &id, Some("/fake/codex"));
+        // Its thread set what its first poll read before it polled again.
+        aa_polled(&script, 2);
+        for asker in [&phone, &manager] {
+            let report = aa_report(&mut rig, asker, &id);
+            assert_eq!(report.auth.check, AuthCheck::SigningIn);
+            let sign_in = report.sign_in.unwrap();
+            assert_eq!(sign_in.state, ao::SignInState::Opening);
+            assert_eq!(
+                (sign_in.url, sign_in.domain, sign_in.code, sign_in.user_code),
+                (None, None, None, None)
+            );
+        }
+        rig.bridge.sign_in_pass();
+        let report = aa_report(&mut rig, &phone, &id);
+        assert_eq!(
+            (report.auth.check, report.refusal, report.sign_in),
+            (AuthCheck::Refused, Some(Refusal::SignInLinkRejected), None)
+        );
+        assert_eq!(aa_state(&rig, &id), LaunchState::Failed);
+        assert!(rig.bridge.work.sign_ins.is_empty());
     });
 }
 
