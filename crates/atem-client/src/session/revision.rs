@@ -28,9 +28,9 @@ pub const SESSION_LAST_MESSAGE: &str = "session.last_message";
 /// `deliver: "X"` only when the welcome lists `chat.X`.
 pub const CHAT_FORCE_SEND: &str = "chat.force_send";
 /// A task prompt's chat-v1 user message carries `task: {task_id, prompt}`
-/// (designs/task-results.md §3.1; agreed with Astation, #120 7689758065).
-/// Planned: named ahead of the host that marks task turns, so it is in
-/// neither [`KNOWN_FEATURES`] nor [`FEATURES`] yet, and no host lists it.
+/// (designs/task-results.md §3.1; agreed with Astation, #120 7689758065):
+/// the task's id and the sender's text, live, recovered and in history
+/// pages, for every attachment that may open the chat.
 pub const CHAT_TASK_TURNS: &str = "chat.task_turns";
 
 /// Every feature the r8 contract names (§A), and the session features
@@ -48,12 +48,13 @@ pub const KNOWN_FEATURES: &[&str] = &[
     SESSION_MODEL,
     SESSION_LAST_MESSAGE,
     CHAT_FORCE_SEND,
+    CHAT_TASK_TURNS,
 ];
 
 /// What this host implements and advertises in `welcome.features`, in the
 /// appendix's order. A feature is added here only once its fixtures pass
 /// (§A). Every r8 feature is implemented, and `session.model`,
-/// `session.last_message` and `chat.force_send`.
+/// `session.last_message`, `chat.force_send` and `chat.task_turns`.
 pub const FEATURES: &[&str] = &[
     CHAT_HISTORY_END,
     CHAT_HISTORY,
@@ -67,6 +68,7 @@ pub const FEATURES: &[&str] = &[
     SESSION_MODEL,
     SESSION_LAST_MESSAGE,
     CHAT_FORCE_SEND,
+    CHAT_TASK_TURNS,
 ];
 
 /// Host work an r8 fixture may need that is not a wire feature.
@@ -274,20 +276,20 @@ mod tests {
         assert!(r8_fixture_runnable("r8-open-with-before-is-refused").is_ok());
         assert_eq!(
             FEATURES, KNOWN_FEATURES,
-            "every r8 feature, in the appendix's order, then session.model, session.last_message \
-             and chat.force_send"
+            "every r8 feature, in the appendix's order, then session.model, session.last_message, \
+             chat.force_send and chat.task_turns"
         );
         assert!(r8_fixture_runnable("r8-unknown").is_err());
         assert!(r8_fixture_runnable("r8-failed-fence-write-rejects-queued-work-at-once").is_ok());
         assert!(r8_fixture_runnable("r8-approval-answer-with-acquire-is-refused").is_ok());
     }
 
-    /// Task turns in the history (designs/task-results.md §3.1): named
-    /// ahead of the host that advertises it, so no host lists it yet.
+    /// Task turns in the history (designs/task-results.md §3.1): this host
+    /// marks them and lists the feature, last.
     #[test]
-    fn chat_task_turns_is_named_but_not_yet_advertised() {
+    fn chat_task_turns_is_advertised() {
         assert_eq!(CHAT_TASK_TURNS, "chat.task_turns");
-        assert!(!FEATURES.contains(&CHAT_TASK_TURNS));
-        assert!(!KNOWN_FEATURES.contains(&CHAT_TASK_TURNS));
+        assert_eq!(FEATURES.last(), Some(&CHAT_TASK_TURNS));
+        assert!(KNOWN_FEATURES.contains(&CHAT_TASK_TURNS));
     }
 }

@@ -265,6 +265,34 @@ impl HostBridge {
             .map(|m| m.turn_id.clone())
     }
 
+    /// The user message `task`'s prompt became in its turn (r8 §D), stored
+    /// with the turn once known (designs/task-results.md §1.3, §3.2): from
+    /// its receipt's result, else from the target session's chat (the user
+    /// message that carried its receipt, retained or recorded when it
+    /// arrived).
+    pub(super) fn collab_task_user_message(
+        &self,
+        task: &WorkRecord,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+    ) -> Option<String> {
+        if let Some(id) = &task.user_message_id {
+            return Some(id.clone());
+        }
+        if let Some(id) = self
+            .task_receipt(task)
+            .and_then(|r| r.result)
+            .map(|r| r.user_message_id)
+        {
+            return Some(id);
+        }
+        SessionId::parse(&task.task.target.session_id)
+            .and_then(|s| sessions.get(&s))
+            .filter(|s| s.process_gen == task.task.target.process_gen)?
+            .chat
+            .user_message_of(&task.status.receipt_id)
+            .map(str::to_string)
+    }
+
     /// `atem message reply`: the calling session's reply to a task sent to
     /// it, by any sender, while the task is in its turn, awaits its result
     /// or its outcome is unknown (spec section 10), or, a delegated
@@ -691,6 +719,7 @@ impl HostBridge {
                 },
                 task,
                 turn_id: None,
+                user_message_id: None,
                 authorization_expires_at: None,
                 message: None,
             })?;
@@ -1755,6 +1784,7 @@ impl HostBridge {
                     resolved: None,
                 },
                 turn_id: None,
+                user_message_id: None,
                 authorization_expires_at: None,
                 message: None,
             };

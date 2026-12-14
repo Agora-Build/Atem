@@ -604,6 +604,7 @@ fn ws_routes_reach_sessions_by_workspace() {
                 resolved: None,
             },
             turn_id: None,
+            user_message_id: None,
             authorization_expires_at: None,
             message: None,
             delegated: None,

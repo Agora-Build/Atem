@@ -191,6 +191,11 @@ pub struct BrokerSession {
     pub chat_synced: bool,
     /// What its chat can't provide (`Capabilities::unavailable`).
     pub chat_unavailable: Vec<String>,
+    /// The worker's history replaced `chat`'s (its `chat_snapshot`, a
+    /// reload): the session host marks its task turns again from the store
+    /// and clears it (designs/task-results.md §3.2; a worker's history
+    /// never carries the marks).
+    pub task_marks_due: bool,
     pub activity: Activity,
     pub activity_detail: Option<String>,
     /// The worker's approval reports, not taken by the session host yet.
@@ -315,6 +320,7 @@ impl BrokerSession {
             chat_offered: false,
             chat_synced: false,
             chat_unavailable: Vec::new(),
+            task_marks_due: false,
             activity: Activity::Unknown,
             activity_detail: None,
             approval_events: Vec::new(),
@@ -1137,6 +1143,7 @@ impl BrokerSession {
                     for (message, after) in self.chat.reload(all) {
                         self.chat_out.push(Out::Recovered { message, after });
                     }
+                    self.task_marks_due = true;
                 }
                 // A turn end dropped on the way completes here now (and its
                 // prompt's receipt), and the status follows the worker's.
@@ -1287,6 +1294,7 @@ impl BrokerSession {
                 all.append(&mut snapshot.history);
                 snapshot.history = all;
                 self.chat = ChatSession::restore(self.process_gen.clone(), snapshot);
+                self.task_marks_due = true;
                 // This broker released every approval the worker held for
                 // the previous one: their cards say so (here and there).
                 for message in self.chat.close_pending_cards(CARD_RELEASED) {

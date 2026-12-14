@@ -1188,6 +1188,13 @@ pub struct WorkRecord {
     /// saw the prompt accepted: a reply is bound to it, after a restart too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    /// The user message the task's prompt became in that turn (r8 §D),
+    /// stored with `turn_id` once known: where its turn's answer is read
+    /// (designs/task-results.md §1.3), and how its turn is found again in a
+    /// history a restart or a reload replaced (§3.2). None in records
+    /// written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_message_id: Option<String>,
     /// When the authorization the task was accepted under expires (a
     /// service or browser grant's expiry); none for a native member and
     /// `local`, whose authority doesn't expire, and in records written
@@ -1334,6 +1341,17 @@ fn drop_message_payload(message: &mut Message) {
 /// How long a settled record keeps its payloads past its deadline
 /// (`Store::drop_payloads`); the record itself is never removed.
 pub const PAYLOAD_RETENTION_MS: u64 = 86_400_000;
+
+/// A task turn the store knows (`Store::task_turns`;
+/// designs/task-results.md §3.2): the user message a task's prompt became
+/// in its session's process, the task's id, and its prompt as stored now
+/// (`""` once its payloads went; none when its record doesn't read).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskTurn {
+    pub user_message_id: String,
+    pub task_id: String,
+    pub prompt: Option<String>,
+}
 
 /// Whose payloads `Store::drop_payloads` dropped (their records stay).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -2190,7 +2208,11 @@ impl Store {
             CREATE UNIQUE INDEX IF NOT EXISTS intents_one
                 ON intents(attempt_id, reason, ifnull(revocation, ''));
             CREATE INDEX IF NOT EXISTS intents_pending ON intents(task_id)
-                WHERE done_ms IS NULL;")?;
+                WHERE done_ms IS NULL;
+            CREATE TABLE IF NOT EXISTS task_turns (
+                session_id TEXT NOT NULL, process_gen TEXT NOT NULL,
+                user_message_id TEXT NOT NULL, task_id TEXT NOT NULL,
+                PRIMARY KEY(session_id, process_gen, user_message_id)) WITHOUT ROWID;")?;
         db.execute_batch(crate::runtime::delegated::alerts::SCHEMA)?;
         track_kept_replies(&db)?;
         track_open_records(&db)?;
@@ -2415,6 +2437,31 @@ impl Store {
             .optional()?;
         text.map(|s| serde_json::from_str(&s).context("invalid work record"))
             .transpose()
+    }
+
+    /// The task turns of `session_id`'s process `process_gen` as the work
+    /// records' `user_message_id`s name them (`task_turns`, written with
+    /// each record that has one): where the session host marks them again
+    /// in a history a restart, a reload or a payload drop changed
+    /// (designs/task-results.md §3.2, §3.4). A record that doesn't read
+    /// gives no prompt.
+    pub fn task_turns(&self, session_id: &str, process_gen: &str) -> Result<Vec<TaskTurn>> {
+        let mut q = self.db.prepare(
+            "SELECT t.user_message_id, t.task_id,
+                CASE WHEN json_valid(w.record) AND json_type(w.record,'$.task.prompt')='text'
+                THEN json_extract(w.record,'$.task.prompt') END
+            FROM task_turns t LEFT JOIN work w ON w.id=t.task_id
+            WHERE t.session_id=?1 AND t.process_gen=?2",
+        )?;
+        q.query_map([session_id, process_gen], |r| {
+            Ok(TaskTurn {
+                user_message_id: r.get(0)?,
+                task_id: r.get(1)?,
+                prompt: r.get(2)?,
+            })
+        })?
+        .map(|r| Ok(r?))
+        .collect()
     }
 
     pub fn message(&self, id: &str) -> Result<Option<MessageRecord>> {
@@ -3223,6 +3270,20 @@ impl Store {
         {
             bail!("missing work reservation");
         }
+        // Where its turn is found again by its session's process
+        // (`task_turns`; designs/task-results.md §3.2).
+        if let Some(message) = &record.user_message_id {
+            self.db.execute(
+                "INSERT OR IGNORE INTO task_turns(session_id,process_gen,user_message_id,task_id)
+                VALUES(?1,?2,?3,?4)",
+                params![
+                    record.task.target.session_id,
+                    record.task.target.process_gen,
+                    message,
+                    record.task.task_id
+                ],
+            )?;
+        }
         let waits = matches!(
             record.status.state,
             WorkState::AwaitingResult | WorkState::OutcomeUnknown
@@ -4029,7 +4090,77 @@ mod tests {
                 resolved: None,
             },
             turn_id: None,
+            user_message_id: None,
         }
+    }
+
+    /// designs/task-results.md §3.2: a record's `user_message_id`, once
+    /// written, finds its task again by its session's process: the task's
+    /// id and its prompt as stored now (`""` once its payloads went);
+    /// nothing for another process or session, or for a task whose user
+    /// message isn't known. A record that doesn't read gives no prompt.
+    #[test]
+    fn task_turns_find_a_tasks_user_message_by_its_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.bind(&host()).unwrap();
+        let mut record = task();
+        assert!(store.enqueue(&record).unwrap());
+        let target = record.task.target.clone();
+        let (sid, pg) = (target.session_id.as_str(), target.process_gen.as_str());
+        assert_eq!(store.task_turns(sid, pg).unwrap(), []);
+        record.status.state = WorkState::Submitted;
+        record.turn_id = Some("turn-1".into());
+        record.user_message_id = Some("u-1".into());
+        store.save_work(&record).unwrap();
+        let turn = TaskTurn {
+            user_message_id: "u-1".into(),
+            task_id: record.task.task_id.clone(),
+            prompt: Some("build API".into()),
+        };
+        assert_eq!(
+            store.task_turns(sid, pg).unwrap(),
+            std::slice::from_ref(&turn)
+        );
+        // Written again as its state moves: still one.
+        record.status.state = WorkState::Completed;
+        store.save_work(&record).unwrap();
+        assert_eq!(
+            store.task_turns(sid, pg).unwrap(),
+            std::slice::from_ref(&turn)
+        );
+        assert_eq!(store.task_turns(sid, "another-process").unwrap(), []);
+        assert_eq!(store.task_turns("ses-other", pg).unwrap(), []);
+        // Another task of the process whose user message isn't known.
+        let mut other = task();
+        other.task.target = target.clone();
+        assert!(store.enqueue(&other).unwrap());
+        assert_eq!(
+            store.task_turns(sid, pg).unwrap(),
+            std::slice::from_ref(&turn)
+        );
+        // Its payloads dropped: its prompt is gone.
+        store.drop_payloads(100 + PAYLOAD_RETENTION_MS).unwrap();
+        let dropped = TaskTurn {
+            prompt: Some(String::new()),
+            ..turn.clone()
+        };
+        assert_eq!(store.task_turns(sid, pg).unwrap(), [dropped]);
+        // Kept across a reopen; a record that doesn't read gives no prompt.
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE work SET record='not json' WHERE id=?1",
+                [&record.task.task_id],
+            )
+            .unwrap();
+        let unread = TaskTurn {
+            prompt: None,
+            ..turn
+        };
+        assert_eq!(store.task_turns(sid, pg).unwrap(), [unread]);
     }
 
     #[test]

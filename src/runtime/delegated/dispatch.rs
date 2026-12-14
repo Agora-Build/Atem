@@ -98,6 +98,7 @@ impl HostBridge {
             // Its last attempt started: the task follows that receipt.
             WorkState::Submitting | WorkState::Submitted => {
                 self.follow_receipt(r, cx)?;
+                self.note_task_turn(r, cx);
                 if matches!(
                     r.status.state,
                     WorkState::Submitting | WorkState::Submitted | WorkState::OutcomeUnknown
@@ -114,14 +115,22 @@ impl HostBridge {
     }
 
     /// `r`'s last attempt started: the task follows that receipt (the turn
-    /// its prompt became, stored once known), written when it changed.
+    /// its prompt became and its user message, stored once known), written
+    /// when it changed.
     pub(super) fn follow_receipt(&mut self, r: &mut WorkRecord, cx: &Cx) -> anyhow::Result<()> {
-        let before = (r.status.clone(), r.turn_id.clone());
+        let before = (
+            r.status.clone(),
+            r.turn_id.clone(),
+            r.user_message_id.clone(),
+        );
         if r.turn_id.is_none() {
             r.turn_id = self.collab_task_turn(r, cx.sessions);
         }
+        if r.user_message_id.is_none() {
+            r.user_message_id = self.collab_task_user_message(r, cx.sessions);
+        }
         self.reconcile_work(r)?;
-        if (&r.status, &r.turn_id) != (&before.0, &before.1) {
+        if (&r.status, &r.turn_id, &r.user_message_id) != (&before.0, &before.1, &before.2) {
             self.work.store.as_ref().unwrap().save_work(r)?;
         }
         Ok(())
@@ -302,6 +311,9 @@ impl HostBridge {
             sender: r.principal.clone(),
         };
         let effects = self.host.submit_host_work(&att, data, provenance);
+        // Its user message carries the task's mark (designs/task-results.md
+        // §3.2): only once admitted.
+        self.note_task_prompt(&attempt.attempt_id, r);
         let refused = effects.iter().find_map(|e| match e {
             Effect::Send {
                 attachment,

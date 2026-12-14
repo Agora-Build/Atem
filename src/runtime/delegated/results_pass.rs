@@ -484,6 +484,7 @@ impl HostBridge {
             },
             task,
             turn_id: None,
+            user_message_id: None,
             authorization_expires_at: None,
             message: None,
         })?;

@@ -579,6 +579,44 @@ async fn a_reload_takes_the_workers_cut_turn() {
     session.stop().unwrap();
 }
 
+/// designs/task-results.md §3.2: a worker's history never carries task
+/// marks, so whenever it replaces the broker's (a worker's
+/// `chat_snapshot`, a reload) the session host is asked to mark the task
+/// turns again from the store; a reload too large to take, which keeps
+/// the history as it is, asks nothing.
+#[tokio::test]
+async fn a_replaced_history_asks_for_its_task_marks_again() {
+    let Setup { mut session, _dir } = launch("exec cat").await;
+    settle(&mut session).await;
+    session.task_marks_due = false;
+    let empty = || ChatSession::new("x".into(), 0).snapshot(0, 0);
+    let mut pumped = Pumped::default();
+    session.apply(
+        WorkerMsg::ChatSnapshot {
+            snapshot: empty(),
+            input_count: 0,
+            chat_v1: true,
+            reason: None,
+            unavailable: Vec::new(),
+        },
+        &mut pumped,
+    );
+    assert!(session.task_marks_due, "a snapshot");
+    session.task_marks_due = false;
+    session.history_requested = true;
+    session.pending_gap = Some((None, None));
+    let mut snapshot = empty();
+    snapshot.history = vec![text_message("a1", "t1")];
+    session.apply(WorkerMsg::ChatHistory { snapshot }, &mut pumped);
+    assert!(session.task_marks_due, "a reload");
+    session.task_marks_due = false;
+    session.history_requested = true;
+    session.history_overflow = true;
+    session.apply(WorkerMsg::ChatHistory { snapshot: empty() }, &mut pumped);
+    assert!(!session.task_marks_due, "a reload too large to take");
+    session.stop().unwrap();
+}
+
 /// A launched session's chat is the worker's from the start; an adopted
 /// one's only once its worker's `chat_snapshot` arrived (the line a
 /// host-work prompt's reconciliation at a start waits for, session-v1
