@@ -112,11 +112,13 @@ channel, a browser quarantine, or a key that differs from the channel's is
   paired Astation's `member:<id>`). The caller's scope has no `sessions`
   restriction, and a `projects` restriction covers the workspace's project
   (a profile names no project: §3, "Workspaces").
-- **Work.** The route's `principals` name the caller (same default). The caller
+- **Work.** The route's `principals` name the caller (same default), or the
+  route is `direct`, the implied route of a native member holding `control`
+  (§4, "The `direct` route"). The caller
   holds `notify` and `prompt`, its `control_gen` equals the one recorded at
   enqueue, its scope covers the target session, and the target still matches
-  the route's profile (§4). Checked at enqueue, on every query and before
-  dispatch.
+  the route's profile (§4; `direct` names none). Checked at enqueue, on
+  every query and before dispatch.
 - **Messages.** Browsers are `forbidden`. The envelope's `sender` equals the
   channel's principal. Destination rules are in §5.
 - **Uploads.** Browsers are `forbidden`. A service's `scope.hosts` includes
@@ -763,7 +765,9 @@ by `work_enqueue`'s own checks (§2, "Work"):
 - **Which routes.** Those whose consent admits the caller now: the route's
   `principals` name it (none listed: the paired Astation's `member:<id>`),
   and it holds `notify` and `prompt`. Nothing about other principals: never
-  a route's `principals`, never a route that doesn't admit the caller.
+  a route's `principals`, never a route that doesn't admit the caller. To
+  a native member holding `control`, `direct` alone, whatever routes name
+  it ("The `direct` route" below).
 - **Each route** carries its `id`, its current `revision`, its
   `profile_id`, and `label`, its profile's label (as `host_profiles` gives
   it: 1–128 bytes, no control character). A route has no display label of
@@ -856,6 +860,65 @@ Only that request gets the other form of the reply:
   nothing, as any unbound result. An ordinary session entry inside a
   `workspace_routes` result, or one with a `workspace_id` inside a `routes`
   result, is no result.
+
+**The `direct` route (built; agreed with Astation, #120 7689758065; owner
+decision 2026-12-13; designs/task-results.md §2).** A native member holding
+`control` needs no route to send a task. The host lists it one implied
+route, `direct`, and no other:
+
+```json
+{"kind":"routes","routes":[{"id":"direct","revision":1,"profile_id":"direct","label":"Any session",
+  "sessions":[{"session_id":"ses-abcdefghijkl","process_gen":"22222222-2222-4222-8222-222222222222"}]}]}
+```
+
+- **Who.** A caller whose channel is a native member's holding `control`
+  (with it, `notify` and `prompt`) gets `direct` alone, listed even with no
+  session, so the client always has one route to select (its phone takes
+  the first route listed, so a route remembered from before falls back to
+  `direct`). A service or a browser grant never gets it, and gets the
+  configured routes as above, so no caller sees more than 64 routes.
+- **Its sessions.** Every live session in the caller's scope whose launch
+  record the host has read (its launch project key, or that it has none):
+  no provider, workspace or `paths` match, so a session launched outside
+  every root, or of a provider no profile has, is listed too. A session
+  whose launch record isn't read yet isn't listed, as `work_enqueue` refuses
+  it (Atem's reading). Named with its process generation, `direct` with that
+  session; one unknown, ended or of another process generation is
+  `forbidden`, as above.
+- **The workspace form.** With `include_workspace: true`, only the sessions
+  in a workspace, each with its `workspace_id`; one in no workspace
+  (launched outside every root, or adopted from an older build) shows only
+  in the ordinary form. Tasks don't read `workspace_id`, so Astation's
+  named-session `host_routes` drops `include_workspace`.
+- **The enqueue.** `work_enqueue` names `route_id: "direct"`,
+  `route_revision: 1`; another revision is `forbidden`, and so is `direct`
+  from anyone but a native member holding `control`. The record keeps
+  `route_id` `direct`, `route_revision` 1, `profile_id` `direct` and
+  `profile_revision` 1. No launch on message. `work_enqueue` still takes a
+  configured route whose `principals` name the native (tasks composed
+  before).
+- **What still applies**, in `work_enqueue`'s order: the request names this
+  host; an existing `task_id`; the target a registered session at the
+  task's `process_gen`, its launch record read (so the task records its
+  project); not necessarily live, as for a configured route: a session that
+  ended still gets the task queued, and it waits until it expires; the expiry,
+  storage and the unresolved-outcome capacity (§11.6); at dispatch the
+  session's readiness, unsent input, the lease and open approvals; a v1
+  sender's `control_gen`; the device list's state.
+- **Route changed.** No edit of `runtime.toml` changes a `direct` task
+  while its sender is a `member:`. A demotion is caught by the sender's own
+  checks: a v1 task fails `sender's authority changed` (its `control_gen`),
+  a delegated one `sender's authorization narrowed` (the start check's
+  ops, §11.6).
+- **Reserved.** No route or profile of `runtime.toml` may have the id
+  `direct`: such a file is refused, "route `direct`: the id is reserved
+  for native members' tasks; rename the route" (or "profile `direct`: …;
+  rename the profile"), and hosting stays off until the owner renames it.
+- **Messages** don't take `direct`: an agent recipient's or a project
+  notice's route is looked up in `runtime.toml` (§5), so it is `forbidden`.
+- **An older host** lists no `direct`; a `work_enqueue` naming it is
+  `forbidden` (an unknown route), on which the client reads `host_routes`
+  again.
 
 **Read, then enqueue.** The composer reads `host_routes` (for the selected
 session, or all), then sends `work_enqueue` with the `route_id` and
@@ -1012,7 +1075,10 @@ UTF-8) fails the task ("the prompt could not be rendered: …").
 
 ### Enqueue
 
-The route names a profile. The target must be a session on this host with the
+A configured route names a profile; `direct` names none (its target is any
+live session at the task's `process_gen` whose launch record the host has
+read, with no provider, workspace or `paths` match: "The `direct` route"
+above). Through a configured route, the target must be a session on this host with the
 same `process_gen` and the profile's provider, in a workspace the route
 covers: a workspace under a root configured now and, with the route's
 `paths`, at or under one of them (by component: `a` covers `a/b`, not
@@ -1406,7 +1472,9 @@ or `{"state":"refused","code":"forbidden"}` when the sender may not reach it:
   route's live sessions is in that caller's scope, and its receipt again
   once one is.
 - Agent: the route as above, the target in scope (by its session's own
-  launch project), and every work check of §4.
+  launch project), and every work check of §4. A route is `runtime.toml`'s:
+  `direct` (§4) is none, so a recipient or a project notice naming it is
+  `forbidden`.
 
 The envelope, every decision and every task commit in one transaction before
 the reply. At a capacity limit or on a storage failure nothing is kept and the
@@ -7124,11 +7192,15 @@ host-work transaction (design I.4.3):
    lapsed grant is judged as it stood when it lapsed). For a host sender,
    its project still lists it and this host, with `notify` and `prompt`.
 4. The route still exists at the recorded revision, with the sender among
-   its principals.
+   its principals. `direct` (§4) always does while its sender is a native
+   member (`member:`).
 5. The revocation gate for the sender's feed is open (for a host sender,
    the mailbox gate too).
 6. The session is live, with chat, `ready`, no draft, no lease held, no
-   approval open, and its attachments verified.
+   approval open, and its attachments verified. It is one the route
+   reaches: its process generation, the route's profile's provider, a
+   workspace the route covers, the launch project the task was admitted
+   with; for `direct` (§4), only the process generation and the project.
 
 The sender's channel and online status are not conditions.
 

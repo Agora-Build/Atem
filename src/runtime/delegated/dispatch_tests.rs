@@ -967,3 +967,66 @@ fn a_model_switch_going_holds_a_delegated_task() {
         assert!(!input(&rig).contains("HELD_BY_A_SWITCH"));
     });
 }
+
+/// The implied route `direct` (designs/task-results.md §2.4): a native's
+/// delegated task naming it is admitted with route `direct`, revision 1,
+/// frozen; the start check's condition 4 passes it whatever `runtime.toml`
+/// holds (no route; its one profile edited, of another provider), and
+/// condition 6 asks no provider, workspace or route match: it runs in a
+/// session in no workspace, of a provider no profile has. The process
+/// generation and the recorded project still count.
+#[test]
+fn a_delegated_task_over_direct_runs_in_any_session() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        rig.bridge.work.config.routes.clear();
+        rig.bridge.work.config.profiles[0].provider = "codex".into();
+        rig.bridge.work.config.profiles[0].revision = 2;
+        rig.bridge.work.config.validate().unwrap();
+        rig.sessions.get_mut(&rig.sid).unwrap().workspace_id = None;
+        // Held while its record is read (`hold_dispatch` isn't read in
+        // unit tests): the gate closed, so it waits.
+        rig.bridge.start_view().gates = Gates::default();
+        let req = direct_enqueue(&rig, "DIRECT_DELEGATED");
+        let task = enqueued(&req);
+        as_phone(&mut rig, &phone, &req).unwrap();
+        let record = stored_record(&rig, &task);
+        let admission = record.delegated.clone().expect("a delegated task");
+        assert_eq!(
+            (admission.route_id.as_str(), admission.route_revision),
+            ("direct", 1)
+        );
+        assert_eq!(
+            (record.profile_id.as_str(), record.profile_revision),
+            ("direct", 1)
+        );
+        // Condition 6: its process and its recorded project still count.
+        let blocker = |rig: &mut LocalRig, record: &WorkRecord| {
+            let cx = Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            };
+            rig.bridge.delegated_session_blocker(record, &cx)
+        };
+        assert_eq!(blocker(&mut rig, &record), None);
+        let unavailable = Some("target session unavailable");
+        let mut other = record.clone();
+        other.task.target.process_gen = uuid::Uuid::new_v4().to_string();
+        assert_eq!(blocker(&mut rig, &other), unavailable);
+        let mut other = record.clone();
+        other.project = "local:elsewhere".into();
+        assert_eq!(blocker(&mut rig, &other), unavailable);
+        // A configured route's task to the same session is unavailable
+        // there (another provider, no workspace).
+        let mut configured = record.clone();
+        configured.route_id = "rm".into();
+        assert_eq!(blocker(&mut rig, &configured), unavailable);
+        // Condition 4 passes, and it runs.
+        rig.bridge.start_view().gates.open_own_station(ORIGIN);
+        rig.until(|r| input(r).contains("DIRECT_DELEGATED")).await;
+        complete(&mut rig, &task).await;
+        assert_eq!(attempts(&rig, &task).len(), 1);
+    });
+}

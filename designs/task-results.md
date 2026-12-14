@@ -1,6 +1,6 @@
 # Task bundle: results at the turn's end, the direct route, task turns in the history
 
-Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken 2026-12-14). Nothing here is built. Read on main `4915bee3`; every `file:line` cites that tree.
+Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken 2026-12-14). Built: task 1 (#252) and task 5 (§2, the `direct` route); the rest is planned (§4). Read on main `4915bee3`; every `file:line` cites that tree.
 
 **Owner decisions, 2026-12-13 (#120 7676079373):**
 - A task completes at its turn's end, with the turn's final answer as its
@@ -377,6 +377,11 @@ Mac and phone builds carry task 1's pin. Tasks 1 to 3, 5 and 6 aren't gated.
 
 ## 2. No route for natives: the `direct` route
 
+**Built (§4 task 5).** One reading of Atem's, beside §2.3's: a live session
+whose launch record the host hasn't read yet isn't listed on `direct`, since
+`work_enqueue` refuses it (`forbidden`, as for a configured route); named,
+the reply then has no route.
+
 ### 2.1 The choice
 
 `work_enqueue` keeps `route_id` and `route_revision`, so Astation's flow
@@ -442,10 +447,12 @@ route listed, so a remembered configured route falls back to `direct`).
 What still applies, in `work_enqueue`'s order (`host_work_bridge.rs:2541-2667`):
 - the request names this host (`stale_target`);
 - an existing `task_id`: the same principal and digest return the status;
-- the target is a live session at the task's `process_gen` whose launch
-  record the host has read (`projects.project_of`, `host_work_bridge.rs:1444`),
-  so the task's project is recorded; no provider, workspace or `paths`
-  match;
+- the target is a registered session at the task's `process_gen` whose
+  launch record the host has read (`projects.project_of`,
+  `host_work_bridge.rs:1444`), so the task's project is recorded; no
+  provider, workspace or `paths` match. As for a configured route, it need
+  not be live (`host_routes` lists only live sessions): a task for a session
+  that ended is queued and waits until it expires;
 - the expiry, then storage and the unresolved-outcome capacity (I.4.6);
 - at dispatch: readiness, unsent input, the lease, open approvals
   (`host_work_bridge.rs:3437-3471`); a v1 sender's `control_gen`, recorded at

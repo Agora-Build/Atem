@@ -173,6 +173,16 @@ entry. At most 64 profiles and 64 routes. A route has no display label of its
 own (its `labels` are selectors that address agents in local collaboration,
 never sent to clients): clients show its profile's `label`.
 
+A native member holding `control` (a phone, the Mac) needs no route to send
+a task: it names `direct`, the implied route that reaches every live session
+(section 4; [task-results.md](task-results.md) §2). Routes are for
+services, browser grants, host senders, messages and local collaboration.
+The id `direct` is reserved: a route or a profile of that id doesn't load
+("route `direct`: the id is reserved for native members' tasks; rename the
+route"), and `atem runtime check` says, before the routes, `Tasks from
+native members holding control: any live session (route direct; no route
+needed).`
+
 **Upgrading from version 1.** There is no shim and no migration tool
 (owner): a version 1 file, a missing `version`, or a profile with `cwd` or
 `project` doesn't load. Hosting stays off, and `runtime.log`, `atem runtime
@@ -404,10 +414,19 @@ owner's local consent in `runtime.toml`.
 |---|---|---|---|
 | List and use profiles, launch | `control` role | `launch` op, no `sessions` restriction | `launch` op, no session in the grant |
 | List and browse workspaces | as launching, with a profile it may launch | same | same |
-| List routes (`host_routes`) | `control` role | `notify` op (routes listed only with `prompt` too) | `notify` op (routes listed only with `prompt` too) |
+| List routes (`host_routes`) | `control` role (`direct` alone) | `notify` op (routes listed only with `prompt` too) | `notify` op (routes listed only with `prompt` too) |
 | Enqueue and manage work | `control` role | `notify` and `prompt` ops | `notify` and `prompt` ops |
 | Host or project notices, uploads | any member | `message` op | refused |
-| Local consent | profile or route `principals` | same | same |
+| Local consent | profile or route `principals` (messages); tasks need no route (`direct`) | profile or route `principals` | same |
+
+- **Natives' tasks need no route** (owner decision 2026-12-13; agreed with
+  Astation, #120 7689758065; [task-results.md](task-results.md) §2). A
+  native member holding `control` sends a task to any live session through
+  the implied route `direct` (revision 1), which `host_routes` lists to it
+  alone: no `[[routes]]` entry is needed for phones or the Mac. Routes stay
+  the consent for services, browser grants, host senders, messages and
+  local collaboration. `direct` is reserved: a route or profile of that id
+  is refused when `runtime.toml` loads.
 
 - Notices need no local consent. A native member can store host and project
   notices; a service needs `message` and its scope must cover the destination.
@@ -625,7 +644,9 @@ it queues their exact snapshots.
 
 A task comes from `work_enqueue` or from an `agent` message recipient. It names
 a route and an exact target: a live session (launched locally or remotely)
-of its process generation, whose provider is the route's profile's and whose
+of its process generation; through `direct` (a native member holding
+`control`, below), any such session whose launch record the runtime has
+read; through a configured route, one whose provider is the route's profile's and whose
 workspace the route covers (under a root configured now and, with `paths`,
 at or under one of them). A session outside every root, or in a root
 itself, has no workspace, and no route reaches it. A session whose
@@ -645,7 +666,14 @@ paired Astation by default) while it holds `notify` and `prompt`, each with
 its current revision, its profile's id and label, and the live sessions in
 the caller's scope that match the profile; asked with `include_workspace:
 true` (a host listing `host.workspaces` too), the `workspace_routes` form
-names each session's workspace. It never names a route's
+names each session's workspace. To a native member holding `control` it
+lists one route, `direct` (revision 1, `profile_id` `direct`, label `Any
+session`), whatever routes name it, with every live session in its scope
+(in the workspace form, those in a workspace); `work_enqueue` names it at
+revision 1, and still takes a configured route that names the native (a
+task composed before). A service or browser grant never gets `direct`, and
+a message can't name it (agreed with Astation, #120 7689758065;
+[task-results.md](task-results.md) §2). It never names a route's
 principals. It lists and accepts only live sessions: a named session that is
 unknown, ended, of another process generation or out of scope is
 `forbidden` (an ended one only here: `work_enqueue` still queues a task for

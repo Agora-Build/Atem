@@ -635,11 +635,17 @@ A delegated task gets an attempt (I.6.4) when all of these hold, in one host-wor
    alone is ignored**: a grant that simply lapsed is evaluated as it stood when it lapsed. **Changed for host
    senders:** for a host sender the grant is its project: the project still lists the sender and this host, with
    `notify` and `prompt` (II.2).
-4. The route still exists at the recorded revision with the sender among its principals.
+4. The route still exists at the recorded revision with the sender among its principals. **Changed for the
+   `direct` route (agreed with Astation, #120 7689758065; [task-results.md](task-results.md) §2.4):** a native
+   member's task admitted under `direct`, revision 1, always passes it: no edit of `runtime.toml` changes `direct`
+   while its sender is a `member:`; a demotion fails the task under condition 3 (`sender's authorization
+   narrowed`).
 5. **The revocation gate is open** for the sender's feed (I.5.8). **Changed for host senders:** for a host sender it
    also covers the mailbox (II.5).
 6. The session conditions of today: live, with chat, `ready`, no draft, no lease held, no approval open, and
-   attachments verified.
+   attachments verified. **Changed for the `direct` route (task-results §2.4):** the session match (the route's
+   profile's provider, a workspace the route covers) is skipped for `direct`; the process generation and the
+   recorded project still count.
 
 The sender's channel and the sender's online status are not conditions.
 

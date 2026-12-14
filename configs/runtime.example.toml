@@ -156,6 +156,11 @@ enabled = false
 # need "notify" and "prompt" plus the route's explicit principal approval.
 # Inspect delivery through the publishing client's message/task receipts.
 #
+# Tasks from your phone or Mac (native members holding control) need no route:
+# they reach any live session through the implied route "direct". Routes are
+# for services, browser grants, host senders, messages and local
+# collaboration. No route or profile may use the id "direct".
+#
 # A route selects an approved profile and the principals allowed to send work.
 # Work targets an existing session of that profile's provider in any workspace
 # under the roots, or only under the route's `paths` (relative to a root).

@@ -430,6 +430,76 @@ fn sender_disconnects_and_later_reads_both_replies() {
     }
 }
 
+/// The implied route `direct` (designs/task-results.md §2, agreed with
+/// Astation, #120 7689758065; owner decision 2026-12-13) with a
+/// `runtime.toml` that has no routes: the phone, a native holding
+/// `control`, lists `direct` with the session and names it in
+/// `work_enqueue` (another revision `forbidden`); its delegated task,
+/// admitted under `direct` revision 1, runs with the phone gone, on one
+/// attempt, and its turn's end leaves it awaiting its result. The service
+/// lists no route, and `direct` isn't its to name.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+)]
+fn a_natives_task_needs_no_route() {
+    let mut rig = Rig::prepared(4 * HOUR, false);
+    let path = rig.sandbox.config().join("runtime.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (no_routes, _) = text.split_once("[[routes]]").unwrap();
+    private(&path, no_routes);
+    rig.with_station();
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    rig.station_online(false);
+    let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
+    let launch = svc.session(&mut r, &rig);
+    let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
+    let routes = json!({"op":"host_routes","host":host()});
+    let session = json!([{"session_id":launch["session_id"],"process_gen":launch["process_gen"]}]);
+    let direct = json!({"kind":"routes","routes":[{"id":"direct","revision":1,
+        "profile_id":"direct","label":"Any session","sessions":session}]});
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let read = phone.request(&mut r, routes.clone());
+        if read["result"] == direct {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never listed: {read}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        svc.request(&mut r, routes)["result"],
+        json!({"kind":"routes","routes":[]})
+    );
+    let t = task(IDS, &launch, "NO_ROUTE_TASK", HOUR);
+    let enqueue_direct = |revision: u64| {
+        json!({"op":"work_enqueue","host":host(),"route_id":"direct",
+            "route_revision":revision,"task":t})
+    };
+    let refused = svc.request(&mut r, enqueue_direct(1));
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+    let refused = phone.request(&mut r, enqueue_direct(2));
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+    let queued = phone.request(&mut r, enqueue_direct(1));
+    assert_eq!(queued["result"]["work"]["state"], "queued", "{queued}");
+    let admitted = record(&rig, &t["task_id"]);
+    assert_eq!(
+        (
+            &admitted["delegated"]["route_id"],
+            &admitted["delegated"]["route_revision"]
+        ),
+        (&json!("direct"), &json!(1)),
+        "{admitted}"
+    );
+    in_turn(&rig, &t["task_id"], "NO_ROUTE_TASK");
+    phone.close(&mut r);
+    complete_turn(&rig, &t["task_id"]);
+    assert_eq!(ends(&rig, &t["task_id"]), [Some("started".to_string())]);
+    assert_eq!(input(&rig).matches("NO_ROUTE_TASK").count(), 1);
+}
+
 /// VII.A test 2 (design I.2, I.3.3 "Grant or integration expires"): a
 /// service the fake Station's feed covers enqueues two tasks; its grant
 /// expires (the host clock 25 minutes on) while the first runs and the

@@ -354,6 +354,71 @@ fn only_holds_gates_and_deferrals_let_the_session_go() {
     }
 }
 
+/// `t` admitted under the implied route `direct` (designs/task-results.md
+/// §2.4) at `revision`: its admission and its accepted route and profile.
+fn on_direct(mut t: StartTask, revision: u64) -> StartTask {
+    use atem_client::session::host_work::{DIRECT_ROUTE, DIRECT_ROUTE_PROFILE_ID};
+    t.admission.route_id = DIRECT_ROUTE.into();
+    t.admission.route_revision = revision;
+    t.accepted.route_id = DIRECT_ROUTE.into();
+    t.accepted.route_revision = revision;
+    t.accepted.profile_id = DIRECT_ROUTE_PROFILE_ID.into();
+    t.accepted.profile_revision = 1;
+    t
+}
+
+/// The start check on `direct` (designs/task-results.md §2.3, §2.4), with
+/// no route in `runtime.toml`: condition 4 passes a native member's task
+/// at revision 1, so a demoted phone is condition 3's (`Narrowed`) and a
+/// removed one condition 2's (`Removed`); a record of a principal that
+/// isn't a native member, or of another revision, fails condition 4
+/// (`RouteChanged`).
+#[test]
+fn a_direct_task_is_judged_by_its_senders_standing_not_by_routes() {
+    let log = log_with(|_| {});
+    let removed = log_with(|log| {
+        log.remove("dev-phone");
+    });
+    let demoted = log_with(|log| {
+        log.set_native_roles("dev-phone", &["view"]);
+    });
+    let no_routes = |log: &TestLog| {
+        let mut v = view(log);
+        v.config.routes.clear();
+        v
+    };
+    let phone = on_direct(task(&log, PHONE, LATER), 1);
+    assert_eq!(may_start(&no_routes(&log), &phone, Some(0)), Ok(()));
+    // A profile edited too changes nothing of it.
+    let mut edited = no_routes(&log);
+    edited.config.profiles[0].revision = 2;
+    assert_eq!(may_start(&edited, &phone, Some(0)), Ok(()));
+    assert_eq!(
+        may_start(&no_routes(&demoted), &phone, Some(0)),
+        Err(Event::Narrowed)
+    );
+    assert_eq!(
+        may_start(&no_routes(&removed), &phone, Some(0)),
+        Err(Event::Removed)
+    );
+    // The bot (a service) on a `direct` record, which no channel of its
+    // could have made: fails closed. Through its route `rm` it starts.
+    let bot = task(&log, BOT, LATER);
+    assert_eq!(may_start(&view(&log), &bot, Some(0)), Ok(()));
+    assert_eq!(
+        may_start(&view(&log), &on_direct(bot, 1), Some(0)),
+        Err(Event::RouteChanged)
+    );
+    assert_eq!(
+        may_start(
+            &no_routes(&log),
+            &on_direct(task(&log, PHONE, LATER), 2),
+            Some(0)
+        ),
+        Err(Event::RouteChanged)
+    );
+}
+
 /// Task 20 review I1: a bot's task whose project matched an entry at
 /// admission (frozen there) is judged by that entry: no hash (the kid
 /// pending after its hashes went, or the session's project gone) starts
