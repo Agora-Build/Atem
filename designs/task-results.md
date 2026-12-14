@@ -1,6 +1,6 @@
 # Task bundle: results at the turn's end, the direct route, task turns in the history
 
-Status: proposal, 2026-12-13, for Astation's agreement (#120). Nothing here is built. Read on main `4915bee3`; every `file:line` cites that tree.
+Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken 2026-12-14). Nothing here is built. Read on main `4915bee3`; every `file:line` cites that tree.
 
 **Owner decisions, 2026-12-13 (#120 7676079373):**
 - A task completes at its turn's end, with the turn's final answer as its
@@ -124,12 +124,17 @@ user_message_id) -> Answer`:
 | Nothing of the turn retained (`unavailable`) | unreadable |
 | A history reload in flight for the session | the capture waits (below) |
 
+The capture wait, a `submitted` task whose turn ended while its answer is
+read, reports the detail `turn ended; reading its answer` (§1.4). A client
+may match it to hide Stop.
+
 - **A reload in flight.** When the worker's backlog dropped items, the
   broker reloads its history (`history_requested`, `broker.rs:202`,
   `broker.rs:1025-1096`). The capture waits while that session's reload is in
   flight: the task stays `submitted` (its receipt already completed) and is
   decided at the first pass after the reload is answered or fails (a failed
-  reload leaves a hole, then rule 2 or 3 decides).
+  reload leaves a hole, then rule 2 or 3 decides). The task's detail is
+  `turn ended; reading its answer` until then (§1.4).
 - **Chat not available.** A task is dispatched only to a session with chat
   that is `ready` (`host_work_bridge.rs:3437-3442`; delegated,
   `delegated/dispatch.rs:626-628`), and a prompt receipt without chat is
@@ -157,23 +162,33 @@ user_message_id) -> Answer`:
 | A delegated attempt withdrawn | Unchanged: a withdrawal happens only before the turn starts | Unchanged |
 | `work_resolve` | Unchanged (`done` keeps the resolver's `memory`/`vault` snapshot) | Unchanged |
 
-**Details** (display text, exact):
+**Details** (display text, exact; the texts marked matchable are contract
+texts: clients may match them, and the vectors pin them, §1.12):
 
 | State | `detail` | When |
 |---|---|---|
 | `completed` | `turn done; the agent's reply is the result` | an explicit reply submitted |
 | `completed` | `turn done; its final answer is the reply` | the automatic answer |
-| `completed` | `turn done; its final answer is the reply, cut to 16 KiB` | the same, cut |
+| `completed` | `turn done; its final answer is the reply, cut to 16 KiB` | the same, cut. Matchable: Astation points to the full answer in Chat |
 | `completed` | `turn done; its final answer is the reply (the agent's reply was refused: <reason>)` | an explicit reply refused for good, replaced (§1.8) |
-| `completed` | `turn done without an answer` | no assistant text |
-| `completed` | `turn done; its answer could not be read` | `Unreadable` |
-| `failed` | `turn interrupted` | an interrupted turn |
+| `completed` | `turn done without an answer` | no assistant text. Matchable: `reply: null` |
+| `completed` | `turn done; its answer could not be read` | `Unreadable`. Matchable: `reply: null`, and other words than the row above |
+| `submitted` | `turn ended; reading its answer` | the capture wait (§1.3): the receipt completed, the answer is not yet read or stored. Matchable: Stop is then answered `not running` (`work_interrupt`: no turn runs), so a client may hide it. The next detail is one of the `completed`, `failed` or `expired` rows |
+| `failed` | `turn interrupted` | an interrupted turn. Matchable, and exact for every interrupt: Esc, a denial at the agent's prompt, another viewer's interrupt, session-v1 `interrupt` and `work_interrupt` alike |
 | `expired` | `interrupted at deadline` | the deadline's interrupt |
 | `awaiting_result` | `reply received; publishing its context` | the publishing window (§1.5), today's text |
 
 - **An interrupted turn with an explicit reply** still fails: Astation's
   Stop shows as Stopped (#120 7670670254). The reply stays readable with
-  `reply_query`. Atem's reading, for Astation's agreement.
+  `reply_query`. Agreed with Astation, #120 7689758065 (the phone moves
+  from Stopped for `awaiting_result` to `failed` with `turn interrupted`,
+  keeping Read result).
+- **Matched texts.** Astation matches `turn interrupted`, `turn done without
+  an answer`, `turn done; its answer could not be read` and `cut to 16 KiB`
+  exactly (#120 7689758065); the two plain `turn done; …` texts it only
+  shows. Atem's reply on #120 made the four, and `turn ended; reading its
+  answer`, contract texts: a change needs a new feature name, not a quiet
+  edit.
 - **`outcome_unknown` with an explicit reply.** A reply proves the prompt
   ran, not that the turn ended. It completes the task all the same: the
   owner's rule says an explicit reply takes precedence, and a submitted
@@ -299,10 +314,28 @@ the turn (`collab_reply`, `collab_bridge.rs:277`).
 
 ### 1.11 What Astation changes
 
-- Take the SDK pin with the reader change before the host release.
+Release gate (Atem's commitment on #120, for #120 7689758065): Astation's
+SDK under its apps, and its Station, refuse the new completed `result`
+(`ContextSnapshot::valid` in pin `atem-client-sdk-600b421abbbb`) and drop the
+channel; a phone repeats that on every reconnect, since each attachment
+re-queries every tracked task. So task 4 (§4) stays off Astation's test
+hosts Truck and Genie and out of any CLI release until Astation says its
+Mac and phone builds carry task 1's pin. Tasks 1 to 3, 5 and 6 aren't gated.
+
+- Take the SDK pin with the reader change before the host release: Apple,
+  Android and the Station (`relay-server/Cargo.toml`) move to task 1's pin,
+  fixture copies refreshed; Astation says here when the Mac and phone builds
+  carry it. Its own decoders take the result unchanged (`RemoteWorkResult`
+  reads `kind` as a string; Android reads state and detail; Flutter never
+  sees `result`).
+- It won't check the digest; Read result stays `reply_query`.
+- The "answered in Chat" note for `awaiting_result` stays only for hosts
+  without `host.turn_results`; a `dropped` reply reads as no longer kept.
 - With `host.turn_results`: show `completed` as done, read the answer with
   `reply_query` (`null`: no answer), and offer no Complete for tasks.
-- `failed`, `turn interrupted` is Stopped, as built.
+- `failed`, `turn interrupted` is Stopped, muted. Hide Stop for a `submitted`
+  task with `turn ended; reading its answer` (optional; else it gets `not
+  running`, which Astation already shows).
 
 ### 1.12 Tests
 
@@ -316,7 +349,9 @@ the turn (`collab_reply`, `collab_bridge.rs:277`).
   multibyte character at the 16 KiB cut, control characters, a blank text.
 - **Bridge, v1** (`host_work_bridge.rs` local tests, the in-process rig): a
   turn done completes with the answer and `reply_query` returns it; a silent
-  turn; an interrupted turn fails; an explicit reply wins; the publishing
+  turn; an interrupted turn fails; a task `submitted` after its turn ended
+  reads `turn ended; reading its answer` and `work_interrupt` answers `not
+  running`; an explicit reply wins; the publishing
   window, then published and then refused; `work_complete` after completion;
   a message task and a local task keep `awaiting_result`; a crash between the
   receipt and the capture.
@@ -327,6 +362,18 @@ the turn (`collab_reply`, `collab_bridge.rs:277`).
   plus a reply completes and ends the alert; the kept reply's 30 days.
 - **Binary** (`tests/delegated_binary.rs`, fake agent): a native's task runs
   and completes with the agent's last text; `reply_query` reads it.
+- **Vectors** (the build adds them to `requests-v1.json`, with the independent
+  checker; the file comes with the build): the contract texts, case to
+  expected detail.
+
+  | Case | State, `detail` |
+  |---|---|
+  | Esc, a denial, another viewer's interrupt, `work_interrupt` | `failed`, `turn interrupted` |
+  | The deadline's interrupt | `expired`, `interrupted at deadline` |
+  | A turn with no assistant text | `completed`, `turn done without an answer`, `reply: null` |
+  | `Unreadable` | `completed`, `turn done; its answer could not be read`, `reply: null` |
+  | An answer over 16 KiB | `completed`, `turn done; its final answer is the reply, cut to 16 KiB` |
+  | The capture wait | `submitted`, `turn ended; reading its answer` |
 
 ## 2. No route for natives: the `direct` route
 
@@ -345,8 +392,9 @@ sessions are every live session the host has.
 
 The reader needs an opaque `profile_id` and a label (`route_valid`,
 `host_work.rs:909-924`). A route of no profile gives `profile_id: "direct"`
-and `label: "Any session"`. Both are Atem's reading, for Astation's
-agreement. Nothing in the reader changes: an SDK of today takes it.
+and `label: "Any session"`. Agreed with Astation, #120 7689758065 (its
+three route readers take it; the phone shows a picker only when more than
+one route is listed). Nothing in the reader changes: an SDK of today takes it.
 
 ### 2.2 The wire
 
@@ -357,7 +405,9 @@ agreement. Nothing in the reader changes: an SDK of today takes it.
 
 - **To a native holding `control`**, `host_routes` lists `direct` and no
   configured route, so Astation always has one route to select (Atem's
-  reading, for Astation's agreement). `work_enqueue` still takes a
+  reading, agreed with Astation, #120 7689758065: the phone takes the first
+route listed, so a remembered configured route falls back to `direct`).
+`work_enqueue` still takes a
   configured route whose `principals` name the native, for tasks composed
   before.
 - **To a service or a browser grant**, never `direct`; configured routes as
@@ -369,8 +419,11 @@ agreement. Nothing in the reader changes: an SDK of today takes it.
   (`WorkspaceRouteSession` requires `workspace_id`;
   `host_work_bridge.rs:1596-1613`). A session in no workspace (launched
   outside every root, or adopted from an older build) shows only in the
-  ordinary form: Astation asks that form when the workspace form lists
-  none. For Astation's agreement.
+  ordinary form. Agreed with Astation, #120 7689758065, in a simpler way
+  than asking twice: tasks don't read `workspace_id`, so Astation's
+  named-session `host_routes` drops `include_workspace`
+  (`RemoteHostWork.swift`, `MobileHostTasks.kt`). Today such a session
+  shows "No task route" on the phone.
 - **`work_enqueue`** names `route_id: "direct"`, `route_revision: 1`. Another
   revision is `forbidden`.
 - **Messages** don't take `direct`: an agent recipient's route is looked up
@@ -512,8 +565,10 @@ strings (`r9.rs:505-510`). The feature only tells Astation that marks exist.
 
 ### 3.3 Who sees them
 
-Every attachment that may open the chat, view-only ones too (Atem's
-reading, for Astation's agreement). The sender's text is already in the
+Every attachment that may open the chat, view-only ones too (agreed with
+Astation, #120 7689758065: its chat readers, `AgentChatWire` and
+`MobileAgentChat.kt`, ignore unknown fields, and its reducer counts parts and
+ids only, so page budgets hold). The sender's text is already in the
 user message they see; only the framing tags are masked
 (`host_bridge.rs:2735-2743`), and the stored prompt carries no tag (it is
 drawn after the text is fixed). The mark adds the task's id.
@@ -567,14 +622,22 @@ task): under 1 MiB however escaped (`session.rs:86-92`).
 Task 1 lands first, as its own PR, so its SDK pin can precede a host with
 task 4. Tasks 5 and 6 are independent of 4.
 
+**Release gate (agreed, #120 7689758065).** Task 4 stays off Astation's test
+hosts Truck and Genie and out of any CLI release until Astation says its Mac
+and phone builds carry task 1's SDK pin (§1.10, §1.11). Tasks 1 to 3, 5 and 6
+aren't gated. Task 1 starts now.
+
 ## 5. Open questions and readings
 
 **Settled for the owner** (Atem's readings of standing decisions; the owner can revisit either):
 1. **The result's form: no opt-in.** The SDK pin with the reader change ships before a host of this build (§1.10, §4 task 1), and an older SDK drops its channel on the first such status. This follows the owner's standing rule that Atem and Astation update together, with no compatibility knobs. A per-request opt-in, like `include_workspace`, would keep old SDKs safe, but it would make the rule not the default on the wire.
 2. **Messages from natives keep routes.** A native's `message_publish` to an agent still needs a route's consent. The owner's decision of 2026-12-13 named tasks, and messages are the collaboration path, where routes still mean something.
 
-**For Astation's agreement** (marked above): the naming snapshot as the
-result, read with `reply_query`; an interrupted turn with an explicit reply
-fails; the detail texts; `direct`'s `profile_id` and label; natives see
-only `direct`; the workspace form leaves out sessions in no workspace; the
-`task` object and `chat.task_turns`; marks for view-only attachments.
+**Answered by Astation, #120 7689758065:** every reading marked above is
+agreed: the naming snapshot as the result, read with `reply_query`; an
+interrupted turn with an explicit reply fails; the detail texts (with the
+matched ones and the capture-wait detail added); `direct`'s `profile_id` and
+label; natives see only `direct`; the workspace form (Astation drops
+`include_workspace` from its named-session `host_routes`); the `task` object
+and `chat.task_turns`; marks for view-only attachments. Open: none, except
+when Astation's Mac and phone builds carry task 1's pin (the gate in §4).
