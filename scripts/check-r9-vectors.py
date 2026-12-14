@@ -52,7 +52,9 @@ snapshot checker's answers and the stops in force of
 from its `checks`, as the bound and O1 take each step's result); and, from host-work-v1 §4 and §11.2, the
 verdicts of `host-work/requests-v1`'s requests that name a task (the
 owner's ops naming a host sender's selector task among them), of its `work`
-and `reply` results and of its `answers` correlation; and of its
+results (a completed status whose result names its task's own reply among
+them: designs/task-results.md §1.2) and `reply` results and of its
+`answers` correlation; and of its
 `host_routes` requests, `routes` results and their correlation (agreed
 with Astation, #120 comment 7370905131), the workspace form's too
 (`include_workspace`, `workspace_routes`; #120 comment 7476817767); and of agent workspaces'

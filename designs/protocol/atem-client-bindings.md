@@ -53,11 +53,33 @@ refuses a `host_routes` with `include_workspace` otherwise, `host feature
 not available`, so a host's welcome alone never makes an app receive the
 workspace form); the conformance suites run `requests-v1.json`'s `cases`,
 `answers`, `reply` results (each as the answer to the owner's
-`reply_query` of the selector task), `routes` results (each as the answer
+`reply_query` of the selector task), `work` results (each as the answer to
+the `work_query` of its own task), `routes` results (each as the answer
 to `host_routes`, and to `host_routes` of one session) and
 `workspace_routes` results (each as the answer to `host_routes` with
 `include_workspace`, of all sessions and of one, and never to the ordinary
 request) through them. Apps still inspect errors and each result state.
+
+A `completed` `work` status's `result` is a `memory` or `vault` snapshot,
+or the `result` snapshot naming the task's own reply (kind `result`, id
+`result:<result_id>` of the status's task, version 1, its text exactly
+`jcs({"digest","result_id","task_id"})`, or without `digest` when it names
+no reply; host-work-v1 §4 "Status"). The core takes it (the reader change
+of the task-results design, `designs/task-results.md` §1.2, **agreed with
+Astation, #120 7689758065**) and it reaches the app unchanged in the Family
+JSON; read the reply itself with `reply_query`, whose `digest` the naming
+carries. A host writes it for a host sender's task completed with the reply
+it got back (host-work-v1 §11.5) and, planned, for a task completed at its
+turn's end (`host.turn_results`, `host_work::TURN_RESULTS_FEATURE`; no host
+lists it yet). An SDK before this change refuses such a status and the
+connection drops the channel (Astation's pin `atem-client-sdk-600b421abbbb`
+among them), so apps move to this pin before any host sends it. Requests
+don't change: `work_complete` and `work_resolve` still carry a `memory` or
+`vault` snapshot only. The Rust core also names, for later hosts (constants,
+not exported by the bindings), the route id `direct`
+(`host_work::DIRECT_ROUTE`, revision 1, `profile_id` `direct`, label `Any
+session`: a route as every reader already takes it) and the session feature
+`chat.task_turns` (`revision::CHAT_TASK_TURNS`); no host lists either yet.
 
 | Feature | Operations | Contract |
 |---|---|---|

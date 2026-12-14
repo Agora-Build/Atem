@@ -897,7 +897,9 @@ A context snapshot, also the shape of a result, has `kind` (`memory` or
 `vault`), `id` (opaque id), `version` (at least 1), `digest` (SHA-256 of the
 UTF-8 `text`) and `text` (at most 128 KiB, no NUL). The host checks the
 digest, not that the content was published or that the sender may read it:
-the publisher vouches for both.
+the publisher vouches for both. A `completed` status's `result` may also be
+the `result` snapshot naming the task's own reply ("Status" below); a
+request never carries one.
 
 #### Rendering
 
@@ -1054,8 +1056,56 @@ task"); which task a status is, the request it answers decides.
 prompt; behind `host.delegated` it is the current attempt's own id (§11.2).
 `detail` is display text of at most 1024 bytes; clients don't parse
 it. `result` is a context snapshot exactly when the state is `completed`, else
-`null`. A resolved task's status also carries `resolved` (§11.2); it is
-omitted otherwise.
+`null`: a `memory` or `vault` snapshot (the sender's own, from `work_complete`
+or a resolution), or the `result` snapshot naming the task's own reply,
+§11.5's form (`ContextSnapshot::naming_reply`): its `id`
+`result:<result_id>` of the status's `task_id`, `version` 1, its `text`
+exactly `jcs({"digest","result_id","task_id"})` with the reply's digest, or
+`jcs({"result_id","task_id"})` when it names no reply (completed without
+one), its `digest` its `text`'s. It names the reply, never copies it;
+`reply_query` reads the reply. A resolved task's status also carries
+`resolved` (§11.2); it is omitted otherwise.
+
+```json
+{"kind":"work","work":{"task_id":"22222222-2222-4222-8222-222222222222","receipt_id":"…","state":"completed",
+ "detail":"turn done; its final answer is the reply",
+ "result":{"kind":"result","id":"result:005c9723-949b-57f6-bfb1-db9b896dcfed","version":1,"digest":"<SHA-256 of text>",
+           "text":"{\"digest\":\"<the reply's digest>\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"}}}
+```
+
+**The reader takes the naming snapshot** (the reader change of the
+task-results design, `designs/task-results.md` §1.2, Atem #242; **agreed
+with Astation, #120 7689758065**). A `work` status's `result` reads as a
+`memory` or `vault` snapshot or as the one naming the status's own task's
+reply (`WorkStatus::valid`: `result.valid() || result.names_reply_of(task_id)`),
+on a `completed` status only; any other `result` snapshot (another task's
+reply named, a copy of the reply, another version, a text that isn't the
+canonical naming) is refused, as before. Requests don't change:
+`work_complete` and `work_resolve`'s `done` still carry a `memory` or
+`vault` snapshot only, so a status naming the reply never answers a
+`work_complete` (§8). A host writes it for:
+
+- a host sender's task its host completed with the reply it got back
+  (§11.5): the owner's `work_query` of that selector task reads it;
+- planned, a `work_enqueue` task completed at its turn's end with the
+  turn's final answer as its reply (feature `host.turn_results`, core
+  constant `host_work::TURN_RESULTS_FEATURE`; no host lists it yet).
+
+**Compatibility.** There is no gate behind a feature: Atem and Astation
+update together (the project's rule of no backward compatibility). A reader
+built before this change (Astation's apps at the SDK pin
+`atem-client-sdk-600b421abbbb` among them) refuses such a status in any
+`work` result (`ContextSnapshot::valid`), and the connection drops the
+channel; a phone repeats that at every reconnect while it tracks such a
+task. So the SDK pin with this reader ships before a host that
+completes tasks at their turn's end, and that host stays off Astation's
+test hosts and out of any CLI release until Astation's Mac and phone builds
+carry the pin (the task-results design §1.10, §1.11). Vectors:
+`fixtures/host-work/requests-v1.json`'s `work_completed_naming_*` results
+(read with the reply's digest and without, a selector task's too; the
+malformed variants refused), `work_complete_result_naming_its_reply` and
+`work_resolve_done_naming_its_reply` (refused requests) and the `answers`
+cases `a_status_naming_*`.
 
 ### Dispatch
 
@@ -1520,10 +1570,12 @@ listing the session asked for, at its process generation; for
 `host_launch_report` and `host_launch_sign_in` a `launch_report` of the
 `request_id` asked; for a message the digest, sender and
 this host's recipient ids in order; for an upload the descriptor and progress
-past the chunk; for `work_complete` the same result), and is emitted as
+past the chunk; for a `work` status its task's, its `result` a `memory` or
+`vault` snapshot or the one naming that task's own reply (§4 "Status"); for
+`work_complete` the same result), and is emitted as
 `Event::Family` (family `session`). A session `error` with `re` ends the
 exchange. The Swift, Kotlin and WASM bindings use the existing Family JSON
-event.
+event, so a naming `result` reaches an app as the host sent it.
 
 ## 9. Host storage
 
@@ -5102,7 +5154,9 @@ task's result, as `work_complete` stores one, and its status's
 kind `result` names only that task's own reply (`result:<result_id>` of
 its `task_id`), in the core's receipt check as in the independent checker
 (vectors: a status naming its task's own reply, accepted; one naming
-another's, refused). Plaintexts are **strict I-JSON with no
+another's, refused), and in a channel's `work` status, the full snapshot
+(§4 "Status": the owner's `work_query` of that selector task reads it;
+readers before that change dropped the channel). Plaintexts are **strict I-JSON with no
 `null`**: the seal drops every member whose value is `null` (§5's own wire
 types write `null` for an absent value, such as `work.result`, and a missing
 one reads as absent) and refuses an array holding one; the open refuses any
