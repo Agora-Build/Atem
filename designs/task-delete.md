@@ -229,7 +229,7 @@ own field (session-v1 §7, `:807-816`):
   `:4707`). For this refusal it carries the text instead, as chat-v1's
   `text` already carries a refusal's detail (`:4735`). Every other
   terminal-v1 refusal keeps its fixed text. The build amends session-v1 §7
-  (§9 task 8).
+  (§9 task 8). Atem's reading, for Astation's confirmation (§10 item 13).
 - **Not the `written` ack's `error`** (shared-terminal.md `:292-296`): that
   reports a write dropped at the write boundary. This input is refused at
   admission, before any write.
@@ -309,6 +309,8 @@ detail, and Astation reads the state as a string.
   Recorded deletions wait for the restart (§3.5).
 
 ### 1.9 Other ops during a deletion
+
+(Atem's reading, for Astation's confirmation: §10 item 12.)
 
 Another device, or an older phone, may still press Stop, cancel, complete
 or resolve a task being deleted (Astation's gap, #120 7689759379). The
@@ -924,9 +926,16 @@ gap Astation named is filled in §1.9.
 12. The gap: what `work_interrupt`, `work_cancel`, `work_resolve` and
     `work_complete` answer for a task being deleted. Atem's answer, §1.9:
     the status unchanged or the op's refusal, never a write that races the
-    deletion.
+    deletion. **Atem's reading, for Astation's confirmation**, in
+    particular `work_resolve` refused `forbidden` from the moment a
+    deletion is recorded (a new rule on top of host-work-v1 §11.2).
+13. terminal-v1's `message` carrying `the workspace is being rolled back`
+    for this one refusal instead of its fixed `busy; try again` (§1.6, a
+    session-v1 §7 amendment). **Atem's reading, for Astation's
+    confirmation.**
 
-Open: none.
+Open: Astation's confirmation of items 12 and 13; neither changes what
+was agreed.
 
 **Owner decisions (2026-12-14):**
 1. **A refused rollback is final.** When something else may have changed the workspace (§4.1), the task is cancelled with its changes kept, and the detail says why. No later op overwrites. `runtime.log` names the kept commits for a manual restore.
