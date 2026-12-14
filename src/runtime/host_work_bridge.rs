@@ -3555,6 +3555,8 @@ impl HostBridge {
                 self.clock.now(),
             );
             self.exec(effects, cx);
+            // Its turn is a task's: no force send goes into it.
+            self.host.mark_task(&r.status.receipt_id);
             // No receipt after a persisted intent remains uncertain, never replayed.
             r.status.state = if self.host.receipt(&r.status.receipt_id).is_some() {
                 WorkState::Submitted

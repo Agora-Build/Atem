@@ -206,6 +206,22 @@ pub const DETAIL_REPAIR: &str = "host counters exhausted; pair again";
 /// A completed `prompt` receipt's `detail`: its turn's outcome (chat-v1
 /// `complete.outcome`), kept in the journal as one of these two words.
 pub const DETAIL_TURN_DONE: &str = "done";
+/// A force send (`chat.force_send`) written while the agent worked: its
+/// receipt is `completed` once the write is reported, with no `result`
+/// (no turn of its own is known).
+pub const DETAIL_DELIVERED_WHILE_BUSY: &str = "delivered while busy";
+/// A force send refused (`busy`) while a task's turn runs on the session:
+/// a host-work or task prompt's turn, or a local collaboration task's
+/// (owner decision 2026-12-13; the text agreed, #120 comment 7669873033).
+pub const DETAIL_TASK_RUNNING: &str = "a task is running; send when it ends";
+/// A force send refused (`busy`) while an approval waits or the agent's
+/// approval dialog is on the screen: its Enter would answer it.
+pub const DETAIL_APPROVAL_WAITING: &str = "an approval is waiting; answer it, then send";
+/// A force send refused (`busy`) while the agent asks a question on the
+/// screen (Claude's `AskUserQuestion` or plan-mode selector, Codex's
+/// `request_user_input` or plan prompt): its Enter would pick an answer.
+pub const DETAIL_QUESTION_ON_SCREEN: &str =
+    "the agent is asking a question in the terminal; answer it there, then send";
 pub const DETAIL_TURN_INTERRUPTED: &str = "interrupted";
 /// The detail of every `hello` the session host reads (session-v1 "No r8
 /// admission"): `unsupported_version`, `revision: 9`, nothing else happens.
@@ -772,6 +788,9 @@ pub struct SendParams {
     pub acquire: Option<bool>,
     pub takeover: Option<bool>,
     pub expected_controller: Option<Controller>,
+    /// A prompt's `deliver` mode as sent (`force_send`, `chat.force_send`;
+    /// not one of §F's: it never moves the lease).
+    pub deliver: Option<String>,
 }
 
 impl SendParams {
@@ -811,6 +830,10 @@ struct Session {
     input_epoch: u64,
     /// Accepted prompts waiting for the executing one (one paste at a time).
     queued: VecDeque<String>,
+    /// Why a force send is refused now, as the runtime last said
+    /// (`set_force_send_block`): an Enter would answer something on the
+    /// agent's screen.
+    force_block: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -851,6 +874,13 @@ struct Entry {
     chat: Option<String>,
     /// The provider turn a completed prompt ended (chat `complete`).
     turn_id: Option<String>,
+    /// A force send (`deliver: "force_send"`): it starts at once, never queued
+    /// behind the executing prompt. Kept in memory only: recovered after a
+    /// restart, an accepted one runs as a plain prompt.
+    force_send: bool,
+    /// A task's prompt (host work's dispatch said so, `mark_task`): while
+    /// it executes its turn is the task's.
+    task: bool,
 }
 
 pub type IdSource = Box<dyn FnMut() -> String + Send>;
@@ -1274,6 +1304,7 @@ impl<J: Journal> SessionHost<J> {
                 epochs_reserved: floor,
                 input_epoch: 0,
                 queued: VecDeque::new(),
+                force_block: None,
             },
         );
         self.registry_changed(&sid);
@@ -2430,6 +2461,8 @@ impl<J: Journal> SessionHost<J> {
                     observe_deadline: None,
                     chat: None,
                     turn_id: None,
+                    force_send: false,
+                    task: false,
                 };
                 (rid, entry)
             })
@@ -2704,6 +2737,8 @@ impl<J: Journal> SessionHost<J> {
                 observe_deadline: None,
                 chat: None,
                 turn_id: None,
+                force_send: false,
+                task: false,
             },
         );
         Ok(())
@@ -3333,12 +3368,13 @@ impl<J: Journal> SessionHost<J> {
                     acquire,
                     takeover,
                     expected_controller,
-                    ..
+                    deliver,
                 } => {
                     let send = SendParams {
                         acquire,
                         takeover,
                         expected_controller,
+                        deliver,
                     };
                     self.submit_session(att, re.clone(), &binding, &request_id, kind, payload, send)
                 }
@@ -3865,6 +3901,17 @@ impl<J: Journal> SessionHost<J> {
             return Err(ErrorCode::InvalidRequest);
         }
         self.check_binding(att, b)?;
+        // `deliver` (session-v1 §6): a mode this host takes (`force_send`,
+        // `chat.force_send`; the reserved `queue` and any other value are
+        // refused) and only beside a prompt; field rules as §F's are
+        // (`invalid_request`, before any lease state).
+        let force_send = match send.deliver.as_deref() {
+            None => false,
+            Some(value) => match wire::Deliver::parse(value) {
+                Some(wire::Deliver::ForceSend) if kind == ReceiptKind::Prompt => true,
+                _ => return Err(ErrorCode::InvalidRequest),
+            },
+        };
         let acquire = self.send_rules(kind, b, &send)?;
         let digest =
             canonical::payload_digest(&payload).map_err(|_| ErrorCode::UnsupportedVersion)?;
@@ -3959,6 +4006,13 @@ impl<J: Journal> SessionHost<J> {
                 return Err(ErrorCode::StaleTarget);
             }
         }
+        // A force send's Enter must never answer something on the agent's
+        // screen, nor go into a task's turn: `busy` with why, nothing
+        // recorded, no lease moved (the sender keeps its text).
+        if force_send && let Some(detail) = self.force_send_refusal(&sid) {
+            self.refused.detail = Some(detail);
+            return Err(ErrorCode::Busy);
+        }
         let held = self.by_session.get(&sid).map_or(0, BTreeSet::len);
         if held >= self.config.max_receipts_per_session {
             return Err(ErrorCode::ReceiptLimit);
@@ -4032,6 +4086,8 @@ impl<J: Journal> SessionHost<J> {
                 observe_deadline: None,
                 chat,
                 turn_id: None,
+                force_send,
+                task: false,
             },
         );
         // §F step 11: only now the lease moves, then the reply carries it.
@@ -4119,6 +4175,8 @@ impl<J: Journal> SessionHost<J> {
                     observe_deadline: None,
                     chat: None,
                     turn_id: None,
+                    force_send: false,
+                    task: false,
                 });
                 self.out.push(Effect::Chat {
                     attachment: att.to_string(),
@@ -4155,7 +4213,9 @@ impl<J: Journal> SessionHost<J> {
     /// runtime refuses a switch while a turn runs).
     fn schedule(&mut self, rid: &str) {
         let e = &self.receipts[rid];
-        if e.stored.kind != ReceiptKind::Prompt {
+        // A force send never waits for the executing prompt: it is written
+        // into that turn (or, the agent ready, starts its own).
+        if e.stored.kind != ReceiptKind::Prompt || (e.force_send && !self.dispatch_held()) {
             self.start(rid);
             return;
         }
@@ -4167,6 +4227,48 @@ impl<J: Journal> SessionHost<J> {
             }
             None => self.finish(rid, ReceiptState::Rejected, Some(DETAIL_SESSION_CLOSED)),
         }
+    }
+
+    /// Why a force send to `sid` is refused now: a task's turn runs there
+    /// (an executing prompt of host work's, `mark_task`, or of the
+    /// `host-work` principal), else what the runtime last said is on the
+    /// agent's screen (`set_force_send_block`).
+    fn force_send_refusal(&self, sid: &str) -> Option<&'static str> {
+        let task = self.receipts_of(sid).any(|e| {
+            e.stored.kind == ReceiptKind::Prompt
+                && e.stored.state == ReceiptState::Executing
+                && (e.task || e.stored.provenance.is_some())
+        });
+        if task {
+            return Some(DETAIL_TASK_RUNNING);
+        }
+        self.sessions.get(sid).and_then(|s| s.force_block)
+    }
+
+    /// The runtime's word on `sid`'s screen for force sends: `Some(detail)`
+    /// while an Enter would answer something there (an approval waiting,
+    /// the agent's dialog or a question on the screen), refused `busy`
+    /// with `detail`; `None` once nothing is.
+    pub fn set_force_send_block(&mut self, sid: &str, block: Option<&'static str>) {
+        if let Some(s) = self.sessions.get_mut(sid) {
+            s.force_block = block;
+        }
+    }
+
+    /// Host work's dispatch: the prompt `rid` is a task's (a local, remote
+    /// or delivery task's): while it executes, its turn refuses force
+    /// sends. In memory only (after a restart an executing v1 task prompt
+    /// is `outcome_unknown`; a `host-work` one has its provenance).
+    pub fn mark_task(&mut self, rid: &str) {
+        if let Some(e) = self.receipts.get_mut(rid) {
+            e.task = true;
+        }
+    }
+
+    /// The request `rid` is a force send (`deliver: "force_send"`) of this
+    /// run.
+    pub fn is_force_send(&self, rid: &str) -> bool {
+        self.receipts.get(rid).is_some_and(|e| e.force_send)
     }
 
     fn prompt_executing(&self, sid: &str) -> bool {
@@ -4276,6 +4378,14 @@ impl<J: Journal> SessionHost<J> {
                 self.finish(rid, ReceiptState::Rejected, Some(DETAIL_CONTROL_REVOKED));
                 return;
             }
+        }
+        // A force send that waited (dispatch held) meets the refusals its
+        // admission checked again: `rejected` with the same text.
+        if self.receipts[rid].force_send
+            && let Some(detail) = self.force_send_refusal(&target.session_id)
+        {
+            self.finish(rid, ReceiptState::Rejected, Some(detail));
+            return;
         }
         // R9.14 item 3: a `host-work` request starts only after host-work's
         // start check, in this same step, before its `executing` record and
@@ -5121,6 +5231,9 @@ fn chat_send_params(data: &Value) -> Checked<SendParams> {
         acquire: field(data, "acquire")?,
         takeover: field(data, "takeover")?,
         expected_controller: field(data, "expected_controller")?,
+        // chat-v1's text submit takes no `deliver` (chat.force_send is
+        // session-v1's): a body field it doesn't read, as before.
+        deliver: None,
     })
 }
 

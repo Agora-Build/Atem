@@ -304,7 +304,7 @@ impl WorkerHandle {
     /// A bracketed paste plus Enter, under the same rule → `write_result`.
     #[allow(dead_code)] // chat-v1 submit, with the session host
     pub fn paste(&self, seq: u64, text: &str, input_epoch: u64) -> Result<()> {
-        self.paste_until(seq, text, input_epoch, None, false)
+        self.paste_until(seq, text, input_epoch, None, false, false)
     }
 
     /// `paste` with the remote write's deadline and the release (see
@@ -316,6 +316,7 @@ impl WorkerHandle {
         input_epoch: u64,
         not_after: Option<u64>,
         release_approvals: bool,
+        force_send: bool,
     ) -> Result<()> {
         self.send(&BrokerMsg::Paste {
             seq,
@@ -323,6 +324,7 @@ impl WorkerHandle {
             input_epoch,
             not_after,
             release_approvals,
+            force_send,
         })
     }
 

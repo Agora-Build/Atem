@@ -97,6 +97,26 @@ pub fn dialog_on_screen(text: &str) -> bool {
     DIALOG_ON_SCREEN.iter().any(|line| text.contains(line))
 }
 
+/// What Codex 0.173 draws when it asks the user (its UI strings; Atem's
+/// reading, not a captured screen): `request_user_input`'s question view
+/// ("None of the above", "Optionally, add details in notes (tab)") and the
+/// plan-mode prompt "Implement this plan?" ("Yes, implement this plan",
+/// "No, stay in Plan mode"). Codex 0.163 has no such view. Its hooks and
+/// rollout as captured record none of it, so the screen is the only sign.
+const QUESTION_ON_SCREEN: [&[&str]; 2] = [
+    &["None of the above", "add details in notes"],
+    &["Yes, implement this plan", "stay in Plan mode"],
+];
+
+/// The screen shows Codex asking the user a question (or whether to
+/// implement its plan): a chat prompt's Enter would pick an answer, so
+/// prompts are held (and a force send refused). It only ever adds a hold.
+pub fn question_on_screen(text: &str) -> bool {
+    QUESTION_ON_SCREEN
+        .iter()
+        .any(|lines| lines.iter().all(|line| text.contains(line)))
+}
+
 /// `$CODEX_HOME`, else `~/.codex`.
 pub fn codex_home() -> PathBuf {
     #[cfg(test)]

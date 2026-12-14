@@ -36,6 +36,35 @@ pub const APPROVAL_HANDED: &str = "the approval was handed to the terminal; not 
 /// answer it.
 pub const APPROVAL_IN_DIALOG: &str =
     "the agent's approval dialog is open in the terminal; answer it there; not written";
+/// Why a chat prompt (`paste`) was consumed: the agent asks a question on
+/// the screen (Claude's `AskUserQuestion` or plan-mode selector, Codex's
+/// question or plan prompt), and the paste's Enter would pick an answer.
+pub const QUESTION_IN_TERMINAL: &str =
+    "the agent is asking a question in the terminal; answer it there; not written";
+
+/// Why the worker holds chat prompts back now (`prompts_held`): an Enter
+/// would answer what the agent shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Held {
+    /// An approval waits, or the agent's own approval dialog is on the
+    /// screen.
+    Approval,
+    /// A question on the screen (`chat::claude::question_on_screen`,
+    /// `chat::codex::question_on_screen`, or Claude's question tool call
+    /// open).
+    Question,
+}
+
+impl Held {
+    /// The `write_result` error of a chat prompt consumed while held.
+    pub fn consumed_text(self) -> &'static str {
+        match self {
+            Held::Approval => APPROVAL_IN_DIALOG,
+            Held::Question => QUESTION_IN_TERMINAL,
+        }
+    }
+}
 /// The local frontend's notice when a tool like a waiting approval's call
 /// ran: it may have been answered in the agent's own dialog, which only the
 /// person there can say. The frontend puts its prefix for `{prefix}`.
@@ -197,6 +226,11 @@ pub enum BrokerMsg {
         not_after: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         release_approvals: bool,
+        /// A force send written while the agent works (`chat.force_send`):
+        /// the worker's chat pairs the agent's records of it
+        /// (`ChatSession::delivered_write`). An older worker ignores it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force_send: bool,
     },
     /// A `model` switch (designs/agent-auth.md §5): `/model <model>` typed
     /// as keys, then Enter (`PtyInput::keys_fenced`), under the same rules
@@ -535,6 +569,12 @@ pub enum WorkerMsg {
     SignIn {
         needed: bool,
     },
+    /// Chat prompts are held back now, and why (`None`: no longer): sent on
+    /// every change and on connecting. The broker refuses a force send
+    /// meanwhile (`busy`) rather than have it consumed.
+    PromptsHeld {
+        why: Option<Held>,
+    },
     /// The agent's permission prompt waits for a decision (its hook runs):
     /// what the card shows, redacted (`worker_approvals`). Sent only while a
     /// broker is connected; `always_rules` are the agent's own suggestions
@@ -725,6 +765,7 @@ mod tests {
                 input_epoch: 3,
                 not_after: None,
                 release_approvals: false,
+                force_send: false,
             },
             BrokerMsg::write_until(5, b"x", 3, Some(123_456_789), true),
             BrokerMsg::Paste {
@@ -733,6 +774,7 @@ mod tests {
                 input_epoch: 3,
                 not_after: Some(987_654_321),
                 release_approvals: true,
+                force_send: true,
             },
             BrokerMsg::SetInputEpoch { epoch: 4 },
             BrokerMsg::Resize {
@@ -809,6 +851,10 @@ mod tests {
                 sign_in: true,
             },
             WorkerMsg::SignIn { needed: false },
+            WorkerMsg::PromptsHeld {
+                why: Some(Held::Question),
+            },
+            WorkerMsg::PromptsHeld { why: None },
             WorkerMsg::output(b"x", 9),
             WorkerMsg::Screen {
                 restore: b64(b"\x1bc"),
@@ -921,6 +967,7 @@ mod tests {
             input_epoch: 0,
             not_after: None,
             release_approvals: false,
+            force_send: false,
         };
         assert!(decode_broker(&encode_broker(&paste(MAX_PASTE))).is_ok());
         assert!(decode_broker(&encode_broker(&paste(MAX_PASTE + 1))).is_err());
@@ -967,6 +1014,7 @@ mod tests {
             input_epoch: 0,
             not_after: None,
             release_approvals: false,
+            force_send: false,
         };
         let deny = BrokerMsg::ApprovalDecision {
             request_id: "a1".into(),

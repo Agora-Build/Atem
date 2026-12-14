@@ -262,6 +262,14 @@ pub struct ChatSnapshot {
     /// when its entry paired with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_hook_at: Option<i64>,
+    /// Force sends written while the agent worked whose records aren't
+    /// read yet (`DeliveredMark`), oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered: Vec<DeliveredMark>,
+    /// A turn ended while a force send the agent took (its hook read) had
+    /// no record yet: the session stays working for its turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_hold: bool,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -337,6 +345,78 @@ pub struct ChatSession {
     /// file's time), when its entry paired with one: a turn ends after its
     /// prompt's hook, whatever time its entry carries.
     turn_hook_at: Option<i64>,
+    /// Force sends written while the agent worked (`submit_force`'s busy
+    /// path, a worker's `delivered_write`) whose records aren't read yet,
+    /// oldest first (at most `MAX_DELIVERED`).
+    delivered: VecDeque<DeliveredMark>,
+    /// A turn ended while a force send the agent took (its hook read) had
+    /// no record yet (Claude: input queued during its text becomes the next
+    /// turn's prompt at once): the session stays working, at most
+    /// `DELIVERY_HOLD` (`tick`).
+    delivery_hold: bool,
+    /// When `tick` first saw `delivery_hold`.
+    hold_seen: Option<Instant>,
+}
+
+/// Force sends kept for their records; the oldest go first.
+const MAX_DELIVERED: usize = 8;
+/// How long a turn end may wait for a taken force send's record before the
+/// session is ready anyway; and how long a force send whose hook never came
+/// is kept.
+const DELIVERY_HOLD: Duration = Duration::from_secs(10);
+
+/// A force send (`deliver: "force_send"`) written while the agent worked,
+/// until the agent records it: its hook (the agent took it) and its entry
+/// (in the running turn, or a turn of its own) pair with it by text and
+/// time, never by order, so its message shows as the user's (`remote`,
+/// with the request) wherever the agent put it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveredMark {
+    /// The force send's request (the broker's; a worker knows none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// SHA-256 (hex) of the text, normalized as `same_prompt` compares.
+    pub prompt: String,
+    /// When it was written (unix ms; 0 until known): no record from before
+    /// is its.
+    pub at_ms: i64,
+    /// When its prompt hook was recorded: the agent took it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_ms: Option<i64>,
+    /// When it was written (this process's clock), for `DELIVERY_HOLD`.
+    #[serde(skip)]
+    pub written: Option<Instant>,
+}
+
+impl DeliveredMark {
+    fn new(request_id: Option<String>, text: &str) -> Self {
+        Self {
+            request_id,
+            prompt: PromptMark::new(text, 0, None).prompt,
+            at_ms: 0,
+            hook_ms: None,
+            written: None,
+        }
+    }
+
+    /// A record of `text` made at `at_ms` (unix ms) can be this one's: the
+    /// same prompt, not before the write (a whole second counts to its
+    /// end).
+    fn pairs(&self, text: &str, at_ms: Option<i64>) -> bool {
+        let at = at_ms.map(|t| if t % 1000 == 0 { t + 999 } else { t });
+        self.prompt == PromptMark::new(text, 0, None).prompt
+            && at.is_none_or(|t| self.at_ms == 0 || t >= self.at_ms)
+    }
+}
+
+/// What `submit_force` decided for a force send: the text to paste as
+/// today's prompt (`Turn`: the agent was ready, and it is accepted when the
+/// agent records it), or to write into the busy agent's input (`Busy`: its
+/// receipt completes once written).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Submitted {
+    Turn(String),
+    Busy(String),
 }
 
 /// Prompt hooks kept waiting for their entries; the oldest go first. In
@@ -584,6 +664,9 @@ impl ChatSession {
             entry_ahead: None,
             prompts_dropped: 0,
             turn_hook_at: None,
+            delivered: VecDeque::new(),
+            delivery_hold: false,
+            hold_seen: None,
         }
     }
 
@@ -677,6 +760,8 @@ impl ChatSession {
             entry_ahead: self.entry_ahead.clone(),
             prompts_dropped: self.prompts_dropped,
             turn_hook_at: self.turn_hook_at,
+            delivered: self.delivered.iter().cloned().collect(),
+            delivery_hold: self.delivery_hold,
         }
     }
 
@@ -701,6 +786,8 @@ impl ChatSession {
             bounded(snapshot.waiting_prompts, snapshot.prompts_dropped);
         session.entry_ahead = snapshot.entry_ahead;
         session.turn_hook_at = snapshot.turn_hook_at;
+        session.delivered = snapshot.delivered.into_iter().collect();
+        session.delivery_hold = snapshot.delivery_hold;
         for message in snapshot.history {
             session.push_message(message);
         }
@@ -1077,6 +1164,10 @@ impl ChatSession {
                 self.started = true;
                 self.wait_held = false;
                 self.held_past_turn = false;
+                // Another conversation: nothing written before is its.
+                self.delivered.clear();
+                self.delivery_hold = false;
+                self.hold_seen = None;
                 self.set_status(State::Ready, None, now_ms, &mut out);
             }
             AgentEvent::PromptSubmitted {
@@ -1087,6 +1178,7 @@ impl ChatSession {
                 // A new turn: a held wait goes on into it.
                 self.held_past_turn = false;
                 let hook = at_ms.map(|at| PromptMark::new(&text, at, turn_id.clone()));
+                let mut taken = false;
                 // The first hook from after the paste whose turn isn't
                 // known to be another decides.
                 if let Some(p) = &mut self.pending
@@ -1102,10 +1194,28 @@ impl ChatSession {
                     if same_prompt(&p.text, &text) {
                         p.hook_seen = true;
                         p.hook_turn = turn_id;
+                        taken = true;
                     }
                 }
-                if let Some(hook) = hook {
-                    self.hook_read(hook);
+                // A force send's hook: the agent took the input written
+                // while it worked (Claude fires it as it queues it, Codex as
+                // it steers it into the turn). Its record may come much
+                // later, or start the next turn: it waits as a delivered
+                // mark, never as a prompt hook.
+                let delivered = (!taken)
+                    .then(|| {
+                        self.delivered
+                            .iter_mut()
+                            .find(|d| d.hook_ms.is_none() && d.pairs(&text, at_ms))
+                    })
+                    .flatten();
+                match delivered {
+                    Some(d) => d.hook_ms = Some(at_ms.unwrap_or(now_ms)),
+                    None => {
+                        if let Some(hook) = hook {
+                            self.hook_read(hook);
+                        }
+                    }
                 }
                 if self.live() {
                     self.set_status(State::Working, None, now_ms, &mut out);
@@ -1169,7 +1279,7 @@ impl ChatSession {
                 // Unless the next prompt went in after it (its entry not
                 // read yet): its turn runs.
                 if !prompted {
-                    self.after_turn(now_ms, &mut out);
+                    self.turn_over(now_ms, &mut out);
                 }
             }
         }
@@ -1311,6 +1421,19 @@ impl ChatSession {
         .any(|start| end.before(start) || (end.earliest() < start.latest() && owed))
     }
 
+    /// A turn ended and no prompt went in after it: ready (`after_turn`),
+    /// unless a force send the agent took has no record yet. Claude queues
+    /// input written during its text and makes it the next turn's prompt
+    /// at once: the session stays working until that entry (or
+    /// `DELIVERY_HOLD`, `delivery_tick`).
+    fn turn_over(&mut self, now_ms: i64, out: &mut Vec<Out>) {
+        if self.delivered.iter().any(|d| d.hook_ms.is_some()) {
+            self.delivery_hold = true;
+            return;
+        }
+        self.after_turn(now_ms, out);
+    }
+
     /// The turn ended: ready, unless a permission wait that outlasts it
     /// holds (Codex: its dialog or a remote answer still pending), which
     /// stays waiting until its `ToolFinished`.
@@ -1410,6 +1533,19 @@ impl ChatSession {
                 {
                     request_id = Some(rid);
                 }
+                // A force send's record, wherever the agent put it: in the
+                // running turn (Codex's steer, Claude's tool boundary) or a
+                // turn of its own (Claude, written during its text).
+                let mut forced = false;
+                if request_id.is_none()
+                    && let Some(i) = self
+                        .delivered
+                        .iter()
+                        .position(|d| d.pairs(&text, (created_at_ms > 0).then_some(created_at_ms)))
+                {
+                    forced = true;
+                    request_id = self.delivered.remove(i).and_then(|d| d.request_id);
+                }
                 let message = user_message(
                     id,
                     turn_id.clone(),
@@ -1429,6 +1565,12 @@ impl ChatSession {
                 } else {
                     self.turn_hook_at = self.entry_read(mark);
                     self.current_turn = Some((turn_id, request_id));
+                    // A turn of its own: what a turn end held waited for it.
+                    self.delivery_hold = false;
+                    self.hold_seen = None;
+                    if forced && self.live() {
+                        self.set_status(State::Working, None, now_ms, &mut out);
+                    }
                 }
                 self.push_message(message.clone());
                 out.push(Out::Message(message));
@@ -1475,7 +1617,7 @@ impl ChatSession {
                 if at_ms > 0 && self.prompted_since(Recorded::Log(at_ms)) {
                     return out;
                 }
-                self.after_turn(now_ms, &mut out);
+                self.turn_over(now_ms, &mut out);
             }
             LogItem::Backfill(item) => self.on_backfill(*item),
             // The App handles problems (withdrawing chat when fatal); tool
@@ -1643,6 +1785,66 @@ impl ChatSession {
         input_count: u64,
         remote_controlled: bool,
     ) -> Result<String, Vec<Out>> {
+        let text = self.admit(
+            request_id,
+            generation,
+            text,
+            input_count,
+            remote_controlled,
+            false,
+        )?;
+        self.paste_as_prompt(request_id, &text);
+        Ok(text)
+    }
+
+    /// A force send (`deliver: "force_send"`): today's prompt while the
+    /// agent is ready and no prompt is pending (`Submitted::Turn`); else
+    /// the text to write into the busy agent's input (`Submitted::Busy`),
+    /// recorded as delivered until the agent records it (`mark_delivered`
+    /// once written, `delivery_failed` when not). Refused as a prompt is,
+    /// but for the agent being busy: before its first prompt (Codex), while
+    /// it waits for an approval (its Enter would answer the dialog), with
+    /// unsent terminal input, and while a terminal viewer has control.
+    pub fn submit_force(
+        &mut self,
+        request_id: &str,
+        generation: &str,
+        text: &str,
+        input_count: u64,
+        remote_controlled: bool,
+    ) -> Result<Submitted, Vec<Out>> {
+        let text = self.admit(
+            request_id,
+            generation,
+            text,
+            input_count,
+            remote_controlled,
+            true,
+        )?;
+        if self.status.state == State::Ready && self.pending.is_none() {
+            self.paste_as_prompt(request_id, &text);
+            return Ok(Submitted::Turn(text));
+        }
+        // Its receipt follows the write; here it only waits for its record.
+        self.record(request_id, RequestState::Accepted);
+        while self.delivered.len() >= MAX_DELIVERED {
+            self.delivered.pop_front();
+        }
+        self.delivered
+            .push_back(DeliveredMark::new(Some(request_id.to_string()), &text));
+        Ok(Submitted::Busy(text))
+    }
+
+    /// `submit`'s and `submit_force`'s checks, in order; the cleaned text.
+    fn admit(
+        &mut self,
+        request_id: &str,
+        generation: &str,
+        text: &str,
+        input_count: u64,
+        remote_controlled: bool,
+        force: bool,
+    ) -> Result<String, Vec<Out>> {
         let err = |text: &str| {
             Err(vec![Out::Error {
                 text: text.to_string(),
@@ -1685,7 +1887,10 @@ impl ChatSession {
             let detail = self.status.detail.clone();
             return err(detail.as_deref().unwrap_or("chat is not ready yet"));
         }
-        if self.status.state != State::Ready || self.pending.is_some() {
+        if force && self.status.state == State::Waiting {
+            return err(crate::session_protocol::host::DETAIL_APPROVAL_WAITING);
+        }
+        if !force && (self.status.state != State::Ready || self.pending.is_some()) {
             return err("the agent is busy; wait for the current turn to finish");
         }
         if self.has_unsent_input(input_count) {
@@ -1694,6 +1899,11 @@ impl ChatSession {
         if remote_controlled {
             return err("a terminal viewer has control; release it first");
         }
+        Ok(text.to_string())
+    }
+
+    /// A prompt that goes in as today's: pending until the agent records it.
+    fn paste_as_prompt(&mut self, request_id: &str, text: &str) {
         self.expired = None;
         self.pending = Some(Pending {
             request_id: request_id.to_string(),
@@ -1708,7 +1918,84 @@ impl ChatSession {
             log_closed: false,
         });
         self.record(request_id, RequestState::Pending);
-        Ok(text.to_string())
+    }
+
+    /// A force send's busy write went to the agent (`sent_ms`, unix ms,
+    /// taken right before it was sent): no record from before is its.
+    pub fn mark_delivered(&mut self, request_id: &str, now: Instant, sent_ms: i64) {
+        if let Some(d) = self
+            .delivered
+            .iter_mut()
+            .find(|d| d.request_id.as_deref() == Some(request_id))
+        {
+            d.at_ms = sent_ms;
+            d.written = Some(now);
+        }
+    }
+
+    /// A force send's busy write didn't reach the agent (or its fate is
+    /// unknown): nothing waits for its record. `reason` is recorded.
+    pub fn delivery_failed(&mut self, request_id: &str, reason: &str) {
+        self.delivered
+            .retain(|d| d.request_id.as_deref() != Some(request_id));
+        self.record(request_id, RequestState::Failed(reason.to_string()));
+    }
+
+    /// A worker wrote a force send at `at_ms` (unix ms): its records pair
+    /// with it as the broker's do, so the worker's own status and history
+    /// agree (it knows no request).
+    pub fn delivered_write(&mut self, text: &str, at_ms: i64, now: Instant) {
+        while self.delivered.len() >= MAX_DELIVERED {
+            self.delivered.pop_front();
+        }
+        let mut mark = DeliveredMark::new(None, text);
+        mark.at_ms = at_ms;
+        mark.written = Some(now);
+        self.delivered.push_back(mark);
+    }
+
+    /// A force send this worker wrote didn't reach the agent after all.
+    pub fn delivered_write_failed(&mut self, text: &str, at_ms: i64) {
+        let prompt = PromptMark::new(text, 0, None).prompt;
+        if let Some(i) = self
+            .delivered
+            .iter()
+            .position(|d| d.request_id.is_none() && d.prompt == prompt && d.at_ms == at_ms)
+        {
+            self.delivered.remove(i);
+        }
+    }
+
+    /// Force sends' timers (`DELIVERY_HOLD`): one whose hook never came
+    /// (the agent never took it) is forgotten, and a turn end held for a
+    /// taken one's record makes the session ready once it is due.
+    pub fn delivery_tick(&mut self, now: Instant, now_ms: i64) -> Vec<Out> {
+        let mut out = Vec::new();
+        for d in self.delivered.iter_mut() {
+            d.written.get_or_insert(now);
+        }
+        self.delivered.retain(|d| {
+            d.hook_ms.is_some()
+                || d.written
+                    .is_none_or(|w| now.saturating_duration_since(w) < DELIVERY_HOLD)
+        });
+        if !self.delivery_hold {
+            self.hold_seen = None;
+            return out;
+        }
+        let since = *self.hold_seen.get_or_insert(now);
+        if now.saturating_duration_since(since) < DELIVERY_HOLD {
+            return out;
+        }
+        // Its record never came: the agent dropped it (Esc cleared its
+        // queue, a hook blocked it).
+        self.delivered.retain(|d| d.hook_ms.is_none());
+        self.delivery_hold = false;
+        self.hold_seen = None;
+        if self.live() && self.open_turn().is_none() {
+            self.after_turn(now_ms, &mut out);
+        }
+        out
     }
 
     /// Call right after a successful paste so the 10 s acceptance clock
@@ -1842,6 +2129,8 @@ impl ChatSession {
             return out;
         }
         self.exited = true;
+        self.delivered.clear();
+        self.delivery_hold = false;
         self.set_status(State::Unknown, None, now_ms, &mut out);
         let request_id = self.pending.take().map(|p| p.request_id);
         if let Some(r) = &request_id {
