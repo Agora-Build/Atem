@@ -1188,7 +1188,8 @@ completes at its turn's end, with the turn's final answer as its result;
 its agent needs no `atem message reply`. A message's agent recipient (§5),
 a host sender's task (§11.5) and the host's own local tasks keep explicit
 replies and completion. The host tells them apart by the record: a
-`work_enqueue` task has no message and a channel principal.
+`work_enqueue` task has no message and a channel principal (never `local`
+or a `host:` one).
 
 **The answer.** The receipt is the anchor: its prompt's turn and user
 message (session-v1 r8 §D). The answer is the turn's last assistant text in
@@ -1201,8 +1202,16 @@ its answer is unreadable. The text is redacted again (as chat-v1 redacts
 agent output), its control characters other than newline and tab dropped,
 and cut to 16 KiB at a character boundary with no marker; blank after that,
 it is no answer. While a reload of the session's history is in flight, or
-an adopted worker's chat hasn't arrived, the reading waits (the capture
-wait, below).
+a live worker that offers chat hasn't sent its chat snapshot (an adopted
+worker's, after a restart), the reading waits (the capture wait, below),
+holding the task's session. The task's deadline bounds that wait (on the
+delegated clock for a delegated task; Atem's reading, for Astation's
+agreement): past it, a history still settling isn't read (a reload in
+flight may lack the turn's last text), and the task completes `turn done;
+its answer could not be read`. A worker offering no chat, one gone and one
+whose agent ended are never waited on: a worker adopted after its agent
+exited sends no snapshot, so a capture a crash cut off there reads `turn
+done; its answer could not be read`.
 
 **What each ending does.**
 
@@ -1213,13 +1222,17 @@ wait, below).
 | The same, the deadline's interrupt (delegated, §11.6) | `expired`, `interrupted at deadline` |
 | Receipt `rejected` | `failed`, the receipt's own detail (unchanged) |
 | Receipt `outcome_unknown` | `outcome_unknown` (unchanged); a submitted explicit reply completes it with that reply, but never a delegated task past its deadline unresolved (§11.6) |
-| A crash after the receipt completed, before the answer was stored | the next pass reads the history as it is then |
+| A crash after the receipt completed, before the answer was stored | the next pass reads the history as it is then (restored from the adopted worker's chat snapshot) |
+| A turn that ends `done` after the task's deadline (a v1 turn isn't interrupted at it; a delegated one ended before the deadline's Esc reached it) | `completed`, as any turn done: the work finished and its answer is valid (Atem's reading, for Astation's agreement) |
 
 The answer and the task's `completed` are written in one transaction. An
 explicit reply at the turn's end: `submitted`, the result names it;
 `publishing`, the task is `awaiting_result` (`reply received; publishing
 its context`) and completes with it once published; `refused` (for good),
-the answer, read then, replaces it, and the task completes. A reply refused
+the answer, read then, replaces it, and the task completes (while that
+history still settles, the task goes back to `submitted`, `turn ended;
+reading its answer`: it leaves the awaiting tasks' deadline index and holds
+its session's queue again until the next pass decides it). A reply refused
 at the task's deadline replaces nothing: the task expires as any task
 awaiting its result does. A sender whose authority, authorization or route
 approval changed during the turn gets its v1 task `failed` with that
@@ -1252,9 +1265,16 @@ task's goes with its payloads, a delegated task's is kept 30 days from its
 settling (§11.6). After the task completed, `atem message reply` for it is
 refused, and its `work_complete` is `request_id_reused` (below).
 
-**Upgrading.** A `submitted` task's turn end follows this rule; a task
-already `awaiting_result` keeps today's (its turn's end was seen before),
-`work_complete` and expiry included. A host of this build serves the
+**Upgrading.** A `submitted` task's turn end follows this rule. A task
+already `awaiting_result` (its turn's end seen before the upgrade) follows
+it from its next reply transition: its agent's reply, once submitted or
+published, completes it, its result naming the reply; a reply refused for
+good is replaced by the turn's answer read from the history then
+(`completed`), or the task fails `turn interrupted` when its turn had ended
+so. Until then `work_complete` completes it with the sender's snapshot and
+it expires at its deadline, as before. With `host.turn_results` listed a
+client offers no "Complete" for tasks, so a reply is how such a task
+completes. A host of this build serves the
 naming snapshot to readers older than the reader change, which refuse it:
 the SDK pin with the reader ships first (above, "Compatibility"). To run an
 older build, move `runtime/host-work.sqlite` aside.
@@ -7543,6 +7563,11 @@ As built in step 4:
 - **The detail.** `interrupted at deadline` names only a turn the
   deadline's interrupt reached. A turn that ended interrupted otherwise
   keeps `turn interrupted`.
+- **A turn that ends `done` past the deadline** (its Esc not yet
+  delivered, or never delivered) is a turn done: a `work_enqueue` task
+  completes with its answer, as at any turn's end (§4, "Results at the
+  turn's end"; designs/task-results.md §1.4). **Atem's reading, for
+  Astation's agreement:** the work finished, and its answer is valid.
 - **While hosting is paused. Atem's reading, agreed with Astation (2026-11-13, #120 comment 6848463998),
   which claims no immediate stop in the residuals below.**
   The interrupt, and every pending intent, is carried out while hosting

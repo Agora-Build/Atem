@@ -390,8 +390,12 @@ history (`chat::history::turn_answer`: redacted, controls dropped, cut to 16
 KiB; unreadable after a hole), stored with the task's `completed` in one
 transaction (`Store::complete_task`, `Reply.turn`); the capture waits
 (`submitted`, `turn ended; reading its answer`) while the session's history
-reloads; an interrupted turn fails it (`turn interrupted`), the deadline's
-interrupt expires it (`interrupted at deadline`); the exact details
+reloads or a live adopted worker's chat snapshot hasn't come
+(`BrokerSession::history_settling`), at most until the task's deadline (then
+`turn done; its answer could not be read`); a turn done past the deadline
+still completes; an `awaiting_result` task from before the upgrade completes
+by its next reply; an interrupted turn fails it (`turn interrupted`), the
+deadline's interrupt expires it (`interrupted at deadline`); the exact details
 (`runtime/turn_results.rs`) are pinned by `requests-v1.json`'s
 `turn_end_details`. A message's task's turn-end waits for an explicit result;
 a task still awaiting it, or of unknown outcome, at its deadline expires. A
