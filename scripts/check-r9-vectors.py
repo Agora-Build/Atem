@@ -52,7 +52,9 @@ snapshot checker's answers and the stops in force of
 from its `checks`, as the bound and O1 take each step's result); and, from host-work-v1 §4 and §11.2, the
 verdicts of `host-work/requests-v1`'s requests that name a task (the
 owner's ops naming a host sender's selector task among them), of its `work`
-and `reply` results and of its `answers` correlation; and of its
+results (a completed status whose result names its task's own reply among
+them: designs/task-results.md §1.2) and `reply` results and of its
+`answers` correlation; and of its
 `host_routes` requests, `routes` results and their correlation (agreed
 with Astation, #120 comment 7370905131), the workspace form's too
 (`include_workspace`, `workspace_routes`; #120 comment 7476817767); and of agent workspaces'
@@ -6407,12 +6409,23 @@ def resolver_ok(resolved):
     )
 
 
+def naming_result_ok(s, task_id):
+    """The `result` snapshot naming task `task_id`'s own reply, as a
+    `completed` status may carry it (designs/task-results.md §1.2, agreed
+    with Astation, #120 7689758065; host-work-v1 §11.5): `snapshot_ok`'s
+    `result` branch, the one reading of a complete's (exactly a snapshot's
+    fields, its digest its text's SHA-256, and `names_reply`'s naming)."""
+    return isinstance(s, dict) and s.get("kind") == "result" and snapshot_ok(s, task_id)
+
+
 def work_status_ok(w):
     """A `work` status (§4 "Status", §11.2): its task a UUID v4 or a host
     sender's selector task (its UUID v5: a status answers only the request
     that named its task), the attempt's UUID v4 `receipt_id`, a state, a
     detail of at most 1024 bytes, a result exactly when completed (a
-    snapshot), and `resolved` only on a settled status, never null."""
+    memory or vault snapshot, or the one naming the task's own reply:
+    task-results §1.2), and `resolved` only on a settled status, never
+    null."""
     if not isinstance(w, dict):
         return False
     keys = set(w)
@@ -6424,7 +6437,7 @@ def work_status_ok(w):
         and is_uuid(w["receipt_id"], 4)
         and w["state"] in WORK_STATES
         and isinstance(w["detail"], str) and len(w["detail"].encode()) <= 1024
-        and (result is None or task_snapshot_ok(result))
+        and (result is None or task_snapshot_ok(result) or naming_result_ok(result, w["task_id"]))
         and (w["state"] == "completed") == (result is not None)
         and ("resolved" not in w or resolver_ok(w["resolved"]) and w["state"] in ("completed", "failed"))
     )
@@ -6546,12 +6559,57 @@ def check_host_work_task_requests(file, data, report):
                 any(op_of(c) == op and not c["valid"] and is_uuid(c["message"]["data"]["task_id"], 5) for c in cases),
                 f"{op}: a UUID v5 refused",
             )
+        # Requests don't change with results at the turn's end (task-results
+        # §1.2): a request's result is a memory or vault snapshot, never
+        # the one naming the task's reply.
+        request_result = {
+            "work_complete": lambda d: d.get("result"),
+            "work_resolve": lambda d: (d.get("resolution") or {}).get("result"),
+        }
+        for op, result_of in request_result.items():
+            case.check(
+                any(
+                    op_of(c) == op and not c["valid"]
+                    and isinstance(result_of(c["message"]["data"]), dict)
+                    and naming_result_ok(result_of(c["message"]["data"]), c["message"]["data"]["task_id"])
+                    for c in cases
+                ),
+                f"{op}: a result naming the task's reply refused",
+            )
         for c in cases:
             text = c["raw"] if "raw" in c else json.dumps(c["message"], ensure_ascii=False)
             case.equal(task_request_ok(text), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'} by §4 and §11.2's rules")
     with report.case(file, "work results") as case:
         works = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "work"]
         case.check(any(c["valid"] and is_uuid(c["result"]["result"]["work"]["task_id"], 5) for c in works), "a selector task's status read")
+        # Results at the turn's end (task-results §1.2): a completed status
+        # naming its task's own reply, with the reply's digest and without,
+        # a selector task's too; any other `result` snapshot refused.
+        def named(c):
+            w = c["result"]["result"]["work"]
+            r = w.get("result")
+            if not (isinstance(r, dict) and r.get("kind") == "result" and isinstance(r.get("text"), str)):
+                return None
+            try:
+                return w["task_id"], json.loads(r["text"])
+            except ValueError:
+                return None
+
+        def naming_read(c, with_digest, version):
+            n = named(c)
+            return c["valid"] and n is not None and isinstance(n[1], dict) and ("digest" in n[1]) == with_digest and is_uuid(n[0], version)
+
+        case.check(any(naming_read(c, True, 4) for c in works), "a completed status naming its task's reply read")
+        case.check(any(naming_read(c, False, 4) for c in works), "a completed status naming no reply read")
+        case.check(any(naming_read(c, True, 5) for c in works), "a selector task's completed status naming its reply read")
+        for name in (
+            "work_completed_naming_another_tasks_reply",
+            "work_completed_result_copies_the_reply",
+            "work_completed_naming_another_version",
+            "work_completed_naming_not_canonical",
+            "work_awaiting_result_with_the_naming_result",
+        ):
+            case.check(any(c["name"] == name and not c["valid"] for c in works), f"{name} refused")
         for c in works:
             case.equal(work_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
     with report.case(file, "reply results") as case:
@@ -6577,6 +6635,16 @@ def check_host_work_task_requests(file, data, report):
             any(c["answers"] and c["request"]["data"]["op"] == "reply_query" and is_uuid(c["request"]["data"]["task_id"], 5) and c["result"]["result"]["kind"] == "reply" and c["result"]["result"]["reply"] is not None for c in data["answers"]),
             "a selector task's reply answers its reply_query",
         )
+
+        def naming_status(c):
+            body = c["result"]["result"]
+            return body["kind"] == "work" and isinstance(body["work"].get("result"), dict) and body["work"]["result"]["kind"] == "result"
+
+        for op, answers in (("work_query", True), ("work_complete", False)):
+            case.check(
+                any(c["answers"] == answers and c["request"]["data"]["op"] == op and naming_status(c) for c in data["answers"]),
+                f"a status naming its task's reply {'answers' if answers else 'does not answer'} a {op}",
+            )
 
 
 # ------------------------------------------ host-work/requests-v1 (routes)

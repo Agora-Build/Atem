@@ -384,6 +384,59 @@
       }
     },
     {
+      "name": "work_complete_result_naming_its_reply",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_complete",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "result": {
+            "kind": "result",
+            "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+            "version": 1,
+            "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
+            "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+          }
+        }
+      }
+    },
+    {
+      "name": "work_resolve_done_naming_its_reply",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_resolve",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "resolution": {
+            "kind": "done",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
       "name": "work_interrupt",
       "valid": true,
       "message": {
@@ -9192,6 +9245,727 @@
             "receipt_id": "not-a-uuid",
             "state": "submitted",
             "detail": "the agent is working",
+            "result": null
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_its_reply",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_its_reply_cut",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply, cut to 16 KiB",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_no_reply",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done without an answer",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "91d2d521f429d1ff0dc9e4344fee83eca99a8925352d6784f931fdf738dcdeaf",
+              "text": "{\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_no_reply_unreadable",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its answer could not be read",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "91d2d521f429d1ff0dc9e4344fee83eca99a8925352d6784f931fdf738dcdeaf",
+              "text": "{\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_selector_task_naming_its_reply",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "80160896-4fcd-5e6e-adac-98bac5497321",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "explicit correlated result published",
+            "result": {
+              "kind": "result",
+              "id": "result:996a448a-cf99-5e86-aa67-7f9a582a7eaa",
+              "version": 1,
+              "digest": "d95c70cd1f3333c431f2a265d50a0c98e79df8045a465b7fb1a5a761f6d3beeb",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"996a448a-cf99-5e86-aa67-7f9a582a7eaa\",\"task_id\":\"80160896-4fcd-5e6e-adac-98bac5497321\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_another_tasks_reply",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:93b9153f-66c8-5f5c-9bde-ae10e92b59fa",
+              "version": 1,
+              "digest": "a35ddcc6ac21f9d8152bc25ef99956ba28ac47c2f86ae6edf73a1ade9afa04ce",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"93b9153f-66c8-5f5c-9bde-ae10e92b59fa\",\"task_id\":\"33333333-3333-4333-8333-333333333333\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_another_tasks_reply_under_its_id",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "a35ddcc6ac21f9d8152bc25ef99956ba28ac47c2f86ae6edf73a1ade9afa04ce",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"93b9153f-66c8-5f5c-9bde-ae10e92b59fa\",\"task_id\":\"33333333-3333-4333-8333-333333333333\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_another_result_id",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "64a23e634a7d2c9d7f736b9adc3bed4a62b910d636c93f027a37e836f79836cd",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"93b9153f-66c8-5f5c-9bde-ae10e92b59fa\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_result_copies_the_reply",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941",
+              "text": "Done: /v2/orders is live"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_another_version",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 2,
+              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_not_canonical",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "5fa5d9d88a51ae322d3b5ba8403bf703b26ddd0a82475be144309c64cd01d45c",
+              "text": "{\"task_id\":\"22222222-2222-4222-8222-222222222222\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_with_spaces",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "429d02b7234040a90bfcfc9633c7c2e0687a09d8eebdbcc65a0d524deff05aad",
+              "text": "{\"digest\": \"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\", \"result_id\": \"005c9723-949b-57f6-bfb1-db9b896dcfed\", \"task_id\": \"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_an_extra_member",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "57cd44eefc3357e5f609aa63d412c0999b391dee0af2fa00ffc2cb3eef30d159",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"state\":\"submitted\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_digest_upper_case",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "b0a97b8f817d2de466a2ac103f4aac6738305a9c67a24810776fcb85c246da4f",
+              "text": "{\"digest\":\"2384BD5D46EEE434F1FFCC9FA1A0C3D5B9F26554C1120D37814E88778CD81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_digest_null",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done without an answer",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "235fc2069da44a6beddd393e8ba721e12bbf3e6721742ce160bbc1bfbe04f0aa",
+              "text": "{\"digest\":null,\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_id_is_the_task_id",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:22222222-2222-4222-8222-222222222222",
+              "version": 1,
+              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_digest_mismatch",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "f41f3fa625ff120ddca7ef456bf66371ecea23c129f4e4c32367101edb516cf8",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_naming_unknown_field",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}",
+              "reply": "2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_result_kind_under_another_id",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "fact",
+              "version": 1,
+              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_awaiting_result_with_the_naming_result",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "awaiting_result",
+            "detail": "reply received; publishing its context",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_failed_with_the_naming_result",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "failed",
+            "detail": "turn interrupted",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "work_completed_without_a_result",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done without an answer",
             "result": null
           }
         }
@@ -53689,6 +54463,201 @@
             "session_id": "ses-aaaaaaaaaaaa",
             "process_gen": "66666666-6666-4666-8666-666666666666",
             "state": "starting"
+          }
+        }
+      }
+    },
+    {
+      "name": "a_status_naming_its_reply_answers_its_work_query",
+      "answers": true,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_query",
+          "task_id": "22222222-2222-4222-8222-222222222222"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a_status_naming_no_reply_answers_its_work_query",
+      "answers": true,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_query",
+          "task_id": "22222222-2222-4222-8222-222222222222"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done without an answer",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "91d2d521f429d1ff0dc9e4344fee83eca99a8925352d6784f931fdf738dcdeaf",
+              "text": "{\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a_selector_tasks_status_naming_its_reply_answers_the_owners_work_query",
+      "answers": true,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_query",
+          "task_id": "80160896-4fcd-5e6e-adac-98bac5497321"
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "80160896-4fcd-5e6e-adac-98bac5497321",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "explicit correlated result published",
+            "result": {
+              "kind": "result",
+              "id": "result:996a448a-cf99-5e86-aa67-7f9a582a7eaa",
+              "version": 1,
+              "digest": "d95c70cd1f3333c431f2a265d50a0c98e79df8045a465b7fb1a5a761f6d3beeb",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"996a448a-cf99-5e86-aa67-7f9a582a7eaa\",\"task_id\":\"80160896-4fcd-5e6e-adac-98bac5497321\"}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a_status_naming_its_reply_does_not_answer_a_work_complete",
+      "answers": false,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_complete",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "result": {
+            "kind": "vault",
+            "id": "api-contract",
+            "version": 1,
+            "text": "API contract v1",
+            "digest": "5e83f35f11a945cffed09c9e294f34db55544884095050fba43b3525f7574523"
+          }
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "completed",
+            "detail": "turn done; its final answer is the reply",
+            "result": {
+              "kind": "result",
+              "id": "result:005c9723-949b-57f6-bfb1-db9b896dcfed",
+              "version": 1,
+              "digest": "ac7eda07b28fd3b0e4b9a08fe509a568dfcf38a736b05847fe2ab2e9955d1ede",
+              "text": "{\"digest\":\"2384bd5d46eee434f1ffcc9fa1a0c3d5b9f26554c1120d37814e88778cd81941\",\"result_id\":\"005c9723-949b-57f6-bfb1-db9b896dcfed\",\"task_id\":\"22222222-2222-4222-8222-222222222222\"}"
+            }
           }
         }
       }
