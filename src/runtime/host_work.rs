@@ -3291,8 +3291,21 @@ impl Store {
         reply: Option<&super::collab::results::ResultRow>,
     ) -> Result<()> {
         let tx = self.immediate()?;
+        self.write_completed(&tx, record, reply)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// [`Store::complete_task`]'s writes, in the caller's transaction `tx`
+    /// (a reply's refusal and the answer that replaces it, one commit).
+    pub fn write_completed(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        record: &WorkRecord,
+        reply: Option<&super::collab::results::ResultRow>,
+    ) -> Result<()> {
         match reply {
-            Some(row) => super::collab::results::store_answer(&tx, row)?,
+            Some(row) => super::collab::results::store_answer(tx, row)?,
             None => {
                 tx.execute(
                     "DELETE FROM results WHERE task_id=?1 AND state='refused'",
@@ -3300,9 +3313,7 @@ impl Store {
                 )?;
             }
         }
-        self.write_work(record)?;
-        tx.commit()?;
-        Ok(())
+        self.write_work(record)
     }
 
     fn write_work(&self, record: &WorkRecord) -> Result<()> {

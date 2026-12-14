@@ -5484,6 +5484,24 @@ mod host_routes {
         assert!(features.iter().any(|f| f == SESSION_MODEL));
     }
 
+    /// `host.turn_results` (designs/task-results.md §1.2, §1.10): listed
+    /// with the other host-work features, hosting on, never off; it names
+    /// no op.
+    #[test]
+    fn turn_results_is_listed_with_hosting_on() {
+        use atem_client::session::host_work::TURN_RESULTS_FEATURE;
+        let features = welcome(&mut rig(false), "ch-phone").features;
+        assert!(!features.iter().any(|f| f == TURN_RESULTS_FEATURE));
+        let features = welcome(&mut rig(true), "ch-phone").features;
+        assert_eq!(
+            features
+                .iter()
+                .filter(|f| *f == TURN_RESULTS_FEATURE)
+                .count(),
+            1
+        );
+    }
+
     /// `host.agent_options` (designs/agent-auth.md §3): listed with hosting
     /// on, never off; its ops taken under `launch` (a principal without it
     /// `forbidden`), read strictly and queued for the runtime, a launch

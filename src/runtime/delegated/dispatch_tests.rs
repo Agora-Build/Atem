@@ -109,11 +109,21 @@ fn attempts(rig: &LocalRig, task_id: &str) -> Vec<(String, Option<String>, bool)
         .collect()
 }
 
-/// The turn the fake agent runs ends.
+/// The turn the fake agent runs ends: its task completes with its answer
+/// (a `work_enqueue` task, designs/task-results.md §1.4), or awaits its
+/// result (a message's).
 async fn complete(rig: &mut LocalRig, task: &str) {
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    rig.until(|r| stored_record(r, task).status.state == WorkState::AwaitingResult)
-        .await;
+    rig.until(|r| {
+        let state = stored_record(r, task).status.state;
+        let ended = if stored_record(r, task).is_task() {
+            WorkState::Completed
+        } else {
+            WorkState::AwaitingResult
+        };
+        state == ended
+    })
+    .await;
 }
 
 /// A local task (stage 1) on the rig's session, run to its turn's end, and
@@ -142,7 +152,7 @@ async fn local_task_runs(rig: &mut LocalRig, text: &str) {
 /// internal attachment (which takes the lease with the prompt), as a fresh
 /// attempt whose id is the task's `receipt_id` now; the receipt carries the
 /// task and the sender; the chat's acceptance journals the turn (the normal
-/// dispatch), and the task follows the receipt to `awaiting_result`. The
+/// dispatch), and the task follows the receipt to its turn's end (`completed`). The
 /// attempt ended `started`: never submitted again.
 #[test]
 fn delegated_task_dispatches_under_host_work_with_provenance() {

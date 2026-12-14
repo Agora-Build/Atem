@@ -529,7 +529,7 @@ fn rejected_attempt_with_its_target_gone_fails() {
 /// after an attempt's `executing` and its turn's journaling, before
 /// host-work ended the attempt. With its worker adopted, the attempt ends
 /// `started` and the task is `submitted`, reconnected to its turn, whose
-/// end makes it `awaiting_result`, its prompt written once. With the worker
+/// end completes it, its prompt written once. With the worker
 /// gone, the attempt ends `started` and the task is `outcome_unknown`, its
 /// detail the receipt's `agent exited` (the reason its alert names).
 #[test]
@@ -653,8 +653,9 @@ fn deadlines_settle_on_the_delegated_clock_at_recovery() {
         let os = ManualOs::at(start);
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let awaiting = phone_task(&mut rig, &phone, "DUE_AWAITING", start + 10 * MIN);
-        rig.until(|r| input(r).contains("DUE_AWAITING")).await;
-        complete(&mut rig, &awaiting).await;
+        // Awaiting its result: its reply's context still publishing as its
+        // turn ended (designs/task-results.md §1.5).
+        run_awaiting(&mut rig, &awaiting, "DUE_AWAITING", "DUE_AWAITING_REPLY").await;
         let running = phone_task(&mut rig, &phone, "DUE_RUNNING", start + 3 * HOUR);
         turn_journaled(&mut rig, &running, "DUE_RUNNING").await;
         let waiting = phone_task(&mut rig, &phone, "DUE_WAITING", start + 10 * MIN);
@@ -845,7 +846,13 @@ fn a_damaged_control_state_never_makes_a_service_v1() {
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         let task = bot_task(&mut rig, &s, "BOT_BEFORE_THE_DAMAGE", start + HOUR);
-        run(&mut rig, &task, "BOT_BEFORE_THE_DAMAGE").await;
+        run_awaiting(
+            &mut rig,
+            &task,
+            "BOT_BEFORE_THE_DAMAGE",
+            "BOT_BEFORE_THE_DAMAGE_REPLY",
+        )
+        .await;
         // A message of the bot's, its task waiting at the closed gate.
         rig.bridge.start_view().gates = Gates::default();
         let (earlier, _) = message_from(&rig, BOT, "rs", "BOT_EARLIER_MESSAGE", None);

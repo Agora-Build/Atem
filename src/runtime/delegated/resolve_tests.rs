@@ -220,13 +220,15 @@ fn at_its_deadline_it_stops_holding_with_its_detail() {
     });
 }
 
-/// Design I.4.6 ("A reply ... proves its turn ran"), host-work-v1 §11.6:
-/// the phone's task runs and its outcome becomes unknown; its agent's reply
-/// moves it to `awaiting_result`, which isn't success. Its alert ends, it
-/// can't be resolved any more (`forbidden`: it isn't `outcome_unknown`),
-/// and it still needs `work_complete`, which its sender gives it.
+/// Design I.4.6 ("A reply ... proves its turn ran"), host-work-v1 §11.6,
+/// designs/task-results.md §1.4: the phone's task runs and its outcome
+/// becomes unknown; its agent's reply completes it (a `work_enqueue` task:
+/// an explicit reply takes precedence, and is final), its result naming the
+/// reply. Its alert ends, it can't be resolved any more (`forbidden`: it
+/// isn't `outcome_unknown`), and its sender's `work_complete` is
+/// `request_id_reused` (no request carries the naming result).
 #[test]
-fn a_reply_moves_it_to_awaiting_result() {
+fn a_reply_completes_it() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -239,7 +241,24 @@ fn a_reply_moves_it_to_awaiting_result() {
         make_unknown(&rig, &task, details::WRITE_INTERRUPTED);
         assert_eq!(page_for(&mut rig, &phone, None).0.len(), 1);
         reply(&mut rig, &task, "REPLY_MOVES_TEXT", &[]).unwrap();
-        assert_eq!(settled(&rig, &task).0, WorkState::AwaitingResult);
+        assert_eq!(
+            settled(&rig, &task),
+            (
+                WorkState::Completed,
+                crate::runtime::turn_results::REPLY_IS_THE_RESULT.into()
+            )
+        );
+        let digest = crate::runtime::collab::results::load(
+            &rig.bridge.work.store.as_ref().unwrap().db,
+            &task,
+        )
+        .unwrap()
+        .unwrap()
+        .digest;
+        assert_eq!(
+            stored_record(&rig, &task).status.result,
+            Some(hw::ContextSnapshot::naming_reply(&task, Some(&digest)))
+        );
         assert_eq!(stored_record(&rig, &task).status.resolved, None);
         assert_eq!(page_for(&mut rig, &phone, None), (vec![], false));
         // No longer of unknown outcome: not resolvable.
@@ -249,14 +268,13 @@ fn a_reply_moves_it_to_awaiting_result() {
                 forbidden()
             );
         }
-        assert_eq!(settled(&rig, &task).0, WorkState::AwaitingResult);
-        // Its sender completes it.
-        let s = status(ask(
-            &mut rig,
-            &phone,
-            Q::Complete(&task, "REPLY_MOVES_RESULT"),
-        ));
-        assert_eq!((s.state, s.resolved), (WorkState::Completed, None));
+        assert_eq!(settled(&rig, &task).0, WorkState::Completed);
+        assert_eq!(
+            ask(&mut rig, &phone, Q::Complete(&task, "REPLY_MOVES_RESULT"))
+                .unwrap_err()
+                .code,
+            "request_id_reused"
+        );
     });
 }
 

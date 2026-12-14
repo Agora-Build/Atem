@@ -54662,5 +54662,45 @@
         }
       }
     }
+  ],
+  "turn_end_details": [
+    {
+      "name": "turn_interrupted",
+      "case": "Esc, a denial at the agent's prompt, another viewer's interrupt, session-v1 interrupt or work_interrupt ends a task's turn",
+      "state": "failed",
+      "detail": "turn interrupted"
+    },
+    {
+      "name": "interrupted_at_deadline",
+      "case": "The deadline's interrupt ends a delegated task's turn",
+      "state": "expired",
+      "detail": "interrupted at deadline"
+    },
+    {
+      "name": "turn_done_without_an_answer",
+      "case": "A turn done with no assistant text",
+      "state": "completed",
+      "detail": "turn done without an answer",
+      "reply": null
+    },
+    {
+      "name": "answer_unreadable",
+      "case": "A turn done whose answer can't be read from the retained history",
+      "state": "completed",
+      "detail": "turn done; its answer could not be read",
+      "reply": null
+    },
+    {
+      "name": "answer_cut",
+      "case": "A turn done with an answer over 16 KiB, stored cut",
+      "state": "completed",
+      "detail": "turn done; its final answer is the reply, cut to 16 KiB"
+    },
+    {
+      "name": "reading_its_answer",
+      "case": "The capture wait: the turn ended, its answer not yet read or stored",
+      "state": "submitted",
+      "detail": "turn ended; reading its answer"
+    }
   ]
 }

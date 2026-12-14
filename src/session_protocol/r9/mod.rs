@@ -820,6 +820,11 @@ impl R9Host {
                 atem_client::session::workspace::WORKSPACES_FEATURE.to_owned(),
                 // Sign-in modes and models (designs/agent-auth.md §3).
                 atem_client::session::host_work::AGENT_OPTIONS_FEATURE.to_owned(),
+                // `work_enqueue` tasks complete at their turn's end, with
+                // its final answer as their result (designs/task-results.md
+                // §1.2): a feature of no op, so a client offers no
+                // "Complete" for tasks.
+                atem_client::session::host_work::TURN_RESULTS_FEATURE.to_owned(),
             ]);
             if self.delegated {
                 features.push(atem_client::session::host_work::DELEGATED_FEATURE.to_owned());

@@ -34,8 +34,10 @@ pub const TOO_MANY_ATTEMPTS: &str = "too many attempts";
 /// `failed`: a launch still waiting at the spawn boundary at its expiry
 /// (`start::launch_check`).
 pub const EXPIRED_BEFORE_THE_SPAWN: &str = "expired before the spawn";
-/// `awaiting_result`: a running turn interrupted at the task's deadline
-/// (then `expired`, as in v1).
+/// `expired`: a running turn interrupted at the task's deadline: a
+/// `work_enqueue` task expires with it (designs/task-results.md §1.4); a
+/// message's or a host sender's task awaits its result with it, then
+/// expires, as in v1.
 pub const INTERRUPTED_AT_DEADLINE: &str = "interrupted at deadline";
 /// `outcome_unknown`: its deadline passed unresolved.
 pub const DEADLINE_PASSED_OUTCOME_UNKNOWN: &str = "deadline passed; outcome unknown";
@@ -156,7 +158,7 @@ mod tests {
             (failed, vec![AUTHORITY_CHANGED]),
             (failed, vec![TOO_MANY_ATTEMPTS]),
             (failed, vec![EXPIRED_BEFORE_THE_SPAWN]),
-            ("`awaiting_result`", vec![INTERRUPTED_AT_DEADLINE]),
+            ("`expired`", vec![INTERRUPTED_AT_DEADLINE]),
             ("`outcome_unknown`", vec![DEADLINE_PASSED_OUTCOME_UNKNOWN]),
             (
                 "`outcome_unknown`",

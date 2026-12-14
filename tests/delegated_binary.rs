@@ -20,9 +20,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use support::astation::{FakeAstation, write_verified_pairing};
 use support::delegated::{
-    Dev, HostIds, HostRig, WAIT, attempts, complete_turn, enqueue, enqueue_data, escs, host_db,
-    hosting_toml, in_turn, input, intents, never_ran, private, record, refused_hello, replace,
-    stored, task, task_until, uuid, wait_stored,
+    Dev, HostIds, HostRig, WAIT, attempts, complete_turn, complete_turn_with, enqueue,
+    enqueue_data, escs, host_db, hosting_toml, in_turn, input, intents, never_ran, private, record,
+    refused_hello, replace, stored, task, task_until, uuid, wait_stored,
 };
 use support::host_clock::HostClock;
 use support::r9::{Router, write_pin};
@@ -381,8 +381,10 @@ fn reply(rig: &Rig, n: u32, text: &str) {
 /// VII.A test 1 (design I.4.3: "The sender's channel and online status are
 /// not conditions"): the phone enqueues two tasks and goes while the first
 /// runs; the first ends and the second starts and ends with the phone
-/// offline. Later the phone reads both replies. Each ran once, on one
-/// attempt.
+/// offline. Each completes at its turn's end (designs/task-results.md
+/// §1.4): the first with its agent's reply, the second, whose agent made
+/// none, with its turn's last text. Later the phone reads both replies, each
+/// status's result naming its reply. Each ran once, on one attempt.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -409,18 +411,36 @@ fn sender_disconnects_and_later_reads_both_replies() {
     reply(&rig, 1, "ANSWER_FIRST");
     complete_turn(&rig, &first["task_id"]);
     in_turn(&rig, &second["task_id"], "OFFLINE_SECOND");
-    reply(&rig, 2, "ANSWER_SECOND");
-    complete_turn(&rig, &second["task_id"]);
+    complete_turn_with(
+        &rig,
+        &second["task_id"],
+        &json!([{"type": "text", "text": "ANSWER_SECOND"}]),
+    );
     // Later, the phone reads both.
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    for (t, answer) in [(&first, "ANSWER_FIRST"), (&second, "ANSWER_SECOND")] {
+    for (t, answer, detail) in [
+        (
+            &first,
+            "ANSWER_FIRST",
+            "turn done; the agent's reply is the result",
+        ),
+        (
+            &second,
+            "ANSWER_SECOND",
+            "turn done; its final answer is the reply",
+        ),
+    ] {
         let status = work(&mut phone, &mut r, &t["task_id"]);
-        assert_eq!(
-            status["result"]["work"]["state"], "awaiting_result",
-            "{status}"
-        );
+        let work = &status["result"]["work"];
+        assert_eq!(work["state"], "completed", "{status}");
+        assert_eq!(work["detail"], detail, "{status}");
         let read = reply_query(&mut phone, &mut r, &t["task_id"]);
-        assert_eq!(read["result"]["reply"]["text"], answer, "{read}");
+        let reply = &read["result"]["reply"];
+        assert_eq!(reply["text"], answer, "{read}");
+        assert_eq!(reply["state"], "submitted", "{read}");
+        let named: Value = serde_json::from_str(work["result"]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(named["digest"], reply["digest"], "{status}");
+        assert_eq!(named["task_id"], t["task_id"]);
     }
     let text = input(&rig);
     for t in [&first, &second] {
@@ -558,11 +578,10 @@ fn an_expired_grants_task_still_runs_and_nothing_runs_twice() {
     mac.carry(&mut r, &[renewal]);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
     for (t, answer) in [(&first, "ANSWER_FIRST"), (&second, "ANSWER_SECOND")] {
+        // Each completed at its turn's end, its reply the result
+        // (designs/task-results.md §1.4).
         let status = work(&mut svc, &mut r, &t["task_id"]);
-        assert_eq!(
-            status["result"]["work"]["state"], "awaiting_result",
-            "{status}"
-        );
+        assert_eq!(status["result"]["work"]["state"], "completed", "{status}");
         let read = reply_query(&mut svc, &mut r, &t["task_id"]);
         assert_eq!(read["result"]["reply"]["text"], answer, "{read}");
     }
@@ -1428,12 +1447,7 @@ fn sigkill_at_each_crash_point() {
     });
     within("the Esc", || escs(&rig) == 1);
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(
-        &rig,
-        &turn["task_id"],
-        "awaiting_result",
-        "turn interrupted",
-    );
+    wait_stored(&rig, &turn["task_id"], "failed", "turn interrupted");
     assert_ne!(part(&rig, &principal), Some(covered));
     assert_eq!(
         refused_hello(&mut r, IDS, &rig.log, SVC, true),
@@ -1551,12 +1565,7 @@ fn sigkill_at_each_crash_point() {
     });
     within("the Esc", || escs(&rig) == 1);
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(
-        &rig,
-        &turn["task_id"],
-        "awaiting_result",
-        "turn interrupted",
-    );
+    wait_stored(&rig, &turn["task_id"], "failed", "turn interrupted");
     work_passes(&rig, 3);
     assert_eq!(escs(&rig), 1, "carried out once");
     assert_eq!(intents(&rig, &turn["task_id"]).len(), 1);
@@ -2188,8 +2197,8 @@ fn work_passes(rig: &Rig, n: u64) {
 /// `deadline` is stored for its attempt, the Esc is written once (no blind
 /// second one while the turn goes on), and the turn it reached recorded.
 /// The turn ends interrupted (its receipt `completed`, `interrupted`), and
-/// the task, after `awaiting_result` (`interrupted at deadline`), expires
-/// as today (`expired awaiting a result`); the intent is done. The clock
+/// the task expires with it, `interrupted at deadline` (a `work_enqueue`
+/// task, designs/task-results.md §1.4); the intent is done. The clock
 /// moves only on the debug host clock (its boot-time counter), never by
 /// waiting.
 #[test]
@@ -2252,7 +2261,7 @@ fn a_turn_running_at_its_deadline_is_interrupted_and_expires() {
     assert_eq!(stored(&rig, tid)["state"], "submitted");
     // The agent's turn ends interrupted, as after an Esc.
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, tid, "expired", "expired awaiting a result");
+    wait_stored(&rig, tid, "expired", "interrupted at deadline");
     // The expiry is in the store mid-pass; the dump comes at the pass's
     // end: polled.
     receipt_becomes(&rig, &attempt, "state", "completed");
@@ -2274,7 +2283,7 @@ fn a_turn_running_at_its_deadline_is_interrupted_and_expires() {
 /// is fixed), and the delegated clock then reaches its task's deadline.
 /// The deadline's interrupt is still delivered, once, while paused; the
 /// turn ends interrupted, and the task's record waits untouched until the
-/// file loads again: then it expires (`expired awaiting a result`).
+/// file loads again: then it expires, `interrupted at deadline`.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2335,7 +2344,7 @@ fn a_paused_host_still_interrupts_a_turn_at_its_deadline() {
     );
     // The file loads again.
     replace(&file, &valid);
-    wait_stored(&rig, tid, "expired", "expired awaiting a result");
+    wait_stored(&rig, tid, "expired", "interrupted at deadline");
     assert_eq!(interrupt_writes(&rig), 1);
     assert_eq!(escs(&rig), 1);
     assert_eq!(input(&rig).matches("PAUSED_TURN").count(), 1);
@@ -2393,12 +2402,12 @@ fn work_interrupt_over_the_senders_channel() {
     within("the Esc", || escs(&rig) == 1);
     assert!(intents(&rig, tid).is_empty(), "no intent");
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, tid, "awaiting_result", "turn interrupted");
+    wait_stored(&rig, tid, "failed", "turn interrupted");
     let again = interrupt(&mut phone, &mut r, tid);
     let work = &again["result"]["work"];
     assert_eq!(
         (&work["state"], &work["detail"]),
-        (&json!("awaiting_result"), &json!("not running")),
+        (&json!("failed"), &json!("not running")),
         "{again}"
     );
     assert_eq!(stored(&rig, tid)["detail"], "turn interrupted");
@@ -2481,7 +2490,7 @@ fn work_interrupt_is_served_while_hosting_is_paused() {
         "untouched while paused"
     );
     replace(&file, &valid);
-    wait_stored(&rig, tid, "awaiting_result", "turn interrupted");
+    wait_stored(&rig, tid, "failed", "turn interrupted");
     assert_eq!(escs(&rig), 1);
 }
 
@@ -3556,8 +3565,9 @@ fn carried_line(rig: &Rig) -> String {
 /// record's transaction finds the attempt live and settles nothing; its
 /// withdrawal, asked after the commit, finds it started, so the task runs.
 /// Polled throughout, the task never shows `cancelled` while its turn
-/// runs: it ends `awaiting_result` from its turn's end, on the one attempt,
-/// which started; its prompt written once, no interrupt.
+/// runs: it ends `completed` from its turn's end (designs/task-results.md
+/// §1.4), on the one attempt, which started; its prompt written once, no
+/// interrupt.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -3633,7 +3643,7 @@ fn a_record_against_a_live_attempt() {
     assert!(!seen.iter().any(|s| s == "cancelled"), "{seen:?}");
     assert_eq!(
         seen.last().map(String::as_str),
-        Some("awaiting_result"),
+        Some("completed"),
         "{seen:?}"
     );
     assert_eq!(attempts(&rig, &tid), [(attempt, Some("started".into()))]);

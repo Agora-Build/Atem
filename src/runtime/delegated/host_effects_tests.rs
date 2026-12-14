@@ -91,7 +91,9 @@ fn task_ops() -> [ProjectOp; 3] {
 }
 
 /// Host B's task of `prompt` through route `rh`, its deadline
-/// `expires_at`, admitted on the host's committed list now: its id.
+/// `expires_at`, admitted on the host's committed list now, with the
+/// message frame admission writes (a host sender's task is a message's,
+/// never a `work_enqueue` task): its id.
 fn host_task(rig: &mut LocalRig, s: &HostSenders, prompt: &str, expires_at: u64) -> String {
     let id = phone_task(rig, &s.phone, prompt, expires_at);
     let list = rig.bridge.membership.as_ref().unwrap().membership();
@@ -107,6 +109,11 @@ fn host_task(rig: &mut LocalRig, s: &HostSenders, prompt: &str, expires_at: u64)
     r.principal = HOST_B.into();
     r.route_id = "rh".into();
     r.delegated = Some(admission);
+    r.message = Some(crate::runtime::host_work::MessageFrame {
+        message_id: uuid::Uuid::new_v4().to_string(),
+        mark: None,
+    });
+    assert!(!r.is_task());
     store.save_work(&r).unwrap();
     id
 }

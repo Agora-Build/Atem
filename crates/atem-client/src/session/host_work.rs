@@ -5418,6 +5418,45 @@ mod tests {
         }
     }
 
+    /// The contract texts of a task's status as its turn ends
+    /// (`requests-v1.json`'s `turn_end_details`, designs/task-results.md
+    /// §1.4, §1.12): each is a status this reader takes in its state and
+    /// answers its task's `work_query` with (a `completed` one carrying the
+    /// result naming its task's own reply, without the reply's digest where
+    /// `reply_query` answers `null`), within a detail's bound.
+    #[test]
+    fn the_turn_end_details_read_as_statuses() {
+        let fixtures: Value = serde_json::from_str(include_str!(
+            "../../../../designs/protocol/fixtures/host-work/requests-v1.json"
+        ))
+        .unwrap();
+        let cases = fixtures["turn_end_details"].as_array().unwrap();
+        assert_eq!(cases.len(), 6);
+        let reply = digest(b"the reply");
+        for case in cases {
+            let state: WorkState = serde_json::from_value(case["state"].clone()).unwrap();
+            let detail = case["detail"].as_str().unwrap();
+            let null_reply = case.get("reply").is_some_and(Value::is_null);
+            assert!(detail.len() <= MAX_DETAIL_BYTES, "{case}");
+            let mut status = WorkStatus {
+                detail: detail.into(),
+                ..work_status(TASK, state)
+            };
+            if state == WorkState::Completed {
+                let named = (!null_reply).then_some(reply.as_str());
+                status.result = Some(ContextSnapshot::naming_reply(TASK, named));
+            } else {
+                assert!(!null_reply, "{case}");
+            }
+            assert!(status.valid(), "{case}");
+            let query = work_query(TASK);
+            assert!(
+                work_answer(&query, status).unwrap().answers(&query),
+                "{case}"
+            );
+        }
+    }
+
     /// The implied route (task-results §2.2) is a route as any reader
     /// already takes it: `host_routes` lists it in a `routes` result, which
     /// answers the request, the one session asked included.

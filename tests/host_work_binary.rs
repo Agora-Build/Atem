@@ -647,7 +647,8 @@ fn agent_run(fake: &Path, n: u32, args: &[&str]) -> Value {
 
 /// A task from a service (not a local agent) takes `atem message reply`
 /// from its target session; another session's reply is refused. The reply
-/// never completes it.
+/// is its result at its turn's end (designs/task-results.md §1.8), and only
+/// its sender's channel could complete it, never the local command.
 #[test]
 fn a_service_task_takes_a_reply_from_its_target_session_only() {
     let rig = Rig::new("claude");
@@ -707,8 +708,11 @@ fn a_service_task_takes_a_reply_from_its_target_session_only() {
         "{reply}"
     );
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    let status = wait_state(&mut dev, &mut r, &first["task_id"], "awaiting_result");
-    assert_eq!(status["detail"], "reply submitted", "{status}");
+    let status = wait_state(&mut dev, &mut r, &first["task_id"], "completed");
+    assert_eq!(
+        status["detail"], "turn done; the agent's reply is the result",
+        "{status}"
+    );
     let retry = agent_run(
         &rig.fake,
         2,
@@ -716,7 +720,7 @@ fn a_service_task_takes_a_reply_from_its_target_session_only() {
     );
     assert_eq!(retry["code"], 0, "{retry}");
     assert_eq!(retry["stdout"], reply["stdout"]);
-    // Its sender completes it with work_complete, not the local command.
+    // Not the local command: a remote sender's task is its sender's.
     let (_, err, ok) = rig.sandbox.atem(&["message", "complete", tid]);
     assert!(!ok && err.contains("work_complete"), "{err}");
 }
@@ -934,7 +938,7 @@ fn view_only_attachments_never_see_a_live_tag() {
 
     // Two framed prompts back to back: each pauses the viewer's frames, and
     // neither tag reaches its chat.
-    wait_state(&mut sender, &mut r, &first["task_id"], "awaiting_result");
+    wait_state(&mut sender, &mut r, &first["task_id"], "completed");
     let (second, third) = (
         long_task(&launch, "Second framed task"),
         long_task(&launch, "Third framed task"),
@@ -967,7 +971,7 @@ fn view_only_attachments_never_see_a_live_tag() {
         assert!(frames_in(&w.viewer_seen[mid..]).is_empty(), "turn {n}");
         tags.push(tag);
         std::fs::write(rig.fake.join("complete"), "").unwrap();
-        wait_state(&mut sender, &mut r, &t["task_id"], "awaiting_result");
+        wait_state(&mut sender, &mut r, &t["task_id"], "completed");
     }
     let last = w.viewer_seen.len();
     w.until(&mut r, "the viewer's frame after the last turn", |w| {
@@ -1612,7 +1616,7 @@ fn a_turn_that_outlasts_its_tasks_deadline_stays_paused() {
     });
     let tag2 = tag_in(&last_paste(&rig)).unwrap();
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_state(&mut sender, &mut r, &next["task_id"], "awaiting_result");
+    wait_state(&mut sender, &mut r, &next["task_id"], "completed");
     seen.extend(during);
     seen.extend(after);
     seen.extend(viewer.gather(&mut r, Duration::from_millis(500)));
@@ -1868,8 +1872,10 @@ fn sender_text_cannot_pass_for_atems_own_lines() {
     );
 }
 
-/// A remote sender's task awaiting its result expires at its deadline like
-/// any other, so it holds no queue slot past it.
+/// A remote sender's task awaiting its result (a message's agent
+/// recipient: a `work_enqueue` task completes at its turn's end instead,
+/// designs/task-results.md §1.4) expires at its deadline like any other, so
+/// it holds no queue slot past it.
 #[test]
 fn a_service_task_awaiting_its_result_expires_at_its_deadline() {
     let rig = Rig::new("claude");
@@ -1878,17 +1884,24 @@ fn a_service_task_awaiting_its_result_expires_at_its_deadline() {
     let rid = uuid();
     dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
-    let mut short = task(&launch, "Short-lived work");
-    short["expires_at"] = json!(r9log::host_now().wall_ms + 4_000);
-    enqueue(&mut dev, &mut r, &short);
+    let mut message = notice(
+        "service:svc-work",
+        "Short-lived work",
+        vec![
+            json!({"kind":"agent","route_id":"backend","route_revision":1,"target":task(&launch,"unused")["target"]}),
+        ],
+    );
+    message["expires_at"] = json!(r9log::host_now().wall_ms + 4_000);
+    publish(&mut dev, &mut r, &message);
+    let short = message["recipients"][0]["recipient_id"].clone();
     within("the service's prompt", || {
         std::fs::read_to_string(rig.fake.join("input"))
             .unwrap_or_default()
             .contains("Short-lived work")
     });
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_state(&mut dev, &mut r, &short["task_id"], "awaiting_result");
-    let status = wait_state(&mut dev, &mut r, &short["task_id"], "expired");
+    wait_state(&mut dev, &mut r, &short, "awaiting_result");
+    let status = wait_state(&mut dev, &mut r, &short, "expired");
     assert_eq!(status["detail"], "expired awaiting a result", "{status}");
 }
 
@@ -1934,7 +1947,9 @@ fn result_id_of(run: &Value) -> String {
 
 /// The sender of a task reads the reply its agent submitted with
 /// `reply_query` (feature `host.reply`), with the authority `work_query`
-/// needs and nobody else's; reading it never completes the task.
+/// needs and nobody else's; reading it changes nothing. The reply is the
+/// task's result at its turn's end (designs/task-results.md §1.8): the
+/// status names it, and `work_complete` can't replace it.
 #[test]
 fn a_service_reads_its_tasks_reply_with_reply_query() {
     let rig = Rig::new("claude");
@@ -1965,11 +1980,17 @@ fn a_service_reads_its_tasks_reply_with_reply_query() {
     assert_eq!(reply["context"], json!([]), "{reply}");
     assert!(reply["submitted_at"].as_u64().unwrap() > 0, "{reply}");
     assert_eq!(reply["digest"].as_str().unwrap().len(), 64, "{reply}");
-    // A reply is not a completion: the task awaits its sender.
+    // A reply is not a completion: the turn's end is, the reply its
+    // result.
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    let status = wait_state(&mut dev, &mut r, tid, "awaiting_result");
-    assert_eq!(status["detail"], "reply submitted", "{status}");
-    assert_eq!(status["result"], Value::Null, "{status}");
+    let status = wait_state(&mut dev, &mut r, tid, "completed");
+    assert_eq!(
+        status["detail"], "turn done; the agent's reply is the result",
+        "{status}"
+    );
+    let named: Value = serde_json::from_str(status["result"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(named["digest"], reply["digest"], "{status}");
+    assert_eq!(named["result_id"], reply["result_id"], "{status}");
     // The same reply, every time it is asked for.
     assert_eq!(
         reply_query(&mut dev, &mut r, tid)["result"]["reply"],
@@ -2001,15 +2022,15 @@ fn a_service_reads_its_tasks_reply_with_reply_query() {
         }
         assert_eq!(asked, worked, "{name}");
     }
-    // Its sender completes the task separately, and still reads the reply.
+    // No `work_complete` replaces it; the reply still reads.
     let result = json!({"kind":"vault","id":"result","version":1,"text":"implemented",
         "digest":atem_client::session::host_work::digest(b"implemented")});
     let done = dev.request(
         &mut r,
         json!({"op":"work_complete","host":host(),"task_id":tid,"result":result}),
     );
-    assert_eq!(done["result"]["work"]["state"], "completed", "{done}");
-    assert_eq!(done["result"]["work"]["result"], result, "{done}");
+    assert_eq!(done["code"], "request_id_reused", "{done}");
+    assert_eq!(work(&mut dev, &mut r, tid), status);
     assert_eq!(
         reply_query(&mut dev, &mut r, tid)["result"]["reply"],
         *reply
@@ -2971,8 +2992,11 @@ fn remote_launch_deduplicates_and_adopts_original_worker_after_restart() {
     }
 }
 
+/// A task waits for a ready agent, is dispatched once, and completes at its
+/// turn's end with the turn's final answer as its reply
+/// (designs/task-results.md §1.4): no `work_complete` replaces it.
 #[test]
-fn notification_waits_for_readiness_dispatches_once_and_needs_explicit_result() {
+fn notification_waits_for_readiness_dispatches_once_and_completes_at_its_turns_end() {
     let rig = Rig::new("claude");
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
@@ -3004,21 +3028,20 @@ fn notification_waits_for_readiness_dispatches_once_and_needs_explicit_result() 
     assert!(!input.contains("Followup task must wait"));
     assert_eq!(input.matches("Implement backend contract").count(), 1);
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let status = work(&mut dev, &mut r, &first["task_id"]);
-        if status["state"] == "awaiting_result" {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{status}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let status = wait_state(&mut dev, &mut r, &first["task_id"], "completed");
+    assert_eq!(
+        status["detail"], "turn done; its final answer is the reply",
+        "{status}"
+    );
+    let answer = reply_query(&mut dev, &mut r, &first["task_id"]);
+    assert_eq!(answer["result"]["reply"]["text"], "done", "{answer}");
+    assert_eq!(answer["result"]["reply"]["state"], "submitted", "{answer}");
     let result = json!({"kind":"vault","id":"result","version":1,"text":"implemented","digest":atem_client::session::host_work::digest(b"implemented")});
     let done = dev.request(
         &mut r,
         json!({"op":"work_complete","host":host(),"task_id":first["task_id"],"result":result}),
     );
-    assert_eq!(done["result"]["work"]["state"], "completed");
+    assert_eq!(done["code"], "request_id_reused", "{done}");
     rig.sandbox.track();
 }
 
@@ -3563,7 +3586,7 @@ fn a_service_narrowed_while_its_task_is_queued_frees_the_session() {
         "sender's authority changed",
     );
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_state(&mut owner, &mut r, &first["task_id"], "awaiting_result");
+    wait_state(&mut owner, &mut r, &first["task_id"], "completed");
     release_lease(&mut owner, &mut r, &launch);
     let next = task(&launch, "the owner's next task");
     enqueue(&mut owner, &mut r, &next);
@@ -3626,7 +3649,7 @@ fn a_task_whose_senders_grant_expired_offline_stays_failed_after_a_renewal() {
     );
     assert_eq!(response["code"], "forbidden", "{response}");
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_state(&mut owner, &mut r, &first["task_id"], "awaiting_result");
+    wait_state(&mut owner, &mut r, &first["task_id"], "completed");
     release_lease(&mut owner, &mut r, &launch);
     let next = task(&launch, "the owner's next task");
     enqueue(&mut owner, &mut r, &next);
@@ -3876,7 +3899,7 @@ fn a_remote_task_whose_route_dropped_its_sender_fails_and_frees_its_session() {
     );
     wait_stored(&rig, &queued["task_id"], "failed", "route changed");
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_state(&mut owner, &mut r, &first["task_id"], "awaiting_result");
+    wait_state(&mut owner, &mut r, &first["task_id"], "completed");
     release_lease(&mut owner, &mut r, &launch);
     let next = task(&launch, "the owner's next task");
     enqueue(&mut owner, &mut r, &next);
@@ -3886,11 +3909,12 @@ fn a_remote_task_whose_route_dropped_its_sender_fails_and_frees_its_session() {
     assert!(!input(&rig).contains("queued before the route dropped it"));
 }
 
-/// A remote sender's task awaiting its result whose route changed fails
-/// ("route changed"), as a local one does: it can't be completed under the
-/// old approval.
+/// A remote sender's task whose route changed while its turn ran fails once
+/// the turn ends ("route changed"), as a local one does: nothing of it goes
+/// on under the old approval, its answer not kept (designs/task-results.md
+/// §1.4).
 #[test]
-fn a_remote_task_awaiting_its_result_fails_when_its_route_changes() {
+fn a_remote_task_whose_route_changes_in_its_turn_fails_at_its_end() {
     let rig = Rig::new("claude");
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
@@ -3900,8 +3924,7 @@ fn a_remote_task_awaiting_its_result_fails_when_its_route_changes() {
     let t = task(&launch, "awaits its result");
     enqueue(&mut dev, &mut r, &t);
     within("the prompt", || input(&rig).contains("awaits its result"));
-    std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_state(&mut dev, &mut r, &t["task_id"], "awaiting_result");
+    wait_stored(&rig, &t["task_id"], "submitted", "in the agent's turn");
     let path = rig.sandbox.config().join("runtime.toml");
     let text = std::fs::read_to_string(&path).unwrap();
     let route = "[[routes]]\nid = \"backend\"\nrevision = 1";
@@ -3910,7 +3933,17 @@ fn a_remote_task_awaiting_its_result_fails_when_its_route_changes() {
         &path,
         &text.replace(route, "[[routes]]\nid = \"backend\"\nrevision = 2"),
     );
+    // The runtime reads the file again (each second): the composer's
+    // routes show the new revision. The running turn is left to its end.
+    let deadline = Instant::now() + WAIT;
+    while host_routes(&mut dev, &mut r, None)["result"]["routes"][0]["revision"] != 2 {
+        assert!(Instant::now() < deadline, "the new revision never loaded");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(stored(&rig, &t["task_id"])["state"], "submitted");
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
     wait_stored(&rig, &t["task_id"], "failed", "route changed");
+    assert_eq!(stored(&rig, &t["task_id"])["result"], Value::Null);
 }
 
 /// `dev`'s `host_routes` (for the session `named` with its process
@@ -5680,7 +5713,7 @@ fn a_force_send_is_refused_where_its_enter_would_answer_something() {
         "a task is running; send when it ends",
     );
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_state(&mut work_dev, &mut r, &t["task_id"], "awaiting_result");
+    wait_state(&mut work_dev, &mut r, &t["task_id"], "completed");
 }
 
 /// The fake Codex of `tests/fixtures/chat/fake-codex.py` behind the
