@@ -744,6 +744,16 @@ impl Attached {
         {
             return Err(ConnectError::Request("host feature not available"));
         }
+        // A prompt's `deliver: "X"` only to a host listing `chat.X` (an
+        // older host would read it as a plain prompt; a mode this core
+        // doesn't know is never listed).
+        if message["type"] == "session"
+            && data["op"] == "submit"
+            && let Some(mode) = data.get("deliver").and_then(Value::as_str)
+            && !self.lists(&format!("chat.{mode}"))
+        {
+            return Err(ConnectError::Request("host feature not available"));
+        }
         if message["type"] == "session"
             && matches!(
                 data["op"].as_str(),

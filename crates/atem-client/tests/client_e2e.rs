@@ -623,13 +623,10 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
     assert!(phone.connect(&mut pw2).is_ok());
 }
 
-/// A phone carries a suffix (E7: it removes the bot); the host applies it
-/// before judging the phone, fences the bot's open channel, and the bot's
-/// next connection is refused `removed`. A device whose log is behind
-/// learns the host's newer head from the welcome (fetch, never adopt).
 /// `chat.force_send` (session-v1 §6): a prompt marked `deliver:
-/// "force_send"` goes only to a host listing the feature; the receipt a working agent
-/// gives it (`delivered while busy`, no `result`) reads as any other.
+/// "force_send"` goes only to a host listing the feature, and a hand-built
+/// one too (`send`); the receipt a working agent gives it (`delivered
+/// while busy`, no `result`) reads as any other.
 #[test]
 fn a_force_send_goes_only_to_a_host_listing_it() {
     let world = World::new(&L);
@@ -655,6 +652,19 @@ fn a_force_send_goes_only_to_a_host_listing_it() {
     assert!(ev.iter().any(|e| matches!(e, Event::Session(m)
         if matches!(&m.op, Op::Receipt(r) if r.state == ReceiptState::Completed
             && r.detail.as_deref() == Some("delivered while busy") && r.result.is_none()))));
+    // A hand-built one names a mode whose feature the welcome lists:
+    // `queue` (reserved for `chat.queue`) isn't, so it is never sent.
+    let binding = serde_json::to_value(p.binding(SES_A, now()).unwrap()).unwrap();
+    let hand_built = |deliver: &str| {
+        json!({"type": "session", "data": {"v": 1, "op": "submit",
+            "id": "11111111-1111-4111-8111-0000000000f9", "binding": binding,
+            "request_id": "bbbbbbbb-0000-4000-8000-0000000000f9", "kind": "prompt",
+            "payload": {"text": "x"}, "deliver": deliver}})
+    };
+    assert_eq!(
+        p.send(&hand_built("queue"), now()).err(),
+        Some(ConnectError::Request("host feature not available"))
+    );
     // A host without it is never sent the mark: refused before anything is
     // sealed, and the channel carries on.
     world.core.lock().unwrap().welcome_override =
@@ -671,6 +681,15 @@ fn a_force_send_goes_only_to_a_host_listing_it() {
             now(),
         )
         .err(),
+        Some(ConnectError::Request("host feature not available"))
+    );
+    let binding = serde_json::to_value(p.binding(SES_A, now()).unwrap()).unwrap();
+    let hand_built = json!({"type": "session", "data": {"v": 1, "op": "submit",
+        "id": "11111111-1111-4111-8111-0000000000fa", "binding": binding,
+        "request_id": "bbbbbbbb-0000-4000-8000-0000000000fa", "kind": "prompt",
+        "payload": {"text": "x"}, "acquire": true, "deliver": "force_send"}});
+    assert_eq!(
+        p.send(&hand_built, now()).err(),
         Some(ConnectError::Request("host feature not available"))
     );
     // (The first connection still holds SES_A's lease.)
@@ -690,6 +709,10 @@ fn a_force_send_goes_only_to_a_host_listing_it() {
         if matches!(&m.op, Op::Receipt(r) if r.detail.as_deref() == Some("done")))));
 }
 
+/// A phone carries a suffix (E7: it removes the bot); the host applies it
+/// before judging the phone, fences the bot's open channel, and the bot's
+/// next connection is refused `removed`. A device whose log is behind
+/// learns the host's newer head from the welcome (fetch, never adopt).
 #[test]
 fn a_carried_removal_refuses_the_removed_devices_next_connection() {
     let world = World::new(&L);

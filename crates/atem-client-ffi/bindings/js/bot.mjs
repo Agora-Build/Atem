@@ -106,7 +106,7 @@ async function main() {
   const ses = "ses-aaaaaaaaaaaa";
   const lease = await exchange(conn.acquire(ses, false, mono()).frame, (ev) => ev.some((e) => e.type === "lease"));
   expect(lease.some((e) => e.type === "lease" && e.outcome === "applied"), "lease applied");
-  const prompt = await exchange(conn.submitPrompt(ses, crypto.randomUUID(), "status", undefined, mono()).frame, (ev) => receipts(ev).includes("completed"));
+  const prompt = await exchange(conn.submitPrompt(ses, crypto.randomUUID(), "status", mono()).frame, (ev) => receipts(ev).includes("completed"));
   const interrupt = await exchange(conn.submitInterrupt(ses, crypto.randomUUID(), mono()).frame, (ev) => receipts(ev).includes("completed"));
   console.log(`IN_SCOPE prompt:${receipts(prompt).at(-1)} interrupt:${receipts(interrupt).at(-1)}`);
 

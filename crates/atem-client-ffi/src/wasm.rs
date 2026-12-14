@@ -3035,14 +3035,16 @@ impl ClientConnection {
     pub fn release(&self, session_id: String, now_ms: f64) -> JsResult<JsValue> {
         ok(self.0.release(session_id, ms(now_ms)?))
     }
+    /// `deliver` last (`"force_send"` or `undefined`), so a caller of the
+    /// four-argument form is unchanged.
     #[wasm_bindgen(js_name = submitPrompt)]
     pub fn submit_prompt(
         &self,
         session_id: String,
         request_id: String,
         text: String,
-        deliver: Option<String>,
         now_ms: f64,
+        deliver: Option<String>,
     ) -> JsResult<JsValue> {
         // `"force_send"`, or `undefined`/`null` for today's prompt.
         let deliver = match deliver.as_deref() {

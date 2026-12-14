@@ -2458,7 +2458,7 @@ fn submit_vectors_meet_the_host_as_they_say() {
             }
         }
     }
-    assert_eq!(seen, 11);
+    assert_eq!(seen, 12);
 }
 
 /// A force send starts at once beside the executing prompt (never queued

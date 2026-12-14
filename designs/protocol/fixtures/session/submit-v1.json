@@ -234,6 +234,34 @@
       "decodes": true,
       "deliver": "force_send",
       "host": "invalid_request",
+      "name": "approval_force_send",
+      "payload_digest": "c49f2dbc5fccf9efe0e152ef7a1cbd5ca8f8dcbfd611098535885da5679603ed",
+      "set": {
+        "binding": {
+          "attachment_gen": "33333333-3333-4333-8333-333333333333",
+          "lease_epoch": 1,
+          "target": {
+            "account_id": "acct-1",
+            "atem_device_id": "host-a",
+            "host_trust_gen": 1,
+            "process_gen": "22222222-2222-4222-8222-222222222222",
+            "session_id": "ses-abcdefgh2345"
+          }
+        },
+        "kind": "approval",
+        "payload": {
+          "approval_id": "55555555-5555-4555-8555-555555555555",
+          "decision": "allow_once"
+        }
+      },
+      "unset": [
+        "acquire"
+      ]
+    },
+    {
+      "decodes": true,
+      "deliver": "force_send",
+      "host": "invalid_request",
       "name": "rule_revoke_force_send",
       "payload_digest": "c5188b375a4d2238e6beb798bbf8865c0e5beb2d6f1c0f952397b763dd7b8bff",
       "set": {

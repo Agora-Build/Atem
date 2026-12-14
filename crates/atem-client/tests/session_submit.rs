@@ -137,6 +137,12 @@ fn submit_vectors() -> Value {
         other_kind("stop_force_send", "stop", json!({})),
         other_kind("model_force_send", "model", json!({"model": "sonnet"})),
         other_kind(
+            "approval_force_send",
+            "approval",
+            json!({"approval_id": "55555555-5555-4555-8555-555555555555",
+                   "decision": "allow_once"}),
+        ),
+        other_kind(
             "rule_revoke_force_send",
             "approval_rule_revoke",
             json!({"rule_id": "s-0123456789abcdef"}),
@@ -191,7 +197,7 @@ fn submit_file_is_what_the_generator_makes() {
 fn submits_decode_as_the_vectors_say() {
     let file = load(FILE);
     let cases = file["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 16);
+    assert_eq!(cases.len(), 17);
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let bytes = serde_json::to_vec(&message_of(case, &file["base"])).unwrap();

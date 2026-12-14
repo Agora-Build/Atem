@@ -23,8 +23,9 @@ pub const SESSION_MODEL: &str = "session.model";
 /// Each descriptor's `last_message`: the session's newest message as the
 /// viewer's chat history shows it.
 pub const SESSION_LAST_MESSAGE: &str = "session.last_message";
-/// A `prompt` submit's `deliver: "now"`: written to a busy agent's input
-/// instead of being refused (chat force send).
+/// A `prompt` submit's `deliver: "force_send"`: written to a busy agent's
+/// input instead of being refused (chat force send). A client sends
+/// `deliver: "X"` only when the welcome lists `chat.X`.
 pub const CHAT_FORCE_SEND: &str = "chat.force_send";
 
 /// Every feature the r8 contract names (§A), and the session features
