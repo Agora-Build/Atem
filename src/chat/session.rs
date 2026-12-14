@@ -1257,6 +1257,18 @@ impl ChatSession {
         None
     }
 
+    /// A transcript entry the agent took into its running turn: the waiting
+    /// hook it answers goes (Claude's hook for input it queued during a
+    /// tool fires at once; the entry comes at the next tool boundary).
+    /// Nothing else changes: the turn's prompt hook stays its own, and an
+    /// entry no hook pairs with waits for none (Codex's hook for a steered
+    /// prompt names the running turn and never waited).
+    fn mid_turn_entry(&mut self, entry: &PromptMark) {
+        if let Some(i) = self.waiting.iter().position(|h| h.pairs(entry)) {
+            self.waiting.remove(i);
+        }
+    }
+
     /// A prompt went in after a turn end recorded at `end` (or, on a
     /// filesystem keeping whole seconds, within its second) and its
     /// transcript entry isn't read yet: that prompt's turn runs, so the end
@@ -1368,6 +1380,12 @@ impl ChatSession {
                 text,
                 created_at_ms,
             } => {
+                // A message the agent took into its running turn (Codex
+                // steers input typed during a turn into it; Claude takes
+                // input queued during a tool at the next tool boundary): it
+                // neither starts nor ends a turn, and the turn's own prompt
+                // stays the one its end completes.
+                let mid_turn = self.open_turn().as_deref() == Some(turn_id.as_str());
                 let mut request_id = None;
                 // The first log entry from after the paste whose turn isn't
                 // known to be another decides.
@@ -1405,9 +1423,13 @@ impl ChatSession {
                     self.user_messages
                         .insert(r.clone(), message.message_id.clone());
                 }
-                self.turn_hook_at =
-                    self.entry_read(PromptMark::new(&text, created_at_ms, Some(turn_id.clone())));
-                self.current_turn = Some((turn_id, request_id));
+                let mark = PromptMark::new(&text, created_at_ms, Some(turn_id.clone()));
+                if mid_turn {
+                    self.mid_turn_entry(&mark);
+                } else {
+                    self.turn_hook_at = self.entry_read(mark);
+                    self.current_turn = Some((turn_id, request_id));
+                }
                 self.push_message(message.clone());
                 out.push(Out::Message(message));
                 self.check_accepted(&mut out);
@@ -1832,6 +1854,10 @@ impl ChatSession {
         out
     }
 }
+
+#[cfg(test)]
+#[path = "session_mid_turn_tests.rs"]
+mod mid_turn_tests;
 
 #[cfg(test)]
 mod tests {
