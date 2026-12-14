@@ -1086,7 +1086,8 @@ canonical naming) is refused, as before. Requests don't change:
 `work_complete` (§8). A host writes it for:
 
 - a host sender's task its host completed with the reply it got back
-  (§11.5): the owner's `work_query` of that selector task reads it;
+  (§11.5): the owner's `work_query` of that task (a selector task's v5 id
+  or a recipient's v4 id) reads it;
 - planned, a `work_enqueue` task completed at its turn's end with the
   turn's final answer as its reply (feature `host.turn_results`, core
   constant `host_work::TURN_RESULTS_FEATURE`; no host lists it yet).
@@ -5155,8 +5156,9 @@ kind `result` names only that task's own reply (`result:<result_id>` of
 its `task_id`), in the core's receipt check as in the independent checker
 (vectors: a status naming its task's own reply, accepted; one naming
 another's, refused), and in a channel's `work` status, the full snapshot
-(§4 "Status": the owner's `work_query` of that selector task reads it;
-readers before that change dropped the channel). Plaintexts are **strict I-JSON with no
+(§4 "Status": the owner's `work_query` of that task (a selector task's v5
+id or a recipient's v4 id) reads it; readers before that change dropped the
+channel). Plaintexts are **strict I-JSON with no
 `null`**: the seal drops every member whose value is `null` (§5's own wire
 types write `null` for an absent value, such as `work.result`, and a missing
 one reads as absent) and refuses an array holding one; the open refuses any

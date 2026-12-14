@@ -5493,7 +5493,7 @@ mod tests {
         let reply = digest(b"Done: /v2/orders is live");
         let rid = result_id(TASK);
         let naming = ContextSnapshot::naming_reply(TASK, Some(&reply));
-        let mut refused: Vec<(&str, ContextSnapshot)> = vec![
+        let refused: Vec<(&str, ContextSnapshot)> = vec![
             (
                 "another task's reply named",
                 ContextSnapshot::naming_reply(other, Some(&reply)),
@@ -5573,14 +5573,14 @@ mod tests {
                     ..naming.clone()
                 },
             ),
+            (
+                "a result-kind snapshot with the naming text under another id",
+                ContextSnapshot {
+                    id: "v-notes:entry".into(),
+                    ..naming.clone()
+                },
+            ),
         ];
-        refused.push((
-            "the naming as a vault snapshot's text, with a result kind and another id",
-            ContextSnapshot {
-                id: "v-notes:entry".into(),
-                ..naming.clone()
-            },
-        ));
         for (what, result) in refused {
             assert!(!result.names_reply_of(TASK), "{what}");
             let status = completed(TASK, result);

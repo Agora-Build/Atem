@@ -6412,20 +6412,10 @@ def resolver_ok(resolved):
 def naming_result_ok(s, task_id):
     """The `result` snapshot naming task `task_id`'s own reply, as a
     `completed` status may carry it (designs/task-results.md §1.2, agreed
-    with Astation, #120 7689758065; host-work-v1 §11.5): exactly a
-    snapshot's fields, kind `result`, its digest its text's SHA-256, and
-    `names_reply`'s naming (id `result:<result_id>`, version 1, the text
-    exactly jcs({"digest"?, "result_id", "task_id"}))."""
-    return (
-        isinstance(s, dict)
-        and sorted(s) == ["digest", "id", "kind", "text", "version"]
-        and s["kind"] == "result"
-        and isinstance(s["id"], str)
-        and safe_int(s["version"], 1)
-        and isinstance(s["text"], str)
-        and s["digest"] == sha256(s["text"].encode()).hex()
-        and names_reply(s, task_id)
-    )
+    with Astation, #120 7689758065; host-work-v1 §11.5): `snapshot_ok`'s
+    `result` branch, the one reading of a complete's (exactly a snapshot's
+    fields, its digest its text's SHA-256, and `names_reply`'s naming)."""
+    return isinstance(s, dict) and s.get("kind") == "result" and snapshot_ok(s, task_id)
 
 
 def work_status_ok(w):

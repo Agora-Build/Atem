@@ -253,6 +253,71 @@ fn the_owner_queries_and_resolves_a_host_senders_selector_task() {
     });
 }
 
+/// A host sender's task its host completed with the reply it got back (a
+/// `complete` naming the reply, host-work-v1 §11.5) is stored with that
+/// naming result, and the owner's `work_query` of it reads and answers, by
+/// the client core's strict reader: for B's selector task (its UUID v5)
+/// and for B's agent recipient's task (the recipient's UUID v4). Readers
+/// before the reader change of designs/task-results.md §1.2 refused such
+/// a status and dropped the owner's channel.
+#[test]
+fn the_owner_reads_a_host_senders_task_completed_with_the_reply_named() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = sp_host(&mut rig, root, &os);
+        let (_, selector) = oo_admitted(&mut rig, &mut host, "OO_NAMED");
+        let here = ad_here(&rig);
+        let message = ad_message(
+            &rig,
+            vec![Destination::Agent {
+                route_id: "rh".into(),
+                route_revision: 1,
+                target: wire::Target {
+                    account_id: here.account_id.clone(),
+                    atem_device_id: here.atem_device_id.clone(),
+                    host_trust_gen: here.host_trust_gen,
+                    session_id: rig.sid.to_string(),
+                    process_gen: rig.sessions[&rig.sid].process_gen.clone(),
+                },
+            }],
+        );
+        ad_inbox_request(&rig, &message);
+        ad_admit(&mut rig);
+        let recipient = message.recipients[0].recipient_id.clone();
+        assert_eq!(ad_tasks(&rig, &message)[0].task.task_id, recipient);
+        assert!(atem_client::session::wire::is_uuid_v4(&recipient));
+        let owner = host.s.phone.clone();
+        let reply = hw::digest(b"Done: /v2/orders is live");
+        for (task, named) in [(&selector, Some(reply.as_str())), (&recipient, None)] {
+            ad_set_state(&rig, &stored_record(&rig, task), WorkState::AwaitingResult);
+            let result = hw::ContextSnapshot::naming_reply(task, named);
+            assert!(!result.valid(), "no memory or vault snapshot");
+            ad_inbox(
+                &rig,
+                &uuid::Uuid::new_v4().to_string(),
+                host_now().wall_ms + HOUR,
+                None,
+                &EnvelopePlain::Complete {
+                    task_id: task.clone(),
+                    result: result.clone(),
+                },
+            );
+            ad_admit(&mut rig);
+            let stored = stored_record(&rig, task).status;
+            assert_eq!(
+                (stored.state, stored.result.as_ref()),
+                (WorkState::Completed, Some(&result)),
+                "{task}"
+            );
+            let req = Q::Query(task).request(rig.bridge.work_host());
+            let read = oo_read(&req, oo_ask(&mut rig, &owner, &req));
+            assert_eq!(read, stored, "{task}");
+            assert!(read.result.unwrap().names_reply_of(task), "{task}");
+        }
+    });
+}
+
 /// The owner interrupts a host sender's selector task's running turn over
 /// its channel, as §11.2 says: before its dispatch the answer is the
 /// status with `not running` (nothing written or stored); in its turn the
