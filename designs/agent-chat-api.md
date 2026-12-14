@@ -39,7 +39,8 @@ Atem runtime (host) ── Atem's link ── relay or Astation :8080 ── you
 - **Messages** have `messageId`, `role` (`user`/`assistant`), `turnId`,
   `createdAt` (unix ms), `parts`. User messages carry `origin`: `local` (typed
   in the terminal) or `remote` (a chat/session-v1 prompt, then also with
-  `requestId`).
+  `requestId`). The user message of a task's prompt also carries `task`
+  (feature `chat.task_turns`, section 2.2).
 - Content comes from the agent's own session log (Claude transcript, Codex
   rollout), never from the screen. Atem never infers "done" from silence.
 - Chat rides your channel's session-v1 attachment. The channel is end to end
@@ -217,6 +218,21 @@ Reply, in order: `opened` (sequence 0), the newest page as
   (`[{rule_id, label, scope}]`, section 5.5); `[]` without `control`.
 - Approval cards (messages with an `approval` part) appear in history and live
   only for attachments with `control`.
+- **Task turns** (`chat.task_turns`; agreed with Astation, #120
+  7689758065): the user message of a task's prompt carries
+  `"task":{"task_id":"b7e20b49-…","prompt":"Tell me time"}`, live,
+  recovered and in every page, for view-only attachments too. `task_id` is
+  the task's id (a `work_enqueue` task's `task_id`, a message's agent
+  recipient's `recipient_id`, a delegated task's, a local collaboration
+  task's or a result delivery's); `prompt` is the sender's own text,
+  redacted, without Atem's framing, absent when blank or no longer kept (a
+  day after the task settled past its deadline). The message's text stays
+  the framed prompt. Show such a message as a task bubble from
+  `task.prompt` (the framed text when it is absent), linked to the task by
+  `task_id`. The mark counts in `content_bytes`. After a broker restart
+  the host marks the adopted history again (such a message then reads
+  `origin: local`, without `requestId`); a task turn whose user message
+  the host never saw carries none.
 - If chat is not available for a running session the answer is
   `error{code:"busy", text:"chat is not available for this agent: <reason>"}`
   and no conversation. An exited agent's history stays readable.

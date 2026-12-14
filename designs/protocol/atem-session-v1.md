@@ -1159,6 +1159,7 @@ the refusal is explicit at admission rather than a silent misreading later.
 | `session.model` | a `model` submission (§6; [../agent-auth.md](../agent-auth.md) §5). Every host lists it; a session without `models` in its descriptor rejects every `model` submission (`model is not offered by this session`) |
 | `session.last_message` | each descriptor's `last_message` (the session's newest message with text), per viewer (§4). Every host lists it; a client that doesn't know it reads the descriptor without it |
 | `chat.force_send` | a `prompt` submit's `deliver: "force_send"` (§J): written to a working agent instead of refused. Every host lists it; a client sends `deliver: "X"` only when the welcome lists `chat.X` |
+| `chat.task_turns` | the chat-v1 user message of a task's prompt carries `task: {task_id, prompt}` (§B, "Task turns"; agreed with Astation, #120 7689758065). Every host lists it; a client that doesn't know it reads the message without it |
 
 - **Removed in r8**, refused explicitly with `unsupported_version` and no
   effect (never read as another form): chat `open.before`, `open.generation`
@@ -1239,13 +1240,15 @@ and lookups:
   turn arrive live.
 - **Bounds** (every page, lookups included): ≤ 50 messages, ≤ 256 KiB of
   content (message bytes as counted by `ChatSession`: the message's ids,
-  each part's text and id plus 64 bytes per part, 1 KiB per approval card),
+  each part's text and id plus 64 bytes per part, 1 KiB per approval card,
+  a task turn's `task_id` and `prompt` plus 64 bytes),
   and ≤ 1 MiB serialized (the sum of the page's envelopes, its
   `history_end` included, so Astation can return it as one body;
   `wire_bytes` reports that sum); a page stops before the message that would pass any bound and
   holds at least one message when one remains (a message is ≤ 128 KiB of
-  content and ≤ 2048 parts, < 1 MiB however escaped). Cards filtered out
-  for a view-only attachment don't count.
+  content and ≤ 2048 parts, plus a task turn's mark of ≤ 32 KiB, < 1 MiB
+  however escaped). Cards filtered out for a view-only attachment don't
+  count.
 - **`end`**: `true` when the selected result is exhausted (no older retained
   message, or the turn's last message at the snapshot was sent); then there
   is no `next`.
@@ -1261,6 +1264,47 @@ and lookups:
   true`, `coverage: "unavailable"`.
 - Errors for a history request are sequenced in the conversation and carry
   its `page_id` when that was valid; nothing else is sent and nothing resets.
+
+**Task turns (`chat.task_turns`).** Agreed with Astation (#120
+7689758065; [../task-results.md](../task-results.md) §3). Implemented by
+Atem (2026-12-14). The chat-v1 user message of a task's prompt (live,
+recovered, and in every page) carries one object, `task`, whose presence
+marks a task turn:
+
+```json
+{"type":"agentChat","data":{"v":1,"op":"message","conversationId":"c1","agentId":"ses-abcdefghijkl",
+ "generation":"…","sequence":7,"messageId":"m1","role":"user","origin":"remote","turnId":"t1",
+ "requestId":"…","createdAt":1793620800000,"parts":[{"kind":"text","id":"text","markdown":"[atem ****-****-****] Atem task …"}],
+ "task":{"task_id":"b7e20b49-…","prompt":"Tell me time"}}}
+```
+
+- `task_id`: the task's id (a `work_enqueue` task's `task_id`, a
+  message's agent recipient's `recipient_id`, a delegated or host
+  sender's task id, a local collaboration task's or a result delivery's).
+  `prompt`: the sender's own text as the host stores it, without Atem's
+  framing (the message's text keeps that, with the task's context, mark
+  and screenshots), redacted as chat-v1 text is; absent when blank or no
+  longer kept (a day after the task settled past its deadline, its
+  payloads dropped). snake_case, as r8's additions are.
+- Every attachment that may open the chat gets it, view-only ones too:
+  the sender's text is in the message they see, and the stored prompt
+  carries no framing tag (a tag is drawn after the text is fixed; a tag
+  masked for them is masked in `task` too).
+- How the host finds the message: the prompt's receipt (a v1 task's,
+  fixed at its enqueue; a delegated task's current attempt) names the
+  user message the chat pairs with it; the host then stores the task's
+  `user_message_id`. A history the host replaced from its worker's (an
+  adopted worker after a broker restart, a reload, §C), which never
+  carries marks, is marked again from what it stored, for the session's
+  process. A task turn whose user message the host never saw (a task
+  accepted before this feature, one evicted before it was stored) carries
+  none; an evicted message takes its mark with it.
+- **Bounds**: `content_bytes` counts the mark (its strings plus 64 bytes),
+  and the 1 MiB serialized bound holds: a user message is ≤ 128 KiB of
+  content, its mark's prompt ≤ 32 KiB.
+- Not here: after a broker restart a re-marked message reads `origin:
+  local` without `requestId` (the worker never names a broker's
+  requests).
 
 ### C. Coverage: truncation and holes
 
@@ -4640,10 +4684,10 @@ and key). The relay replies and the notices are checked by
   attachment opens a new channel; §3's second-`hello` replacement (r7.1)
   isn't r9's.
 - `features`: the nine r8 features, `session.model`,
-  `session.last_message` and `chat.force_send`, plus `membership.carry`,
-  `push.sealed`, `approval.seen`, `grant.revoke`, `recovery.wait`,
-  `host.policy`, and `host.senders.status` (every r9 welcome, hosting on
-  or off; host-work-v1 §11.5 "Host sender status").
+  `session.last_message`, `chat.force_send` and `chat.task_turns`, plus
+  `membership.carry`, `push.sealed`, `approval.seen`, `grant.revoke`,
+  `recovery.wait`, `host.policy`, and `host.senders.status` (every r9
+  welcome, hosting on or off; host-work-v1 §11.5 "Host sender status").
 - An r9 session op of a feature the host doesn't advertise is refused
   `unsupported_version` with no effect (as §A refuses an op of a feature
   it doesn't list; **Atem's choice of code, agreed with Astation (2026-11-11,
