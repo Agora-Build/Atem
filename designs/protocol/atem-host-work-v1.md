@@ -50,9 +50,13 @@ hosts, so it comes with host senders (§11.5, agreed with Astation
 | `host.attachments` | `attachment_put` |
 | `host.workspaces` | `workspace_list`, `workspace_browse`, `workspace_delete`, and `host_launch`'s required `workspace` (§3, "Workspaces") |
 | `host.agent_options` | `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and `host_launch`'s optional `auth` and `model` (§3, "Sign-in modes and models") |
+| `host.turn_results` | none: a `work_enqueue` task completes at its turn's end, with the turn's final answer as its result (§4, "Results at the turn's end") |
 
-A host lists all eight in r9 `welcome.features` when hosting is enabled and
+A host lists all nine in r9 `welcome.features` when hosting is enabled and
 healthy and its work database is open, else none; a host without a pinned list serves no remote client at all.
+`host.turn_results` names no op: a client seeing it offers no "Complete"
+for tasks, and one not seeing it (an older host) knows a task waits for
+`work_complete` (designs/task-results.md §1.2).
 `host.routes` is listed with the others, in release builds too, never tied
 to `host.delegated` or `host.senders`.
 `host.delegated`, `host.alerts` and `host.senders` belong to delegated work
@@ -1107,12 +1111,12 @@ capacity limit or on a storage failure). The reply follows the durable
 | `queued` | accepted, not yet scheduled |
 | `blocked` | waiting; `detail` says why |
 | `submitting` | the dispatch intent is durable; the prompt is being submitted |
-| `submitted` | the prompt's receipt is accepted or executing |
-| `awaiting_result` | the prompt's turn ended (detail `turn interrupted` when it ended interrupted); no result yet |
-| `completed` | `work_complete` stored the result |
-| `failed` | the prompt was rejected (its detail is the receipt's own), or couldn't be built, or the sender's authority or the route approval changed (below) |
+| `submitted` | the prompt's receipt is accepted or executing; a task (`work_enqueue`) whose turn ended while its answer is read (detail `turn ended; reading its answer`, below) |
+| `awaiting_result` | a message's task (§5): the prompt's turn ended (detail `turn interrupted` when it ended interrupted); no result yet. A task (`work_enqueue`): only while its explicit reply's context still publishes after its turn ended (`reply received; publishing its context`) |
+| `completed` | `work_complete` stored the result; a task (`work_enqueue`) at its turn's end, its result the snapshot naming its own reply (below) |
+| `failed` | the prompt was rejected (its detail is the receipt's own), or couldn't be built, or the sender's authority or the route approval changed (below); a task's (`work_enqueue`) turn ended interrupted (`turn interrupted`) |
 | `cancelled` | cancelled before submission |
-| `expired` | not submitted by `expires_at`, or still `awaiting_result` at it (detail `expired awaiting a result`) or `outcome_unknown` (detail `expired with its outcome unknown`) |
+| `expired` | not submitted by `expires_at`, or still `awaiting_result` at it (detail `expired awaiting a result`) or `outcome_unknown` (detail `expired with its outcome unknown`); a delegated task's turn interrupted at its deadline (`interrupted at deadline`, §11.6) |
 | `outcome_unknown` | the submission is uncertain, or its receipt is gone (detail `receipt no longer available`); never resubmitted; `expired` at `expires_at` |
 
 `task_id` is the task's UUID v4, or a host sender's selector task's UUID v5,
@@ -1154,9 +1158,10 @@ canonical naming) is refused, as before. Requests don't change:
 - a host sender's task its host completed with the reply it got back
   (§11.5): the owner's `work_query` of that task (a selector task's v5 id
   or a recipient's v4 id) reads it;
-- planned, a `work_enqueue` task completed at its turn's end with the
-  turn's final answer as its reply (feature `host.turn_results`, core
-  constant `host_work::TURN_RESULTS_FEATURE`; no host lists it yet).
+- a `work_enqueue` task completed at its turn's end, with the turn's
+  final answer or its agent's explicit reply as its reply (feature
+  `host.turn_results`, core constant `host_work::TURN_RESULTS_FEATURE`;
+  "Results at the turn's end", below).
 
 **Compatibility.** There is no gate behind a feature: Atem and Astation
 update together (the project's rule of no backward compatibility). A reader
@@ -1173,6 +1178,86 @@ carry the pin (the task-results design §1.10, §1.11). Vectors:
 malformed variants refused), `work_complete_result_naming_its_reply` and
 `work_resolve_done_naming_its_reply` (refused requests) and the `answers`
 cases `a_status_naming_*`.
+
+### Results at the turn's end
+
+Feature `host.turn_results` (designs/task-results.md §1, **agreed with
+Astation, #120 7689758065**). A task sent with `work_enqueue`, by any
+channel sender (`member:`, `service:`, `browser:`), v1 or delegated,
+completes at its turn's end, with the turn's final answer as its result;
+its agent needs no `atem message reply`. A message's agent recipient (§5),
+a host sender's task (§11.5) and the host's own local tasks keep explicit
+replies and completion. The host tells them apart by the record: a
+`work_enqueue` task has no message and a channel principal.
+
+**The answer.** The receipt is the anchor: its prompt's turn and user
+message (session-v1 r8 §D). The answer is the turn's last assistant text in
+the session's retained chat history: the newest assistant message of the
+turn with text (approval cards and tool parts left out), its text parts
+joined with `\n`. A hole in the history after it, within the turn or at
+its live edge, makes it unreadable (the answer may be in the hole). With no
+text retained, the turn has no answer when its coverage is complete, else
+its answer is unreadable. The text is redacted again (as chat-v1 redacts
+agent output), its control characters other than newline and tab dropped,
+and cut to 16 KiB at a character boundary with no marker; blank after that,
+it is no answer. While a reload of the session's history is in flight, or
+an adopted worker's chat hasn't arrived, the reading waits (the capture
+wait, below).
+
+**What each ending does.**
+
+| What happens | Task |
+|---|---|
+| Receipt `completed`, outcome `done` | `completed`: its explicit reply, once submitted, else the answer, stored as its one reply (`submitted` at once, no context), its `result` the snapshot naming that reply (or naming none) |
+| Receipt `completed`, outcome `interrupted` (session-v1 `interrupt`, Esc, a denial at the agent's prompt, `work_interrupt`) | `failed`, `turn interrupted`; no answer is stored, and an explicit reply stays readable |
+| The same, the deadline's interrupt (delegated, §11.6) | `expired`, `interrupted at deadline` |
+| Receipt `rejected` | `failed`, the receipt's own detail (unchanged) |
+| Receipt `outcome_unknown` | `outcome_unknown` (unchanged); a submitted explicit reply completes it with that reply, but never a delegated task past its deadline unresolved (§11.6) |
+| A crash after the receipt completed, before the answer was stored | the next pass reads the history as it is then |
+
+The answer and the task's `completed` are written in one transaction. An
+explicit reply at the turn's end: `submitted`, the result names it;
+`publishing`, the task is `awaiting_result` (`reply received; publishing
+its context`) and completes with it once published; `refused` (for good),
+the answer, read then, replaces it, and the task completes. A reply refused
+at the task's deadline replaces nothing: the task expires as any task
+awaiting its result does. A sender whose authority, authorization or route
+approval changed during the turn gets its v1 task `failed` with that
+detail at the turn's end, whatever its answer (as below).
+
+**Details** (exact; the texts marked matchable are contract texts: clients
+match them, and `fixtures/host-work/requests-v1.json`'s
+`turn_end_details` pins them, so a change needs a new feature name):
+
+| State | `detail` | When |
+|---|---|---|
+| `completed` | `turn done; the agent's reply is the result` | an explicit reply submitted |
+| `completed` | `turn done; its final answer is the reply` | the answer |
+| `completed` | `turn done; its final answer is the reply, cut to 16 KiB` | the same, cut. Matchable: Astation points to the full answer in Chat |
+| `completed` | `turn done; its final answer is the reply (the agent's reply was refused: <reason>)` | an explicit reply refused for good, replaced (the reason cut to keep the detail within 1024 bytes; a cut answer reads the row above) |
+| `completed` | `turn done without an answer` | no assistant text. Matchable: `reply_query` answers `null` |
+| `completed` | `turn done; its answer could not be read` | unreadable. Matchable: `reply_query` answers `null` |
+| `submitted` | `turn ended; reading its answer` | the capture wait: the receipt completed, the answer not yet read or stored. Matchable: `work_interrupt` answers `not running` then, so a client may hide Stop |
+| `failed` | `turn interrupted` | an interrupted turn, whoever interrupted it. Matchable |
+| `expired` | `interrupted at deadline` | the deadline's interrupt |
+| `awaiting_result` | `reply received; publishing its context` | the publishing window |
+
+**Reading it.** `reply_query` reads the result: the answer is a reply in
+state `submitted` with `context: []`, `submitted_at` the time it was
+stored and `digest` over its text, so a client can check that the naming
+snapshot's `digest` is the reply's. A task completed without an answer has
+no reply (`null`; its naming snapshot has no `digest`), and a reply
+refused for good goes with it. The reply's retention is any reply's: a v1
+task's goes with its payloads, a delegated task's is kept 30 days from its
+settling (§11.6). After the task completed, `atem message reply` for it is
+refused, and its `work_complete` is `request_id_reused` (below).
+
+**Upgrading.** A `submitted` task's turn end follows this rule; a task
+already `awaiting_result` keeps today's (its turn's end was seen before),
+`work_complete` and expiry included. A host of this build serves the
+naming snapshot to readers older than the reader change, which refuse it:
+the SDK pin with the reader ships first (above, "Compatibility"). To run an
+older build, move `runtime/host-work.sqlite` aside.
 
 ### Dispatch
 
@@ -1192,7 +1277,8 @@ attachment:
 ```
 
 The receipt sets the task's state: `accepted` or `executing` → `submitted`,
-`completed` → `awaiting_result`, `rejected` → `failed` (the receipt's own detail
+`completed` → `awaiting_result` for a message's task (a `work_enqueue`
+task follows "Results at the turn's end" above), `rejected` → `failed` (the receipt's own detail
 becomes the task's, for example `control revoked`, `host trust changed` or
 `session closed`), `outcome_unknown` → `outcome_unknown`. No receipt after the
 submit, or a task found `submitting` at a restart, is `outcome_unknown`; it is
@@ -1217,20 +1303,30 @@ included.
 - `work_complete` carries `result`, a context snapshot. From
   `awaiting_result` it moves to `completed`. The same result again returns the
   status; another result is `request_id_reused`; other states are `busy`.
+  A task completed at its turn's end carries the snapshot naming its reply,
+  which no request carries, so every `work_complete` of it is
+  `request_id_reused` (never the status: the client core binds a
+  `work_complete` answer only to a status carrying the asked result). In a
+  task's publishing window (`awaiting_result`) it completes with the
+  sender's snapshot, as before.
 
 ### Reply
 
 The agent working on a task submits one reply with `atem message reply`, for a
 task of any sender (see
 [../agent-collaboration.md](../agent-collaboration.md), section 10). The
-sender reads it with `reply_query` (feature `host.reply`). A reply is
-read-only data: it never completes the task (`work_complete` does, whether or
-not the sender read the reply, and with the sender's own result snapshot), and
-no existing wire shape changes: the additions are `reply_query`, its `reply`
-result and the `host.reply` feature. While a reply exists the task's `detail`
-says how it stands ("reply submitted", "reply received; publishing its
-context", "reply refused (…)"). A submitted reply proves the prompt's turn ran,
-so it moves an `outcome_unknown` task to `awaiting_result`.
+sender reads it with `reply_query` (feature `host.reply`). A message's task's
+reply is read-only data: it never completes the task (`work_complete` does,
+whether or not the sender read the reply, and with the sender's own result
+snapshot), and no existing wire shape changes: the additions are
+`reply_query`, its `reply` result and the `host.reply` feature. A
+`work_enqueue` task's reply in its turn becomes its result at its turn's end;
+without one, the turn's final answer is stored as its reply ("Results at the
+turn's end", above). While a reply exists the task's `detail` says how it
+stands ("reply submitted", "reply received; publishing its context", "reply
+refused (…)"). A submitted reply proves the prompt's turn ran, so it moves a
+message's `outcome_unknown` task to `awaiting_result`, and completes a
+`work_enqueue` task's.
 
 A sender built for earlier hosts can observe changed behaviour with the same
 shapes; [Observable behaviour](#observable-behaviour) lists it.
@@ -1298,7 +1394,12 @@ exact. The lifecycle of local tasks is in
   reply's state in `detail` ("reply submitted", "reply received; publishing
   its context", "reply refused (…)"); "expired awaiting a result" and "expired
   with its outcome unknown".
-- `outcome_unknown` → `awaiting_result` when the task's agent submits a reply.
+- `outcome_unknown` → `awaiting_result` when the task's agent submits a reply
+  (a message's task; a `work_enqueue` task completes with it, its result
+  naming the reply).
+- With `host.turn_results`, a `work_enqueue` task completes at its turn's
+  end ("Results at the turn's end"), its `detail` one of that section's
+  exact texts, and fails on an interrupted turn (`turn interrupted`).
 - `awaiting_result` and `outcome_unknown` tasks expire at `expires_at`
   (`expired`; nothing is resubmitted). A task awaiting its result no longer
   counts toward the 256 unfinished tasks.
@@ -1323,9 +1424,11 @@ exact. The lifecycle of local tasks is in
 - A rejected prompt receipt's own detail reaches the task (for example
   `control revoked`, `host trust changed`, `session closed`) in place of "agent
   submission receipt reconciled; task completion requires an explicit
-  result".
-- `awaiting_result`, `turn interrupted`: the turn ended interrupted
-  (session-v1 `interrupt`, Esc in the terminal). Nothing else changes: the next
+  result" (a message's task's text; a `work_enqueue` task in its turn reads
+  "agent submission receipt reconciled", then "in the agent's turn").
+- `awaiting_result`, `turn interrupted`: a message's task's turn ended
+  interrupted (session-v1 `interrupt`, Esc in the terminal); a `work_enqueue`
+  task's makes it `failed`, `turn interrupted`. Nothing else changes: the next
   task of the session goes on, and `work_complete` works. A local sender's task
   whose agent stays silent after the interrupt gets `turn interrupted without a
   reply` after `result_timeout`; a task of a remote sender gets no such
@@ -3564,7 +3667,9 @@ Astation or a phone: `work_query`, `reply_query`, `work_interrupt` and
     intent. Where the attempt has a pending intent, it is also stored with
     that intent, marked as the request's.
   - **The detail.** A turn the request's interrupt ended reads `turn
-    interrupted`, never `interrupted at deadline`.
+    interrupted`, never `interrupted at deadline`: a `work_enqueue` task
+    is then `failed`, `turn interrupted` (designs/task-results.md §1.4), a
+    message's task `awaiting_result`.
   - **An error after queueing** (R9.14 item 5) counts as the turn's
     interrupt, but it may not have reached the terminal: a request or
     intent 10 s later, the turn still current, writes it again. That is
@@ -3733,7 +3838,8 @@ outcome is unknown". The 256-byte `reason` is a short phrase (a task's status
 - **What is listed.** Exactly the delegated tasks that are
   `outcome_unknown` and unresolved, one alert each. An alert ends when its
   task is resolved (`work_resolve`, or the host's command) or a reply
-  moves it to `awaiting_result` (design I.4.6, "Ending"); an ended alert is
+  moves it to `awaiting_result` (design I.4.6, "Ending"; a `work_enqueue`
+  task's reply completes it, designs/task-results.md §1.4); an ended alert is
   no longer listed. A delegated task's `outcome_unknown` never expires
   (§11.6, "Unknown outcomes"). Two other endings exist: a task whose record
   the host can't read any more is settled `failed` (`record unreadable`),
@@ -7426,9 +7532,10 @@ is interrupted (design I.4.4, I.5.7):
 - **The interrupt.** The host interrupts the turn with host authority
   (session-v1 R9.14 item 5): once per turn in a run, and only the lease
   revocation repeats while the intent is pending.
-- **What the task does.** The turn ends interrupted, the task goes to
-  `awaiting_result`, `interrupted at deadline`, and then `expired` as
-  today.
+- **What the task does.** The turn ends interrupted: a `work_enqueue`
+  task is `expired`, `interrupted at deadline` (designs/task-results.md
+  §1.4); a message's or a host sender's task goes to `awaiting_result`,
+  `interrupted at deadline`, and then `expired` as today.
 - **An attempt still waiting `accepted`** is withdrawn instead, and the
   task is `expired`, `expired before submission`.
 
@@ -7477,8 +7584,9 @@ As built in step 4:
   host's own command (below) resolves it, which records the resolver and
   the time (`resolved`).
 - A reply its agent submits before the task's deadline proves the turn
-  ran: the task moves to `awaiting_result` and still needs
-  `work_complete`. A reply that arrives after a `failed` resolution, before
+  ran: a message's or a host sender's task moves to `awaiting_result` and
+  still needs `work_complete`; a `work_enqueue` task completes with it,
+  its result naming the reply (designs/task-results.md §1.4). A reply that arrives after a `failed` resolution, before
   the deadline, is stored, and the task stays `failed`. **Atem's reading,
   agreed with Astation (2026-11-13, #120 comment 6848463998):** after the task's deadline (on the delegated clock below),
   as for every task, a reply is refused (`expired`) and nothing is stored.
@@ -7490,7 +7598,8 @@ As built in step 4:
   attempt's receipt is gone (evicted or lost) says `outcome could not be
   established`.
 - Each one raises an alert (§11.3); the alert ends when the task is
-  resolved, or a reply moves it to `awaiting_result`.
+  resolved, or a reply moves it to `awaiting_result` (or completes it, a
+  `work_enqueue` task).
 
 #### Capacity
 
