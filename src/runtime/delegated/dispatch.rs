@@ -629,6 +629,9 @@ impl HostBridge {
         if s.chat.has_unsent_input(s.draft_count()) {
             return Some("terminal has unsent input");
         }
+        if super::super::prompt_block(s).is_some() || self.host.prompt_block(sid).is_some() {
+            return Some(super::QUESTION_WAIT);
+        }
         if self.host.lease_holder(sid).is_some() {
             return Some("waiting for controller to release the lease");
         }

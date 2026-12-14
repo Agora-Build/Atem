@@ -332,6 +332,10 @@ fn kotlin_phone_and_wasm_browser_use_the_host_over_tcp() {
     assert_eq!(next("phone", "LEASE"), "applied");
     assert_eq!(next("phone", "PROMPT"), "accepted completed");
     assert_eq!(
+        next("phone", "FORCE_SEND"),
+        "completed delivered while busy result=false"
+    );
+    assert_eq!(
         next("phone", "REQUESTS"),
         "renew interrupt approval rule_revoke stop terminal chat"
     );

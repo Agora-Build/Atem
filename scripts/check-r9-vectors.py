@@ -67,7 +67,10 @@ designs/agent-auth.md §3, §4): `host_launch`'s optional `auth` and `model`,
 session/descriptors-v1 (session-v1 §4): each descriptor refused, or its
 optional fields as a client reads them (`model`, `models`, `sign_in`, and
 `last_message`, feature `session.last_message`), a value the reader doesn't
-know read as absent.
+know read as absent. And session/submit-v1 (session-v1 §6, feature
+`chat.force_send`): a submit's `deliver`, a string, `force_send` the only
+mode a host takes (the reserved `queue` and any other value refused), never
+in the payload digest, refused beside a kind other than `prompt`.
 
 Usage: python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures
 
@@ -7849,6 +7852,57 @@ def check_session_descriptors(file, data, report):
             case.check(any(not c["valid"] and what in c.get("raw", "") for c in cases), f"strict JSON first: {what} refused")
 
 
+# ----------------------------------------------------- session/submit-v1
+
+SUBMIT_KINDS = ("prompt", "interrupt", "stop", "approval", "approval_rule_revoke", "model")
+# The deliver modes a host takes (`queue` is reserved for a future
+# chat.queue, refused today like any value not listed).
+DELIVER_MODES = ("force_send",)
+
+
+def submit_verdicts(data):
+    """A submit's `deliver` (session-v1 §6), by these rules: absent, or a
+    JSON string, else the message doesn't decode; a host refuses a value
+    other than force_send, or deliver beside a kind other than prompt
+    (invalid_request), before any lease check; a lease epoch nobody holds
+    is stale_lease; else accepted. Returns (decodes, deliver, host)."""
+    if data["kind"] not in SUBMIT_KINDS:
+        return False, None, None
+    if "deliver" in data and not isinstance(data["deliver"], str):
+        return False, None, None
+    deliver = data.get("deliver")
+    if deliver is not None and (deliver not in DELIVER_MODES or data["kind"] != "prompt"):
+        return True, deliver, "invalid_request"
+    if "lease_epoch" in data["binding"]:
+        return True, deliver, "stale_lease"
+    return True, deliver, "accepted"
+
+
+def check_session_submit(file, data, report):
+    """session/submit-v1: each case's verdicts by `submit_verdicts`, its
+    payload digest (sha256 of the payload's JCS, never with deliver), and
+    what the cases cover."""
+    with report.case(file, "file") as case:
+        case.equal((data.get("name"), data.get("kind"), data.get("requires")), (file, "vectors", "chat.force_send"), "name, kind, requires")
+    with report.case(file, "submits") as case:
+        for c in data["cases"]:
+            d = dict(data["base"], **c["set"])
+            for k in c["unset"]:
+                d.pop(k)
+            decodes, deliver, host = submit_verdicts(d)
+            case.equal(decodes, c["decodes"], f"{c['name']}: decodes")
+            if not (decodes and c["decodes"]):
+                continue
+            case.equal(deliver, c["deliver"], f"{c['name']}: deliver")
+            case.equal(host, c["host"], f"{c['name']}: host")
+            digest = hashlib.sha256(jcs(d["payload"]).encode()).hexdigest()
+            case.equal(digest, c["payload_digest"], f"{c['name']}: payload digest")
+        names = {c["name"] for c in data["cases"]}
+        case.check({"prompt", "prompt_force_send", "deliver_queue_reserved"} <= names, "a prompt with and without deliver, and the reserved queue")
+        case.check(sum(not c["decodes"] for c in data["cases"]) >= 5, "deliver's other types refused")
+        case.check({c.get("host") for c in data["cases"]} >= {"accepted", "invalid_request", "stale_lease"}, "every host verdict")
+
+
 # ---------------------------------------------------------------------- main
 
 # In order: a checker may use what an earlier one recorded in `context`.
@@ -7903,6 +7957,8 @@ def main(argv):
     check_host_work_agent_options(requests, requests_data, report)
     descriptors = "session/descriptors-v1"
     check_session_descriptors(descriptors, load_strict(fixtures / f"{descriptors}.json"), report)
+    submits = "session/submit-v1"
+    check_session_submit(submits, load_strict(fixtures / f"{submits}.json"), report)
     print(f"{report.cases} cases, {report.failures} failed")
     return 1 if report.failures else 0
 

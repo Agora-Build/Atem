@@ -463,6 +463,120 @@ check the terminal"}`; it is never resent.
 Prompts typed in the terminal arrive the same way and appear as user
 messages with `origin: "local"`.
 
+### A message written during a turn (force send, and input typed meanwhile)
+
+A session-v1 prompt marked `deliver: "force_send"` (`chat.force_send`,
+session-v1 appendix §J) skips rule 4: while the agent works (or a prompt
+waits for acceptance) its text is written at once as one bracketed paste
+plus Enter (`ChatSession::submit_force`, `Submitted::Busy`), and its
+receipt completes once written (`delivered while busy`). Rules 1–3, 5 and
+6 still hold, and status `waiting` refuses it (an approval: "an approval is
+waiting; answer it, then send"). A ready agent gets it as any prompt.
+
+What the real CLIs do with input written during a turn (captured
+2026-12-14, `tests/force_send_capture.rs`), and how the adapters classify it
+so it neither starts nor ends a turn by mistake:
+
+- **Claude Code 2.1.302 queues it.** Its `UserPromptSubmit` hook fires at
+  once (+0.2 s), its `prompt_id` the running turn's, and the transcript
+  records `queue-operation enqueue`.
+  - *During a tool*, Claude takes it at the next tool boundary, inside the
+    running turn: an `attachment` record of type `queued_command`
+    (`commandMode: "prompt"`, its `prompt`, stamped at the enqueue) and a
+    `queue-operation remove` (`absorbed_mid_turn`); no user entry. The
+    transcript reader turns `queued_command` into a user message of the
+    reader's current turn. One turn, one `Stop`; the reply answers both.
+  - *During text*, it waits for the turn's end, then is a user entry of its
+    own (`promptSource: "queued"`, a new `promptId`, no hook of its own):
+    a new turn.
+- **Codex CLI 0.173 steers it.** Its `UserPromptSubmit` hook names the
+  running turn, and the rollout records a user message
+  (`item_completed UserMessage`) in that turn. One `task_complete`, one
+  `Stop`.
+
+`ChatSession` rules:
+
+- A user entry naming the current open turn is a message **in that turn**
+  (Codex's steer, Claude's `queued_command`): it starts no turn, the turn's
+  own prompt stays the one its end completes, and the waiting hook it
+  answers goes (`mid_turn_entry`). A prompt this runtime pasted (or an
+  expired link's) whose entry lands there completes with that turn: the
+  turn's request when it has none, else a rider `complete` ends with the
+  same outcome. An entry naming the turn that just ended (a log lagging
+  the hooks) is placed in that turn. An entry that starts a turn on a
+  prompt the agent took (it pairs a waiting hook, a pasted prompt or a
+  force send: Claude runs input it queued during its text with no hook of
+  its own) sets `working`; one pairing none (a transcript turn no hook
+  announced) changes no status. Before, the second message took the turn
+  over, so the remote prompt that began a steered Codex turn never
+  completed (its receipt stayed `executing`); a terminal user typing during
+  a Codex turn hit the same.
+- A force send is a **delivered mark** (`DeliveredMark`: its request, its
+  text's digest, when it was written), never a waiting prompt hook: its
+  hook and its entry pair with it by text and time (an entry recorded
+  before the write isn't its, and one whose time is unknown pairs with
+  none), wherever the entry lands, before a pending prompt's check unless
+  the text is that prompt's (so a force send's late hook never closes a
+  prompt's own pairing). An entry whose text is several marks' texts
+  joined by newlines (Claude's queue joining them: Atem's reading of the
+  binary, not captured) pairs all of them, one message each. The worker's
+  paste carries the request id, so an adopted worker's marks name it. Its message is
+  the user's, `origin: "remote"` with the force send's `requestId`: in the
+  running turn (Codex; Claude during a tool), or a turn of its own
+  (Claude during text), which is then the force send's turn (its replies
+  carry its `requestId`) and sets the status `working`.
+- A turn that ends while a force send the agent took (its hook read) has no
+  entry yet keeps the session `working` (`delivery_hold`: Claude makes the
+  queued input the next turn's prompt at once), at most 10 s
+  (`delivery_tick`); a force send whose hook never came is forgotten 10 s
+  after its write. The worker keeps the same marks (the broker's `paste`
+  with `force_send`, `delivered_write`), so its activity agrees.
+- Input typed in the terminal during a turn shows as `origin: "local"` by
+  the same placement (in the turn, or a turn of its own); Claude's early
+  hook for it pairs with its `queued_command` or its later entry and never
+  waits on.
+
+Refused even with `deliver: "force_send"` (`busy` at admission, session-v1
+§J), because the Enter would answer something on the screen: an approval
+waiting or the agent's dialog on screen; while the agent works, a question
+(Claude's `AskUserQuestion`/`ExitPlanMode` from its PreToolUse to its end,
+or its selector on the screen, `chat::claude::question_on_screen`; Codex
+0.173's `request_user_input` view, "Implement this plan?" prompt,
+rate-limit model switch, permissions and network-access requests and
+send-input-to-terminal prompt on the screen, `chat::codex::question_on_screen`,
+from the binary's UI strings, which its hooks and rollout don't record).
+The worker says why it holds prompts (`prompts_held`) and holds them at
+the PTY write boundary too: an approval every prompt, a question force
+sends only (`PtyInput::hold_force_sends`; a prompt to a ready agent keeps
+today's holds), a held one consumed with "the agent is asking a question in
+the terminal; answer it there; not written".
+
+Codex 0.173's "Implement this plan?" prompt and its rate-limit prompt show
+after a turn has ended, while Codex reads `ready`, so they hold **every**
+chat prompt and `model` switch, as an approval dialog does
+(`chat::codex::ready_question_on_screen`, each pattern needing all of its
+strings: "Yes, implement this plan" and "stay in Plan mode"; "Approaching
+rate limits", "Switch to another model now" and "Keep current model";
+from the binary, not a captured screen; Atem's reading, for Astation's
+agreement). The worker holds them at the write boundary
+(`PtyInput::hold_prompts`) and says so with `prompts_held`'s `all` flag
+(a flag, not a new `why`, so a broker that knows `prompts_held` but not
+`all` still reads the line; one from before force send logs it as an
+unknown message and keeps the session, as with any new worker message);
+the broker refuses every prompt, chat-v1 text and `model` switch `busy` at
+admission with "the agent is asking a question in the terminal; answer
+it there, then send" (`prompt_block`, `SessionHost::set_prompt_block`),
+and host work waits ("waiting for the question in the terminal to be
+answered"), since a task prompt refused at admission would leave its
+outcome unknown. No `WORKER_PROTOCOL` bump: absent, `all` is off. A worker from a build before
+force send never says it (`prompts_announced`): a force send to its
+working agent is refused ("restart the agent to send while it works"), to
+its ready one is today's prompt. A task's turn refuses it as well ("a task
+is running; send when it ends"), while the task prompt's terminal pause
+holds (durable across a restart) or its prompt executes. Known limits,
+pending a capture: Esc in Claude's terminal with a force send queued, and
+a long multi-line one coming back as a paste placeholder.
+
 ## Message model (client-neutral)
 
 ```

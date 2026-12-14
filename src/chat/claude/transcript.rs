@@ -124,6 +124,10 @@ impl TranscriptReader {
 
     fn map_entry(&mut self, v: &Value, out: &mut Vec<LogItem>) {
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "attachment" {
+            self.queued_command(v, out);
+            return;
+        }
         if kind != "user" && kind != "assistant" {
             return;
         }
@@ -263,6 +267,41 @@ impl TranscriptReader {
 }
 
 impl TranscriptReader {
+    /// Input the user sent while Claude worked, taken into the running turn
+    /// at a tool boundary (Claude Code 2.1.302: an `attachment` record of
+    /// type `queued_command`, `commandMode` `prompt`, its `prompt` the text;
+    /// no user entry is written for it): a user message in the current
+    /// turn. Input queued while Claude writes text waits for the turn's end
+    /// and becomes a user entry of its own (`promptSource` `queued`).
+    fn queued_command(&mut self, v: &Value, out: &mut Vec<LogItem>) {
+        let a = v.get("attachment");
+        let queued = a.and_then(|a| a.get("type")).and_then(Value::as_str)
+            == Some("queued_command")
+            && a.and_then(|a| a.get("commandMode")).and_then(Value::as_str) == Some("prompt");
+        if !queued
+            || v.get("isSidechain").and_then(Value::as_bool) == Some(true)
+            || v.get("isMeta").and_then(Value::as_bool) == Some(true)
+            || self.turn_id.is_empty()
+        {
+            return;
+        }
+        let (Some(uuid), Some(text)) = (
+            v.get("uuid").and_then(Value::as_str),
+            a.and_then(|a| a.get("prompt")).and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        if !self.remember(uuid) {
+            return;
+        }
+        out.push(LogItem::UserMessage {
+            id: uuid.to_string(),
+            turn_id: self.turn_id.clone(),
+            text: text.to_string(),
+            created_at_ms: created_at_ms(v),
+        });
+    }
+
     fn remember_tool_use(&mut self, block: &Value, name: &str) {
         let Some(id) = block.get("id").and_then(Value::as_str) else {
             return;
@@ -439,6 +478,51 @@ mod tests {
         format!(
             r#"{{"type":"user","uuid":"{uuid}","timestamp":"2026-10-15T01:02:03.456Z",{extra}"message":{{"role":"user","content":{content}}}}}"#
         ) + "\n"
+    }
+
+    /// Claude Code 2.1.302's record of input taken into a running turn at
+    /// a tool boundary (`queued_command`, captured): a user message in that
+    /// turn, its id the record's uuid, its time the record's. The queue's
+    /// bookkeeping lines and a shell-mode one are nothing; neither is a
+    /// sidechain's.
+    #[test]
+    fn a_queued_command_is_a_user_message_in_the_running_turn() {
+        let fixture = include_str!("../../../tests/fixtures/chat/claude/queued-during-tool.jsonl");
+        let (_d, mut r) = reader_with(fixture);
+        let users: Vec<LogItem> = r
+            .poll()
+            .into_iter()
+            .filter(|i| matches!(i, L::UserMessage { .. }))
+            .collect();
+        assert_eq!(users.len(), 2, "{users:?}");
+        assert_eq!(
+            users[1],
+            L::UserMessage {
+                id: "a866134e-6c2c-4b12-ab64-37454cf09ba9".into(),
+                turn_id: "b7ad3e93-f25e-43d2-b796-e146d589e2f6".into(),
+                text: "Also answer with the single word SECOND.".into(),
+                created_at_ms: 1797229470362,
+            }
+        );
+        let line = |uuid: &str, extra: &str, mode: &str| {
+            format!(
+                r#"{{"type":"attachment","uuid":"{uuid}",{extra}"timestamp":"2026-10-15T01:02:03.456Z","attachment":{{"type":"queued_command","prompt":"later","commandMode":"{mode}"}}}}"#
+            ) + "\n"
+        };
+        let text = user_line("u1", r#""promptId":"p1","#, r#""hi""#)
+            + &line("q1", "", "bash")
+            + &line("q2", r#""isSidechain":true,"#, "prompt")
+            + &line("q3", "", "prompt");
+        let (_d, mut r) = reader_with(&text);
+        let ids: Vec<String> = r
+            .poll()
+            .into_iter()
+            .filter_map(|i| match i {
+                L::UserMessage { id, turn_id, .. } => Some(format!("{id}@{turn_id}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["u1@p1", "q3@p1"]);
     }
 
     #[test]

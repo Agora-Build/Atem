@@ -216,6 +216,18 @@ pub struct BrokerSession {
     pub model: Option<String>,
     pub models: Vec<String>,
     pub sign_in: bool,
+    /// Why the worker holds chat prompts back now (`prompts_held`), as it
+    /// last said: a force send is refused meanwhile.
+    pub held: Option<super::worker_protocol::Held>,
+    /// The held question holds every chat prompt and `model` switch, to a
+    /// ready agent too (`prompts_held`'s `all`: Codex's plan and rate-limit
+    /// prompts): each is refused `busy` meanwhile.
+    pub held_all: bool,
+    /// The worker said why it holds prompts (`prompts_held`) since it was
+    /// attached: one of a build from before force send never does, nor
+    /// holds a force send for a question, so none goes to it while the
+    /// agent works.
+    pub prompts_announced: bool,
     /// `model` switches sent and not answered yet: seq → model.
     model_writes: std::collections::BTreeMap<u64, String>,
     /// An interrupted session's worker and agent as last known, until both
@@ -316,6 +328,9 @@ impl BrokerSession {
             model: None,
             models: Vec::new(),
             sign_in: false,
+            held: None,
+            held_all: false,
+            prompts_announced: false,
             model_writes: Default::default(),
         }
     }
@@ -444,6 +459,10 @@ impl BrokerSession {
         self.model = handle.info.model.clone();
         self.models = handle.info.models.clone();
         self.sign_in = handle.info.sign_in;
+        // A worker says on connecting (an older one never does).
+        self.held = None;
+        self.held_all = false;
+        self.prompts_announced = false;
         let exited = handle.info.exited.clone();
         self.worker = Some(handle);
         if !synced {
@@ -762,13 +781,33 @@ impl BrokerSession {
     /// the current input epoch (and `not_after`, as `write_tagged`); its
     /// sequence number.
     pub fn paste(&mut self, text: &str, not_after: Option<u64>) -> anyhow::Result<u64> {
+        self.paste_with(text, not_after, None)
+    }
+
+    /// A force send's busy write (`chat.force_send`) of `request_id`: as
+    /// `paste`, and the worker's chat pairs the agent's records of it.
+    pub fn paste_force(
+        &mut self,
+        text: &str,
+        not_after: Option<u64>,
+        request_id: &str,
+    ) -> anyhow::Result<u64> {
+        self.paste_with(text, not_after, Some(request_id))
+    }
+
+    fn paste_with(
+        &mut self,
+        text: &str,
+        not_after: Option<u64>,
+        force_send: Option<&str>,
+    ) -> anyhow::Result<u64> {
         if !self.is_live() {
             anyhow::bail!("The session has ended");
         }
         let worker = self.worker.as_ref().expect("live");
         let seq = self.next_seq;
         let release = self.releases_approvals();
-        worker.paste_until(seq, text, self.input_epoch, not_after, release)?;
+        worker.paste_until(seq, text, self.input_epoch, not_after, release, force_send)?;
         self.next_seq += 1;
         self.in_flight.insert(seq, (text.len(), WriteTag::Host));
         self.last_used = Instant::now();
@@ -947,6 +986,8 @@ impl BrokerSession {
             }
         }
         let outs = self.chat.tick(Instant::now());
+        self.chat_out.extend(outs);
+        let outs = self.chat.delivery_tick(Instant::now(), now_ms());
         self.chat_out.extend(outs);
         pumped
     }
@@ -1162,6 +1203,11 @@ impl BrokerSession {
             }
             WorkerMsg::Notice { text } => pumped.notices.push(text),
             WorkerMsg::SignIn { needed } => self.sign_in = needed,
+            WorkerMsg::PromptsHeld { why, all } => {
+                self.held = why;
+                self.held_all = all && why == Some(super::worker_protocol::Held::Question);
+                self.prompts_announced = true;
+            }
             // For the session host (`take_approvals`).
             WorkerMsg::ApprovalRequest {
                 request_id,

@@ -19,6 +19,15 @@
 #                  allowed: PostToolUse and a CommandExecution item
 #                  no decision: its own dialog, where a typed "y" allows
 #   deaf           Esc is ignored (the turn goes on)
+#   steer          as Codex 0.173 does: Enter while a turn runs steers the
+#                  input into it (UserPromptSubmit with the running turn's
+#                  turn_id, then its UserMessage item in that turn: "steered
+#                  <turn> <text>"); without it, such input is dropped
+#   question       a Codex 0.173 prompt is drawn ("question <view>"), by
+#                  the file's content: empty, the request_user_input view;
+#                  "plan", "Implement this plan?"; "limits", the rate-limit
+#                  model switch; removing the file clears the screen
+#                  ("answered")
 #   exit           the agent exits (SessionEnd)
 # What it saw, in $FAKE_DIR/events: "started", "new <session>",
 # "prompt <turn> <text>", "model <name>",
@@ -158,6 +167,21 @@ def submit(text):
     events.write("prompt %s %s\n" % (turn, text))
 
 
+n_steered = 0
+
+
+def steer(text):
+    """Input submitted while a turn runs joins it (Codex 0.173)."""
+    global n_steered
+    n_steered += 1
+    fire("UserPromptSubmit", {"turn_id": turn, "prompt": text, "permission_mode": "default"})
+    record("response_item", {"type": "message", "id": "msg-steer-%d" % n_steered, "role": "user",
+                             "content": [{"type": "input_text", "text": text}]})
+    item(turn, {"type": "UserMessage", "id": "steer-%d" % n_steered,
+                "content": [{"type": "text", "text": text, "text_elements": []}]})
+    events.write("steered %s %s\n" % (turn, text))
+
+
 def end(aborted):
     global turn
     if aborted:
@@ -181,11 +205,21 @@ def switch_model(name):
     events.write("model %s\n" % name)
 
 
+# Codex 0.173's prompts an Enter would answer (its UI strings).
+VIEWS = {
+    "": "Question 1/1\r\nWhich one?\r\n\u203a 1. Red\r\n  2. Blue\r\n"
+        "  3. None of the above\r\n     Optionally, add details in notes (tab)\r\n",
+    "plan": "Implement this plan?\r\n\u203a 1. Yes, implement this plan\r\n"
+            "  2. No, stay in Plan mode\r\n",
+    "limits": "Approaching rate limits\r\n\u203a 1. Switch to another model now\r\n"
+              "  2. Keep current model\r\n",
+}
 events.write("started\n")
 os.write(1, b"READY\r\n")
 START, END = b"\x1b[200~", b"\x1b[201~"
 buf, composer = b"", b""
 asks = {}
+asking = False
 while True:
     ready, _, _ = select.select([0], [], [], 0.02)
     if ready:
@@ -218,6 +252,8 @@ while True:
                     switch_model(text[len("/model "):])
                 elif turn is None:
                     submit(text)
+                elif os.path.exists(os.path.join(ctl, "steer")):
+                    steer(text)
         else:
             dialog = [n for n, a in asks.items() if a.get("dialog")]
             if dialog and turn and buf[:1] == b"y":
@@ -230,6 +266,16 @@ while True:
             buf = buf[1:]
     if os.path.exists(os.path.join(ctl, "exit")):
         break
+    question = os.path.exists(os.path.join(ctl, "question"))
+    if question != asking:
+        asking = question
+        if question:
+            view = open(os.path.join(ctl, "question")).read().strip()
+            os.write(1, VIEWS.get(view, VIEWS[""]).encode("utf-8"))
+            events.write(("question %s" % view).strip() + "\n")
+        else:
+            os.write(1, b"\x1b[2J\x1b[H")
+            events.write("answered\n")
     complete = os.path.join(ctl, "complete")
     if turn and os.path.exists(complete):
         os.remove(complete)

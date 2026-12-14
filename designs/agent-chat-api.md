@@ -338,6 +338,25 @@ Two equivalent forms; the chat form answers in chat ops.
   `interrupt`, `stop` and rule revokes with `acquire` are
   `invalid_request`. A duplicate `requestId` returns its receipt and never
   acquires.
+- **Force send** (`chat.force_send`, session-v1 form only): `"deliver":
+  "force_send"` beside a `prompt`, sent only when the welcome lists
+  `chat.force_send` (the rule for any `deliver: "X"`: the welcome lists
+  `chat.X`; `queue` is reserved for a future `chat.queue`). A ready agent
+  runs it as any prompt. A working one gets it written at once: the
+  receipt is `completed` with `detail: "delivered while busy"` and no
+  `result` (show it as **Delivered**); `outcome_unknown` means it may not
+  have reached the agent. Refused `busy`, nothing recorded and the lease
+  untouched, with a `detail` to show (keep the text in the composer and let
+  the user send again): `an approval is waiting; answer it, then send`,
+  `the agent is asking a question in the terminal; answer it there, then
+  send` (while the agent works; at any time for Codex's plan and rate-limit
+  prompts, which refuse every prompt, section 3.4), `a task is running;
+  send when it ends`,
+  `restart the agent to send while it works` (its worker from a build
+  before force send, while the agent works) (Atem's readings, for
+  Astation's agreement). A chat-v1 `submit` carrying `deliver` is refused
+  `invalid_request`. A host from before the feature reads `deliver` as a
+  plain prompt (its decoder ignores unknown fields).
 
 ### 3.3 Receipt states and their chat form
 
@@ -374,6 +393,21 @@ Admission errors (not receipts) use session-v1 codes: `forbidden` (no
 `control`), `stale_lease`, `stale_target`, `session_closed`, `busy` (also
 "too many requests in flight", 64 per attachment), `paused` (authorization
 expired), `unauthorized`. In chat form they arrive as `error{requestId, code, text}`.
+
+While Codex shows its "Implement this plan?" prompt or its rate-limit
+prompt ("Approaching rate limits"), which it draws after a turn has
+ended, as it reads `ready`, any prompt's or `model` switch's Enter would
+pick the highlighted answer (on the plan prompt, start coding). So every
+prompt (session-v1 or chat-v1, with or without `deliver`) and every
+`model` switch is refused `busy` at admission, nothing recorded and the
+lease untouched, with `the agent is asking a question in the terminal;
+answer it there, then send`; one already on its way is held at the
+terminal and comes back `rejected`. Keep the text in the composer. Atem's
+reading, for Astation's agreement; the strings come from the Codex 0.173
+binary, not a captured screen. Codex's other questions (its
+`request_user_input` view, its permissions, network-access and
+send-input-to-terminal prompts) and Claude's show only during a turn,
+where a plain prompt is already refused: they refuse force sends only.
 A draft typed during a running turn is not detected (v1 limit).
 
 ### 3.5 Unsure? Query, do not resend
@@ -575,7 +609,16 @@ a tap returns `stale_target`.
 | First remote prompt | allowed when `ready` | refused until a first prompt was typed locally (the "type a first prompt" text) |
 | Always allow | agent's `permission_suggestions` as `always_rules` | an Atem session rule, shell commands only (section 5.5) |
 | Approval `waiting` | from Notification and open approvals | only from approvals this session has open (no native event) |
+| A message written during a turn (force send, or typed in the terminal) | queued: during a tool, a message **in the running turn** (answered in the same reply); during text, **a turn of its own** once the turn ends (for a force send the status stays `working` across that end; force sends queued together may come back as one entry, shown as one message each) | steered **into the running turn** (answered in the same reply) |
+| What refuses a force send while the agent works (an Enter would answer it) | `AskUserQuestion`/`ExitPlanMode` (hooks and screen) | `request_user_input`, "Implement this plan?", the rate-limit model switch, the permissions and network-access requests, sending input to a terminal (screen only, 0.173's UI strings) |
 | `expires_at` | 600 s | 300 s |
+
+A message written during a turn shows as the user's, `origin: "remote"` with
+the force send's `requestId` (`"local"` when typed in the terminal), where
+the agent put it (the table's row; Atem's reading, for Astation's
+agreement): it neither starts nor ends a turn by mistake, and the prompt that
+began a turn still completes at that turn's end. A turn may therefore hold
+more than one user message.
 
 A message that gains a part (for example a tool part after text) is sent again
 whole by the shared chat state (`ChatSession`) for both agents, replacing the

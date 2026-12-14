@@ -62,6 +62,9 @@ struct WriteRequest {
     /// A chat prompt (`paste_fenced`): held back at the write boundary while
     /// prompts are held.
     prompt: bool,
+    /// A force send's prompt (`paste_fenced_force`): also held while force
+    /// sends are (a question on the agent's screen).
+    force: bool,
     /// Write half of it, then fail (`runtime::test_hooks`, debug builds).
     partial: bool,
     /// Typed keys (`keys_fenced`): Enter follows this long after them, its own
@@ -97,11 +100,12 @@ fn write_request(writer: &mut impl Write, request: &WriteRequest) -> Result<(), 
 
 /// A fenced write at the write boundary: dropped when `fence` is older than
 /// the current input epoch, or when its `not_after` has passed; a chat
-/// prompt is held back while `prompts_held`.
+/// prompt is held back while `prompts_held`, a force send's also while
+/// force sends are.
 fn write_fenced_request(
     writer: &mut impl Write,
     current: &AtomicU64,
-    prompts_held: &AtomicBool,
+    prompts_held: &PromptHolds,
     request: &WriteRequest,
 ) -> FencedOutcome {
     let Some(fence) = request.fence else {
@@ -115,7 +119,10 @@ fn write_fenced_request(
     if not_after.is_some_and(|deadline| monotonic_ns() >= deadline) {
         return FencedOutcome::Dropped;
     }
-    if request.prompt && prompts_held.load(Ordering::SeqCst) {
+    if request.prompt
+        && (prompts_held.all.load(Ordering::SeqCst)
+            || (request.force && prompts_held.force.load(Ordering::SeqCst)))
+    {
         return FencedOutcome::Held;
     }
     if request.partial {
@@ -134,7 +141,7 @@ fn write_fenced_request(
     // The keys are in: whatever stops the Enter now leaves them typed.
     let stale = fence < current.load(Ordering::SeqCst)
         || not_after.is_some_and(|deadline| monotonic_ns() >= deadline)
-        || prompts_held.load(Ordering::SeqCst);
+        || prompts_held.all.load(Ordering::SeqCst);
     if stale {
         return FencedOutcome::Failed(KEYS_WITHOUT_ENTER.into());
     }
@@ -147,6 +154,25 @@ fn write_fenced_request(
 /// Typed keys whose Enter wasn't written (`keys_fenced`).
 pub const KEYS_WITHOUT_ENTER: &str = "typed, but the Enter was not written";
 
+/// Which chat prompts the writer holds back: every one (`all`: an approval
+/// waits, or its dialog is on the screen), or force sends only (`force`: a
+/// question is on the screen).
+#[derive(Debug, Default)]
+pub struct PromptHolds {
+    all: AtomicBool,
+    force: AtomicBool,
+}
+
+/// What a chat prompt's paste writes (`PtyInput::paste_fenced`), as one
+/// write: `text` as a bracketed paste, then Enter.
+pub fn paste_bytes(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len() + 13);
+    bytes.extend_from_slice(b"\x1b[200~");
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.extend_from_slice(b"\x1b[201~\r");
+    bytes
+}
+
 #[derive(Clone, Debug)]
 pub struct PtyInput {
     tx: mpsc::Sender<WriteRequest>,
@@ -154,8 +180,9 @@ pub struct PtyInput {
     inputs: Arc<AtomicU64>,
     /// The current input epoch for fenced writes; only ever rises.
     input_epoch: Arc<AtomicU64>,
-    /// Chat prompts are held back at the write boundary (`hold_prompts`).
-    prompts_held: Arc<AtomicBool>,
+    /// Chat prompts are held back at the write boundary (`hold_prompts`,
+    /// `hold_force_sends`).
+    prompts_held: Arc<PromptHolds>,
 }
 
 impl PtyInput {
@@ -193,7 +220,15 @@ impl PtyInput {
     /// queued: an approval waits, or sits in the agent's own dialog, where
     /// the paste's Enter would answer it.
     pub fn hold_prompts(&self, held: bool) {
-        self.prompts_held.store(held, Ordering::SeqCst);
+        self.prompts_held.all.store(held, Ordering::SeqCst);
+    }
+
+    /// While `held`, a force send's prompt (`paste_fenced_force`) reaching
+    /// the write boundary is not written (`FencedOutcome::Held`): a question
+    /// is on the agent's screen, which its Enter would answer. Other
+    /// prompts go as before.
+    pub fn hold_force_sends(&self, held: bool) {
+        self.prompts_held.force.store(held, Ordering::SeqCst);
     }
 
     /// Terminal input (counted) written only if `epoch` is still current
@@ -206,7 +241,7 @@ impl PtyInput {
         sequence: u64,
         not_after: Option<u64>,
     ) -> Result<()> {
-        self.enqueue_fenced_request(data, epoch, sequence, not_after, false, false)?;
+        self.enqueue_fenced_request(data, epoch, sequence, not_after, false, (false, false))?;
         self.inputs.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -228,15 +263,35 @@ impl PtyInput {
         {
             bail!("A paste may hold no control characters other than newline and tab");
         }
-        let mut bytes = Vec::with_capacity(text.len() + 13);
-        bytes.extend_from_slice(b"\x1b[200~");
-        bytes.extend_from_slice(text.as_bytes());
-        bytes.extend_from_slice(b"\x1b[201~\r");
+        let bytes = paste_bytes(text);
         if crate::runtime::test_hooks::fail_next_enqueue() {
             bail!("Terminal input was not queued (test fault)");
         }
         let partial = crate::runtime::test_hooks::fail_next_partial();
-        self.enqueue_fenced_request(bytes, epoch, sequence, not_after, partial, true)
+        self.enqueue_fenced_request(bytes, epoch, sequence, not_after, partial, (true, false))
+    }
+
+    /// A force send's paste (`chat.force_send`): as `paste_fenced`, and held
+    /// while force sends are (`hold_force_sends`).
+    pub fn paste_fenced_force(
+        &self,
+        text: &str,
+        epoch: u64,
+        sequence: u64,
+        not_after: Option<u64>,
+    ) -> Result<()> {
+        if text
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+        {
+            bail!("A paste may hold no control characters other than newline and tab");
+        }
+        let bytes = paste_bytes(text);
+        if crate::runtime::test_hooks::fail_next_enqueue() {
+            bail!("Terminal input was not queued (test fault)");
+        }
+        let partial = crate::runtime::test_hooks::fail_next_partial();
+        self.enqueue_fenced_request(bytes, epoch, sequence, not_after, partial, (true, true))
     }
 
     /// `text` typed as keystrokes (never a paste), then Enter `enter_after`
@@ -267,6 +322,7 @@ impl PtyInput {
                 fence: Some(epoch),
                 not_after,
                 prompt: true,
+                force: false,
                 partial: false,
                 enter_after: Some(enter_after),
             })
@@ -280,7 +336,7 @@ impl PtyInput {
         sequence: u64,
         not_after: Option<u64>,
         partial: bool,
-        prompt: bool,
+        (prompt, force): (bool, bool),
     ) -> Result<()> {
         if data.is_empty() || data.len() > MAX_FENCED {
             bail!("Input must contain 1..={MAX_FENCED} bytes");
@@ -292,6 +348,7 @@ impl PtyInput {
                 fence: Some(epoch),
                 not_after,
                 prompt,
+                force,
                 partial,
                 enter_after: None,
             })
@@ -309,6 +366,7 @@ impl PtyInput {
                 fence: None,
                 not_after: None,
                 prompt: false,
+                force: false,
                 partial: false,
                 enter_after: None,
             })
@@ -874,7 +932,7 @@ fn spawn_with_faults(spec: SpawnSpec, faults: ReaderFaults) -> Result<PtySession
     let reader_stopping = stopping.clone();
     let input_epoch = Arc::new(AtomicU64::new(0));
     let writer_epoch = input_epoch.clone();
-    let prompts_held = Arc::new(AtomicBool::new(false));
+    let prompts_held = Arc::new(PromptHolds::default());
     let writer_held = prompts_held.clone();
     std::thread::spawn(move || {
         while let Some(request) = input.blocking_recv() {
@@ -1042,6 +1100,45 @@ mod tests {
                 .write_fenced(vec![0; MAX_FENCED + 1], 4, 4, None)
                 .is_err()
         );
+    }
+
+    /// A question on the screen holds force sends only: a force send's
+    /// paste is held at the writer, a plain prompt's goes as before.
+    #[test]
+    fn a_question_holds_force_sends_only() {
+        let (input, mut queued) = PtyInput::test_channel();
+        input.paste_fenced_force("also this", 0, 1, None).unwrap();
+        input.paste_fenced("go on", 0, 2, None).unwrap();
+        input.hold_force_sends(true);
+        let mut destination = Vec::new();
+        let mut outcomes = Vec::new();
+        while let Ok(request) = queued.0.try_recv() {
+            outcomes.push(write_fenced_request(
+                &mut destination,
+                &input.input_epoch,
+                &input.prompts_held,
+                &request,
+            ));
+        }
+        assert_eq!(
+            outcomes,
+            [
+                FencedOutcome::Held,
+                FencedOutcome::Written(paste_bytes("go on").len())
+            ]
+        );
+        input.hold_force_sends(false);
+        input.paste_fenced_force("also this", 0, 3, None).unwrap();
+        let request = queued.0.try_recv().unwrap();
+        assert!(matches!(
+            write_fenced_request(
+                &mut destination,
+                &input.input_epoch,
+                &input.prompts_held,
+                &request
+            ),
+            FencedOutcome::Written(_)
+        ));
     }
 
     #[test]

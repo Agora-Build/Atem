@@ -23,8 +23,9 @@ use wasm_bindgen::prelude::*;
 
 use crate::error::AtemError;
 use crate::types::{
-    ApprovalChoice, ClientIdentity, ControlFeedPos, ControlRecordBody, DeviceKind, HostClock,
-    KeyAlg, PrincipalKind, PublicKeyData, PushRecipient, PushStage, PushVerifier, SignLabelKind,
+    ApprovalChoice, ClientIdentity, ControlFeedPos, ControlRecordBody, Deliver, DeviceKind,
+    HostClock, KeyAlg, PrincipalKind, PublicKeyData, PushRecipient, PushStage, PushVerifier,
+    SignLabelKind,
 };
 
 type JsResult<T> = Result<T, JsValue>;
@@ -3034,6 +3035,8 @@ impl ClientConnection {
     pub fn release(&self, session_id: String, now_ms: f64) -> JsResult<JsValue> {
         ok(self.0.release(session_id, ms(now_ms)?))
     }
+    /// `deliver` last (`"force_send"` or `undefined`), so a caller of the
+    /// four-argument form is unchanged.
     #[wasm_bindgen(js_name = submitPrompt)]
     pub fn submit_prompt(
         &self,
@@ -3041,10 +3044,17 @@ impl ClientConnection {
         request_id: String,
         text: String,
         now_ms: f64,
+        deliver: Option<String>,
     ) -> JsResult<JsValue> {
+        // `"force_send"`, or `undefined`/`null` for today's prompt.
+        let deliver = match deliver.as_deref() {
+            None => None,
+            Some("force_send") => Some(Deliver::ForceSend),
+            Some(_) => return Err(bad("unknown deliver mode")),
+        };
         ok(self
             .0
-            .submit_prompt(session_id, request_id, text, ms(now_ms)?))
+            .submit_prompt(session_id, request_id, text, deliver, ms(now_ms)?))
     }
     #[wasm_bindgen(js_name = submitInterrupt)]
     pub fn submit_interrupt(

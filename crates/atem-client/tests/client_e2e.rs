@@ -29,7 +29,7 @@ use atem_client::push::{
 };
 use atem_client::restore::{Enrollment, Freshness, RestoreError, RestoreFlow, UserNotice};
 use atem_client::session::client::ReplyOutcome;
-use atem_client::session::wire::{Op, ReceiptState};
+use atem_client::session::wire::{Deliver, Op, ReceiptState};
 use atem_client::{KeyId, SignedObject};
 use serde_json::{Value, json};
 use support::host::{HostConn, HostCore, HostSession};
@@ -403,6 +403,7 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
             SES_A,
             "bbbbbbbb-0000-4000-8000-000000000001",
             "npm test",
+            None,
             now(),
         )
         .unwrap();
@@ -444,6 +445,7 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
             SES_B,
             "bbbbbbbb-0000-4000-8000-000000000002",
             "status?",
+            None,
             now(),
         )
         .unwrap();
@@ -481,6 +483,7 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
             SES_A,
             "bbbbbbbb-0000-4000-8000-000000000003",
             "status?",
+            None,
             now(),
         )
         .unwrap();
@@ -618,6 +621,92 @@ fn a_phone_a_desktop_a_bot_and_a_browser_use_the_host() {
     // The natives never expire.
     let mut pw2 = world.tcp();
     assert!(phone.connect(&mut pw2).is_ok());
+}
+
+/// `chat.force_send` (session-v1 §6): a prompt marked `deliver:
+/// "force_send"` goes only to a host listing the feature, and a hand-built
+/// one too (`send`); the receipt a working agent gives it (`delivered
+/// while busy`, no `result`) reads as any other.
+#[test]
+fn a_force_send_goes_only_to_a_host_listing_it() {
+    let world = World::new(&L);
+    let log = world.log(&L);
+    let now = || world.mono();
+    let phone = Device::native(&world, "dev-phone", log);
+    let mut wire = world.tcp();
+    let mut p = phone.connect(&mut wire).unwrap();
+    assert!(p.welcome().features.iter().any(|f| f == "chat.force_send"));
+    list(&mut p, &mut wire, now());
+    let (_, frame) = p
+        .submit_prompt(
+            SES_A,
+            "bbbbbbbb-0000-4000-8000-0000000000f1",
+            "also run the linter",
+            Some(Deliver::ForceSend),
+            now(),
+        )
+        .unwrap();
+    let ev = exchange(&mut p, &mut wire, &frame, now(), |e| {
+        has_receipt(e, ReceiptState::Completed)
+    });
+    assert!(ev.iter().any(|e| matches!(e, Event::Session(m)
+        if matches!(&m.op, Op::Receipt(r) if r.state == ReceiptState::Completed
+            && r.detail.as_deref() == Some("delivered while busy") && r.result.is_none()))));
+    // A hand-built one names a mode whose feature the welcome lists:
+    // `queue` (reserved for `chat.queue`) isn't, so it is never sent.
+    let binding = serde_json::to_value(p.binding(SES_A, now()).unwrap()).unwrap();
+    let hand_built = |deliver: &str| {
+        json!({"type": "session", "data": {"v": 1, "op": "submit",
+            "id": "11111111-1111-4111-8111-0000000000f9", "binding": binding,
+            "request_id": "bbbbbbbb-0000-4000-8000-0000000000f9", "kind": "prompt",
+            "payload": {"text": "x"}, "deliver": deliver}})
+    };
+    assert_eq!(
+        p.send(&hand_built("queue"), now()).err(),
+        Some(ConnectError::Request("host feature not available"))
+    );
+    // A host without it is never sent the mark: refused before anything is
+    // sealed, and the channel carries on.
+    world.core.lock().unwrap().welcome_override =
+        Some(|w| w.features.retain(|f| f != "chat.force_send"));
+    let mut wire = world.tcp();
+    let mut p = phone.connect(&mut wire).unwrap();
+    list(&mut p, &mut wire, now());
+    assert_eq!(
+        p.submit_prompt(
+            SES_A,
+            "bbbbbbbb-0000-4000-8000-0000000000f2",
+            "also run the linter",
+            Some(Deliver::ForceSend),
+            now(),
+        )
+        .err(),
+        Some(ConnectError::Request("host feature not available"))
+    );
+    let binding = serde_json::to_value(p.binding(SES_A, now()).unwrap()).unwrap();
+    let hand_built = json!({"type": "session", "data": {"v": 1, "op": "submit",
+        "id": "11111111-1111-4111-8111-0000000000fa", "binding": binding,
+        "request_id": "bbbbbbbb-0000-4000-8000-0000000000fa", "kind": "prompt",
+        "payload": {"text": "x"}, "acquire": true, "deliver": "force_send"}});
+    assert_eq!(
+        p.send(&hand_built, now()).err(),
+        Some(ConnectError::Request("host feature not available"))
+    );
+    // (The first connection still holds SES_A's lease.)
+    let (_, frame) = p
+        .submit_prompt(
+            SES_B,
+            "bbbbbbbb-0000-4000-8000-0000000000f3",
+            "also run the linter",
+            None,
+            now(),
+        )
+        .unwrap();
+    let ev = exchange(&mut p, &mut wire, &frame, now(), |e| {
+        has_receipt(e, ReceiptState::Completed)
+    });
+    assert!(ev.iter().any(|e| matches!(e, Event::Session(m)
+        if matches!(&m.op, Op::Receipt(r) if r.detail.as_deref() == Some("done")))));
 }
 
 /// A phone carries a suffix (E7: it removes the bot); the host applies it

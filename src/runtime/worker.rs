@@ -27,8 +27,8 @@ use super::adopt::process_start_time;
 use super::session_model::SignInWatch;
 use super::worker_approvals::{Approvals, Event as ApprovalEvent};
 use super::worker_protocol::{
-    APPROVAL_HANDED, APPROVAL_IN_DIALOG, Activity, BrokerMsg, MAX_LINE, MAX_OUTPUT, WorkerMsg,
-    WorkerRecord, WorkerSpec, b64, decode_broker, encode_worker, write_bytes,
+    APPROVAL_HANDED, APPROVAL_IN_DIALOG, Activity, BrokerMsg, Held, MAX_LINE, MAX_OUTPUT,
+    WorkerMsg, WorkerRecord, WorkerSpec, b64, decode_broker, encode_worker, write_bytes,
 };
 use crate::chat::adapter::{AgentAdapter, AgentEvent, Capabilities, LogItem};
 use crate::chat::approvals::Agent;
@@ -560,6 +560,20 @@ struct Worker {
     /// (`chat::codex::dialog_on_screen`, `chat::claude::dialog_on_screen`):
     /// chat prompts are held.
     dialog_on_screen: bool,
+    /// The agent asks a question on the canonical screen
+    /// (`chat::claude::question_on_screen`, `chat::codex::question_on_screen`):
+    /// force sends are held (an Enter would pick an answer).
+    question_on_screen: bool,
+    /// The agent asks one while it may read ready
+    /// (`chat::codex::ready_question_on_screen`): every chat prompt and
+    /// `model` switch is held.
+    ready_question_on_screen: bool,
+    /// Why chat prompts are held, and whether every one is, as last told to
+    /// the broker (`WorkerMsg::PromptsHeld`).
+    held: (Option<Held>, bool),
+    /// Force sends written to the agent (`paste` with `force_send`): seq →
+    /// (text, when), until their write's outcome.
+    force_pastes: std::collections::HashMap<u64, (String, i64)>,
     share: SharedTerminal,
     /// The agent's output for the session log.
     log: super::session_log::SessionLog,
@@ -745,6 +759,10 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         events: Some(pty.receiver),
         parser: vt100::Parser::new(rows, cols, crate::pty_session::SCROLLBACK_ROWS),
         dialog_on_screen: false,
+        question_on_screen: false,
+        ready_question_on_screen: false,
+        held: (None, false),
+        force_pastes: Default::default(),
         offset: 0,
         dropped: 0,
         has_chat: adapter.is_some(),
@@ -813,6 +831,12 @@ impl Worker {
         conn.send(&WorkerMsg::Activity {
             state: self.activity.0,
             detail: self.activity.1.clone(),
+        });
+        self.held = self.holds_now();
+        let (why, all) = self.held;
+        conn.send(&WorkerMsg::PromptsHeld {
+            why,
+            all: all && why == Some(Held::Question),
         });
         self.conn = Some(conn);
         if self.adapter.is_some() || !self.chat_backlog.is_empty() {
@@ -974,15 +998,28 @@ impl Worker {
                 let start = self.offset;
                 let text = self.share.process(&mut self.parser, &self.input, &bytes);
                 self.log.append(&text);
-                let on_screen: Option<fn(&str) -> bool> = match &self.adapter {
-                    Some(ChatAdapter::Codex(_)) => Some(crate::chat::codex::dialog_on_screen),
-                    Some(ChatAdapter::Claude(_)) => Some(crate::chat::claude::dialog_on_screen),
+                type Check = fn(&str) -> bool;
+                let on_screen: Option<(Check, Check, Check)> = match &self.adapter {
+                    Some(ChatAdapter::Codex(_)) => Some((
+                        crate::chat::codex::dialog_on_screen,
+                        crate::chat::codex::question_on_screen,
+                        crate::chat::codex::ready_question_on_screen,
+                    )),
+                    // Claude asks only during a turn (`AskUserQuestion`,
+                    // `ExitPlanMode`).
+                    Some(ChatAdapter::Claude(_)) => Some((
+                        crate::chat::claude::dialog_on_screen,
+                        crate::chat::claude::question_on_screen,
+                        |_| false,
+                    )),
                     None => None,
                 };
                 if on_screen.is_some() || self.sign_in_watch.is_some() {
                     let contents = self.parser.screen().contents();
-                    if let Some(on_screen) = on_screen {
-                        self.dialog_on_screen = on_screen(&contents);
+                    if let Some((dialog, question, ready_question)) = on_screen {
+                        self.dialog_on_screen = dialog(&contents);
+                        self.question_on_screen = question(&contents);
+                        self.ready_question_on_screen = ready_question(&contents);
                         self.hold_prompts();
                     }
                     if self
@@ -1005,6 +1042,12 @@ impl Worker {
                 }
             }
             Some(PtyEvent::Fenced { sequence, outcome }) => {
+                if let Some((text, at_ms)) = self.force_pastes.remove(&sequence)
+                    && !matches!(outcome, FencedOutcome::Written(_))
+                {
+                    // Not written after all: nothing of the agent's is it.
+                    self.chat.delivered_write_failed(&text, at_ms);
+                }
                 if let Some(model) = self.model_writes.remove(&sequence) {
                     match &outcome {
                         FencedOutcome::Written(_) => self.model_switched(model),
@@ -1032,9 +1075,14 @@ impl Worker {
                         self.dropped += 1;
                         dropped(sequence)
                     }
-                    // A chat prompt reached the writer while Codex waited
-                    // for an approval: nothing written.
-                    FencedOutcome::Held => consumed(sequence, APPROVAL_IN_DIALOG),
+                    // A chat prompt reached the writer while the agent
+                    // waited for an approval or asked a question: nothing
+                    // written.
+                    FencedOutcome::Held => consumed(
+                        sequence,
+                        self.held_why()
+                            .map_or(APPROVAL_IN_DIALOG, Held::consumed_text),
+                    ),
                     FencedOutcome::Failed(error) => WorkerMsg::WriteResult {
                         seq: sequence,
                         ok: false,
@@ -1107,10 +1155,18 @@ impl Worker {
         // Enter would answer it (a release or a hook's end not yet passed
         // on is latched first).
         self.latch_dialogs();
+        let force = matches!(
+            &message,
+            BrokerMsg::Paste {
+                force_send: true,
+                ..
+            }
+        );
         if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
-            && self.prompts_held()
+            && let (Some(why), all) = self.holds_now()
+            && (all || force)
         {
-            self.send(&consumed(*seq, APPROVAL_IN_DIALOG));
+            self.send(&consumed(*seq, why.consumed_text()));
             return false;
         }
         match message {
@@ -1142,10 +1198,27 @@ impl Worker {
                 text,
                 input_epoch,
                 not_after,
+                force_send,
+                request_id,
                 ..
             } => match self.admit(input_epoch) {
-                Ok(()) => match self.input.paste_fenced(&text, input_epoch, seq, not_after) {
-                    Ok(()) => self.input_sent(),
+                Ok(()) => match if force_send {
+                    self.input
+                        .paste_fenced_force(&text, input_epoch, seq, not_after)
+                } else {
+                    self.input.paste_fenced(&text, input_epoch, seq, not_after)
+                } {
+                    Ok(()) => {
+                        if force_send {
+                            // Written while the agent works: its records
+                            // pair with it here as at the broker.
+                            let at_ms = now_ms();
+                            self.chat
+                                .delivered_write(&text, at_ms, Instant::now(), request_id);
+                            self.force_pastes.insert(seq, (text, at_ms));
+                        }
+                        self.input_sent()
+                    }
                     Err(error) => self.send(&failed(seq, error.to_string())),
                 },
                 Err(error) => self.refused(seq, error),
@@ -1295,9 +1368,32 @@ impl Worker {
     }
 
     /// Chat prompts are held at the PTY write boundary while the agent
-    /// waits for an approval, or while its approval dialog is on the screen.
-    fn hold_prompts(&self) {
-        self.input.hold_prompts(self.prompts_held());
+    /// waits for an approval, or while its approval dialog or a question is
+    /// on the screen; the broker hears why on every change.
+    fn hold_prompts(&mut self) {
+        let (why, all) = self.holds_now();
+        // An approval, or a question shown while the agent may read ready,
+        // holds every chat prompt and `model` switch; any other question
+        // force sends only (a prompt to a ready agent keeps today's holds).
+        self.input.hold_prompts(all);
+        self.input.hold_force_sends(why == Some(Held::Question));
+        if (why, all) != self.held {
+            self.held = (why, all);
+            self.send(&WorkerMsg::PromptsHeld {
+                why,
+                all: all && why == Some(Held::Question),
+            });
+        }
+    }
+
+    /// Why chat prompts are held now, and whether every one is (`holds`).
+    fn holds_now(&self) -> (Option<Held>, bool) {
+        let why = self.held_why();
+        holds(
+            why == Some(Held::Approval),
+            why == Some(Held::Question),
+            self.ready_question_on_screen,
+        )
     }
 
     /// A chat prompt must not be written now: the agent waits for an
@@ -1307,13 +1403,28 @@ impl Worker {
     /// its dialog is on the screen. The session's status is the agent's own
     /// (for Claude, its Notification ~6 s later): a prompt the broker
     /// admits meanwhile is refused here, with nothing written.
-    fn prompts_held(&self) -> bool {
-        self.dialog_on_screen
+    ///
+    /// Or the agent asks a question (an Enter would pick an answer): one on
+    /// the screen, or Claude's question tool call (`AskUserQuestion`,
+    /// `ExitPlanMode`) whose PreToolUse was read and whose call hasn't
+    /// ended. An approval is named first.
+    fn held_why(&self) -> Option<Held> {
+        let approval = self.dialog_on_screen
             || match &self.adapter {
                 Some(ChatAdapter::Codex(codex)) => codex.waiting(),
                 Some(ChatAdapter::Claude(_)) => !self.open_approvals.is_empty(),
                 None => false,
-            }
+            };
+        let question = self.question_on_screen
+            || self.ready_question_on_screen
+            || matches!(&self.adapter, Some(ChatAdapter::Claude(claude)) if claude.question_open());
+        if approval {
+            Some(Held::Approval)
+        } else if question {
+            Some(Held::Question)
+        } else {
+            None
+        }
     }
 
     /// Every waiting hook gets "no decision"; the ones released now.
@@ -1631,6 +1742,7 @@ impl Worker {
             self.chat.on_event(event, now, input_count);
         }
         self.chat.tick(Instant::now());
+        self.chat.delivery_tick(Instant::now(), now);
         let changed = capabilities != self.capabilities;
         self.capabilities = capabilities;
         self.chat_backlog.push(events, log, input_count);
@@ -1874,6 +1986,20 @@ pub async fn run_worker(state: PathBuf, session_id: String) -> Result<()> {
     served
 }
 
+/// Why chat prompts are held, and whether every one (and every `model`
+/// switch) is: an approval always; a question shown while the agent may
+/// read ready (`ready_question`) too; any other question holds force sends
+/// only.
+fn holds(approval: bool, question: bool, ready_question: bool) -> (Option<Held>, bool) {
+    if approval {
+        (Some(Held::Approval), true)
+    } else if question || ready_question {
+        (Some(Held::Question), ready_question)
+    } else {
+        (None, false)
+    }
+}
+
 #[cfg(test)]
 mod approval_settings_tests {
     use super::*;
@@ -2014,5 +2140,23 @@ mod approval_settings_tests {
         );
         assert!(matches!(bad.adapter, Some(ChatAdapter::Codex(_))));
         assert_eq!(std::fs::read_to_string(&hooks).unwrap(), "not json");
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    /// An approval holds every chat prompt and `model` switch; a question
+    /// shown while the agent may read ready (Codex's plan and rate-limit
+    /// prompts) too; any other question force sends only.
+    #[test]
+    fn what_each_sign_holds() {
+        assert_eq!(holds(false, false, false), (None, false));
+        assert_eq!(holds(true, false, false), (Some(Held::Approval), true));
+        assert_eq!(holds(true, true, true), (Some(Held::Approval), true));
+        assert_eq!(holds(false, true, false), (Some(Held::Question), false));
+        assert_eq!(holds(false, true, true), (Some(Held::Question), true));
+        assert_eq!(holds(false, false, true), (Some(Held::Question), true));
     }
 }

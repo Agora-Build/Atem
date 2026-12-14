@@ -25,6 +25,20 @@ these (up to 100 KB per line), so the reader must not assume small lines.
 - `session-after-clear.jsonl`: transcript `0e5a8679-f18d-4d65-ba20-58c30c004ad4`
   created by `/clear` (new session id; `SessionStart` `source:"clear"`).
 
+- `queued-during-tool.jsonl`, `queued-during-text.jsonl` (Claude Code
+  2.1.302, captured 2026-12-14 by `tests/force_send_capture.rs`; only the
+  `user`, `assistant`, `queue-operation`, `queued_command` attachment and
+  turn-end `system` lines, each cut to the fields the reader may use, the
+  session id replaced, thinking signatures `<redacted>`, long texts
+  shortened): input written while a turn runs. Claude queues it
+  (`queue-operation enqueue`; its `UserPromptSubmit` hook fires then, its
+  `prompt_id` the running turn's). During a tool it is taken into the turn
+  at the next tool boundary: an `attachment` of type `queued_command`
+  (`commandMode: "prompt"`, `prompt`, stamped at the enqueue) and a
+  `queue-operation remove` (`absorbed_mid_turn`), no user entry. During text
+  it waits for the turn's end, then is a user entry of its own
+  (`promptSource: "queued"`, a new `promptId`, no hook of its own).
+
 ## Hook events (stdin JSON; all arrive as `<name>.json` files)
 
 Common to all: `session_id`, `transcript_path` (absolute,

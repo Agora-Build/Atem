@@ -97,6 +97,60 @@ pub fn dialog_on_screen(text: &str) -> bool {
     DIALOG_ON_SCREEN.iter().any(|line| text.contains(line))
 }
 
+/// What Codex 0.173 draws when it asks the user something an Enter would
+/// answer (its UI strings, read from the binary; Atem's reading, not a
+/// captured screen), shown during a turn: `request_user_input`'s question
+/// view ("None of the above", "Optionally, add details in notes (tab)"),
+/// the permissions request ("Would you like to grant these permissions?"),
+/// the network-access request ("Do you want to approve network access
+/// to") and the prompt to send input to a terminal ("Would you like to
+/// send input to terminal"). Codex 0.163 has the approval dialogs only.
+/// Its hooks and rollout as captured record none of these, so the screen
+/// is the only sign.
+const QUESTION_ON_SCREEN: [&[&str]; 4] = [
+    &["None of the above", "add details in notes"],
+    &["Would you like to grant these permissions?"],
+    &["Do you want to approve network access to"],
+    &["Would you like to send input to terminal"],
+];
+
+/// The prompts Codex 0.173 shows after its turn ended, while it reads
+/// ready (from the binary, as above): "Implement this plan?" ("Yes,
+/// implement this plan", "No, stay in Plan mode") and the rate-limit
+/// prompt ("Approaching rate limits": "Switch to another model now" /
+/// "Keep current model").
+const READY_QUESTION_ON_SCREEN: [&[&str]; 2] = [
+    &["Yes, implement this plan", "stay in Plan mode"],
+    &[
+        "Approaching rate limits",
+        "Switch to another model now",
+        "Keep current model",
+    ],
+];
+
+/// The screen shows one of `patterns`, each line of it.
+fn shows(patterns: &[&[&str]], text: &str) -> bool {
+    patterns
+        .iter()
+        .any(|lines| lines.iter().all(|line| text.contains(line)))
+}
+
+/// The screen shows Codex asking the user a question (or whether to
+/// implement its plan, or switch models): a force send's Enter would pick
+/// an answer, so force sends are held (and refused). It only ever adds a
+/// hold.
+pub fn question_on_screen(text: &str) -> bool {
+    shows(&QUESTION_ON_SCREEN, text) || ready_question_on_screen(text)
+}
+
+/// The screen shows a prompt Codex asks while it reads ready (its plan or
+/// rate-limit prompt): any chat prompt's or `model` switch's Enter would
+/// pick an answer (on the plan prompt, start coding), so every one is held,
+/// as during an approval dialog.
+pub fn ready_question_on_screen(text: &str) -> bool {
+    shows(&READY_QUESTION_ON_SCREEN, text)
+}
+
 /// `$CODEX_HOME`, else `~/.codex`.
 pub fn codex_home() -> PathBuf {
     #[cfg(test)]

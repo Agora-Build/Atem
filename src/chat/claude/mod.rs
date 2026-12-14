@@ -37,6 +37,10 @@ pub struct ClaudeAdapter {
     withdrawn: Option<String>,
     /// The launch registers the approval hook (`[claude] approvals_hook`).
     approvals: bool,
+    /// Question tool calls (`QUESTION_TOOLS`) whose PreToolUse was read and
+    /// whose call hasn't ended (its PostToolUse, the turn's end or an
+    /// interrupt): their selector takes the terminal's Enter.
+    questions: std::collections::HashSet<String>,
 }
 
 impl ClaudeAdapter {
@@ -52,6 +56,29 @@ impl ClaudeAdapter {
             session_started: false,
             withdrawn: None,
             approvals: true,
+            questions: Default::default(),
+        }
+    }
+
+    /// A question tool call is open: Claude shows its selector, where a
+    /// chat prompt's Enter would pick an answer.
+    pub fn question_open(&self) -> bool {
+        !self.questions.is_empty()
+    }
+
+    /// Follows the question tool calls through the hook events.
+    fn track_questions(&mut self, json: &serde_json::Value) {
+        let s = |k: &str| json.get(k).and_then(serde_json::Value::as_str);
+        let id = s("tool_use_id").unwrap_or("?").to_string();
+        match s("hook_event_name") {
+            Some("PreToolUse") if s("tool_name").is_some_and(|t| QUESTION_TOOLS.contains(&t)) => {
+                self.questions.insert(id);
+            }
+            Some("PostToolUse" | "PostToolUseFailure") => {
+                self.questions.remove(&id);
+            }
+            Some("Stop" | "SessionStart") => self.questions.clear(),
+            _ => {}
         }
     }
 
@@ -71,6 +98,31 @@ impl ClaudeAdapter {
 /// worker's open approvals; it only ever adds a hold.
 pub fn dialog_on_screen(text: &str) -> bool {
     text.contains("Esc to cancel") && text.contains("Do you want to")
+}
+
+/// Claude Code's tools that ask the user in the terminal: their selector
+/// takes the next Enter as the answer.
+pub const QUESTION_TOOLS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
+
+/// What Claude Code 2.1.302 draws for a question (its UI strings; Atem's
+/// reading, not a captured screen): `AskUserQuestion`'s options end with
+/// "N. Chat about this" above "Enter to select", its review asks "Ready to
+/// submit your answers?", and the plan-mode exit offers "No, keep
+/// planning".
+const QUESTION_ON_SCREEN: [&[&str]; 3] = [
+    &[". Chat about this", "Enter to select"],
+    &["Ready to submit your answers?"],
+    &["No, keep planning"],
+];
+
+/// The screen shows Claude Code's question selector or plan-mode prompt: a
+/// chat prompt's Enter would pick an answer, so prompts are held (and a
+/// force send refused). A backstop beside the question tool call's hooks;
+/// it only ever adds a hold.
+pub fn question_on_screen(text: &str) -> bool {
+    QUESTION_ON_SCREEN
+        .iter()
+        .any(|lines| lines.iter().all(|line| text.contains(line)))
 }
 
 pub fn prepare_chat(
@@ -159,6 +211,7 @@ impl AgentAdapter for ClaudeAdapter {
         let read = reader.poll();
         let lost = reader.take_lost();
         for raw in read.into_iter().flatten() {
+            self.track_questions(&raw.json);
             incoming.extend(hooks::read_hook(&raw));
         }
         if !lost.is_empty() {
@@ -223,12 +276,19 @@ impl AgentAdapter for ClaudeAdapter {
             items.extend(reader.poll());
         }
         for item in &items {
-            if let LogItem::Problem {
-                detail,
-                fatal: true,
-            } = item
-            {
-                self.withdrawn.get_or_insert_with(|| detail.clone());
+            match item {
+                LogItem::Problem {
+                    detail,
+                    fatal: true,
+                } => {
+                    self.withdrawn.get_or_insert_with(|| detail.clone());
+                }
+                // Esc at the selector (or any interrupt) ends the call.
+                LogItem::TurnEnded {
+                    outcome: crate::chat::adapter::Outcome::Interrupted,
+                    ..
+                } => self.questions.clear(),
+                _ => {}
             }
         }
         items

@@ -77,14 +77,16 @@ use crate::app::App;
 use crate::app::hosted::refusal;
 use crate::chat::adapter::{ApprovalCard, ApprovalCardState};
 use crate::chat::history::{self, Conversations, HistoryCall, HistoryKey, Opening, is_card};
-use crate::chat::session::{Out, State as ChatState};
+use crate::chat::session::{Out, State as ChatState, Submitted as ChatSubmitted};
 use crate::chat::wire::{self as chat_wire, ChatEnvelope, CloseReason, Inbound};
 use crate::session::{Provider, SessionId};
 use crate::session_protocol::file_journal::FileJournal;
 use crate::session_protocol::host::{
-    AdoptedChat, Attach, ChatReply, DETAIL_TURN_DONE, DETAIL_TURN_INTERRUPTED, DispatchReport,
-    Effect, HostConfig, HostContext, HostInterrupt, LEASE_EPOCH_BLOCK, LEASE_MS, Origin,
-    RECONCILE_MS, Reconciled, SessionHost, SessionSpec, random_ids, reconcile_turn,
+    AdoptedChat, Attach, ChatReply, DETAIL_APPROVAL_WAITING, DETAIL_DELIVERED_WHILE_BUSY,
+    DETAIL_QUESTION_ON_SCREEN, DETAIL_RESTART_TO_FORCE_SEND, DETAIL_TASK_RUNNING, DETAIL_TURN_DONE,
+    DETAIL_TURN_INTERRUPTED, DispatchReport, Effect, HostConfig, HostContext, HostInterrupt,
+    LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS, Reconciled, SessionHost, SessionSpec,
+    random_ids, reconcile_turn,
 };
 use crate::session_protocol::journal::TurnIds;
 use crate::session_protocol::membership::{
@@ -439,6 +441,10 @@ enum Pending {
         process_gen: String,
     },
     Prompt(String),
+    /// A force send written into a working agent's input (`chat.force_send`):
+    /// its receipt completes once the worker reports the write (`delivered
+    /// while busy`, no `result`).
+    Delivered(String),
     Interrupt(String),
     /// A `model` switch's keys (designs/agent-auth.md §5): its answer
     /// completes the receipt.
@@ -546,6 +552,12 @@ struct PerSession {
     state: BrokerState,
     activity: Option<WorkerActivity>,
     remote: VecDeque<RemoteWrite>,
+    /// What the host was last told refuses a force send
+    /// (`set_force_send_block`).
+    force_block: Option<&'static str>,
+    /// What the host was last told refuses every chat prompt and `model`
+    /// switch (`set_prompt_block`).
+    prompt_block: Option<&'static str>,
 }
 
 /// An approval the host opened, as the worker knows it.
@@ -641,6 +653,11 @@ pub struct HostBridge {
     /// the state dump (a test counts the writes themselves).
     #[cfg(debug_assertions)]
     host_interrupt_writes: u64,
+    /// Debug builds: the chat-paste hook's writes waiting for their
+    /// worker's answer, (session, sequence) → the hook's file name
+    /// (`ATEM_TEST_CHAT_PASTE`).
+    #[cfg(debug_assertions)]
+    test_pastes: HashMap<(String, u64), String>,
     /// Host-work's prompts `executing` at the start, waiting for their
     /// adopted worker's chat (`reconcile_host_work`): request id → what is
     /// reconciled.
@@ -1009,6 +1026,8 @@ impl HostBridge {
             drive_interrupt_reports: Vec::new(),
             #[cfg(debug_assertions)]
             host_interrupt_writes: 0,
+            #[cfg(debug_assertions)]
+            test_pastes: HashMap::new(),
             reconciling: BTreeMap::new(),
             #[cfg(debug_assertions)]
             drive_go: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -2164,6 +2183,8 @@ impl HostBridge {
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        self.chat_paste_pass(&mut cx);
         self.worker_reports(&mut cx);
         self.app_refusals(&mut app.hosted);
         let now = self.clock.now();
@@ -3161,6 +3182,41 @@ impl HostBridge {
         }
     }
 
+    // ── The chat-paste hook (debug builds, `ATEM_TEST_CHAT_PASTE`) ──
+
+    /// Pastes each text the hook asks for into its session as a chat
+    /// prompt is pasted (`BrokerSession::paste`), after the prompt's text
+    /// rules but without the chat's other checks (`ChatSession::submit`:
+    /// the agent may be busy, nothing is recorded): what a prompt written
+    /// during a turn does (`tests/force_send_capture.rs`). The write's
+    /// answer is reported by `write_result`.
+    #[cfg(debug_assertions)]
+    fn chat_paste_pass(&mut self, cx: &mut Cx) {
+        use super::test_hooks;
+        for paste in test_hooks::chat_pastes() {
+            let mut line = json!({"file": paste.file});
+            let pasted = paste.what.and_then(|(sid, text)| {
+                crate::chat::session::clean_prompt(&text).map_err(str::to_string)?;
+                let session = session_of(cx, &sid)
+                    .filter(|s| s.is_live())
+                    .ok_or_else(|| "no such live session".to_string())?;
+                let seq = session.paste(&text, None).map_err(|e| e.to_string())?;
+                Ok((sid, seq, crate::pty_session::paste_bytes(&text)))
+            });
+            match pasted {
+                Ok((sid, seq, bytes)) => {
+                    line["session_id"] = sid.clone().into();
+                    line["seq"] = seq.into();
+                    line["bytes"] = String::from_utf8_lossy(&bytes).into();
+                    self.test_pastes.insert((sid, seq), paste.file);
+                }
+                Err(error) => line["error"] = error.into(),
+            }
+            line["at_ms"] = wall_ms().into();
+            test_hooks::chat_pasted(&line);
+        }
+    }
+
     // ── The drive hook (debug builds, `ATEM_TEST_HOST_WORK_DRIVE`) ──
     // The delegated fixtures play host-work's side (session-v1 R9.14)
     // through these, as its dispatcher and its interrupt intents do.
@@ -3409,6 +3465,9 @@ impl HostBridge {
                 let generation = session.chat.generation().to_string();
                 // A `model` switch's keys still going count as typed.
                 let input_count = session.draft_count();
+                if self.host.is_force_send(request_id) {
+                    return self.dispatch_force_send(request_id, sid, text, not_after, cx);
+                }
                 let text =
                     match session
                         .chat
@@ -3500,6 +3559,84 @@ impl HostBridge {
                     Err(_) => Some(DispatchReport::FailedNoEffect),
                 }
             }
+        }
+    }
+
+    /// A force send (`deliver: "force_send"`): the agent ready, today's
+    /// prompt (its receipt follows the turn); working (or a prompt
+    /// pending), its text written into the agent's input now, through the
+    /// same fenced write (input epoch, lease deadline), its receipt
+    /// completed once the worker reports the write (`write_result`).
+    /// Refused with the chat's text when it can't go (Codex before its first
+    /// prompt, an approval waiting, unsent terminal input).
+    fn dispatch_force_send(
+        &mut self,
+        request_id: &str,
+        sid: &str,
+        text: &str,
+        not_after: Option<u64>,
+        cx: &mut Cx,
+    ) -> Option<DispatchReport> {
+        let session = session_of(cx, sid)?;
+        // A worker from a build before force send can't hold one for a
+        // question: to a working agent, none goes.
+        if !session.prompts_announced && !session.chat.takes_prompt() {
+            return Some(DispatchReport::Refused {
+                detail: DETAIL_RESTART_TO_FORCE_SEND.into(),
+            });
+        }
+        let generation = session.chat.generation().to_string();
+        let input_count = session.draft_count();
+        let submitted =
+            match session
+                .chat
+                .submit_force(request_id, &generation, text, input_count, false)
+            {
+                Ok(submitted) => submitted,
+                Err(outs) => {
+                    let detail = outs.iter().find_map(|o| match o {
+                        Out::Error { text, .. } => Some(text.clone()),
+                        _ => None,
+                    });
+                    return Some(match detail {
+                        Some(detail) => DispatchReport::Refused { detail },
+                        None => DispatchReport::FailedNoEffect,
+                    });
+                }
+            };
+        let sent_ms = wall_ms() as i64;
+        match submitted {
+            ChatSubmitted::Turn(text) => match session.paste(&text, not_after) {
+                Ok(seq) => {
+                    session
+                        .chat
+                        .mark_pasted(request_id, Instant::now(), sent_ms);
+                    self.pending
+                        .insert((sid.to_string(), seq), Pending::Prompt(request_id.into()));
+                    self.prompts.insert(request_id.into(), sid.to_string());
+                    None
+                }
+                Err(error) => {
+                    session.chat.paste_failed(request_id, &error.to_string());
+                    Some(DispatchReport::FailedNoEffect)
+                }
+            },
+            ChatSubmitted::Busy(text) => match session.paste_force(&text, not_after, request_id) {
+                Ok(seq) => {
+                    session
+                        .chat
+                        .mark_delivered(request_id, Instant::now(), sent_ms);
+                    self.pending.insert(
+                        (sid.to_string(), seq),
+                        Pending::Delivered(request_id.into()),
+                    );
+                    None
+                }
+                Err(error) => {
+                    session.chat.delivery_failed(request_id, &error.to_string());
+                    Some(DispatchReport::FailedNoEffect)
+                }
+            },
         }
     }
 
@@ -3614,6 +3751,8 @@ impl HostBridge {
                 state: BrokerState::Running,
                 activity: None,
                 remote: VecDeque::new(),
+                force_block: None,
+                prompt_block: None,
             },
         );
     }
@@ -3650,6 +3789,26 @@ impl HostBridge {
             self.revokes.retain(|_, (s, _)| s != sid);
             self.exec(effects, cx);
             return;
+        }
+        // Why a force send is refused now (`busy`): an Enter would answer
+        // what the agent shows (an approval waiting, its dialog or a
+        // question on the screen).
+        let task = self.view_pauses.contains_key(sid);
+        let block = (state == BrokerState::Running)
+            .then(|| force_send_block(session, task))
+            .flatten();
+        if per.force_block != block {
+            per.force_block = block;
+            self.host.set_force_send_block(sid, block);
+        }
+        // Why every chat prompt and `model` switch is refused now: a
+        // question an Enter would answer while the agent may read ready.
+        let block = (state == BrokerState::Running)
+            .then(|| prompt_block(session))
+            .flatten();
+        if per.prompt_block != block {
+            per.prompt_block = block;
+            self.host.set_prompt_block(sid, block);
         }
         if state == BrokerState::Running && per.activity != Some(activity) {
             per.activity = Some(activity);
@@ -3819,6 +3978,13 @@ impl HostBridge {
     }
 
     fn write_result(&mut self, sid: &str, result: WriteOutcome, cx: &mut Cx) {
+        #[cfg(debug_assertions)]
+        if let Some(file) = self.test_pastes.remove(&(sid.to_string(), result.seq)) {
+            super::test_hooks::chat_pasted(&json!({"file": file, "seq": result.seq,
+                "ok": result.ok, "dropped": result.dropped, "no_effect": result.no_effect,
+                "consumed": result.consumed, "error": result.error, "at_ms": wall_ms()}));
+            return;
+        }
         let Some(pending) = self.pending.remove(&(sid.to_string(), result.seq)) else {
             return;
         };
@@ -3861,6 +4027,32 @@ impl HostBridge {
                     let effects = self.host.dispatch_report(&request_id, report);
                     self.exec(effects, cx);
                 }
+            }
+            Pending::Delivered(request_id) => {
+                let report = if result.consumed {
+                    // Held at the write boundary: an approval or a question
+                    // took the screen meanwhile (the worker says which).
+                    DispatchReport::Refused {
+                        detail: result
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| super::worker_protocol::APPROVAL_IN_DIALOG.into()),
+                    }
+                } else {
+                    failure.unwrap_or(DispatchReport::Completed {
+                        detail: Some(DETAIL_DELIVERED_WHILE_BUSY.into()),
+                        turn_id: None,
+                        user_message_id: None,
+                    })
+                };
+                if !matches!(report, DispatchReport::Completed { .. })
+                    && let Some(session) = session_of(cx, sid)
+                {
+                    let reason = result.error.unwrap_or_else(|| "not written".into());
+                    session.chat.delivery_failed(&request_id, &reason);
+                }
+                let effects = self.host.dispatch_report(&request_id, report);
+                self.exec(effects, cx);
             }
             Pending::HostInterrupt(request_id) => {
                 self.interrupt_reported(request_id, interrupt_report(&result));
@@ -5286,6 +5478,43 @@ fn reconciled(s: Option<&BrokerSession>, r: &Reconciling, expired: bool) -> Reco
         },
     };
     reconcile_turn(&r.turn, &chat, expired)
+}
+
+/// Why a force send to `session` is refused now (`busy`): a task's turn
+/// may run there (`task`: a framed task prompt's pause holds, durable
+/// across a restart); an approval waits, or the agent's own dialog is on
+/// the screen; a question shown while the agent may read ready
+/// (`prompt_block`); while the agent works (a prompt to a ready one is
+/// today's, with today's holds), any other question on the screen, or a
+/// worker from a build before force send (it never said why it holds
+/// prompts, and can't hold a force send for a question). `None` while
+/// nothing would take the Enter.
+fn force_send_block(session: &BrokerSession, task: bool) -> Option<&'static str> {
+    use super::worker_protocol::Held;
+    if task {
+        return Some(DETAIL_TASK_RUNNING);
+    }
+    if !session.chat_v1 {
+        return None;
+    }
+    let busy = !session.chat.takes_prompt();
+    match session.held {
+        Some(Held::Approval) => Some(DETAIL_APPROVAL_WAITING),
+        Some(Held::Question) if busy || session.held_all => Some(DETAIL_QUESTION_ON_SCREEN),
+        _ if session.chat.status().state == ChatState::Waiting => Some(DETAIL_APPROVAL_WAITING),
+        _ if busy && !session.prompts_announced => Some(DETAIL_RESTART_TO_FORCE_SEND),
+        _ => None,
+    }
+}
+
+/// Why every chat prompt and `model` switch to `session` is refused now
+/// (`busy`), as an approval dialog holds them: the agent asks a question an
+/// Enter would answer while it may read ready (Codex's plan and rate-limit
+/// prompts: `prompts_held`'s `all`). Any other question holds force sends
+/// only (`force_send_block`).
+pub(super) fn prompt_block(session: &BrokerSession) -> Option<&'static str> {
+    use super::worker_protocol::Held;
+    (session.held == Some(Held::Question) && session.held_all).then_some(DETAIL_QUESTION_ON_SCREEN)
 }
 
 /// §6: what a failed host write proves (`None`: it was written).

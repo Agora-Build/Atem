@@ -233,7 +233,7 @@ fn queue_prompt(
     assert!(router.list(handle, attached).contains(&sid.to_string()));
     let request = uuid::Uuid::new_v4().to_string();
     let (_, frame) = attached
-        .submit_prompt(sid, &request, "run the tests", client_ms())
+        .submit_prompt(sid, &request, "run the tests", None, client_ms())
         .unwrap();
     router.frame(handle, &frame);
     for _ in 0..8 {

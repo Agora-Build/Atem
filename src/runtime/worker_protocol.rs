@@ -36,6 +36,37 @@ pub const APPROVAL_HANDED: &str = "the approval was handed to the terminal; not 
 /// answer it.
 pub const APPROVAL_IN_DIALOG: &str =
     "the agent's approval dialog is open in the terminal; answer it there; not written";
+/// Why a chat prompt (`paste`) was consumed: the agent asks a question on
+/// the screen (Claude's `AskUserQuestion` or plan-mode selector, Codex's
+/// question or plan prompt), and the paste's Enter would pick an answer.
+pub const QUESTION_IN_TERMINAL: &str =
+    "the agent is asking a question in the terminal; answer it there; not written";
+
+/// Why the worker holds chat prompts back now (`prompts_held`): an Enter
+/// would answer what the agent shows. Read by name: a value a broker
+/// doesn't know fails the line, so a new kind of hold is a flag beside it
+/// (`all`), never a new value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Held {
+    /// An approval waits, or the agent's own approval dialog is on the
+    /// screen.
+    Approval,
+    /// A question on the screen (`chat::claude::question_on_screen`,
+    /// `chat::codex::question_on_screen`, or Claude's question tool call
+    /// open).
+    Question,
+}
+
+impl Held {
+    /// The `write_result` error of a chat prompt consumed while held.
+    pub fn consumed_text(self) -> &'static str {
+        match self {
+            Held::Approval => APPROVAL_IN_DIALOG,
+            Held::Question => QUESTION_IN_TERMINAL,
+        }
+    }
+}
 /// The local frontend's notice when a tool like a waiting approval's call
 /// ran: it may have been answered in the agent's own dialog, which only the
 /// person there can say. The frontend puts its prefix for `{prefix}`.
@@ -197,6 +228,15 @@ pub enum BrokerMsg {
         not_after: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         release_approvals: bool,
+        /// A force send written while the agent works (`chat.force_send`):
+        /// the worker's chat pairs the agent's records of it
+        /// (`ChatSession::delivered_write`). An older worker ignores it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force_send: bool,
+        /// A force send's request: the worker's chat names it on the
+        /// agent's record of it (an adopting broker's history then does).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     /// A `model` switch (designs/agent-auth.md §5): `/model <model>` typed
     /// as keys, then Enter (`PtyInput::keys_fenced`), under the same rules
@@ -535,6 +575,21 @@ pub enum WorkerMsg {
     SignIn {
         needed: bool,
     },
+    /// Chat prompts are held back now, and why (`None`: no longer): sent on
+    /// every change and on connecting. The broker refuses a force send
+    /// meanwhile (`busy`) rather than have it consumed.
+    PromptsHeld {
+        why: Option<Held>,
+        /// A question that holds every chat prompt and `model` switch, to
+        /// a ready agent too (Codex's plan and rate-limit prompts, shown
+        /// after a turn ended), which the broker refuses too; else a
+        /// question holds force sends only (an approval always holds every
+        /// one). Written only when on: a worker from before it never says
+        /// it, and a broker from before it ignores it (the worker still
+        /// holds every prompt at the write boundary).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all: bool,
+    },
     /// The agent's permission prompt waits for a decision (its hook runs):
     /// what the card shows, redacted (`worker_approvals`). Sent only while a
     /// broker is connected; `always_rules` are the agent's own suggestions
@@ -725,6 +780,8 @@ mod tests {
                 input_epoch: 3,
                 not_after: None,
                 release_approvals: false,
+                force_send: false,
+                request_id: None,
             },
             BrokerMsg::write_until(5, b"x", 3, Some(123_456_789), true),
             BrokerMsg::Paste {
@@ -733,6 +790,8 @@ mod tests {
                 input_epoch: 3,
                 not_after: Some(987_654_321),
                 release_approvals: true,
+                force_send: true,
+                request_id: Some("f1".into()),
             },
             BrokerMsg::SetInputEpoch { epoch: 4 },
             BrokerMsg::Resize {
@@ -809,6 +868,18 @@ mod tests {
                 sign_in: true,
             },
             WorkerMsg::SignIn { needed: false },
+            WorkerMsg::PromptsHeld {
+                why: Some(Held::Question),
+                all: false,
+            },
+            WorkerMsg::PromptsHeld {
+                why: Some(Held::Question),
+                all: true,
+            },
+            WorkerMsg::PromptsHeld {
+                why: None,
+                all: false,
+            },
             WorkerMsg::output(b"x", 9),
             WorkerMsg::Screen {
                 restore: b64(b"\x1bc"),
@@ -893,6 +964,49 @@ mod tests {
         }
     }
 
+    /// `prompts_held` across builds: a worker from before `all` (a
+    /// question holding force sends only) decodes with it off; a question
+    /// holding every prompt decodes in a broker from before `all` (its
+    /// unknown field ignored: it refuses force sends, and the worker still
+    /// holds every prompt at the write boundary); `all` is written only when
+    /// on, so the line is otherwise unchanged.
+    #[test]
+    fn prompts_held_reads_across_builds() {
+        let older = r#"{"v":1,"op":"prompts_held","why":"question"}"#;
+        assert_eq!(
+            decode_worker(older).unwrap(),
+            WorkerMsg::PromptsHeld {
+                why: Some(Held::Question),
+                all: false,
+            }
+        );
+        assert_eq!(
+            encode_worker(&WorkerMsg::PromptsHeld {
+                why: Some(Held::Question),
+                all: false,
+            })
+            .trim_end(),
+            older
+        );
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum Before {
+            PromptsHeld { why: Option<Held> },
+        }
+        let line = encode_worker(&WorkerMsg::PromptsHeld {
+            why: Some(Held::Question),
+            all: true,
+        });
+        assert!(line.contains(r#""all":true"#), "{line}");
+        let value = parse_line(&line).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Before>(value).unwrap(),
+            Before::PromptsHeld {
+                why: Some(Held::Question)
+            }
+        );
+    }
+
     #[test]
     fn versions_and_bounds_are_checked() {
         assert!(decode_broker(r#"{"v":2,"op":"stop"}"#).is_err());
@@ -921,6 +1035,8 @@ mod tests {
             input_epoch: 0,
             not_after: None,
             release_approvals: false,
+            force_send: false,
+            request_id: None,
         };
         assert!(decode_broker(&encode_broker(&paste(MAX_PASTE))).is_ok());
         assert!(decode_broker(&encode_broker(&paste(MAX_PASTE + 1))).is_err());
@@ -967,6 +1083,8 @@ mod tests {
             input_epoch: 0,
             not_after: None,
             release_approvals: false,
+            force_send: false,
+            request_id: None,
         };
         let deny = BrokerMsg::ApprovalDecision {
             request_id: "a1".into(),

@@ -183,7 +183,7 @@ fn a_release_admits_a_fresh_hello_and_restores_no_lease_or_command() {
         let rid = uuid::Uuid::new_v4().to_string();
         let sid = rig.sid.as_str().to_string();
         let (_, frame) = channel
-            .submit_prompt(&sid, &rid, "QUEUED_BEFORE_THE_HOLD", 1)
+            .submit_prompt(&sid, &rid, "QUEUED_BEFORE_THE_HOLD", None, 1)
             .unwrap();
         hf_send(&mut rig, "bot-1", &frame);
         assert_eq!(
@@ -437,7 +437,7 @@ fn hf_queued_prompt(
     rig.bridge.host.hold_dispatch(true);
     let rid = uuid::Uuid::new_v4().to_string();
     let sid = rig.sid.as_str().to_string();
-    let (_, frame) = channel.submit_prompt(&sid, &rid, text, 1).unwrap();
+    let (_, frame) = channel.submit_prompt(&sid, &rid, text, None, 1).unwrap();
     hf_send(rig, handle, &frame);
     assert_eq!(
         rig.bridge.host.receipt(&rid).map(|r| r.state),

@@ -51,6 +51,11 @@ const RECEIPT_GONE: &str = "receipt no longer available";
 /// the outcome `interrupted`): it awaits its result like any other.
 const TURN_INTERRUPTED: &str = "turn interrupted";
 
+/// A task held back while the agent asks something an Enter would answer
+/// as it may read ready (Codex's plan and rate-limit prompts): its prompt
+/// would be refused (`prompt_block`), so it waits.
+const QUESTION_WAIT: &str = "waiting for the question in the terminal to be answered";
+
 #[path = "agent_auth_bridge.rs"]
 mod agent_auth_bridge;
 pub use agent_auth_bridge::{Prepared, Ready, SignInWait};
@@ -3473,6 +3478,15 @@ impl HostBridge {
                             Some(s) if s.chat.has_unsent_input(s.draft_count()) => {
                                 Some("terminal has unsent input")
                             }
+                            Some(s)
+                                if super::prompt_block(s).is_some()
+                                    || self
+                                        .host
+                                        .prompt_block(&r.task.target.session_id)
+                                        .is_some() =>
+                            {
+                                Some(QUESTION_WAIT)
+                            }
                             Some(_)
                                 if self.host.lease_holder(&r.task.target.session_id).is_some() =>
                             {
@@ -3555,6 +3569,8 @@ impl HostBridge {
                 self.clock.now(),
             );
             self.exec(effects, cx);
+            // Its turn is a task's: no force send goes into it.
+            self.host.mark_task(&r.status.receipt_id);
             // No receipt after a persisted intent remains uncertain, never replayed.
             r.status.state = if self.host.receipt(&r.status.receipt_id).is_some() {
                 WorkState::Submitted

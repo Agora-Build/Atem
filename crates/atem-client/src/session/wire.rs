@@ -213,6 +213,47 @@ pub enum ReceiptKind {
     Model,
 }
 
+/// A `prompt` submit's `deliver` mode (session-v1 §6): how a prompt meets
+/// a busy agent. A client sends `deliver: "X"` only to a host whose
+/// welcome lists `chat.X`; without `deliver` the prompt is today's (refused
+/// while the agent works).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deliver {
+    /// `force_send` (`chat.force_send`): written to the agent's input while
+    /// it works, instead of being refused.
+    ForceSend,
+}
+
+impl Deliver {
+    /// `queue`, reserved for a future `chat.queue`: refused today
+    /// (`invalid_request`), as any value not listed here is.
+    pub const RESERVED_QUEUE: &'static str = "queue";
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Deliver::ForceSend => "force_send",
+        }
+    }
+
+    /// The mode a `deliver` value names; `None` for any other (the
+    /// reserved `queue` included), which a host refuses
+    /// (`invalid_request`).
+    pub fn parse(value: &str) -> Option<Deliver> {
+        match value {
+            "force_send" => Some(Deliver::ForceSend),
+            _ => None,
+        }
+    }
+
+    /// The welcome feature that must be listed before a client sends it:
+    /// `chat.<value>`.
+    pub fn feature(self) -> &'static str {
+        match self {
+            Deliver::ForceSend => super::revision::CHAT_FORCE_SEND,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
@@ -813,6 +854,18 @@ pub enum Op {
             skip_serializing_if = "Option::is_none"
         )]
         expected_controller: Option<Controller>,
+        /// A `prompt`'s delivery mode (`Deliver`): `force_send` with
+        /// `chat.force_send`. A JSON string (another type doesn't decode);
+        /// the host refuses a value it doesn't know, the reserved `queue`
+        /// included, or one beside another kind (`invalid_request`). An
+        /// admission parameter like `acquire`, outside the digest and the
+        /// immutable request.
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        deliver: Option<String>,
     },
     Receipt(Receipt),
     ReceiptQuery {
@@ -1304,6 +1357,7 @@ impl Op {
                 acquire,
                 takeover,
                 expected_controller,
+                ..
             } => {
                 // With §F's admission parameters the binding's `lease_epoch`
                 // is the host's to judge (`acquire` excludes it).

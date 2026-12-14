@@ -1,0 +1,293 @@
+{
+  "base": {
+    "acquire": true,
+    "binding": {
+      "attachment_gen": "33333333-3333-4333-8333-333333333333",
+      "target": {
+        "account_id": "acct-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "process_gen": "22222222-2222-4222-8222-222222222222",
+        "session_id": "ses-abcdefgh2345"
+      }
+    },
+    "deliver": "force_send",
+    "id": "11111111-1111-4111-8111-000000000001",
+    "kind": "prompt",
+    "op": "submit",
+    "payload": {
+      "text": "also run the linter"
+    },
+    "request_id": "44444444-4444-4444-8444-000000000001",
+    "v": 1
+  },
+  "cases": [
+    {
+      "decodes": true,
+      "deliver": null,
+      "host": "accepted",
+      "name": "prompt",
+      "payload_digest": "e59d21c7d318b22f1d55ddebd958665232e80d6100ec02707e486a49e7b1f017",
+      "set": {},
+      "unset": [
+        "deliver"
+      ]
+    },
+    {
+      "decodes": true,
+      "deliver": "force_send",
+      "host": "accepted",
+      "name": "prompt_force_send",
+      "payload_digest": "e59d21c7d318b22f1d55ddebd958665232e80d6100ec02707e486a49e7b1f017",
+      "set": {},
+      "unset": []
+    },
+    {
+      "decodes": true,
+      "deliver": "force_send",
+      "host": "stale_lease",
+      "name": "prompt_force_send_under_the_lease",
+      "payload_digest": "e59d21c7d318b22f1d55ddebd958665232e80d6100ec02707e486a49e7b1f017",
+      "set": {
+        "binding": {
+          "attachment_gen": "33333333-3333-4333-8333-333333333333",
+          "lease_epoch": 1,
+          "target": {
+            "account_id": "acct-1",
+            "atem_device_id": "host-a",
+            "host_trust_gen": 1,
+            "process_gen": "22222222-2222-4222-8222-222222222222",
+            "session_id": "ses-abcdefgh2345"
+          }
+        }
+      },
+      "unset": [
+        "acquire"
+      ]
+    },
+    {
+      "decodes": true,
+      "deliver": "queue",
+      "host": "invalid_request",
+      "name": "deliver_queue_reserved",
+      "payload_digest": "e59d21c7d318b22f1d55ddebd958665232e80d6100ec02707e486a49e7b1f017",
+      "set": {
+        "deliver": "queue"
+      },
+      "unset": []
+    },
+    {
+      "decodes": true,
+      "deliver": "force-send",
+      "host": "invalid_request",
+      "name": "deliver_hyphen",
+      "payload_digest": "e59d21c7d318b22f1d55ddebd958665232e80d6100ec02707e486a49e7b1f017",
+      "set": {
+        "deliver": "force-send"
+      },
+      "unset": []
+    },
+    {
+      "decodes": true,
+      "deliver": "FORCE_SEND",
+      "host": "invalid_request",
+      "name": "deliver_upper_case",
+      "payload_digest": "e59d21c7d318b22f1d55ddebd958665232e80d6100ec02707e486a49e7b1f017",
+      "set": {
+        "deliver": "FORCE_SEND"
+      },
+      "unset": []
+    },
+    {
+      "decodes": true,
+      "deliver": "",
+      "host": "invalid_request",
+      "name": "deliver_empty",
+      "payload_digest": "e59d21c7d318b22f1d55ddebd958665232e80d6100ec02707e486a49e7b1f017",
+      "set": {
+        "deliver": ""
+      },
+      "unset": []
+    },
+    {
+      "decodes": false,
+      "name": "deliver_null",
+      "set": {
+        "deliver": null
+      },
+      "unset": []
+    },
+    {
+      "decodes": false,
+      "name": "deliver_true",
+      "set": {
+        "deliver": true
+      },
+      "unset": []
+    },
+    {
+      "decodes": false,
+      "name": "deliver_number",
+      "set": {
+        "deliver": 1
+      },
+      "unset": []
+    },
+    {
+      "decodes": false,
+      "name": "deliver_array",
+      "set": {
+        "deliver": [
+          "force_send"
+        ]
+      },
+      "unset": []
+    },
+    {
+      "decodes": false,
+      "name": "deliver_object",
+      "set": {
+        "deliver": {
+          "force_send": true
+        }
+      },
+      "unset": []
+    },
+    {
+      "decodes": true,
+      "deliver": "force_send",
+      "host": "invalid_request",
+      "name": "interrupt_force_send",
+      "payload_digest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "set": {
+        "binding": {
+          "attachment_gen": "33333333-3333-4333-8333-333333333333",
+          "lease_epoch": 1,
+          "target": {
+            "account_id": "acct-1",
+            "atem_device_id": "host-a",
+            "host_trust_gen": 1,
+            "process_gen": "22222222-2222-4222-8222-222222222222",
+            "session_id": "ses-abcdefgh2345"
+          }
+        },
+        "kind": "interrupt",
+        "payload": {}
+      },
+      "unset": [
+        "acquire"
+      ]
+    },
+    {
+      "decodes": true,
+      "deliver": "force_send",
+      "host": "invalid_request",
+      "name": "stop_force_send",
+      "payload_digest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "set": {
+        "binding": {
+          "attachment_gen": "33333333-3333-4333-8333-333333333333",
+          "lease_epoch": 1,
+          "target": {
+            "account_id": "acct-1",
+            "atem_device_id": "host-a",
+            "host_trust_gen": 1,
+            "process_gen": "22222222-2222-4222-8222-222222222222",
+            "session_id": "ses-abcdefgh2345"
+          }
+        },
+        "kind": "stop",
+        "payload": {}
+      },
+      "unset": [
+        "acquire"
+      ]
+    },
+    {
+      "decodes": true,
+      "deliver": "force_send",
+      "host": "invalid_request",
+      "name": "model_force_send",
+      "payload_digest": "97e3b9f3971e21c530ed29da9d7e140cae979d5f375dd7f10f60d5d125eeab88",
+      "set": {
+        "binding": {
+          "attachment_gen": "33333333-3333-4333-8333-333333333333",
+          "lease_epoch": 1,
+          "target": {
+            "account_id": "acct-1",
+            "atem_device_id": "host-a",
+            "host_trust_gen": 1,
+            "process_gen": "22222222-2222-4222-8222-222222222222",
+            "session_id": "ses-abcdefgh2345"
+          }
+        },
+        "kind": "model",
+        "payload": {
+          "model": "sonnet"
+        }
+      },
+      "unset": [
+        "acquire"
+      ]
+    },
+    {
+      "decodes": true,
+      "deliver": "force_send",
+      "host": "invalid_request",
+      "name": "approval_force_send",
+      "payload_digest": "c49f2dbc5fccf9efe0e152ef7a1cbd5ca8f8dcbfd611098535885da5679603ed",
+      "set": {
+        "binding": {
+          "attachment_gen": "33333333-3333-4333-8333-333333333333",
+          "lease_epoch": 1,
+          "target": {
+            "account_id": "acct-1",
+            "atem_device_id": "host-a",
+            "host_trust_gen": 1,
+            "process_gen": "22222222-2222-4222-8222-222222222222",
+            "session_id": "ses-abcdefgh2345"
+          }
+        },
+        "kind": "approval",
+        "payload": {
+          "approval_id": "55555555-5555-4555-8555-555555555555",
+          "decision": "allow_once"
+        }
+      },
+      "unset": [
+        "acquire"
+      ]
+    },
+    {
+      "decodes": true,
+      "deliver": "force_send",
+      "host": "invalid_request",
+      "name": "rule_revoke_force_send",
+      "payload_digest": "c5188b375a4d2238e6beb798bbf8865c0e5beb2d6f1c0f952397b763dd7b8bff",
+      "set": {
+        "binding": {
+          "attachment_gen": "33333333-3333-4333-8333-333333333333",
+          "lease_epoch": 1,
+          "target": {
+            "account_id": "acct-1",
+            "atem_device_id": "host-a",
+            "host_trust_gen": 1,
+            "process_gen": "22222222-2222-4222-8222-222222222222",
+            "session_id": "ses-abcdefgh2345"
+          }
+        },
+        "kind": "approval_rule_revoke",
+        "payload": {
+          "rule_id": "s-0123456789abcdef"
+        }
+      },
+      "unset": [
+        "acquire"
+      ]
+    }
+  ],
+  "kind": "vectors",
+  "name": "session/submit-v1",
+  "note": "session-v1 submits (§6) with and without deliver (force_send: feature chat.force_send; queue reserved for a future chat.queue): a case's message is {type: session, data}, data the base with the fields in set set and those in unset removed. decodes false: the strict decoder refuses it (unsupported_version): deliver decodes only as a JSON string. decodes true: it decodes, deliver as read (null when absent), payload_digest the payload's (sha256 of its JCS form; deliver is an admission parameter, never in it), and host the verdict of a host listing chat.force_send on a running session with chat whose lease nobody holds, for an attachment with control: accepted; invalid_request (a deliver value other than force_send, the reserved queue included, or deliver beside a kind other than prompt: field rules like acquire's, checked before any lease or session state); or stale_lease (a lease epoch nobody holds: deliver passed its rules, the lease check refused the submit). A client sends deliver: X only when the welcome lists chat.X.",
+  "requires": "chat.force_send"
+}

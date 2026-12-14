@@ -2388,3 +2388,218 @@ fn receipt_result_wire_bounds() {
     assert!(full.len() < wire::MAX_MESSAGE_BYTES);
     assert!(wire::decode(&many(65)).is_err());
 }
+
+// ── `chat.force_send` (session-v1 §6) ──
+
+/// A prompt submit of `c1` on S1 marked `deliver`, with the lease
+/// `epoch` (else an acquiring Send).
+fn force_send(
+    rt: &FakeRuntime<impl Journal + FailFsync>,
+    epoch: Option<u64>,
+    n: u64,
+    deliver: Option<&str>,
+) -> Value {
+    let mut fields = json!({"binding": binding(rt, "c1", S1, epoch), "request_id": rid(n),
+                            "kind": "prompt", "payload": {"text": "also run the linter"}});
+    if epoch.is_none() {
+        fields["acquire"] = json!(true);
+    }
+    if let Some(d) = deliver {
+        fields["deliver"] = json!(d);
+    }
+    session("submit", fields)
+}
+
+/// The shared vectors (`fixtures/session/submit-v1.json`) against this
+/// host: each that decodes gets the verdict the file names, from a fresh
+/// host whose S1 runs with chat and whose lease nobody holds (the case's
+/// binding pointed at S1 and `c1`'s attachment).
+#[test]
+fn submit_vectors_meet_the_host_as_they_say() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/designs/protocol/fixtures/session/submit-v1.json"
+    );
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut seen = 0;
+    for case in file["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let mut rt = setup();
+        let mut data = file["base"].clone();
+        for (k, v) in case["set"].as_object().unwrap() {
+            data[k] = v.clone();
+        }
+        for k in case["unset"].as_array().unwrap() {
+            data.as_object_mut().unwrap().remove(k.as_str().unwrap());
+        }
+        data["binding"]["target"] = target_with(S1, 1);
+        data["binding"]["attachment_gen"] = json!(rt.attachment("c1"));
+        rt.send("c1", &json!({"type": "session", "data": data}));
+        let reply = got(&mut rt, "c1")
+            .into_iter()
+            .find(|m| m["re"] == data["id"])
+            .unwrap_or_else(|| panic!("{name}: no reply"));
+        if case["decodes"] == false {
+            assert_error(&reply, "unsupported_version");
+            continue;
+        }
+        seen += 1;
+        match case["host"].as_str().unwrap() {
+            "accepted" => {
+                assert_eq!(reply["op"], "receipt", "{name}: {reply}");
+                assert_eq!(reply["state"], "accepted", "{name}");
+            }
+            code => {
+                assert_error(&reply, code);
+                assert!(
+                    rt.host.receipt(&rid(1)).is_none(),
+                    "{name}: nothing recorded"
+                );
+            }
+        }
+    }
+    assert_eq!(seen, 12);
+}
+
+/// A force send starts at once beside the executing prompt (never queued
+/// behind it, as a plain prompt is) and completes with what the runtime
+/// reports: `delivered while busy`, no `result`. Its digest and immutable
+/// request don't hold the mark: a duplicate without it is the same request.
+#[test]
+fn a_force_send_starts_beside_the_executing_prompt() {
+    let mut rt = setup();
+    let epoch = hold(&mut rt, "c1", S1);
+    let m = submit(&rt, "c1", S1, epoch, 1, "prompt");
+    rt.send("c1", &m);
+    assert_eq!(
+        rt.host.receipt(&rid(1)).unwrap().state,
+        ReceiptState::Executing
+    );
+    let m = submit(&rt, "c1", S1, epoch, 2, "prompt");
+    rt.send("c1", &m);
+    assert_eq!(
+        rt.host.receipt(&rid(2)).unwrap().state,
+        ReceiptState::Accepted,
+        "a plain prompt waits for the executing one"
+    );
+    rt.effects.clear();
+    let m = force_send(&rt, Some(epoch), 3, Some("force_send"));
+    rt.send("c1", &m);
+    assert!(rt.host.is_force_send(&rid(3)));
+    assert!(!rt.host.is_force_send(&rid(1)));
+    assert!(rt.effects.iter().any(|e| matches!(e,
+        Effect::Dispatch { request_id, kind: ReceiptKind::Prompt, .. } if *request_id == rid(3))));
+    assert_eq!(
+        rt.host.receipt(&rid(3)).unwrap().state,
+        ReceiptState::Executing
+    );
+    rt.dispatch_report(
+        &rid(3),
+        DispatchReport::Completed {
+            detail: Some(DETAIL_DELIVERED_WHILE_BUSY.into()),
+            turn_id: None,
+            user_message_id: None,
+        },
+    );
+    let r = rt.host.receipt(&rid(3)).unwrap();
+    assert_eq!(
+        (r.state, r.detail.as_deref(), r.result.is_none()),
+        (
+            ReceiptState::Completed,
+            Some(DETAIL_DELIVERED_WHILE_BUSY),
+            true
+        )
+    );
+    assert_eq!(
+        rt.host.receipt(&rid(2)).unwrap().state,
+        ReceiptState::Accepted
+    );
+    // The same request again, without the mark: its receipt, nothing run.
+    rt.effects.clear();
+    let m = force_send(&rt, Some(epoch), 3, None);
+    rt.send("c1", &m);
+    assert!(
+        !rt.effects
+            .iter()
+            .any(|e| matches!(e, Effect::Dispatch { .. }))
+    );
+    let reply = got(&mut rt, "c1").pop().unwrap();
+    assert_eq!(
+        (reply["op"].clone(), reply["state"].clone()),
+        (json!("receipt"), json!("completed"))
+    );
+}
+
+/// Refused `busy` with its own text, nothing recorded and no lease moved:
+/// while the runtime says something on the screen would take the Enter
+/// (`set_force_send_block`), and while a task's turn runs (`mark_task`, or
+/// a `host-work` prompt). A plain prompt then is admitted as before.
+#[test]
+fn a_force_send_is_refused_busy_while_the_screen_or_a_task_holds_it() {
+    let mut rt = setup();
+    for block in [DETAIL_APPROVAL_WAITING, DETAIL_QUESTION_ON_SCREEN] {
+        rt.host.set_force_send_block(S1, Some(block));
+        let m = force_send(&rt, None, 1, Some("force_send"));
+        rt.send("c1", &m);
+        let reply = only(&mut rt, "c1");
+        assert_error(&reply, "busy");
+        assert_eq!(reply["detail"], block);
+        assert!(rt.host.receipt(&rid(1)).is_none());
+        assert_eq!(rt.host.lease_holder(S1), None, "no lease moved");
+    }
+    rt.host.set_force_send_block(S1, None);
+    let epoch = hold(&mut rt, "c1", S1);
+    let m = submit(&rt, "c1", S1, epoch, 2, "prompt");
+    rt.send("c1", &m);
+    got(&mut rt, "c1");
+    rt.host.mark_task(&rid(2));
+    let m = force_send(&rt, Some(epoch), 3, Some("force_send"));
+    rt.send("c1", &m);
+    let reply = only(&mut rt, "c1");
+    assert_error(&reply, "busy");
+    assert_eq!(reply["detail"], DETAIL_TASK_RUNNING);
+    assert!(rt.host.receipt(&rid(3)).is_none());
+    // A plain prompt is queued behind the task's, as ever.
+    let m = submit(&rt, "c1", S1, epoch, 4, "prompt");
+    rt.send("c1", &m);
+    assert_eq!(
+        rt.host.receipt(&rid(4)).unwrap().state,
+        ReceiptState::Accepted
+    );
+    // The task's turn over: the force send goes.
+    rt.dispatch_report(
+        &rid(2),
+        DispatchReport::Completed {
+            detail: Some(DETAIL_TURN_DONE.into()),
+            turn_id: None,
+            user_message_id: None,
+        },
+    );
+    got(&mut rt, "c1");
+    let m = force_send(&rt, Some(epoch), 5, Some("force_send"));
+    rt.send("c1", &m);
+    assert!(rt.host.receipt(&rid(5)).is_some());
+}
+
+/// chat-v1 takes no `deliver` (`chat.force_send` is session-v1's): a chat
+/// `submit` carrying one is refused `invalid_request`, nothing recorded.
+#[test]
+fn a_chat_submit_with_deliver_is_refused() {
+    let mut rt = setup();
+    let e = hold(&mut rt, "c1", S1);
+    for deliver in [json!("force_send"), json!("queue")] {
+        let m = json!({"type": "agentChat", "data": {"v": 1, "op": "submit",
+            "conversationId": "conv-1", "agentId": S1, "generation": P1,
+            "requestId": rid(1), "text": "run the tests", "deliver": deliver,
+            "binding": binding(&rt, "c1", S1, Some(e))}});
+        rt.send("c1", &m);
+        let msgs = got(&mut rt, "c1");
+        assert_eq!(msgs.len(), 1, "{msgs:#?}");
+        assert_eq!(
+            (&msgs[0]["op"], &msgs[0]["code"]),
+            (&json!("error"), &json!("invalid_request")),
+            "{msgs:#?}"
+        );
+        assert!(rt.host.receipt(&rid(1)).is_none());
+    }
+}
