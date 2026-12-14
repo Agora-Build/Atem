@@ -282,12 +282,14 @@ Descriptor:
   `sign_in`, a name that isn't a model name, `null`) as absent: the client
   core never refuses a descriptor for them.
 - And `last_message` (feature `session.last_message`): the session's newest
-  message as this viewer's chat history shows it, for a chat list's preview
-  and unread state. The contract (Astation, #120 comment 7668763574) and
-  Atem's readings of it (#120 comment 7668801431) are agreed with Astation
-  (#120 comment 7669246858); the points marked *Atem's reading, for
-  Astation's agreement* are not yet. Optional, omitted while the session has
-  no message the viewer may see, never `null`:
+  message with text as this viewer's chat history shows it, for a chat
+  list's preview and unread state. The contract (Astation, #120 comment
+  7668763574) and Atem's readings of it (#120 comment 7668801431) are
+  agreed with Astation (#120 comment 7669246858); Atem's further readings
+  (#120 comment 7682141991), with the preview taken from the newest
+  message with text only, are **agreed with Astation, #120 7689564172**.
+  Optional, omitted while the session has no message with text the viewer
+  may see, never `null`:
 
   ```json
   "last_message": {"message_id": "<the id chat history gives it>", "role": "user",
@@ -298,55 +300,71 @@ Descriptor:
     §1), stable within one agent process, across history pages and
     reconnects. After a respawn `process_gen` changes and ids start afresh,
     so a client keys a chat's unread state by `(session_id, process_gen,
-    message_id)`. *Atem's reading, for Astation's agreement:* a message that
-    gains a part keeps its `message_id`; each message of tool use only is a
-    message of its own, so each moves `message_id`; a message whose id
-    isn't an opaque id (history can't name it) is passed over for an older
-    one.
+    message_id)`. A message that gains a part keeps its `message_id`; a
+    message whose id isn't an opaque id (history can't name it) is passed
+    over for an older one.
   - `role`: `user` for any prompt, typed at the terminal or sent remotely;
     else `assistant`.
-  - `at`: integer ms since the epoch, when the message became final. *Atem's
-    reading, for Astation's agreement:* its `createdAt` in chat history (a
-    card's is when it opened; a message that grows keeps its first time).
+  - `at`: integer ms since the epoch: the message's `createdAt` in chat
+    history, when it first became final. A message that grows keeps its
+    first time, also one that gains its text later (below).
   - `preview`: plain text on one line. Markdown's markers removed, link and
     code text kept; all white space, newlines included, collapsed to single
     spaces and trimmed; at most 160 Unicode scalar values, with no ellipsis
-    (the client adds its own). The newest message with text gives it; one
-    with tool use only gives its last tool's title and summary,
-    `<title>: <summary>` (e.g. `Bash: echo hi`); one with neither (empty,
-    or Atem's truncation marker alone) is passed over for the newest that
-    has one. *Atem's reading, for Astation's agreement:* an ordered list's
-    number stays, as rendered; the cut backs up to the last whole character
-    (extended grapheme cluster boundary) at or before the 160th scalar, so
-    no letter loses its combining mark, no regional indicator is left alone
-    and no joiner dangles; bidirectional controls (U+061C, U+200E, U+200F,
-    U+202A–U+202E, U+2066–U+2069) are left out (a joiner stays); a prompt's
-    own lines of Atem's (its framing lines, found by the session's tags
-    before any masking) are left out, so a remote prompt previews its
+    (the client adds its own). **The newest message with text gives it**
+    (agreed with Astation, #120 7689564172): a message with a `text` part
+    that leaves something once this section's rules apply (a prompt's
+    framing lines left out, the credential redactor, Markdown's markers
+    removed, the cut). These move neither `message_id`, `at` nor
+    `preview`, for any viewer:
+    - a message of tool use only, or with any other parts but no text;
+    - an approval card, pending or final;
+    - a message whose text leaves nothing (empty, or Atem's truncation
+      marker alone).
+
+    On a phone each tool step would otherwise mark a working chat unread,
+    while the session's `activity` already shows the agent working. A
+    session with no message with text yet shows none. A message that
+    first came as tool use only and later gains a text part (r8 sends a
+    message whole again when it gains a part) counts from then on, with
+    its own `message_id` and its first `at`: it gives the preview when no
+    later message has text. *Atem's reading, for Astation's agreement:* a
+    value whose message chat history no longer holds (evicted: it keeps
+    500 messages and 8 MiB, so a long run of tool steps can push the
+    newest message with text out) stays until a newer message with text
+    replaces it, its preview masked again as the tags change; no update
+    clears it. An ordered list's number stays, as rendered; the cut backs up to
+    the last whole character (extended grapheme cluster boundary) at or
+    before the 160th scalar, so no letter loses its combining mark, no
+    regional indicator is left alone and no joiner dangles, and a first
+    character longer than 160 scalars on its own is cut at its 160th
+    scalar; bidirectional controls (U+061C, U+200E, U+200F, U+202A–U+202E,
+    U+2066–U+2069) are left out (a joiner stays); a prompt's own lines of
+    Atem's (its framing lines, found by the session's tags before any
+    masking) are left out, so a remote prompt or task previews its
     sender's text, not `[atem ****-****-****] Atem task …`.
   - **Per viewer.** It never shows a viewer more than its chat history
-    would. The newest message is chosen among those the attachment may see:
-    approval cards only where history shows them (`control`, and a scoped
-    principal's `approval` op). A prompt's framing tags read
-    `****-****-****` for an attachment without `control`, as in chat-v1
-    (`runtime/prompt_tags.rs`), and the credential redactor applies to every
-    preview, tool summaries included. Each attachment's `sessions` snapshot
-    carries its own value; a change reaches each attachment whose own value
-    changed and whose scope covers the session as its `session_changed`, in
-    its sequence, and no other attachment (an attachment out of scope is
-    sent no `last_message` update and spends no `seq` on one, as on any
-    other change of a session it can't see: "Per-attachment sequence"
-    below). *Atem's reading, for Astation's agreement:* a pending card
-    isn't final and doesn't count; a final card previews as `<tool>:
-    <summary>`; a running session whose chat isn't open (chat-v1 serves it
-    no history) shows none, while an exited agent's history stays readable
-    and so does its `last_message`.
-  - **Cadence.** It changes only when a message is final: a prompt accepted
-    into the transcript, an assistant message's part (Atem's chat carries
-    whole parts, never partial text), a card's final state. Never per token,
-    so `session_changed` goes out no more often than messages do; a final
-    message read with a change of the host's own (a turn's end and its
-    `activity`) goes out in that one update.
+    would. A prompt's framing tags read `****-****-****` for an attachment
+    without `control`, as in chat-v1 (`runtime/prompt_tags.rs`), and the
+    credential redactor applies to every preview. Each attachment's
+    `sessions` snapshot carries its own value; a change reaches each
+    attachment whose own value changed and whose scope covers the session
+    as its `session_changed`, in its sequence, and no other attachment (an
+    attachment out of scope is sent no `last_message` update and spends no
+    `seq` on one, as on any other change of a session it can't see:
+    "Per-attachment sequence" below). A running session whose chat isn't
+    open (chat-v1 serves it no history) shows none, while an exited
+    agent's history stays readable and so does its `last_message`.
+  - **Cadence.** It changes only when a message with text is final: a
+    prompt accepted into the transcript, an assistant message's part that
+    changes its text (Atem's chat carries whole parts, never partial text),
+    a message's first text part. A message of tool use only, a part that
+    leaves the text as it was, and a card, pending or final, change
+    nothing a chat list shows, so no `session_changed` goes out for
+    `last_message` (agreed with Astation, #120 7689564172). Never per
+    token, so `session_changed` goes out no more often than messages with
+    text do; a final message read with a change of the host's own (a
+    turn's end and its `activity`) goes out in that one update.
   - **Audience.** Only inside the authenticated member channel (`atem-ch1`),
     to attachments that may view the session: never in relay-visible
     metadata, logs or the Station.
@@ -374,22 +392,63 @@ Descriptor:
   that epoch until its snapshot arrives.
 - **Per-attachment sequence.** `list` subscribes the attachment. The host then
   sends, on that attachment's single ordered stream, one `sessions` snapshot
-  followed only by `session_changed` events. `seq` counts the messages *this
-  attachment* received in this epoch (snapshot = n, next change = n+1, …), so
+  (its reply, `re` the `list`'s `id`) followed by `session_changed` events
+  and, when a session leaves its scope, an unsolicited `sessions` snapshot
+  ("Scope gap" below). `seq` counts the messages *this attachment* received
+  in this epoch (snapshot = n, next change or snapshot = n+1, …), so
   changes to sessions it can't see (out of its scope, R9.6) never create
   gaps: none of them, the host's own (`activity`, `model`, a lease) included,
   is sent to it or spends its `seq`. A session that comes into its scope
-  (its launch project's hash became known) is sent as a `session_changed`;
-  one that leaves it (the hash no longer known) spends one `seq` of its,
-  unsent: that deliberate gap makes the client list again, and the
-  snapshot leaves the session out (the gap tells it only that its own view
-  changed). A session's removal reaches every attachment that saw it.
+  (its launch project's hash became known) is sent as a `session_changed`.
+  A session's removal reaches every attachment that saw it.
   Within an epoch the client
   applies a change only if `seq == last + 1`; `seq ≤ last` is a duplicate and is
   ignored; `seq > last + 1` is a gap: it sends `list` and, until the new
   snapshot arrives, discards every change with `seq` ≤ that snapshot's `seq`.
-  A snapshot whose `seq` is lower than the last applied one (same epoch) is
+  A snapshot, a `list`'s reply or not, replaces the list at any `seq` not
+  lower than the last applied one; one whose `seq` is lower (same epoch) is
   discarded.
+- **Scope gap: an unsolicited snapshot** (amended 2026-12-14 at Astation's
+  ask; before, such a session spent one `seq` of the attachment's, unsent,
+  a gap that made the client list again). **Agreed with Astation, #120
+  7689564172:** a session that leaves an attachment's scope (its launch
+  project's hash no longer known, R9.6) leaves that attachment's list at
+  once: the host sends that attachment, and no other, an unsolicited
+  `sessions` snapshot in its sequence, listing every session the
+  attachment sees now, the one that left not among them. *Atem's
+  readings, for Astation's agreement:*
+  - **The form.** The snapshot goes at the attachment's next `seq`
+    (`last + 1`), with a fresh `id` and no `re` (it answers no `list`):
+
+    ```json
+    {"type":"session","data":{"v":1,"op":"sessions","id":"<a fresh UUID v4>",
+     "runtime_gen":"…","runtime_epoch":8,"seq":43,"sessions":[…]}}
+    ```
+
+    Each descriptor is complete and carries this attachment's own
+    `last_message`, as in any snapshot. A client reads it as any snapshot,
+    by epoch and `seq`, never by `re` (the shared core's registry does, so
+    Astation's apps need no change). A client that lists again on its own,
+    on a gap or for any other reason, keeps working: the unsolicited
+    snapshot ends its wait, and its reply comes at a later `seq` and
+    applies too. A client that takes only a `list`'s reply as a snapshot
+    finds the gap at its next registry message and lists again, as before
+    this amendment.
+  - **Batching.** When several sessions' scopes change at once (one pass of
+    the host's project hashes), an attachment that lost sight of any of
+    them gets one such snapshot, which also lists those it came to see,
+    with no `session_changed` for them; one that only came to see some
+    gets a `session_changed` for each.
+  - **Approvals catch up.** After the snapshot, or after the
+    `session_changed`s of sessions that only came into sight, an
+    attachment that may answer approvals (`control`, and a scoped
+    principal's `approval` op) is sent the pending `approval_request`s
+    (in their opening order) and the non-empty `approval_rules` of each
+    session it came to see, as after a `list`'s snapshot. A client drops
+    a session's approvals when the session leaves its registry, so a
+    session that comes back into sight brings them back. The session that
+    left loses its own; the approvals of sessions it kept seeing aren't
+    sent again (it got them live).
 - **New attachment.** `seq` belongs to one attachment. On every `welcome`
   (reconnect) the client clears its registry state — sessions, last `seq`,
   removals and held changes — keeping only its highest accepted
@@ -402,10 +461,12 @@ Descriptor:
   only to answer late requests with `unknown_session`.)
 - **Pending approvals** (§6a) follow the snapshot: after every `sessions`
   reply the host sends one `approval_request` per pending approval, so a
-  viewer that (re)connects and lists sees them; while subscribed it gets new
-  ones and their `approval_closed` live. They are not registry messages and
-  carry no `seq`; a client keys them by `approval_id` (a repeat replaces) and
-  keeps only those of a session process it holds.
+  viewer that (re)connects and lists sees them (and, for a session that
+  comes into its scope, those of that session: "Scope gap" above); while
+  subscribed it gets new ones and their `approval_closed` live. They are
+  not registry messages and carry no `seq`; a client keys them by
+  `approval_id` (a repeat replaces) and keeps only those of a session
+  process it holds.
 - The registry and every response are filtered by the attachment's view
   permission: `list` without `view` is `forbidden`; an op with a `binding`
   from an attachment without `view` is `unknown_session`. `cwd_label` is the last path component only; clients show
@@ -1096,7 +1157,7 @@ the refusal is explicit at admission rather than a silent misreading later.
 | `chat.send_acquire` | a `prompt` submit may acquire the lease with the prompt (§F) |
 | `approval.lease_free` | approval answers need `control`, never the lease (§G) |
 | `session.model` | a `model` submission (§6; [../agent-auth.md](../agent-auth.md) §5). Every host lists it; a session without `models` in its descriptor rejects every `model` submission (`model is not offered by this session`) |
-| `session.last_message` | each descriptor's `last_message`, per viewer (§4). Every host lists it; a client that doesn't know it reads the descriptor without it |
+| `session.last_message` | each descriptor's `last_message` (the session's newest message with text), per viewer (§4). Every host lists it; a client that doesn't know it reads the descriptor without it |
 | `chat.force_send` | a `prompt` submit's `deliver: "force_send"` (§J): written to a working agent instead of refused. Every host lists it; a client sends `deliver: "X"` only when the welcome lists `chat.X` |
 
 - **Removed in r8**, refused explicitly with `unsupported_version` and no

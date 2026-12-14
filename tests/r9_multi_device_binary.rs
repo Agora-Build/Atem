@@ -909,12 +909,15 @@ fn a_project_scoped_bot_sees_nothing_while_the_cred_agent_is_locked() {
 /// runtime logs it); once the key is there (here: the project-hash table
 /// stands in for the cred agent, `ATEM_TEST_PROJECT_HASHES`), the next try
 /// after `RETRY` (5 s) learns the hash, the runtime resends the registry
-/// and the bot's `list` shows the session. The in-process version on the
-/// real cred agent is
+/// and the bot's `list` shows the session. Once the key is gone again (no
+/// longer retained at the next check, `REVALIDATE`, 10 s), the session
+/// leaves the bot's list at once: an unsolicited `sessions` snapshot (no
+/// `re`) without it, at its next `seq` (§4; agreed with Astation, #120
+/// 7689564172). The in-process version on the real cred agent is
 /// `memory::k_agent_tests::project_scopes_learn_a_kid_installed_later_and_keep_matches_after_a_lock`.
 #[test]
 #[cfg_attr(not(debug_assertions), ignore = "debug-only test hooks")]
-fn a_project_scope_learns_its_hash_once_the_key_is_there() {
+fn a_project_scope_follows_the_key_coming_and_going() {
     const HASH: &str =
         "h1.0a0b0c0d.2222222222222222222222222222222222222222222222222222222222222222";
     let wall = r9log::host_now().wall_ms;
@@ -978,6 +981,26 @@ fn a_project_scope_learns_its_hash_once_the_key_is_there() {
         sid.as_str(),
         "{sessions}"
     );
+
+    // The key is gone: the snapshot without the session, unsolicited, the
+    // bot's registry messages running on with no gap.
+    std::fs::write(&table, "{}").unwrap();
+    let mut seqs = vec![sessions["seq"].as_u64().unwrap()];
+    let snapshot = loop {
+        let v = proj.wait(&mut router, |v| {
+            v["op"] == "sessions" || v["op"] == "session_changed"
+        });
+        seqs.push(v["seq"].as_u64().unwrap());
+        if v["op"] == "sessions" {
+            break v;
+        }
+    };
+    assert_eq!(snapshot["sessions"], json!([]), "{snapshot}");
+    assert!(snapshot.get("re").is_none(), "{snapshot}");
+    let unbroken: Vec<u64> = (seqs[0]..seqs[0] + seqs.len() as u64).collect();
+    assert_eq!(seqs, unbroken, "no gap");
+    assert!(proj.a.registry().session(&sid).is_none());
+    assert_eq!(proj.a.registry().lists_requested(), 0);
 }
 
 /// A session's removal reaches a project-scoped bot that saw it, at its

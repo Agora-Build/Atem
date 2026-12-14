@@ -1276,6 +1276,94 @@ mod tests {
         assert!(r.session_ids().is_empty());
     }
 
+    /// A `sessions` snapshot that answers no `list` (session-v1 §4: the
+    /// host sends one, unsolicited, with no `re`, at the next `seq` of an
+    /// attachment that lost sight of a session; agreed with Astation, #120
+    /// 7689564172) decodes and is read as any snapshot: in sequence it
+    /// replaces the list, the session it leaves out goes with its pending
+    /// approvals, no list is wanted and the next change applies. A client
+    /// that lists on its own meanwhile keeps working: the unsolicited
+    /// snapshot ends its wait, a change after it applies, and its own
+    /// reply, at a later `seq`, applies too.
+    #[test]
+    fn an_unsolicited_snapshot_in_sequence_replaces_the_list() {
+        use crate::session::wire::{Envelope, SessionMessage, decode, encode};
+        let run = |sid: &str| desc(sid, PG, SessionState::Running);
+        let unsolicited = |seq: u64, sessions: Vec<Descriptor>| -> Op {
+            let sent = Envelope::Session(SessionMessage {
+                id: "33333333-3333-4333-8333-333333333333".into(),
+                re: None,
+                op: snap(RG8, 8, seq, sessions),
+            });
+            let bytes = encode(&sent);
+            let text = String::from_utf8(bytes.clone()).unwrap();
+            assert!(!text.contains("\"re\""), "{text}");
+            let Ok(Envelope::Session(read)) = decode(&bytes) else {
+                panic!("{text} doesn't decode");
+            };
+            assert_eq!(read.re, None);
+            read.op
+        };
+        let mut r = RegistryClient::default();
+        r.on_message(&snap(RG8, 8, 4, vec![run(A), run(B)]));
+        let ask = |sid: &str, id: &str| {
+            Op::ApprovalRequest(ApprovalRequest {
+                approval_id: id.into(),
+                session_id: sid.into(),
+                process_gen: PG.into(),
+                tool: "Bash".into(),
+                summary: "ls".into(),
+                created_at: 1,
+                always_rules: vec![],
+            })
+        };
+        assert_eq!(r.on_message(&ask(A, "ap-a")), RegistryOutcome::Applied);
+        assert_eq!(r.on_message(&ask(B, "ap-b")), RegistryOutcome::Applied);
+
+        // `A` left the attachment's scope: the snapshot at 5 leaves it out.
+        assert_eq!(
+            r.on_message(&unsolicited(5, vec![run(B)])),
+            RegistryOutcome::Applied
+        );
+        assert_eq!((r.session_ids(), r.seq()), (vec![B.to_string()], Some(5)));
+        let pending: Vec<&str> = r
+            .pending_approvals()
+            .map(|a| a.approval_id.as_str())
+            .collect();
+        assert_eq!(pending, vec!["ap-b"]);
+        assert!(!r.take_list_request() && !r.awaiting_snapshot());
+        assert_eq!(r.lists_requested(), 0);
+        assert_eq!(
+            r.on_message(&change(RG8, 8, 6, desc(B, PG, SessionState::Exited))),
+            RegistryOutcome::Applied
+        );
+
+        // A client that lists on its own: the unsolicited snapshot at 7
+        // ends its wait; a change at 8 applies; its reply at 9 too.
+        r.note_list_sent();
+        assert_eq!(
+            r.on_message(&unsolicited(7, vec![])),
+            RegistryOutcome::Applied
+        );
+        assert!(r.session_ids().is_empty() && !r.awaiting_snapshot());
+        assert_eq!(
+            r.on_message(&change(RG8, 8, 8, run(A))),
+            RegistryOutcome::Applied
+        );
+        assert_eq!(
+            r.on_message(&snap(RG8, 8, 9, vec![run(A)])),
+            RegistryOutcome::Applied
+        );
+        assert_eq!((r.session_ids(), r.seq()), (vec![A.to_string()], Some(9)));
+        // One that isn't in sequence is read as any snapshot too: an older
+        // one is stale.
+        assert_eq!(
+            r.on_message(&unsolicited(8, vec![])),
+            RegistryOutcome::StaleSnapshot
+        );
+        assert!(!r.take_list_request());
+    }
+
     #[test]
     fn buffered_changes_after_the_snapshot_apply_in_order() {
         let mut r = RegistryClient::default();

@@ -1038,13 +1038,14 @@ fn snapshot(dev: &mut Dev, r: &mut Router, sid: &str) -> (u64, bool) {
 }
 
 /// `session.last_message`: each descriptor carries the session's newest
-/// message as the viewer's chat history shows it, updated when a message is
-/// final, to the viewers whose own changed. A framed prompt previews its
-/// sender's text (Atem's lines left out) for every viewer; an agent's echo
-/// of the tag reads as the placeholder for a view-only service and as it
-/// is for a control holder and a service with `control` but no `approval`
-/// op (the live view); an approval card, once final, is the control
-/// holder's only; the reply reaches all. A service whose scope leaves the
+/// message with text as the viewer's chat history shows it, updated when a
+/// message is final, to the viewers whose own changed. A framed prompt
+/// previews its sender's text (Atem's lines left out) for every viewer; an
+/// agent's echo of the tag reads as the placeholder for a view-only service
+/// and as it is for a control holder and a service with `control` but no
+/// `approval` op (the live view); an approval card, pending or final,
+/// moves nobody's (agreed with Astation, #120 7689564172); the reply
+/// reaches all. A service whose scope leaves the
 /// session out is sent nothing and burns no `seq` of its registry, neither
 /// on the messages nor on the session's activity.
 #[test]
@@ -1139,31 +1140,27 @@ fn each_viewer_gets_its_own_last_message() {
     let m = last_message_until(&mut viewer, &mut r, &sid, is_echo);
     assert_eq!(m["preview"], "Read [atem ****-****-****].");
 
-    // An approval card, once final (its hook ended unanswered): the control
-    // holder's newest message only; a pending one isn't final.
+    // An approval card, pending, then final (its hook ended unanswered):
+    // nobody's newest message, the control holder's included.
     let ask =
         json!({"tool_name": "Bash", "tool_input": {"command": "rm -rf build"}, "quiet": true});
     std::fs::write(rig.fake.join("ask-1.json"), ask.to_string()).unwrap();
     control.wait(&mut r, |v| v["op"] == "approval_request");
     std::fs::write(rig.fake.join("kill-1"), "").unwrap();
-    let card = last_message_until(&mut control, &mut r, &sid, |m| {
-        m["message_id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("approval-"))
-    });
-    assert_eq!(
-        (&card["role"], &card["preview"]),
-        (&json!("assistant"), &json!("Bash: rm -rf build"))
-    );
+    control.wait(&mut r, |v| v["op"] == "approval_closed");
 
-    // The reply: all.
+    // The reply: all, the newest message with text after the echo.
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     let is_reply = |m: &Value| m["role"] == "assistant" && m["preview"] == "done";
     let c = last_message_until(&mut control, &mut r, &sid, is_reply);
     for dev in [&mut viewer, &mut live] {
         assert_eq!(last_message_until(dev, &mut r, &sid, is_reply), c);
     }
-    // Neither service was sent the card; the view-only one, no live tag.
+    // Nobody was sent the card as its `last_message` (the control holder
+    // only ever as the echo before the reply); the view-only one, no live
+    // tag.
+    let sent = serde_json::to_string(&control.backlog).unwrap();
+    assert!(!sent.contains("\"approval-"), "{sent}");
     let sent = serde_json::to_string(&viewer.backlog).unwrap();
     assert!(
         !sent.contains("approval-") && !sent.contains(&tag),
