@@ -2580,3 +2580,26 @@ fn a_force_send_is_refused_busy_while_the_screen_or_a_task_holds_it() {
     rt.send("c1", &m);
     assert!(rt.host.receipt(&rid(5)).is_some());
 }
+
+/// chat-v1 takes no `deliver` (`chat.force_send` is session-v1's): a chat
+/// `submit` carrying one is refused `invalid_request`, nothing recorded.
+#[test]
+fn a_chat_submit_with_deliver_is_refused() {
+    let mut rt = setup();
+    let e = hold(&mut rt, "c1", S1);
+    for deliver in [json!("force_send"), json!("queue")] {
+        let m = json!({"type": "agentChat", "data": {"v": 1, "op": "submit",
+            "conversationId": "conv-1", "agentId": S1, "generation": P1,
+            "requestId": rid(1), "text": "run the tests", "deliver": deliver,
+            "binding": binding(&rt, "c1", S1, Some(e))}});
+        rt.send("c1", &m);
+        let msgs = got(&mut rt, "c1");
+        assert_eq!(msgs.len(), 1, "{msgs:#?}");
+        assert_eq!(
+            (&msgs[0]["op"], &msgs[0]["code"]),
+            (&json!("error"), &json!("invalid_request")),
+            "{msgs:#?}"
+        );
+        assert!(rt.host.receipt(&rid(1)).is_none());
+    }
+}

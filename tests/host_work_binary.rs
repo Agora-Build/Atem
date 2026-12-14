@@ -5579,3 +5579,62 @@ fn a_steered_codex_turn_completes_its_prompt_and_shows_the_force_send() {
         "the terminal has unsent input; finish or clear it there"
     );
 }
+
+/// After a broker restart while a task's turn runs (the adopted worker's
+/// turn goes on, its receipt no longer `executing`), a force send is still
+/// refused `busy`: the task prompt's pause, durable across the restart,
+/// holds until its turn ends. Then it goes.
+#[test]
+fn a_force_send_after_a_restart_never_goes_into_a_tasks_turn() {
+    let mut rig = force_send_rig(None);
+    let mut r = Router::new(&rig.astation);
+    let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
+    let rid = uuid();
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
+    let launch = sender.launched(&mut r, &rid);
+    let sid = launch["session_id"].as_str().unwrap().to_string();
+    let t = long_task(&launch, "Run the migration");
+    enqueue(&mut sender, &mut r, &t);
+    let deadline = Instant::now() + WAIT;
+    while work(&mut sender, &mut r, &t["task_id"])["detail"] != "in the agent's turn" {
+        assert!(Instant::now() < deadline, "the turn never began");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop((r, sender));
+    rig.restart();
+    let mut r = Router::new(&rig.astation);
+    let mut mac = Dev::new(&mut r, &rig.log, MAC, false);
+    mac.list(&mut r, &sid);
+    std::thread::sleep(Duration::from_millis(500));
+    let f1 = uuid();
+    let id = send_prompt(
+        &mut mac,
+        &mut r,
+        &sid,
+        &f1,
+        "Also do this",
+        Some("force_send"),
+    );
+    let reply = mac.wait(&mut r, |v| v["re"] == id.as_str());
+    assert_eq!(
+        (&reply["op"], &reply["code"], &reply["detail"]),
+        (
+            &json!("error"),
+            &json!("busy"),
+            &json!("a task is running; send when it ends")
+        ),
+        "{reply}"
+    );
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let f = uuid();
+        let id = send_prompt(&mut mac, &mut r, &sid, &f, "Now this", Some("force_send"));
+        let reply = mac.wait(&mut r, |v| v["re"] == id.as_str());
+        if reply["op"] == "receipt" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never went: {reply}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}

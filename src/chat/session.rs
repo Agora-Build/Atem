@@ -1946,6 +1946,12 @@ impl ChatSession {
         Out::Message(message)
     }
 
+    /// A prompt would go in as today's now: the agent ready, no prompt
+    /// pending (a force send then is one).
+    pub fn takes_prompt(&self) -> bool {
+        self.status.state == State::Ready && self.pending.is_none()
+    }
+
     /// Terminal input (`input_count`) arrived since the last prompt was
     /// submitted: a draft that a pasted prompt or legacy input would submit.
     pub fn has_unsent_input(&self, input_count: u64) -> bool {

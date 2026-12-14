@@ -1511,5 +1511,30 @@ mod script {
             assert_eq!(r.through(), 1, "{what}");
         }
     }
-}
 
+    /// Codex 0.173's selectors an Enter would answer (its UI strings, not a
+    /// captured screen): its question view and plan prompt, the rate-limit
+    /// model switch, the permissions and network-access requests and the
+    /// send-input-to-terminal prompt. Plain text naming none of them isn't.
+    #[test]
+    fn codexs_questions_and_selectors_are_recognized() {
+        use crate::chat::codex::question_on_screen;
+        for screen in [
+            "Question 1/1\n  3. None of the above\n  Optionally, add details in notes (tab)",
+            "Implement this plan?\n\u{203a} 1. Yes, implement this plan\n  2. No, stay in Plan mode",
+            "Approaching rate limits\n\u{203a} 1. Switch to another model now\n  2. Keep current model",
+            "Would you like to grant these permissions?\n\u{203a} 1. Yes",
+            "Do you want to approve network access to example.com?",
+            "Would you like to send input to terminal 3?",
+        ] {
+            assert!(question_on_screen(screen), "{screen}");
+        }
+        for screen in [
+            "None of the above worked, so I tried again.",
+            "Keep current model in mind when you switch.",
+            "\u{2022} Ran cargo test\n\u{203a} ",
+        ] {
+            assert!(!question_on_screen(screen), "{screen}");
+        }
+    }
+}

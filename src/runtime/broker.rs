@@ -219,6 +219,11 @@ pub struct BrokerSession {
     /// Why the worker holds chat prompts back now (`prompts_held`), as it
     /// last said: a force send is refused meanwhile.
     pub held: Option<super::worker_protocol::Held>,
+    /// The worker said why it holds prompts (`prompts_held`) since it was
+    /// attached: one of a build from before force send never does, nor
+    /// holds a force send for a question, so none goes to it while the
+    /// agent works.
+    pub prompts_announced: bool,
     /// `model` switches sent and not answered yet: seq → model.
     model_writes: std::collections::BTreeMap<u64, String>,
     /// An interrupted session's worker and agent as last known, until both
@@ -320,6 +325,7 @@ impl BrokerSession {
             models: Vec::new(),
             sign_in: false,
             held: None,
+            prompts_announced: false,
             model_writes: Default::default(),
         }
     }
@@ -450,6 +456,7 @@ impl BrokerSession {
         self.sign_in = handle.info.sign_in;
         // A worker says on connecting (an older one never does).
         self.held = None;
+        self.prompts_announced = false;
         let exited = handle.info.exited.clone();
         self.worker = Some(handle);
         if !synced {
@@ -1190,7 +1197,10 @@ impl BrokerSession {
             }
             WorkerMsg::Notice { text } => pumped.notices.push(text),
             WorkerMsg::SignIn { needed } => self.sign_in = needed,
-            WorkerMsg::PromptsHeld { why } => self.held = why,
+            WorkerMsg::PromptsHeld { why } => {
+                self.held = why;
+                self.prompts_announced = true;
+            }
             // For the session host (`take_approvals`).
             WorkerMsg::ApprovalRequest {
                 request_id,

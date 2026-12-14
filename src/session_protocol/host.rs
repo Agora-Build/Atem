@@ -222,6 +222,9 @@ pub const DETAIL_APPROVAL_WAITING: &str = "an approval is waiting; answer it, th
 /// `request_user_input` or plan prompt): its Enter would pick an answer.
 pub const DETAIL_QUESTION_ON_SCREEN: &str =
     "the agent is asking a question in the terminal; answer it there, then send";
+/// A force send refused (`busy`) while the agent works, its worker from a
+/// build before force send (it can't hold one for a question).
+pub const DETAIL_RESTART_TO_FORCE_SEND: &str = "restart the agent to send while it works";
 pub const DETAIL_TURN_INTERRUPTED: &str = "interrupted";
 /// The detail of every `hello` the session host reads (session-v1 "No r8
 /// admission"): `unsupported_version`, `revision: 9`, nothing else happens.
@@ -5221,6 +5224,11 @@ impl<J: Journal> SessionHost<J> {
 /// `takeover`, `expected_controller`); a value of the wrong type fails
 /// decoding (`unsupported_version`), the field rules are `send_rules`'.
 fn chat_send_params(data: &Value) -> Checked<SendParams> {
+    // chat-v1 takes no `deliver` (`chat.force_send` is session-v1's): a
+    // submit carrying one is refused, never run as a plain prompt.
+    if data.get("deliver").is_some() {
+        return Err(ErrorCode::InvalidRequest);
+    }
     fn field<T: serde::de::DeserializeOwned>(data: &Value, name: &str) -> Checked<Option<T>> {
         data.get(name)
             .map(|v| serde_json::from_value(v.clone()))
@@ -5231,8 +5239,6 @@ fn chat_send_params(data: &Value) -> Checked<SendParams> {
         acquire: field(data, "acquire")?,
         takeover: field(data, "takeover")?,
         expected_controller: field(data, "expected_controller")?,
-        // chat-v1's text submit takes no `deliver` (chat.force_send is
-        // session-v1's): a body field it doesn't read, as before.
         deliver: None,
     })
 }

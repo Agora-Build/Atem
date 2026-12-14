@@ -83,9 +83,10 @@ use crate::session::{Provider, SessionId};
 use crate::session_protocol::file_journal::FileJournal;
 use crate::session_protocol::host::{
     AdoptedChat, Attach, ChatReply, DETAIL_APPROVAL_WAITING, DETAIL_DELIVERED_WHILE_BUSY,
-    DETAIL_QUESTION_ON_SCREEN, DETAIL_TURN_DONE, DETAIL_TURN_INTERRUPTED, DispatchReport, Effect,
-    HostConfig, HostContext, HostInterrupt, LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS,
-    Reconciled, SessionHost, SessionSpec, random_ids, reconcile_turn,
+    DETAIL_QUESTION_ON_SCREEN, DETAIL_RESTART_TO_FORCE_SEND, DETAIL_TASK_RUNNING, DETAIL_TURN_DONE,
+    DETAIL_TURN_INTERRUPTED, DispatchReport, Effect, HostConfig, HostContext, HostInterrupt,
+    LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS, Reconciled, SessionHost, SessionSpec,
+    random_ids, reconcile_turn,
 };
 use crate::session_protocol::journal::TurnIds;
 use crate::session_protocol::membership::{
@@ -3574,6 +3575,13 @@ impl HostBridge {
         cx: &mut Cx,
     ) -> Option<DispatchReport> {
         let session = session_of(cx, sid)?;
+        // A worker from a build before force send can't hold one for a
+        // question: to a working agent, none goes.
+        if !session.prompts_announced && !session.chat.takes_prompt() {
+            return Some(DispatchReport::Refused {
+                detail: DETAIL_RESTART_TO_FORCE_SEND.into(),
+            });
+        }
         let generation = session.chat.generation().to_string();
         let input_count = session.draft_count();
         let submitted =
@@ -3781,8 +3789,9 @@ impl HostBridge {
         // Why a force send is refused now (`busy`): an Enter would answer
         // what the agent shows (an approval waiting, its dialog or a
         // question on the screen).
+        let task = self.view_pauses.contains_key(sid);
         let block = (state == BrokerState::Running)
-            .then(|| force_send_block(session))
+            .then(|| force_send_block(session, task))
             .flatten();
         if per.force_block != block {
             per.force_block = block;
@@ -5458,24 +5467,32 @@ fn reconciled(s: Option<&BrokerSession>, r: &Reconciling, expired: bool) -> Reco
     reconcile_turn(&r.turn, &chat, expired)
 }
 
-/// §6: what a failed host write proves (`None`: it was written).
-/// Why a force send to `session` is refused now (`busy`), as its chat and
-/// its worker tell: an approval waiting, or the agent's own dialog on the
-/// screen; a question on the screen. `None` while nothing would take the
-/// Enter (a task's turn is the session host's own check).
-fn force_send_block(session: &BrokerSession) -> Option<&'static str> {
+/// Why a force send to `session` is refused now (`busy`): a task's turn
+/// may run there (`task`: a framed task prompt's pause holds, durable
+/// across a restart); an approval waits, or the agent's own dialog is on
+/// the screen; while the agent works (a prompt to a ready one is today's,
+/// with today's holds), a question on the screen, or a worker from a build
+/// before force send (it never said why it holds prompts, and can't hold a
+/// force send for a question). `None` while nothing would take the Enter.
+fn force_send_block(session: &BrokerSession, task: bool) -> Option<&'static str> {
     use super::worker_protocol::Held;
+    if task {
+        return Some(DETAIL_TASK_RUNNING);
+    }
     if !session.chat_v1 {
         return None;
     }
+    let busy = !session.chat.takes_prompt();
     match session.held {
         Some(Held::Approval) => Some(DETAIL_APPROVAL_WAITING),
-        Some(Held::Question) => Some(DETAIL_QUESTION_ON_SCREEN),
-        None if session.chat.status().state == ChatState::Waiting => Some(DETAIL_APPROVAL_WAITING),
-        None => None,
+        Some(Held::Question) if busy => Some(DETAIL_QUESTION_ON_SCREEN),
+        _ if session.chat.status().state == ChatState::Waiting => Some(DETAIL_APPROVAL_WAITING),
+        _ if busy && !session.prompts_announced => Some(DETAIL_RESTART_TO_FORCE_SEND),
+        _ => None,
     }
 }
 
+/// §6: what a failed host write proves (`None`: it was written).
 pub(super) fn classify(result: &WriteOutcome) -> Option<DispatchReport> {
     if result.dropped || result.no_effect {
         Some(DispatchReport::FailedNoEffect)

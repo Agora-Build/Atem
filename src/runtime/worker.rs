@@ -1141,8 +1141,16 @@ impl Worker {
         // Enter would answer it (a release or a hook's end not yet passed
         // on is latched first).
         self.latch_dialogs();
+        let force = matches!(
+            &message,
+            BrokerMsg::Paste {
+                force_send: true,
+                ..
+            }
+        );
         if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
             && let Some(why) = self.held_why()
+            && (why == Held::Approval || force)
         {
             self.send(&consumed(*seq, why.consumed_text()));
             return false;
@@ -1180,7 +1188,12 @@ impl Worker {
                 request_id,
                 ..
             } => match self.admit(input_epoch) {
-                Ok(()) => match self.input.paste_fenced(&text, input_epoch, seq, not_after) {
+                Ok(()) => match if force_send {
+                    self.input
+                        .paste_fenced_force(&text, input_epoch, seq, not_after)
+                } else {
+                    self.input.paste_fenced(&text, input_epoch, seq, not_after)
+                } {
                     Ok(()) => {
                         if force_send {
                             // Written while the agent works: its records
@@ -1345,7 +1358,10 @@ impl Worker {
     /// on the screen; the broker hears why on every change.
     fn hold_prompts(&mut self) {
         let why = self.held_why();
-        self.input.hold_prompts(why.is_some());
+        // An approval holds every chat prompt; a question force sends only
+        // (a prompt to a ready agent keeps today's holds).
+        self.input.hold_prompts(why == Some(Held::Approval));
+        self.input.hold_force_sends(why == Some(Held::Question));
         if why != self.held {
             self.held = why;
             self.send(&WorkerMsg::PromptsHeld { why });
