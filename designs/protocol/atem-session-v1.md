@@ -326,9 +326,14 @@ Descriptor:
     while the session's `activity` already shows the agent working. A
     session with no message with text yet shows none. A message that
     first came as tool use only and later gains a text part (r8 sends a
-    message whole again when it gains a part) becomes the newest message
-    with text at that point, with its own `message_id` and its first
-    `at`. An ordered list's number stays, as rendered; the cut backs up to
+    message whole again when it gains a part) counts from then on, with
+    its own `message_id` and its first `at`: it gives the preview when no
+    later message has text. *Atem's reading, for Astation's agreement:* a
+    value whose message chat history no longer holds (evicted: it keeps
+    500 messages and 8 MiB, so a long run of tool steps can push the
+    newest message with text out) stays until a newer message with text
+    replaces it, its preview masked again as the tags change; no update
+    clears it. An ordered list's number stays, as rendered; the cut backs up to
     the last whole character (extended grapheme cluster boundary) at or
     before the 160th scalar, so no letter loses its combining mark, no
     regional indicator is left alone and no joiner dangles, and a first

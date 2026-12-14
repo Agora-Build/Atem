@@ -20,7 +20,9 @@
 //! Only messages that are final reach the history (a prompt accepted into
 //! the transcript, a whole part of an assistant message, a card's state),
 //! so updates follow those and never come per token; one with no text (tool
-//! use only, a card) changes no value, so it sends nothing.
+//! use only, a card) changes no value, so it sends nothing, also once it
+//! pushes the newest message with text out of the history: a value whose
+//! message was evicted stays until a newer message with text replaces it.
 //!
 //! Each descriptor an attachment is sent carries its kind's value as it
 //! stands then (`fill_last_messages`, which brings the views up to date
@@ -249,7 +251,30 @@ impl HostBridge {
             tags.redact_text(sid, text)
                 .unwrap_or_else(|| text.to_string())
         };
-        let (live, masked) = (shown(&live), shown(&masked));
+        let (live_now, masked_now) = (shown(&live), shown(&masked));
+        // A value whose message history no longer holds (evicted: history
+        // keeps 500 messages, 8 MiB, so a long run of tool steps can push
+        // the newest message with text out) stays until a newer message
+        // with text replaces it: what a chat list shows didn't change. The
+        // masked one is masked again with the tags as they stand now (its
+        // message is gone, so only its preview can be).
+        let evicted = |view: View| {
+            kept.filter(|k| open && k.open && k.process_gen == session.process_gen)
+                .and_then(|k| k.of(view).clone())
+                .filter(|m| {
+                    !session
+                        .chat
+                        .retained()
+                        .any(|r| r.message_id == m.message_id())
+                })
+        };
+        let live = live_now.or_else(|| evicted(View::Live));
+        let masked = masked_now.or_else(|| {
+            evicted(View::Masked).map(|m| {
+                let preview = masked(m.preview());
+                LastMessage::new(m.message_id(), m.role(), m.at(), preview).unwrap_or(m)
+            })
+        });
         let shaped = shaped.into_inner();
         let views = Views {
             process_gen: session.process_gen.clone(),

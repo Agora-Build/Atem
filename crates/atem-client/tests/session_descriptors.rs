@@ -140,6 +140,11 @@ fn descriptor_vectors() -> Value {
             json!({"last_message": last_with("role", json!("assistant"))}),
             Some(reads_last(last_with("role", json!("assistant")))),
         ),
+        // No host writes a tool's `<title>: <summary>` preview now: since
+        // #120 7689564172 a message of tool use only never gives
+        // `last_message` (session-v1 §4). The case stays as a reader case
+        // (such a preview is valid text) and keeps the shipped vectors as
+        // they are.
         case(
             "last_message_tool",
             json!({"last_message": {"message_id": "msg_01ABC", "role": "assistant", "at": 1_765_584_100_000u64, "preview": "Bash: cargo test --release"}}),

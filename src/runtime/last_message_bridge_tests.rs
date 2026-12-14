@@ -334,6 +334,95 @@ async fn another_sessions_new_tag_in_this_sessions_text_is_masked() {
     session.stop().unwrap();
 }
 
+/// A message with text that the history evicts (it keeps 500 messages, 8
+/// MiB, so a long run of tool steps pushes it out) stays each viewer's
+/// `last_message` until a newer message with text: the eviction and the
+/// tool steps after it send nobody anything, and no update clears the
+/// preview. A tag drawn after the eviction that the kept preview holds is
+/// masked in it for the viewer (its message is gone, so the kept preview is
+/// masked again); a new reply replaces it for both.
+#[tokio::test]
+async fn an_evicted_last_message_stays_until_a_newer_message_with_text() {
+    let _profile = crate::test_profile::temp();
+    let dir = short_dir();
+    let dir = dir.path();
+    let session = claude(dir).await;
+    let id = session.id.clone();
+    let sid = id.to_string();
+    let mut app = App::new();
+    app.hosted = Some(Default::default());
+    app.astation_reconnect = false;
+    let mut rig = Rig::open(dir, &mut app);
+    let mut sessions = BTreeMap::from([(id.clone(), session)]);
+    let mut cx = Cx {
+        client: &app.astation_client,
+        sessions: &mut sessions,
+    };
+    rig.serve(&id, &mut cx);
+    std::fs::create_dir_all(dir.join("workers")).unwrap();
+    const LATER: &str = "3RRW-0B9C-KQ1T";
+    let said = format!("Saw {LATER}.");
+    chat(&mut cx, &sid).put_message(message("a-1", Role::Assistant, vec![text("p1", &said)]));
+    assert_eq!(rig.pass(&sid, &mut cx), "cv");
+    let before = rig.shown(&rig.controller, &sid).unwrap();
+    assert_eq!(before.message_id(), "a-1");
+
+    // Tool steps until `a-1` is evicted, and one more: nobody.
+    let tool = |n: usize| {
+        message(
+            &format!("t-{n}"),
+            Role::Assistant,
+            vec![Part::Tool {
+                id: "p1".into(),
+                name: "Bash".into(),
+                summary: format!("step {n}"),
+            }],
+        )
+    };
+    let mut n = 0;
+    while chat(&mut cx, &sid)
+        .retained()
+        .any(|m| m.message_id == "a-1")
+    {
+        n += 1;
+        chat(&mut cx, &sid).put_message(tool(n));
+    }
+    assert!(n <= crate::chat::session::MAX_HISTORY_MESSAGES);
+    assert_eq!(rig.pass(&sid, &mut cx), "", "the eviction");
+    chat(&mut cx, &sid).put_message(tool(n + 1));
+    assert_eq!(rig.pass(&sid, &mut cx), "", "a tool step after it");
+    assert_eq!(rig.shown(&rig.controller, &sid), Some(before.clone()));
+    assert_eq!(rig.previews(&sid), (Some(said.clone()), Some(said.clone())));
+
+    // A tag drawn now: masked in the kept preview, for the viewer only.
+    rig.bridge
+        .prompt_tags
+        .record(dir, &sid, &Tag::parse(LATER).unwrap())
+        .unwrap();
+    assert_eq!(rig.pass(&sid, &mut cx), "v");
+    assert_eq!(
+        rig.previews(&sid),
+        (Some(said), Some("Saw ****-****-****.".into()))
+    );
+    let viewer = rig.shown(&rig.viewer, &sid).unwrap();
+    assert_eq!(
+        (viewer.message_id(), viewer.at()),
+        (before.message_id(), before.at())
+    );
+
+    // A newer message with text: both.
+    chat(&mut cx, &sid).put_message(message("a-2", Role::Assistant, vec![text("p1", "Done.")]));
+    assert_eq!(rig.pass(&sid, &mut cx), "cv");
+    assert_eq!(
+        rig.previews(&sid),
+        (Some("Done.".into()), Some("Done.".into()))
+    );
+    rig.assert_sequences();
+
+    let session = sessions.remove(&id).unwrap();
+    session.stop().unwrap();
+}
+
 /// A framed prompt reaches both viewers as its sender's text (Atem's lines
 /// left out); an agent's echo of the tag is masked for the viewer, also of
 /// a tag drawn after the echo (the views follow the tag set); a card,
