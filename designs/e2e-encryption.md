@@ -37,8 +37,8 @@ contract, which agent-auth.md will reference, is in "The `credentials`
 launch mode"; Atem's answers to #236's seven questions are in "Credentials:
 open questions (#236)": two of them (who signs, and recovery) are owner
 decisions of 2026-12-13, the other five Atem's readings, agreed with
-Astation, #236 7671136081 (the one open call, the `atem cred get` guard, is
-the owner's: question 7).
+Astation, #236 7671136081 (question 7's guard: none, owner decision
+2026-12-14).
 **Planned (owner decision 2026-11-08), not implemented:** encryption of memory, skills and
 vault notes stops being optional (see "Encryption becomes the only mode"), with
 performance requirements (see "Performance").
@@ -2447,10 +2447,12 @@ should it refuse there, as a soft guard only?
   correctness guard anyway, the narrow one refuses, inside a session
   launched in `credentials` mode, the names its proxy serves, as `atem task`
   refuses inside agent sessions, stated as no security boundary.
-- **Open (the owner's call; Astation puts it to them, #236 7671136081).** The
-  guard doesn't hold the shared core or the read path. Until the owner
-  decides, the default is no guard: `atem cred get` is allowed inside a
-  `credentials`-mode session, for every name.
+- **Decided: no guard (owner decision, 2026-12-14).** `atem cred get` is
+  allowed inside a `credentials`-mode session, for every name. An agent
+  there has no need to run it: the launch resolves the credential itself
+  (`resolve_anthropic`) and gives the agent only the proxy's address and
+  its session token; a guard would stop nothing a same-user process can't
+  do another way.
 
 **The Touch ID claim (answered, #236 7671136081).** Astation's signing keys
 are Secure Enclave keys with `.privateKeyUsage` and no biometric flag; the
