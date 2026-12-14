@@ -549,7 +549,26 @@ The worker says why it holds prompts (`prompts_held`) and holds them at
 the PTY write boundary too: an approval every prompt, a question force
 sends only (`PtyInput::hold_force_sends`; a prompt to a ready agent keeps
 today's holds), a held one consumed with "the agent is asking a question in
-the terminal; answer it there; not written". A worker from a build before
+the terminal; answer it there; not written".
+
+Codex 0.173's "Implement this plan?" prompt and its rate-limit prompt show
+after a turn has ended, while Codex reads `ready`, so they hold **every**
+chat prompt and `model` switch, as an approval dialog does
+(`chat::codex::ready_question_on_screen`, each pattern needing all of its
+strings: "Yes, implement this plan" and "stay in Plan mode"; "Approaching
+rate limits", "Switch to another model now" and "Keep current model";
+from the binary, not a captured screen; Atem's reading, for Astation's
+agreement). The worker holds them at the write boundary
+(`PtyInput::hold_prompts`) and says so with `prompts_held`'s `all` flag
+(a flag, not a new `why`, so a broker that knows `prompts_held` but not
+`all` still reads the line; one from before force send logs it as an
+unknown message and keeps the session, as with any new worker message);
+the broker refuses every prompt, chat-v1 text and `model` switch `busy` at
+admission with "the agent is asking a question in the terminal; answer
+it there, then send" (`prompt_block`, `SessionHost::set_prompt_block`),
+and host work waits ("waiting for the question in the terminal to be
+answered"), since a task prompt refused at admission would leave its
+outcome unknown. No `WORKER_PROTOCOL` bump: absent, `all` is off. A worker from a build before
 force send never says it (`prompts_announced`): a force send to its
 working agent is refused ("restart the agent to send while it works"), to
 its ready one is today's prompt. A task's turn refuses it as well ("a task

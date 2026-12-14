@@ -349,7 +349,9 @@ Two equivalent forms; the chat form answers in chat ops.
   untouched, with a `detail` to show (keep the text in the composer and let
   the user send again): `an approval is waiting; answer it, then send`,
   `the agent is asking a question in the terminal; answer it there, then
-  send` (while the agent works), `a task is running; send when it ends`,
+  send` (while the agent works; at any time for Codex's plan and rate-limit
+  prompts, which refuse every prompt, section 3.4), `a task is running;
+  send when it ends`,
   `restart the agent to send while it works` (its worker from a build
   before force send, while the agent works) (Atem's readings, for
   Astation's agreement). A chat-v1 `submit` carrying `deliver` is refused
@@ -391,6 +393,21 @@ Admission errors (not receipts) use session-v1 codes: `forbidden` (no
 `control`), `stale_lease`, `stale_target`, `session_closed`, `busy` (also
 "too many requests in flight", 64 per attachment), `paused` (authorization
 expired), `unauthorized`. In chat form they arrive as `error{requestId, code, text}`.
+
+While Codex shows its "Implement this plan?" prompt or its rate-limit
+prompt ("Approaching rate limits"), which it draws after a turn has
+ended, as it reads `ready`, any prompt's or `model` switch's Enter would
+pick the highlighted answer (on the plan prompt, start coding). So every
+prompt (session-v1 or chat-v1, with or without `deliver`) and every
+`model` switch is refused `busy` at admission, nothing recorded and the
+lease untouched, with `the agent is asking a question in the terminal;
+answer it there, then send`; one already on its way is held at the
+terminal and comes back `rejected`. Keep the text in the composer. Atem's
+reading, for Astation's agreement; the strings come from the Codex 0.173
+binary, not a captured screen. Codex's other questions (its
+`request_user_input` view, its permissions, network-access and
+send-input-to-terminal prompts) and Claude's show only during a turn,
+where a plain prompt is already refused: they refuse force sends only.
 A draft typed during a running turn is not detected (v1 limit).
 
 ### 3.5 Unsure? Query, do not resend
