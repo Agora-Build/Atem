@@ -4151,7 +4151,8 @@ fn a_native_sends_a_task_through_direct() {
         input(&rig).contains("a task with no route")
     });
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_state(&mut owner, &mut r, &t["task"]["task_id"], "awaiting_result");
+    // A task completes at its turn's end (task-results §1).
+    wait_state(&mut owner, &mut r, &t["task"]["task_id"], "completed");
     let stored = stored_work(&rig, &t["task"]["task_id"]);
     assert_eq!(
         (
