@@ -106,6 +106,7 @@ jobs:
           set -o pipefail
           units=(runtime::test_hooks::tests::host_work_drive_is_off_in_release
                  runtime::test_hooks::tests::host_features_are_off_in_release
+                 runtime::test_hooks::tests::chat_paste_and_hook_events_are_off_in_release
                  runtime::delegated::tests::release_builds_never_turn_on_host_features)
           # Every such test in src is in the list: a test fn whose attributes
           # (the lines above it, doc comments included) say
