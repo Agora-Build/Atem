@@ -30,6 +30,14 @@
 //! attachment like any other: the runtime runs its effects, and hands the
 //! messages for an r9 attachment back here ([`R9Host::deliver`]) to be
 //! filtered by scope, sealed and queued.
+//!
+//! A `projects` scope (§R9.6) is compared with one copy of the sessions'
+//! launch-project hashes, the session host's ([`HostProjects`]): a
+//! request's authorization here, [`R9Host::deliver`]'s filter (the
+//! runtime passes it) and the session host's own `session_changed`
+//! decisions. Only chat-v1 and terminal-v1 delivery
+//! ([`R9Host::deliver_family`]) and `host_routes` read the runtime's
+//! `ProjectScopes`, which the runtime keeps in step with it.
 pub mod envelope;
 #[cfg(test)]
 mod fixtures_tests;
@@ -283,6 +291,22 @@ pub trait ProjectScope {
     fn matches(&self, session_id: &str, entry: &str) -> Option<bool>;
 }
 
+/// The session host's own copy of the sessions' launch-project hashes
+/// (`SessionHost::launch_projects_of`): what [`R9Host::deliver`] filters
+/// the registry and the rest of the session host's messages with, the
+/// copy the session host decides its `session_changed` with, so a session
+/// a snapshot lists is never one whose changes are held back, and a
+/// removal reaches whoever saw the session.
+pub struct HostProjects<'a, J: Journal>(pub &'a SessionHost<J>);
+
+impl<J: Journal> ProjectScope for HostProjects<'_, J> {
+    fn matches(&self, session_id: &str, entry: &str) -> Option<bool> {
+        self.0
+            .launch_projects_of(session_id)
+            .map(|hashes| hashes.contains(entry))
+    }
+}
+
 /// No launch project is recorded: every `projects` scope leaves sessions
 /// out (pending), never in. Tests (the runtime has its `ProjectScopes`).
 #[cfg(test)]
@@ -300,7 +324,6 @@ pub struct Parts<'a, J: Journal> {
     pub host: &'a mut SessionHost<J>,
     pub list: DeviceList<'a>,
     pub now: Now,
-    pub projects: &'a dyn ProjectScope,
 }
 
 struct Attached {
@@ -1869,6 +1892,9 @@ impl R9Host {
             self.reply_and_close(handle, frame, reason::CLOSED);
             return effects;
         }
+        // Its scope decides which sessions' changes the session host
+        // announces to it (`scoped`'s rule, §R9.6).
+        parts.host.scope_attachment(&attachment, authority.clone());
         let (controller_session, _) = match parts.host.welcome_r9(&attachment, parts.now.mono) {
             Ok(welcomed) => welcomed,
             Err(code) => {
@@ -2291,7 +2317,9 @@ impl R9Host {
                 // Out of scope and nonexistent take the same path: the
                 // scope is evaluated either way, then existence decides.
                 let host_id = parts.host.context().atem_device_id.clone();
-                let projects = parts.projects;
+                // The session host's copy of the launch projects, the one
+                // its registry is listed and announced with.
+                let projects = HostProjects(&*parts.host);
                 let matches = |entry: &str| projects.matches(sid, entry);
                 let r = SessionRef {
                     host_id: &host_id,
@@ -3377,20 +3405,6 @@ impl R9Host {
                     .map(|(kid, _)| kid.to_string())
             })
             .collect()
-    }
-
-    /// Whether the r9 attachment `att` may see session `sid` (`scoped`'s
-    /// rule: an unscoped principal sees every session, a scoped one those
-    /// its scope covers). False for an attachment that isn't open.
-    pub fn sees_session(
-        &self,
-        att: &str,
-        sid: &str,
-        projects: &dyn ProjectScope,
-        host_id: &str,
-    ) -> bool {
-        self.authority_of(att)
-            .is_some_and(|a| a.session_in_scope(host_id, sid, &|e| projects.matches(sid, e)))
     }
 
     /// Whether the r9 attachment `att` may see approvals (cards, rules):

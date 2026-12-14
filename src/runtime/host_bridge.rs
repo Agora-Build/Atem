@@ -1313,7 +1313,6 @@ impl HostBridge {
                 mono: self.clock.now(),
                 host: host_now(),
             },
-            projects: &self.projects,
         };
         let out = f(&mut self.r9, &mut parts);
         // A channel opened or closed: the natives' gates follow it.
@@ -1409,19 +1408,28 @@ impl HostBridge {
         }
     }
 
-    /// A session the runtime removed: its launch project goes with it, also
-    /// when no pass registered it; its workspace, if any, was used until now.
+    /// A session the runtime removed: its launch project goes with it when
+    /// the session host never got it (no pass registered it); one it has
+    /// keeps it until the pass sent its removal (`sync_sessions`), so the
+    /// removal reaches whoever saw it. Its workspace, if any, was used
+    /// until now.
     pub fn session_removed(&mut self, sid: &SessionId, workspace: Option<&str>) {
-        self.projects.forget(sid.as_str());
+        if !self.per.get(sid.as_str()).is_some_and(|p| p.registered) {
+            self.projects.forget(sid.as_str());
+            self.host.forget_projects(sid.as_str());
+        }
         if let Some(id) = workspace {
             self.workspace_used(id);
         }
     }
 
     /// The keyed hashes of the sessions' launch projects (never waiting
-    /// for the cred agent): once a session's become known, its descriptor
-    /// goes out again, so attachments whose `projects` scope now holds it
-    /// see it (§R9.6; out-of-scope ones still get nothing).
+    /// for the cred agent): once a session's hashes change, the session
+    /// host is given them (its copy, which decides who its changes go to
+    /// and what r9 lets through), so attachments whose `projects` scope now
+    /// holds it get its descriptor and those whose scope lost it list again
+    /// (§R9.6; out-of-scope ones still get nothing). Only sessions: the
+    /// delegated tasks' project keys (`KeptProjects`) aren't.
     fn project_pass(&mut self, cx: &mut Cx) {
         if !self.project_unread.is_empty()
             && let Some(state) = self.dir.parent()
@@ -1457,7 +1465,11 @@ impl HostBridge {
             ));
         }
         for sid in self.projects.pass(&kids, Instant::now()) {
-            self.host.registry_resend(&sid);
+            if SessionId::parse(&sid).is_none() {
+                continue;
+            }
+            let hashes = self.projects.hashes_of(&sid);
+            self.host.registry_rescope(&sid, hashes);
             let effects = self.host.take_effects();
             self.r9_exec(effects, cx);
         }
@@ -2763,10 +2775,12 @@ impl HostBridge {
     fn send(&mut self, attachment: &str, message: &Envelope) {
         if self.r9.owns(attachment) {
             let host_id = self.host.context().atem_device_id.clone();
+            // Filtered with the session host's own copy of the launch
+            // projects, the one its `session_changed` are decided with.
             self.r9.deliver(
                 attachment,
                 message,
-                &self.projects,
+                &r9host::HostProjects(&self.host),
                 &host_id,
                 host_now().mono_ms,
             );
@@ -3499,9 +3513,7 @@ impl HostBridge {
             .cloned()
             .collect();
         for sid in gone {
-            self.projects.forget(&sid);
             self.project_unread.remove(&sid);
-            self.last_messages.forget_session(&sid);
             self.approvals.retain(|_, a| a.sid != sid);
             let registered = self.per.remove(&sid).is_some_and(|p| p.registered);
             if registered {
@@ -3513,6 +3525,14 @@ impl HostBridge {
             self.interrupts.remove(&sid);
             self.host_interrupts_unanswered(&sid);
             self.revokes.retain(|_, (s, _)| s != &sid);
+            // Only now, after every effect of the removal (its descriptor,
+            // filtered by the session host's copy of its launch project, and
+            // its chat closes, by the runtime's): whoever saw it got them,
+            // and what each attachment was sent of it (filled in as the
+            // removal went out) goes with it.
+            self.last_messages.forget_session(&sid);
+            self.projects.forget(&sid);
+            self.host.forget_projects(&sid);
         }
         let ids: Vec<SessionId> = cx.sessions.keys().cloned().collect();
         for id in ids {
@@ -3554,6 +3574,12 @@ impl HostBridge {
             models: session_model::switchable(&session.provider, &session.models),
             sign_in: session.sign_in,
         };
+        // Its launch project's hashes, if already known, before its first
+        // descriptor goes out.
+        let hashes = self.projects.hashes_of(&sid);
+        if !hashes.is_empty() {
+            self.host.registry_rescope(&sid, hashes);
+        }
         let result = if self.restore.remove(&sid) {
             self.host.restore_session(spec)
         } else {
@@ -3574,6 +3600,7 @@ impl HostBridge {
             }
             Err(error) => {
                 eprintln!("atem runtime: {sid} is not served to Astation: {error}");
+                self.host.forget_projects(&sid);
                 false
             }
         };

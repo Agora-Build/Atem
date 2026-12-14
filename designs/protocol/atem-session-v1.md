@@ -327,14 +327,13 @@ Descriptor:
     carries its own value; a change reaches each attachment whose own value
     changed and whose scope covers the session as its `session_changed`, in
     its sequence, and no other attachment (an attachment out of scope is
-    sent no `last_message` update and spends no `seq` on one; the host's own
-    descriptor changes, such as `activity` or `model`, still spend a `seq`
-    on an attachment out of scope, which its `session_changed` never
-    reaches: a known follow-up). *Atem's reading, for Astation's
-    agreement:* a pending card isn't final and doesn't count; a final card
-    previews as `<tool>: <summary>`; a running session whose chat isn't open
-    (chat-v1 serves it no history) shows none, while an exited agent's
-    history stays readable and so does its `last_message`.
+    sent no `last_message` update and spends no `seq` on one, as on any
+    other change of a session it can't see: "Per-attachment sequence"
+    below). *Atem's reading, for Astation's agreement:* a pending card
+    isn't final and doesn't count; a final card previews as `<tool>:
+    <summary>`; a running session whose chat isn't open (chat-v1 serves it
+    no history) shows none, while an exited agent's history stays readable
+    and so does its `last_message`.
   - **Cadence.** It changes only when a message is final: a prompt accepted
     into the transcript, an assistant message's part (Atem's chat carries
     whole parts, never partial text), a card's final state. Never per token,
@@ -370,7 +369,15 @@ Descriptor:
   sends, on that attachment's single ordered stream, one `sessions` snapshot
   followed only by `session_changed` events. `seq` counts the messages *this
   attachment* received in this epoch (snapshot = n, next change = n+1, …), so
-  changes to sessions it can't see never create gaps. Within an epoch the client
+  changes to sessions it can't see (out of its scope, R9.6) never create
+  gaps: none of them, the host's own (`activity`, `model`, a lease) included,
+  is sent to it or spends its `seq`. A session that comes into its scope
+  (its launch project's hash became known) is sent as a `session_changed`;
+  one that leaves it (the hash no longer known) spends one `seq` of its,
+  unsent: that deliberate gap makes the client list again, and the
+  snapshot leaves the session out (the gap tells it only that its own view
+  changed). A session's removal reaches every attachment that saw it.
+  Within an epoch the client
   applies a change only if `seq == last + 1`; `seq ≤ last` is a duplicate and is
   ignored; `seq > last + 1` is a gap: it sends `list` and, until the new
   snapshot arrives, discards every change with `seq` ≤ that snapshot's `seq`.
@@ -3355,8 +3362,9 @@ agent, so a locked agent leaves the comparison pending and the session
 out of scope until the first unlock); a later `cd` never moves a session
 into scope. Out-of-scope
 sessions are `unknown_session` in registry, chat, terminal and receipts
-alike. Services never sign entries, never issue grants, never hold
-`manage`; approvals only with `approval` in `ops`.
+alike, and their changes spend no registry `seq` (§4). Services never
+sign entries, never issue grants, never hold `manage`; approvals only
+with `approval` in `ops`.
 
 **Browser grant** (signed by the issuer's `auth_key`):
 

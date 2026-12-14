@@ -230,6 +230,110 @@ fn card(state: ApprovalCardState) -> ApprovalCard {
     }
 }
 
+/// An agent can echo any session's tag: a tag drawn in another session
+/// that this session's newest message holds (here whole only once
+/// Markdown's markers go) is masked in this session's masked view once it
+/// is drawn, the viewer alone sent the change. Only that brings this
+/// session's views to be computed again: a tag drawn in the other session
+/// that this session's text doesn't hold computes none of them again.
+#[tokio::test]
+async fn another_sessions_new_tag_in_this_sessions_text_is_masked() {
+    let _profile = crate::test_profile::temp();
+    let dir = short_dir();
+    let dir = dir.path();
+    let session = claude(dir).await;
+    let id = session.id.clone();
+    let sid = id.to_string();
+    let other = SessionId::new().to_string();
+    let mut app = App::new();
+    app.hosted = Some(Default::default());
+    app.astation_reconnect = false;
+    let mut rig = Rig::open(dir, &mut app);
+    let mut sessions = BTreeMap::from([(id.clone(), session)]);
+    let mut cx = Cx {
+        client: &app.astation_client,
+        sessions: &mut sessions,
+    };
+    rig.serve(&id, &mut cx);
+    std::fs::create_dir_all(dir.join("workers")).unwrap();
+    const ECHOED: &str = "3RRW-0B9C-KQ1T";
+    chat(&mut cx, &sid).put_message(message(
+        "a-1",
+        Role::Assistant,
+        vec![text("p1", "Saw 3RRW-`0B9C`-KQ1T.")],
+    ));
+    assert_eq!(rig.pass(&sid, &mut cx), "cv");
+    let unmasked = format!("Saw {ECHOED}.");
+    assert_eq!(
+        rig.previews(&sid),
+        (Some(unmasked.clone()), Some(unmasked.clone()))
+    );
+    let computed = rig.bridge.last_messages.computed;
+
+    // A tag elsewhere: nothing computed again, nothing sent.
+    rig.bridge
+        .prompt_tags
+        .record(dir, &other, &Tag::parse("ZZZZ-ZZZZ-ZZZZ").unwrap())
+        .unwrap();
+    assert_eq!(rig.pass(&sid, &mut cx), "");
+    assert_eq!(rig.bridge.last_messages.computed, computed);
+
+    // The echoed one, drawn in the other session: masked for the viewer.
+    rig.bridge
+        .prompt_tags
+        .record(dir, &other, &Tag::parse(ECHOED).unwrap())
+        .unwrap();
+    assert_eq!(rig.pass(&sid, &mut cx), "v");
+    assert_eq!(
+        rig.previews(&sid),
+        (Some(unmasked), Some("Saw ****-****-****.".into()))
+    );
+    assert_eq!(rig.bridge.last_messages.computed, computed + 1);
+    assert_eq!(rig.pass(&sid, &mut cx), "", "idle");
+
+    // A text holding more tag-shaped strings than are kept for it: its
+    // views are computed again at any change of the tags, and masked as
+    // they must be.
+    let many: Vec<String> = (1..=70)
+        .map(|n| Tag::from_bits(n).as_str().to_string())
+        .collect();
+    chat(&mut cx, &sid).put_message(message(
+        "a-2",
+        Role::Assistant,
+        vec![text("p1", &many.join(" "))],
+    ));
+    assert_eq!(rig.pass(&sid, &mut cx), "cv");
+    let computed = rig.bridge.last_messages.computed;
+    rig.bridge
+        .prompt_tags
+        .record(dir, &other, &Tag::from_bits(1000))
+        .unwrap();
+    assert_eq!(rig.pass(&sid, &mut cx), "");
+    assert_eq!(rig.bridge.last_messages.computed, computed + 1);
+    rig.bridge
+        .prompt_tags
+        .record(dir, &other, &Tag::parse(&many[0]).unwrap())
+        .unwrap();
+    assert_eq!(rig.pass(&sid, &mut cx), "v");
+    let (control, viewer) = rig.previews(&sid);
+    assert!(
+        control
+            .unwrap()
+            .starts_with(&format!("{} {}", many[0], many[1]))
+    );
+    assert!(
+        viewer
+            .as_deref()
+            .unwrap()
+            .starts_with(&format!("****-****-**** {}", many[1])),
+        "{viewer:?}"
+    );
+    rig.assert_sequences();
+
+    let session = sessions.remove(&id).unwrap();
+    session.stop().unwrap();
+}
+
 /// A framed prompt reaches both viewers as its sender's text (Atem's lines
 /// left out); an agent's echo of the tag is masked for the viewer, also of
 /// a tag drawn after the echo (the views follow the tag set); a pending
@@ -411,7 +515,16 @@ async fn each_viewer_gets_its_own_last_message_when_a_message_is_final() {
     };
     assert_eq!(listed[0].last_message, None);
     assert_eq!(listed[1].last_message.as_ref().unwrap().preview(), "Thanks");
+    assert_eq!(rig.bridge.last_messages.sent_of(&sid), 2);
 
+    // The session removed: its removal goes out, then what each attachment
+    // was sent of it goes (none left behind by the removal's own fill).
     let session = sessions.remove(&id).unwrap();
+    let mut cx = Cx {
+        client: &app.astation_client,
+        sessions: &mut sessions,
+    };
+    rig.bridge.sync_sessions(&mut cx);
+    assert_eq!(rig.bridge.last_messages.sent_of(&sid), 0);
     session.stop().unwrap();
 }

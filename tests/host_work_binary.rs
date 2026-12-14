@@ -1045,7 +1045,8 @@ fn snapshot(dev: &mut Dev, r: &mut Router, sid: &str) -> (u64, bool) {
 /// is for a control holder and a service with `control` but no `approval`
 /// op (the live view); an approval card, once final, is the control
 /// holder's only; the reply reaches all. A service whose scope leaves the
-/// session out is sent nothing and burns no `seq` of its registry.
+/// session out is sent nothing and burns no `seq` of its registry, neither
+/// on the messages nor on the session's activity.
 #[test]
 fn each_viewer_gets_its_own_last_message() {
     let rig = Rig::configured("claude", |log| {
@@ -1172,6 +1173,10 @@ fn each_viewer_gets_its_own_last_message() {
     assert!(!sent.contains("\"approval-"), "{sent}");
     let sent = serde_json::to_string(&narrow.backlog).unwrap();
     assert!(!sent.contains(&sid), "{sent}");
+    // Nor did the session's own changes (its activity through the turn and
+    // the card's wait) spend any `seq` of the narrow service's: only its
+    // own lists moved it.
+    assert_eq!(snapshot(&mut narrow, &mut r, &sid), (before + 2, false));
 }
 
 /// A pause lasts as long as its turn, across a broker restart, and never

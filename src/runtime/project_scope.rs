@@ -223,7 +223,9 @@ pub struct ProjectScopes {
     /// Sessions recorded with no launch project (their workspace's project
     /// couldn't be read, ruling R10): known, in no `projects` scope.
     keyless: BTreeSet<String>,
-    hashes: HashMap<Pair, String>,
+    /// Per session, its known hash under each kid (session → kid →
+    /// `h1.<kid>.<hash>`): a session's are read in O(kids).
+    hashes: HashMap<String, BTreeMap<String, String>>,
     /// The kid of the job that is out (one at a time, one kid per job:
     /// a kid the agent can't hash never holds another back).
     pending: Option<String>,
@@ -310,7 +312,7 @@ impl ProjectScopes {
     pub fn forget(&mut self, sid: &str) {
         self.keys.remove(sid);
         self.keyless.remove(sid);
-        self.hashes.retain(|(s, _), _| s != sid);
+        self.hashes.remove(sid);
     }
 
     /// The scope kids in use now (`kids`): results that arrived (the
@@ -336,10 +338,9 @@ impl ProjectScopes {
                     Ok(results) => {
                         // The same answer: still retained. Another (the
                         // generation's key changed under its kid): relearn.
-                        if results
-                            .iter()
-                            .any(|(pair, hash)| self.hashes.get(pair).is_some_and(|h| h != hash))
-                        {
+                        if results.iter().any(|((sid, kid), hash)| {
+                            self.hash(sid, kid).is_some_and(|h| h != hash)
+                        }) {
                             fresh.extend(self.drop_kid(&kid));
                         } else if self.checked.contains_key(&kid) {
                             self.checked.insert(kid, now);
@@ -375,7 +376,7 @@ impl ProjectScopes {
                         for ((sid, kid), hash) in results {
                             if self.keys.contains_key(&sid) {
                                 fresh.insert(sid.clone());
-                                self.hashes.insert((sid, kid), hash);
+                                self.hashes.entry(sid).or_default().insert(kid, hash);
                             }
                         }
                     }
@@ -400,7 +401,7 @@ impl ProjectScopes {
                     .keys
                     .iter()
                     .map(|(sid, key)| ((sid.clone(), kid.clone()), key.clone()))
-                    .filter(|(pair, _)| !self.hashes.contains_key(pair))
+                    .filter(|((sid, kid), _)| self.hash(sid, kid).is_none())
                     .collect();
                 (!missing.is_empty()).then(|| (kid.clone(), missing))
             });
@@ -416,7 +417,10 @@ impl ProjectScopes {
                 if now < *at + REVALIDATE {
                     return None;
                 }
-                let ((sid, _), _) = self.hashes.iter().find(|((_, k), _)| k == kid)?;
+                let (sid, _) = self
+                    .hashes
+                    .iter()
+                    .find(|(_, by_kid)| by_kid.contains_key(kid))?;
                 let key = self.keys.get(sid)?;
                 Some((kid.clone(), ((sid.clone(), kid.clone()), key.clone())))
             });
@@ -433,15 +437,18 @@ impl ProjectScopes {
     fn drop_kid(&mut self, kid: &str) -> Vec<String> {
         self.checked.remove(kid);
         let mut sessions = Vec::new();
-        self.hashes.retain(|(sid, k), _| {
-            if k == kid {
+        self.hashes.retain(|sid, by_kid| {
+            if by_kid.remove(kid).is_some() {
                 sessions.push(sid.clone());
-                false
-            } else {
-                true
             }
+            !by_kid.is_empty()
         });
         sessions
+    }
+
+    /// Session `sid`'s hash under `kid`, if known.
+    fn hash(&self, sid: &str, kid: &str) -> Option<&String> {
+        self.hashes.get(sid)?.get(kid)
     }
 
     fn spawn(&self, kid: String, recheck: bool, missing: Vec<(Pair, String)>) {
@@ -483,15 +490,31 @@ impl ProjectScopes {
     /// unlock`, and is never failed as narrowed (design I.4.3, "Locked
     /// credentials").
     pub fn pending_for(&self, kid: &str) -> bool {
-        self.keys
-            .keys()
-            .any(|sid| !self.hashes.contains_key(&(sid.clone(), kid.to_string())))
+        self.keys.keys().any(|sid| self.hash(sid, kid).is_none())
+    }
+
+    /// Session `sid`'s hashes known now (`h1.<kid>.<hash>`, one per kid):
+    /// what the session host compares a `projects` scope with when it
+    /// decides who a session's changes go to
+    /// (`SessionHost::registry_rescope`).
+    pub fn hashes_of(&self, sid: &str) -> BTreeSet<String> {
+        self.hashes
+            .get(sid)
+            .map(|by_kid| by_kid.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// The hashes known now, by (session, kid): what the delegated start
     /// check compares a scope's `projects` entries with (`StartView`).
     pub fn known_hashes(&self) -> HashMap<(String, String), String> {
-        self.hashes.clone()
+        self.hashes
+            .iter()
+            .flat_map(|(sid, by_kid)| {
+                by_kid
+                    .iter()
+                    .map(|(kid, hash)| ((sid.clone(), kid.clone()), hash.clone()))
+            })
+            .collect()
     }
 
     /// The last failure of `kid`, if its hashes are pending (tests).
@@ -504,19 +527,17 @@ impl ProjectScopes {
     #[cfg(test)]
     pub fn idle(&self, kids: &BTreeSet<String>) -> bool {
         self.pending.is_none()
-            && self.keys.keys().all(|sid| {
-                kids.iter()
-                    .all(|kid| self.hashes.contains_key(&(sid.clone(), kid.clone())))
-            })
+            && self
+                .keys
+                .keys()
+                .all(|sid| kids.iter().all(|kid| self.hash(sid, kid).is_some()))
     }
 }
 
 impl ProjectScope for ProjectScopes {
     fn matches(&self, session_id: &str, entry: &str) -> Option<bool> {
         let kid = kid_of(entry)?;
-        self.hashes
-            .get(&(session_id.to_string(), kid.to_string()))
-            .map(|hash| hash == entry)
+        self.hash(session_id, kid).map(|hash| hash == entry)
     }
 }
 
@@ -630,6 +651,11 @@ mod tests {
                 && p.matches("ses-a", "h1.k-new.bb").is_some()
         });
         assert_eq!(p.matches("ses-a", "h1.k-old.aa"), Some(true));
+        assert_eq!(
+            p.hashes_of("ses-a"),
+            ["h1.k-new.bb", "h1.k-old.aa"].map(String::from).into()
+        );
+        assert!(p.hashes_of("ses-b").is_empty());
 
         // Locked: the retention check fails without an answer; kept.
         *agent.unlocked.lock().unwrap() = false;
@@ -670,6 +696,7 @@ mod tests {
             Some(true),
             "the retained kid stays"
         );
+        assert_eq!(p.hashes_of("ses-a"), ["h1.k-new.bb".to_string()].into());
         // Asked again as a kid never held: pending, with its failure.
         let deadline = Instant::now() + Duration::from_secs(5);
         while p.failure_of("k-old").is_none() {
