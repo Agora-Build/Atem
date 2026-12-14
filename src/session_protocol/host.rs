@@ -91,10 +91,11 @@
 //! never sent to it, so it spends no `seq` of that attachment's. r9's own
 //! filter reads the same hashes (`launch_projects_of`), so a session a
 //! snapshot lists is never one whose changes are held back. A session that
-//! leaves an attachment's scope spends one `seq` of its, unsent: the gap
-//! makes it list again, and the snapshot leaves the session out. The
-//! runtime forgets a session's hashes (`forget_projects`) once its removal
-//! went out.
+//! leaves an attachment's scope leaves its list at once: the attachment is
+//! sent an unsolicited `sessions` snapshot (no `re`) at its next `seq`,
+//! which leaves the session out (agreed with Astation, #120 7689564172).
+//! The runtime forgets a session's hashes (`forget_projects`) once its
+//! removal went out.
 //!
 //! Atem session rules (r7.2): the runtime reports a session's active rules
 //! (`set_approval_rules`; the worker owns them); attachments with `control`
@@ -3490,16 +3491,9 @@ impl<J: Journal> SessionHost<J> {
         if !self.attachments[att].can(Permission::View) {
             return Err(ErrorCode::Forbidden);
         }
-        let sessions: Vec<Descriptor> =
-            self.sessions.values().map(|s| self.descriptor(s)).collect();
-        let seq = self.next_seq(att).ok_or(ErrorCode::Busy)?;
-        let op = Op::Sessions {
-            runtime_gen: self.ctx.runtime_gen.clone(),
-            runtime_epoch: self.ctx.runtime_epoch,
-            seq,
-            sessions,
-        };
-        self.send(att, re, op);
+        if !self.send_snapshot(att, re) {
+            return Err(ErrorCode::Busy);
+        }
         // Catch-up: every pending approval, after the snapshot, for an
         // attachment that may answer it.
         if !self.attachments[att].can(Permission::Control) {
@@ -3533,39 +3527,91 @@ impl<J: Journal> SessionHost<J> {
         Ok(())
     }
 
+    /// `att`'s registry snapshot (`sessions`) at its next `seq`: every
+    /// session it may see (`sees_session`, the rule r9's filter applies to
+    /// the snapshot too), as the reply to the `list` that `re` names, or
+    /// unsolicited (no `re`) for an attachment that lost sight of a session
+    /// (§4). `false` when its `seq` can't move (the journal halts).
+    fn send_snapshot(&mut self, att: &str, re: Option<String>) -> bool {
+        let sessions: Vec<Descriptor> = self
+            .sessions
+            .iter()
+            .filter(|(sid, _)| self.sees_session(att, sid))
+            .map(|(_, s)| self.descriptor(s))
+            .collect();
+        let Some(seq) = self.next_seq(att) else {
+            return false;
+        };
+        let op = Op::Sessions {
+            runtime_gen: self.ctx.runtime_gen.clone(),
+            runtime_epoch: self.ctx.runtime_epoch,
+            seq,
+            sessions,
+        };
+        self.send(att, re, op);
+        true
+    }
+
     /// The keyed hashes of session `sid`'s launch project the runtime knows
     /// now (`h1.<kid>.<hash>`, §R9.6), what `projects` scopes are compared
-    /// with (given before the session is registered too). Who may see it
-    /// may have changed: a subscribed viewer that sees it now and didn't is
-    /// sent its descriptor; one that saw it and doesn't any more has one
-    /// `seq` of its spent, unsent, a gap that makes it list again (the
-    /// snapshot leaves the session out; the gap tells it only that its own
-    /// view changed); the others get nothing. Its effects are taken with
-    /// [`SessionHost::take_effects`].
+    /// with (given before the session is registered too): one session's
+    /// [`SessionHost::registry_rescope_all`].
     pub fn registry_rescope(&mut self, sid: &str, hashes: BTreeSet<String>) {
-        let before: Vec<(String, bool)> = self
+        self.registry_rescope_all(vec![(sid.to_string(), hashes)]);
+    }
+
+    /// The keyed hashes of each session's launch project the runtime knows
+    /// now, for every session whose hashes changed at once (the runtime's
+    /// project pass; given before a session is registered too). Who may
+    /// see them may have changed; for the sessions the host has, each
+    /// subscribed viewer:
+    /// - that saw one of them and doesn't any more is sent one unsolicited
+    ///   `sessions` snapshot (no `re`) at its next `seq`, listing what it
+    ///   sees now (those of them it came to see included): the session
+    ///   leaves its list at once (§4, agreed with Astation, #120
+    ///   7689564172);
+    /// - else, that sees one now and didn't, is sent its descriptor;
+    /// - else gets nothing.
+    ///
+    /// Its effects are taken with [`SessionHost::take_effects`].
+    pub fn registry_rescope_all(&mut self, changes: Vec<(String, BTreeSet<String>)>) {
+        let known: Vec<String> = changes
+            .iter()
+            .map(|(sid, _)| sid.clone())
+            .filter(|sid| self.sessions.contains_key(sid))
+            .collect();
+        let sight = |host: &Self, att: &str| -> Vec<bool> {
+            known
+                .iter()
+                .map(|sid| host.sees_session(att, sid))
+                .collect()
+        };
+        let before: Vec<(String, Vec<bool>)> = self
             .subscribers()
             .into_iter()
             .map(|a| {
-                let saw = self.sees_session(&a, sid);
+                let saw = sight(self, &a);
                 (a, saw)
             })
             .collect();
-        if hashes.is_empty() {
-            self.launch_projects.remove(sid);
-        } else {
-            self.launch_projects.insert(sid.to_string(), hashes);
+        for (sid, hashes) in changes {
+            if hashes.is_empty() {
+                self.launch_projects.remove(&sid);
+            } else {
+                self.launch_projects.insert(sid, hashes);
+            }
         }
-        let Some(descriptor) = self.sessions.get(sid).map(|s| self.descriptor(s)) else {
-            return;
-        };
         for (att, saw) in before {
-            match (saw, self.sees_session(&att, sid)) {
-                (false, true) => self.send_descriptor(&att, &descriptor),
-                (true, false) => {
-                    let _ = self.next_seq(&att);
+            let sees = sight(self, &att);
+            if saw.iter().zip(&sees).any(|(saw, sees)| *saw && !*sees) {
+                self.send_snapshot(&att, None);
+                continue;
+            }
+            for (sid, (saw, sees)) in known.iter().zip(saw.iter().zip(&sees)) {
+                if !saw && *sees {
+                    let descriptor = self.descriptor(&self.sessions[sid]);
+                    self.send_descriptor(&att, &descriptor);
                 }
-                _ => {}
             }
         }
     }

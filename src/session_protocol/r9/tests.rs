@@ -2325,6 +2325,110 @@ fn a_project_scoped_bot_sees_its_projects_sessions_only_after_an_unlock() {
     assert_eq!(rig.list("ch-proj"), vec![SID.to_string()]);
 }
 
+/// Several sessions' launch-project hashes handed to the session host at
+/// once (`registry_rescope_all`, as the runtime's project pass does; §4,
+/// §R9.6): a bot whose `projects` scope lost one of them and gained
+/// another is sent one `sessions` snapshot, unsolicited (no `re`), at its
+/// next `seq`, listing what it sees now, the gained one included with no
+/// change of its own (agreed with Astation, #120 7689564172); the phone,
+/// which sees every session, is sent nothing. A change that only brings a
+/// session into its scope sends that session's descriptor; one that
+/// changes nothing it sees sends nothing. Its registry client takes each
+/// in sequence and never wants a list.
+#[test]
+fn a_scope_change_of_several_sessions_sends_one_snapshot() {
+    let hash = |digit: char| format!("h1.0a0b0c0d.{}", digit.to_string().repeat(64));
+    let (h1, h2, h3) = (hash('1'), hash('2'), hash('3'));
+    let wall = r9log::host_now().wall_ms;
+    let mut rig = Rig::with(|log| {
+        log.add_service_projects(
+            "svc-proj",
+            &[HOST],
+            Some(&[h1.as_str(), h2.as_str()]),
+            None,
+            &["prompt", "view"],
+            wall + 3_600_000,
+        );
+    });
+    rig.link_up();
+    rig.connect("ch-phone", phone());
+    rig.advance(1000);
+    rig.connect(
+        "ch-proj",
+        Identity::service("svc-proj", r9log::auth("svc-proj")),
+    );
+    let set = |h: &str| std::collections::BTreeSet::from([h.to_string()]);
+    let rescope = |rig: &mut Rig, changes: Vec<(&str, &str)>| {
+        let changes = changes
+            .into_iter()
+            .map(|(sid, h)| (sid.to_string(), set(h)))
+            .collect();
+        rig.rt.host.registry_rescope_all(changes);
+        let effects = rig.rt.host.take_effects();
+        rig.run(|_, _| ((), effects));
+        rig.pump();
+    };
+    // What `handle` was sent: (op, `re`, `seq`, the sessions it names).
+    type Sent = (&'static str, Option<String>, u64, Vec<String>);
+    let sent = |rig: &mut Rig, handle: &str| -> Vec<Sent> {
+        rig.events(handle)
+            .into_iter()
+            .filter_map(|e| match e {
+                CEvent::Session(m) => match m.op {
+                    R8Op::Sessions { seq, sessions, .. } => Some((
+                        "sessions",
+                        m.re,
+                        seq,
+                        sessions.into_iter().map(|d| d.session_id).collect(),
+                    )),
+                    R8Op::SessionChanged {
+                        seq, descriptor, ..
+                    } => Some(("session_changed", m.re, seq, vec![descriptor.session_id])),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    rescope(&mut rig, vec![(SID, &h1)]);
+    assert_eq!(rig.list("ch-proj"), vec![SID.to_string()]);
+    assert_eq!(
+        rig.list("ch-phone"),
+        vec![SID.to_string(), SID_B.to_string()]
+    );
+    let seq = rig.attached("ch-proj").registry().seq().unwrap();
+
+    // `SID` leaves its scope (a hash it doesn't name) as `SID_B` comes in:
+    // one snapshot, listing `SID_B`.
+    rescope(&mut rig, vec![(SID, &h3), (SID_B, &h2)]);
+    assert_eq!(
+        sent(&mut rig, "ch-proj"),
+        vec![("sessions", None, seq + 1, vec![SID_B.to_string()])]
+    );
+    assert_eq!(sent(&mut rig, "ch-phone"), vec![]);
+
+    // `SID` only comes back: its descriptor.
+    rescope(&mut rig, vec![(SID, &h1)]);
+    assert_eq!(
+        sent(&mut rig, "ch-proj"),
+        vec![("session_changed", None, seq + 2, vec![SID.to_string()])]
+    );
+    // `SID_B` stays in scope by another hash: nothing.
+    rescope(&mut rig, vec![(SID_B, &h1)]);
+    assert_eq!(sent(&mut rig, "ch-proj"), vec![]);
+    assert_eq!(sent(&mut rig, "ch-phone"), vec![]);
+
+    let registry = rig.attached("ch-proj").registry();
+    assert_eq!(
+        (
+            registry.session_ids(),
+            registry.seq(),
+            registry.lists_requested()
+        ),
+        (vec![SID.to_string(), SID_B.to_string()], Some(seq + 2), 0)
+    );
+}
+
 /// A `projects` scope and the registry's `seq` (§4, §R9.6) on the real
 /// path (`ProjectScopes` asking a table agent, the hashes handed to the
 /// session host as the bridge's pass does; r9's filter reads the session
@@ -2337,13 +2441,15 @@ fn a_project_scoped_bot_sees_its_projects_sessions_only_after_an_unlock() {
 ///   nothing); the first change after its next snapshot lands at that
 ///   snapshot's `seq` + 1.
 /// - The agent no longer retains the first kid (`NOT_RETAINED` at the
-///   retention check): `SID` leaves the bot's scope, which spends one
-///   `seq` of its, unsent; at its next change the bot's registry client
-///   wants a list, and the snapshot leaves `SID` out.
+///   retention check): `SID` leaves the bot's scope, and the bot is sent
+///   one unsolicited `sessions` snapshot (no `re`) at its next `seq`,
+///   which leaves `SID` out: its registry client takes it with no list
+///   wanted, and its next change applies (agreed with Astation, #120
+///   7689564172). The phone, which sees every session, is sent nothing.
 /// - `SID_B`'s removal reaches it at its next `seq`, before the runtime
 ///   forgets the session's hashes.
 #[test]
-fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_is_listed_again() {
+fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its_list() {
     use crate::runtime::project_scope::{
         CredAgentHasher, ProjectScopes, RETRY, REVALIDATE, TableAgent,
     };
@@ -2380,12 +2486,20 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_is_listed_
     scopes.session(SID_B, Some(other.into()));
     rig.projects = Some(scopes);
     rig.link_up();
+    rig.connect("ch-phone", phone());
+    rig.advance(1000);
     rig.connect(
         "ch-proj",
         Identity::service("svc-proj", r9log::auth("svc-proj")),
     );
+    // The phone sees every session.
+    assert_eq!(
+        rig.list("ch-phone"),
+        vec![SID.to_string(), SID_B.to_string()]
+    );
     // The project pass, as the bridge's (its clock `ahead` of now), until
-    // `done`: each session whose hashes changed handed to the session host.
+    // `done`: every session whose hashes changed handed to the session
+    // host at once.
     let pass_until =
         |rig: &mut Rig, ahead: std::time::Duration, done: &dyn Fn(&ProjectScopes) -> bool| {
             let deadline = Instant::now() + std::time::Duration::from_secs(10);
@@ -2393,9 +2507,16 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_is_listed_
                 let kids = rig.engine.scope_project_kids();
                 let at = Instant::now() + ahead;
                 let fresh = rig.projects.as_mut().unwrap().pass(&kids, at);
-                for sid in fresh {
-                    let hashes = rig.projects.as_ref().unwrap().hashes_of(&sid);
-                    rig.rt.host.registry_rescope(&sid, hashes);
+                if !fresh.is_empty() {
+                    let projects = rig.projects.as_ref().unwrap();
+                    let changes = fresh
+                        .into_iter()
+                        .map(|sid| {
+                            let hashes = projects.hashes_of(&sid);
+                            (sid, hashes)
+                        })
+                        .collect();
+                    rig.rt.host.registry_rescope_all(changes);
                     let effects = rig.rt.host.take_effects();
                     rig.run(|_, _| ((), effects));
                 }
@@ -2475,14 +2596,18 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_is_listed_
     activity(&mut rig, SID_B, r8::Activity::Ready);
     assert_eq!(changes(&mut rig), vec![(SID_B.to_string(), s1 + 1)]);
 
-    // The first kid no longer retained: `SID` leaves the scope, one `seq`
-    // spent and nothing sent; `SID_B`, still in scope by the other kid,
-    // nothing either.
+    // The first kid no longer retained: `SID` leaves the scope. The bot is
+    // sent one snapshot, unsolicited, at its next `seq`, without `SID`;
+    // `SID_B`, still in scope by the other kid, gets no change of its own,
+    // and the phone nothing.
+    rig.pump();
+    rig.events("ch-phone");
     {
         let mut table = agent.table.lock().unwrap();
         table.remove(&(mine.to_string(), KID_A.to_string()));
         table.remove(&(other.to_string(), KID_A.to_string()));
     }
+    let lists = rig.attached("ch-proj").registry().lists_requested();
     pass_until(&mut rig, REVALIDATE + RETRY, &|p| {
         p.hashes_of(SID).iter().all(|h| !h.contains(KID_A))
     });
@@ -2492,15 +2617,40 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_is_listed_
             .host
             .sees_session(&attachment_of(&rig, "service:svc-proj"), SID)
     );
-    assert_eq!(changes(&mut rig), vec![]);
-    let lists = rig.attached("ch-proj").registry().lists_requested();
+    rig.pump();
+    let got: Vec<(Option<String>, u64, Vec<String>)> = rig
+        .events("ch-proj")
+        .into_iter()
+        .filter_map(|e| match e {
+            CEvent::Session(m) => match m.op {
+                R8Op::Sessions { seq, sessions, .. } => Some((
+                    m.re,
+                    seq,
+                    sessions.into_iter().map(|d| d.session_id).collect(),
+                )),
+                R8Op::SessionChanged { seq, .. } => panic!("a change at {seq}"),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got, vec![(None, s1 + 2, vec![SID_B.to_string()])]);
+    let registry = rig.attached("ch-proj").registry();
+    assert_eq!(registry.session_ids(), vec![SID_B.to_string()]);
+    assert_eq!(registry.seq(), Some(s1 + 2));
+    assert_eq!(registry.lists_requested(), lists, "no gap: no list wanted");
+    rig.pump();
+    let phone: Vec<CEvent> = rig.events("ch-phone");
+    assert!(phone.is_empty(), "{phone:?}");
     activity(&mut rig, SID_B, r8::Activity::Working);
     assert_eq!(changes(&mut rig), vec![(SID_B.to_string(), s1 + 3)]);
+    let registry = rig.attached("ch-proj").registry();
     assert_eq!(
-        rig.attached("ch-proj").registry().lists_requested(),
-        lists + 1,
-        "the gap: a list wanted"
+        (registry.seq(), registry.lists_requested()),
+        (Some(s1 + 3), lists),
+        "applied in sequence"
     );
+    // A list of its own still works.
     let (s2, listed) = snapshot(&mut rig);
     assert_eq!((s2, listed), (s1 + 4, vec![SID_B.to_string()]));
 

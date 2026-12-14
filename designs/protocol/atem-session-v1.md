@@ -387,22 +387,52 @@ Descriptor:
   that epoch until its snapshot arrives.
 - **Per-attachment sequence.** `list` subscribes the attachment. The host then
   sends, on that attachment's single ordered stream, one `sessions` snapshot
-  followed only by `session_changed` events. `seq` counts the messages *this
-  attachment* received in this epoch (snapshot = n, next change = n+1, …), so
+  (its reply, `re` the `list`'s `id`) followed by `session_changed` events
+  and, when a session leaves its scope, an unsolicited `sessions` snapshot
+  ("Scope gap" below). `seq` counts the messages *this attachment* received
+  in this epoch (snapshot = n, next change or snapshot = n+1, …), so
   changes to sessions it can't see (out of its scope, R9.6) never create
   gaps: none of them, the host's own (`activity`, `model`, a lease) included,
   is sent to it or spends its `seq`. A session that comes into its scope
-  (its launch project's hash became known) is sent as a `session_changed`;
-  one that leaves it (the hash no longer known) spends one `seq` of its,
-  unsent: that deliberate gap makes the client list again, and the
-  snapshot leaves the session out (the gap tells it only that its own view
-  changed). A session's removal reaches every attachment that saw it.
+  (its launch project's hash became known) is sent as a `session_changed`.
+  A session's removal reaches every attachment that saw it.
   Within an epoch the client
   applies a change only if `seq == last + 1`; `seq ≤ last` is a duplicate and is
   ignored; `seq > last + 1` is a gap: it sends `list` and, until the new
   snapshot arrives, discards every change with `seq` ≤ that snapshot's `seq`.
-  A snapshot whose `seq` is lower than the last applied one (same epoch) is
+  A snapshot, a `list`'s reply or not, replaces the list at any `seq` not
+  lower than the last applied one; one whose `seq` is lower (same epoch) is
   discarded.
+- **Scope gap: an unsolicited snapshot** (amended 2026-12-14 at Astation's
+  ask, **agreed with Astation, #120 7689564172**; before, such a session
+  spent one `seq` of the attachment's, unsent, a gap that made the client
+  list again). A session that leaves an attachment's scope (its launch
+  project's hash no longer known, R9.6) leaves that attachment's list at
+  once: the host sends that attachment, and no other, one `sessions`
+  snapshot at its next `seq` (`last + 1`), with a fresh `id` and no `re` (it
+  answers no `list`), listing every session the attachment sees now, the
+  one that left not among them:
+
+  ```json
+  {"type":"session","data":{"v":1,"op":"sessions","id":"<a fresh UUID v4>",
+   "runtime_gen":"…","runtime_epoch":8,"seq":43,"sessions":[…]}}
+  ```
+
+  - Each descriptor is complete and carries this attachment's own
+    `last_message`, as in any snapshot.
+  - When several sessions' scopes change at once, an attachment that lost
+    sight of any of them gets one such snapshot, which also lists those it
+    came to see, with no `session_changed` for them.
+  - No `approval_request` or `approval_rules` follows it: the attachment got
+    them live, and a client keeps the approvals of the session processes it
+    still holds (the one that left loses its own).
+  - A client reads it as any snapshot, by epoch and `seq`, never by `re` (the
+    shared core's registry does, so Astation's apps need no change). A
+    client that lists again on its own, on a gap or for any other reason,
+    keeps working: the unsolicited snapshot ends its wait, and its reply
+    comes at a later `seq` and applies too. A client that takes only a
+    `list`'s reply as a snapshot finds the gap at its next registry message
+    and lists again, as before this amendment.
 - **New attachment.** `seq` belongs to one attachment. On every `welcome`
   (reconnect) the client clears its registry state — sessions, last `seq`,
   removals and held changes — keeping only its highest accepted

@@ -104,7 +104,7 @@ use crate::terminal_share::{FrameStream, Message as TerminalMessage};
 use crate::websocket_client::{AstationClient, AstationMessage};
 use atem_client::canonical::StrictValue;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1446,9 +1446,10 @@ impl HostBridge {
     /// for the cred agent): once a session's hashes change, the session
     /// host is given them (its copy, which decides who its changes go to
     /// and what r9 lets through), so attachments whose `projects` scope now
-    /// holds it get its descriptor and those whose scope lost it list again
-    /// (§R9.6; out-of-scope ones still get nothing). Only sessions: the
-    /// delegated tasks' project keys (`KeptProjects`) aren't.
+    /// holds it get its descriptor and those whose scope lost it get a
+    /// `sessions` snapshot without it (§4, §R9.6; out-of-scope ones still
+    /// get nothing). Only sessions: the delegated tasks' project keys
+    /// (`KeptProjects`) aren't.
     fn project_pass(&mut self, cx: &mut Cx) {
         if !self.project_unread.is_empty()
             && let Some(state) = self.dir.parent()
@@ -1483,12 +1484,20 @@ impl HostBridge {
                 host_now().wall_ms,
             ));
         }
-        for sid in self.projects.pass(&kids, Instant::now()) {
-            if SessionId::parse(&sid).is_none() {
-                continue;
-            }
-            let hashes = self.projects.hashes_of(&sid);
-            self.host.registry_rescope(&sid, hashes);
+        // Every session whose hashes changed, handed over at once: an
+        // attachment that lost sight of any gets one snapshot.
+        let changes: Vec<(String, BTreeSet<String>)> = self
+            .projects
+            .pass(&kids, Instant::now())
+            .into_iter()
+            .filter(|sid| SessionId::parse(sid).is_some())
+            .map(|sid| {
+                let hashes = self.projects.hashes_of(&sid);
+                (sid, hashes)
+            })
+            .collect();
+        if !changes.is_empty() {
+            self.host.registry_rescope_all(changes);
             let effects = self.host.take_effects();
             self.r9_exec(effects, cx);
         }
