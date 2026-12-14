@@ -4385,7 +4385,7 @@ fn sessions_in_no_workspace_are_in_no_route_and_said_so_at_adoption() {
         &mut r,
         json!({"op":"host_routes","host":host(),"include_workspace":true}),
     );
-    assert_eq!(sessions_of(&placed), [inside.clone()], "{placed}");
+    assert_eq!(sessions_of(&placed), [inside.as_str()], "{placed}");
     drop((r, owner, service));
     rig.restart();
     within("the adoptions said", || {
