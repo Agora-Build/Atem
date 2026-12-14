@@ -3610,7 +3610,7 @@ impl HostBridge {
                     Some(DispatchReport::FailedNoEffect)
                 }
             },
-            ChatSubmitted::Busy(text) => match session.paste_force(&text, not_after) {
+            ChatSubmitted::Busy(text) => match session.paste_force(&text, not_after, request_id) {
                 Ok(seq) => {
                     session
                         .chat

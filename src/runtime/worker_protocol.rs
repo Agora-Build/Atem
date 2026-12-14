@@ -231,6 +231,10 @@ pub enum BrokerMsg {
         /// (`ChatSession::delivered_write`). An older worker ignores it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         force_send: bool,
+        /// A force send's request: the worker's chat names it on the
+        /// agent's record of it (an adopting broker's history then does).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
     },
     /// A `model` switch (designs/agent-auth.md §5): `/model <model>` typed
     /// as keys, then Enter (`PtyInput::keys_fenced`), under the same rules
@@ -766,6 +770,7 @@ mod tests {
                 not_after: None,
                 release_approvals: false,
                 force_send: false,
+                request_id: None,
             },
             BrokerMsg::write_until(5, b"x", 3, Some(123_456_789), true),
             BrokerMsg::Paste {
@@ -775,6 +780,7 @@ mod tests {
                 not_after: Some(987_654_321),
                 release_approvals: true,
                 force_send: true,
+                request_id: Some("f1".into()),
             },
             BrokerMsg::SetInputEpoch { epoch: 4 },
             BrokerMsg::Resize {
@@ -968,6 +974,7 @@ mod tests {
             not_after: None,
             release_approvals: false,
             force_send: false,
+            request_id: None,
         };
         assert!(decode_broker(&encode_broker(&paste(MAX_PASTE))).is_ok());
         assert!(decode_broker(&encode_broker(&paste(MAX_PASTE + 1))).is_err());
@@ -1015,6 +1022,7 @@ mod tests {
             not_after: None,
             release_approvals: false,
             force_send: false,
+            request_id: None,
         };
         let deny = BrokerMsg::ApprovalDecision {
             request_id: "a1".into(),

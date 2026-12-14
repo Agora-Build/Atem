@@ -619,3 +619,345 @@ fn a_force_send_is_refused_only_where_its_enter_would_land_wrongly() {
         "commands and shell mode are not available from chat"
     );
 }
+
+// ── Fix round 1 ──
+
+fn user_entry(id: &str, turn: &str, text: &str, at: i64) -> LogItem {
+    LogItem::UserMessage {
+        id: id.into(),
+        turn_id: turn.into(),
+        text: text.into(),
+        created_at_ms: at,
+    }
+}
+
+fn log_end(turn: &str, at: i64) -> LogItem {
+    LogItem::TurnEnded {
+        turn_id: turn.into(),
+        outcome: Outcome::Done,
+        at_ms: at,
+    }
+}
+
+/// Claude: terminal input queued during T1's text becomes T2 (its hook
+/// fired at the enqueue). A remote prompt pasted as T1 ended, before T2's
+/// entry was read (the status said ready), is queued by Claude and taken
+/// into T2 at its first tool boundary: it completes at T2's end (before, it
+/// was accepted and never completed, holding every later prompt), and T2
+/// reads working from its entry on.
+#[test]
+fn a_pending_prompt_taken_mid_turn_completes_with_that_turn() {
+    let mut s = ChatSession::new("g1".into(), 0);
+    s.on_event(started(), 1, 0);
+    s.submit("r1", "g1", "first", 0, false).unwrap();
+    s.mark_pasted("r1", std::time::Instant::now(), 1_000_000);
+    pass(
+        &mut s,
+        vec![hook("first", None, 1_000_100)],
+        vec![user_entry("u1", "T1", "first", 1_000_050)],
+        1,
+    );
+    pass(&mut s, vec![hook("terminal", None, 1_002_000)], vec![], 2);
+    let outs = pass(
+        &mut s,
+        vec![AgentEvent::TurnEnded {
+            at_ms: Some(1_005_010),
+        }],
+        vec![log_end("T1", 1_005_000)],
+        3,
+    );
+    assert_eq!(completes(&outs).len(), 1);
+    assert_eq!(s.status().state, State::Ready);
+    s.submit("r2", "g1", "second", 0, false).unwrap();
+    s.mark_pasted("r2", std::time::Instant::now(), 1_005_100);
+    pass(
+        &mut s,
+        vec![],
+        vec![user_entry("u2", "T2", "terminal", 1_005_050)],
+        4,
+    );
+    assert_eq!(s.status().state, State::Working, "T2 runs");
+    let o1 = pass(&mut s, vec![hook("second", None, 1_005_200)], vec![], 5);
+    let o2 = pass(
+        &mut s,
+        vec![AgentEvent::ToolStarted],
+        vec![user_entry("q1", "T2", "second", 1_005_190)],
+        6,
+    );
+    assert!(
+        o1.iter()
+            .chain(o2.iter())
+            .any(|o| matches!(o, Out::Accepted { request_id } if request_id == "r2"))
+    );
+    let outs = pass(
+        &mut s,
+        vec![AgentEvent::TurnEnded {
+            at_ms: Some(1_009_010),
+        }],
+        vec![log_end("T2", 1_009_000)],
+        7,
+    );
+    assert_eq!(
+        completes(&outs),
+        [("T2".to_string(), Some("r2".to_string()), Outcome::Done)]
+    );
+    assert_eq!(s.status().state, State::Ready);
+    assert!(s.submit("r3", "g1", "third", 0, false).is_ok(), "not held");
+}
+
+/// A task pasted as a turn ends, just after a force send whose hook comes
+/// late: the force send's hook pairs its mark, never closing the task's
+/// own pairing; Claude runs the force send's turn, takes the task into it
+/// at a tool boundary, and both complete with that turn.
+#[test]
+fn a_task_pasted_as_a_turn_ends_after_a_force_send_completes_with_it() {
+    let mut s = ChatSession::new("g1".into(), 0);
+    s.on_event(started(), 1, 0);
+    s.submit("r1", "g1", "first", 0, false).unwrap();
+    s.mark_pasted("r1", std::time::Instant::now(), 1_000_000);
+    pass(
+        &mut s,
+        vec![hook("first", None, 1_000_100)],
+        vec![user_entry("u1", "T1", "first", 1_000_050)],
+        1,
+    );
+    force(&mut s, "f1", "also this", 1_004_900);
+    // T1 ends before the force send's hook is read: nothing holds.
+    pass(
+        &mut s,
+        vec![AgentEvent::TurnEnded {
+            at_ms: Some(1_005_010),
+        }],
+        vec![log_end("T1", 1_005_000)],
+        2,
+    );
+    assert_eq!(s.status().state, State::Ready);
+    s.submit("t1", "g1", "the task", 0, false).unwrap();
+    s.mark_pasted("t1", std::time::Instant::now(), 1_005_100);
+    let outs = pass(
+        &mut s,
+        vec![hook("also this", None, 1_005_150)],
+        vec![user_entry("u2", "T2", "also this", 1_005_160)],
+        3,
+    );
+    assert!(outs.iter().any(|o| matches!(o, Out::Message(m)
+        if m.request_id.as_deref() == Some("f1") && m.origin == Some(Origin::Remote))));
+    assert_eq!(s.status().state, State::Working);
+    let outs = pass(
+        &mut s,
+        vec![hook("the task", None, 1_005_300), AgentEvent::ToolStarted],
+        vec![user_entry("q1", "T2", "the task", 1_005_290)],
+        4,
+    );
+    assert!(
+        outs.iter()
+            .any(|o| matches!(o, Out::Accepted { request_id } if request_id == "t1"))
+    );
+    let outs = pass(
+        &mut s,
+        vec![AgentEvent::TurnEnded {
+            at_ms: Some(1_009_010),
+        }],
+        vec![log_end("T2", 1_009_000)],
+        5,
+    );
+    assert_eq!(
+        completes(&outs),
+        [
+            ("T2".to_string(), Some("f1".to_string()), Outcome::Done),
+            ("T2".to_string(), Some("t1".to_string()), Outcome::Done),
+        ]
+    );
+    assert_eq!(s.status().state, State::Ready);
+}
+
+/// A force send's record read after its turn's end (a log lagging the
+/// hooks): a message in that ended turn, the turn-end hold released at
+/// once; nothing is left working.
+#[test]
+fn a_force_send_record_after_its_turn_ended_releases_the_hold() {
+    let mut s = ChatSession::new("g1".into(), 0);
+    s.on_event(started(), 1, 0);
+    s.submit("r1", "g1", "first", 0, false).unwrap();
+    s.mark_pasted("r1", std::time::Instant::now(), 1_000_000);
+    pass(
+        &mut s,
+        vec![hook("first", None, 1_000_100), AgentEvent::ToolStarted],
+        vec![user_entry("u1", "T1", "first", 1_000_050)],
+        1,
+    );
+    assert!(matches!(
+        force(&mut s, "f1", "second", 1_001_000),
+        Submitted::Busy(_)
+    ));
+    pass(&mut s, vec![hook("second", None, 1_001_200)], vec![], 2);
+    pass(
+        &mut s,
+        vec![AgentEvent::TurnEnded {
+            at_ms: Some(1_009_010),
+        }],
+        vec![log_end("T1", 1_009_000)],
+        3,
+    );
+    assert_eq!(s.status().state, State::Working, "held for the record");
+    let outs = pass(
+        &mut s,
+        vec![],
+        vec![user_entry("q1", "T1", "second", 1_001_190)],
+        4,
+    );
+    assert!(
+        outs.iter()
+            .any(|o| matches!(o, Out::Status(st) if st.state == State::Ready))
+    );
+    assert_eq!(s.status().state, State::Ready);
+    assert_eq!(
+        user_texts(&s)[1],
+        (
+            "T1".into(),
+            "second".into(),
+            Some(Origin::Remote),
+            Some("f1".into())
+        )
+    );
+    assert!(!s.snapshot(10, 1 << 20).delivery_hold);
+}
+
+/// Two force sends during Claude's text that Claude dequeues as one user
+/// entry (their texts joined by a newline): one message each, its own
+/// sender's, and no extra hold.
+#[test]
+fn two_force_sends_folded_into_one_entry_are_two_messages() {
+    let mut s = ChatSession::new("g1".into(), 0);
+    s.on_event(started(), 1, 0);
+    s.submit("r1", "g1", "first", 0, false).unwrap();
+    s.mark_pasted("r1", std::time::Instant::now(), 1_000_000);
+    pass(
+        &mut s,
+        vec![hook("first", None, 1_000_100)],
+        vec![user_entry("u1", "T1", "first", 1_000_050)],
+        1,
+    );
+    force(&mut s, "f1", "a", 1_001_000);
+    force(&mut s, "f2", "b", 1_001_500);
+    pass(
+        &mut s,
+        vec![hook("a", None, 1_001_200), hook("b", None, 1_001_700)],
+        vec![],
+        2,
+    );
+    pass(
+        &mut s,
+        vec![AgentEvent::TurnEnded {
+            at_ms: Some(1_005_010),
+        }],
+        vec![log_end("T1", 1_005_000)],
+        3,
+    );
+    assert_eq!(s.status().state, State::Working);
+    pass(
+        &mut s,
+        vec![],
+        vec![user_entry("u2", "T2", "a\nb", 1_005_050)],
+        4,
+    );
+    let snap = s.snapshot(10, 1 << 20);
+    assert!(snap.delivered.is_empty() && !snap.delivery_hold, "{snap:?}");
+    let outs = pass(
+        &mut s,
+        vec![AgentEvent::TurnEnded {
+            at_ms: Some(1_006_010),
+        }],
+        vec![log_end("T2", 1_006_000)],
+        5,
+    );
+    assert_eq!(completes(&outs).len(), 1);
+    assert_eq!(s.status().state, State::Ready);
+    let texts = user_texts(&s);
+    assert_eq!(
+        texts[1..],
+        [
+            (
+                "T2".into(),
+                "a".into(),
+                Some(Origin::Remote),
+                Some("f1".into())
+            ),
+            (
+                "T2".into(),
+                "b".into(),
+                Some(Origin::Remote),
+                Some("f2".into())
+            ),
+        ]
+    );
+}
+
+/// A turn's start is its first user message, never a later one taken into
+/// it: a Stop recorded after the first and before a later one (stamped at
+/// its enqueue) still ends the turn.
+#[test]
+fn a_turn_starts_at_its_first_message() {
+    let mut s = ChatSession::new("g1".into(), 0);
+    s.on_event(started(), 1, 0);
+    pass(
+        &mut s,
+        vec![hook("first", None, 1_000_100)],
+        vec![
+            user_entry("u1", "T1", "first", 1_000_050),
+            user_entry("q1", "T1", "later", 1_005_000),
+        ],
+        1,
+    );
+    let outs = pass(
+        &mut s,
+        vec![AgentEvent::TurnEnded {
+            at_ms: Some(1_003_000),
+        }],
+        vec![],
+        2,
+    );
+    assert_eq!(completes(&outs).len(), 1, "{outs:?}");
+    assert_eq!(s.status().state, State::Ready);
+}
+
+/// A record stamped 0 (its time unknown) never pairs a force send by its
+/// text alone; one the worker wrote carries its request (an adopted
+/// worker's force-sent messages are the sender's).
+#[test]
+fn a_force_sends_record_needs_its_time_and_the_worker_knows_its_request() {
+    let mut s = ChatSession::new("g1".into(), 0);
+    s.on_event(started(), 1, 0);
+    pass(
+        &mut s,
+        vec![hook("first", None, 1_000_100)],
+        vec![user_entry("u1", "T1", "first", 1_000_050)],
+        1,
+    );
+    s.delivered_write(
+        "more",
+        1_001_000,
+        std::time::Instant::now(),
+        Some("f9".into()),
+    );
+    pass(&mut s, vec![], vec![user_entry("q0", "T1", "more", 0)], 2);
+    assert_eq!(
+        user_texts(&s)[1],
+        ("T1".into(), "more".into(), Some(Origin::Local), None)
+    );
+    pass(
+        &mut s,
+        vec![],
+        vec![user_entry("q1", "T1", "more", 1_001_100)],
+        3,
+    );
+    assert_eq!(
+        user_texts(&s)[2],
+        (
+            "T1".into(),
+            "more".into(),
+            Some(Origin::Remote),
+            Some("f9".into())
+        )
+    );
+}

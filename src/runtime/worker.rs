@@ -1177,6 +1177,7 @@ impl Worker {
                 input_epoch,
                 not_after,
                 force_send,
+                request_id,
                 ..
             } => match self.admit(input_epoch) {
                 Ok(()) => match self.input.paste_fenced(&text, input_epoch, seq, not_after) {
@@ -1185,7 +1186,8 @@ impl Worker {
                             // Written while the agent works: its records
                             // pair with it here as at the broker.
                             let at_ms = now_ms();
-                            self.chat.delivered_write(&text, at_ms, Instant::now());
+                            self.chat
+                                .delivered_write(&text, at_ms, Instant::now(), request_id);
                             self.force_pastes.insert(seq, (text, at_ms));
                         }
                         self.input_sent()

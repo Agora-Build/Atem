@@ -825,7 +825,7 @@ async fn input_that_releases_a_waiting_hook_is_consumed() {
     assert!(all.contains("next") && !all.contains("zap"), "{all}");
     // A paste that releases one is consumed the same way.
     handle
-        .paste_until(4, "pasted", 0, None, true, false)
+        .paste_until(4, "pasted", 0, None, true, None)
         .unwrap();
     let seen = until(&mut handle, |m| {
         matches!(
@@ -853,7 +853,7 @@ async fn a_chat_prompt_never_reaches_codexs_own_dialog() {
     // At once, before the worker's next approvals pass (the release latched
     // the dialog): a chat prompt would answer it, so it is consumed.
     handle
-        .paste_until(3, "pasted", 0, None, true, false)
+        .paste_until(3, "pasted", 0, None, true, None)
         .unwrap();
     let seen = until(&mut handle, |m| {
         matches!(m, WorkerMsg::WriteResult { seq: 3, .. })
@@ -898,7 +898,7 @@ async fn a_prompt_reaching_the_writer_while_an_approval_waits_is_held() {
     // A paste that releases nothing (as one queued before the approval
     // opened): it reaches the PTY writer, which holds it back.
     handle
-        .paste_until(2, "pasted", 0, None, false, false)
+        .paste_until(2, "pasted", 0, None, false, None)
         .unwrap();
     let seen = until(&mut handle, |m| {
         matches!(m, WorkerMsg::WriteResult { seq: 2, .. })

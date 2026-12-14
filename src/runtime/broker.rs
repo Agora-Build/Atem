@@ -768,20 +768,25 @@ impl BrokerSession {
     /// the current input epoch (and `not_after`, as `write_tagged`); its
     /// sequence number.
     pub fn paste(&mut self, text: &str, not_after: Option<u64>) -> anyhow::Result<u64> {
-        self.paste_with(text, not_after, false)
+        self.paste_with(text, not_after, None)
     }
 
-    /// A force send's busy write (`chat.force_send`): as `paste`, and the
-    /// worker's chat pairs the agent's records of it.
-    pub fn paste_force(&mut self, text: &str, not_after: Option<u64>) -> anyhow::Result<u64> {
-        self.paste_with(text, not_after, true)
+    /// A force send's busy write (`chat.force_send`) of `request_id`: as
+    /// `paste`, and the worker's chat pairs the agent's records of it.
+    pub fn paste_force(
+        &mut self,
+        text: &str,
+        not_after: Option<u64>,
+        request_id: &str,
+    ) -> anyhow::Result<u64> {
+        self.paste_with(text, not_after, Some(request_id))
     }
 
     fn paste_with(
         &mut self,
         text: &str,
         not_after: Option<u64>,
-        force_send: bool,
+        force_send: Option<&str>,
     ) -> anyhow::Result<u64> {
         if !self.is_live() {
             anyhow::bail!("The session has ended");
