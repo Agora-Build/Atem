@@ -309,6 +309,95 @@ pub fn turn_replies(chat: &ChatSession, turn_id: &str, user_message_id: &str) ->
     TurnReplies { ids, coverage }
 }
 
+/// A turn's final answer (designs/task-results.md §1.3), what a task
+/// completed at its turn's end stores as its reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// The turn's last assistant text as a reply carries it (§1.7):
+    /// redacted, control characters other than newline and tab dropped,
+    /// cut to [`MAX_ANSWER_BYTES`] at a character boundary (`cut`), with no
+    /// marker in the text. Never blank.
+    Text { text: String, cut: bool },
+    /// The turn has no assistant text (its history retained whole), or its
+    /// text is blank once cleaned.
+    None,
+    /// The final answer may be missing from what is retained: a hole after
+    /// the last text retained, or no text in a turn retained only in part
+    /// or not at all.
+    Unreadable,
+}
+
+/// The bound of an answer's text: a reply's (host-work-v1 §4 "Reply").
+pub const MAX_ANSWER_BYTES: usize = atem_client::session::host_work::MAX_REPLY_TEXT_BYTES;
+
+/// The final answer of turn `turn_id` (its user message `user_message_id`)
+/// in `chat`'s retained history (designs/task-results.md §1.3):
+///
+/// 1. the turn's assistant messages newest first, approval cards left out:
+///    the first with text is the candidate, its text parts joined with
+///    `\n` (the silent-turn report's rule);
+/// 2. a hole after the candidate within the turn (its `after` the
+///    candidate or a later message of the turn), or at the live edge
+///    (`before` none) after it: [`Answer::Unreadable`], the answer may be
+///    in the hole;
+/// 3. no text retained: [`Answer::None`] when the turn's coverage is
+///    complete (its user message retained too, as [`turn_replies`] counts
+///    it), else [`Answer::Unreadable`] (eviction goes oldest first, so a
+///    turn retained in part may have lost its last text);
+/// 4. else the candidate, cleaned as a reply carries it (§1.7): redacted
+///    again (idempotent on what the chat redacted at ingestion), control
+///    characters other than newline and tab dropped (the reply's reader
+///    refuses them), cut to [`MAX_ANSWER_BYTES`] at a character boundary;
+///    blank after that, no answer.
+pub fn turn_answer(chat: &ChatSession, turn_id: &str, user_message_id: &str) -> Answer {
+    let retained: Vec<&ChatMessage> = chat.retained().collect();
+    let candidate = retained.iter().enumerate().rev().find_map(|(at, m)| {
+        if m.turn_id != turn_id || m.role != Role::Assistant || is_card(m) {
+            return None;
+        }
+        let text = m
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Text { markdown, .. } => Some(markdown.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (!text.is_empty()).then_some((at, text))
+    });
+    let Some((at, text)) = candidate else {
+        let coverage = turn_replies(chat, turn_id, user_message_id).coverage;
+        return if coverage == Coverage::Complete {
+            Answer::None
+        } else {
+            Answer::Unreadable
+        };
+    };
+    let position = |id: &str| retained.iter().position(|m| m.message_id == id);
+    let after_candidate = chat.holes().iter().any(|h| {
+        position(&h.after)
+            .is_some_and(|p| p >= at && (retained[p].turn_id == turn_id || h.before.is_none()))
+    });
+    if after_candidate {
+        return Answer::Unreadable;
+    }
+    let cleaned: String = super::session::redact(&text)
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect();
+    let mut end = cleaned.len().min(MAX_ANSWER_BYTES);
+    while !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = end < cleaned.len();
+    let text = cleaned[..end].to_string();
+    if text.trim().is_empty() {
+        return Answer::None;
+    }
+    Answer::Text { text, cut }
+}
+
 /// The holes as an attachment sees them (r8 §C): with `control` as they
 /// are; for a view-only one, which never sees approval cards, named by
 /// their nearest visible neighbours (holes that name the same neighbours

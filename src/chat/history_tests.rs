@@ -837,3 +837,207 @@ fn a_recovered_message_names_what_it_follows_even_when_nothing() {
     ));
     assert!(page.get("after_message_id").is_none());
 }
+
+/// An assistant message of `parts` (`(kind, text)`: `text` or `tool`).
+fn parts(id: &str, turn: &str, parts: &[(&str, &str)]) -> ChatMessage {
+    let mut m = msg(id, turn, Role::Assistant, "");
+    m.parts = parts
+        .iter()
+        .enumerate()
+        .map(|(k, (kind, text))| match *kind {
+            "text" => Part::Text {
+                id: format!("p{k}"),
+                markdown: (*text).into(),
+            },
+            _ => Part::Tool {
+                id: format!("p{k}"),
+                name: "Bash".into(),
+                summary: (*text).into(),
+            },
+        })
+        .collect();
+    m
+}
+
+/// A turn `t7` (user message `t7-u`) of `assistant` messages, after a
+/// turn `t6` of its own.
+fn turn_of(assistant: Vec<ChatMessage>) -> ChatSession {
+    let mut chat = ChatSession::new(GEN.into(), 0);
+    chat.put_message(msg("t6-u", "t6", Role::User, "before"));
+    chat.put_message(msg(
+        "t6-a",
+        "t6",
+        Role::Assistant,
+        "the earlier turn's text",
+    ));
+    chat.put_message(msg("t7-u", "t7", Role::User, "go"));
+    for m in assistant {
+        chat.put_message(m);
+    }
+    chat
+}
+
+fn text(text: &str) -> Answer {
+    Answer::Text {
+        text: text.into(),
+        cut: false,
+    }
+}
+
+/// designs/task-results.md §1.3's table: the turn retained whole gives its
+/// last text, or none; its oldest messages evicted and its last text
+/// retained, that text; a hole after the last text retained, or at the
+/// live edge after it, unreadable; nothing of the turn retained,
+/// unreadable; retained in part with no text, unreadable.
+#[test]
+fn a_turns_answer_is_its_last_text_as_its_history_retains_it() {
+    let whole = turn_of(vec![
+        msg("t7-a1", "t7", Role::Assistant, "first"),
+        msg("t7-a2", "t7", Role::Assistant, "the answer"),
+    ]);
+    assert_eq!(turn_answer(&whole, "t7", "t7-u"), text("the answer"));
+    // Another turn's text is never this turn's.
+    let silent = turn_of(vec![parts("t7-a1", "t7", &[("tool", "ls")])]);
+    assert_eq!(turn_answer(&silent, "t7", "t7-u"), Answer::None);
+    let mut no_message = turn_of(vec![]);
+    assert_eq!(turn_answer(&no_message, "t7", "t7-u"), Answer::None);
+
+    // Its oldest messages evicted (its user message among them), its last
+    // text retained: that text.
+    let mut evicted = turn_of(vec![
+        msg("t7-a1", "t7", Role::Assistant, "first"),
+        msg("t7-a2", "t7", Role::Assistant, "the answer"),
+    ]);
+    evicted.evict(3);
+    assert_eq!(evicted.oldest_retained(), Some("t7-a1"));
+    assert_eq!(turn_answer(&evicted, "t7", "t7-u"), text("the answer"));
+    // Retained in part with no text: the text may have gone with it.
+    let mut part = turn_of(vec![
+        msg("t7-a1", "t7", Role::Assistant, "evicted text"),
+        parts("t7-a2", "t7", &[("tool", "ls")]),
+    ]);
+    part.evict(4);
+    assert_eq!(part.oldest_retained(), Some("t7-a2"));
+    assert_eq!(turn_answer(&part, "t7", "t7-u"), Answer::Unreadable);
+
+    // A hole after the last text retained, within the turn.
+    let mut holed = turn_of(vec![
+        msg("t7-a1", "t7", Role::Assistant, "first"),
+        msg("t7-a2", "t7", Role::Assistant, "not the last"),
+        parts("t7-a3", "t7", &[("tool", "ls")]),
+    ]);
+    assert!(holed.add_hole(Some("t7-a3"), None, Some(1)));
+    assert_eq!(turn_answer(&holed, "t7", "t7-u"), Answer::Unreadable);
+    let mut holed = turn_of(vec![
+        msg("t7-a1", "t7", Role::Assistant, "first"),
+        msg("t7-a2", "t7", Role::Assistant, "not the last"),
+        parts("t7-a3", "t7", &[("tool", "ls")]),
+    ]);
+    assert!(holed.add_hole(Some("t7-a2"), Some("t7-a3"), Some(2)));
+    assert_eq!(turn_answer(&holed, "t7", "t7-u"), Answer::Unreadable);
+    // At the live edge after it, even past the turn.
+    let mut edge = turn_of(vec![msg("t7-a1", "t7", Role::Assistant, "the answer")]);
+    edge.put_message(msg("t8-u", "t8", Role::User, "next"));
+    assert!(edge.add_hole(Some("t8-u"), None, None));
+    assert_eq!(turn_answer(&edge, "t7", "t7-u"), Answer::Unreadable);
+    // A hole before the candidate leaves it the last text.
+    let mut before = turn_of(vec![
+        msg("t7-a1", "t7", Role::Assistant, "first"),
+        msg("t7-a2", "t7", Role::Assistant, "the answer"),
+    ]);
+    assert!(before.add_hole(Some("t7-a1"), Some("t7-a2"), None));
+    assert_eq!(turn_answer(&before, "t7", "t7-u"), text("the answer"));
+    // A hole in a later turn, its neighbours known, isn't this turn's.
+    let mut later = turn_of(vec![msg("t7-a1", "t7", Role::Assistant, "the answer")]);
+    later.put_message(msg("t8-u", "t8", Role::User, "next"));
+    later.put_message(msg("t8-a", "t8", Role::Assistant, "later"));
+    assert!(later.add_hole(Some("t8-u"), Some("t8-a"), Some(1)));
+    assert_eq!(turn_answer(&later, "t7", "t7-u"), text("the answer"));
+    // A hole within the turn with no text in it: the coverage is partial.
+    assert!(no_message.add_hole(Some("t7-u"), None, None));
+    assert_eq!(turn_answer(&no_message, "t7", "t7-u"), Answer::Unreadable);
+
+    // Nothing of the turn retained.
+    assert_eq!(turn_answer(&whole, "t9", "t9-u"), Answer::Unreadable);
+    // Its user message not retained (a reload's history without it).
+    assert_eq!(turn_answer(&silent, "t7", "t7-other"), Answer::Unreadable);
+}
+
+/// The candidate is the newest assistant message with text: its text parts
+/// joined with `\n`, its tool parts and approval cards left out; a last
+/// message of tool parts only is passed over.
+#[test]
+fn a_turns_answer_joins_its_last_text_parts_and_skips_tools_and_cards() {
+    let chat = turn_of(vec![
+        msg("t7-a1", "t7", Role::Assistant, "older"),
+        parts(
+            "t7-a2",
+            "t7",
+            &[
+                ("text", "line one"),
+                ("tool", "cargo test"),
+                ("text", "line two"),
+            ],
+        ),
+        parts("t7-a3", "t7", &[("tool", "git status")]),
+        card("a1", "t7"),
+    ]);
+    assert_eq!(turn_answer(&chat, "t7", "t7-u"), text("line one\nline two"));
+    // Empty text parts are no text.
+    let chat = turn_of(vec![
+        msg("t7-a1", "t7", Role::Assistant, "the answer"),
+        parts("t7-a2", "t7", &[("text", ""), ("tool", "ls")]),
+    ]);
+    assert_eq!(turn_answer(&chat, "t7", "t7-u"), text("the answer"));
+}
+
+/// §1.7: the answer is redacted again, its control characters but newline
+/// and tab dropped, and cut to 16 KiB at a character boundary with no
+/// marker; a text blank once cleaned is no answer.
+#[test]
+fn a_turns_answer_is_cleaned_and_cut_as_a_reply_carries_it() {
+    let one = |t: &str| turn_of(vec![msg("t7-a1", "t7", Role::Assistant, t)]);
+    let key = "sk-proj-abcdef1234567890ABCDEF";
+    assert_eq!(
+        turn_answer(&one(&format!("the key is {key}")), "t7", "t7-u"),
+        text("the key is [redacted]")
+    );
+    assert_eq!(
+        turn_answer(&one("a\u{7}b\u{1b}[0m\r\n\tc\u{85}d"), "t7", "t7-u"),
+        text("ab[0m\n\tcd")
+    );
+    // Exactly the bound: whole.
+    let whole = "x".repeat(MAX_ANSWER_BYTES);
+    assert_eq!(turn_answer(&one(&whole), "t7", "t7-u"), text(&whole));
+    // A multibyte character across the bound: cut before it.
+    let long = format!("{}é and more", "x".repeat(MAX_ANSWER_BYTES - 1));
+    let Answer::Text {
+        text: cut_text,
+        cut,
+    } = turn_answer(&one(&long), "t7", "t7-u")
+    else {
+        panic!("a text");
+    };
+    assert!(cut);
+    assert_eq!(cut_text, "x".repeat(MAX_ANSWER_BYTES - 1));
+    let long = format!("{}é", "x".repeat(MAX_ANSWER_BYTES - 2));
+    assert_eq!(
+        turn_answer(&one(&format!("{long}tail")), "t7", "t7-u"),
+        Answer::Text {
+            text: long,
+            cut: true
+        }
+    );
+    // Controls dropped before the cut: what is kept counts.
+    let padded = format!("{}{}", "\u{7}".repeat(10), "y".repeat(MAX_ANSWER_BYTES));
+    assert_eq!(
+        turn_answer(&one(&padded), "t7", "t7-u"),
+        text(&"y".repeat(MAX_ANSWER_BYTES))
+    );
+    // Blank once cleaned: no answer, whatever came before it.
+    let blank = turn_of(vec![
+        msg("t7-a1", "t7", Role::Assistant, "older"),
+        msg("t7-a2", "t7", Role::Assistant, " \n\t\u{7}"),
+    ]);
+    assert_eq!(turn_answer(&blank, "t7", "t7-u"), Answer::None);
+}
