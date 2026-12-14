@@ -377,6 +377,11 @@ Mac and phone builds carry task 1's pin. Tasks 1 to 3, 5 and 6 aren't gated.
 
 ## 2. No route for natives: the `direct` route
 
+**Built (§4 task 5).** One reading of Atem's, beside §2.3's: a live session
+whose launch record the host hasn't read yet isn't listed on `direct`, since
+`work_enqueue` refuses it (`forbidden`, as for a configured route); named,
+the reply then has no route.
+
 ### 2.1 The choice
 
 `work_enqueue` keeps `route_id` and `route_revision`, so Astation's flow
