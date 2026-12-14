@@ -87,9 +87,14 @@
 //! it may see; with the keyed hashes of each session's launch project, as
 //! the runtime learns them (`registry_rescope`), it decides every
 //! `session_changed` the host makes (`sees_session`,
-//! `Authority::session_in_scope`, the rule r9's own filter applies to what
-//! it sends): one out of an attachment's scope is never sent to it, so it
-//! spends no `seq` of that attachment's.
+//! `Authority::session_in_scope`): one out of an attachment's scope is
+//! never sent to it, so it spends no `seq` of that attachment's. r9's own
+//! filter reads the same hashes (`launch_projects_of`), so a session a
+//! snapshot lists is never one whose changes are held back. A session that
+//! leaves an attachment's scope spends one `seq` of its, unsent: the gap
+//! makes it list again, and the snapshot leaves the session out. The
+//! runtime forgets a session's hashes (`forget_projects`) once its removal
+//! went out.
 //!
 //! Atem session rules (r7.2): the runtime reports a session's active rules
 //! (`set_approval_rules`; the worker owns them); attachments with `control`
@@ -884,8 +889,10 @@ pub struct SessionHost<J: Journal> {
     rules: BTreeMap<String, (String, Vec<AlwaysRule>)>,
     /// session_id → the keyed hashes of its launch project
     /// (`h1.<kid>.<hash>`) the runtime knows (`registry_rescope`): what a
-    /// `projects` scope is compared with (§R9.6). None known: in no such
-    /// scope.
+    /// `projects` scope is compared with (§R9.6), here and by r9's filter.
+    /// None known: in no such scope. Kept past a removal until the runtime
+    /// forgets it (`forget_projects`), so the removal reaches whoever saw
+    /// the session.
     launch_projects: HashMap<String, BTreeSet<String>>,
     /// Admission order of the next new request.
     next_order: u64,
@@ -1345,12 +1352,25 @@ impl<J: Journal> SessionHost<J> {
         let Some(a) = self.attachments.get(att) else {
             return false;
         };
-        let projects = self.launch_projects.get(sid);
         a.scope.as_ref().is_none_or(|authority| {
             authority.session_in_scope(&self.ctx.atem_device_id, sid, &|entry| {
-                Some(projects.is_some_and(|p| p.contains(entry)))
+                self.launch_projects_of(sid).map(|p| p.contains(entry))
             })
         })
+    }
+
+    /// The keyed hashes of session `sid`'s launch project as the runtime
+    /// last gave them (`registry_rescope`); `None` while none is known
+    /// (in no `projects` scope). What r9's filter compares a scope with too.
+    pub fn launch_projects_of(&self, sid: &str) -> Option<&BTreeSet<String>> {
+        self.launch_projects.get(sid)
+    }
+
+    /// Forgets session `sid`'s launch-project hashes: once its removal went
+    /// out (the runtime's pass, after the removal's effects), or for a
+    /// session the host never registered.
+    pub fn forget_projects(&mut self, sid: &str) {
+        self.launch_projects.remove(sid);
     }
 
     /// The principal's link authenticated with (`has`) or without `control`.
@@ -2216,7 +2236,6 @@ impl<J: Journal> SessionHost<J> {
         self.sessions.get_mut(session_id).unwrap().state = SessionState::Removed;
         self.registry_changed(session_id);
         self.sessions.remove(session_id);
-        self.launch_projects.remove(session_id);
         self.tombstones.insert(session_id.to_string(), self.now);
         self.ended.entry(session_id.to_string()).or_insert(self.now);
         self.close_streams(session_id);
@@ -3472,16 +3491,39 @@ impl<J: Journal> SessionHost<J> {
 
     /// The keyed hashes of session `sid`'s launch project the runtime knows
     /// now (`h1.<kid>.<hash>`, §R9.6), what `projects` scopes are compared
-    /// with: who may see the session may have changed, so its descriptor
-    /// goes again to every subscribed viewer that may see it now. Its
-    /// effects are taken with [`SessionHost::take_effects`].
+    /// with (given before the session is registered too). Who may see it
+    /// may have changed: a subscribed viewer that sees it now and didn't is
+    /// sent its descriptor; one that saw it and doesn't any more has one
+    /// `seq` of its spent, unsent, a gap that makes it list again (the
+    /// snapshot leaves the session out; the gap tells it only that its own
+    /// view changed); the others get nothing. Its effects are taken with
+    /// [`SessionHost::take_effects`].
     pub fn registry_rescope(&mut self, sid: &str, hashes: BTreeSet<String>) {
+        let before: Vec<(String, bool)> = self
+            .subscribers()
+            .into_iter()
+            .map(|a| {
+                let saw = self.sees_session(&a, sid);
+                (a, saw)
+            })
+            .collect();
         if hashes.is_empty() {
             self.launch_projects.remove(sid);
         } else {
             self.launch_projects.insert(sid.to_string(), hashes);
         }
-        self.registry_changed(sid);
+        let Some(descriptor) = self.sessions.get(sid).map(|s| self.descriptor(s)) else {
+            return;
+        };
+        for (att, saw) in before {
+            match (saw, self.sees_session(&att, sid)) {
+                (false, true) => self.send_descriptor(&att, &descriptor),
+                (true, false) => {
+                    let _ = self.next_seq(&att);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The session's descriptor again to the subscribed viewers `to` names
@@ -3518,17 +3560,22 @@ impl<J: Journal> SessionHost<J> {
             .filter(|a| self.sees_session(a, sid) && to(a))
             .collect();
         for att in viewers {
-            let Some(seq) = self.next_seq(&att) else {
-                continue;
-            };
-            let op = Op::SessionChanged {
-                runtime_gen: self.ctx.runtime_gen.clone(),
-                runtime_epoch: self.ctx.runtime_epoch,
-                seq,
-                descriptor: descriptor.clone(),
-            };
-            self.send(&att, None, op);
+            self.send_descriptor(&att, &descriptor);
         }
+    }
+
+    /// `descriptor` to `att` as a `session_changed`, at its next `seq`.
+    fn send_descriptor(&mut self, att: &str, descriptor: &Descriptor) {
+        let Some(seq) = self.next_seq(att) else {
+            return;
+        };
+        let op = Op::SessionChanged {
+            runtime_gen: self.ctx.runtime_gen.clone(),
+            runtime_epoch: self.ctx.runtime_epoch,
+            seq,
+            descriptor: descriptor.clone(),
+        };
+        self.send(att, None, op);
     }
 
     // ── Leases (§5) ──

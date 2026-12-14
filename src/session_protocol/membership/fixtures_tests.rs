@@ -197,7 +197,8 @@ impl HostRt {
                     } => self.engine.deliver(
                         &attachment,
                         &message,
-                        &self.projects,
+                        // As the runtime's bridge: the session host's copy.
+                        &crate::session_protocol::r9::HostProjects(&self.rt.host),
                         &self.host_id,
                         self.now.mono_ms,
                     ),

@@ -980,6 +980,93 @@ fn a_project_scope_learns_its_hash_once_the_key_is_there() {
     );
 }
 
+/// A session's removal reaches a project-scoped bot that saw it, at its
+/// next `seq` (§4, §R9.6): the runtime forgets the session's launch project
+/// only once the removal went out, filtered with the same hashes the
+/// session host decided it with. The bot sees the session once its hash
+/// is known; the worker dies (`interrupted`), the owner stops the session
+/// (removed), and every change of it reaches the bot in an unbroken run
+/// of its `seq`s, the last `state:"removed"`.
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "debug-only test hooks")]
+fn a_project_scoped_bot_gets_its_sessions_removal_at_its_next_seq() {
+    const HASH: &str =
+        "h1.0a0b0c0d.2222222222222222222222222222222222222222222222222222222222222222";
+    let wall = r9log::host_now().wall_ms;
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("projects.json");
+    std::fs::write(&table, "{}").unwrap();
+    let rig = Rig::build(
+        |log| {
+            log.add_service_projects(
+                "svc-proj",
+                &[HOST],
+                Some(&[HASH]),
+                None,
+                &["prompt", "view"],
+                wall + 3_600_000,
+            );
+        },
+        Some(table.clone()),
+    );
+    let (sid, _fake) = rig.agent();
+    let mut router = Router::new(&rig.astation);
+    let mut proj = Dev::connect(
+        &mut router,
+        "proj",
+        "relay",
+        &rig.log,
+        &Identity::service("svc-proj", auth("svc-proj")),
+    );
+    proj.send(
+        &mut router,
+        json!({"type": "session", "data": {"v": 1, "op": "list", "id": uuid()}}),
+    );
+    let sessions = proj.wait(&mut router, |v| v["op"] == "sessions");
+    assert_eq!(sessions["sessions"], json!([]), "{sessions}");
+    std::fs::write(
+        &table,
+        json!({"local:home": {"0a0b0c0d": HASH}}).to_string(),
+    )
+    .unwrap();
+    let mine =
+        |v: &Value| v["op"] == "session_changed" && v["descriptor"]["session_id"] == sid.as_str();
+    let seen = proj.wait(&mut router, mine);
+    let mut seqs = vec![seen["seq"].as_u64().unwrap()];
+    // The worker dies: the session is interrupted.
+    rig.sandbox.track();
+    let worker = rig
+        .sandbox
+        .records()
+        .into_iter()
+        .find(|rec| rec["session_id"] == sid.as_str())
+        .and_then(|rec| rec["worker_pid"].as_u64())
+        .unwrap();
+    unsafe {
+        libc::kill(worker as i32, libc::SIGKILL);
+    }
+    loop {
+        let changed = proj.wait(&mut router, mine);
+        seqs.push(changed["seq"].as_u64().unwrap());
+        if changed["descriptor"]["state"] == "interrupted" {
+            break;
+        }
+    }
+    // The owner stops it (once its agent is gone too): removed.
+    within("the session stopped and removed", || {
+        rig.sandbox.atem(&["agent", "stop", &sid]).2
+    });
+    loop {
+        let changed = proj.wait(&mut router, mine);
+        seqs.push(changed["seq"].as_u64().unwrap());
+        if changed["descriptor"]["state"] == "removed" {
+            break;
+        }
+    }
+    let unbroken: Vec<u64> = (seqs[0]..seqs[0] + seqs.len() as u64).collect();
+    assert_eq!(seqs, unbroken, "no gap");
+}
+
 // ── Astation's re-authentication of the link (R9.7a item 6) ──
 
 /// Astation `astation_id` challenges the runtime's open link again, with a

@@ -244,10 +244,9 @@ impl Rig {
                     } => self.engine.deliver(
                         &attachment,
                         &message,
-                        match &self.projects {
-                            Some(p) => p as &dyn ProjectScope,
-                            None => &NoProjects,
-                        },
+                        // As the runtime's bridge: the session host's own
+                        // copy of the launch projects.
+                        &HostProjects(&self.rt.host),
                         &self.host_id,
                         self.now.host.mono_ms,
                     ),
@@ -2327,6 +2326,210 @@ fn a_project_scoped_bot_sees_its_projects_sessions_only_after_an_unlock() {
         .collect();
     assert_eq!(changed, vec![SID.to_string()], "only its project's session");
     assert_eq!(rig.list("ch-proj"), vec![SID.to_string()]);
+}
+
+/// A `projects` scope and the registry's `seq` (§4, §R9.6) on the real
+/// path (`ProjectScopes` asking a table agent, the hashes handed to the
+/// session host as the bridge's pass does; r9's filter reads the session
+/// host's copy): the bot's scope names `SID`'s project under one kid and
+/// `SID_B`'s under another.
+/// - While the hashes are pending (locked), the sessions' changes spend no
+///   `seq` of the bot's.
+/// - Once each kid's hashes are known, the bot gets each session once, as
+///   it comes into scope (a kid that changes nothing for it sends
+///   nothing); the first change after its next snapshot lands at that
+///   snapshot's `seq` + 1.
+/// - The agent no longer retains the first kid (`NOT_RETAINED` at the
+///   retention check): `SID` leaves the bot's scope, which spends one
+///   `seq` of its, unsent; at its next change the bot's registry client
+///   wants a list, and the snapshot leaves `SID` out.
+/// - `SID_B`'s removal reaches it at its next `seq`, before the runtime
+///   forgets the session's hashes.
+#[test]
+fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_is_listed_again() {
+    use crate::runtime::project_scope::{
+        CredAgentHasher, ProjectScopes, RETRY, REVALIDATE, TableAgent,
+    };
+    use std::time::Instant;
+    const KID_A: &str = "0a0b0c0d";
+    const KID_B: &str = "0e0f1011";
+    let hash = |kid: &str, digit: char| format!("h1.{kid}.{}", digit.to_string().repeat(64));
+    let (mine_a, other_a) = (hash(KID_A, '1'), hash(KID_A, '2'));
+    let (mine_b, other_b) = (hash(KID_B, '3'), hash(KID_B, '4'));
+    let wall = r9log::host_now().wall_ms;
+    let mut rig = Rig::with(|log| {
+        log.add_service_projects(
+            "svc-proj",
+            &[HOST],
+            Some(&[mine_a.as_str(), other_b.as_str()]),
+            None,
+            &["prompt", "view"],
+            wall + 3_600_000,
+        );
+    });
+    let (mine, other) = ("github.com/agora/mine", "github.com/agora/other");
+    let agent = TableAgent::new(false);
+    agent.table.lock().unwrap().extend([
+        ((mine.into(), KID_A.into()), mine_a.clone()),
+        ((other.into(), KID_A.into()), other_a),
+        ((mine.into(), KID_B.into()), mine_b),
+        ((other.into(), KID_B.into()), other_b),
+    ]);
+    let mut scopes = ProjectScopes::new(std::sync::Arc::new(CredAgentHasher {
+        agent: agent.clone(),
+        astation_id: "astation-1".into(),
+    }));
+    scopes.session(SID, Some(mine.into()));
+    scopes.session(SID_B, Some(other.into()));
+    rig.projects = Some(scopes);
+    rig.link_up();
+    rig.connect(
+        "ch-proj",
+        Identity::service("svc-proj", r9log::auth("svc-proj")),
+    );
+    // The project pass, as the bridge's (its clock `ahead` of now), until
+    // `done`: each session whose hashes changed handed to the session host.
+    let pass_until =
+        |rig: &mut Rig, ahead: std::time::Duration, done: &dyn Fn(&ProjectScopes) -> bool| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let kids = rig.engine.scope_project_kids();
+                let at = Instant::now() + ahead;
+                let fresh = rig.projects.as_mut().unwrap().pass(&kids, at);
+                for sid in fresh {
+                    let hashes = rig.projects.as_ref().unwrap().hashes_of(&sid);
+                    rig.rt.host.registry_rescope(&sid, hashes);
+                    let effects = rig.rt.host.take_effects();
+                    rig.run(|_, _| ((), effects));
+                }
+                if done(rig.projects.as_ref().unwrap()) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "the project pass");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+    let snapshot = |rig: &mut Rig| -> (u64, Vec<String>) {
+        let mono = rig.now.host.mono_ms;
+        let (_, frame) = rig.attached("ch-proj").list(mono).unwrap();
+        rig.send_frame("ch-proj", &frame);
+        rig.events("ch-proj")
+            .into_iter()
+            .find_map(|e| match e {
+                CEvent::Session(m) => match m.op {
+                    R8Op::Sessions { seq, sessions, .. } => {
+                        Some((seq, sessions.into_iter().map(|d| d.session_id).collect()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("a sessions reply")
+    };
+    let changes = |rig: &mut Rig| -> Vec<(String, u64)> {
+        rig.pump();
+        rig.events("ch-proj")
+            .into_iter()
+            .filter_map(|e| match e {
+                CEvent::Session(m) => match m.op {
+                    R8Op::SessionChanged {
+                        seq, descriptor, ..
+                    } => Some((descriptor.session_id, seq)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    let activity = |rig: &mut Rig, sid: &str, a: r8::Activity| {
+        let wall = rig.now.host.wall_ms;
+        let fx = rig.rt.host.set_activity(sid, a, wall).unwrap();
+        rig.run(|_, _| ((), fx));
+    };
+    let kids: std::collections::BTreeSet<String> = [KID_A, KID_B].map(String::from).into();
+
+    // Locked: pending, so out of scope; the sessions' changes spend nothing.
+    pass_until(&mut rig, std::time::Duration::ZERO, &|p| {
+        p.failure_of(KID_A).is_some() && p.failure_of(KID_B).is_some()
+    });
+    let (s0, listed) = snapshot(&mut rig);
+    assert!(listed.is_empty());
+    activity(&mut rig, SID, r8::Activity::Working);
+    let fx = rig
+        .rt
+        .host
+        .set_model_state(SID_B, Some("sonnet".into()), false);
+    rig.run(|_, _| ((), fx));
+    assert_eq!(changes(&mut rig), vec![]);
+    assert_eq!(snapshot(&mut rig), (s0 + 1, vec![]));
+
+    // Unlocked: each session once, as it comes into scope.
+    *agent.unlocked.lock().unwrap() = true;
+    pass_until(&mut rig, RETRY, &|p| p.idle(&kids));
+    assert_eq!(
+        changes(&mut rig),
+        vec![(SID.to_string(), s0 + 2), (SID_B.to_string(), s0 + 3)]
+    );
+    let (s1, listed) = snapshot(&mut rig);
+    assert_eq!(
+        (s1, listed),
+        (s0 + 4, vec![SID.to_string(), SID_B.to_string()])
+    );
+    activity(&mut rig, SID_B, r8::Activity::Ready);
+    assert_eq!(changes(&mut rig), vec![(SID_B.to_string(), s1 + 1)]);
+
+    // The first kid no longer retained: `SID` leaves the scope, one `seq`
+    // spent and nothing sent; `SID_B`, still in scope by the other kid,
+    // nothing either.
+    {
+        let mut table = agent.table.lock().unwrap();
+        table.remove(&(mine.to_string(), KID_A.to_string()));
+        table.remove(&(other.to_string(), KID_A.to_string()));
+    }
+    pass_until(&mut rig, REVALIDATE + RETRY, &|p| {
+        p.hashes_of(SID).iter().all(|h| !h.contains(KID_A))
+    });
+    assert_eq!(rig.rt.host.launch_projects_of(SID).unwrap().len(), 1);
+    assert!(
+        !rig.rt
+            .host
+            .sees_session(&attachment_of(&rig, "service:svc-proj"), SID)
+    );
+    assert_eq!(changes(&mut rig), vec![]);
+    let lists = rig.attached("ch-proj").registry().lists_requested();
+    activity(&mut rig, SID_B, r8::Activity::Working);
+    assert_eq!(changes(&mut rig), vec![(SID_B.to_string(), s1 + 3)]);
+    assert_eq!(
+        rig.attached("ch-proj").registry().lists_requested(),
+        lists + 1,
+        "the gap: a list wanted"
+    );
+    let (s2, listed) = snapshot(&mut rig);
+    assert_eq!((s2, listed), (s1 + 4, vec![SID_B.to_string()]));
+
+    // `SID_B` removed: at the bot's next `seq`, then its hashes forgotten.
+    let fx = rig.rt.host.remove_session(SID_B);
+    rig.run(|_, _| ((), fx));
+    rig.rt.host.forget_projects(SID_B);
+    rig.pump();
+    let removed: Vec<(String, u64, r8::SessionState)> = rig
+        .events("ch-proj")
+        .into_iter()
+        .filter_map(|e| match e {
+            CEvent::Session(m) => match m.op {
+                R8Op::SessionChanged {
+                    seq, descriptor, ..
+                } => Some((descriptor.session_id, seq, descriptor.state)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        removed,
+        vec![(SID_B.to_string(), s2 + 1, r8::SessionState::Removed)]
+    );
+    assert_eq!(rig.rt.host.launch_projects_of(SID_B), None);
 }
 
 /// §R9.6 "fenced when the issuer is removed or loses `control`", with the

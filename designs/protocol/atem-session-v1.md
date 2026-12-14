@@ -371,7 +371,13 @@ Descriptor:
   attachment* received in this epoch (snapshot = n, next change = n+1, …), so
   changes to sessions it can't see (out of its scope, R9.6) never create
   gaps: none of them, the host's own (`activity`, `model`, a lease) included,
-  is sent to it or spends its `seq`. Within an epoch the client
+  is sent to it or spends its `seq`. A session that comes into its scope
+  (its launch project's hash became known) is sent as a `session_changed`;
+  one that leaves it (the hash no longer known) spends one `seq` of its,
+  unsent: that deliberate gap makes the client list again, and the
+  snapshot leaves the session out (the gap tells it only that its own view
+  changed). A session's removal reaches every attachment that saw it.
+  Within an epoch the client
   applies a change only if `seq == last + 1`; `seq ≤ last` is a duplicate and is
   ignored; `seq > last + 1` is a gap: it sends `list` and, until the new
   snapshot arrives, discards every change with `seq` ≤ that snapshot's `seq`.

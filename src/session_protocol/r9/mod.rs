@@ -283,6 +283,22 @@ pub trait ProjectScope {
     fn matches(&self, session_id: &str, entry: &str) -> Option<bool>;
 }
 
+/// The session host's own copy of the sessions' launch-project hashes
+/// (`SessionHost::launch_projects_of`): what [`R9Host::deliver`] filters
+/// the registry and the rest of the session host's messages with, the
+/// copy the session host decides its `session_changed` with, so a session
+/// a snapshot lists is never one whose changes are held back, and a
+/// removal reaches whoever saw the session.
+pub struct HostProjects<'a, J: Journal>(pub &'a SessionHost<J>);
+
+impl<J: Journal> ProjectScope for HostProjects<'_, J> {
+    fn matches(&self, session_id: &str, entry: &str) -> Option<bool> {
+        self.0
+            .launch_projects_of(session_id)
+            .map(|hashes| hashes.contains(entry))
+    }
+}
+
 /// No launch project is recorded: every `projects` scope leaves sessions
 /// out (pending), never in. Tests (the runtime has its `ProjectScopes`).
 #[cfg(test)]
