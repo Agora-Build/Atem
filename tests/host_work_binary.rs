@@ -1000,6 +1000,116 @@ fn view_only_attachments_never_see_a_live_tag() {
     assert_eq!(distinct.len(), 3, "{tags:?}");
 }
 
+/// The chat-v1 user messages in `seen` whose `task` is `mark`.
+fn marked_with<'a>(seen: &'a [Value], mark: &Value) -> Vec<&'a Value> {
+    seen.iter()
+        .filter(|v| {
+            v["__type"] == "agentChat"
+                && v["op"] == "message"
+                && v["role"] == "user"
+                && v["task"] == *mark
+        })
+        .collect()
+}
+
+/// Task turns in the chat history (`chat.task_turns`,
+/// designs/task-results.md §3; agreed with Astation, #120 7689758065): the
+/// welcome lists the feature; a service task's prompt becomes a user
+/// message carrying `task: {task_id, prompt}`, the task's id and the
+/// sender's own text, for a control holder and a view-only viewer alike
+/// (the viewer's framing tag masked in the message's text; the mark
+/// carries none), live and in a new open's page; another prompt carries
+/// none. After a broker restart the adopted worker's history, which never
+/// carries marks, is marked again from the store: a reopened
+/// conversation's page carries the mark.
+#[test]
+fn task_turns_carry_their_task_for_every_viewer_and_after_a_restart() {
+    let mut rig = Rig::new("claude");
+    private(&rig.fake.join("echo"), "");
+    let mut r = Router::new(&rig.astation);
+    let mut sender = Dev::new(&mut r, &rig.log, "svc-work", true);
+    assert!(
+        sender
+            .a
+            .welcome()
+            .features
+            .iter()
+            .any(|f| f == "chat.task_turns")
+    );
+    let rid = uuid();
+    sender.launch(&mut r, &rid, &rig.sandbox.home);
+    let launch = sender.launched(&mut r, &rid);
+    let sid = launch["session_id"].as_str().unwrap().to_string();
+    let mut control = Dev::new(&mut r, &rig.log, MAC, false);
+    let mut viewer = Dev::new(&mut r, &rig.log, "svc-view", true);
+    for dev in [&mut control, &mut viewer] {
+        dev.list(&mut r, &sid);
+        dev.open_chat(&mut r, &sid, true);
+    }
+    let t = long_task(&launch, "Tell me time");
+    enqueue(&mut sender, &mut r, &t);
+    let mark = json!({"task_id": t["task_id"], "prompt": "Tell me time"});
+    let (mut c, mut v) = (Vec::new(), Vec::new());
+    let deadline = Instant::now() + WAIT;
+    while marked_with(&c, &mark).is_empty() || marked_with(&v, &mark).is_empty() {
+        assert!(Instant::now() < deadline, "the marked user message: {c:?}");
+        c.extend(control.gather(&mut r, Duration::from_millis(300)));
+        v.extend(viewer.gather(&mut r, Duration::from_millis(300)));
+    }
+    let (theirs, viewed) = (
+        marked_with(&c, &mark)[0].clone(),
+        marked_with(&v, &mark)[0].clone(),
+    );
+    assert_eq!(theirs["messageId"], viewed["messageId"]);
+    assert_eq!(theirs["origin"], "remote");
+    let text = |m: &Value| m["parts"][0]["markdown"].as_str().unwrap().to_string();
+    let tag = tag_in(&text(&theirs)).expect("the control holder reads the live tag");
+    assert!(
+        text(&viewed).contains("[atem ****-****-****] ")
+            && !serde_json::to_string(&viewed).unwrap().contains(&tag),
+        "{viewed}"
+    );
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
+    wait_state(&mut sender, &mut r, &t["task_id"], "awaiting_result");
+    // A new open's page carries it.
+    viewer.open_chat(&mut r, &sid, true);
+    let page = viewer.gather(&mut r, Duration::from_millis(1000));
+    let paged = marked_with(&page, &mark);
+    assert!(
+        paged.first().is_some_and(|m| m["history"] == true),
+        "{page:?}"
+    );
+    // Another prompt (the Mac's own) carries none.
+    release_lease(&mut sender, &mut r, &launch);
+    let p = uuid();
+    send_prompt(&mut control, &mut r, &sid, &p, "Not a task", None);
+    let own = user_message(&mut control, &mut r, "Not a task");
+    assert_eq!(own["requestId"], p.as_str());
+    assert!(own.get("task").is_none(), "{own}");
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
+    receipt_in(&mut control, &mut r, &p, "completed");
+
+    // A broker restart: the adopted worker's history is marked again.
+    drop((r, sender, control, viewer));
+    rig.restart();
+    let mut r = Router::new(&rig.astation);
+    let mut viewer = Dev::new(&mut r, &rig.log, "svc-view", true);
+    viewer.list(&mut r, &sid);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        viewer.open_chat(&mut r, &sid, false);
+        let page = viewer.gather(&mut r, Duration::from_millis(1000));
+        if let Some(m) = marked_with(&page, &mark).first() {
+            assert_eq!(m["messageId"], viewed["messageId"]);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no mark after the restart: {page:?}"
+        );
+    }
+}
+
 /// The `last_message` of `sid`'s next descriptor update to `dev` that
 /// `done` takes.
 fn last_message_until(
