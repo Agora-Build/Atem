@@ -1,5 +1,5 @@
 use super::*;
-use crate::chat::adapter::ApprovalCard;
+use crate::chat::adapter::{ApprovalCard, ApprovalCardState};
 use crate::chat::session::Origin;
 
 fn text(id: &str, markdown: &str) -> Part {
@@ -69,17 +69,11 @@ fn atem_line(line: &str) -> bool {
     line.contains(TAG)
 }
 
-/// A controller: shown cards, tags as they are.
-const CONTROLLER: Viewer = Viewer {
-    cards: true,
-    mask: &same,
-};
+/// A controller: tags as they are.
+const CONTROLLER: Viewer = Viewer { mask: &same };
 
-/// A view-only viewer: no cards, `TAG` masked.
-const VIEW_ONLY: Viewer = Viewer {
-    cards: false,
-    mask: &masked,
-};
+/// A view-only viewer: `TAG` masked.
+const VIEW_ONLY: Viewer = Viewer { mask: &masked };
 
 /// The preview a controller gets.
 fn controller(history: &[ChatMessage]) -> Option<LastMessage> {
@@ -213,11 +207,13 @@ fn a_preview_is_one_trimmed_line_of_at_most_160_scalars() {
     );
 }
 
-/// The newest message gives the preview, its id, role and time; a message
-/// without text gives its last tool's title and summary; one with neither,
-/// or whose id chat history can't name, is passed over.
+/// The newest message with text gives the preview, its id, role and time
+/// (agreed with Astation, #120 7689564172): a message of tool use only
+/// moves neither, nor does one whose text is empty or Atem's truncation
+/// marker alone, nor one whose id chat history can't name; a session with
+/// no message with text shows none.
 #[test]
-fn the_newest_message_with_text_or_tool_use_is_chosen() {
+fn the_newest_message_with_text_is_chosen() {
     assert_eq!(controller(&[]), None);
     let prompt = user("u-1", 1_765_584_000_000, "Run the relay tests again");
     let got = controller(std::slice::from_ref(&prompt)).unwrap();
@@ -243,11 +239,12 @@ fn the_newest_message_with_text_or_tool_use_is_chosen() {
     let history = [prompt.clone(), said.clone()];
     let got = controller(&history).unwrap();
     assert_eq!(
-        (got.message_id(), got.role()),
-        ("a-1", MessageRole::Assistant)
+        (got.message_id(), got.role(), got.at()),
+        ("a-1", MessageRole::Assistant, 2)
     );
     assert_eq!(got.preview(), "I'll run them.");
-    // Tool use only: the last tool's title and summary.
+    // Tool use only, after it: the text message still, its id, time and
+    // preview, for every viewer.
     let ran = assistant(
         "a-2",
         3,
@@ -256,16 +253,20 @@ fn the_newest_message_with_text_or_tool_use_is_chosen() {
             tool("p2", "Bash", "echo  hi\nthere"),
         ],
     );
-    let history = [prompt.clone(), said.clone(), ran];
-    let got = controller(&history).unwrap();
-    assert_eq!(
-        (got.message_id(), got.preview()),
-        ("a-2", "Bash: echo hi there")
-    );
     let bare = assistant("a-3", 4, vec![tool("p1", "TodoWrite", "")]);
-    assert_eq!(controller(&[bare]).unwrap().preview(), "TodoWrite");
-    // No text and no tool (Atem's truncation marker alone, blank text):
-    // the newest that has one.
+    let history = [prompt.clone(), said.clone(), ran.clone(), bare.clone()];
+    assert_eq!(
+        controller(&history),
+        controller(&[prompt.clone(), said.clone()])
+    );
+    assert_eq!(
+        view_only(&history),
+        view_only(&[prompt.clone(), said.clone()])
+    );
+    // No message with text: none.
+    assert_eq!(controller(&[ran.clone(), bare.clone()]), None);
+    assert_eq!(view_only(&[ran, bare]), None);
+    // No text (Atem's truncation marker alone, blank text): passed over.
     let marker = assistant("a-4", 5, vec![text(TRUNCATED_ID, "… (truncated)")]);
     let blank = assistant("a-5", 6, vec![text("p1", "   ")]);
     let history = [prompt.clone(), said.clone(), marker, blank];
@@ -278,27 +279,56 @@ fn the_newest_message_with_text_or_tool_use_is_chosen() {
     assert_eq!(controller(&[user("u-2", -5, "x")]).unwrap().at(), 0);
 }
 
-/// Per viewer: an approval card only for a viewer shown cards, and only in
-/// its final state; a view-only viewer gets the newest message it sees.
+/// A message that came as tool use only and later gains a text part (r8
+/// sends a message whole again when it gains one) becomes the newest
+/// message with text then, with its own id and its first time
+/// (`createdAt`), not the time it gained the text.
 #[test]
-fn cards_count_only_for_a_viewer_shown_them_once_final() {
+fn a_message_that_gains_text_becomes_the_newest_with_text() {
+    let prompt = user("u-1", 1, "Run the relay tests");
+    let running = assistant("a-1", 2, vec![tool("p1", "Bash", "cargo test")]);
+    let history = [prompt.clone(), running];
+    assert_eq!(controller(&history).unwrap().message_id(), "u-1");
+    let answered = assistant(
+        "a-1",
+        2,
+        vec![
+            tool("p1", "Bash", "cargo test"),
+            text("p2", "All **42** pass."),
+        ],
+    );
+    let history = [prompt, answered];
+    for got in [controller(&history).unwrap(), view_only(&history).unwrap()] {
+        assert_eq!(
+            (got.message_id(), got.role(), got.at(), got.preview()),
+            ("a-1", MessageRole::Assistant, 2, "All 42 pass.")
+        );
+    }
+}
+
+/// An approval card, pending or final, never counts, for any viewer: the
+/// message before it stays; a card alone shows none (agreed with Astation,
+/// #120 7689564172).
+#[test]
+fn approval_cards_never_count() {
     let prompt = user("u-1", 1, "Clean the build");
-    let pending = assistant("approval-1", 2, vec![card("1", ApprovalCardState::Pending)]);
-    let history = [prompt.clone(), pending];
-    assert_eq!(
-        controller(&history).unwrap().message_id(),
-        "u-1",
-        "not final"
-    );
-    let allowed = assistant("approval-1", 2, vec![card("1", ApprovalCardState::Allowed)]);
-    let history = [prompt.clone(), allowed];
-    let got = controller(&history).unwrap();
-    assert_eq!(
-        (got.message_id(), got.role(), got.preview()),
-        ("approval-1", MessageRole::Assistant, "Bash: rm -rf build")
-    );
-    let viewer = view_only(&history).unwrap();
-    assert_eq!(viewer.message_id(), "u-1", "history leaves cards out");
+    for state in [
+        ApprovalCardState::Pending,
+        ApprovalCardState::Allowed,
+        ApprovalCardState::AlwaysAllowed,
+        ApprovalCardState::Denied,
+        ApprovalCardState::AnsweredTerminal,
+        ApprovalCardState::Expired,
+        ApprovalCardState::Closed,
+        ApprovalCardState::AutoAllowed,
+    ] {
+        let card = assistant("approval-1", 2, vec![card("1", state)]);
+        let history = [prompt.clone(), card.clone()];
+        for got in [controller(&history), view_only(&history)] {
+            assert_eq!(got.unwrap().message_id(), "u-1", "{state:?}");
+        }
+        assert_eq!(controller(std::slice::from_ref(&card)), None, "{state:?}");
+    }
 }
 
 /// A user message's own lines of Atem's (the framing lines, which hold the
@@ -332,11 +362,6 @@ fn atem_lines_go_and_tags_are_masked_where_the_viewer_masks_them() {
         "Saw [atem ****-****-****]."
     );
     assert!(controller(&[said]).unwrap().preview().contains(TAG));
-    let echoed = assistant("a-2", 4, vec![tool("p1", "Bash", &format!("echo {TAG}"))]);
-    assert_eq!(
-        view_only(&[echoed]).unwrap().preview(),
-        "Bash: echo ****-****-****"
-    );
     // A tag a code span split, joined by removing the backticks; and one
     // inside a code span, whose placeholder's `*`s read as nothing.
     let split = assistant("a-3", 5, vec![text("p1", "AB12-`CD34`-EF56")]);
@@ -348,8 +373,8 @@ fn atem_lines_go_and_tags_are_masked_where_the_viewer_masks_them() {
     );
 }
 
-/// The credential redactor applies to every preview: text, tool summaries,
-/// a card's summary, and a secret Markdown's markers split.
+/// The credential redactor applies to every preview: the text, and a secret
+/// Markdown's markers split.
 #[test]
 fn credentials_are_redacted_in_every_preview() {
     let key = "sk-proj-abcdef1234567890ABCDEF";
@@ -358,27 +383,6 @@ fn credentials_are_redacted_in_every_preview() {
         controller(&[said]).unwrap().preview(),
         "the key is [redacted]"
     );
-    let ran = assistant(
-        "a-2",
-        2,
-        vec![tool(
-            "p1",
-            "Bash",
-            &format!("curl -H 'Authorization: {key}'"),
-        )],
-    );
-    let p = controller(&[ran]).unwrap().preview().to_string();
-    assert!(!p.contains("abcdef1234567890"), "{p}");
-    assert!(p.contains("[redacted]"), "{p}");
-    let mut leaky = card("1", ApprovalCardState::Denied);
-    if let Part::Approval(c) = &mut leaky {
-        c.summary = format!("export KEY={key}");
-    }
-    let p = controller(&[assistant("approval-1", 3, vec![leaky])])
-        .unwrap()
-        .preview()
-        .to_string();
-    assert!(!p.contains("abcdef1234567890"), "{p}");
     // Split by a code span (no part a secret alone), joined once the
     // backticks go.
     let split = assistant(
@@ -418,10 +422,10 @@ fn credentials_are_redacted_in_every_preview() {
 
 /// What doesn't depend on the viewer is done once per message: viewers
 /// previewing one history in turn search a prompt for Atem's lines and
-/// redact each message they reach once between them. The controller stops
-/// at the final card; a viewer not shown cards passes it for the framed
-/// prompt, done then, which the view-only viewer reuses; the reply before
-/// them is never reached.
+/// redact each message they reach once between them. A message without
+/// text (tool use only, a card) is passed over unread; the controller
+/// stops at the framed prompt, done then, which the view-only viewer
+/// reuses; the reply before it is never reached.
 #[test]
 fn each_message_is_redacted_once_whatever_the_viewers() {
     let history = [
@@ -432,6 +436,7 @@ fn each_message_is_redacted_once_whatever_the_viewers() {
             &format!("[atem {TAG}] Atem task 3f2a\nRun the **relay** tests"),
         ),
         assistant("approval-3", 3, vec![card("3", ApprovalCardState::Allowed)]),
+        assistant("a-4", 4, vec![tool("p1", "Bash", "cargo test")]),
     ];
     let lines = std::cell::Cell::new(0);
     let counted = |line: &str| {
@@ -439,21 +444,18 @@ fn each_message_is_redacted_once_whatever_the_viewers() {
         atem_line(line)
     };
     let shown = History::new(&history, &counted);
-    let id = |m: Option<LastMessage>| m.unwrap().message_id().to_string();
-    assert_eq!(id(shown.last_message(&CONTROLLER)), "approval-3");
-    assert_eq!((shown.redacted(), lines.get()), (1, 0));
-    let live = Viewer {
-        cards: false,
-        mask: &same,
-    };
-    assert_eq!(id(shown.last_message(&live)), "u-2");
-    assert_eq!((shown.redacted(), lines.get()), (2, 2));
+    let control = shown.last_message(&CONTROLLER).unwrap();
+    assert_eq!(
+        (control.message_id(), control.preview()),
+        ("u-2", "Run the relay tests")
+    );
+    assert_eq!((shown.redacted(), lines.get()), (1, 2));
     let masked = shown.last_message(&VIEW_ONLY).unwrap();
     assert_eq!(
         (masked.message_id(), masked.preview()),
         ("u-2", "Run the relay tests")
     );
-    assert_eq!((shown.redacted(), lines.get()), (2, 2), "done once");
+    assert_eq!((shown.redacted(), lines.get()), (1, 2), "done once");
 }
 
 /// This thread's CPU time, in ms (unaffected by other tests' load).

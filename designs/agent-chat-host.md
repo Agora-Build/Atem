@@ -279,9 +279,10 @@ uses the same state (`ready`, `working`, `waiting`, `unknown`); the former
 `AgentRegistry` and its hard-coded `Idle` are removed.
 
 The descriptor's `last_message` (feature `session.last_message`, session-v1
-§4) comes from the same retained history, per viewer: the newest message the
-attachment's history shows (approval cards only where shown, once final),
-a prompt's own framing lines left out, an echoed tag masked without
+§4) comes from the same retained history, per viewer: the newest message
+with text the attachment's history shows (a message of tool use only and an
+approval card, pending or final, never count; agreed with Astation, #120
+7689564172), a prompt's own framing lines left out, an echoed tag masked without
 `control` and its credentials redacted, as one line of at most 160 Unicode
 scalar values cut back to a whole character, bidirectional controls left
 out (`chat/preview.rs`). Markdown is read from the first 4,096 scalars only
@@ -290,7 +291,8 @@ message never stalls the runtime's pass. Only an attachment whose scope
 covers the session is sent an update. The
 history's version (`ChatSession::history_version`) changes with every
 message added, grown by a whole part, changed or evicted, and only then is
-it computed again, so it never moves per token or on a status change.
+it computed again, so it never moves per token or on a status change; a
+message without text leaves the value as it was, so no update goes out.
 
 `complete` means **Claude's execution turn has ended** (by `Stop`,
 `end_turn` or an interrupt). It does not promise that no more transcript

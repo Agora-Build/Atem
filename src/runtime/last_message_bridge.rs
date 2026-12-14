@@ -1,13 +1,13 @@
 //! Session v1 feature `session.last_message` in the bridge: each session's
-//! newest message as each viewer's chat history shows it
+//! newest message with text as each viewer's chat history shows it
 //! (`chat::preview`), filled into the descriptors that viewer gets
 //! (`sessions`, `session_changed`), and a descriptor update to the viewers
 //! whose own `last_message` changed, in their sequences.
 //!
-//! A viewer is one of three kinds: shown approval cards (`control`, and a
-//! scoped principal's `approval` op), with `control` but no cards, or
-//! without `control` (cards left out, prompt tags masked). Each session's
-//! three are computed again only when its retained history changed (its
+//! A viewer is one of two kinds: with `control` (prompt tags as they are)
+//! or without (prompt tags masked). Approval cards never count, so whether
+//! a viewer is shown them doesn't matter here. Each session's two are
+//! computed again only when its retained history changed (its
 //! `history_version`), its chat opened or closed, its process changed, its
 //! own prompt tags did (`PromptTags::session_generation`: its own lines of
 //! Atem's, its tags file's state), or, once the tags changed anywhere
@@ -19,7 +19,8 @@
 //! in one session computes again only the sessions whose text holds it.
 //! Only messages that are final reach the history (a prompt accepted into
 //! the transcript, a whole part of an assistant message, a card's state),
-//! so updates follow those and never come per token.
+//! so updates follow those and never come per token; one with no text (tool
+//! use only, a card) changes no value, so it sends nothing.
 //!
 //! Each descriptor an attachment is sent carries its kind's value as it
 //! stands then (`fill_last_messages`, which brings the views up to date
@@ -41,11 +42,9 @@ const MAX_SHAPED: usize = 64;
 /// What a viewer is shown of a session's chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum View {
-    /// `control`, shown approval cards.
-    Cards,
-    /// `control`, without cards (a scoped principal lacking `approval`).
+    /// `control`: prompt tags as they are.
     Live,
-    /// No `control`: no cards, prompt tags masked.
+    /// No `control`: prompt tags masked.
     Masked,
 }
 
@@ -68,7 +67,6 @@ pub(super) struct Views {
     shaped: Option<BTreeSet<String>>,
     /// Those of them that were tags then (`PromptTags::known`).
     masked_tags: BTreeSet<String>,
-    cards: Option<LastMessage>,
     live: Option<LastMessage>,
     masked: Option<LastMessage>,
 }
@@ -76,7 +74,6 @@ pub(super) struct Views {
 impl Views {
     fn of(&self, view: View) -> &Option<LastMessage> {
         match view {
-            View::Cards => &self.cards,
             View::Live => &self.live,
             View::Masked => &self.masked,
         }
@@ -84,7 +81,7 @@ impl Views {
 
     /// The same values for every kind of viewer.
     fn same_values(&self, other: &Views) -> bool {
-        (&self.cards, &self.live, &self.masked) == (&other.cards, &other.live, &other.masked)
+        (&self.live, &self.masked) == (&other.live, &other.masked)
     }
 }
 
@@ -125,15 +122,13 @@ impl LastMessages {
 }
 
 impl HostBridge {
-    /// What `attachment` is shown of a session's chat (chat-v1's own rules:
-    /// `shows_cards`, and the tags for `control` only).
+    /// What `attachment` is shown of a session's chat (chat-v1's own rule:
+    /// the tags for `control` only).
     pub(super) fn view_of(&self, attachment: &str) -> View {
-        if !self.host.attachment_can(attachment, Permission::Control) {
-            View::Masked
-        } else if self.shows_cards(attachment) {
-            View::Cards
-        } else {
+        if self.host.attachment_can(attachment, Permission::Control) {
             View::Live
+        } else {
+            View::Masked
         }
     }
 
@@ -232,12 +227,12 @@ impl HostBridge {
             }
             return;
         }
-        // Atem's lines and the redactor once per message for all three
-        // views (neither depends on the viewer), then each view's masking.
+        // Atem's lines and the redactor once per message for both views
+        // (neither depends on the viewer), then each view's masking.
         let atem_line = |line: &str| tags.own_line(sid, line);
         let history = History::new(session.chat.retained(), &atem_line);
-        let shown = |cards: bool, mask: &dyn Fn(&str) -> String| {
-            open.then(|| history.last_message(&Viewer { cards, mask }))
+        let shown = |mask: &dyn Fn(&str) -> String| {
+            open.then(|| history.last_message(&Viewer { mask }))
                 .flatten()
         };
         let live = |text: &str| text.to_string();
@@ -254,11 +249,7 @@ impl HostBridge {
             tags.redact_text(sid, text)
                 .unwrap_or_else(|| text.to_string())
         };
-        let (cards, live, masked) = (
-            shown(true, &live),
-            shown(false, &live),
-            shown(false, &masked),
-        );
+        let (live, masked) = (shown(&live), shown(&masked));
         let shaped = shaped.into_inner();
         let views = Views {
             process_gen: session.process_gen.clone(),
@@ -268,7 +259,6 @@ impl HostBridge {
             tags: all_tags,
             masked_tags: shaped.as_ref().map(|s| tags.known(s)).unwrap_or_default(),
             shaped,
-            cards,
             live,
             masked,
         };

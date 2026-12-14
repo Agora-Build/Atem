@@ -60,8 +60,8 @@ async fn claude(dir: &Path) -> BrokerSession {
     session
 }
 
-/// A bridge with two subscribed viewers: a controller (view and control,
-/// shown cards) and a viewer (view only). Every registry message the host
+/// A bridge with two subscribed viewers: a controller (view and control)
+/// and a viewer (view only). Every registry message the host
 /// sends them goes through `run`, which records each one's `seq` and
 /// `last_message` as filled for it.
 struct Rig {
@@ -336,10 +336,12 @@ async fn another_sessions_new_tag_in_this_sessions_text_is_masked() {
 
 /// A framed prompt reaches both viewers as its sender's text (Atem's lines
 /// left out); an agent's echo of the tag is masked for the viewer, also of
-/// a tag drawn after the echo (the views follow the tag set); a pending
-/// card, a status change and a message growing by a tool part update
-/// nobody; a card's final state updates the controller only; a reply both,
-/// once each; an idle pass sends nothing; a final message that goes out
+/// a tag drawn after the echo (the views follow the tag set); a card,
+/// pending or final, a status change, a message of tool use only and a
+/// message growing by a tool part update nobody (agreed with Astation,
+/// #120 7689564172: nothing a chat list shows changed); a reply both, once
+/// each, and so does a tool-only message once it gains text, with its
+/// first time; an idle pass sends nothing; a final message that goes out
 /// with a host's own update isn't sent again; every attachment's registry
 /// `seq`s run on, host updates and these mixed; a descriptor of another
 /// process carries none.
@@ -433,14 +435,34 @@ async fn each_viewer_gets_its_own_last_message_when_a_message_is_final() {
     chat(&mut cx, &sid).on_event(crate::chat::adapter::AgentEvent::ToolStarted, 2, 0);
     assert_eq!(rig.pass(&sid, &mut cx), "");
 
-    // Its final state: the controller only (the viewer is shown no card).
+    // Its final state: nobody either (a card never counts).
     session_of(&mut cx, &sid)
         .unwrap()
         .approval_card(card(ApprovalCardState::Allowed), 1_765_584_002_000);
-    assert_eq!(rig.pass(&sid, &mut cx), "c");
-    let previews = rig.previews(&sid);
-    assert_eq!(previews.0.as_deref(), Some("Bash: rm -rf build"));
-    assert_eq!(previews.1.as_deref(), Some("Also ****-****-****."));
+    assert_eq!(rig.pass(&sid, &mut cx), "");
+    assert_eq!(
+        rig.previews(&sid),
+        (
+            Some(format!("Also {LATER}.")),
+            Some("Also ****-****-****.".into())
+        )
+    );
+
+    // A message of tool use only: nobody; the newest message with text
+    // stays, its id and time too.
+    let tool = |id: &str, summary: &str| Part::Tool {
+        id: id.into(),
+        name: "Bash".into(),
+        summary: summary.into(),
+    };
+    chat(&mut cx, &sid).put_message(message(
+        "a-t",
+        Role::Assistant,
+        vec![tool("p1", "cargo test")],
+    ));
+    assert_eq!(rig.pass(&sid, &mut cx), "");
+    let control = rig.shown(&rig.controller, &sid).unwrap();
+    assert_eq!(control.message_id(), "a-00");
 
     // A reply: both, once each. Growing by a tool part, it keeps its
     // text: nobody.
@@ -460,16 +482,26 @@ async fn each_viewer_gets_its_own_last_message_when_a_message_is_final() {
     chat(&mut cx, &sid).put_message(message(
         "a-1",
         Role::Assistant,
-        vec![
-            text("p1", "All `42` tests pass."),
-            Part::Tool {
-                id: "p2".into(),
-                name: "Bash".into(),
-                summary: "git status".into(),
-            },
-        ],
+        vec![text("p1", "All `42` tests pass."), tool("p2", "git status")],
     ));
     assert_eq!(rig.pass(&sid, &mut cx), "");
+
+    // A tool-only message that gains a text part: both, once each, with its
+    // id and its first time.
+    let mut ran = message("a-2", Role::Assistant, vec![tool("p1", "git diff")]);
+    ran.created_at_ms = 1_765_584_003_000;
+    chat(&mut cx, &sid).put_message(ran.clone());
+    assert_eq!(rig.pass(&sid, &mut cx), "");
+    ran.parts.push(text("p2", "No changes."));
+    chat(&mut cx, &sid).put_message(ran);
+    assert_eq!(rig.pass(&sid, &mut cx), "cv");
+    for att in [rig.controller.clone(), rig.viewer.clone()] {
+        let shown = rig.shown(&att, &sid).unwrap();
+        assert_eq!(
+            (shown.message_id(), shown.at(), shown.preview()),
+            ("a-2", 1_765_584_003_000, "No changes.")
+        );
+    }
 
     // A final message read with a host update of its own (here the model;
     // a turn's end and its activity alike) goes out in that one update.
