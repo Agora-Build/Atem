@@ -24,7 +24,7 @@
 //! of a request becomes a path. A tags file that can't be read hides every
 //! tag-shaped string in that session's chat only. Control holders, the
 //! local frontends, the session logs and the journal keep the real text.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -45,7 +45,7 @@ pub const PLACEHOLDER: &str = "****-****-****";
 pub struct PromptTags {
     sessions: HashMap<String, SessionTags>,
     /// Moves whenever any session's tags (or whether its file reads) may
-    /// have changed: what something masked with them is current against.
+    /// have changed; each session keeps it as at its own latest change.
     generation: u64,
 }
 
@@ -55,6 +55,8 @@ struct SessionTags {
     /// Its tags file couldn't be read: every tag-shaped string in this
     /// session's chat is hidden (fail closed, for this session only).
     unreadable: bool,
+    /// [`PromptTags::generation`] at this session's latest change.
+    changed: u64,
 }
 
 impl PromptTags {
@@ -77,12 +79,10 @@ impl PromptTags {
         }
         file.write_all(format!("{}\n", tag.as_str()).as_bytes())?;
         file.sync_data()?;
-        self.sessions
-            .entry(sid.to_string())
-            .or_default()
-            .tags
-            .insert(tag.as_str().to_string());
         self.generation += 1;
+        let entry = self.sessions.entry(sid.to_string()).or_default();
+        entry.tags.insert(tag.as_str().to_string());
+        entry.changed = self.generation;
         Ok(())
     }
 
@@ -96,6 +96,7 @@ impl PromptTags {
         }
         self.generation += 1;
         let entry = self.sessions.entry(sid.to_string()).or_default();
+        entry.changed = self.generation;
         let path = super::worker::tags_path(state, sid);
         let text = match read_private(&path) {
             Ok(Some(text)) => text,
@@ -129,9 +130,31 @@ impl PromptTags {
 
     /// Moves whenever any session's tags may have changed (a tag recorded,
     /// a session's file read, a session dropped): text masked with them at
-    /// another generation may need masking again.
+    /// another generation may need masking again, which
+    /// [`PromptTags::known`] tells.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Moves whenever session `sid`'s own tags may have changed (a tag
+    /// recorded for it, its file read): which of its lines are Atem's own,
+    /// and whether its tags file reads. Another session's tags never move
+    /// it. 0 for a session not read.
+    pub fn session_generation(&self, sid: &str) -> u64 {
+        self.sessions.get(sid).map_or(0, |s| s.changed)
+    }
+
+    /// The strings of `shaped` (tag-shaped, as [`tag_shaped`] gives them)
+    /// that are tags some session of this runtime drew: what masking `text`
+    /// that held them replaced (an unreadable tags file's fail-closed rule
+    /// aside), so text masked while these were the same is masked the same
+    /// now.
+    pub fn known(&self, shaped: &BTreeSet<String>) -> BTreeSet<String> {
+        shaped
+            .iter()
+            .filter(|t| self.sessions.values().any(|s| s.tags.contains(*t)))
+            .cloned()
+            .collect()
     }
 
     /// Whether `line` is one of Atem's own lines of a prompt it framed in
@@ -142,15 +165,8 @@ impl PromptTags {
             return false;
         };
         let bytes = line.as_bytes();
-        (0..bytes.len().saturating_sub(TAG_LEN - 1)).any(|at| {
-            let candidate = &bytes[at..at + TAG_LEN];
-            candidate[4] == b'-'
-                && candidate[9] == b'-'
-                && std::str::from_utf8(candidate)
-                    .ok()
-                    .and_then(|c| Tag::parse(&c.to_ascii_uppercase()))
-                    .is_some_and(|tag| own.tags.contains(tag.as_str()))
-        })
+        (0..bytes.len().saturating_sub(TAG_LEN - 1))
+            .any(|at| tag_at(bytes, at).is_some_and(|tag| own.tags.contains(tag.as_str())))
     }
 
     /// `text` (a chat-v1 envelope, serialized), served in session `sid`'s
@@ -217,18 +233,12 @@ impl PromptTags {
         let mut copied = 0;
         let mut at = 0;
         while at + TAG_LEN <= bytes.len() {
-            let candidate = &bytes[at..at + TAG_LEN];
-            let hit = candidate[4] == b'-'
-                && candidate[9] == b'-'
-                && std::str::from_utf8(candidate)
-                    .ok()
-                    .and_then(|c| Tag::parse(&c.to_ascii_uppercase()))
-                    .is_some_and(|tag| {
-                        any || self
-                            .sessions
-                            .values()
-                            .any(|s| s.tags.contains(tag.as_str()))
-                    });
+            let hit = tag_at(bytes, at).is_some_and(|tag| {
+                any || self
+                    .sessions
+                    .values()
+                    .any(|s| s.tags.contains(tag.as_str()))
+            });
             if hit {
                 // A tag is ASCII: `at` and `at + TAG_LEN` are char boundaries.
                 let o = out.get_or_insert_with(|| String::with_capacity(text.len()));
@@ -255,6 +265,33 @@ impl PromptTags {
     fn sessions(&self) -> usize {
         self.sessions.len()
     }
+}
+
+/// The tag-shaped string at byte `at` of `bytes`, uppercased (a tag in any
+/// letter case), if there is one: what every scan here reads.
+fn tag_at(bytes: &[u8], at: usize) -> Option<Tag> {
+    let candidate = bytes.get(at..at + TAG_LEN)?;
+    if candidate[4] != b'-' || candidate[9] != b'-' {
+        return None;
+    }
+    Tag::parse(&std::str::from_utf8(candidate).ok()?.to_ascii_uppercase())
+}
+
+/// Every tag-shaped string in `text`, at every position, uppercased, into
+/// `into`: every string masking `text` could replace, whichever tags are
+/// known ([`PromptTags::known`]). Stops once `into` holds more than `max`
+/// (a text made of them): false then, and `into` holds only some.
+pub fn tag_shaped(text: &str, into: &mut BTreeSet<String>, max: usize) -> bool {
+    let bytes = text.as_bytes();
+    for at in 0..bytes.len().saturating_sub(TAG_LEN - 1) {
+        if let Some(tag) = tag_at(bytes, at) {
+            into.insert(tag.as_str().to_string());
+            if into.len() > max {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The chat-v1 keys whose strings are ids, generated by the host, the
@@ -569,13 +606,17 @@ mod tests {
     }
 
     /// A line is Atem's own in a session when it holds one of that
-    /// session's tags (another session's tag doesn't make it so); the
-    /// generation moves with every change of the tag sets.
+    /// session's tags (another session's tag doesn't make it so); a
+    /// session's generation moves with its own tags only, the generation
+    /// with every change of the tag sets.
     #[test]
-    fn own_lines_hold_the_sessions_tags_and_the_generation_follows_them() {
+    fn own_lines_hold_the_sessions_tags_and_the_generations_follow_them() {
         let dir = tempfile::tempdir().unwrap();
         let mut t = tags(dir.path(), A, &["7QK2-M9XD-4TPA"]);
-        let g = t.generation();
+        let a = t.session_generation(A);
+        assert_eq!(t.generation(), a);
+        assert!(a > 0);
+        assert_eq!(t.session_generation(B), 0, "not read");
         assert!(t.own_line(A, "[atem 7QK2-M9XD-4TPA] Atem task 3f2a"));
         assert!(t.own_line(A, "x 7qk2-m9xd-4tpa"));
         assert!(!t.own_line(A, "Run the relay tests"));
@@ -583,13 +624,51 @@ mod tests {
         assert!(!t.own_line(A, "7QK2-M9XD-4TP"));
         t.record(dir.path(), B, &Tag::parse("3RRW-0B9C-KQ1T").unwrap())
             .unwrap();
-        assert!(t.generation() > g);
-        let g = t.generation();
+        let b = t.session_generation(B);
+        assert!(b > a && t.generation() == b);
+        assert_eq!(t.session_generation(A), a, "another session's tag");
         t.load(dir.path(), B);
-        assert_eq!(t.generation(), g, "already loaded");
+        assert_eq!(t.session_generation(B), b, "already loaded");
+        assert_eq!(t.generation(), b);
+        t.record(dir.path(), A, &Tag::parse("ZZZZ-ZZZZ-ZZZZ").unwrap())
+            .unwrap();
+        assert!(t.session_generation(A) > b);
+        let g = t.generation();
         t.retain(|sid| sid == A);
         assert!(t.generation() > g);
+        assert_eq!(t.session_generation(B), 0);
         assert!(!t.own_line(B, "3RRW-0B9C-KQ1T"));
+    }
+
+    /// Every tag-shaped string of a text, at every position (overlapping
+    /// ones too), in any letter case; of those, the ones some session drew.
+    #[test]
+    fn tag_shaped_strings_and_the_known_ones_among_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut t = tags(dir.path(), A, &["7QK2-M9XD-4TPA"]);
+        let mut shaped = BTreeSet::new();
+        let text = "saw 7qk2-m9xd-4tpa and 3RRW-0B9C-KQ1T-ZZZZ, 7QK2-M9XD";
+        assert!(tag_shaped(text, &mut shaped, 3));
+        let expected: BTreeSet<String> = ["7QK2-M9XD-4TPA", "3RRW-0B9C-KQ1T", "0B9C-KQ1T-ZZZZ"]
+            .map(String::from)
+            .into();
+        assert_eq!(shaped, expected);
+        assert_eq!(t.known(&shaped), ["7QK2-M9XD-4TPA".to_string()].into());
+        t.record(dir.path(), B, &Tag::parse("0B9C-KQ1T-ZZZZ").unwrap())
+            .unwrap();
+        assert_eq!(
+            t.known(&shaped),
+            ["0B9C-KQ1T-ZZZZ", "7QK2-M9XD-4TPA"]
+                .map(String::from)
+                .into()
+        );
+        let mut none = BTreeSet::new();
+        assert!(tag_shaped("7QK2-M9XD-4TP é ****-****-****", &mut none, 3));
+        assert!(none.is_empty(), "{none:?}");
+        // More than `max`: it stops there.
+        let mut some = BTreeSet::new();
+        assert!(!tag_shaped(text, &mut some, 2));
+        assert_eq!(some.len(), 3);
     }
 
     /// A tags file that can't be read hides every tag-shaped string of that

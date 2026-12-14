@@ -8,12 +8,18 @@
 //! scoped principal's `approval` op), with `control` but no cards, or
 //! without `control` (cards left out, prompt tags masked). Each session's
 //! three are computed again only when its retained history changed (its
-//! `history_version`), its chat opened or closed, its process changed or
-//! the prompt tags did (`PromptTags::generation`), so a pass where nothing
-//! did reads no message. Only messages that are final reach the history (a
-//! prompt accepted into the transcript, a whole part of an assistant
-//! message, a card's state), so updates follow those and never come per
-//! token.
+//! `history_version`), its chat opened or closed, its process changed, its
+//! own prompt tags did (`PromptTags::session_generation`: its own lines of
+//! Atem's, its tags file's state), or, once the tags changed anywhere
+//! (`PromptTags::generation`), the tags among the tag-shaped strings its
+//! masking read did (`PromptTags::known`: an agent can echo any session's
+//! tag, and only a tag its text holds can change what masking shows; a
+//! text holding more than [`MAX_SHAPED`] of them is computed again at any
+//! change). So a pass where nothing did reads no message, and a tag drawn
+//! in one session computes again only the sessions whose text holds it.
+//! Only messages that are final reach the history (a prompt accepted into
+//! the transcript, a whole part of an assistant message, a card's state),
+//! so updates follow those and never come per token.
 //!
 //! Each descriptor an attachment is sent carries its kind's value as it
 //! stands then (`fill_last_messages`, which brings the views up to date
@@ -23,7 +29,14 @@
 //! read with the activity change it came with goes out in that one update.
 use super::*;
 use crate::chat::preview::{History, Viewer};
+use crate::runtime::prompt_tags::tag_shaped;
 use crate::session_protocol::wire::{LastMessage, Op};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
+/// The most tag-shaped strings kept for a session's masked view: a text
+/// holding more is computed again at any change of the tags.
+const MAX_SHAPED: usize = 64;
 
 /// What a viewer is shown of a session's chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +56,18 @@ pub(super) struct Views {
     process_gen: String,
     version: u64,
     open: bool,
+    /// Its session's own prompt tags, as they stood
+    /// (`PromptTags::session_generation`).
+    own_tags: u64,
+    /// The tags of every session (`PromptTags::generation`) these were
+    /// last found current against.
     tags: u64,
+    /// The tag-shaped strings the masked view's masking read (each message
+    /// it tried, before and after Markdown went): only these can be tags
+    /// it masks. None: more than [`MAX_SHAPED`].
+    shaped: Option<BTreeSet<String>>,
+    /// Those of them that were tags then (`PromptTags::known`).
+    masked_tags: BTreeSet<String>,
     cards: Option<LastMessage>,
     live: Option<LastMessage>,
     masked: Option<LastMessage>,
@@ -75,6 +99,9 @@ pub(super) struct LastMessages {
     /// Sessions whose values changed since the pass last compared them
     /// with what was sent.
     dirty: HashSet<String>,
+    /// How many times a session's views were computed (tests).
+    #[cfg(test)]
+    pub(super) computed: usize,
 }
 
 impl LastMessages {
@@ -160,11 +187,12 @@ impl HostBridge {
     }
 
     /// `sid`'s views brought up to date: computed again when its history,
-    /// chat, process or the prompt tags moved since; a change of any value
-    /// marks it for the pass. Every session's tags are read first (an agent
-    /// can echo another session's tag). Nothing for a running session whose
-    /// chat isn't open (chat-v1 serves it no history); an exited agent's
-    /// stays readable.
+    /// chat, process or own prompt tags moved since, or a tag-shaped string
+    /// its masking read became a tag or stopped being one (asked only once
+    /// the tags moved anywhere); a change of any value marks it for the
+    /// pass. Every session's tags are read first (an agent can echo another
+    /// session's tag). Nothing for a running session whose chat isn't open
+    /// (chat-v1 serves it no history); an exited agent's stays readable.
     fn refresh_views(&mut self, sid: &str, cx: &mut Cx) {
         if let Some(state) = self.dir.parent() {
             for id in cx.sessions.keys() {
@@ -178,36 +206,70 @@ impl HostBridge {
         let version = session.chat.history_version();
         let tags = &self.prompt_tags;
         let kept = self.last_messages.views.get(sid);
-        if kept.is_some_and(|k| {
+        let own_tags = tags.session_generation(sid);
+        let all_tags = tags.generation();
+        // Another session's tags moved: still current unless a tag-shaped
+        // string its masking read became a tag or stopped being one.
+        let current = kept.is_some_and(|k| {
             k.process_gen == session.process_gen
                 && k.version == version
                 && k.open == open
-                && k.tags == tags.generation()
-        }) {
+                && k.own_tags == own_tags
+                && (k.tags == all_tags
+                    || k.shaped
+                        .as_ref()
+                        .is_some_and(|shaped| tags.known(shaped) == k.masked_tags))
+        });
+        if current {
+            if let Some(k) = self.last_messages.views.get_mut(sid) {
+                k.tags = all_tags;
+            }
             return;
         }
         // Atem's lines and the redactor once per message for all three
         // views (neither depends on the viewer), then each view's masking.
         let atem_line = |line: &str| tags.own_line(sid, line);
         let history = History::new(session.chat.retained(), &atem_line);
-        let live = |text: &str| text.to_string();
-        let masked = |text: &str| {
-            tags.redact_text(sid, text)
-                .unwrap_or_else(|| text.to_string())
-        };
         let shown = |cards: bool, mask: &dyn Fn(&str) -> String| {
             open.then(|| history.last_message(&Viewer { cards, mask }))
                 .flatten()
         };
+        let live = |text: &str| text.to_string();
+        // Every tag-shaped string the masking reads (none past
+        // `MAX_SHAPED`).
+        let shaped = RefCell::new(Some(BTreeSet::new()));
+        let masked = |text: &str| {
+            let mut seen = shaped.borrow_mut();
+            if let Some(set) = seen.as_mut()
+                && !tag_shaped(text, set, MAX_SHAPED)
+            {
+                *seen = None;
+            }
+            tags.redact_text(sid, text)
+                .unwrap_or_else(|| text.to_string())
+        };
+        let (cards, live, masked) = (
+            shown(true, &live),
+            shown(false, &live),
+            shown(false, &masked),
+        );
+        let shaped = shaped.into_inner();
         let views = Views {
             process_gen: session.process_gen.clone(),
             version,
             open,
-            tags: tags.generation(),
-            cards: shown(true, &live),
-            live: shown(false, &live),
-            masked: shown(false, &masked),
+            own_tags,
+            tags: all_tags,
+            masked_tags: shaped.as_ref().map(|s| tags.known(s)).unwrap_or_default(),
+            shaped,
+            cards,
+            live,
+            masked,
         };
+        #[cfg(test)]
+        {
+            self.last_messages.computed += 1;
+        }
         if kept.is_none_or(|k| !k.same_values(&views)) {
             self.last_messages.dirty.insert(sid.to_string());
         }
