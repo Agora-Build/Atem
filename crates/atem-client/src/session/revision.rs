@@ -27,6 +27,11 @@ pub const SESSION_LAST_MESSAGE: &str = "session.last_message";
 /// input instead of being refused (chat force send). A client sends
 /// `deliver: "X"` only when the welcome lists `chat.X`.
 pub const CHAT_FORCE_SEND: &str = "chat.force_send";
+/// A task prompt's chat-v1 user message carries `task: {task_id, prompt}`
+/// (designs/task-results.md §3.1; agreed with Astation, #120 7689758065).
+/// Planned: named ahead of the host that marks task turns, so it is in
+/// neither [`KNOWN_FEATURES`] nor [`FEATURES`] yet, and no host lists it.
+pub const CHAT_TASK_TURNS: &str = "chat.task_turns";
 
 /// Every feature the r8 contract names (§A), and the session features
 /// added since.
@@ -275,5 +280,14 @@ mod tests {
         assert!(r8_fixture_runnable("r8-unknown").is_err());
         assert!(r8_fixture_runnable("r8-failed-fence-write-rejects-queued-work-at-once").is_ok());
         assert!(r8_fixture_runnable("r8-approval-answer-with-acquire-is-refused").is_ok());
+    }
+
+    /// Task turns in the history (designs/task-results.md §3.1): named
+    /// ahead of the host that advertises it, so no host lists it yet.
+    #[test]
+    fn chat_task_turns_is_named_but_not_yet_advertised() {
+        assert_eq!(CHAT_TASK_TURNS, "chat.task_turns");
+        assert!(!FEATURES.contains(&CHAT_TASK_TURNS));
+        assert!(!KNOWN_FEATURES.contains(&CHAT_TASK_TURNS));
     }
 }

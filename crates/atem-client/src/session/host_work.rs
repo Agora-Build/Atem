@@ -26,6 +26,30 @@ pub const ROUTES_FEATURE: &str = "host.routes";
 /// `host_launch`'s optional `auth` and `model`. A host lists it whenever
 /// hosting is on; a client asks only when it is listed.
 pub const AGENT_OPTIONS_FEATURE: &str = "host.agent_options";
+/// The host completes `work_enqueue` tasks at their turn's end, with the
+/// turn's final answer as the task's reply and a `completed` status whose
+/// `result` names it ([`ContextSnapshot::naming_reply`]; designs/task-results.md
+/// §1.2, agreed with Astation, #120 7689758065). It names no op: a client
+/// seeing it offers no "Complete" for tasks; one not seeing it (an older
+/// host) knows tasks wait for `work_complete`. Planned: no host lists it
+/// yet. A reader takes the naming result whatever the welcome lists
+/// ([`WorkStatus::valid`]).
+pub const TURN_RESULTS_FEATURE: &str = "host.turn_results";
+/// The implied route of a native member holding `control`
+/// (designs/task-results.md §2.2): a reserved route id, listed by
+/// `host_routes` at [`DIRECT_ROUTE_REVISION`] with [`DIRECT_ROUTE_PROFILE_ID`]
+/// and [`DIRECT_ROUTE_LABEL`], matching every live session, and named by
+/// `work_enqueue` as any route is. A route as every reader already takes it
+/// ([`RouteInfo::valid`]). Planned: no host lists it yet.
+pub const DIRECT_ROUTE: &str = "direct";
+/// The `direct` route's one revision: `work_enqueue` naming another is
+/// `forbidden`.
+pub const DIRECT_ROUTE_REVISION: u64 = 1;
+/// The `direct` route's `profile_id` in a `routes` result: it names no
+/// profile of `runtime.toml`.
+pub const DIRECT_ROUTE_PROFILE_ID: &str = "direct";
+/// The `direct` route's `label` in a `routes` result.
+pub const DIRECT_ROUTE_LABEL: &str = "Any session";
 
 /// Whether a client may ask `host_routes` for its workspace form
 /// (`include_workspace: true`, a `workspace_routes` reply; Astation's
@@ -1218,6 +1242,14 @@ pub struct WorkStatus {
     pub receipt_id: String,
     pub state: WorkState,
     pub detail: String,
+    /// Exactly when `completed`: a `memory` or `vault` snapshot (the
+    /// sender's own, from `work_complete` or a resolution), or the `result`
+    /// snapshot naming the task's own reply ([`ContextSnapshot::naming_reply`]):
+    /// a task completed at its turn's end with its final answer
+    /// (`host.turn_results`, designs/task-results.md §1.2), or a host
+    /// sender's task completed with the reply its host got back
+    /// (host-work-v1 §11.5). It names the reply, never copies it:
+    /// `reply_query` reads the reply.
     pub result: Option<ContextSnapshot>,
     /// Who resolved the task and when, once `work_resolve` (or the host's
     /// own `atem task resolve`) has; omitted until then, never `null`
@@ -1234,11 +1266,18 @@ impl WorkStatus {
     /// Its task a UUID v4, or a host sender's selector task (its UUID v5,
     /// which only the owner's ops name, [`is_owner_task_id`]): which task
     /// a status is, the request it answers decides ([`Response::answers`]).
+    /// Its `result` a `memory` or `vault` snapshot, or the one naming this
+    /// task's own reply ([`ContextSnapshot::names_reply_of`]; the reader
+    /// change of designs/task-results.md §1.2, agreed with Astation, #120
+    /// 7689758065), and only on a `completed` status.
     pub fn valid(&self) -> bool {
         is_owner_task_id(&self.task_id)
             && is_uuid_v4(&self.receipt_id)
             && self.detail.len() <= MAX_DETAIL_BYTES
-            && self.result.as_ref().is_none_or(ContextSnapshot::valid)
+            && self
+                .result
+                .as_ref()
+                .is_none_or(|result| result.valid() || result.names_reply_of(&self.task_id))
             && (self.state == WorkState::Completed) == self.result.is_some()
             // A resolution settles the task for good: `failed`, or
             // `completed` with the resolver's result.
@@ -5276,5 +5315,271 @@ mod tests {
                 Err("invalid host work result")
             );
         }
+    }
+
+    // ── Results at the turn's end (`host.turn_results`, designs/task-results.md
+    // §1.2; agreed with Astation, #120 7689758065) ──
+
+    const TASK: &str = "22222222-2222-4222-8222-222222222222";
+    const SELECTOR_TASK: &str = "80160896-4fcd-5e6e-adac-98bac5497321";
+
+    fn work_query(task_id: &str) -> Request {
+        Request::from_data(&json!({
+            "v": 1, "id": super::super::new_id(), "host": reply_host(),
+            "op": "work_query", "task_id": task_id,
+        }))
+        .unwrap()
+    }
+
+    fn completed(task_id: &str, result: ContextSnapshot) -> WorkStatus {
+        WorkStatus {
+            result: Some(result),
+            ..work_status(task_id, WorkState::Completed)
+        }
+    }
+
+    /// A `result` snapshot with exactly `text`, its own digest, version 1
+    /// and the task's own id: what [`ContextSnapshot::naming_reply`] makes
+    /// when `text` is its canonical naming, else some other snapshot.
+    fn result_snapshot(task_id: &str, text: &str) -> ContextSnapshot {
+        ContextSnapshot {
+            kind: ContextKind::Result,
+            id: format!("result:{}", result_id(task_id)),
+            version: 1,
+            digest: digest(text.as_bytes()),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn the_turn_results_constants() {
+        assert_eq!(TURN_RESULTS_FEATURE, "host.turn_results");
+        assert_eq!(DIRECT_ROUTE, "direct");
+        assert_eq!(DIRECT_ROUTE_REVISION, 1);
+        assert_eq!(DIRECT_ROUTE_PROFILE_ID, "direct");
+        assert_eq!(DIRECT_ROUTE_LABEL, "Any session");
+        // A feature of no op: no request is gated on it.
+        let host = reply_host();
+        for op in ["work_query", "work_cancel", "reply_query"] {
+            let request = Request::from_data(&json!({
+                "v": 1, "id": super::super::new_id(), "host": host,
+                "op": op, "task_id": TASK,
+            }))
+            .unwrap();
+            assert_ne!(request.feature(), TURN_RESULTS_FEATURE, "{op}");
+        }
+    }
+
+    /// The implied route (task-results §2.2) is a route as any reader
+    /// already takes it: `host_routes` lists it in a `routes` result, which
+    /// answers the request, the one session asked included.
+    #[test]
+    fn the_direct_route_reads_as_any_route() {
+        let direct = RouteInfo {
+            id: DIRECT_ROUTE.into(),
+            revision: DIRECT_ROUTE_REVISION,
+            profile_id: DIRECT_ROUTE_PROFILE_ID.into(),
+            label: DIRECT_ROUTE_LABEL.into(),
+            sessions: vec![session(SES_A, GEN_A), session(SES_B, GEN_B)],
+        };
+        assert!(direct.valid());
+        let built = routes_result(vec![direct.clone()]).unwrap();
+        assert_eq!(
+            serde_json::to_value(&built).unwrap()["routes"][0],
+            json!({"id": "direct", "revision": 1, "profile_id": "direct",
+                "label": "Any session", "sessions": [
+                    {"session_id": SES_A, "process_gen": GEN_A},
+                    {"session_id": SES_B, "process_gen": GEN_B}]})
+        );
+        for request in [host_routes(None), host_routes(Some((SES_A, GEN_A)))] {
+            let answer = routes_answer(&request, vec![direct.clone()]).unwrap();
+            assert!(answer.answers(&request));
+        }
+    }
+
+    /// A `completed` status's `result` may be the snapshot naming the
+    /// task's own reply, with the reply's digest or without one (completed
+    /// without an answer), for a task the request named: a UUID v4, or a
+    /// host sender's selector task (its UUID v5) the owner asks about. It
+    /// answers the `work_query` of its task. A `memory` or `vault` result
+    /// still reads.
+    #[test]
+    fn a_completed_status_takes_the_snapshot_naming_its_own_reply() {
+        let reply = digest(b"Done: /v2/orders is live");
+        for task in [TASK, SELECTOR_TASK] {
+            for named in [Some(reply.as_str()), None] {
+                let result = ContextSnapshot::naming_reply(task, named);
+                let status = completed(task, result.clone());
+                assert!(status.valid(), "{task} {named:?}");
+                let query = work_query(task);
+                let answer = work_answer(&query, status.clone()).unwrap();
+                assert!(answer.answers(&query), "{task} {named:?}");
+                // It reads as written, and goes on as written.
+                let ResultBody::Work { work } = &answer.result else {
+                    panic!("a work result")
+                };
+                assert_eq!(work.result.as_ref(), Some(&result));
+                assert_eq!(
+                    serde_json::to_value(work).unwrap()["result"]["kind"],
+                    "result"
+                );
+                // Another task's query isn't answered by it.
+                assert!(!answer.answers(&work_query(&super::super::new_id())));
+            }
+        }
+        assert_eq!(
+            ContextSnapshot::naming_reply(TASK, Some(&reply)).text,
+            format!(
+                r#"{{"digest":"{reply}","result_id":"{}","task_id":"{TASK}"}}"#,
+                result_id(TASK)
+            )
+        );
+        assert!(completed(TASK, done_snapshot()).valid());
+    }
+
+    /// Any other `result` snapshot stays refused, as does the naming one
+    /// anywhere but on a `completed` status.
+    #[test]
+    fn a_completed_status_refuses_any_other_result_snapshot() {
+        let other = "33333333-3333-4333-8333-333333333333";
+        let reply = digest(b"Done: /v2/orders is live");
+        let rid = result_id(TASK);
+        let naming = ContextSnapshot::naming_reply(TASK, Some(&reply));
+        let mut refused: Vec<(&str, ContextSnapshot)> = vec![
+            (
+                "another task's reply named",
+                ContextSnapshot::naming_reply(other, Some(&reply)),
+            ),
+            (
+                "another task's naming under this task's id",
+                ContextSnapshot {
+                    id: naming.id.clone(),
+                    ..ContextSnapshot::naming_reply(other, Some(&reply))
+                },
+            ),
+            (
+                "a copy of the reply",
+                result_snapshot(TASK, "Done: /v2/orders is live"),
+            ),
+            (
+                "not canonical",
+                result_snapshot(
+                    TASK,
+                    &format!(r#"{{"task_id":"{TASK}","result_id":"{rid}","digest":"{reply}"}}"#),
+                ),
+            ),
+            (
+                "an extra member",
+                result_snapshot(
+                    TASK,
+                    &format!(
+                        r#"{{"digest":"{reply}","result_id":"{rid}","state":"submitted","task_id":"{TASK}"}}"#
+                    ),
+                ),
+            ),
+            (
+                "a digest not lowercase hex",
+                result_snapshot(
+                    TASK,
+                    &format!(
+                        r#"{{"digest":"{}","result_id":"{rid}","task_id":"{TASK}"}}"#,
+                        reply.to_uppercase()
+                    ),
+                ),
+            ),
+            (
+                "a null digest",
+                result_snapshot(
+                    TASK,
+                    &format!(r#"{{"digest":null,"result_id":"{rid}","task_id":"{TASK}"}}"#),
+                ),
+            ),
+            (
+                "another result_id",
+                result_snapshot(
+                    TASK,
+                    &format!(
+                        r#"{{"digest":"{reply}","result_id":"{}","task_id":"{TASK}"}}"#,
+                        result_id(other)
+                    ),
+                ),
+            ),
+            (
+                "the task id as the snapshot's id",
+                ContextSnapshot {
+                    id: format!("result:{TASK}"),
+                    ..naming.clone()
+                },
+            ),
+            (
+                "another version",
+                ContextSnapshot {
+                    version: 2,
+                    ..naming.clone()
+                },
+            ),
+            (
+                "a digest that isn't the text's",
+                ContextSnapshot {
+                    digest: reply.clone(),
+                    ..naming.clone()
+                },
+            ),
+        ];
+        refused.push((
+            "the naming as a vault snapshot's text, with a result kind and another id",
+            ContextSnapshot {
+                id: "v-notes:entry".into(),
+                ..naming.clone()
+            },
+        ));
+        for (what, result) in refused {
+            assert!(!result.names_reply_of(TASK), "{what}");
+            let status = completed(TASK, result);
+            assert!(!status.valid(), "{what}");
+            assert!(work_answer(&work_query(TASK), status).is_err(), "{what}");
+        }
+        // The naming snapshot only on a `completed` status; a `completed`
+        // status only with a result.
+        for state in [
+            WorkState::Submitted,
+            WorkState::AwaitingResult,
+            WorkState::Failed,
+            WorkState::Expired,
+        ] {
+            let status = WorkStatus {
+                result: Some(naming.clone()),
+                ..work_status(TASK, state)
+            };
+            assert!(!status.valid(), "{state:?}");
+        }
+        assert!(!work_status(TASK, WorkState::Completed).valid());
+    }
+
+    /// Requests don't change: `work_complete` and `work_resolve{done}`
+    /// still carry a `memory` or `vault` snapshot only, so a status naming
+    /// the task's reply never answers a `work_complete` (the host answers
+    /// one of a task completed at its turn's end `request_id_reused`).
+    #[test]
+    fn a_work_complete_is_answered_only_by_its_own_result() {
+        let naming = ContextSnapshot::naming_reply(TASK, Some(&digest(b"reply")));
+        let complete = |result: &ContextSnapshot| {
+            Request::from_data(&json!({
+                "v": 1, "id": super::super::new_id(), "host": reply_host(),
+                "op": "work_complete", "task_id": TASK, "result": result,
+            }))
+        };
+        assert!(complete(&naming).is_err());
+        let resolve = Request::from_data(&json!({
+            "v": 1, "id": super::super::new_id(), "host": reply_host(),
+            "op": "work_resolve", "task_id": TASK,
+            "resolution": {"kind": "done", "result": naming},
+        }));
+        assert!(resolve.is_err());
+        let request = complete(&done_snapshot()).unwrap();
+        let answer = work_answer(&request, completed(TASK, naming)).unwrap();
+        assert!(!answer.answers(&request));
+        let answer = work_answer(&request, completed(TASK, done_snapshot())).unwrap();
+        assert!(answer.answers(&request));
     }
 }

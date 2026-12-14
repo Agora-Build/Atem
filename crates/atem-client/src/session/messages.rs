@@ -1365,4 +1365,34 @@ mod tests {
         assert!(receipt.valid());
         assert!(serde_json::to_vec(&receipt).unwrap().len() < 32 * 1024);
     }
+
+    /// A status completed with the snapshot naming its task's own reply
+    /// (designs/task-results.md §1.2) reads, and its aggregate reference
+    /// reads too: `result:<result_id>` of that task, never another's.
+    #[test]
+    fn a_status_naming_its_reply_gives_a_reference_that_reads() {
+        let task = new_id();
+        for named in [Some(host_work::digest(b"reply")), None] {
+            let status = WorkStatus {
+                task_id: task.clone(),
+                receipt_id: new_id(),
+                state: WorkState::Completed,
+                detail: "turn done; its final answer is the reply".into(),
+                result: Some(ContextSnapshot::naming_reply(&task, named.as_deref())),
+                resolved: None,
+            };
+            assert!(status.valid());
+            let progress = WorkProgress::from(&status);
+            assert!(progress.valid());
+            let reference = progress.result.as_ref().unwrap();
+            assert_eq!(reference.kind, ContextKind::Result);
+            assert_eq!(
+                reference.id,
+                format!("result:{}", host_work::result_id(&task))
+            );
+            let mut another = progress.clone();
+            another.task_id = new_id();
+            assert!(!another.valid());
+        }
+    }
 }
