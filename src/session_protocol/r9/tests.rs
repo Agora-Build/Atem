@@ -2429,6 +2429,165 @@ fn a_scope_change_of_several_sessions_sends_one_snapshot() {
     );
 }
 
+/// A session that leaves a `projects` scope and comes back brings back
+/// its pending approvals and session rules (§4 "Scope gap"; a regression of
+/// the unsolicited snapshot, whose client drops a session's approvals with
+/// it, where the gap's `list` caught them up). A service holding
+/// `approval`, `prompt` and `view`:
+/// 1. holds `SID`'s open approval in its registry;
+/// 2. `SID` leaves its scope: the snapshot leaves `SID` out, and the shared
+///    core drops the approval with it;
+/// 3. `SID` comes back: its descriptor, then its approval and its rules, so
+///    the core holds the approval pending again, as the host does, and
+///    wants no list.
+///
+/// Then one pass loses `SID` and brings `SID_B` in: one snapshot, then
+/// `SID_B`'s approval, which the service was never sent while out of
+/// scope.
+#[test]
+fn a_session_back_in_sight_brings_back_its_pending_approvals() {
+    let hash = |digit: char| format!("h1.0a0b0c0d.{}", digit.to_string().repeat(64));
+    let (h1, h3) = (hash('1'), hash('3'));
+    let wall = r9log::host_now().wall_ms;
+    let mut rig = Rig::with(|log| {
+        log.add_service_projects(
+            "svc-appr",
+            &[HOST],
+            Some(&[h1.as_str()]),
+            None,
+            &["approval", "prompt", "view"],
+            wall + 3_600_000,
+        );
+    });
+    rig.link_up();
+    rig.connect(
+        "ch-appr",
+        Identity::service("svc-appr", r9log::auth("svc-appr")),
+    );
+    let set = |h: &str| std::collections::BTreeSet::from([h.to_string()]);
+    let rescope = |rig: &mut Rig, changes: Vec<(&str, &str)>| {
+        let changes = changes
+            .into_iter()
+            .map(|(sid, h)| (sid.to_string(), set(h)))
+            .collect();
+        rig.rt.host.registry_rescope_all(changes);
+        let effects = rig.rt.host.take_effects();
+        rig.run(|_, _| ((), effects));
+        rig.pump();
+    };
+    // What the service was sent: each registry or approval message's op
+    // and the session it names.
+    let sent = |rig: &mut Rig| -> Vec<(&'static str, String)> {
+        rig.events("ch-appr")
+            .into_iter()
+            .filter_map(|e| match e {
+                CEvent::Session(m) => match m.op {
+                    R8Op::Sessions { sessions, .. } => Some((
+                        "sessions",
+                        sessions
+                            .into_iter()
+                            .map(|d| d.session_id)
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    )),
+                    R8Op::SessionChanged { descriptor, .. } => {
+                        Some(("session_changed", descriptor.session_id))
+                    }
+                    R8Op::ApprovalRequest(r) => Some(("approval_request", r.session_id)),
+                    R8Op::ApprovalRules { session_id, .. } => Some(("approval_rules", session_id)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    let open = |rig: &mut Rig, sid: &str, pgen: &str| -> String {
+        let info = crate::session_protocol::host::ApprovalInfo {
+            tool: "Bash".into(),
+            summary: "rm -rf build".into(),
+            always_rules: Vec::new(),
+        };
+        let (opened, fx) =
+            rig.rt
+                .host
+                .open_approval_at(sid, pgen, info, rig.now.mono, rig.now.host.wall_ms);
+        rig.rt.apply(fx);
+        rig.route();
+        rig.pump();
+        opened.unwrap()
+    };
+    let pending = |rig: &mut Rig| -> Vec<String> {
+        rig.attached("ch-appr")
+            .registry()
+            .pending_approvals()
+            .map(|a| a.approval_id.clone())
+            .collect()
+    };
+    rescope(&mut rig, vec![(SID, &h1)]);
+    assert_eq!(rig.list("ch-appr"), vec![SID.to_string()]);
+
+    // 1. Its approval and a session rule: in the service's registry.
+    let approval = open(&mut rig, SID, PGEN);
+    let rule = r8::AlwaysRule {
+        rule_id: "s-0123456789abcdef".into(),
+        label: "Always allow `cargo test` in Atem for this session".into(),
+        scope: "session".into(),
+    };
+    let fx = rig
+        .rt
+        .host
+        .set_approval_rules(SID, PGEN, vec![rule])
+        .unwrap();
+    rig.run(|_, _| ((), fx));
+    rig.pump();
+    assert_eq!(
+        sent(&mut rig),
+        vec![
+            ("approval_request", SID.into()),
+            ("approval_rules", SID.into())
+        ]
+    );
+    assert_eq!(pending(&mut rig), vec![approval.clone()]);
+
+    // 2. Out of its scope: the snapshot, the approval dropped with `SID`.
+    rescope(&mut rig, vec![(SID, &h3)]);
+    assert_eq!(sent(&mut rig), vec![("sessions", String::new())]);
+    assert!(rig.attached("ch-appr").registry().session(SID).is_none());
+    assert_eq!(pending(&mut rig), Vec::<String>::new());
+
+    // 3. Back: the descriptor, then the approval and the rules again.
+    rescope(&mut rig, vec![(SID, &h1)]);
+    assert_eq!(
+        sent(&mut rig),
+        vec![
+            ("session_changed", SID.into()),
+            ("approval_request", SID.into()),
+            ("approval_rules", SID.into()),
+        ]
+    );
+    assert!(rig.attached("ch-appr").registry().session(SID).is_some());
+    assert_eq!(pending(&mut rig), vec![approval.clone()]);
+    assert_eq!(rig.rt.host.pending_approvals(SID), vec![approval]);
+    assert_eq!(rig.attached("ch-appr").registry().lists_requested(), 0);
+
+    // One pass losing `SID` and bringing `SID_B` in: one snapshot, then
+    // `SID_B`'s approval (opened while out of scope, never sent).
+    let other = open(&mut rig, SID_B, PGEN_B);
+    assert_eq!(sent(&mut rig), vec![]);
+    rescope(&mut rig, vec![(SID, &h3), (SID_B, &h1)]);
+    assert_eq!(
+        sent(&mut rig),
+        vec![
+            ("sessions", SID_B.into()),
+            ("approval_request", SID_B.into()),
+        ]
+    );
+    let registry = rig.attached("ch-appr").registry();
+    assert_eq!(registry.session_ids(), vec![SID_B.to_string()]);
+    assert_eq!(registry.lists_requested(), 0);
+    assert_eq!(pending(&mut rig), vec![other]);
+}
+
 /// A `projects` scope and the registry's `seq` (§4, §R9.6) on the real
 /// path (`ProjectScopes` asking a table agent, the hashes handed to the
 /// session host as the bridge's pass does; r9's filter reads the session

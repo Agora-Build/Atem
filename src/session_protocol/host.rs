@@ -3494,15 +3494,30 @@ impl<J: Journal> SessionHost<J> {
         if !self.send_snapshot(att, re) {
             return Err(ErrorCode::Busy);
         }
-        // Catch-up: every pending approval, after the snapshot, for an
-        // attachment that may answer it.
-        if !self.attachments[att].can(Permission::Control) {
-            return Ok(());
+        // Catch-up: every pending approval and active rule set, after the
+        // snapshot.
+        self.approvals_catch_up(att, |_| true);
+        Ok(())
+    }
+
+    /// The pending approvals (in their opening order), then the active
+    /// session rules (r7.2), of the sessions `of` names, to `att` when it
+    /// may answer them (`control`; r9's filter leaves out what its scope
+    /// or ops don't cover): after a `list`'s snapshot, of every session;
+    /// after a rescope, of each session it came to see, whose approvals it
+    /// had dropped or never got (§4 "Scope gap").
+    fn approvals_catch_up(&mut self, att: &str, of: impl Fn(&str) -> bool) {
+        if !self
+            .attachments
+            .get(att)
+            .is_some_and(|a| a.can(Permission::Control))
+        {
+            return;
         }
         let mut pending: Vec<&Approval> = self
             .approvals
             .values()
-            .filter(|a| a.handed_off.is_none())
+            .filter(|a| a.handed_off.is_none() && of(&a.request.session_id))
             .collect();
         pending.sort_by_key(|a| a.order);
         let requests: Vec<ApprovalRequest> =
@@ -3510,11 +3525,10 @@ impl<J: Journal> SessionHost<J> {
         for r in requests {
             self.send(att, None, Op::ApprovalRequest(r));
         }
-        // And the sessions' active session rules (r7.2).
         let rules: Vec<Op> = self
             .rules
             .iter()
-            .filter(|(_, (_, r))| !r.is_empty())
+            .filter(|(sid, (_, r))| !r.is_empty() && of(sid))
             .map(|(sid, (process_gen, r))| Op::ApprovalRules {
                 session_id: sid.clone(),
                 process_gen: process_gen.clone(),
@@ -3524,7 +3538,6 @@ impl<J: Journal> SessionHost<J> {
         for op in rules {
             self.send(att, None, op);
         }
-        Ok(())
     }
 
     /// `att`'s registry snapshot (`sessions`) at its next `seq`: every
@@ -3573,6 +3586,11 @@ impl<J: Journal> SessionHost<J> {
     /// - else, that sees one now and didn't, is sent its descriptor;
     /// - else gets nothing.
     ///
+    /// Then, to one that came to see any and may answer approvals, their
+    /// pending approvals and active rules (`approvals_catch_up`): a session
+    /// that comes back into sight brings back what its client dropped when
+    /// it left.
+    ///
     /// Its effects are taken with [`SessionHost::take_effects`].
     pub fn registry_rescope_all(&mut self, changes: Vec<(String, BTreeSet<String>)>) {
         let known: Vec<String> = changes
@@ -3603,15 +3621,22 @@ impl<J: Journal> SessionHost<J> {
         }
         for (att, saw) in before {
             let sees = sight(self, &att);
+            let gained: Vec<&String> = known
+                .iter()
+                .zip(saw.iter().zip(&sees))
+                .filter(|(_, (saw, sees))| !**saw && **sees)
+                .map(|(sid, _)| sid)
+                .collect();
             if saw.iter().zip(&sees).any(|(saw, sees)| *saw && !*sees) {
                 self.send_snapshot(&att, None);
-                continue;
-            }
-            for (sid, (saw, sees)) in known.iter().zip(saw.iter().zip(&sees)) {
-                if !saw && *sees {
-                    let descriptor = self.descriptor(&self.sessions[sid]);
+            } else {
+                for sid in &gained {
+                    let descriptor = self.descriptor(&self.sessions[*sid]);
                     self.send_descriptor(&att, &descriptor);
                 }
+            }
+            if !gained.is_empty() {
+                self.approvals_catch_up(&att, |sid| gained.iter().any(|g| *g == sid));
             }
         }
     }

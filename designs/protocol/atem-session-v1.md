@@ -404,35 +404,46 @@ Descriptor:
   lower than the last applied one; one whose `seq` is lower (same epoch) is
   discarded.
 - **Scope gap: an unsolicited snapshot** (amended 2026-12-14 at Astation's
-  ask, **agreed with Astation, #120 7689564172**; before, such a session
-  spent one `seq` of the attachment's, unsent, a gap that made the client
-  list again). A session that leaves an attachment's scope (its launch
+  ask; before, such a session spent one `seq` of the attachment's, unsent,
+  a gap that made the client list again). **Agreed with Astation, #120
+  7689564172:** a session that leaves an attachment's scope (its launch
   project's hash no longer known, R9.6) leaves that attachment's list at
-  once: the host sends that attachment, and no other, one `sessions`
-  snapshot at its next `seq` (`last + 1`), with a fresh `id` and no `re` (it
-  answers no `list`), listing every session the attachment sees now, the
-  one that left not among them:
+  once: the host sends that attachment, and no other, an unsolicited
+  `sessions` snapshot in its sequence, listing every session the
+  attachment sees now, the one that left not among them. *Atem's
+  readings, for Astation's agreement:*
+  - **The form.** The snapshot goes at the attachment's next `seq`
+    (`last + 1`), with a fresh `id` and no `re` (it answers no `list`):
 
-  ```json
-  {"type":"session","data":{"v":1,"op":"sessions","id":"<a fresh UUID v4>",
-   "runtime_gen":"…","runtime_epoch":8,"seq":43,"sessions":[…]}}
-  ```
+    ```json
+    {"type":"session","data":{"v":1,"op":"sessions","id":"<a fresh UUID v4>",
+     "runtime_gen":"…","runtime_epoch":8,"seq":43,"sessions":[…]}}
+    ```
 
-  - Each descriptor is complete and carries this attachment's own
-    `last_message`, as in any snapshot.
-  - When several sessions' scopes change at once, an attachment that lost
-    sight of any of them gets one such snapshot, which also lists those it
-    came to see, with no `session_changed` for them.
-  - No `approval_request` or `approval_rules` follows it: the attachment got
-    them live, and a client keeps the approvals of the session processes it
-    still holds (the one that left loses its own).
-  - A client reads it as any snapshot, by epoch and `seq`, never by `re` (the
-    shared core's registry does, so Astation's apps need no change). A
-    client that lists again on its own, on a gap or for any other reason,
-    keeps working: the unsolicited snapshot ends its wait, and its reply
-    comes at a later `seq` and applies too. A client that takes only a
-    `list`'s reply as a snapshot finds the gap at its next registry message
-    and lists again, as before this amendment.
+    Each descriptor is complete and carries this attachment's own
+    `last_message`, as in any snapshot. A client reads it as any snapshot,
+    by epoch and `seq`, never by `re` (the shared core's registry does, so
+    Astation's apps need no change). A client that lists again on its own,
+    on a gap or for any other reason, keeps working: the unsolicited
+    snapshot ends its wait, and its reply comes at a later `seq` and
+    applies too. A client that takes only a `list`'s reply as a snapshot
+    finds the gap at its next registry message and lists again, as before
+    this amendment.
+  - **Batching.** When several sessions' scopes change at once (one pass of
+    the host's project hashes), an attachment that lost sight of any of
+    them gets one such snapshot, which also lists those it came to see,
+    with no `session_changed` for them; one that only came to see some
+    gets a `session_changed` for each.
+  - **Approvals catch up.** After the snapshot, or after the
+    `session_changed`s of sessions that only came into sight, an
+    attachment that may answer approvals (`control`, and a scoped
+    principal's `approval` op) is sent the pending `approval_request`s
+    (in their opening order) and the non-empty `approval_rules` of each
+    session it came to see, as after a `list`'s snapshot. A client drops
+    a session's approvals when the session leaves its registry, so a
+    session that comes back into sight brings them back. The session that
+    left loses its own; the approvals of sessions it kept seeing aren't
+    sent again (it got them live).
 - **New attachment.** `seq` belongs to one attachment. On every `welcome`
   (reconnect) the client clears its registry state — sessions, last `seq`,
   removals and held changes — keeping only its highest accepted
@@ -445,10 +456,12 @@ Descriptor:
   only to answer late requests with `unknown_session`.)
 - **Pending approvals** (§6a) follow the snapshot: after every `sessions`
   reply the host sends one `approval_request` per pending approval, so a
-  viewer that (re)connects and lists sees them; while subscribed it gets new
-  ones and their `approval_closed` live. They are not registry messages and
-  carry no `seq`; a client keys them by `approval_id` (a repeat replaces) and
-  keeps only those of a session process it holds.
+  viewer that (re)connects and lists sees them (and, for a session that
+  comes into its scope, those of that session: "Scope gap" above); while
+  subscribed it gets new ones and their `approval_closed` live. They are
+  not registry messages and carry no `seq`; a client keys them by
+  `approval_id` (a repeat replaces) and keeps only those of a session
+  process it holds.
 - The registry and every response are filtered by the attachment's view
   permission: `list` without `view` is `forbidden`; an op with a `binding`
   from an attachment without `view` is `unknown_session`. `cwd_label` is the last path component only; clients show
