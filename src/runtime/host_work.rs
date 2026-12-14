@@ -3,7 +3,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use atem_client::principal::{Authority, Need, Op};
 use atem_client::session::agent_options;
 use atem_client::session::host_work::{
-    ContextKind, ContextSnapshot, HostTarget, LaunchState, LaunchStatus, ProfileInfo, WorkState,
+    ContextKind, ContextSnapshot, DIRECT_ROUTE, DIRECT_ROUTE_LABEL, DIRECT_ROUTE_PROFILE_ID,
+    DIRECT_ROUTE_REVISION, HostTarget, LaunchState, LaunchStatus, ProfileInfo, WorkState,
     WorkStatus, WorkTask,
 };
 use atem_client::session::messages::{Delivery, Message, MessageReceipt, RecipientReceipt};
@@ -400,6 +401,71 @@ impl Route {
     }
 }
 
+/// The profile revision a `direct` task is recorded with
+/// (designs/task-results.md §2.3): `direct` names no profile of
+/// `runtime.toml`, so no edit of the file moves it.
+pub const DIRECT_PROFILE_REVISION: u64 = 1;
+
+/// Why no route or profile of `runtime.toml` may be `direct`
+/// (designs/task-results.md §2.5): the id is the implied route's, and its
+/// `profile_id` in a `routes` result.
+const DIRECT_RESERVED: &str = "the id is reserved for native members' tasks";
+
+/// The route a `work_enqueue` task names (designs/task-results.md §2.3):
+/// one of `runtime.toml`'s with its profile, or `direct`, the implied route
+/// of a native member holding `control` (every live session, no profile;
+/// owner decision 2026-12-13, agreed with Astation, #120 7689758065). Every
+/// check of a task's route takes it from [`Config::task_route`], so none
+/// misses `direct`: the bridge's consent, matching and `host_routes`,
+/// [`Config::route_changed_as`] and the delegated start check's condition
+/// 6. Messages, local collaboration and host senders name `runtime.toml`'s
+/// routes only ([`Config::route`]: `direct` is none of them).
+#[derive(Clone, Copy)]
+pub enum TaskRoute<'c> {
+    Configured(&'c Route, &'c Profile),
+    Direct,
+}
+
+impl TaskRoute<'_> {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Configured(route, _) => &route.id,
+            Self::Direct => DIRECT_ROUTE,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::Configured(route, _) => route.revision,
+            Self::Direct => DIRECT_ROUTE_REVISION,
+        }
+    }
+
+    /// Its profile's id, as a task records it and a `routes` result names
+    /// it: `direct` for the implied route.
+    pub fn profile_id(&self) -> &str {
+        match self {
+            Self::Configured(_, profile) => &profile.id,
+            Self::Direct => DIRECT_ROUTE_PROFILE_ID,
+        }
+    }
+
+    pub fn profile_revision(&self) -> u64 {
+        match self {
+            Self::Configured(_, profile) => profile.revision,
+            Self::Direct => DIRECT_PROFILE_REVISION,
+        }
+    }
+
+    /// Its label in a `routes` result: its profile's, or `Any session`.
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Configured(_, profile) => &profile.label,
+            Self::Direct => DIRECT_ROUTE_LABEL,
+        }
+    }
+}
+
 fn principal_ok(principal: &str) -> bool {
     ["member:", "service:", "browser:"].iter().any(|prefix| {
         principal
@@ -709,6 +775,8 @@ impl Config {
         for p in &self.profiles {
             let problem = if !is_opaque_id(&p.id) {
                 Some("id must be 1-64 letters, digits, `.`, `_`, `:` or `-`".to_string())
+            } else if p.id == DIRECT_ROUTE_PROFILE_ID {
+                Some(format!("{DIRECT_RESERVED}; rename the profile"))
             } else if !profiles.insert(p.id.clone()) {
                 Some("id is used by another profile".into())
             } else if !revision_ok(p.revision) {
@@ -743,6 +811,8 @@ impl Config {
         for r in &self.routes {
             let problem = if !is_opaque_id(&r.id) {
                 Some("id must be 1-64 letters, digits, `.`, `_`, `:` or `-`".to_string())
+            } else if r.id == DIRECT_ROUTE {
+                Some(format!("{DIRECT_RESERVED}; rename the route"))
             } else if !routes.insert(&r.id) {
                 Some("id is used by another route".into())
             } else if !revision_ok(r.revision) {
@@ -791,6 +861,19 @@ impl Config {
         self.routes.iter().find(|r| r.id == id)
     }
 
+    /// The route a `work_enqueue` task names ([`TaskRoute`]): `direct`
+    /// whatever the file holds (no route of it takes the id,
+    /// [`Config::validate`]); else the route `id` with its profile; none
+    /// when there is no such route, or its profile is gone.
+    pub fn task_route(&self, id: &str) -> Option<TaskRoute<'_>> {
+        if id == DIRECT_ROUTE {
+            return Some(TaskRoute::Direct);
+        }
+        let route = self.route(id)?;
+        let profile = self.profile(&route.profile_id)?;
+        Some(TaskRoute::Configured(route, profile))
+    }
+
     /// The route or profile approval a task was accepted under (`a`) is no
     /// longer this one: the route is gone or has another revision or
     /// profile, no longer names the task's principal, or its profile has
@@ -805,17 +888,25 @@ impl Config {
     /// task was admitted under ([`WorkRecord::consent`]: its sender, or the
     /// `project:<name>` or `host:<host_id>` entry that admitted a host
     /// sender, design II.2.3) in place of the sender.
+    ///
+    /// A `direct` task (designs/task-results.md §2.3) changes with no edit
+    /// of the file while its consent principal is a native member's
+    /// (`member:`): a demotion is its sender's own check (a v1 task's
+    /// `control_gen`, `sender's authority changed`; the delegated start
+    /// check's ops, `sender's authorization narrowed`). Any other
+    /// principal is a change: `direct` admits no one else.
     pub fn route_changed_as(&self, a: &Accepted, consent: &str) -> bool {
-        let Some(route) = self.route(&a.route_id) else {
+        let Some(route) = self.task_route(&a.route_id) else {
             return true;
         };
-        let Some(profile) = self.profile(&route.profile_id) else {
-            return true;
+        let consents = match route {
+            TaskRoute::Configured(route, _) => route.principals.iter().any(|p| p == consent),
+            TaskRoute::Direct => consent.starts_with("member:"),
         };
-        route.revision != a.route_revision
-            || !route.principals.iter().any(|p| p == consent)
-            || profile.id != a.profile_id
-            || profile.revision != a.profile_revision
+        route.revision() != a.route_revision
+            || !consents
+            || route.profile_id() != a.profile_id
+            || route.profile_revision() != a.profile_revision
     }
 }
 
@@ -7227,6 +7318,164 @@ profile_id = "backend-codex"
         for principal in ["`local`", "`project:<name>`", "`host:<host_id>`"] {
             assert!(!error.contains(principal), "{error}");
         }
+    }
+
+    /// `direct` is the implied route of a native member holding `control`
+    /// (designs/task-results.md §2.5): no route or profile of
+    /// `runtime.toml` may take the id, the error naming it as other route
+    /// and profile errors do, at load too (hosting stays off until the
+    /// owner renames it).
+    #[test]
+    fn the_direct_id_is_reserved() {
+        let route = PROFILE.replace("id = \"backend\"\n", "id = \"direct\"\n");
+        let profile = PROFILE.replace("\"backend-codex\"", "\"direct\"");
+        for (text, error) in [
+            (
+                &route,
+                "route `direct`: the id is reserved for native members' tasks; rename the route",
+            ),
+            (
+                &profile,
+                "profile `direct`: the id is reserved for native members' tasks; rename the \
+                 profile",
+            ),
+        ] {
+            let mut config: Config = toml::from_str(text).unwrap();
+            config.inherit(Some("member:owner".into()));
+            assert_eq!(config.validate().err().unwrap().to_string(), error);
+            let dir = tempfile::tempdir().unwrap();
+            crate::pairing::tests::write_bound(
+                dir.path(),
+                "astation-X1",
+                2,
+                "binding-1",
+                ("s", "t"),
+            );
+            write_config(dir.path(), text);
+            let loaded = Config::load(dir.path()).err().unwrap();
+            assert!(format!("{loaded:#}").contains(error), "{loaded:#}");
+        }
+        // Another id is a route's or a profile's as before.
+        for id in ["direct-1", "Direct", "directs"] {
+            let text = PROFILE.replace("id = \"backend\"\n", &format!("id = {id:?}\n"));
+            let mut config: Config = toml::from_str(&text).unwrap();
+            config.inherit(Some("member:owner".into()));
+            config.validate().unwrap();
+        }
+    }
+
+    /// A task's route (designs/task-results.md §2.3): `direct`, whatever
+    /// `runtime.toml` holds, with its fixed revision, profile id, profile
+    /// revision and label; else a route of the file with its profile; else
+    /// none (no such route, or its profile gone).
+    #[test]
+    fn a_task_route_is_direct_or_configured() {
+        use atem_client::session::host_work::DIRECT_ROUTE;
+        let config = route_principals(r#"["member:owner"]"#);
+        let fields = |route: TaskRoute| {
+            (
+                route.id().to_string(),
+                route.revision(),
+                route.profile_id().to_string(),
+                route.profile_revision(),
+                route.label().to_string(),
+            )
+        };
+        for config in [&config, &Config::default()] {
+            let direct = config.task_route(DIRECT_ROUTE).unwrap();
+            assert!(matches!(direct, TaskRoute::Direct));
+            assert_eq!(
+                fields(direct),
+                ("direct".into(), 1, "direct".into(), 1, "Any session".into())
+            );
+        }
+        let backend = config.task_route("backend").unwrap();
+        assert!(matches!(
+            backend,
+            TaskRoute::Configured(route, profile)
+                if route.id == "backend" && profile.id == "backend-codex"
+        ));
+        assert_eq!(
+            fields(backend),
+            (
+                "backend".into(),
+                1,
+                "backend-codex".into(),
+                1,
+                "Backend Codex".into()
+            )
+        );
+        assert!(config.task_route("other").is_none());
+        let mut gone = config.clone();
+        gone.profiles.clear();
+        assert!(gone.task_route("backend").is_none());
+        assert!(gone.task_route(DIRECT_ROUTE).is_some());
+    }
+
+    /// `route changed` for a `direct` task (designs/task-results.md §2.3):
+    /// no edit of `runtime.toml` changes it while its consent principal is
+    /// a native member's (`member:`); any other principal, revision or
+    /// profile than `direct`'s own is a change (fail closed: `direct`
+    /// admits no one else).
+    #[test]
+    fn a_direct_task_changes_with_no_edit_of_runtime_toml() {
+        let config = route_principals(r#"["member:owner"]"#);
+        let native = Accepted {
+            principal: "member:dev-phone".into(),
+            control_gen: 1,
+            authorization_expires_at: None,
+            route_id: "direct".into(),
+            route_revision: 1,
+            profile_id: "direct".into(),
+            profile_revision: 1,
+            project: "local:project".into(),
+        };
+        let mut edited = config.clone();
+        edited.profiles[0].revision = 2;
+        edited.routes.clear();
+        for config in [&config, &edited, &Config::default()] {
+            assert!(!config.route_changed(&native));
+            assert!(!config.route_changed_as(&native, "member:dev-phone"));
+        }
+        for principal in [
+            "service:svc",
+            "browser:aaaaaaaa-1111-4111-8111-000000000001",
+            "local",
+            "host:host-b",
+            "project:atem",
+        ] {
+            let other = Accepted {
+                principal: principal.into(),
+                ..native.clone()
+            };
+            assert!(config.route_changed(&other), "{principal}");
+            assert!(config.route_changed_as(&native, principal), "{principal}");
+        }
+        for changed in [
+            Accepted {
+                route_revision: 2,
+                ..native.clone()
+            },
+            Accepted {
+                profile_id: "backend-codex".into(),
+                ..native.clone()
+            },
+            Accepted {
+                profile_revision: 2,
+                ..native.clone()
+            },
+        ] {
+            assert!(config.route_changed(&changed), "{changed:?}");
+        }
+        // A configured route's task as before.
+        let backend = Accepted {
+            principal: "member:owner".into(),
+            route_id: "backend".into(),
+            profile_id: "backend-codex".into(),
+            ..native.clone()
+        };
+        assert!(!config.route_changed(&backend));
+        assert!(edited.route_changed(&backend));
     }
 
     /// [`PROFILE`] whose route names `principals` (a TOML array).
