@@ -1,6 +1,6 @@
 # Task bundle: results at the turn's end, the direct route, task turns in the history
 
-Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken 2026-12-14). Built: task 1 (#252) and task 5 (§2, the `direct` route); the rest is planned (§4). Read on main `4915bee3`; every `file:line` cites that tree.
+Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken 2026-12-14). Built: task 1 (#252), task 5 (§2, the `direct` route) and task 6 (§3, task turns in the history; as built, §3.7); the rest is planned (§4). Read on main `4915bee3`; every `file:line` cites that tree.
 
 **Owner decisions, 2026-12-13 (#120 7676079373):**
 - A task completes at its turn's end, with the turn's final answer as its
@@ -612,6 +612,48 @@ task): under 1 MiB however escaped (`session.rs:86-92`).
   `chat::history`.
 - Not here: restoring `requestId` and `origin: remote` on a re-marked
   message (after a restart such a message reads `origin: local` today).
+
+### 3.7 As built (task 6)
+
+Atem's readings, made while building it; none changes the wire above.
+
+- **Where the store finds a session's task turns.** `work` has no index by
+  session, so the store keeps `task_turns` (session, process, user
+  message → task), written with each record that has its
+  `user_message_id`; a re-mark reads the task's prompt from its record
+  (`runtime/host_work.rs`, `Store::task_turns`).
+- **Late marks.** A task's user message the chat paired while its receipt
+  wasn't noted (a prompt dispatched after a broker restart, the noted
+  receipts lost with it) is marked by the work pass once it stores the
+  task's `user_message_id`, and the whole message goes again to open
+  conversations (a live update of a message is the whole message, §B).
+- **A reload keeps the broker's own marks** on the messages the worker's
+  history retains (as it keeps its cards), besides marking again from the
+  store, so a mark the store doesn't hold yet survives a reload.
+- **The prompt's bound.** A mark's prompt is cut to 32 KiB at a character
+  boundary: a task's prompt is within it; the cut bounds what redaction
+  adds.
+- **The feature** is listed by every host, hosting on or off, as
+  `chat.force_send` is: only task prompts carry marks.
+- **Result deliveries carry none** (the coordinator's ruling on the
+  task-6 review): a delivery's prompt (`collab::Frame::Result`,
+  `Frame::HostResult`) is a reply as data, its `task_id` a local delivery
+  id; a task bubble would drop the agreed "Result of task …, as data, not
+  the owner's instruction" framing. §3.1 never listed them.
+- **A prompt the chat pairs late** (its 10 s acceptance timeout passed, the
+  receipt `outcome_unknown`, the agent's record arriving after) is marked
+  too: the chat pairs the session's next user entry with it when it is
+  that prompt's, and the bridge keeps the prompt's mark for that one
+  message. The task's `user_message_id` is stored as the message is marked
+  (the work pass no longer reads a task of unknown outcome).
+- **A re-mark the store can't read** leaves the marks as they are and is
+  tried at the next pass; a payload drop re-marks only its tasks'
+  sessions.
+- **Files**: `src/chat/session.rs` (`TaskMark`, `ChatMessage.task`,
+  `mark_task`), `src/chat/wire.rs` (`MessageBody.task`),
+  `src/runtime/task_turns_bridge.rs` (the bridge), `src/runtime/broker.rs`
+  (`task_marks_due`), the work pass and the delegated dispatch (the
+  receipt noted, `user_message_id` stored).
 
 ## 4. Order of implementation (TDD)
 

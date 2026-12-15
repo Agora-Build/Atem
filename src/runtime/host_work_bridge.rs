@@ -96,6 +96,9 @@ mod delegated_requests;
 mod delegated_results_pass;
 #[path = "delegated/send_pass.rs"]
 mod delegated_send_pass;
+#[path = "task_turns_bridge.rs"]
+mod task_turns_bridge;
+pub(super) use task_turns_bridge::TaskTurns;
 #[path = "workspace_bridge.rs"]
 mod workspace_bridge;
 #[path = "workspace_lifecycle.rs"]
@@ -2623,6 +2626,7 @@ impl HostBridge {
                         resolved: None,
                     },
                     turn_id: None,
+                    user_message_id: None,
                 };
                 if let Some(old) = store
                     .work(&task.task_id)
@@ -3187,6 +3191,7 @@ impl HostBridge {
                         resolved: None,
                     },
                     turn_id: None,
+                    user_message_id: None,
                 };
                 if self.work_allowed(&record, a, cx.sessions) {
                     let delivery = Delivery::Work {
@@ -3315,6 +3320,10 @@ impl HostBridge {
         let store = self.work.store.as_ref().unwrap();
         let now = host_now().wall_ms;
         let dropped = store.drop_payloads(now)?;
+        // Their prompts go from their turns' marks too
+        // (designs/task-results.md §3.4).
+        self.task_turns
+            .payloads_dropped(dropped.task_sessions.iter().cloned());
         if dropped != Default::default() {
             let count =
                 |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
@@ -3416,11 +3425,20 @@ impl HostBridge {
                 r.status.state,
                 WorkState::Submitting | WorkState::Submitted | WorkState::OutcomeUnknown
             ) {
-                let before = (r.status.clone(), r.turn_id.clone());
+                let before = (
+                    r.status.clone(),
+                    r.turn_id.clone(),
+                    r.user_message_id.clone(),
+                );
                 // The turn its prompt became, stored once known: a reply is
-                // bound to it, after a restart too (spec section 10).
+                // bound to it, after a restart too (spec section 10), and
+                // its user message, where its turn is marked again
+                // (designs/task-results.md §3.2).
                 if r.turn_id.is_none() {
                     r.turn_id = self.collab_task_turn(&r, cx.sessions);
+                }
+                if r.user_message_id.is_none() {
+                    r.user_message_id = self.collab_task_user_message(&r, cx.sessions);
                 }
                 self.reconcile_work(&mut r)?;
                 // A turn that ended (or an outcome no longer known) under a
@@ -3435,9 +3453,11 @@ impl HostBridge {
                     self.work_fail_lost(&mut r, lost)?;
                     continue;
                 }
-                if (&r.status, &r.turn_id) != (&before.0, &before.1) {
+                if (&r.status, &r.turn_id, &r.user_message_id) != (&before.0, &before.1, &before.2)
+                {
                     self.work.store.as_ref().unwrap().save_work(&r)?;
                 }
+                self.note_task_turn(&r, cx);
                 if matches!(
                     r.status.state,
                     WorkState::Submitting | WorkState::Submitted | WorkState::OutcomeUnknown
@@ -3606,8 +3626,10 @@ impl HostBridge {
                 self.clock.now(),
             );
             self.exec(effects, cx);
-            // Its turn is a task's: no force send goes into it.
+            // Its turn is a task's: no force send goes into it, and its user
+            // message carries the task's mark (designs/task-results.md §3.2).
             self.host.mark_task(&r.status.receipt_id);
+            self.note_task_prompt(&r.status.receipt_id, &r);
             // No receipt after a persisted intent remains uncertain, never replayed.
             r.status.state = if self.host.receipt(&r.status.receipt_id).is_some() {
                 WorkState::Submitted
@@ -4254,10 +4276,13 @@ fn authority_session(
 mod local_tests {
     use super::*;
     /// The delegated dispatch's tests and the delegated lifecycle's
-    /// (interaction authority, the event rules), beside the rig they share.
+    /// (interaction authority, the event rules), beside the rig they share;
+    /// task turns' marks in the chat history (`chat.task_turns`), local and
+    /// delegated, with them.
     mod delegated_tests {
         use super::*;
         include!("delegated/dispatch_tests.rs");
+        include!("task_turns_bridge_tests.rs");
         include!("delegated/lifecycle_tests.rs");
         include!("delegated/recovery_tests.rs");
         include!("delegated/feed_pass_tests.rs");
@@ -5014,6 +5039,7 @@ principals = ["local"]
             },
             task,
             turn_id: None,
+            user_message_id: None,
             authorization_expires_at: None,
             message: None,
         };
@@ -5549,6 +5575,7 @@ principals = ["local"]
                 },
                 task,
                 turn_id: None,
+                user_message_id: None,
                 authorization_expires_at: None,
                 message: None,
             };
@@ -7317,6 +7344,7 @@ launch = "on_message"
                 },
                 task,
                 turn_id: Some("turn-0".into()),
+                user_message_id: None,
                 authorization_expires_at: None,
                 message: None,
             };
@@ -8111,6 +8139,7 @@ launch = "on_message"
                             resolved: None,
                         },
                         turn_id: None,
+                        user_message_id: None,
                         authorization_expires_at: None,
                         message: None,
                     })

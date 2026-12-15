@@ -18,6 +18,7 @@ fn msg(id: &str, turn: &str, role: Role, text: &str) -> ChatMessage {
             id: "p1".into(),
             markdown: text.into(),
         }],
+        task: None,
     }
 }
 
@@ -40,6 +41,7 @@ fn card(id: &str, turn: &str) -> ChatMessage {
             note: None,
             reason: None,
         })],
+        task: None,
     }
 }
 
@@ -200,6 +202,76 @@ fn pages_stop_at_the_content_and_serialized_bounds() {
     assert_eq!(end["page"]["wire_bytes"], wire);
     // One more message would pass the bound.
     assert!(wire + 36_200 > PAGE_WIRE_BYTES, "{wire}");
+}
+
+/// designs/task-results.md §3.5: a task turn's mark counts in its
+/// message's content bytes (its strings and a part's overhead) and in the
+/// serialized bound, so a page of marked messages keeps both, and its
+/// user messages carry their marks.
+#[test]
+fn task_marks_count_in_the_page_bounds() {
+    use crate::chat::session::TaskMark;
+    let key = HistoryKey::random();
+    let c = cx("a1", "conv-1");
+    // Turns of a 60 KiB user message and a 1 KiB reply: unmarked, all six
+    // messages fit 256 KiB; each user message marked with a 30 KiB prompt,
+    // the third one would pass it.
+    let mut chat = ChatSession::new(GEN.into(), 0);
+    for t in 1..=3 {
+        let turn = format!("turn-{t}");
+        let user = format!("m-{:04}", 2 * t - 1);
+        chat.put_message(msg(&user, &turn, Role::User, &"x".repeat(60 * 1024)));
+        let reply = format!("m-{:04}", 2 * t);
+        chat.put_message(msg(&reply, &turn, Role::Assistant, &"x".repeat(1024)));
+    }
+    let unmarked: usize = chat.retained().map(ChatMessage::bytes).sum();
+    assert!(unmarked <= PAGE_CONTENT_BYTES);
+    for user in ["m-0001", "m-0003", "m-0005"] {
+        let mark = TaskMark::of(&format!("task-{user}"), &"y".repeat(30 * 1024));
+        assert!(chat.mark_task(user, mark));
+    }
+    let (got, end) = split(&page(&chat, &key, &to(c, None, true), Select::Newest, 1).unwrap());
+    assert_eq!(
+        got,
+        ids(2..=6),
+        "the third marked message would pass 256 KiB"
+    );
+    let content: usize = chat.retained().skip(1).map(ChatMessage::bytes).sum();
+    assert_eq!(end["page"]["content_bytes"], content);
+    assert!(content > 2 * 90 * 1024 && content <= PAGE_CONTENT_BYTES);
+    let page = page_fn(&chat, &key, &to(c, None, true), Select::Newest, 1).unwrap();
+    let marked: Vec<String> = page
+        .iter()
+        .map(data)
+        .filter(|d| d.get("task").is_some())
+        .map(|d| d["task"]["task_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(marked, ["task-m-0003", "task-m-0005"]);
+    // Prompts that escape to 6 bytes a character: the serialized bound cuts
+    // where content alone wouldn't.
+    let mut chat = ChatSession::new(GEN.into(), 0);
+    for n in 1..=10 {
+        let id = format!("m-{n:04}");
+        chat.put_message(msg(&id, &format!("turn-{n}"), Role::User, "task"));
+        chat.mark_task(
+            &id,
+            TaskMark {
+                task_id: format!("task-{n}"),
+                prompt: Some("\u{1}".repeat(25_000)),
+            },
+        );
+    }
+    let page = page_fn(&chat, &key, &to(c, None, true), Select::Newest, 1).unwrap();
+    let wire: usize = page.iter().map(wire_size).sum();
+    assert!(wire <= PAGE_WIRE_BYTES, "{wire}");
+    let (got, end) = split(&page);
+    assert!(got.len() < 10, "{}", got.len());
+    assert_eq!(end["page"]["wire_bytes"], wire);
+    let content: usize = chat.retained().map(ChatMessage::bytes).sum();
+    assert!(
+        content <= PAGE_CONTENT_BYTES,
+        "all ten would fit the content bound"
+    );
 }
 
 #[test]

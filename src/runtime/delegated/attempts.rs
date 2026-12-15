@@ -434,6 +434,7 @@ mod tests {
                 resolved: None,
             },
             turn_id: None,
+            user_message_id: None,
             authorization_expires_at: None,
             message: None,
             deadline_passed: false,

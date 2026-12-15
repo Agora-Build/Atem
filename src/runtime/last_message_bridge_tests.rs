@@ -206,6 +206,7 @@ fn message(id: &str, role: Role, parts: Vec<Part>) -> ChatMessage {
         request_id: None,
         created_at_ms: 1_765_584_000_000,
         parts,
+        task: None,
     }
 }
 

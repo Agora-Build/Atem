@@ -89,6 +89,10 @@ struct MessageBody<'a> {
     request_id: Option<&'a str>,
     created_at: i64,
     parts: Vec<PartBody<'a>>,
+    /// A task prompt's user message (`chat.task_turns`,
+    /// designs/task-results.md §3.1): the task's id and the sender's text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<TaskBody<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     history: Option<bool>,
     /// The history page this message belongs to (r8 §B).
@@ -99,6 +103,14 @@ struct MessageBody<'a> {
     /// it is never mistaken for an open's page message).
     #[serde(rename = "after_message_id", skip_serializing_if = "Option::is_none")]
     after_message_id: Option<Option<&'a str>>,
+}
+
+/// A task turn's mark, snake_case as r8's additions are.
+#[derive(Serialize)]
+struct TaskBody<'a> {
+    task_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -179,6 +191,10 @@ fn message_body<'a>(
         request_id: m.request_id.as_deref(),
         created_at: m.created_at_ms,
         parts: m.parts.iter().map(part_body).collect(),
+        task: m.task.as_ref().map(|t| TaskBody {
+            task_id: &t.task_id,
+            prompt: t.prompt.as_deref(),
+        }),
         history: history.then_some(true),
         page_id,
         after_message_id,
@@ -561,6 +577,17 @@ pub fn parse_message(v: &Value) -> Result<ChatMessage, String> {
         request_id: s("requestId"),
         created_at_ms: v.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
         parts,
+        task: match v.get("task") {
+            None => None,
+            Some(t) => Some(super::session::TaskMark {
+                task_id: t
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .ok_or("task without task_id")?
+                    .to_string(),
+                prompt: t.get("prompt").and_then(Value::as_str).map(str::to_string),
+            }),
+        },
     })
 }
 
@@ -596,6 +623,7 @@ mod tests {
                     summary: "ls".into(),
                 },
             ],
+            task: None,
         }
     }
 
@@ -929,6 +957,86 @@ mod tests {
         assert_eq!(v["history"], true);
         assert_eq!(v["sequence"], 4);
         assert_eq!(v["messageId"], "m1");
+    }
+
+    /// designs/task-results.md §3.1: a task prompt's user message carries
+    /// `task: {task_id, prompt}` (snake_case), live, recovered and in a
+    /// page; `prompt` only when kept; no `task` on any other message.
+    #[test]
+    fn a_task_turns_user_message_carries_its_task() {
+        let unmarked = msg();
+        let mut marked = msg();
+        marked.task = Some(super::super::session::TaskMark::of(
+            "b7e20b49-0000-4000-8000-000000000001",
+            "Tell me time",
+        ));
+        let mut dropped = msg();
+        dropped.task = Some(super::super::session::TaskMark::of(
+            "b7e20b49-0000-4000-8000-000000000001",
+            "",
+        ));
+        let all = |m: &ChatMessage| {
+            [
+                body(&event("c1", "ses-a", "g", 1, &Out::Message(m.clone()))),
+                body(&event(
+                    "c1",
+                    "ses-a",
+                    "g",
+                    2,
+                    &Out::Recovered {
+                        message: m.clone(),
+                        after: None,
+                    },
+                )),
+                body(&history_message("c1", "ses-a", "g", 3, m, Some("p1"))),
+            ]
+        };
+        for v in all(&unmarked) {
+            assert!(v.get("task").is_none(), "{v}");
+        }
+        for v in all(&marked) {
+            assert_eq!(
+                v["task"],
+                json!({"task_id": "b7e20b49-0000-4000-8000-000000000001",
+                       "prompt": "Tell me time"}),
+                "{v}"
+            );
+            assert_eq!(parse_message(&v).unwrap(), marked, "read back");
+        }
+        for v in all(&dropped) {
+            assert_eq!(
+                v["task"],
+                json!({"task_id": "b7e20b49-0000-4000-8000-000000000001"}),
+                "{v}"
+            );
+        }
+    }
+
+    /// §3.1: the shared core's strict decoder passes a host's chat-v1
+    /// message to the app as it is, its mark included: no reader change
+    /// (and no SDK pin) is needed.
+    #[test]
+    fn the_shared_decoder_passes_a_task_mark_through() {
+        let mut marked = msg();
+        marked.task = Some(super::super::session::TaskMark::of("t-1", "Tell me time"));
+        let env = event(
+            "c1",
+            "ses-aaaaaaaaaaaa",
+            "22222222-2222-4222-8222-222222222222",
+            1,
+            &Out::Message(marked),
+        );
+        let text = serde_json::to_string(&json!({"type": "agentChat", "data": env})).unwrap();
+        match crate::session_protocol::wire::decode(text.as_bytes()).unwrap() {
+            crate::session_protocol::wire::Envelope::Family(f) => {
+                assert_eq!(f.family, "agentChat");
+                assert_eq!(
+                    f.data.unwrap()["task"],
+                    json!({"task_id": "t-1", "prompt": "Tell me time"})
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -618,6 +618,10 @@ pub struct HostBridge {
     submitters: HashMap<String, (String, String)>,
     /// Prompts pasted and not reported yet: request id → session.
     prompts: HashMap<String, String>,
+    /// Task turns' marks (`chat.task_turns`, `task_turns_bridge`): the task
+    /// prompts whose user message the chat hasn't paired yet, and the
+    /// sessions to mark again.
+    task_turns: host_work_bridge::TaskTurns,
     /// The framing tags of the prompts this runtime pasted (`prompt_tags`):
     /// chat-v1 shows them to attachments with `control` only.
     prompt_tags: super::prompt_tags::PromptTags,
@@ -1013,6 +1017,7 @@ impl HostBridge {
             history_key: HistoryKey::random(),
             submitters: HashMap::new(),
             prompts: HashMap::new(),
+            task_turns: Default::default(),
             prompt_tags: Default::default(),
             last_messages: Default::default(),
             view_pauses: Default::default(),
@@ -2103,6 +2108,9 @@ impl HostBridge {
         let mut cx = Cx { client, sessions };
         self.sync_identity(app_link(app), &mut cx);
         self.sync_sessions(&mut cx);
+        // Before any page or message of this pass goes (task turns, the
+        // feature `chat.task_turns`).
+        self.mark_task_turns(&mut cx);
         self.load_prompt_tags(&cx);
         self.sync_local(&mut cx);
         if !adopting && !self.recovered {
@@ -4968,9 +4976,11 @@ impl HostBridge {
 
     /// The chat session's output: to every open conversation, except what
     /// belongs to a request (its submitter hears about it through its
-    /// receipt); a turn's end completes the prompt and any interrupt.
+    /// receipt); a turn's end completes the prompt and any interrupt. A
+    /// task prompt's user message carries its task's mark (`mark_out`).
     fn chat_outs(&mut self, sid: &str, outs: Vec<Out>, cx: &mut Cx) {
-        for out in outs {
+        for mut out in outs {
+            self.mark_out(sid, &mut out, cx);
             let mut except = None;
             match &out {
                 Out::Accepted { request_id } => {
@@ -4985,6 +4995,7 @@ impl HostBridge {
                     request_id: Some(request_id),
                     ..
                 } => {
+                    self.task_turns.errored(sid, request_id);
                     if self.prompts.remove(request_id).is_some() {
                         let effects = self
                             .host
@@ -4999,6 +5010,7 @@ impl HostBridge {
                     outcome,
                 } => {
                     if let Some(request_id) = request_id {
+                        self.task_turns.ended(request_id);
                         except = self.submitters.get(request_id).map(|(_, c)| c.clone());
                         if self.prompts.remove(request_id).is_some() {
                             let detail = match outcome {
