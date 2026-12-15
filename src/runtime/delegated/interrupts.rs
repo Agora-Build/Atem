@@ -111,6 +111,11 @@ fn not_running_status(mut status: WorkStatus) -> WorkStatus {
 /// keep it ahead of its session's queue.
 pub(super) const ROLLBACK_OF_A_ROLLBACK: &str = "a rollback task can't be rolled back";
 
+/// The refusal of a second rollback task of one task (`forbidden`): one per
+/// interrupted task, so no sender keeps the head of a session's queue and a
+/// double tap never has the agent undo the same work twice.
+pub(super) const ALREADY_ROLLED_BACK: &str = "the task already has a rollback task";
+
 /// Why a rollback task found no room: the open records' capacity or the
 /// unfinished tasks' bound (`busy`).
 const HOST_WORK_FULL: &str = "the task queue is full";
@@ -431,6 +436,9 @@ impl HostBridge {
     /// `work_query` of its id):
     /// - **A rollback task can't be rolled back** (`forbidden`, with that
     ///   detail), so none stays ahead of its session's queue.
+    /// - **One rollback task per task:** a request naming another rollback
+    ///   id for a task that has one is `forbidden`, `the task already has a
+    ///   rollback task` (the store's `rollback_task_of`).
     /// - **The same request again** (a rollback task of that id, from the
     ///   same requester, for this task, of this request's digest) is a
     ///   plain `work_interrupt`: the Esc if the turn runs and hasn't had one
@@ -500,11 +508,26 @@ impl HostBridge {
                 detail: Some(ROLLBACK_OF_A_ROLLBACK.into()),
             });
         }
-        // The same request again is a plain `work_interrupt`.
+        // The same request again is a plain `work_interrupt`; another
+        // rollback of a task that has one is refused (one per task).
         let rollback = match rollback {
             Some(rb) => {
                 let digest = rollback_digest(req.host(), task_id, rb);
-                (!self.rollback_again(a, task_id, rb, &digest)?).then_some((rb, digest))
+                if self.rollback_again(a, task_id, rb, &digest)? {
+                    None
+                } else {
+                    let store = self.work.store.as_ref().ok_or("busy")?;
+                    let existing = store
+                        .rollback_task_of(task_id)
+                        .map_err(crate::runtime::store_busy::store_busy("rollback task"))?;
+                    if existing.is_some() {
+                        return Err(HostWorkError {
+                            code: "forbidden",
+                            detail: Some(ALREADY_ROLLED_BACK.into()),
+                        });
+                    }
+                    Some((rb, digest))
+                }
             }
             None => None,
         };

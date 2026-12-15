@@ -129,6 +129,11 @@ aren't carried.
 - **A rollback task can't be rolled back** (`forbidden`, detail `a rollback
   task can't be rolled back`): it would stay ahead of its session's queue.
   A plain `work_interrupt` of one is served.
+- **One rollback task per task.** A request naming another rollback id for
+  a task that has one is `forbidden`, detail `the task already has a
+  rollback task`, nothing written, no Esc: no sender keeps the head of a
+  session's queue, and a double tap never has the agent undo the same work
+  twice. The first request again stays a retry.
 - **A different request reusing the rollback id** (another task's
   interrupt, another requester, a `work_enqueue` of that id) is
   `request_id_reused`, as for `work_enqueue`.
@@ -139,6 +144,11 @@ aren't carried.
 **An older host** (no `host.interrupt_rollback`) reads `rollback` as an
 unknown field: its strict reader refuses the request (`invalid_request`), so
 nothing happens, no Esc either. The client core never sends it there.
+
+**A downgrade.** A build before this one can't read the `stop` intent and
+stops at it (a receipt-database fault, by the no-shims rule): a host with a
+`stop` intent pending must have `runtime/host-work.sqlite` moved aside
+before an older build runs on it.
 
 ## 4. Notes
 

@@ -59,10 +59,12 @@
 //!   host-work didn't write isn't counted: a principal holding `control`
 //!   (a takeover, then its own session-v1 `interrupt`) or the person at the
 //!   terminal can still send its own, as the session host allows today.
-//! - **A newer build's reason** (none is planned): [`pending_intents`]
-//!   refuses a row whose reason this build can't read (a receipt-database
-//!   fault), so adding a reason means a downgrade stops at it (no shims,
-//!   by the owner's rule).
+//! - **A newer build's reason**: [`pending_intents`] refuses a row whose
+//!   reason this build can't read (a receipt-database fault), so adding a
+//!   reason means a downgrade stops at it (no shims, by the owner's rule).
+//!   `stop` is one: a build before it stops at a pending `stop` intent, so
+//!   a host with one pending must have `runtime/host-work.sqlite` moved
+//!   aside before an older build runs on it.
 //! - **The `delivered_by` column** (ruling T27a): a step-4 build before it
 //!   ignores the column (every query names its columns), but its
 //!   `intent_delivered` doesn't clear a request's marker, so after going

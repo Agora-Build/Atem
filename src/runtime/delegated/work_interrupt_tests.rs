@@ -1409,3 +1409,63 @@ fn a_rollback_refused_for_its_task_says_so_and_sends_no_esc() {
         assert!(rollback_record(&rig, &rb).is_some());
     });
 }
+
+/// One rollback task per task: a second request naming another rollback
+/// id (a double tap) is `forbidden`, `the task already has a rollback
+/// task`, with no Esc and nothing stored, a running task's as a done one's;
+/// the first request again stays a retry (a plain `work_interrupt`).
+#[test]
+fn a_task_gets_one_rollback_task() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let already = Err(HostWorkError {
+            code: "forbidden",
+            detail: Some("the task already has a rollback task".into()),
+        });
+        // A running task, tapped twice.
+        let task = phone_task(&mut rig, &phone, "ONE_ROLLBACK", start + HOUR);
+        turn_journaled(&mut rig, &task, "ONE_ROLLBACK").await;
+        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let (r1, r2) = (rollback_id(), rollback_id());
+        status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &r1)));
+        let seq = pending_write(&rig, &attempt).expect("the Esc");
+        let tasks = task_count(&rig);
+        assert_eq!(
+            ask(&mut rig, &phone, Q::InterruptRollback(&task, &r2)),
+            already
+        );
+        assert_eq!(pending_write(&rig, &attempt), Some(seq), "no second write");
+        assert!(rollback_record(&rig, &r2).is_none());
+        assert_eq!(task_count(&rig), tasks);
+        // The first request again: a retry.
+        assert_eq!(
+            status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &r1))).state,
+            WorkState::Submitted
+        );
+        assert_eq!(task_count(&rig), tasks);
+        settle(&mut rig).await;
+        rig.until(|r| escs(r) == 1).await;
+        turn_interrupted(&mut rig, &task).await;
+        // Done now: still one.
+        assert_eq!(
+            ask(&mut rig, &phone, Q::InterruptRollback(&task, &r2)),
+            already
+        );
+        assert!(rollback_record(&rig, &r2).is_none());
+        assert_eq!(
+            rig.bridge
+                .work
+                .store
+                .as_ref()
+                .unwrap()
+                .rollback_task_of(&task)
+                .unwrap(),
+            Some(r1.clone())
+        );
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 1);
+    });
+}

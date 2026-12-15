@@ -3756,6 +3756,11 @@ caller's authority):
 - **A rollback task can't be rolled back:** `forbidden`, detail `a
   rollback task can't be rolled back` (it would stay ahead of its
   session's queue). A plain `work_interrupt` of one is served.
+- **One rollback task per task:** a request naming another rollback id for
+  a task that has one is `forbidden`, detail `the task already has a
+  rollback task`, nothing written, no Esc (no sender keeps the head of a
+  session's queue; a double tap never undoes the same work twice). The
+  first request again stays a retry.
 - **The same request again** (the same interrupted task, rollback id and
   requester, whatever the exchange `id`) is a plain `work_interrupt`: the
   Esc if the turn runs and hasn't had one in this run, never a second
@@ -3826,6 +3831,10 @@ caller's authority):
 - **An older host** (no `host.interrupt_rollback`) refuses the request at
   its strict reader (`invalid_request`: an unknown field), so nothing
   happens, no Esc either; the client core never sends it there.
+- **A downgrade:** a build before this one stops at a pending `stop`
+  intent (a reason it can't read: a receipt-database fault, no shims), so
+  a host with one pending must have `runtime/host-work.sqlite` moved aside
+  before an older build runs on it.
 
 **Client core.** `Attached::send` refuses both unless `welcome.features`
 lists `host.delegated` (`host feature not available`), and a

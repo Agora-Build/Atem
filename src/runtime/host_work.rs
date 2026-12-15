@@ -2767,6 +2767,22 @@ impl Store {
         Ok(active < MAX_QUEUED)
     }
 
+    /// The rollback task of `task_id` (`work_interrupt` with `rollback`),
+    /// if one was stored: one per interrupted task. A row whose record isn't
+    /// JSON is no rollback task here (the passes that read every task settle
+    /// it, `fail_unreadable`).
+    pub fn rollback_task_of(&self, task_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id FROM work WHERE CASE WHEN json_valid(record)
+                THEN json_extract(record,'$.rollback_of.task_id') END=?1 LIMIT 1",
+                [task_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn enqueue(&self, record: &WorkRecord) -> Result<bool> {
         if let Some(old) = self.work(&record.task.task_id)? {
             if old.principal != record.principal || old.digest != record.digest {
