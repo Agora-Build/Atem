@@ -49,6 +49,20 @@ impl CliUi for Terminal {
     }
 }
 
+/// The terminal with everything the operation prints on stderr, for a
+/// command whose stdout carries its own output (`atem cred get`'s value).
+pub(crate) struct StderrTerminal;
+
+impl CliUi for StderrTerminal {
+    fn print(&mut self, _: PrintLevel, text: &str) {
+        eprintln!("{text}");
+    }
+
+    async fn ask(&mut self, kind: AskKind, text: &str) -> AnswerValue {
+        Terminal.ask(kind, text).await
+    }
+}
+
 /// A text answer read from the terminal (`prompt_text`): the line, or why
 /// there is none in the reader's own words.
 fn text_answer(read: Result<String, CodeAnswer>) -> AnswerValue {
@@ -69,6 +83,14 @@ pub async fn run(kind: OpKind, options: OpOptions) -> Result<()> {
         .await
         .map_err(|error| anyhow!("{NO_RUNTIME}: {error:#}"))?;
     run_with(client, kind, options, &mut Terminal).await
+}
+
+/// [`run`], printing only on stderr (`StderrTerminal`).
+pub async fn run_on_stderr(kind: OpKind, options: OpOptions) -> Result<()> {
+    let client = RuntimeClient::connect_or_start()
+        .await
+        .map_err(|error| anyhow!("{NO_RUNTIME}: {error:#}"))?;
+    run_with(client, kind, options, &mut StderrTerminal).await
 }
 
 /// Collects what an operation prints (nothing goes to the screen, which a

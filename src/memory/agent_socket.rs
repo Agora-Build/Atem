@@ -2547,6 +2547,84 @@ mod tests {
         assert!(decode_request(r#"{"op":"status"}"#).is_err());
     }
 
+    /// Account Credentials' ops over the real socket (#236 question 6):
+    /// `status` says `"creds": 1`; a locked agent refuses them with the code
+    /// `cred_locked`; an unlocked one opens a value, read from the line into
+    /// a wiped buffer (`cred_value`), and display names.
+    #[test]
+    fn the_credential_ops_cross_the_socket_with_their_codes() {
+        use crate::creds::scenario;
+        use crate::memory::cred_keys::{CRED_LOCKED, Coded, CredScope};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use serde_json::Value;
+        let dir = short_dir();
+        let socket = start_agent(dir.path(), own_uid());
+        let client = CredAgentClient::at(socket);
+        let status = client.status().unwrap();
+        assert!(status.creds && !status.unlocked);
+        let v = scenario::vectors();
+        let b64 = |hex: &Value| STANDARD.encode(scenario::unhex(hex.as_str().unwrap()));
+        let signed = |x: &Value| crate::memory::statements::SignedWire {
+            statement: b64(&x["statement"]),
+            signature: b64(&x["signature"]),
+        };
+        let grant = |g: &Value| crate::memory::grant::GrantWire {
+            signed: signed(g),
+            encapped_key: b64(&g["encapped_key"]),
+            ciphertext: b64(&g["ciphertext"]),
+        };
+        let refused = client
+            .cred_hmacs(&grant(&v["grants"][0]), vec![CredScope::Global], vec![])
+            .err()
+            .unwrap();
+        let coded = refused.downcast_ref::<Coded>().expect("a coded refusal");
+        assert_eq!(coded.code, CRED_LOCKED);
+        assert_eq!(coded.text, crate::memory::cred_agent::LOCKED);
+        // Unlocked with the vectors' device key, its device list pinned
+        // beside the key files.
+        let membership = crate::paths::ProfilePaths::in_dir(dir.path())
+            .pairing
+            .membership;
+        std::fs::create_dir_all(membership.parent().unwrap()).unwrap();
+        std::fs::set_permissions(
+            membership.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::write(
+            &membership,
+            scenario::membership_json(&scenario::device_list()).to_string(),
+        )
+        .unwrap();
+        let keys = crate::memory::device_keys::DeviceKeys::from_secrets(
+            scenario::device_secret(),
+            [0x21; 32],
+            [0x22; 32],
+        );
+        client
+            .load_unlocked("dev-1", &keys, "0a1b2c3d", &[0x23; 32])
+            .unwrap();
+        let row = &v["rows"][2];
+        let value = client
+            .cred_open(
+                &grant(&v["grants"][2]),
+                &signed(row),
+                row["value_c1"].as_str().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(&*value, row["value"].as_str().unwrap());
+        let names = client
+            .cred_names(
+                &grant(&v["grants"][2]),
+                vec![crate::memory::cred_keys::CredNameRow {
+                    row: signed(row),
+                    name: row["name_c1"].as_str().unwrap().into(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(names, [row["name"].as_str().unwrap()]);
+    }
+
     #[test]
     fn a_newer_cli_gets_a_clear_error_from_an_older_agent() {
         // A step-2a agent (v1) left running after an upgrade.

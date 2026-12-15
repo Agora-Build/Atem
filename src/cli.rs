@@ -557,6 +557,23 @@ pub enum RuntimeCommands {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum CredCommands {
+    /// Print a credential's value (current project, then global); exit 2 not found, 3 no grant, 4 locked, 5 not set up, 6 integrity
+    Get {
+        /// The credential's name (matched case-insensitively)
+        name: String,
+        /// Read this project (its key, remote or short name) instead of the current one, then global
+        #[arg(long, conflicts_with = "global")]
+        project: Option<String>,
+        /// Read the global scope only
+        #[arg(long)]
+        global: bool,
+    },
+    /// List credential names, scopes and versions (never values)
+    List {
+        /// Every scope this device can read, not only the current project and global
+        #[arg(long)]
+        all: bool,
+    },
     /// Send known Git projects to Astation's credential picker (keys must be unlocked)
     Projects,
     /// Unlock this device's keys (approve with Touch ID on your Mac)

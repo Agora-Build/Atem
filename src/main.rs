@@ -16,6 +16,7 @@ mod convo_config;
 mod convo_test_server;
 mod convo_wizard;
 mod credentials;
+mod creds;
 mod repl;
 mod time_sync;
 mod token;
@@ -64,10 +65,22 @@ fn main() -> Result<()> {
     if !cli_args.version && matches!(cli_args.command, Some(cli::Commands::CredAgent)) {
         return memory::agent_socket::cred_agent_main();
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run(cli_args))
+        .build()?;
+    let result = runtime.block_on(run(cli_args));
+    drop(runtime);
+    // A command with exit codes of its own (`atem cred get`): its message
+    // on stderr, then its code, once every handle above is dropped.
+    if let Err(error) = &result
+        && let Some(exit) = error.downcast_ref::<creds::Exit>()
+    {
+        if !exit.message.is_empty() {
+            eprintln!("{}", exit.message);
+        }
+        std::process::exit(i32::from(exit.code));
+    }
+    result
 }
 
 async fn run(cli_args: cli::Cli) -> Result<()> {

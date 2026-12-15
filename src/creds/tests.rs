@@ -1,0 +1,922 @@
+//! The host's read path against the vectors
+//! (`designs/protocol/fixtures/credentials/credentials-v1.json`): the 13
+//! whole reads, the 11 `cred_get` cases and the 39 `resolve_anthropic`
+//! cases, each through `Reader` with the real in-process cred agent (its
+//! credential ops, the device key of 32 × 11) and the Station's answers
+//! made by `scenario` with the shared core's builders; and what the cases
+//! leave to the host (fetches, the floor in `cred/state.json`, refusals of
+//! the agent, the command's choices).
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use atem_client::credentials::{Floor, Scope};
+use atem_client::encoding::Hash32;
+use atem_client::membership::Membership;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use super::cmd::{self, Choice, Local};
+use super::read::{Failure, Reader};
+use super::scenario::{self, Account};
+use super::station::FileStation;
+use crate::memory::cred_agent::{CredAgent, CredAgentApi, Reply, Request};
+use crate::memory::cred_keys::{CredNameRow, CredScope};
+use crate::memory::grant::GrantWire;
+use crate::memory::statements::SignedWire;
+use crate::memory::trust::TrustStore;
+use crate::paths::ProfilePaths;
+
+fn s(v: &Value) -> &str {
+    v.as_str().unwrap_or_else(|| panic!("not a string: {v}"))
+}
+
+/// A host: a temp profile with the vectors' device list pinned for `dev-1`,
+/// and an in-process cred agent unlocked with `dev-1`'s keys.
+struct Host {
+    _dir: tempfile::TempDir,
+    paths: ProfilePaths,
+    list: Membership,
+    agent: Arc<Mutex<CredAgent>>,
+}
+
+fn private(path: &std::path::Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+impl Host {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProfilePaths::in_dir(&dir.path().join("atem"));
+        let list = scenario::device_list();
+        private(
+            &paths.pairing.membership,
+            &scenario::membership_json(&list).to_string(),
+        );
+        let agent = Arc::new(Mutex::new(CredAgent::new(paths.cred.clone()).unwrap()));
+        let reply = agent
+            .call(Request::LoadUnlocked {
+                device_id: "dev-1".into(),
+                device: Zeroizing::new(STANDARD.encode(scenario::device_secret())),
+                device_sign: Zeroizing::new(STANDARD.encode([0x21; 32])),
+                unlock_auth: Zeroizing::new(STANDARD.encode([0x22; 32])),
+                storage_kid: "0a1b2c3d".into(),
+                storage_key: Zeroizing::new(STANDARD.encode([0x23; 32])),
+            })
+            .unwrap();
+        assert!(matches!(reply, Reply::Done));
+        Self {
+            _dir: dir,
+            paths,
+            list,
+            agent,
+        }
+    }
+
+    fn state(&self) -> PathBuf {
+        self.paths.cred.trust.clone()
+    }
+
+    fn reader<'a>(
+        &'a self,
+        station: &'a FileStation,
+        device: &'a atem_client::credentials::Device,
+    ) -> Reader<'a> {
+        Reader {
+            list: &self.list,
+            device,
+            state: &self.paths.cred.trust,
+            station,
+            agent: &self.agent,
+        }
+    }
+
+    fn floor(&self) -> Floor {
+        TrustStore::load_from(&self.state())
+            .unwrap()
+            .cred_floor("acct-1")
+            .unwrap()
+    }
+
+    fn set_floor(&self, floor: &Value) {
+        let floor = Floor::new(
+            floor["counter"].as_u64().unwrap(),
+            floor["hash"].as_str().map(|h| Hash32::from_hex(h).unwrap()),
+        )
+        .unwrap();
+        TrustStore::update(&self.state(), |store| {
+            store.set_cred_floor("acct-1", floor);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn local(&self) -> Local {
+        Local {
+            list: self.list.clone(),
+            device: scenario::device(),
+            state: self.state(),
+            project_names: self.paths.cred.project_names.clone(),
+        }
+    }
+}
+
+fn floor_json(f: Floor) -> Value {
+    json!({"counter": f.counter(), "hash": f.hash().map(|h| h.to_hex())})
+}
+
+/// "project" or "global", as the vectors name a scope.
+fn scope_name(scope: &Scope) -> &'static str {
+    match scope {
+        Scope::Global => "global",
+        Scope::Project(_) => "project",
+    }
+}
+
+/// The read order of a case's `project` (a key, a `local:` key, or none).
+fn case_order(case: &Value) -> Vec<Scope> {
+    Scope::read_order(case["project"].as_str()).unwrap()
+}
+
+/// The vectors' 13 whole reads of the project's `ANTHROPIC_API_KEY`,
+/// through the host: the Station answers with each read's statements, the
+/// floor starts at each read's, and the exit, the refusal's class and
+/// reason and the floor after (in `cred/state.json`) are the vectors'.
+#[test]
+fn the_vectors_whole_reads_through_the_host() {
+    let v = scenario::vectors();
+    let reads = v["reads"].as_array().unwrap();
+    assert_eq!(reads.len(), 13);
+    let device = scenario::device();
+    for case in reads {
+        let name = s(&case["case"]);
+        let host = Host::new();
+        host.set_floor(&case["floor"]);
+        let station = FileStation::new(scenario::read_case_doc(&v, case));
+        let order = Scope::read_order(Some(s(&v["inputs"]["project_key"]))).unwrap();
+        let got = host
+            .reader(&station, &device)
+            .get(&order, "ANTHROPIC_API_KEY");
+        let expect = &case["expect"];
+        match got {
+            Ok(found) => {
+                assert_eq!(expect["exit"], 0, "{name}");
+                assert_eq!(&*found.value, "sk-ant-test-dialf", "{name}");
+                assert_eq!(scope_name(&found.scope), "project", "{name}");
+            }
+            Err(failure) => {
+                assert_eq!(
+                    u64::from(failure.exit),
+                    expect["exit"].as_u64().unwrap(),
+                    "{name}: {failure:?}"
+                );
+                assert_eq!(failure.code, s(&expect["class"]), "{name}");
+                assert_eq!(failure.detail, s(&expect["reason"]), "{name}");
+            }
+        }
+        assert_eq!(floor_json(host.floor()), expect["floor_after"], "{name}");
+        // Read again: the floor kept, nothing lowered.
+        let again = FileStation::new(scenario::read_case_doc(&v, case));
+        let _ = host
+            .reader(&again, &device)
+            .get(&order, "ANTHROPIC_API_KEY");
+        assert_eq!(
+            floor_json(host.floor()),
+            expect["floor_after"],
+            "{name}, again"
+        );
+    }
+}
+
+/// The vectors' 11 `atem cred get` cases (no `--project`, no `--global`):
+/// the exit code and the scope, the value when found, and no value fetched
+/// but the one returned.
+#[test]
+fn the_vectors_cred_get_cases() {
+    let v = scenario::vectors();
+    let cases = v["cred_get"].as_array().unwrap();
+    assert_eq!(cases.len(), 11);
+    let account = Account::new();
+    for case in cases {
+        let name = s(&case["case"]);
+        let host = Host::new();
+        let station = FileStation::new(scenario::case_doc(&account, &v, case));
+        let got = host
+            .reader(&station, &account.device)
+            .get(&case_order(case), s(&case["name"]));
+        let expect = &case["expect"];
+        match &got {
+            Ok(found) => {
+                assert_eq!(expect["exit"], 0, "{name}");
+                assert_eq!(scope_name(&found.scope), s(&expect["scope"]), "{name}");
+                let entries = &case["scopes"][scope_name(&found.scope)]["entries"];
+                let want = entries
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(s(&case["name"])))
+                    .unwrap()
+                    .1;
+                assert_eq!(&*found.value, s(want), "{name}");
+                assert_eq!(found.version, 1);
+            }
+            Err(failure) => {
+                assert_eq!(
+                    u64::from(failure.exit),
+                    expect["exit"].as_u64().unwrap(),
+                    "{name}: {failure:?}"
+                );
+                assert_eq!(
+                    failure.scope.as_ref().map(scope_name),
+                    expect["scope"].as_str(),
+                    "{name}: {failure:?}"
+                );
+            }
+        }
+        // A value is fetched only for the name and scope returned.
+        let rows: Vec<String> = station
+            .fetches()
+            .into_iter()
+            .filter(|f| f.starts_with("row "))
+            .collect();
+        let rows_served =
+            case["scopes"][expect["scope"].as_str().unwrap_or("global")]["rows_served"]
+                .as_bool()
+                .unwrap_or(true);
+        let fetched =
+            matches!(expect["exit"].as_u64(), Some(0)) || (expect["exit"] == 1 && !rows_served);
+        assert_eq!(rows.len(), usize::from(fetched), "{name}: {rows:?}");
+    }
+}
+
+/// The vectors' 39 `resolve_anthropic` cases: the scope, key and header
+/// and upstream of a resolution, or the refusal's code, detail and scope;
+/// the credential itself is the scope's. The preview (manifests only)
+/// agrees with every case it can decide without a value, and fetches no
+/// value.
+#[test]
+fn the_vectors_resolve_anthropic_cases() {
+    let v = scenario::vectors();
+    let cases = v["resolve_anthropic"].as_array().unwrap();
+    assert_eq!(cases.len(), 39);
+    let account = Account::new();
+    for case in cases {
+        let name = s(&case["case"]);
+        let host = Host::new();
+        let doc = scenario::case_doc(&account, &v, case);
+        let station = FileStation::new(doc.clone());
+        let reader = host.reader(&station, &account.device);
+        let expect = &case["expect"];
+        match reader.resolve_anthropic(&case_order(case)) {
+            Ok(resolved) => {
+                assert!(expect.get("refused").is_none(), "{name}: {resolved:?}");
+                assert_eq!(scope_name(&resolved.scope), s(&expect["scope"]), "{name}");
+                assert_eq!(resolved.kind.name(), s(&expect["key"]), "{name}");
+                assert_eq!(resolved.kind.header(), s(&expect["header"]), "{name}");
+                assert_eq!(resolved.upstream, s(&expect["upstream"]), "{name}");
+                let entries = case["scopes"][s(&expect["scope"])]["entries"]
+                    .as_object()
+                    .unwrap();
+                let key = entries
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(resolved.kind.name()))
+                    .unwrap()
+                    .1;
+                assert_eq!(&*resolved.credential, s(key), "{name}");
+            }
+            Err(refused) => {
+                assert_eq!(refused.code, s(&expect["refused"]), "{name}: {refused:?}");
+                assert_eq!(
+                    refused.detail,
+                    expect["detail"].as_str(),
+                    "{name}: {refused:?}"
+                );
+                assert_eq!(
+                    refused.scope.as_ref().map(scope_name),
+                    expect["scope"].as_str(),
+                    "{name}: {refused:?}"
+                );
+            }
+        }
+        // The preview: the same scope and kind, no value fetched (the same
+        // directory: another one at the floor's counter would be refused).
+        let preview_station = FileStation::new(doc);
+        let preview = host
+            .reader(&preview_station, &account.device)
+            .preview_anthropic(&case_order(case));
+        assert!(
+            preview_station
+                .fetches()
+                .iter()
+                .all(|f| !f.starts_with("row ")),
+            "{name}"
+        );
+        match (
+            preview,
+            expect.get("refused").and_then(Value::as_str),
+            expect["detail"].as_str(),
+        ) {
+            (Ok(p), None, _) => {
+                assert_eq!(scope_name(&p.scope), s(&expect["scope"]), "{name}");
+                assert_eq!(p.kind.name(), s(&expect["key"]), "{name}");
+            }
+            // Only a value tells these (or a row that doesn't come).
+            (Ok(_), Some("no_key"), Some("key_invalid" | "base_url_invalid")) => {}
+            (Ok(_), Some("cred_unavailable"), _) => {}
+            (Err(p), Some(code), detail) => {
+                assert_eq!(p.code, code, "{name}");
+                assert_eq!(p.detail, detail, "{name}");
+            }
+            (got, want, _) => panic!("{name}: preview {got:?}, expected {want:?}"),
+        }
+    }
+}
+
+/// The vectors' floor sequence through `cred/state.json`: each grant and
+/// directory step taken under its lock, the floor after each the vectors'.
+#[test]
+fn the_vectors_floor_sequence_through_the_state_file() {
+    let v = scenario::vectors();
+    let host = Host::new();
+    for step in v["floor"]["steps"].as_array().unwrap() {
+        let accepted = TrustStore::advance_cred_floor(&host.state(), "acct-1", |f| {
+            if let Some(dc) = step.get("grant_dir_counter") {
+                return (f.after_grant(dc.as_u64().unwrap()).unwrap(), true);
+            }
+            let hash = Hash32::from_hex(s(&step["directory_hash"])).unwrap();
+            match f.accept_directory(step["directory_counter"].as_u64().unwrap(), hash) {
+                Ok(next) => (next, true),
+                Err(r) => {
+                    assert_eq!(r.reason, s(&step["refused"]));
+                    (f, false)
+                }
+            }
+        })
+        .unwrap()
+        .unwrap();
+        if let Some(a) = step.get("accepted") {
+            assert_eq!(accepted, a.as_bool().unwrap(), "{step}");
+        }
+        assert_eq!(floor_json(host.floor()), step["floor_after"], "{step}");
+    }
+}
+
+/// The scenario of the vectors' first `cred_get` case ("found in the
+/// project scope"): both scopes hold `OPENAI_API_KEY`.
+fn found_in_project(account: &Account) -> Value {
+    let v = scenario::vectors();
+    scenario::case_doc(account, &v, &v["cred_get"][0])
+}
+
+/// What a read fetches: `GET device`, the manifests of the order in one
+/// manifest-only request, and only the row it returns; a list fetches
+/// display names, never a value.
+#[test]
+fn a_read_fetches_only_the_value_it_returns() {
+    let account = Account::new();
+    let doc = found_in_project(&account);
+    let host = Host::new();
+    let order = Scope::read_order(Some("github.com/agora-build/dialf")).unwrap();
+    let project = account.index.scope_hmac(&order[0]).to_hex();
+    let global = account.index.scope_hmac(&Scope::Global).to_hex();
+    let name = account
+        .index
+        .name_hmac(&Hash32::from_hex(&project).unwrap(), "OPENAI_API_KEY")
+        .unwrap()
+        .to_hex();
+    let station = FileStation::new(doc.clone());
+    let found = host
+        .reader(&station, &account.device)
+        .get(&order, "openai_api_key")
+        .unwrap();
+    assert_eq!(&*found.value, "sk-o");
+    assert_eq!(
+        station.fetches(),
+        [
+            "device".to_string(),
+            format!("manifests {project},{global}"),
+            format!("row {project} {name}"),
+        ]
+    );
+    // `--global`: the global value only.
+    let station = FileStation::new(doc.clone());
+    let found = host
+        .reader(&station, &account.device)
+        .get(&[Scope::Global], "OPENAI_API_KEY")
+        .unwrap();
+    assert_eq!(found.scope, Scope::Global);
+    assert_eq!(station.fetches()[1], format!("manifests {global}"));
+    // A list: names and versions, no value.
+    let station = FileStation::new(doc);
+    let listed = host.reader(&station, &account.device).list(&order).unwrap();
+    assert!(
+        station.fetches().iter().all(|f| !f.starts_with("row ")),
+        "{:?}",
+        station.fetches()
+    );
+    assert_eq!(listed.len(), 2);
+    for scope in &listed {
+        let names = scope.names.as_ref().unwrap();
+        assert_eq!(names.len(), 1);
+        assert_eq!(
+            (names[0].name.as_str(), names[0].version),
+            ("OPENAI_API_KEY", 1)
+        );
+    }
+    assert_eq!(listed[0].scope, Some(order[0].clone()));
+    assert_eq!(listed[1].scope, Some(Scope::Global));
+}
+
+/// `atem cred list`'s rules: a scope not in the directory is left out; one
+/// in it but not granted stops the listing (exit 3), as it stops `get`;
+/// `--all` lists every scope, naming the ones this host knows, and goes on
+/// past one not granted.
+#[test]
+fn a_listing_follows_the_read_order() {
+    let account = Account::new();
+    let v = scenario::vectors();
+    let host = Host::new();
+    let order = Scope::read_order(Some("github.com/agora-build/dialf")).unwrap();
+    // "project scope not granted: exit 3, no fallback".
+    let doc = scenario::case_doc(&account, &v, &v["cred_get"][2]);
+    let station = FileStation::new(doc.clone());
+    let refused = host
+        .reader(&station, &account.device)
+        .list(&order)
+        .unwrap_err();
+    assert_eq!(
+        (refused.exit, refused.scope.clone()),
+        (3, Some(order[0].clone()))
+    );
+    let station = FileStation::new(doc);
+    let all = host
+        .reader(&station, &account.device)
+        .list_all(&[Scope::Global])
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    let unnamed = all.iter().find(|l| l.scope.is_none()).unwrap();
+    assert_eq!(unnamed.names, None);
+    let global = all.iter().find(|l| l.scope == Some(Scope::Global)).unwrap();
+    assert_eq!(global.names.as_ref().unwrap()[0].name, "OPENAI_API_KEY");
+    // "project has no scope: global": the project left out (another host:
+    // another directory at the same counter is refused by this one's floor).
+    let host = Host::new();
+    let station = FileStation::new(scenario::case_doc(&account, &v, &v["cred_get"][6]));
+    let listed = host.reader(&station, &account.device).list(&order).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].scope, Some(Scope::Global));
+}
+
+/// A display name served for a listing is its row's, exactly its manifest
+/// entry's: another row's display name is refused (exit 6), never shown.
+#[test]
+fn a_listing_refuses_a_name_row_that_isnt_its_entry() {
+    let account = Account::new();
+    let mut doc = found_in_project(&account);
+    let order = Scope::read_order(Some("github.com/agora-build/dialf")).unwrap();
+    let project = account.index.scope_hmac(&order[0]).to_hex();
+    let global = account.index.scope_hmac(&Scope::Global).to_hex();
+    let rows = doc["rows"].as_object_mut().unwrap();
+    let global_row = rows[&global]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    for row in rows[&project].as_object_mut().unwrap().values_mut() {
+        row["name"] = global_row["name"].clone();
+    }
+    let host = Host::new();
+    let station = FileStation::new(doc);
+    let refused = host
+        .reader(&station, &account.device)
+        .list(&order)
+        .unwrap_err();
+    assert_eq!(refused.exit, 6);
+    assert_eq!(
+        refused.detail,
+        "the display name's c1. kid isn't the row's kid"
+    );
+}
+
+/// The Station unreachable or refusing is exit 1 (`cred_unavailable`),
+/// whatever was asked; a grant that doesn't decode or verify is ignored;
+/// no directory at all is "no credentials grant yet" (exit 3).
+#[test]
+fn the_station_failing_and_what_it_omits() {
+    let account = Account::new();
+    let host = Host::new();
+    let order = Scope::read_order(None).unwrap();
+    let mut doc = found_in_project(&account);
+    doc["unreachable"] = json!("connection refused");
+    let station = FileStation::new(doc);
+    let failure = host
+        .reader(&station, &account.device)
+        .get(&order, "OPENAI_API_KEY")
+        .unwrap_err();
+    assert_eq!(
+        (failure.exit, failure.code.as_str()),
+        (1, "cred_unavailable")
+    );
+    assert_eq!(failure.detail, "the Station: connection refused");
+    assert_eq!(failure.launch_code(), "cred_unavailable");
+
+    // A grant that doesn't decode, and one for another device: ignored.
+    let v = scenario::vectors();
+    let mut doc = found_in_project(&account);
+    let bad = v["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "grant for another device_id")
+        .unwrap();
+    let grants = doc["device"][0]["grants"].as_array_mut().unwrap();
+    grants.push(json!({"signed": {"statement": "not base64!", "signature": ""}, "encapped_key": "", "ciphertext": ""}));
+    grants.push(json!({
+        "signed": {
+            "statement": STANDARD.encode(scenario::unhex(s(&bad["statement"]))),
+            "signature": STANDARD.encode(scenario::unhex(s(&bad["signature"]))),
+        },
+        "encapped_key": STANDARD.encode([0; 32]),
+        "ciphertext": "",
+    }));
+    let station = FileStation::new(doc);
+    let found = host
+        .reader(&station, &account.device)
+        .get(&order, "OPENAI_API_KEY")
+        .unwrap();
+    assert_eq!(&*found.value, "sk-o");
+
+    // No directory on the Station: exit 3, nothing else asked.
+    let station = FileStation::new(json!({"device": [{"directory": null, "grants": []}]}));
+    let failure = host
+        .reader(&station, &account.device)
+        .get(&order, "OPENAI_API_KEY")
+        .unwrap_err();
+    assert_eq!(failure.exit, 3);
+    assert_eq!(station.fetches(), ["device"]);
+    let refused = host
+        .reader(&station, &account.device)
+        .resolve_anthropic(&order)
+        .unwrap_err();
+    assert_eq!(
+        (refused.code, refused.detail),
+        ("cred_no_grant", Some("no_index_grant"))
+    );
+}
+
+/// The cred agent's credential ops against the vectors: the hmacs under
+/// the index grant, a value and a display name under a scope grant, each
+/// grant judged by the agent itself (the committed list, this device);
+/// keys kept by statement until a lock; a locked agent `cred_locked`; no
+/// committed list `list_unavailable`.
+#[test]
+fn the_agents_credential_ops() {
+    let v = scenario::vectors();
+    let host = Host::new();
+    let agent: &dyn CredAgentApi = &host.agent;
+    let status = agent.status().unwrap();
+    assert!(status.creds && status.unlocked);
+    let wire = |g: &Value| -> GrantWire {
+        serde_json::from_value(json!({
+            "signed": {"statement": STANDARD.encode(scenario::unhex(s(&g["statement"]))),
+                       "signature": STANDARD.encode(scenario::unhex(s(&g["signature"])))},
+            "encapped_key": STANDARD.encode(scenario::unhex(s(&g["encapped_key"]))),
+            "ciphertext": STANDARD.encode(scenario::unhex(s(&g["ciphertext"]))),
+        }))
+        .unwrap()
+    };
+    let signed = |x: &Value| SignedWire {
+        statement: STANDARD.encode(scenario::unhex(s(&x["statement"]))),
+        signature: STANDARD.encode(scenario::unhex(s(&x["signature"]))),
+    };
+    let index = wire(&v["grants"][0]);
+    let project = wire(&v["grants"][2]);
+    let hmacs = agent
+        .cred_hmacs(
+            &index,
+            vec![
+                CredScope::Project {
+                    key: "github.com/agora-build/dialf".into(),
+                },
+                CredScope::Global,
+            ],
+            vec!["OPENAI_API_KEY".into(), "openai_api_key".into()],
+        )
+        .unwrap();
+    assert_eq!(hmacs[0].scope_hmac, s(&v["derived"]["scope_hmac_project"]));
+    assert_eq!(hmacs[1].scope_hmac, s(&v["derived"]["scope_hmac_global"]));
+    assert_eq!(
+        hmacs[0].name_hmacs,
+        vec![s(&v["names"]["per_scope"]["project"]).to_string(); 2]
+    );
+    assert_eq!(
+        hmacs[1].name_hmacs[0],
+        s(&v["names"]["per_scope"]["global"])
+    );
+    let row = &v["rows"][2];
+    assert_eq!(s(&row["scope"]), "project");
+    let value = agent
+        .cred_open(&project, &signed(row), s(&row["value_c1"]))
+        .unwrap();
+    assert_eq!(&*value, s(&row["value"]));
+    let names = agent
+        .cred_names(
+            &project,
+            vec![CredNameRow {
+                row: signed(row),
+                name: s(&row["name_c1"]).into(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(names, [s(&row["name"])]);
+    assert_eq!(host.agent.lock().unwrap().creds_opened(), 2);
+    let code = |e: anyhow::Error| Failure::agent(e);
+    // The index grant is no scope grant; the global grant opens no project row.
+    let refused = code(
+        agent
+            .cred_open(&index, &signed(row), s(&row["value_c1"]))
+            .unwrap_err(),
+    );
+    assert_eq!(
+        (refused.exit, refused.detail.as_str()),
+        (6, "not a credentials scope grant")
+    );
+    let global = wire(&v["grants"][1]);
+    let refused = code(
+        agent
+            .cred_open(&global, &signed(row), s(&row["value_c1"]))
+            .unwrap_err(),
+    );
+    assert_eq!(
+        (refused.exit, refused.detail.as_str()),
+        (6, "the row isn't in the grant's scope at its kid")
+    );
+    // Another value's text: the row's ct_hash refuses it.
+    let other = &v["rows"][3];
+    let refused = code(
+        agent
+            .cred_open(&project, &signed(row), s(&other["value_c1"]))
+            .unwrap_err(),
+    );
+    assert_eq!(refused.exit, 6);
+    // A grant for another device: the agent's own verification refuses it.
+    let bad = v["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "grant for another device_id")
+        .unwrap();
+    let mut other_device = project.clone();
+    other_device.signed = signed(bad);
+    let refused = code(
+        agent
+            .cred_hmacs(&other_device, vec![CredScope::Global], vec![])
+            .unwrap_err(),
+    );
+    assert_eq!((refused.exit, refused.code.as_str()), (6, "mismatch"));
+    // A `local:` key, or a label, is no scope.
+    let refused = code(
+        agent
+            .cred_hmacs(
+                &index,
+                vec![CredScope::Project {
+                    key: "local:scratch".into(),
+                }],
+                vec![],
+            )
+            .unwrap_err(),
+    );
+    assert_eq!((refused.exit, refused.code.as_str()), (6, "malformed"));
+    // No committed list: list_unavailable, exit 5.
+    std::fs::rename(
+        &host.paths.pairing.membership,
+        host.paths.pairing.membership.with_extension("aside"),
+    )
+    .unwrap();
+    let refused = code(
+        agent
+            .cred_hmacs(&index, vec![CredScope::Global], vec![])
+            .unwrap_err(),
+    );
+    assert_eq!(
+        (refused.exit, refused.code.as_str()),
+        (5, "list_unavailable")
+    );
+    // Locked: cred_locked, exit 4, and every opened key gone.
+    agent.call(Request::Lock { stop: false }).unwrap();
+    assert_eq!(host.agent.lock().unwrap().creds_opened(), 0);
+    let refused = code(
+        agent
+            .cred_hmacs(&index, vec![CredScope::Global], vec![])
+            .unwrap_err(),
+    );
+    assert_eq!((refused.exit, refused.code.as_str()), (4, "cred_locked"));
+    assert_eq!(refused.launch_code(), "cred_locked");
+}
+
+/// The agent a read uses (`cmd::ready`): none running or locked is exit 4,
+/// an agent of a build without the credential ops exit 1 with what to do.
+#[test]
+fn the_agent_a_read_uses() {
+    let (_dir, _scope) = crate::test_profile::temp();
+    let locked = Arc::new(Mutex::new(
+        CredAgent::new(crate::paths::CredPaths::default_paths()).unwrap(),
+    ));
+    let _agent = crate::test_profile::use_agent(locked.clone());
+    let refused = cmd::ready(None).err().unwrap();
+    assert_eq!((refused.exit, refused.code.as_str()), (4, "cred_locked"));
+    let refused = cmd::ready(Some(locked)).err().unwrap();
+    assert_eq!(refused.exit, 4);
+    assert_eq!(
+        refused.detail,
+        "this device's keys are locked; run `atem cred unlock`"
+    );
+
+    /// An unlocked agent of a build before the credential ops.
+    struct Older;
+    impl CredAgentApi for Older {
+        fn call(&self, request: Request) -> anyhow::Result<Reply> {
+            match request {
+                Request::Status => Ok(Reply::Status {
+                    unlocked: true,
+                    storage_kid: None,
+                    escrowed: true,
+                    build: "0.0.0+older".into(),
+                    frames: None,
+                    creds: None,
+                }),
+                _ => anyhow::bail!("cred agent request is malformed: unknown variant `cred_hmacs`"),
+            }
+        }
+    }
+    let refused = cmd::ready(Some(Arc::new(Older))).err().unwrap();
+    assert_eq!(refused.exit, 1);
+    assert!(
+        refused.detail.contains("atem cred lock"),
+        "{}",
+        refused.detail
+    );
+}
+
+/// The exit a cred agent's refusal gives: its code's (`cred_locked` 4,
+/// `list_unavailable` 5, a refusal class as the core decides it), and 1 for
+/// any failure without one.
+#[test]
+fn an_agent_refusal_keeps_its_class() {
+    use crate::memory::cred_keys::Coded;
+    for (code, exit) in [
+        ("cred_locked", 4),
+        ("list_unavailable", 5),
+        ("list_frozen", 5),
+        ("signer_unknown", 1),
+        ("mismatch", 6),
+        ("malformed", 6),
+        ("no_grant", 3),
+        ("something_new", 1),
+    ] {
+        assert_eq!(
+            Failure::agent(Coded::error(code, "why")).exit,
+            exit,
+            "{code}"
+        );
+    }
+    assert_eq!(Failure::agent(anyhow::anyhow!("closed")).exit, 1);
+    // A refusal's code crosses the socket's encoding; one without a code
+    // (an older agent's) is exit 1.
+    let error = crate::memory::agent_socket::decode_response(
+        r#"{"v":2,"ok":false,"error":"this device's keys are locked","code":"cred_locked"}"#,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.to_string(), "this device's keys are locked");
+    assert_eq!(Failure::agent(error).exit, 4);
+    let error = crate::memory::agent_socket::decode_response(
+        r#"{"v":2,"ok":false,"error":"this device's keys are locked"}"#,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(Failure::agent(error).exit, 1);
+}
+
+/// The committed device list a read judges signers with
+/// (`committed_list`): none pinned, damaged, frozen or held fails closed
+/// (exit 5), each named; a pending carriage is no refusal.
+#[test]
+fn the_committed_list_fails_closed() {
+    use crate::session_protocol::membership::committed_list;
+    let host = Host::new();
+    let pairing = &host.paths.pairing;
+    assert_eq!(committed_list(pairing).unwrap().account_id(), "acct-1");
+    private(&pairing.carriage, "{}");
+    assert!(committed_list(pairing).is_ok());
+    std::fs::remove_file(&pairing.carriage).unwrap();
+    private(&pairing.fault, "{}");
+    assert_eq!(committed_list(pairing).unwrap_err().state, "held");
+    std::fs::remove_file(&pairing.fault).unwrap();
+    private(&pairing.freeze, "{}");
+    assert_eq!(committed_list(pairing).unwrap_err().state, "frozen");
+    std::fs::remove_file(&pairing.freeze).unwrap();
+    private(&pairing.membership, "{\"v\":1}");
+    assert_eq!(committed_list(pairing).unwrap_err().state, "failed");
+    std::fs::remove_file(&pairing.membership).unwrap();
+    let refused = committed_list(pairing).unwrap_err();
+    assert_eq!(refused.state, "not_pinned");
+    assert!(refused.text.contains("atem pair verify"));
+}
+
+/// `--project` names a project by its key, a remote or a short name this
+/// host knows; only the lowercase canonical key is ever read.
+#[test]
+fn a_project_is_named_by_its_key_a_remote_or_a_short_name() {
+    let host = Host::new();
+    let local = host.local();
+    let key = |raw: &str| cmd::project_key(raw, &local, None);
+    for raw in [
+        "github.com/agora-build/dialf",
+        "github.com/Agora-Build/DialF",
+        "git@github.com:Agora-Build/DialF.git",
+        "https://github.com/agora-build/dialf",
+    ] {
+        assert_eq!(key(raw).unwrap(), "github.com/agora-build/dialf", "{raw}");
+    }
+    assert_eq!(key("local:scratch").unwrap(), "local:scratch");
+    assert_eq!(key("dialf").unwrap_err().exit, 1);
+    crate::memory::project_names::remember(
+        &local.project_names,
+        "acct-1",
+        [(
+            "h1.0123abcd.aa".to_string(),
+            "github.com/agora-build/dialf".to_string(),
+        )],
+    )
+    .unwrap();
+    assert_eq!(key("DialF").unwrap(), "github.com/agora-build/dialf");
+    crate::memory::project_names::remember(
+        &local.project_names,
+        "acct-1",
+        [(
+            "h1.0123abcd.bb".to_string(),
+            "gitlab.com/other/dialf".to_string(),
+        )],
+    )
+    .unwrap();
+    assert!(
+        key("dialf")
+            .unwrap_err()
+            .detail
+            .contains("several projects")
+    );
+    assert_eq!(
+        cmd::order(
+            &Choice::Project("github.com/agora-build/dialf".into()),
+            &local,
+            None
+        )
+        .unwrap(),
+        Scope::read_order(Some("github.com/agora-build/dialf")).unwrap()
+    );
+    assert_eq!(
+        cmd::order(&Choice::Global, &local, None).unwrap(),
+        [Scope::Global]
+    );
+    assert_eq!(
+        cmd::order(&Choice::Project("local:scratch".into()), &local, None).unwrap(),
+        [Scope::Global]
+    );
+}
+
+/// What `get` says for each exit (stderr), never a value.
+#[test]
+fn the_messages_name_the_scope_and_the_reason() {
+    let project = Scope::project("github.com/agora-build/dialf").unwrap();
+    let f = Failure::new(
+        3,
+        "no_grant",
+        "no grant for the scope at the kid the directory pins",
+    )
+    .at(&project);
+    assert_eq!(
+        cmd::message(&f, Some("X")),
+        "no grant: the project scope (github.com/agora-build/dialf): no grant for the scope at the kid the directory pins"
+    );
+    assert_eq!(
+        cmd::message(&Failure::not_found(), Some("X")),
+        "X not found in this project or global"
+    );
+    let f = Failure::new(
+        6,
+        "mismatch",
+        "directory counter 7 is below this host's floor 8",
+    );
+    assert_eq!(
+        cmd::message(&f, None),
+        "integrity failure (mismatch): directory counter 7 is below this host's floor 8"
+    );
+}
