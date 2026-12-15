@@ -33,17 +33,25 @@ pub(in crate::runtime) const TRUST_GEN: u64 = 3;
 const WAIT: Duration = Duration::from_secs(60);
 
 thread_local! {
-    /// This thread's sandboxes, for `HookSweep`.
-    static SANDBOXES: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// This thread's sandboxes, removed only once `HookSweep` has swept
+    /// them (else when the thread ends): after `local`'s runtime is gone.
+    static SANDBOXES: std::cell::RefCell<Vec<Rc<tempfile::TempDir>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Unix socket paths are limited to ~100 bytes; keep them short.
-fn short_dir() -> tempfile::TempDir {
-    let dir = tempfile::Builder::new()
-        .prefix("atem-hb")
-        .tempdir_in("/tmp")
-        .unwrap();
-    SANDBOXES.with(|s| s.borrow_mut().push(dir.path().to_path_buf()));
+/// Unix socket paths are limited to ~100 bytes; keep them short. The
+/// sandbox outlives the test's body, so its agents are stopped (by the
+/// runtime's drop) before their control files go: a fake agent whose
+/// `FAKE_DIR` went while it ran failed and exited on its own, which a stop
+/// then left alone (`pty_session` kills a process group only when it stops
+/// the agent), and a hook it had stopped (`stop-<n>`) stayed behind.
+fn short_dir() -> Rc<tempfile::TempDir> {
+    let dir = Rc::new(
+        tempfile::Builder::new()
+            .prefix("atem-hb")
+            .tempdir_in("/tmp")
+            .unwrap(),
+    );
+    SANDBOXES.with(|s| s.borrow_mut().push(dir.clone()));
     dir
 }
 
@@ -76,14 +84,15 @@ struct HookSweep;
 
 impl Drop for HookSweep {
     fn drop(&mut self) {
+        // Removed (their last references) once swept.
         let dirs = SANDBOXES.with(|s| std::mem::take(&mut *s.borrow_mut()));
         let deadline = Instant::now() + crate::pty_session::STOP_GRACE + Duration::from_secs(3);
         let mut left = Vec::new();
         for dir in &dirs {
-            let mut hooks = hooks_under(dir);
+            let mut hooks = hooks_under(dir.path());
             while !hooks.is_empty() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(50));
-                hooks = hooks_under(dir);
+                hooks = hooks_under(dir.path());
             }
             for (pid, _) in &hooks {
                 unsafe {
@@ -100,7 +109,8 @@ impl Drop for HookSweep {
 
 /// `body` on a current-thread runtime with a `LocalSet` (the App stays on one task).
 pub(in crate::runtime) fn local<F: std::future::Future>(body: F) -> F::Output {
-    // Dropped after the runtime (and its workers).
+    // Dropped after the runtime (and its workers): sweeps, then removes the
+    // sandboxes.
     let _sweep = HookSweep;
     // Never the user's profile (src/test_profile.rs).
     let profile = tempfile::tempdir().unwrap();
@@ -520,7 +530,7 @@ impl Runtime {
         verified: bool,
         prepare: impl FnOnce(&Path),
     ) -> Self {
-        let dir = Rc::new(short_dir());
+        let dir = short_dir();
         profile(&dir.path().join("profile"), verified);
         prepare(&dir.path().join("profile"));
         Self::start_in(dir, "rt.sock").await
@@ -562,7 +572,7 @@ impl Runtime {
     /// `start_pinned`, the App's link set up by `tweak` before the broker
     /// takes it (`set_via_for_test`, say).
     async fn start_pinned_tweaked(tweak: impl FnOnce(&mut App)) -> Self {
-        let dir = Rc::new(short_dir());
+        let dir = short_dir();
         profile(&dir.path().join("profile"), true);
         let paths = crate::paths::ProfilePaths::in_dir(&dir.path().join("profile"));
         let pinned = test_r9::pin_list(&paths, ACCOUNT, DEVICE, TRUST_GEN);
@@ -1715,7 +1725,7 @@ async fn repeated_reclaims_never_push_the_worker_epoch_past_the_block() {
 #[test]
 fn a_new_identity_on_the_link_still_moves_the_host() {
     local(async {
-        let dir = Rc::new(short_dir());
+        let dir = short_dir();
         profile(&dir.path().join("profile"), true);
         // Started unpaired; the verified link names the identity, and the
         // session host restarts under it over the same journal with no
