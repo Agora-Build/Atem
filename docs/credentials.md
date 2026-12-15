@@ -144,8 +144,8 @@ by account-data encryption. See the [encryption design](../designs/e2e-encryptio
 `atem cred get NAME` and `atem cred list` are built on Atem's side (design:
 [e2e-encryption.md](../designs/e2e-encryption.md), "Credentials", "Reading"
 and "Commands"), but they can't fetch anything yet: the Station's credentials
-API they call (`/api/cred/v1`) has no agreed wire, so today they stop with
-exit 1 after the local checks. Once it does:
+API they call (`/api/cred/v1`, agreed with Astation) isn't served yet, so today they stop with
+exit 1 after the local checks. Once it is:
 
 ```sh
 atem cred get OPENAI_API_KEY                 # the current project's value, else global
