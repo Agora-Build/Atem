@@ -3611,7 +3611,8 @@ pub enum HostMode {
     /// true` ([`Config::opted_in_by`]), or the debug hook's
     /// `host.delegated`, named by `by`): `host.delegated` in the welcome,
     /// new tasks of native members and covered services delegated, the
-    /// control feeds read and enforced; `host.senders` only with
+    /// control feeds read and enforced, `host.native_mail` with it
+    /// (designs/offline-tasks.md §3.1); `host.senders` only with
     /// `[host_senders]` (or the hook's).
     On { by: &'static str },
     /// Not opted in (neither setting), with something kept from an
@@ -3630,12 +3631,17 @@ pub enum HostMode {
 impl HostMode {
     /// The features the mode runs (`host_senders`: `[host_senders] enabled
     /// = true`), the debug hook's `host.alerts` with `host.delegated`.
+    /// `host.native_mail` runs whenever `host.delegated` does
+    /// (designs/offline-tasks.md §3.1), unless the debug hook, with
+    /// `host.delegated`, turns it off (`-host.native_mail`; a release
+    /// build's hook is always off).
     fn features(&self, host_senders: bool, hook: HostFeatures) -> HostFeatures {
         match self {
             HostMode::On { .. } => HostFeatures {
                 delegated: true,
                 alerts: hook.alerts,
                 senders: host_senders || hook.senders,
+                native_mail: !hook.delegated || hook.native_mail,
                 controls: true,
             },
             HostMode::ControlsOnly(_) => HostFeatures {
@@ -8021,8 +8027,10 @@ profile_id = "backend-codex"
             write_config(dir.path(), text);
             startup_logged(dir.path())
         };
+        // `host.native_mail` with either (designs/offline-tasks.md §3.1).
         let delegated = HostFeatures {
             delegated: true,
+            native_mail: true,
             controls: true,
             ..HostFeatures::default()
         };
@@ -8058,6 +8066,46 @@ profile_id = "backend-codex"
             line,
             "delegated host work: off (not opted in; nothing kept from an earlier opt-in)"
         );
+    }
+
+    /// designs/offline-tasks.md §3.1: `host.native_mail` runs whenever
+    /// `host.delegated` does, in the on mode, whichever opt-in turned it on
+    /// (`[delegated]`, `[host_senders]`, the debug hook), and the hook's
+    /// `-host.native_mail` turns it off (debug builds only: a release
+    /// build's hook is always off). Never in controls-only mode or off,
+    /// whatever the hook says. The host encryption key's machinery comes
+    /// with it.
+    #[test]
+    fn native_mail_runs_with_delegated_in_the_on_mode_only() {
+        let hook = |value: &str| HostFeatures::parse(value).unwrap();
+        let by = HostMode::On {
+            by: "runtime.toml [delegated] enabled = true",
+        };
+        let controls = HostMode::ControlsOnly(Ok(Kept::default()));
+        for (mode, host_senders, hook_value, native_mail, senders) in [
+            (&by, false, "", true, false),
+            (&by, true, "", true, true),
+            (&by, false, "host.delegated", true, false),
+            (&by, false, "host.delegated,-host.native_mail", false, false),
+            (&by, true, "host.delegated,-host.native_mail", false, true),
+            // Ignored without `host.delegated`, as the hook's other names.
+            (&by, false, "-host.native_mail", true, false),
+            (&controls, false, "", false, false),
+            (&controls, true, "host.delegated", false, false),
+            (&HostMode::Off, false, "", false, false),
+        ] {
+            let features = mode.features(host_senders, hook(hook_value));
+            assert_eq!(
+                (features.native_mail, features.senders),
+                (native_mail, senders),
+                "{mode:?} {host_senders} {hook_value:?}"
+            );
+            assert_eq!(
+                features.host_key(),
+                native_mail || senders,
+                "{mode:?} {host_senders} {hook_value:?}"
+            );
+        }
     }
 
     /// `[delegated] enabled = false` alone is not opted in, as a missing

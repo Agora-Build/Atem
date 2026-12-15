@@ -837,9 +837,11 @@ impl HostBridge {
         let (membership, membership_error, membership_effects) = match profile {
             Some(profile) => {
                 let mut fences = HostFences::new(&mut host);
-                // Host senders: a carriage record the open replays stamps a
-                // rotation's application with the clock's record (review L1).
-                let watch = (features.delegated && features.senders).then(|| {
+                // The host encryption key (`host.senders` or
+                // `host.native_mail`): a carriage record the open replays
+                // stamps a rotation's application with the clock's record
+                // (review L1).
+                let watch = features.host_key().then(|| {
                     host_work_bridge::start_watch(dir.parent().unwrap_or(dir).to_path_buf())
                 });
                 let opened = MembershipHost::open_watched(
@@ -895,12 +897,13 @@ impl HostBridge {
             }
             _ => (None, None),
         };
-        // Host senders (`host.senders` on: the opt-in, or the debug hook):
-        // every pin keeps its ceremony's encryption key (host-work-v1 §11.5),
-        // so a pinned host holds none for its generation only when it was
-        // pinned before that change, or its key file was lost or moved aside
-        // since: it makes one now.
-        if features.senders
+        // The host encryption key (`host.senders` or `host.native_mail` on:
+        // the opt-ins, or the debug hook; designs/offline-tasks.md §3.1):
+        // every pin keeps its ceremony's encryption key (host-work-v1
+        // §11.5), so a pinned host holds none for its generation only when
+        // it was pinned before that change, or its key file was lost or
+        // moved aside since: it makes one now.
+        if features.host_key()
             && membership.is_some()
             && let Some(pairing) = &pairing
         {
@@ -920,9 +923,9 @@ impl HostBridge {
         {
             m.set_persist_deferred(true);
             m.set_publisher(list_publisher(&start_view));
-            // Host senders: a commit that sets this host's pending
-            // encryption key stamps its application first.
-            if features.senders {
+            // The host encryption key: a commit that sets this host's
+            // pending encryption key stamps its application first.
+            if features.host_key() {
                 m.set_commit_watch(host_work_bridge::commit_watch(&start_view));
             }
         }
@@ -973,6 +976,7 @@ impl HostBridge {
                 let mut r9 = R9Host::with_pairing(r9host::Limits::default(), Some(dir), vouch);
                 r9.set_delegated_features(features.delegated, features.alerts);
                 r9.set_senders_feature(features.senders);
+                r9.set_native_mail_feature(features.native_mail);
                 r9.set_station_feature(features.controls);
                 // With the control feeds on (`host.delegated`, or an
                 // opted-out host that keeps a control state), no service
@@ -1378,13 +1382,13 @@ impl HostBridge {
         if !self.features.controls {
             return;
         }
-        let senders = self.features.senders;
+        let host_key = self.features.host_key();
         match self.membership.as_mut() {
             Some(m) if m.has_publisher() => {}
             Some(m) => {
                 m.set_persist_deferred(true);
                 m.set_publisher(list_publisher(&self.start_view));
-                if senders {
+                if host_key {
                     m.set_commit_watch(host_work_bridge::commit_watch(&self.start_view));
                 }
             }
@@ -1586,16 +1590,18 @@ impl HostBridge {
             .map(|s| (s.origin.clone(), s.text.clone(), s.socket()));
         let link_gen = self.r9_link;
         // With `host.senders` (the hook's) its `heads` carry the host's
-        // own mailbox head (host-work-v1 §11.5 rule 6).
-        let senders = self.features.senders;
+        // own mailbox head (host-work-v1 §11.5 rule 6), and with
+        // `host.native_mail` its native mailbox head
+        // (designs/offline-tasks.md §2.4).
+        let (senders, native_mail) = (self.features.senders, self.features.native_mail);
         self.station
-            .get_or_insert_with(|| Station::with_senders(senders));
+            .get_or_insert_with(|| Station::with_features(senders, native_mail));
         // The identity first: a new socket is authenticated under the
         // host's identity now (§11.4 "An identity change").
         self.station_identity();
         let station = self
             .station
-            .get_or_insert_with(|| Station::with_senders(senders));
+            .get_or_insert_with(|| Station::with_features(senders, native_mail));
         station.sync_link(
             link_gen,
             app.astation_client.socket_id(),
@@ -1909,7 +1915,9 @@ impl HostBridge {
             super::test_hooks::reopen_hold();
             let epoch = self.host.context().runtime_epoch;
             let mut fences = HostFences::new(&mut self.host);
-            let watch = (self.features.delegated && self.features.senders)
+            let watch = self
+                .features
+                .host_key()
                 .then(|| host_work_bridge::commit_watch(&self.start_view));
             let opened = MembershipHost::open_watched(
                 &pairing,
@@ -1943,10 +1951,11 @@ impl HostBridge {
                         m.head().seq,
                         m.pin_of().host_id
                     );
-                    // Host senders: a new pin brings its ceremony's
+                    // The host encryption key (`host.senders` or
+                    // `host.native_mail`): a new pin brings its ceremony's
                     // encryption key (host-work-v1 §11.5); one is made here
                     // only if the key file was lost or moved aside since.
-                    if self.features.senders {
+                    if self.features.host_key() {
                         host_enc_lines(crate::session_protocol::r9::host_enc::ensure(
                             &pairing,
                             &self.dir,

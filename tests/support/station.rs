@@ -116,8 +116,14 @@
 //!   `mailbox_id` a UUID v4 minted with it and never reused; `heads` carry
 //!   the calling host's own only on a link whose `host_features` listing
 //!   `host.senders` the Station took after the link's latest proof
-//!   verified ([`FakeStation::announced`]), and go at once when the host
-//!   announces it or an object is stored there (unless silenced).
+//!   verified ([`FakeStation::announced`], per name), and go at once when
+//!   the host announces it or an object is stored there (unless silenced).
+//! - The host's native mailbox (designs/offline-tasks.md §2.4): one per
+//!   receiving host and trust generation, its own `mailbox_id`; `heads`
+//!   carry its head (`native_mailbox`) only on a link whose `host_features`
+//!   listing `host.native_mail` the Station took, as for `host.senders`
+//!   (both names in one message, each retired with it). Its head only, for
+//!   now: nothing is put there (§8 row 8 adds natives' puts).
 //! - Puts ([`FakeStation::put`], from a sending host the test plays, as
 //!   over its own link): rule 1 (the object's sender is the calling host,
 //!   a current host of the account at that generation; its account and
@@ -171,6 +177,7 @@ use atem_client::control::{
 };
 use atem_client::control::{HeadsWithMailbox, MailboxHead};
 use atem_client::encoding::Hash32;
+pub use atem_client::host_features::{HOST_NATIVE_MAIL, HOST_SENDERS};
 use atem_client::host_features::{HostFeatures, is_host_features};
 use atem_client::host_mail::MailBody;
 use atem_client::host_mail::mailbox::{
@@ -327,9 +334,9 @@ pub struct FeaturesSeen {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeaturesTaken {
     /// Taken: the link's latest proof verified. Its `heads` carry the
-    /// host's mailbox once it announced `host.senders`, until a new
-    /// challenge or proof, a refusal, a suspension or the link's end
-    /// retires it.
+    /// host's mailbox once it announced `host.senders`, and its native
+    /// mailbox once it announced `host.native_mail`, until a new challenge
+    /// or proof, a refusal, a suspension or the link's end retires it.
     Recorded,
     /// Ignored: no verified proof on the link (none yet, its latest one
     /// refused, suspended or its verdict lost, or retired since by a new
@@ -507,11 +514,13 @@ pub struct FakeStation {
     relay_nonces: RelayNonces,
     /// The links whose latest proof verified (its `host_route_ok` sent),
     /// until a new challenge or proof there, a suspension or the link's
-    /// end; the links among them whose `host_features` listing
-    /// `host.senders` the Station took (their `heads` carry the host's
-    /// mailbox); and every `host_features` the host sent (#120 7428460136).
+    /// end; the links among them whose `host_features` the Station took,
+    /// with the names it listed that this build defines (`host.senders`:
+    /// their `heads` carry the host's mailbox; `host.native_mail`: its
+    /// native mailbox); and every `host_features` the host sent (#120
+    /// 7428460136).
     verified: HashSet<u64>,
-    announced: HashSet<u64>,
+    announced: HashMap<u64, Vec<String>>,
     features: Vec<FeaturesSeen>,
     /// When the last verdict went on each link, and the fresh challenges
     /// owed on links the Station kept through a suspension, due then (once
@@ -529,6 +538,9 @@ pub struct FakeStation {
     /// (§11.5 rule 2), and how many were minted (a new `mailbox_id` each).
     mailboxes: BTreeMap<(String, u64), Mailbox>,
     mailboxes_minted: u64,
+    /// Native mailboxes (designs/offline-tasks.md §2.1), by receiving
+    /// `(host_id, host_trust_gen)`: their ids and heads only for now.
+    native_mailboxes: BTreeMap<(String, u64), MailboxHead>,
     quota: MailboxQuota,
     refuse_quota: bool,
     /// The mailbox calls refused while on: `mailbox_sync`, `mailbox_done`.
@@ -596,7 +608,7 @@ impl FakeStation {
             challenged: HashSet::new(),
             relay_nonces: astation.relay_nonces(),
             verified: HashSet::new(),
-            announced: HashSet::new(),
+            announced: HashMap::new(),
             features: Vec::new(),
             verdict_at: HashMap::new(),
             reprove: HashMap::new(),
@@ -604,6 +616,7 @@ impl FakeStation {
             prior_gen: host_trust_gen,
             mailboxes: BTreeMap::new(),
             mailboxes_minted: 0,
+            native_mailboxes: BTreeMap::new(),
             quota: MailboxQuota::default(),
             refuse_quota: false,
             refusing_mailbox: [false; 2],
@@ -784,13 +797,17 @@ impl FakeStation {
         self.verified.contains(&link)
     }
 
-    /// Whether `link` announced `host.senders` (#120 7428460136): a
-    /// `host_features` listing it, taken after the link's latest proof
-    /// verified, and nothing retired it since. Its `heads` carry the host's
+    /// Whether `link` announced `name` (#120 7428460136;
+    /// designs/offline-tasks.md §2.4): the latest `host_features` the
+    /// Station took on it lists `name`, taken after the link's latest proof
+    /// verified, and nothing retired it since. With `host.senders` its
+    /// `heads` carry the host's mailbox, with `host.native_mail` its native
     /// mailbox.
-    pub fn announced(&mut self, link: u64) -> bool {
+    pub fn announced(&mut self, link: u64, name: &str) -> bool {
         self.retire_if_ended(link);
-        self.announced.contains(&link)
+        self.announced
+            .get(&link)
+            .is_some_and(|names| names.iter().any(|n| n == name))
     }
 
     pub fn origin(&self) -> &str {
@@ -1118,9 +1135,11 @@ impl FakeStation {
         let link = self.link.expect("serve the host's link first");
         // The calling host's own mailbox, only on a link that announced
         // `host.senders` after its latest proof verified (§11.5 rule 6;
-        // #120 7428460136).
-        let mailbox = self.announced(link);
-        self.heads_on(link, feeds, mailbox);
+        // #120 7428460136); its native mailbox, only on one that announced
+        // `host.native_mail` (designs/offline-tasks.md §2.4).
+        let mailbox = self.announced(link, HOST_SENDERS);
+        let native = self.announced(link, HOST_NATIVE_MAIL);
+        self.heads_on(link, feeds, mailbox, native);
     }
 
     /// [`FakeStation::heads_now`] naming the host's own mailbox whether or
@@ -1129,7 +1148,17 @@ impl FakeStation {
     pub fn heads_naming_the_mailbox(&mut self) {
         let link = self.link.expect("serve the host's link first");
         let feed = self.feed_head_now();
-        self.heads_on(link, vec![feed], true);
+        self.heads_on(link, vec![feed], true, false);
+    }
+
+    /// [`FakeStation::heads_now`] naming the host's native mailbox whether
+    /// or not the link announced `host.native_mail` (never a well-behaved
+    /// Station; for the host's defences).
+    pub fn heads_naming_the_native_mailbox(&mut self) {
+        let link = self.link.expect("serve the host's link first");
+        let feed = self.feed_head_now();
+        let mailbox = self.announced(link, HOST_SENDERS);
+        self.heads_on(link, vec![feed], mailbox, true);
     }
 
     /// The served account's feed's head, at the Station's time.
@@ -1144,8 +1173,8 @@ impl FakeStation {
     }
 
     /// `heads` naming `feeds` on `link` now, with the host's own mailbox
-    /// when `mailbox`.
-    fn heads_on(&mut self, link: u64, feeds: Vec<FeedHead>, mailbox: bool) {
+    /// when `mailbox`, and its native mailbox when `native`.
+    fn heads_on(&mut self, link: u64, feeds: Vec<FeedHead>, mailbox: bool, native: bool) {
         let heads = Heads {
             feeds,
             membership: self.served().head,
@@ -1158,10 +1187,11 @@ impl FakeStation {
                 head: mailbox.head,
             }
         });
+        let native_mailbox = native.then(|| self.own_native_mailbox(link));
         let heads = HeadsWithMailbox {
             heads,
             mailbox,
-            native_mailbox: None,
+            native_mailbox,
         }
         .to_json()
         .expect("heads within the builder's bounds");
@@ -1412,20 +1442,23 @@ impl FakeStation {
     /// The host's `host_features` on `link`, read with the shared strict
     /// reader (#120 7428460136): taken only when the link's latest proof
     /// verified, else ignored, and kept either way
-    /// ([`FakeStation::host_features`]). A newly announced `host.senders`
-    /// gets `heads` with the host's mailbox at once on the served link
+    /// ([`FakeStation::host_features`]); taken, its names this build
+    /// defines replace the link's (each name per link: `host.senders`,
+    /// `host.native_mail`; designs/offline-tasks.md §2.4). A name newly
+    /// announced gets `heads` with its mailbox at once on the served link
     /// (unless silenced).
     fn on_features(&mut self, link: u64, message: String) {
         self.retire_if_ended(link);
-        let before = self.announced.contains(&link);
+        let before = self.announced.get(&link).cloned().unwrap_or_default();
         let taken = match HostFeatures::parse(message.as_bytes()) {
             Err(e) => FeaturesTaken::Invalid(e.code()),
             Ok(_) if !self.verified.contains(&link) => FeaturesTaken::NotProved,
             Ok(features) => {
-                if features.lists_senders() {
-                    self.announced.insert(link);
-                } else {
+                let names: Vec<String> = features.known().into_iter().map(str::to_owned).collect();
+                if names.is_empty() {
                     self.announced.remove(&link);
+                } else {
+                    self.announced.insert(link, names);
                 }
                 FeaturesTaken::Recorded
             }
@@ -1435,8 +1468,10 @@ impl FakeStation {
             message,
             taken,
         });
-        if !before && self.announced.contains(&link) && self.link == Some(link) {
-            self.mailbox_heads();
+        let now = self.announced.get(&link).cloned().unwrap_or_default();
+        if now.iter().any(|name| !before.contains(name)) && self.link == Some(link) && !self.silent
+        {
+            self.send_heads();
         }
     }
 
@@ -2065,6 +2100,45 @@ impl FakeStation {
         mailbox
     }
 
+    /// The native mailbox's head of `host_id` in `host_trust_gen`, minted
+    /// at its first use with an id of its own (never a host senders'
+    /// mailbox's).
+    fn native_mailbox_of(&mut self, host_id: &str, host_trust_gen: u64) -> MailboxHead {
+        let minted = self.native_mailboxes.len() as u64 + 1;
+        let (origin, account) = (self.origin.clone(), self.own.account_id.clone());
+        self.native_mailboxes
+            .entry((host_id.to_owned(), host_trust_gen))
+            .or_insert_with(|| MailboxHead {
+                mailbox_id: uuid_v4(&[
+                    "atem fake station native mailbox",
+                    &origin,
+                    &account,
+                    &minted.to_string(),
+                ]),
+                head: 0,
+            })
+            .clone()
+    }
+
+    /// The receiving host's own native mailbox's head as `link`'s
+    /// association names it: its trust generation then.
+    fn own_native_mailbox(&mut self, link: u64) -> MailboxHead {
+        let generation = if link < self.retired_below {
+            self.prior_gen
+        } else {
+            self.host_trust_gen
+        };
+        let host_id = self.host_id.clone();
+        self.native_mailbox_of(&host_id, generation)
+    }
+
+    /// The `mailbox_id` of the host's own native mailbox (its current trust
+    /// generation; designs/offline-tasks.md §2.4).
+    pub fn native_mailbox_id(&mut self) -> String {
+        let (host_id, generation) = (self.host_id.clone(), self.host_trust_gen);
+        self.native_mailbox_of(&host_id, generation).mailbox_id
+    }
+
     /// The receiving host's own mailbox as `link`'s association names it:
     /// its trust generation then (§11.5 rule 1).
     fn own_mailbox(&mut self, link: u64, now: u64) -> &mut Mailbox {
@@ -2096,7 +2170,7 @@ impl FakeStation {
     fn mailbox_heads(&mut self) {
         if let Some(link) = self.link
             && !self.silent
-            && self.announced(link)
+            && self.announced(link, HOST_SENDERS)
         {
             self.send_heads();
         }
@@ -2409,24 +2483,33 @@ pub fn atem_id(config: &Path) -> String {
 }
 
 /// The Station serves `link` (as [`FakeStation::serve`]) until its latest
-/// proof verified and nothing retired it ([`FakeStation::verified`]) and,
-/// with `announced`, the host announced `host.senders` there
+/// proof verified and nothing retired it ([`FakeStation::verified`]) and
+/// the host announced each of `announced` there
 /// ([`FakeStation::announced`]), as a real host does after its proof (at
 /// most a minute): a rig's link ready before the test drives it.
 #[track_caller]
-pub fn serve_until_verified(station: &std::sync::Mutex<FakeStation>, link: u64, announced: bool) {
+pub fn serve_until_verified(
+    station: &std::sync::Mutex<FakeStation>,
+    link: u64,
+    announced: &[&str],
+) {
     let deadline = Instant::now() + WAIT;
     loop {
         {
             let mut station = station.lock().unwrap_or_else(|e| e.into_inner());
             station.serve(link);
-            if station.verified(link) && (!announced || station.announced(link)) {
+            if station.verified(link) && announced.iter().all(|name| station.announced(link, name))
+            {
                 return;
             }
             assert!(
                 Instant::now() < deadline,
                 "connection {link} never proved{}: proofs {:?}, host_features {:?}",
-                if announced { " and announced" } else { "" },
+                if announced.is_empty() {
+                    String::new()
+                } else {
+                    format!(" and announced {announced:?}")
+                },
                 station.proofs(),
                 station.host_features()
             );

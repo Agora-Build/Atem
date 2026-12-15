@@ -187,14 +187,21 @@ impl Rig {
     }
 
     /// The Station serves the host's link until the host proved itself
-    /// there and, with `host.senders`, announced it (`host_features`, #120
-    /// 7428460136). With the hook off a local link answers no challenge:
-    /// nothing to wait for.
+    /// there and announced what it runs (`host_features`, #120 7428460136:
+    /// `host.native_mail` with `host.delegated`, designs/offline-tasks.md
+    /// §3.1, and `host.senders` with it). With the hook off a local link
+    /// answers no challenge: nothing to wait for.
     fn prove(&self) {
+        use support::station::{HOST_NATIVE_MAIL, HOST_SENDERS};
         if self.via == Via::Local && !self.delegated {
             return;
         }
-        support::station::serve_until_verified(&self.station, self.link(), self.senders);
+        let announced: &[&str] = match (self.delegated, self.senders) {
+            (false, _) => &[],
+            (true, false) => &[HOST_NATIVE_MAIL],
+            (true, true) => &[HOST_SENDERS, HOST_NATIVE_MAIL],
+        };
+        support::station::serve_until_verified(&self.station, self.link(), announced);
     }
 
     fn spawn(&self) -> Child {
@@ -789,7 +796,11 @@ fn on_the_local_link_a_suspension_keeps_the_link() {
     };
     let syncs_before = syncs(&rig);
     rig.station().suspend(TEXT, &[]);
-    assert!(!rig.station().announced(link), "a suspension retires it");
+    assert!(
+        !rig.station()
+            .announced(link, support::station::HOST_SENDERS),
+        "a suspension retires it"
+    );
     rig.within("the gate closed", || {
         rig.dump()["station"]["feed"]["suspensions"] == 1 && !rig.gate_open()
     });
@@ -851,7 +862,10 @@ fn on_the_local_link_a_suspension_keeps_the_link() {
     });
     assert_eq!(rig.dump()["station"]["acks"]["held"], false);
     // On the same link: a fresh proof, and `host.senders` again.
-    rig.within("announced again", || rig.station().announced(link));
+    rig.within("announced again", || {
+        rig.station()
+            .announced(link, support::station::HOST_SENDERS)
+    });
     assert_eq!(rig.astation.sender().latest(), Some(link));
     let station = rig.station();
     assert!(station.proofs()[proofs..].iter().all(|p| p.link == link));

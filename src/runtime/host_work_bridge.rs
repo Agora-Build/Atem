@@ -966,6 +966,7 @@ impl HostBridge {
         self.r9
             .set_delegated_features(self.features.delegated, self.features.alerts);
         self.r9.set_senders_feature(self.features.senders);
+        self.r9.set_native_mail_feature(self.features.native_mail);
         self.r9.set_station_feature(self.features.controls);
         self.r9
             .enable_host_work(self.hosting_enabled() && self.work.store.is_some());

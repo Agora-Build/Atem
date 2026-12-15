@@ -170,6 +170,12 @@ pub struct Station {
     /// with its mailbox head (host-work-v1 §11.5 rule 6). Off, the link
     /// reads exactly as main.
     senders: bool,
+    /// `host.native_mail` (designs/offline-tasks.md §2.4, §3.1): the host
+    /// announces it, so the Station's `heads` on the link may carry the
+    /// host's native mailbox head, which is read (not refused) and not
+    /// acted on yet: the native mailbox's client is §8 row 5's. Off, a
+    /// `heads` carrying one is refused, as on main.
+    native_mail: bool,
     /// The host's own mailbox (host senders' mail), only with `senders`.
     pub mailbox: MailboxClient,
     /// The host's puts into other hosts' mailboxes, only with `senders`.
@@ -219,10 +225,18 @@ impl Station {
     }
 
     /// A Station link of a host that runs `host.senders` (`senders`), or
-    /// not ([`Station::new`]).
+    /// not ([`Station::new`]), without `host.native_mail`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_senders(senders: bool) -> Station {
+        Station::with_features(senders, false)
+    }
+
+    /// A Station link of a host that runs `host.senders` (`senders`) and
+    /// `host.native_mail` (`native_mail`) as it announces them.
+    pub fn with_features(senders: bool, native_mail: bool) -> Station {
         Station {
             senders,
+            native_mail,
             ..Station::default()
         }
     }
@@ -332,13 +346,18 @@ impl Station {
                 }
             };
         }
-        // `heads.mailbox` only with `host.senders` (rule 6): every other
-        // host reads `heads` exactly as §11.4 has it.
+        // `heads.mailbox` only with `host.senders` (rule 6), and
+        // `heads.native_mailbox` only with `host.native_mail` (the Station
+        // sends each only on a connection that announced it): every other
+        // host reads `heads` exactly as §11.4 has it. The native mailbox's
+        // head is read and not acted on yet (its client is §8 row 5's).
         let accept = Accept {
             mailbox: self.senders,
-            native_mailbox: false,
+            native_mailbox: self.native_mail,
         };
-        match ToHost::decode_with(bytes.as_bytes(), accept) {
+        match ToHost::decode_mailboxes(bytes.as_bytes(), accept)
+            .map(|(message, heads)| (message, heads.mailbox))
+        {
             Ok((ToHost::Heads(heads), mailbox)) => {
                 self.heads += 1;
                 if self.senders {
@@ -721,20 +740,100 @@ mod tests {
 
     /// `heads` with the host's own mailbox head (host-work-v1 §11.5 rule 6).
     fn heads_with_mailbox(seq: u64, mailbox: Option<(&str, u64)>) -> String {
+        heads_with_mailboxes(seq, mailbox, None)
+    }
+
+    /// `heads` with the host's own mailbox head and its native mailbox
+    /// head (designs/offline-tasks.md §2.4).
+    fn heads_with_mailboxes(
+        seq: u64,
+        mailbox: Option<(&str, u64)>,
+        native: Option<(&str, u64)>,
+    ) -> String {
+        let head_of = |(id, head): (&str, u64)| atem_client::control::MailboxHead {
+            mailbox_id: id.into(),
+            head,
+        };
         atem_client::control::HeadsWithMailbox {
             heads: Heads {
                 feeds: Vec::new(),
                 membership: head(seq),
             },
-            mailbox: mailbox.map(|(id, head)| atem_client::control::MailboxHead {
-                mailbox_id: id.into(),
-                head,
-            }),
-            native_mailbox: None,
+            mailbox: mailbox.map(head_of),
+            native_mailbox: native.map(head_of),
         }
         .to_json()
         .unwrap()
         .to_string()
+    }
+
+    const NATIVE_MAILBOX: &str = "4c1b8a2e-7d3f-4e6a-9b5c-1d2e3f4a5b6c";
+
+    /// designs/offline-tasks.md §2.4 (§8 row 4): a host that announces
+    /// `host.native_mail` reads a `heads` carrying its native mailbox head
+    /// (the Station sends it on such a connection) as `heads`, the head
+    /// itself not acted on yet (row 5's client); host senders' mailbox is
+    /// read as before beside it, and only with `host.senders`. Without
+    /// `host.native_mail` such a `heads` is refused, counted and dropped,
+    /// as on main.
+    #[test]
+    fn heads_carry_the_native_mailbox_head_only_with_native_mail() {
+        let native = Some((NATIVE_MAILBOX, 3));
+        // Native mail alone (`[delegated]`).
+        let mut s = Station::with_features(false, true);
+        up(&mut s, 1);
+        assert!(matches!(
+            s.receive(&heads_with_mailboxes(5, None, native), None, None),
+            Inbound::Heads(..)
+        ));
+        assert!(matches!(
+            s.receive(&heads_with_mailbox(5, None), None, None),
+            Inbound::Heads(..)
+        ));
+        assert_eq!(
+            (s.dump()["heads"].clone(), s.dump()["unread"].clone()),
+            (2.into(), 0.into())
+        );
+        // Host senders' mailbox head: still only with `host.senders`.
+        assert_eq!(
+            s.receive(
+                &heads_with_mailboxes(5, Some((MAILBOX, 12)), native),
+                None,
+                None
+            ),
+            Inbound::Nothing
+        );
+        assert_eq!(s.dump()["unread"], 1);
+        assert_eq!(s.mailbox.announced(), None);
+
+        // Both: each read, host senders' mailbox announced.
+        let mut s = Station::with_features(true, true);
+        up(&mut s, 1);
+        assert!(matches!(
+            s.receive(
+                &heads_with_mailboxes(5, Some((MAILBOX, 12)), native),
+                None,
+                None
+            ),
+            Inbound::Heads(..)
+        ));
+        let announced = s.mailbox.announced().unwrap();
+        assert_eq!(
+            (announced.mailbox_id.as_str(), announced.head),
+            (MAILBOX, 12)
+        );
+        assert_eq!(s.dump()["unread"], 0);
+
+        // Without `host.native_mail` (senders alone, or neither): refused.
+        for mut s in [Station::with_senders(true), Station::new()] {
+            up(&mut s, 1);
+            assert_eq!(
+                s.receive(&heads_with_mailboxes(5, None, native), None, None),
+                Inbound::Nothing
+            );
+            assert_eq!(s.dump()["unread"], 1);
+            assert_eq!(s.dump()["heads"], 0);
+        }
     }
 
     const MAILBOX: &str = "9d2f6c1e-3b4a-4c5d-8e6f-7a8b9c0d1e2f";

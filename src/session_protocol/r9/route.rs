@@ -69,12 +69,12 @@
 //! a late one still counts).
 //!
 //! On either carrier, each `ok` that counts for the link's latest proof is
-//! followed on the same socket, with `host.senders` on (the opt-in, or the
-//! debug hook), by
-//! `host_features` listing `host.senders` ([`LinkRoute::announcement`];
-//! agreed with Astation, #120 7428460136): the Station takes it only on a
-//! connection whose latest proof verified, and a new proof, a refusal, a
-//! suspension or a disconnect retires it there.
+//! followed on the same socket, with `host.senders` or `host.native_mail`
+//! on (the opt-ins, or the debug hook), by one `host_features` listing each
+//! that runs ([`LinkRoute::announcement`]; agreed with Astation, #120
+//! 7428460136, and designs/offline-tasks.md §2.4): the Station takes it
+//! only on a connection whose latest proof verified, and a new proof, a
+//! refusal, a suspension or a disconnect retires it there.
 use super::HostKey;
 use atem_client::encoding::Hash32;
 use atem_client::host_route::{
@@ -967,19 +967,24 @@ impl LinkRoute {
 
     /// What the host sends on this link's socket right after `verdict`, its
     /// latest proof's as [`LinkRoute::on_reply_at`] counted it (agreed with
-    /// Astation, #120 7428460136): with `senders` on (the runtime's
-    /// `host.senders`: the opt-in, or the debug hook), after a verified
-    /// proof's `ok` ([`RouteResult::Routed`], counted once per proof, so a
-    /// fresh proof's `ok` on the same socket sends it again),
-    /// `host_features` listing `host.senders`, which the Station takes only
-    /// on a connection whose latest proof verified. Nothing after a
-    /// refusal, a suspension or a reply the route didn't count (a
-    /// duplicate, an earlier proof's), nothing on a socket where this
-    /// host's identity changed ([`LinkRoute::retired`]), and nothing with
-    /// `senders` off (a host that isn't opted in).
-    pub fn announcement(&self, verdict: Option<&RouteResult>, senders: bool) -> Option<String> {
-        (senders && !self.retired() && matches!(verdict, Some(RouteResult::Routed { .. })))
-            .then(|| atem_client::host_features::HostFeatures::senders().to_json())
+    /// Astation, #120 7428460136): with `names` to announce (the runtime's
+    /// `HostFeatures::announced`: `host.senders` and `host.native_mail` as
+    /// each runs, designs/offline-tasks.md §2.4), after a verified proof's
+    /// `ok` ([`RouteResult::Routed`], counted once per proof, so a fresh
+    /// proof's `ok` on the same socket sends it again), one `host_features`
+    /// listing them all, which the Station takes only on a connection whose
+    /// latest proof verified. Nothing after a refusal, a suspension or a
+    /// reply the route didn't count (a duplicate, an earlier proof's),
+    /// nothing on a socket where this host's identity changed
+    /// ([`LinkRoute::retired`]), and nothing with no name to announce (a
+    /// host that isn't opted in, or runs neither).
+    pub fn announcement(&self, verdict: Option<&RouteResult>, names: &[&str]) -> Option<String> {
+        (!names.is_empty()
+            && !self.retired()
+            && matches!(verdict, Some(RouteResult::Routed { .. })))
+        .then(|| atem_client::host_features::HostFeatures::new(names))
+        .and_then(Result::ok)
+        .map(|features| features.to_json())
     }
 
     /// The verdict for the link's latest proof came at `now`.
@@ -2768,10 +2773,12 @@ mod tests {
     /// `host.senders` on, on relay and local links alike: once per proof (a
     /// fresh proof's `ok` on the same socket again), never for a duplicate,
     /// an earlier proof's `ok`, a refusal or a suspension, never on a
-    /// retired socket, and never with the hook off.
+    /// retired socket, and never with nothing to announce (the hook off and
+    /// not opted in).
     #[test]
     fn host_features_follow_each_verified_proof_only() {
         use atem_client::host_features::HostFeatures;
+        const SENDERS: &[&str] = &["host.senders"];
         let mut log = TestLog::genesis("acct-1", &secret("route astation"));
         log.add_host("host-1", 1, &secret("route host"));
         let head = log.log.head();
@@ -2786,25 +2793,25 @@ mod tests {
 
         // A relay link: its proof's `ok`, once.
         let mut relay = LinkRoute::new(ready(&log), ROOM, "atem-x");
-        assert_eq!(relay.announcement(None, true), None, "no verdict");
+        assert_eq!(relay.announcement(None, SENDERS), None, "no verdict");
         assert!(relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
         let verdict = relay.on_reply_at(&ok("host-1", head), at(1_000));
         assert!(matches!(verdict, Some(RouteResult::Routed { .. })));
-        assert_eq!(relay.announcement(verdict.as_ref(), true), announced);
-        assert_eq!(
-            relay.announcement(verdict.as_ref(), false),
-            None,
-            "hook off"
-        );
+        assert_eq!(relay.announcement(verdict.as_ref(), SENDERS), announced);
+        assert_eq!(relay.announcement(verdict.as_ref(), &[]), None, "hook off");
         let duplicate = relay.on_reply_at(&ok("host-1", head), at(2_000));
         assert_eq!(duplicate, None);
         assert_eq!(
-            relay.announcement(duplicate.as_ref(), true),
+            relay.announcement(duplicate.as_ref(), SENDERS),
             None,
             "a duplicate"
         );
         relay.retire();
-        assert_eq!(relay.announcement(verdict.as_ref(), true), None, "retired");
+        assert_eq!(
+            relay.announcement(verdict.as_ref(), SENDERS),
+            None,
+            "retired"
+        );
 
         // A relay link whose proof was refused (Astation authenticated it,
         // so the relay left it open): nothing; its fresh proof's `ok`: sent.
@@ -2813,7 +2820,11 @@ mod tests {
         relay.authenticated_flag().store(true, Ordering::SeqCst);
         let verdict = relay.on_reply_at(&refused, at(1_000));
         assert_eq!(verdict, Some(RouteResult::Refused("stale_log".into())));
-        assert_eq!(relay.announcement(verdict.as_ref(), true), None, "refused");
+        assert_eq!(
+            relay.announcement(verdict.as_ref(), SENDERS),
+            None,
+            "refused"
+        );
         assert!(
             relay
                 .answer_at(&challenge_for(ROOM).1, at(31_000))
@@ -2821,7 +2832,7 @@ mod tests {
         );
         let verdict = relay.on_reply_at(&ok("host-1", head), at(32_000));
         assert_eq!(
-            relay.announcement(verdict.as_ref(), true),
+            relay.announcement(verdict.as_ref(), SENDERS),
             announced,
             "a fresh proof"
         );
@@ -2833,7 +2844,7 @@ mod tests {
         local.authenticated();
         assert!(local.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
         let verdict = local.on_reply_at(&ok("host-1", head), at(1_000));
-        assert_eq!(local.announcement(verdict.as_ref(), true), announced);
+        assert_eq!(local.announcement(verdict.as_ref(), SENDERS), announced);
         assert!(
             local
                 .answer_at(&challenge_for(ROOM).1, at(31_000))
@@ -2842,7 +2853,7 @@ mod tests {
         let verdict = local.on_reply_at(&suspended(), at(32_000));
         assert_eq!(verdict, Some(RouteResult::Suspended(TEXT.into())));
         assert_eq!(
-            local.announcement(verdict.as_ref(), true),
+            local.announcement(verdict.as_ref(), SENDERS),
             None,
             "suspended"
         );
@@ -2864,15 +2875,55 @@ mod tests {
         let late = local.on_reply_at(&ok("host-1", head), at(128_000));
         assert_eq!(late, None);
         assert_eq!(
-            local.announcement(late.as_ref(), true),
+            local.announcement(late.as_ref(), SENDERS),
             None,
             "an earlier proof's"
         );
         let verdict = local.on_reply_at(&ok("host-1", second), at(129_000));
         assert_eq!(
-            local.announcement(verdict.as_ref(), true),
+            local.announcement(verdict.as_ref(), SENDERS),
             announced,
             "the same socket again"
         );
+    }
+
+    /// designs/offline-tasks.md §2.4, §3.1: one `host_features` carries
+    /// every name the runtime announces (`HostFeatures::announced`):
+    /// `host.native_mail` alone (`[delegated]` alone), `host.senders` alone
+    /// (`-host.native_mail`, debug builds), or both in one message, each a
+    /// name the Station's reader takes; on the same rules as before (after
+    /// a counted `ok` only, never on a retired socket).
+    #[test]
+    fn host_features_carry_every_announced_name_in_one_message() {
+        use atem_client::host_features::HostFeatures;
+        let mut log = TestLog::genesis("acct-1", &secret("route astation"));
+        log.add_host("host-1", 1, &secret("route host"));
+        let head = log.log.head();
+        let t0 = Instant::now();
+        let at = |ms| after(t0, ms);
+        for names in [
+            &["host.native_mail"][..],
+            &["host.senders"][..],
+            &["host.senders", "host.native_mail"][..],
+        ] {
+            let mut relay = LinkRoute::new(ready(&log), ROOM, "atem-x");
+            assert!(relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+            assert_eq!(relay.announcement(None, names), None, "no verdict");
+            let verdict = relay.on_reply_at(&ok("host-1", head), at(1_000));
+            let sent = relay
+                .announcement(verdict.as_ref(), names)
+                .expect("announced");
+            assert_eq!(sent, HostFeatures::new(names).unwrap().to_json());
+            let parsed = HostFeatures::parse(sent.as_bytes()).unwrap();
+            assert_eq!(parsed.names(), names);
+            assert_eq!(parsed.known(), names, "names this build defines");
+            assert_eq!(parsed.lists_senders(), names.contains(&"host.senders"));
+            assert_eq!(
+                parsed.lists_native_mail(),
+                names.contains(&"host.native_mail")
+            );
+            relay.retire();
+            assert_eq!(relay.announcement(verdict.as_ref(), names), None, "retired");
+        }
     }
 }

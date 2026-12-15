@@ -868,6 +868,7 @@ mod tests {
             delegated: false,
             alerts: true,
             senders: true,
+            native_mail: true,
             controls: true,
         };
         for req in &ops() {
@@ -937,6 +938,7 @@ mod tests {
         r9.enable_host_work(true);
         r9.set_delegated_features(features.delegated, features.alerts);
         r9.set_senders_feature(features.senders);
+        r9.set_native_mail_feature(features.native_mail);
         let advertised = r9.advertised_features();
         assert!(
             advertised.iter().any(|f| f == hw::WORK_FEATURE),
@@ -946,6 +948,7 @@ mod tests {
             hw::DELEGATED_FEATURE,
             hw::ALERTS_FEATURE,
             hw::SENDERS_FEATURE,
+            hw::NATIVE_MAIL_FEATURE,
         ] {
             assert!(!advertised.iter().any(|f| f == feature), "{feature}");
         }

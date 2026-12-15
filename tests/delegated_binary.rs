@@ -85,6 +85,10 @@ struct Rig {
     alerts: bool,
     /// With the hook, `host.senders` too.
     senders: bool,
+    /// With the hook, `host.native_mail` (which `host.delegated` brings,
+    /// designs/offline-tasks.md §3.1); off: `-host.native_mail`, the
+    /// behaviour before it.
+    native_mail: bool,
     /// Context snapshots from `<sandbox>/context` (`ATEM_TEST_CONTEXT_DIR`).
     context: bool,
 }
@@ -148,6 +152,7 @@ impl Rig {
             hook: true,
             alerts: false,
             senders: false,
+            native_mail: true,
             context: false,
         }
     }
@@ -235,6 +240,9 @@ impl Rig {
             }
             if self.senders {
                 features.push_str(",host.senders");
+            }
+            if !self.native_mail {
+                features.push_str(",-host.native_mail");
             }
             command.env("ATEM_TEST_HOST_FEATURES", features);
         }
@@ -3761,12 +3769,15 @@ fn a_record_against_a_live_attempt() {
     assert_eq!(escs(&rig), 0);
 }
 
-/// Host senders (delegated host work II.4.1), behind the hook's
-/// `host.senders`: on this host, pinned before the key existed, the
-/// runtime makes the host encryption key at its start; the Mac (a manager)
-/// gets it over its channel, with an `enc_sig` the shared core verifies
-/// with the host's `host_key`; the phone (no `manage`) is `forbidden`; a
-/// restart keeps the key. Without `host.senders` none is made.
+/// The host encryption key (delegated host work II.4.1), behind the
+/// hook's `host.native_mail` (which `host.delegated` brings,
+/// designs/offline-tasks.md §3.1) or `host.senders`: without either
+/// (`-host.native_mail`) none is made; with `host.delegated` alone, on
+/// this host, pinned before the key existed, the runtime makes it at its
+/// start; the Mac (a manager) gets it over its channel, with an `enc_sig`
+/// the shared core verifies with the host's `host_key`; the phone (no
+/// `manage`) is `forbidden`; a restart with `host.senders` too keeps the
+/// key.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -3775,25 +3786,29 @@ fn a_record_against_a_live_attempt() {
 fn host_senders_hand_a_manager_the_host_encryption_key() {
     let mut rig = Rig::prepared(4 * HOUR, false);
     let key_file = rig.sandbox.config().join("pairing").join("host_enc_key");
+    rig.native_mail = false;
     rig.start();
     let mut r = Router::new(&rig.astation);
     let mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
-    assert!(
-        !mac.a.welcome().features.iter().any(|f| f == "host.senders"),
-        "host.delegated alone"
-    );
-    assert!(!key_file.exists(), "none without host.senders");
+    for feature in ["host.senders", "host.native_mail"] {
+        assert!(
+            !mac.a.welcome().features.iter().any(|f| f == feature),
+            "host.delegated without native mail: {feature}"
+        );
+    }
+    assert!(!key_file.exists(), "none without either");
     mac.close(&mut r);
     rig.kill();
 
-    rig.senders = true;
+    rig.native_mail = true;
     rig.start();
     let mut r = Router::new(&rig.astation);
     let mut mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
+    let features = mac.a.welcome().features.clone();
     assert!(
-        mac.a.welcome().features.iter().any(|f| f == "host.senders"),
-        "{:?}",
-        mac.a.welcome().features
+        features.iter().any(|f| f == "host.native_mail")
+            && !features.iter().any(|f| f == "host.senders"),
+        "{features:?}"
     );
     let made = std::fs::read(&key_file).expect("made at start");
     let answer = mac.request(&mut r, json!({"op": "host_enc_key_get"}));
@@ -3821,13 +3836,19 @@ fn host_senders_hand_a_manager_the_host_encryption_key() {
     let refused = phone.request(&mut r, json!({"op": "host_enc_key_get"}));
     assert_eq!(refused["code"], "forbidden", "{refused}");
 
-    // A restart keeps it.
+    // A restart with `host.senders` too keeps it.
     mac.close(&mut r);
     phone.close(&mut r);
     rig.kill();
+    rig.senders = true;
     rig.start();
     let mut r = Router::new(&rig.astation);
     let mut mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
+    assert!(
+        mac.a.welcome().features.iter().any(|f| f == "host.senders"),
+        "{:?}",
+        mac.a.welcome().features
+    );
     let again = mac.request(&mut r, json!({"op": "host_enc_key_get"}));
     let again = atem_client::session::r9::HostEncKey::from_data(&again).unwrap();
     assert_eq!(again.enc_key, answer.enc_key);

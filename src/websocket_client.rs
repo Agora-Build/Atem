@@ -702,12 +702,17 @@ pub struct AstationClient {
     /// connect then fails ([`ServiceSuspendedError`]); a local link keeps
     /// it for the App (`take_connect_suspension`).
     connect_suspension: Option<String>,
-    /// The runtime's `host.senders` (`HostFeatures::senders`, as its start
-    /// decided them: the `[host_senders]` opt-in, or the debug hook; set by
-    /// `with_runtime_host_features`, off for any other client): its links
-    /// announce `host_features` after each verified route proof, on the
-    /// same socket (#120 7428460136; `LinkRoute::announcement`).
-    announce_senders: bool,
+    /// The names the runtime announces (`HostFeatures::announced`, as its
+    /// start decided them: `host.senders` with the `[host_senders]` opt-in
+    /// or the debug hook, `host.native_mail` with `host.delegated`,
+    /// designs/offline-tasks.md §3.1; set by `with_runtime_host_features`,
+    /// none for any other client): its links announce them in one
+    /// `host_features` after each verified route proof, on the same socket
+    /// (#120 7428460136; `LinkRoute::announcement`).
+    announce: Vec<&'static str>,
+    /// The runtime's `host.senders` (`HostFeatures::senders`): a mailbox
+    /// message keeps its own bound (host-work-v1 §11.5 rule 9).
+    senders_mailbox: bool,
     /// The runtime's control feeds (`HostFeatures::controls`): a Station's
     /// message to this host that the peek can't read still reaches the
     /// Station link (`is_relay_message_with`).
@@ -876,7 +881,8 @@ impl AstationClient {
             local_room: None,
             local_route: None,
             connect_suspension: None,
-            announce_senders: false,
+            announce: Vec::new(),
+            senders_mailbox: false,
             station_messages: false,
         }
     }
@@ -885,7 +891,8 @@ impl AstationClient {
         mut self,
         features: crate::runtime::test_hooks::HostFeatures,
     ) -> Self {
-        self.announce_senders = features.senders;
+        self.announce = features.announced();
+        self.senders_mailbox = features.senders;
         self.station_messages = features.controls;
         self
     }
@@ -920,8 +927,9 @@ impl AstationClient {
     /// is answered from the link's route while Astation has authenticated
     /// the link (one proof at a time: the authentication's first at once, a
     /// fresh one 30 s after the previous one's verdict), a verdict checked;
-    /// a verified proof's `ok` followed on the link by `host_features` with
-    /// the runtime's `host.senders` on (#120 7428460136).
+    /// a verified proof's `ok` followed on the link by `host_features`
+    /// listing what the runtime announces (#120 7428460136;
+    /// designs/offline-tasks.md §2.4).
     /// The verdict, when one counted.
     pub(crate) fn local_route_message(
         &mut self,
@@ -940,7 +948,7 @@ impl AstationClient {
         // #120 7428460136: after a verified proof, on the same socket, in
         // order with what the host sends next (Astation's proxy forwards it
         // unchanged).
-        if let Some(features) = route.announcement(verdict.as_ref(), self.announce_senders) {
+        if let Some(features) = route.announcement(verdict.as_ref(), &self.announce) {
             let _ = self.try_send_wire(features, false);
         }
         verdict
@@ -1335,12 +1343,13 @@ impl AstationClient {
         route
     }
 
-    /// Pretend the runtime's `host.senders` is `on` for this client's links,
-    /// mid-test (`with_runtime_host_features` sets it when a client is
-    /// built).
+    /// Pretend the runtime announces `names` on this client's links (and
+    /// runs `host.senders` when they name it), mid-test
+    /// (`with_runtime_host_features` sets them when a client is built).
     #[cfg(test)]
-    pub(crate) fn announce_senders_for_test(&mut self, on: bool) {
-        self.announce_senders = on;
+    pub(crate) fn announce_for_test(&mut self, names: &[&'static str]) {
+        self.announce = names.to_vec();
+        self.senders_mailbox = names.contains(&atem_client::host_features::HOST_SENDERS);
     }
 
     /// Pretend Astation began authenticating this local link again, as
@@ -1594,7 +1603,8 @@ impl AstationClient {
         });
 
         let route_tx = msg_tx.clone();
-        let announce_senders = self.announce_senders;
+        let announce = self.announce.clone();
+        let senders_mailbox = self.senders_mailbox;
         let station_messages = self.station_messages;
         let mut route_ignored = false;
         let mut unread_notices: u64 = 0;
@@ -1674,7 +1684,7 @@ impl AstationClient {
                             // §11.5 rule 9).
                             None if text.len() > crate::app::hosted::RELAY_MESSAGE_BYTES
                                 && is_relay_message_with(&text, station_messages)
-                                && text.len() > crate::app::hosted::relay_bound_with(&text, announce_senders) => {
+                                && text.len() > crate::app::hosted::relay_bound_with(&text, senders_mailbox) => {
                                 Some(AstationMessage::RelayTooLarge(text.len()))
                             }
                             None if removed_op_detail(&text).is_some() => {
@@ -1730,14 +1740,14 @@ impl AstationClient {
                             }
                             // §R9.7b: the relay's reply to this link's proof,
                             // checked here (never passed on raw). After a
-                            // verified proof, with the runtime's
-                            // `host.senders` on, `host_features` goes on this
+                            // verified proof, with names the runtime
+                            // announces, `host_features` goes on this
                             // socket's own queue before anything the App
                             // sends once it hears of the verdict (#120
                             // 7428460136).
                             None if is_relay_message_with(&text, station_messages) => match route.as_mut().map(|route| {
                                 let verdict = route.on_reply(&text);
-                                if let Some(features) = route.announcement(verdict.as_ref(), announce_senders) {
+                                if let Some(features) = route.announcement(verdict.as_ref(), &announce) {
                                     let _ = route_tx.send(OutboundMessage { message: AstationMessage::SessionWire(features), delivered: None });
                                 }
                                 (verdict, atem_client::host_route::RelayReply::parse(text.as_bytes()).is_some())
@@ -3617,13 +3627,16 @@ mod tests {
 
     /// The announcement follows the runtime's own host features
     /// (`with_runtime_host_features`, as `host_work::startup_features`
-    /// decided them: the `[host_senders] enabled = true` opt-in, or the
-    /// debug hook): after a verified proof, a link of a runtime that runs
-    /// `host.senders` announces it; one that runs only the control feeds,
-    /// or nothing, never does, and neither does any other client. Driven
-    /// through the local route, so it fails if announcing ignores them.
+    /// decided them): after a verified proof, a link of a runtime that runs
+    /// `host.delegated` announces `host.native_mail` (designs/offline-tasks.md
+    /// §3.1), with `host.senders` in the same message when it runs that
+    /// too (the `[host_senders] enabled = true` opt-in, or the debug hook),
+    /// and `host.senders` alone with the hook's `-host.native_mail`; one
+    /// that runs only the control feeds, or nothing, never announces, and
+    /// neither does any other client. Driven through the local route, so it
+    /// fails if announcing ignores them.
     #[test]
-    fn links_announce_only_with_the_runtimes_host_senders() {
+    fn links_announce_what_the_runtime_runs() {
         use crate::runtime::test_hooks::HostFeatures;
         use crate::session_protocol::membership::r9log::{TestLog, secret};
         use crate::session_protocol::r9::route::{self, RouteResult};
@@ -3637,21 +3650,25 @@ mod tests {
         }
         .to_json()
         .to_string();
-        let opted_in = HostFeatures {
-            delegated: true,
-            senders: true,
-            controls: true,
-            ..HostFeatures::default()
-        };
+        let hook = |value: &str| HostFeatures::parse(value).unwrap();
         let controls_only = HostFeatures {
             controls: true,
             ..HostFeatures::default()
         };
         for (features, announces) in [
-            (Some(opted_in), true),
-            (Some(controls_only), false),
-            (Some(HostFeatures::default()), false),
-            (None, false),
+            (
+                Some(hook("host.delegated,host.senders")),
+                &["host.senders", "host.native_mail"][..],
+            ),
+            (Some(hook("host.delegated")), &["host.native_mail"][..]),
+            (
+                Some(hook("host.delegated,host.senders,-host.native_mail")),
+                &["host.senders"][..],
+            ),
+            (Some(hook("host.delegated,-host.native_mail")), &[][..]),
+            (Some(controls_only), &[][..]),
+            (Some(HostFeatures::default()), &[][..]),
+            (None, &[][..]),
         ] {
             let handle = route::new_handle();
             route::set(&handle, route_ready(&log, "ws host"));
@@ -3671,8 +3688,12 @@ mod tests {
                 Some(RouteResult::Routed { .. })
             ));
             let announced = match announces {
-                true => vec![atem_client::host_features::HostFeatures::senders().to_json()],
-                false => Vec::new(),
+                [] => Vec::new(),
+                names => vec![
+                    atem_client::host_features::HostFeatures::new(names)
+                        .unwrap()
+                        .to_json(),
+                ],
             };
             assert_eq!(sent.texts(), announced, "{features:?}");
         }
@@ -3688,7 +3709,7 @@ mod tests {
     async fn a_relay_link_announces_host_features_after_its_verified_proof() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
         use crate::session_protocol::r9::route;
-        use atem_client::host_features::HostFeatures;
+        use atem_client::host_features::{HOST_SENDERS, HostFeatures};
         use atem_client::host_route::{HostRouteRefusal, RelayReply};
         let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
         log.add_host("host-1", 1, &secret("ws host"));
@@ -3703,7 +3724,7 @@ mod tests {
         let (state, client) = isolated_client("hosta-0000000-1a2b3c4d");
         let _profile = crate::test_profile::use_dir(state.path());
         let mut client = client.with_host_route(handle);
-        client.announce_senders_for_test(true);
+        client.announce_for_test(&[HOST_SENDERS]);
         // Verified: routed, and announced once on that socket.
         let (base, server) = announcement_relay("mac-room", ok.clone()).await;
         client
@@ -3738,7 +3759,7 @@ mod tests {
             assert_eq!(server.await.unwrap(), Vec::<String>::new(), "{reply}");
         }
         // The hook off: routed, nothing announced.
-        client.announce_senders_for_test(false);
+        client.announce_for_test(&[]);
         let (base, server) = announcement_relay("mac-room", ok).await;
         client
             .connect_relay_identity_without_pairing(&base, "mac-room")
@@ -4226,7 +4247,7 @@ mod tests {
     fn a_local_link_announces_host_features_after_each_verified_proof() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
         use crate::session_protocol::r9::route::{self, RouteResult};
-        use atem_client::host_features::{HostFeatures, is_host_features};
+        use atem_client::host_features::{HOST_SENDERS, HostFeatures, is_host_features};
         use atem_client::host_route::{HostChallenge, HostRouteRefusal, RelayReply};
         let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
         log.add_host("host-1", 1, &secret("ws host"));
@@ -4236,7 +4257,7 @@ mod tests {
         let _profile = crate::test_profile::use_dir(state.path());
         let mut client = local_client(state.path());
         client.local_route_for_test(handle, "mac-local");
-        client.announce_senders_for_test(true);
+        client.announce_for_test(&[HOST_SENDERS]);
         let mut sent = client.capture_sent_for_test();
         let challenge = || HostChallenge::new("mac-local").to_json().to_string();
         let ok = RelayReply::Ok {
@@ -4292,7 +4313,7 @@ mod tests {
         ));
         assert_eq!(sent.texts(), announced, "again");
         // The hook off: the `ok` counts, nothing is announced.
-        client.announce_senders_for_test(false);
+        client.announce_for_test(&[]);
         assert_eq!(client.local_route_message(&challenge(), at(124_000)), None);
         assert_eq!(sent.texts().len(), 1, "a fresh proof");
         assert!(matches!(

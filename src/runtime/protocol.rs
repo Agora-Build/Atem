@@ -498,12 +498,14 @@ pub struct RuntimeStatus {
     /// and what ends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_senders: Option<String>,
-    /// The runtime runs host senders (`host.senders`, decided at its start:
-    /// the `[host_senders] enabled = true` opt-in, or the debug hook), so it
-    /// keeps the host encryption key file reconciled with its device list:
-    /// `atem status` shows `Host key:` from that file only then.
+    /// The runtime runs the host encryption key's machinery
+    /// (`HostFeatures::host_key`: `host.senders` or `host.native_mail`,
+    /// decided at its start: the `[delegated]` or `[host_senders]` opt-in,
+    /// or the debug hook; designs/offline-tasks.md §3.1), so it keeps the
+    /// key file reconciled with its device list: `atem status` shows `Host
+    /// key:` from that file only then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub senders: bool,
+    pub host_key: bool,
 }
 
 /// What `atem status`'s `Delegated:` line shows.
