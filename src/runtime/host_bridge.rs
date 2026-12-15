@@ -2402,6 +2402,10 @@ impl HostBridge {
                 dump["list_part"] = json!(self.membership.as_ref().is_some_and(|m| {
                     station.fetch.part().holds(m.membership(), self.list_deferral())
                 }));
+                // Natives' native mailbox part (designs/offline-tasks.md
+                // §3.7), as the gate reads it.
+                dump["native_part"] =
+                    json!(self.native_mail_gate().map(|gate| gate.part.dump()));
                 // The acknowledgments' book (Task 36), as committed.
                 if let super::delegated::feeds::Feeds::Loaded(feeds) = &self.work.feeds {
                     dump["acks"] = json!(feeds.acks_dump());

@@ -871,6 +871,17 @@ pub(crate) enum NativePart {
 }
 
 impl NativePart {
+    /// For the state dump: `no_station`, `not_announced`, `open`, or
+    /// `closed: <why>`.
+    pub(crate) fn dump(&self) -> String {
+        match self {
+            NativePart::NoStation => "no_station".into(),
+            NativePart::NotAnnounced => "not_announced".into(),
+            NativePart::Open => "open".into(),
+            NativePart::Closed(why) => format!("closed: {why}"),
+        }
+    }
+
     /// The part as the start view holds it.
     pub(crate) fn gate(&self) -> crate::runtime::delegated::gate::NativeMail {
         use crate::runtime::delegated::gate::NativeMail;

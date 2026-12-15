@@ -179,9 +179,14 @@ impl Rig {
     /// The fake Station online from now on, as a Station is: a thread
     /// answers every call of the host's newest link and announces `heads`
     /// (on a new link at once, then every second), with `cover`, its feed
-    /// covering [`SVC`] first. Then waits until the host's own Station's
-    /// gate is open (its feed read to the announced head, the device list
-    /// holding the announced head).
+    /// covering [`SVC`] first. As a real Station does, it serves a link
+    /// once the host proved on it which host it is, through Astation's
+    /// local proxy (its `heads` carry the host's native mailbox once the
+    /// host announced `host.native_mail` there, designs/offline-tasks.md
+    /// §2.4: natives' gate reads it, §3.7). Then waits until the host's own
+    /// Station's gate is open (its feed read to the announced head, the
+    /// device list holding the announced head, and its native mailbox read
+    /// to its head when it runs one).
     fn station_online(&self, cover: bool) {
         {
             let mut station = self.station();
@@ -189,6 +194,8 @@ impl Rig {
                 let record = station.record_for(SVC, ControlAction::Cover);
                 station.append(record);
             }
+            let atem_id = support::station::atem_id(&self.sandbox.config());
+            station.require_proof(support::astation::ASTATION, &atem_id);
             station.silence_heads(false);
         }
         let station = self.station.clone().expect("the fake Station");
@@ -196,11 +203,16 @@ impl Rig {
         self.gate_open();
     }
 
-    /// Waits until the host's own Station's gate is open (state dump).
+    /// Waits until the host's own Station's gate is open (state dump),
+    /// and its native mailbox's part with it when the host runs one
+    /// (designs/offline-tasks.md §3.7).
     fn gate_open(&self) {
         within("the host's own Station's gate", || {
             let station = dumped(self)["station"].clone();
-            station["feed"]["open"] == true && station["list_part"] == true
+            let native = station["native_part"].as_str();
+            station["feed"]["open"] == true
+                && station["list_part"] == true
+                && native.is_none_or(|part| !part.starts_with("closed"))
         });
     }
 
@@ -1776,6 +1788,18 @@ fn the_deferral_ends_with_the_recovery_wait_and_tasks_are_checked_again() {
     rig.start();
     let mut r = Router::new(&rig.astation);
     let link = r.link;
+    // As a real Station does, it serves the link once the host proved on
+    // it which host it is and announced what it runs, through Astation's
+    // local proxy: its `heads` then carry the host's native mailbox, which
+    // natives' gate reads (designs/offline-tasks.md §3.7).
+    let atem_id = support::station::atem_id(&rig.sandbox.config());
+    rig.station()
+        .require_proof(support::astation::ASTATION, &atem_id);
+    support::station::serve_until_verified(
+        rig.station.as_ref().unwrap(),
+        link,
+        &[support::station::HOST_NATIVE_MAIL],
+    );
     // The Mac launches the session (services wait for the host's first
     // complete read of its feed, ruling T35d, B), and its channel goes: a
     // native channel left open would pass its gate (I.5.8).
