@@ -618,13 +618,10 @@ pub struct HostBridge {
     submitters: HashMap<String, (String, String)>,
     /// Prompts pasted and not reported yet: request id → session.
     prompts: HashMap<String, String>,
-    /// The task prompts this runtime submitted whose user message the chat
-    /// hasn't paired yet: receipt id → its task's mark (`chat.task_turns`,
-    /// `task_turns_bridge`).
-    task_prompts: HashMap<String, crate::chat::session::TaskMark>,
-    /// A payload drop: every session's task turns are marked again from
-    /// the store (`mark_task_turns`).
-    task_marks_stale: bool,
+    /// Task turns' marks (`chat.task_turns`, `task_turns_bridge`): the task
+    /// prompts whose user message the chat hasn't paired yet, and the
+    /// sessions to mark again.
+    task_turns: host_work_bridge::TaskTurns,
     /// The framing tags of the prompts this runtime pasted (`prompt_tags`):
     /// chat-v1 shows them to attachments with `control` only.
     prompt_tags: super::prompt_tags::PromptTags,
@@ -1020,8 +1017,7 @@ impl HostBridge {
             history_key: HistoryKey::random(),
             submitters: HashMap::new(),
             prompts: HashMap::new(),
-            task_prompts: HashMap::new(),
-            task_marks_stale: false,
+            task_turns: Default::default(),
             prompt_tags: Default::default(),
             last_messages: Default::default(),
             view_pauses: Default::default(),
@@ -4999,7 +4995,7 @@ impl HostBridge {
                     request_id: Some(request_id),
                     ..
                 } => {
-                    self.task_prompts.remove(request_id);
+                    self.task_turns.errored(sid, request_id);
                     if self.prompts.remove(request_id).is_some() {
                         let effects = self
                             .host
@@ -5014,7 +5010,7 @@ impl HostBridge {
                     outcome,
                 } => {
                     if let Some(request_id) = request_id {
-                        self.task_prompts.remove(request_id);
+                        self.task_turns.ended(request_id);
                         except = self.submitters.get(request_id).map(|(_, c)| c.clone());
                         if self.prompts.remove(request_id).is_some() {
                             let detail = match outcome {

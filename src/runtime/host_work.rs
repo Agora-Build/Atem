@@ -1359,6 +1359,9 @@ pub struct Dropped {
     pub tasks: usize,
     pub messages: usize,
     pub uploads: usize,
+    /// The sessions those tasks were sent to: their task turns' marks lose
+    /// the prompts (designs/task-results.md §3.4).
+    pub task_sessions: BTreeSet<String>,
 }
 
 /// How long a delegated task's reply text and context are kept after the
@@ -3085,11 +3088,13 @@ impl Store {
             Ok(())
         };
         let mut uploads = BTreeSet::new();
+        let mut task_sessions = BTreeSet::new();
         for id in &due.tasks {
             // One that can't be read is closed as it is.
             let Some(mut record) = self.readable_work(id)? else {
                 continue;
             };
+            task_sessions.insert(record.task.target.session_id.clone());
             record.drop_payload();
             self.save_work(&record)?;
             let reply = tx
@@ -3186,6 +3191,7 @@ impl Store {
             tasks: due.tasks.len(),
             messages: due.messages.len(),
             uploads: removed.len(),
+            task_sessions,
         })
     }
 
@@ -4042,6 +4048,10 @@ mod tests {
             report: None,
         }
     }
+    /// What a payload drop counted: tasks, messages and uploads.
+    fn counts(dropped: Dropped) -> (usize, usize, usize) {
+        (dropped.tasks, dropped.messages, dropped.uploads)
+    }
     fn task() -> WorkRecord {
         let task_id = uuid::Uuid::new_v4().to_string();
         WorkRecord {
@@ -4139,8 +4149,9 @@ mod tests {
             store.task_turns(sid, pg).unwrap(),
             std::slice::from_ref(&turn)
         );
-        // Its payloads dropped: its prompt is gone.
-        store.drop_payloads(100 + PAYLOAD_RETENTION_MS).unwrap();
+        // Its payloads dropped: its prompt is gone, its session named.
+        let dropped = store.drop_payloads(100 + PAYLOAD_RETENTION_MS).unwrap();
+        assert_eq!(dropped.task_sessions, BTreeSet::from([sid.to_string()]));
         let dropped = TaskTurn {
             prompt: Some(String::new()),
             ..turn.clone()
@@ -4974,12 +4985,8 @@ mod tests {
         assert_eq!(open_records(&store.db, "work").unwrap(), 1);
         // A day after it.
         assert_eq!(
-            store.drop_payloads(1_000 + PAYLOAD_RETENTION_MS).unwrap(),
-            Dropped {
-                tasks: 1,
-                messages: 0,
-                uploads: 1,
-            }
+            counts(store.drop_payloads(1_000 + PAYLOAD_RETENTION_MS).unwrap()),
+            (1, 0, 1)
         );
         let kept = store.work(&id).unwrap().unwrap();
         assert_eq!(kept.task.prompt, "");
@@ -5190,12 +5197,8 @@ mod tests {
         // tasks close; the v1 reply and the unresolved one's go with them,
         // the settled delegated replies stay whole.
         assert_eq!(
-            store.drop_payloads(1_000 + PAYLOAD_RETENTION_MS).unwrap(),
-            Dropped {
-                tasks: 4,
-                messages: 0,
-                uploads: 0,
-            }
+            counts(store.drop_payloads(1_000 + PAYLOAD_RETENTION_MS).unwrap()),
+            (4, 0, 0)
         );
         assert_eq!(open_records(&store.db, "work").unwrap(), 0);
         for id in [&v1, &delegated, &unresolved, &late_id] {
@@ -5964,14 +5967,7 @@ mod tests {
         let rows: Vec<i64> = tables.iter().map(|t| count(t)).collect();
         // Nothing is due a millisecond earlier.
         assert_eq!(store.drop_payloads(now - 1).unwrap(), Dropped::default());
-        assert_eq!(
-            store.drop_payloads(now).unwrap(),
-            Dropped {
-                tasks: 4,
-                messages: 2,
-                uploads: 1,
-            }
-        );
+        assert_eq!(counts(store.drop_payloads(now).unwrap()), (4, 2, 1));
         // Every record stays.
         assert_eq!(rows, tables.iter().map(|t| count(t)).collect::<Vec<_>>());
         let work = |r: &WorkRecord| store.work(&r.task.task_id).unwrap().unwrap();
@@ -6120,14 +6116,7 @@ mod tests {
                 launches: vec![],
             }
         );
-        assert_eq!(
-            store.drop_payloads(now).unwrap(),
-            Dropped {
-                tasks: 3,
-                messages: 0,
-                uploads: 1,
-            }
-        );
+        assert_eq!(counts(store.drop_payloads(now).unwrap()), (3, 0, 1));
         assert!(stored_reply(&carried).reply.dropped);
         assert!(!cache(&kept_upload).exists());
         assert_eq!(rows, tables.iter().map(|t| count(t)).collect::<Vec<_>>());
@@ -6238,12 +6227,8 @@ mod tests {
             );
         }
         assert_eq!(
-            store.drop_payloads(now).unwrap(),
-            Dropped {
-                tasks: MAX_RECORDS,
-                messages: 2 * MAX_RECORDS,
-                uploads: 0,
-            }
+            counts(store.drop_payloads(now).unwrap()),
+            (MAX_RECORDS, 2 * MAX_RECORDS, 0)
         );
         assert_eq!(open(), [0; 4]);
         assert!(store.has_room().unwrap());
@@ -6543,12 +6528,8 @@ mod tests {
         other.digest = digest(b"another task");
         assert!(store.enqueue(&other).is_err());
         assert_eq!(
-            store.drop_payloads(100 + PAYLOAD_RETENTION_MS).unwrap(),
-            Dropped {
-                tasks: 1,
-                messages: 1,
-                uploads: 1,
-            }
+            counts(store.drop_payloads(100 + PAYLOAD_RETENTION_MS).unwrap()),
+            (1, 1, 1)
         );
         // Each record keeps every key it had; only the payloads are empty.
         let raw = |sql: &str, id: &str| -> serde_json::Value {

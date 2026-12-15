@@ -554,6 +554,13 @@ impl BrokerSession {
         self.state == SessionState::Running && self.worker.is_some()
     }
 
+    /// Tests: the worker's `message` as this broker takes it.
+    #[cfg(test)]
+    pub fn take_worker_message(&mut self, message: WorkerMsg) {
+        let mut pumped = Pumped::default();
+        self.apply(message, &mut pumped);
+    }
+
     /// The live agent's pid and the start time it was launched with.
     pub fn agent_pid(&self) -> Option<(u32, u64)> {
         let info = &self.worker.as_ref()?.info;

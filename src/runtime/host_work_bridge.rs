@@ -98,6 +98,7 @@ mod delegated_results_pass;
 mod delegated_send_pass;
 #[path = "task_turns_bridge.rs"]
 mod task_turns_bridge;
+pub(super) use task_turns_bridge::TaskTurns;
 #[path = "workspace_bridge.rs"]
 mod workspace_bridge;
 #[path = "workspace_lifecycle.rs"]
@@ -3321,7 +3322,8 @@ impl HostBridge {
         let dropped = store.drop_payloads(now)?;
         // Their prompts go from their turns' marks too
         // (designs/task-results.md §3.4).
-        self.task_marks_stale |= dropped.tasks > 0;
+        self.task_turns
+            .payloads_dropped(dropped.task_sessions.iter().cloned());
         if dropped != Default::default() {
             let count =
                 |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
