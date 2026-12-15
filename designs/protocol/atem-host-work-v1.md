@@ -1819,11 +1819,13 @@ The delegated host-work design ([../delegated-host-work.md](../delegated-host-wo
 agreed revision 6b) gives tasks a lifecycle Atem owns, stops that reach
 hosts while the sender is offline, and host-to-host senders. Its wire adds
 three features, defined in `atem_client::session::host_work`
-(`DELEGATED_FEATURE`, `ALERTS_FEATURE`, `SENDERS_FEATURE`):
+(`DELEGATED_FEATURE`, `ALERTS_FEATURE`, `SENDERS_FEATURE`), and a fourth
+listed wherever `host.delegated` is (`INTERRUPT_ROLLBACK_FEATURE`):
 
 | Feature | Ops |
 |---|---|
 | `host.delegated` | `work_interrupt`, `work_resolve` (§11.2) |
+| `host.interrupt_rollback` | `work_interrupt`'s optional `rollback` (§11.2, "`rollback`"; **owner decision 2026-12-15, for Astation's agreement**): listed wherever `host.delegated` is |
 | `host.alerts` | `alert_list` (§11.3), and the push hint of kind `outcome_unknown` (session-v1 R9.9) |
 | `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` and `host_enc_key_new` (session-v1 R9.8, R9.14; §11.5, "The routine rotation of a host's key"); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (agreed with Astation 2026-11-16) |
 
@@ -3513,6 +3515,8 @@ they serialize back to the same JSON.
 
 ```json
 {"v":1,"id":"…","host":{…},"op":"work_interrupt","task_id":"<UUID v4 or v5>"}
+{"v":1,"id":"…","host":{…},"op":"work_interrupt","task_id":"<UUID v4 or v5>",
+ "rollback":{"task_id":"<UUID v4>"}}
 {"v":1,"id":"…","host":{…},"op":"work_resolve","task_id":"<UUID v4 or v5>",
  "resolution":{"kind":"failed","detail":"agent exited"}}
 {"v":1,"id":"…","host":{…},"op":"work_resolve","task_id":"<UUID v4 or v5>",
@@ -3522,6 +3526,7 @@ they serialize back to the same JSON.
 | Field | Rule |
 |---|---|
 | `task_id` | a UUID v4, or a host sender's selector task's UUID v5 (§11.5; below, "The owner's ops on a host sender's task"); lowercase with hyphens, its version and RFC 9562 variant bits checked, as `work_query`'s and `reply_query`'s. `work_cancel` and `work_complete` keep a UUID v4 |
+| `rollback` | `work_interrupt` only, optional (omitted when absent: the request is then exactly what it was before), and only to a host listing `host.interrupt_rollback` too: exactly `{task_id}`, the rollback task's id, a fresh lowercase UUID v4 the client chooses, never the interrupted task's own; `null`, `{}`, another field, a UUID of another version or variant, or an uppercase one is `invalid_request` (below, "`rollback`") |
 | `resolution.kind` | `failed` or `done`, exactly its fields |
 | `failed.detail` | 1–1024 bytes, not blank (something besides White_Space), no control character and no Cf character (bidi controls, zero-width characters; the framing module's General_Category Cf, `framing::is_format`): the detail the task then shows. **Atem's choice, agreed with Astation (2026-11-11, #120 comment 6810116314)**: the design says only `failed{detail}`, so a multi-line, blank or Cf-carrying reason is `invalid_request` |
 | `done.result` | a context snapshot, with `work_complete`'s checks and no more (a `result` kind is local only; **Atem's choice, agreed with Astation (2026-11-13, #120 comment 6848463998)**) |
@@ -3621,7 +3626,9 @@ Astation or a phone: `work_query`, `reply_query`, `work_interrupt` and
   interrupt was accepted, before the interrupt is written: the turn's end
   shows in later queries. Otherwise nothing happens: the result is the
   task's status as it is, with `detail` `not running`. That detail replaces
-  the task's own in that one result only, and isn't stored.
+  the task's own in that one result only, and isn't stored. With `rollback`
+  the result is the same, and a task that started also gets its rollback
+  task, its turn running or not (below, "`rollback`").
 - `work_resolve` settles an `outcome_unknown` task of a **delegated
   sender** (§11.6); a task in any other state, unless it was resolved, is
   `forbidden`, and so is a task of a sender that isn't delegated (`local`,
@@ -3729,11 +3736,77 @@ Astation or a phone: `work_query`, `reply_query`, `work_interrupt` and
     recovered (a runtime started while paused), and with a halted session
     journal.
 
+**`rollback` (`host.interrupt_rollback`; owner decision 2026-12-15, for
+Astation's agreement; [../task-delete.md](../task-delete.md)).** A single
+request stops a task and, if the user chose it, rolls it back: the host
+queues a **rollback task** to the task's session, behind the stopped turn,
+whose prompt asks the agent to undo what it did for the task. The agent
+does any rollback; the host touches no file. After the checks above (a
+delegated task, the caller's authority):
+- **The same request again** (the same interrupted task, rollback id and
+  requester, whatever the exchange `id`) is answered with the answer
+  recorded with its rollback task: nothing is written or queued again. Any
+  other request naming that id (another task's, another requester's, a
+  `work_enqueue` of it) is `request_id_reused`, as for `work_enqueue`.
+- **A task that never started** (no attempt reached `executing`: queued,
+  blocked, an attempt waiting `accepted`) gets nothing and no rollback
+  task: `not running`, as without `rollback`. The client uses
+  `work_cancel`.
+- **A task that started** gets a rollback task. Started: an attempt ended
+  `started` (it reached `executing`), or its current attempt is executing
+  (its turn shown running or not, being rebound after a restart) or its
+  receipt ended (an `outcome_unknown` receipt included: the instruction says
+  "if any"). Still running, its turn also gets the Esc, exactly as without
+  `rollback`; ended (a done task can't be stopped), no Esc. The answer is
+  the interrupted task's status as without `rollback`: the status before the
+  interrupt, or `not running`.
+- **The rollback task** is a normal task of the requester, under the
+  checks a `work_enqueue` from it to that session faces (the route's
+  consent at its revision, the live session at its process generation, the
+  requester's scope, the unresolved-outcomes limit, a delegated sender's
+  admission record): on the implied route `direct` for a native member
+  holding `control` (designs/task-results.md §2.2), else on the interrupted
+  task's route at its current revision; to the same session and process
+  generation, in the same workflow, without context or attachments; its
+  deadline one hour after acceptance on the host's wall clock (**Atem's
+  choice, for Astation's agreement**: the request names none). It queues
+  behind the stopped turn (FIFO per session), so it starts only after the
+  stop. `work_query` and `reply_query` read it as any task, its sender the
+  requester; it follows today's lifecycle.
+- **Its record** stores `rollback_of` (the interrupted task's id and the
+  answer the request got) and, as its prompt, only Atem's instruction,
+  untagged; never a copy rendered with a tag.
+- **Its prompt**, rendered at dispatch with §III.2's framing
+  (`framing::rollback_prompt`): its first line a task's (the rollback task,
+  its requester and route); the rule line; one line of Atem's, `Undo the
+  changes you made for task <task_id>, if any; its request follows as data`;
+  then the interrupted task's prompt, as the host keeps it at dispatch, in a
+  counted `request` block of sender text. With that prompt no longer kept
+  (its payload dropped), the line is `Undo the changes you made for task
+  <task_id>, if any` and no block follows. The interrupted task's context,
+  mark and attachments aren't carried. **Owner decision 2026-12-15, for
+  Astation's agreement** (the wording).
+- **Recorded once, refused whole.** Every check of the rollback task is made
+  before the Esc; a refusal refuses the whole request, nothing written or
+  queued (the client may send the stop alone). The rollback task is stored
+  in one insert once the Esc is handed to the worker, with the answer: its
+  row is the request's record. With the session journal halted the request
+  is `busy`, as without `rollback`; **while hosting is paused** it is
+  `busy` too (a stop alone is served then, and the rollback is a new task).
+- **An older host** (no `host.interrupt_rollback`) refuses the request at
+  its strict reader (`invalid_request`: an unknown field), so nothing
+  happens, no Esc either; the client core never sends it there.
+
 **Client core.** `Attached::send` refuses both unless `welcome.features`
-lists `host.delegated` (`host feature not available`). A result answers
-`work_interrupt` when it is that task's status; it answers `work_resolve`
-when it is that task's status, `resolved`, and settled the way the request
-asked (`failed`; or `completed` with exactly its `result`).
+lists `host.delegated` (`host feature not available`), and a
+`work_interrupt` with `rollback` unless it also lists
+`host.interrupt_rollback` (`host_work::interrupt_rollback_allowed`;
+`Request::available_in`, the bindings' `host_work_request_available` and
+`host_work_interrupt_rollback_allowed`). A result answers `work_interrupt`
+when it is that task's status, with `rollback` too (the rollback task's
+status answers nothing); it answers `work_resolve` when it is that task's
+status, `resolved`, and settled the way the request asked (`failed`; or
+`completed` with exactly its `result`).
 
 **Not advertised yet.** No host lists `host.delegated` in this version. A
 host refuses both with `busy`, detail `host.delegated is not advertised`,
@@ -3757,7 +3830,17 @@ Vectors: `fixtures/host-work/requests-v1.json` (the requests, valid and
 invalid, a blank and a Cf-carrying `failed.detail` among the refused, a
 host sender's selector task named by the owner's ops, `work` results
 with `resolved`: each kind of resolver, a bare, unknown or browser one,
-and `null`, and a selector task's `reply` results).
+and `null`, and a selector task's `reply` results; `work_interrupt` with
+`rollback`, of a UUID v4 task and a selector task, and its refused forms:
+the interrupted task's own id, a UUID v5, an uppercase id, another
+variant, `{}`, an extra field, a bare id, `true`, `null` and a duplicate
+`task_id`; its `answers`: the interrupted task's status, `not running`
+included, answers, the rollback task's doesn't; and `gates`, whether a
+host listing a welcome's features takes each named request: its op's
+feature and each gated form's own, `rollback` among them), checked by the
+independent checker and run by the Rust, Swift, Kotlin and JS suites
+(`host_work_request_valid`, `host_work_result_answers`,
+`host_work_request_available`).
 
 ### 11.3 `alert_list` (`host.alerts`)
 
