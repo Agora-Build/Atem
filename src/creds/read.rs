@@ -476,14 +476,14 @@ impl Reader<'_> {
     }
 
     fn fetch_manifests(&self, manifests: &mut Manifests, scopes: &[Hash32]) -> Result<(), Failure> {
-        if scopes.is_empty() {
-            return Ok(());
-        }
-        let served = self.station.manifests(scopes).map_err(Failure::station)?;
-        for scope in scopes {
-            manifests.asked.push(scope.0);
-            if let Some(m) = served.get(&scope.0) {
-                manifests.served.insert(scope.0, m.clone());
+        // At most `wire::MAX_SCOPES` a request (`list --all` may ask more).
+        for chunk in scopes.chunks(super::station::wire::MAX_SCOPES) {
+            let served = self.station.manifests(chunk).map_err(Failure::station)?;
+            for scope in chunk {
+                manifests.asked.push(scope.0);
+                if let Some(m) = served.get(&scope.0) {
+                    manifests.served.insert(scope.0, m.clone());
+                }
             }
         }
         Ok(())

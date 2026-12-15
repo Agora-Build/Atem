@@ -152,7 +152,21 @@ fn the_current_repository_names_the_project() {
         &repo,
         Some(&doc),
     );
-    assert_ne!(ran.code, 0);
+    // clap's own usage error: exit 2, told apart from "not found" by its
+    // stderr.
+    assert_eq!(ran.code, 2, "{ran:?}");
+    assert!(ran.stderr.starts_with("error:"), "{ran:?}");
+    let (ran, _) = run(
+        &sandbox,
+        &["cred", "get", "NOWHERE", "--global"],
+        &repo,
+        Some(&doc),
+    );
+    assert_eq!(ran.code, 2, "{ran:?}");
+    assert_eq!(
+        ran.stderr,
+        "atem cred: NOWHERE not found in this project or global\n"
+    );
 }
 
 /// The vectors' 13 whole reads through the binary: the floor each starts

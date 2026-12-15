@@ -554,7 +554,7 @@ fn the_station_failing_and_what_it_omits() {
     assert_eq!(&*found.value, "sk-o");
 
     // No directory on the Station: exit 3, nothing else asked.
-    let station = FileStation::new(json!({"device": [{"directory": null, "grants": []}]}));
+    let station = FileStation::new(json!({"device": [{"v": 1, "directory": null, "grants": []}]}));
     let failure = host
         .reader(&station, &account.device)
         .get(&order, "OPENAI_API_KEY")
@@ -918,5 +918,198 @@ fn the_messages_name_the_scope_and_the_reason() {
     assert_eq!(
         cmd::message(&f, None),
         "integrity failure (mismatch): directory counter 7 is below this host's floor 8"
+    );
+}
+
+/// The proposal's examples (e2e-encryption.md "The Station's credentials
+/// read API") are the wire: each JSON example is exactly one of its bodies
+/// (read, then written back unchanged), each request one a Station takes,
+/// each answer one a host reads; and the stand-in answers the example
+/// requests in the examples' shapes, with the vectors' texts.
+#[test]
+fn the_proposals_examples_are_the_wire() {
+    use super::station::wire;
+    fn same<T: serde::Serialize + serde::de::DeserializeOwned>(v: &Value) -> bool {
+        serde_json::from_value::<T>(v.clone())
+            .ok()
+            .and_then(|t| serde_json::to_value(t).ok())
+            .as_ref()
+            == Some(v)
+    }
+    let design = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("designs/e2e-encryption.md"),
+    )
+    .unwrap();
+    let start = design
+        .find("### The Station's credentials read API (Atem's proposal")
+        .unwrap();
+    let end = start + design[start..].find("\n### Commands").unwrap();
+    for path in [wire::DEVICE_PATH, wire::READ_PATH] {
+        assert!(design[start..end].contains(path), "{path}");
+    }
+    let blocks: Vec<&str> = design[start..end]
+        .split("```json\n")
+        .skip(1)
+        .map(|b| b.split("\n```").next().unwrap())
+        .collect();
+    let mut kinds = Vec::new();
+    let mut requests = Vec::new();
+    for block in &blocks {
+        let value: Value = serde_json::from_str(block).unwrap();
+        let kind = if value.get("form").is_some() {
+            assert!(same::<wire::ReadRequest>(&value), "{block}");
+            wire::parse_request(block.as_bytes()).unwrap();
+            requests.push(*block);
+            "request"
+        } else if value.get("error").is_some() {
+            assert!(same::<wire::ErrorBody>(&value), "{block}");
+            assert!(wire::read_answer(400, block.as_bytes()).is_err());
+            "error"
+        } else if value.get("grants").is_some() {
+            assert!(same::<wire::DeviceResponse>(&value), "{block}");
+            wire::device_answer(200, block.as_bytes()).unwrap();
+            "device"
+        } else {
+            assert!(same::<wire::ReadResponse>(&value), "{block}");
+            wire::read_answer(200, block.as_bytes()).unwrap();
+            "read"
+        };
+        kinds.push(kind);
+    }
+    assert_eq!(
+        kinds,
+        [
+            "device", "request", "read", "request", "read", "request", "read", "error"
+        ]
+    );
+    // The stand-in, holding the vectors' first whole read, answers the
+    // examples' requests with the examples' shapes and texts.
+    let v = scenario::vectors();
+    let station = FileStation::new(scenario::read_case_doc(&v, &v["reads"][0]));
+    for (request, example) in requests.iter().zip([blocks[2], blocks[4], blocks[6]]) {
+        let (status, body) = station.serve(request.as_bytes());
+        assert_eq!(status, 200);
+        let answer: Value = serde_json::from_slice(&body).unwrap();
+        let example: Value = serde_json::from_str(example).unwrap();
+        for field in ["manifests", "rows"] {
+            let keys = |x: &Value| {
+                x.get(field)
+                    .and_then(Value::as_object)
+                    .map(|m| m.keys().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default()
+            };
+            assert!(
+                keys(&example).iter().all(|k| keys(&answer).contains(k)),
+                "{request}"
+            );
+        }
+        if let Some(rows) = example["rows"].as_object() {
+            for (name, row) in rows {
+                let served = &answer["rows"][name];
+                assert_eq!(served["name"], row["name"]);
+                assert_eq!(served.get("value"), row.get("value"), "{request}");
+            }
+        }
+    }
+}
+
+/// An answer outside the wire, and every refusal, is the Station
+/// unavailable (exit 1) with its status and code; a Station refuses a
+/// request outside it (400).
+#[test]
+fn an_answer_or_request_outside_the_wire() {
+    use super::station::wire::{self, device_answer, parse_request, read_answer};
+    let refused = device_answer(403, br#"{"error":"forbidden","detail":"removed"}"#).unwrap_err();
+    assert_eq!(refused.0, "GET device refused: 403 forbidden (removed)");
+    assert!(
+        read_answer(500, b"")
+            .unwrap_err()
+            .0
+            .contains("500 no error body")
+    );
+    assert!(
+        read_answer(200, br#"{"v":2}"#)
+            .unwrap_err()
+            .0
+            .contains("another version")
+    );
+    assert!(
+        read_answer(200, b"nope")
+            .unwrap_err()
+            .0
+            .contains("isn't JSON")
+    );
+    let huge = vec![b' '; wire::MAX_RESPONSE_BYTES + 1];
+    assert!(device_answer(200, &huge).unwrap_err().0.contains("over"));
+    let grant =
+        json!({"signed": {"statement": "", "signature": ""}, "encapped_key": "", "ciphertext": ""});
+    let many = json!({"v": 1, "directory": null, "grants": vec![grant; wire::MAX_GRANTS + 1]});
+    assert!(device_answer(200, many.to_string().as_bytes()).is_err());
+    assert!(read_answer(200, br#"{"v":1,"manifests":{"x":1}}"#).is_err());
+    // Unknown response fields are ignored; signed data alone decides.
+    assert!(read_answer(200, br#"{"v":1,"later":true}"#).is_ok());
+
+    let h = |b: u8| format!("{b:02x}").repeat(32);
+    let manifests = |n: usize| {
+        json!({"v": 1, "form": "manifests", "scopes": (0..n).map(|i| h(i as u8)).collect::<Vec<_>>()})
+            .to_string()
+    };
+    assert!(parse_request(manifests(64).as_bytes()).is_ok());
+    for (bad, why) in [
+        (manifests(65), "1 to 64"),
+        (manifests(0), "1 to 64"),
+        (
+            json!({"v": 1, "form": "manifests", "scopes": [h(1), h(1)]}).to_string(),
+            "twice",
+        ),
+        (
+            json!({"v": 1, "form": "manifests", "scopes": [h(0xab).to_uppercase()]}).to_string(),
+            "lowercase hex",
+        ),
+        (
+            json!({"v": 2, "form": "manifests", "scopes": [h(1)]}).to_string(),
+            "v is 1",
+        ),
+        (
+            json!({"v": 1, "form": "manifests", "scopes": [h(1)], "device": "x"}).to_string(),
+            "unknown field",
+        ),
+        (
+            json!({"v": 1, "form": "everything"}).to_string(),
+            "unknown form",
+        ),
+        (
+            json!({"v": 1, "form": "names", "scope": h(1), "names": []}).to_string(),
+            "1 to 1024",
+        ),
+        (
+            json!({"v": 1, "form": "value", "scope": h(1)}).to_string(),
+            "another type",
+        ),
+    ] {
+        let refused = parse_request(bad.as_bytes()).unwrap_err();
+        assert!(refused.contains(why), "{bad}: {refused}");
+        let station = FileStation::new(json!({}));
+        let (status, body) = station.serve(bad.as_bytes());
+        assert_eq!(status, 400, "{bad}");
+        assert!(String::from_utf8_lossy(&body).contains("invalid_request"));
+    }
+    // Through the read: a refusing Station is exit 1, its status named.
+    let account = Account::new();
+    let host = Host::new();
+    let mut doc = found_in_project(&account);
+    doc["refuse"] = json!({"status": 403, "error": "forbidden"});
+    let station = FileStation::new(doc);
+    let failure = host
+        .reader(&station, &account.device)
+        .get(&[Scope::Global], "OPENAI_API_KEY")
+        .unwrap_err();
+    assert_eq!(
+        (failure.exit, failure.code.as_str()),
+        (1, "cred_unavailable")
+    );
+    assert_eq!(
+        failure.detail,
+        "the Station: GET device refused: 403 forbidden"
     );
 }

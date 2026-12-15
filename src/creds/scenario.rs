@@ -130,9 +130,10 @@ pub fn read_case_doc(v: &Value, case: &Value) -> Value {
         .iter()
         .map(|i| grant_hex(&v["grants"][i.as_u64().unwrap() as usize]))
         .collect();
-    let mut device = vec![json!({"directory": signed_hex(&case["directory"]), "grants": grants})];
+    let mut device =
+        vec![json!({"v": 1, "directory": signed_hex(&case["directory"]), "grants": grants})];
     if let Some(again) = case.get("refetch") {
-        device.push(json!({"directory": signed_hex(again), "grants": grants}));
+        device.push(json!({"v": 1, "directory": signed_hex(again), "grants": grants}));
     }
     let scope = s(&case["scope_hmac"]);
     let global = &v["manifests"][0];
@@ -413,7 +414,7 @@ pub fn scenario_doc(account: &Account, scopes: &[ScenarioScope], index_grant: bo
     .unwrap()
     .encode();
     json!({
-        "device": [{"directory": account.sign(StatementKind::Directory, &directory), "grants": grants}],
+        "device": [{"v": 1, "directory": account.sign(StatementKind::Directory, &directory), "grants": grants}],
         "manifests": manifests,
         "rows": rows,
     })

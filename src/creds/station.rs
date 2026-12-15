@@ -1,28 +1,25 @@
 //! The Station's credentials API as the host's read path calls it
-//! (e2e-encryption.md "Reading" steps 2, 5 and 6; Astation's
-//! `/api/cred/v1`, Atem #236): `GET device` (the directory and this
-//! device's credential grants) and `POST read` in its three forms
-//! (manifests only, one row with its value, display names only). The API
-//! is Astation's; a host calls it with its pairing session, as its other
-//! relay calls (`Authorization: session <id>`, `?id=<instance_id>`).
+//! (e2e-encryption.md "Reading" steps 2, 5 and 6, and "The Station's
+//! credentials read API", Atem's proposal for Astation's agreement, #236):
+//! `GET /api/cred/v1/device` (the directory and this device's credential
+//! grants) and `POST /api/cred/v1/read` in its three forms (manifests only,
+//! one row with its value, display names only), with the host's pairing
+//! session as its other relay calls (`Authorization: session <id>`,
+//! `?id=<instance_id>`).
 //!
-//! **No HTTP binding yet.** #236 names the two host endpoints but not their
-//! wire (paths beyond `/api/cred/v1`, request bodies, response fields, how
-//! `POST read` asks for its manifest-only and display-name-only forms, the
-//! status codes of a refusal), so atem doesn't call them: [`unavailable`]
-//! says so, exit 1 (`cred_unavailable`). Everything above this trait is
-//! built and runs against [`FileStation`], the debug builds' stand-in
-//! (`ATEM_TEST_CRED_STATION`), which the vectors' reads, `cred_get` and
-//! `resolve_anthropic` cases drive end to end.
+//! [`wire`] is the proposal's wire: its request and response bodies, its
+//! bounds, and the reader of an answer ([`wire::device_answer`],
+//! [`wire::read_answer`]: the status, the size, the version, the fields).
+//! **No HTTP binding yet:** the proposal isn't agreed, so a release build
+//! calls nothing and a read stops at the fetch with exit 1 ([`API_PENDING`]).
+//! Debug builds and the tests answer through [`FileStation`], which serves
+//! every request in the proposal's exact bodies and reads every answer with
+//! the same reader an HTTP binding will use: the reference for the shapes.
 //!
-//! What the trait carries is the design's: statements as `SignedWire`
-//! (base64 of the exact bytes and of `r ‖ s`), grants as `GrantWire`, a
-//! `c1.` value as its text, hmacs keyed as the reader asked. A Station
-//! labels each answer with what it was asked for (a manifest by its
-//! scope, a row by its scope and name), and the reader checks the
-//! statement's own fields against what it asked: a manifest of another
-//! scope served for this one is the shared core's refusal, not a missing
-//! manifest.
+//! A Station labels each answer with what it was asked for (a manifest by
+//! its scope, a row by its name), and the reader checks the statement's own
+//! fields against what it asked: a manifest of another scope served for
+//! this one is the shared core's refusal, not a missing manifest.
 use std::collections::BTreeMap;
 
 use atem_client::encoding::Hash32;
@@ -55,7 +52,8 @@ pub struct NameView {
     pub name: String,
 }
 
-/// The Station unreachable or refusing: exit 1 (`cred_unavailable`).
+/// The Station unreachable, refusing, or answering outside the wire:
+/// exit 1 (`cred_unavailable`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StationError(pub String);
 
@@ -69,16 +67,17 @@ impl std::fmt::Display for StationError {
 pub trait CredStation {
     /// `GET device`.
     fn device(&self) -> Result<DeviceView, StationError>;
-    /// `POST read`, manifests only, of `scopes`: each manifest served,
-    /// keyed by the scope it was served for. The Station serves one only
-    /// for a scope this device is granted at its current kid, and logs no
-    /// fetch.
+    /// `POST read`, manifests only, of `scopes` (at most
+    /// [`wire::MAX_SCOPES`]): each manifest served, keyed by the scope it
+    /// was served for. The Station serves one only for a scope this device
+    /// is granted at its current kid, and logs no fetch.
     fn manifests(&self, scopes: &[Hash32]) -> Result<BTreeMap<[u8; 32], SignedWire>, StationError>;
     /// `POST read`, the one row of `name` in `scope`, its value included
     /// (the Station logs this fetch); `None` when it doesn't come.
     fn row(&self, scope: &Hash32, name: &Hash32) -> Result<Option<RowView>, StationError>;
-    /// `POST read`, display names only, of `names` in `scope`: each served,
-    /// keyed by the name it was served for (no value; no fetch logged).
+    /// `POST read`, display names only, of `names` in `scope` (at most
+    /// [`wire::MAX_NAMES`]): each served, keyed by the name it was served
+    /// for (no value; no fetch logged).
     fn names(
         &self,
         scope: &Hash32,
@@ -87,26 +86,254 @@ pub trait CredStation {
 }
 
 /// Why a host can't fetch credentials until the Station's credentials API
-/// has a wire both sides agreed (this module's docs).
-pub const API_PENDING: &str = "the Station's credentials API (/api/cred/v1: GET device, POST read) has no agreed wire yet, so atem can't fetch credentials from it (Atem #236)";
+/// is agreed and built (this module's docs).
+pub const API_PENDING: &str = "the Station's credentials API (/api/cred/v1: GET device, POST read) isn't agreed yet (Atem's proposal in e2e-encryption.md, #236), so atem can't fetch credentials from it";
 
-/// The Station's answers from a JSON document, every request recorded: the
-/// debug builds' stand-in for the API (`ATEM_TEST_CRED_STATION=<file>`,
-/// the file read once when a command starts, its requests appended to
-/// `<file>.fetches`), and the unit tests'. The document:
+/// The Station's credentials read API as Atem proposes it (e2e-encryption.md
+/// "The Station's credentials read API"): bodies, bounds and the reader of
+/// an answer. Statements travel as `SignedWire` and grants as `GrantWire`
+/// (the shared core's `Signed` and `SealedGrant`, RFC 4648 standard base64
+/// with padding, as steps 0–2a); hmacs as 64 lowercase hex characters; a
+/// `c1.` text as itself.
+#[cfg_attr(
+    not(debug_assertions),
+    allow(
+        dead_code,
+        reason = "release builds have no binding of the API yet: only the stand-in reads it"
+    )
+)]
+pub mod wire {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Serialize};
+
+    use super::{DeviceView, StationError};
+    use crate::memory::grant::GrantWire;
+    use crate::memory::statements::SignedWire;
+
+    /// The wire's version, in every body.
+    pub const VERSION: u64 = 1;
+    /// `GET`, the directory and this device's grants.
+    #[allow(dead_code, reason = "the HTTP binding calls it once the API is agreed")]
+    pub const DEVICE_PATH: &str = "/api/cred/v1/device";
+    /// `POST`, manifests, a value or display names.
+    #[allow(dead_code, reason = "the HTTP binding calls it once the API is agreed")]
+    pub const READ_PATH: &str = "/api/cred/v1/read";
+    /// The most scopes one manifest-only read names.
+    pub const MAX_SCOPES: usize = 64;
+    /// The most names one display-name-only read names (a manifest's most).
+    pub const MAX_NAMES: usize = 1024;
+    /// The most grants a `GET device` carries.
+    pub const MAX_GRANTS: usize = 2048;
+    /// The largest request body a Station takes (413 above it).
+    pub const MAX_REQUEST_BYTES: usize = 256 << 10;
+    /// The largest response body a host reads (it refuses a larger one
+    /// unread: exit 1). A statement is at most 256 KiB
+    /// (`statements::MAX_STATEMENT_BYTES`), refused by the core before its
+    /// fields are decoded.
+    pub const MAX_RESPONSE_BYTES: usize = 16 << 20;
+
+    /// `GET device`'s 200 body.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DeviceResponse {
+        pub v: u64,
+        /// `null` before the account's first directory.
+        pub directory: Option<SignedWire>,
+        pub grants: Vec<GrantWire>,
+    }
+
+    /// `POST read`'s body: the version and one form.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ReadRequest {
+        pub v: u64,
+        #[serde(flatten)]
+        pub form: ReadForm,
+    }
+
+    /// What a `POST read` asks for.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "form", rename_all = "snake_case")]
+    pub enum ReadForm {
+        /// Manifests only, of 1 to 64 scopes (no fetch logged).
+        Manifests { scopes: Vec<String> },
+        /// Display names only, of 1 to 1,024 names in one scope (no fetch
+        /// logged).
+        Names { scope: String, names: Vec<String> },
+        /// One name's row with its value (one fetch logged per row served).
+        Value { scope: String, name: String },
+    }
+
+    /// One row as `POST read` serves it: the signed row, its display name's
+    /// `c1.` text, and (the `value` form only) its value's.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RowWire {
+        pub row: SignedWire,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub value: Option<String>,
+        pub name: String,
+    }
+
+    /// `POST read`'s 200 body: `manifests` keyed by `scope_hmac` (the
+    /// `manifests` form), or `rows` keyed by `name_hmac` (the `names` and
+    /// `value` forms); what isn't served is left out.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ReadResponse {
+        pub v: u64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub manifests: BTreeMap<String, SignedWire>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub rows: BTreeMap<String, RowWire>,
+    }
+
+    /// Every refusal's body.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ErrorBody {
+        pub error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub detail: Option<String>,
+    }
+
+    /// 64 lowercase hex characters (an hmac on the wire).
+    pub fn hmac_ok(text: &str) -> bool {
+        text.len() == 64
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    impl ReadRequest {
+        /// What a Station refuses with 400 `invalid_request`: another
+        /// version, an hmac that isn't 64 lowercase hex characters, none or
+        /// too many asked, one asked twice.
+        pub fn check(&self) -> Result<(), String> {
+            if self.v != VERSION {
+                return Err(format!("v is {VERSION}"));
+            }
+            let (asked, most): (Vec<&String>, usize) = match &self.form {
+                ReadForm::Manifests { scopes } => (scopes.iter().collect(), MAX_SCOPES),
+                ReadForm::Names { scope, names } => {
+                    if !hmac_ok(scope) {
+                        return Err("scope isn't 64 lowercase hex characters".into());
+                    }
+                    (names.iter().collect(), MAX_NAMES)
+                }
+                ReadForm::Value { scope, name } => (vec![scope, name], 2),
+            };
+            if asked.is_empty() || asked.len() > most {
+                return Err(format!("1 to {most} hmacs a request"));
+            }
+            if let Some(bad) = asked.iter().find(|h| !hmac_ok(h)) {
+                return Err(format!("{bad:?} isn't 64 lowercase hex characters"));
+            }
+            let mut sorted = asked.clone();
+            sorted.sort();
+            sorted.dedup();
+            if sorted.len() != asked.len() && !matches!(self.form, ReadForm::Value { .. }) {
+                return Err("an hmac asked twice".into());
+            }
+            Ok(())
+        }
+    }
+
+    /// A `POST read` body as a Station reads it: a JSON object of exactly
+    /// its form's fields (`v`, `form`, then `scopes`, `scope` and `names`,
+    /// or `scope` and `name`), then [`ReadRequest::check`]; the reason for
+    /// a 400 `invalid_request` otherwise.
+    pub fn parse_request(body: &[u8]) -> Result<ReadRequest, String> {
+        let value: serde_json::Value =
+            serde_json::from_slice(body).map_err(|_| "not JSON".to_string())?;
+        let object = value.as_object().ok_or("not a JSON object")?;
+        let fields: &[&str] = match object.get("form").and_then(|f| f.as_str()) {
+            Some("manifests") => &["v", "form", "scopes"],
+            Some("names") => &["v", "form", "scope", "names"],
+            Some("value") => &["v", "form", "scope", "name"],
+            _ => return Err("an unknown form".into()),
+        };
+        if let Some(unknown) = object.keys().find(|k| !fields.contains(&k.as_str())) {
+            return Err(format!("an unknown field {unknown:?}"));
+        }
+        let request: ReadRequest =
+            serde_json::from_value(value).map_err(|e| format!("a field of another type ({e})"))?;
+        request.check()?;
+        Ok(request)
+    }
+
+    /// An answer's body, once its status and size are checked: a 200's, or
+    /// the Station's refusal in words (`<status> <error>[: <detail>]`).
+    fn answer_body(
+        what: &str,
+        status: u16,
+        body: &[u8],
+    ) -> Result<serde_json::Value, StationError> {
+        if body.len() > MAX_RESPONSE_BYTES {
+            return Err(StationError(format!(
+                "{what}: an answer over {MAX_RESPONSE_BYTES} bytes"
+            )));
+        }
+        if status != 200 {
+            let refused = serde_json::from_slice::<ErrorBody>(body)
+                .map(|e| match e.detail {
+                    Some(detail) => format!("{} ({detail})", e.error),
+                    None => e.error,
+                })
+                .unwrap_or_else(|_| "no error body".into());
+            return Err(StationError(format!("{what} refused: {status} {refused}")));
+        }
+        let value: serde_json::Value = serde_json::from_slice(body)
+            .map_err(|_| StationError(format!("{what}: an answer that isn't JSON")))?;
+        if value.get("v").and_then(serde_json::Value::as_u64) != Some(VERSION) {
+            return Err(StationError(format!(
+                "{what}: an answer of another version than {VERSION}"
+            )));
+        }
+        Ok(value)
+    }
+
+    /// `GET device`'s answer (`status`, `body`) as the read takes it.
+    pub fn device_answer(status: u16, body: &[u8]) -> Result<DeviceView, StationError> {
+        let value = answer_body("GET device", status, body)?;
+        let answer: DeviceResponse = serde_json::from_value(value)
+            .map_err(|e| StationError(format!("GET device: an answer outside the wire ({e})")))?;
+        if answer.grants.len() > MAX_GRANTS {
+            return Err(StationError(format!(
+                "GET device: more than {MAX_GRANTS} grants"
+            )));
+        }
+        Ok(DeviceView {
+            directory: answer.directory,
+            grants: answer.grants,
+        })
+    }
+
+    /// `POST read`'s answer (`status`, `body`) as the read takes it.
+    pub fn read_answer(status: u16, body: &[u8]) -> Result<ReadResponse, StationError> {
+        let value = answer_body("POST read", status, body)?;
+        serde_json::from_value(value)
+            .map_err(|e| StationError(format!("POST read: an answer outside the wire ({e})")))
+    }
+}
+
+/// The Station's side of the proposal over a JSON document of what it
+/// holds, every request served in the wire's exact bodies and every answer
+/// read back with the wire's reader: the debug builds' stand-in for the API
+/// (`ATEM_TEST_CRED_STATION=<file>`, the file read once when a command
+/// starts, each request appended to `<file>.fetches`), and the unit
+/// tests'. The document is made of the wire's own objects:
 ///
 /// ```text
 /// {"unreachable"?: "<why>",
-///  "device": [{"directory": SignedWire | null, "grants": [GrantWire]}, …],
-///  "manifests": {"<scope_hmac hex>": SignedWire},
-///  "rows": {"<scope_hmac hex>": {"<name_hmac hex>": {"row": SignedWire, "value": "c1.…", "name": "c1.…"}}}}
+///  "refuse"?: {"status": 403, "error": "forbidden", "detail"?: "…"},
+///  "device": [<GET device's 200 body>, …],
+///  "manifests": {"<scope_hmac>": SignedWire},
+///  "rows": {"<scope_hmac>": {"<name_hmac>": {"row": SignedWire, "value": "c1.…", "name": "c1.…"}}}}
 /// ```
 ///
 /// The n-th `GET device` of a process answers `device[n]` (the last one
-/// again past the end); a manifest or row the document doesn't hold
-/// doesn't come; `unreachable` fails every request with its text. Each
-/// request is recorded as a line: `device`, `manifests <hex>,…`,
-/// `row <scope hex> <name hex>` (a value fetched), `names <scope hex> <n>`.
+/// again past the end); a manifest or row the document doesn't hold isn't
+/// served; `unreachable` fails every request with its text (no answer),
+/// `refuse` answers every one with its status and error body. Each request
+/// is recorded as a line: `device`, `manifests <hex>,…`, `row <scope hex>
+/// <name hex>` (a value fetched), `names <scope hex> <n>`.
 #[cfg(any(test, debug_assertions))]
 pub struct FileStation {
     doc: serde_json::Value,
@@ -146,6 +373,8 @@ impl FileStation {
         self.fetches.lock().map(|f| f.clone()).unwrap_or_default()
     }
 
+    /// Records `line`; fails as an unreachable Station when the document
+    /// says so.
     fn record(&self, line: String) -> Result<(), StationError> {
         if let Some(path) = &self.log {
             use std::io::Write;
@@ -166,9 +395,116 @@ impl FileStation {
         Ok(())
     }
 
-    fn parse<T: serde::de::DeserializeOwned>(value: &serde_json::Value) -> Result<T, StationError> {
-        serde_json::from_value(value.clone())
-            .map_err(|e| StationError(format!("the test Station's document: {e}")))
+    /// The document's refusal, as its status and body.
+    fn refusal(&self) -> Option<(u16, Vec<u8>)> {
+        let refuse = self.doc.get("refuse")?;
+        let status = refuse["status"].as_u64().unwrap_or(403) as u16;
+        let body = wire::ErrorBody {
+            error: refuse["error"].as_str().unwrap_or("forbidden").into(),
+            detail: refuse["detail"].as_str().map(str::to_string),
+        };
+        Some((status, serde_json::to_vec(&body).unwrap_or_default()))
+    }
+
+    /// `GET device` served: its status and body.
+    fn serve_device(&self) -> (u16, Vec<u8>) {
+        if let Some(refused) = self.refusal() {
+            return refused;
+        }
+        let n = self
+            .devices
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let answers = self.doc["device"].as_array().cloned().unwrap_or_default();
+        match answers.get(n).or(answers.last()) {
+            Some(answer) => (200, answer.to_string().into_bytes()),
+            None => error(503, "unavailable"),
+        }
+    }
+
+    /// `POST read` served from its exact body: its status and body.
+    fn serve_read(&self, request: &[u8]) -> (u16, Vec<u8>) {
+        if let Some(refused) = self.refusal() {
+            return refused;
+        }
+        if request.len() > wire::MAX_REQUEST_BYTES {
+            return error(413, "too_large");
+        }
+        let request = match wire::parse_request(request) {
+            Ok(request) => request,
+            Err(why) => return error_with(400, "invalid_request", Some(why)),
+        };
+        let mut answer = wire::ReadResponse {
+            v: wire::VERSION,
+            ..Default::default()
+        };
+        let row = |scope: &str, name: &str| -> Option<wire::RowWire> {
+            serde_json::from_value(self.doc["rows"].get(scope)?.get(name)?.clone()).ok()
+        };
+        match request.form {
+            wire::ReadForm::Manifests { scopes } => {
+                for scope in scopes {
+                    if let Some(Ok(m)) = self.doc["manifests"]
+                        .get(&scope)
+                        .map(|m| serde_json::from_value(m.clone()))
+                    {
+                        answer.manifests.insert(scope, m);
+                    }
+                }
+            }
+            wire::ReadForm::Names { scope, names } => {
+                for name in names {
+                    if let Some(mut served) = row(&scope, &name) {
+                        served.value = None;
+                        answer.rows.insert(name, served);
+                    }
+                }
+            }
+            wire::ReadForm::Value { scope, name } => {
+                if let Some(served) = row(&scope, &name) {
+                    answer.rows.insert(name, served);
+                }
+            }
+        }
+        (
+            200,
+            serde_json::to_vec(&answer).unwrap_or_else(|_| b"{}".to_vec()),
+        )
+    }
+
+    /// `POST read` of `form`: the body sent, served, and its answer read.
+    fn read(&self, form: wire::ReadForm) -> Result<wire::ReadResponse, StationError> {
+        let request = wire::ReadRequest {
+            v: wire::VERSION,
+            form,
+        };
+        let body =
+            serde_json::to_vec(&request).map_err(|e| StationError(format!("POST read: {e}")))?;
+        let (status, answer) = self.serve_read(&body);
+        wire::read_answer(status, &answer)
+    }
+}
+
+/// A refusal's status and body.
+#[cfg(any(test, debug_assertions))]
+fn error(status: u16, code: &str) -> (u16, Vec<u8>) {
+    error_with(status, code, None)
+}
+
+#[cfg(any(test, debug_assertions))]
+fn error_with(status: u16, code: &str, detail: Option<String>) -> (u16, Vec<u8>) {
+    let body = wire::ErrorBody {
+        error: code.into(),
+        detail,
+    };
+    (status, serde_json::to_vec(&body).unwrap_or_default())
+}
+
+/// The stand-in's `POST read`, for the tests: the status and body it
+/// answers `request` (its exact bytes) with.
+#[cfg(test)]
+impl FileStation {
+    pub fn serve(&self, request: &[u8]) -> (u16, Vec<u8>) {
+        self.serve_read(request)
     }
 }
 
@@ -176,48 +512,36 @@ impl FileStation {
 impl CredStation for FileStation {
     fn device(&self) -> Result<DeviceView, StationError> {
         self.record("device".into())?;
-        let n = self
-            .devices
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let answers = self.doc["device"].as_array().cloned().unwrap_or_default();
-        let Some(answer) = answers.get(n).or(answers.last()) else {
-            return Err(StationError(
-                "the test Station has no GET device answer".into(),
-            ));
-        };
-        Ok(DeviceView {
-            directory: match &answer["directory"] {
-                serde_json::Value::Null => None,
-                d => Some(Self::parse(d)?),
-            },
-            grants: Self::parse(&answer["grants"])?,
-        })
+        let (status, body) = self.serve_device();
+        wire::device_answer(status, &body)
     }
 
     fn manifests(&self, scopes: &[Hash32]) -> Result<BTreeMap<[u8; 32], SignedWire>, StationError> {
         let asked: Vec<String> = scopes.iter().map(Hash32::to_hex).collect();
         self.record(format!("manifests {}", asked.join(",")))?;
-        let mut out = BTreeMap::new();
-        for scope in scopes {
-            if let Some(m) = self.doc["manifests"].get(scope.to_hex()) {
-                out.insert(scope.0, Self::parse(m)?);
-            }
-        }
-        Ok(out)
+        let answer = self.read(wire::ReadForm::Manifests { scopes: asked })?;
+        Ok(scopes
+            .iter()
+            .filter_map(|s| Some((s.0, answer.manifests.get(&s.to_hex())?.clone())))
+            .collect())
     }
 
     fn row(&self, scope: &Hash32, name: &Hash32) -> Result<Option<RowView>, StationError> {
         self.record(format!("row {} {}", scope.to_hex(), name.to_hex()))?;
-        let Some(row) = self.doc["rows"]
-            .get(scope.to_hex())
-            .and_then(|rows| rows.get(name.to_hex()))
-        else {
+        let answer = self.read(wire::ReadForm::Value {
+            scope: scope.to_hex(),
+            name: name.to_hex(),
+        })?;
+        let Some(served) = answer.rows.get(&name.to_hex()) else {
             return Ok(None);
         };
+        let value = served.value.clone().ok_or_else(|| {
+            StationError("POST read: a value form's row without its value".into())
+        })?;
         Ok(Some(RowView {
-            row: Self::parse(&row["row"])?,
-            value: Self::parse(&row["value"])?,
-            name: Self::parse(&row["name"])?,
+            row: served.row.clone(),
+            value,
+            name: served.name.clone(),
         }))
     }
 
@@ -227,21 +551,22 @@ impl CredStation for FileStation {
         names: &[Hash32],
     ) -> Result<BTreeMap<[u8; 32], NameView>, StationError> {
         self.record(format!("names {} {}", scope.to_hex(), names.len()))?;
-        let mut out = BTreeMap::new();
-        for name in names {
-            if let Some(row) = self.doc["rows"]
-                .get(scope.to_hex())
-                .and_then(|rows| rows.get(name.to_hex()))
-            {
-                out.insert(
-                    name.0,
+        let answer = self.read(wire::ReadForm::Names {
+            scope: scope.to_hex(),
+            names: names.iter().map(Hash32::to_hex).collect(),
+        })?;
+        Ok(names
+            .iter()
+            .filter_map(|n| {
+                let served = answer.rows.get(&n.to_hex())?;
+                Some((
+                    n.0,
                     NameView {
-                        row: Self::parse(&row["row"])?,
-                        name: Self::parse(&row["name"])?,
+                        row: served.row.clone(),
+                        name: served.name.clone(),
                     },
-                );
-            }
-        }
-        Ok(out)
+                ))
+            })
+            .collect())
     }
 }
