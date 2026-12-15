@@ -1832,7 +1832,7 @@ listed beside `host.delegated` (`INTERRUPT_ROLLBACK_FEATURE`, and
 | `host.interrupt_rollback` | `work_interrupt`'s optional `rollback` (§11.2, "`rollback`"; **owner decision 2026-12-15, for Astation's agreement**): listed wherever `host.delegated` is |
 | `host.alerts` | `alert_list` (§11.3), and the push hint of kind `outcome_unknown` (session-v1 R9.9) |
 | `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` and `host_enc_key_new` (session-v1 R9.8, R9.14; §11.5, "The routine rotation of a host's key"; served with `host.native_mail` too); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (agreed with Astation 2026-11-16) |
-| `host.native_mail` | No op of its own: the host reads natives' sealed objects from its native mailbox (§11.5, "Native envelopes"; designs/offline-tasks.md §3.1, §7.1), so a phone may seal to it while it is offline. It brings the host encryption key: `host_enc_key_get` and `host_enc_key_new` are served with it as with `host.senders` (the key made at a start that finds none, the commit watch's stamp, the key file following the list, `atem status`'s `Host key:`). Listed wherever `host.delegated` is in the on mode (`[delegated]`, `[host_senders]` or the debug hook), with hosting on; never in controls-only mode or off. Only the welcome needs hosting on: the start decides the feature, so the announcement and the key run whenever the start turned it on, paused included, as `host.senders`'s do. **Built (§8 rows 4 and 5):** the welcome, the announcement and the key; the native mailbox read on the receiving host (§11.5, "The native mailbox on the receiving host"); its admission and gate are rows 6 and 7 |
+| `host.native_mail` | No op of its own: the host reads natives' sealed objects from its native mailbox (§11.5, "Native envelopes"; designs/offline-tasks.md §3.1, §7.1), so a phone may seal to it while it is offline. It brings the host encryption key: `host_enc_key_get` and `host_enc_key_new` are served with it as with `host.senders` (the key made at a start that finds none, the commit watch's stamp, the key file following the list, `atem status`'s `Host key:`). Listed wherever `host.delegated` is in the on mode (`[delegated]`, `[host_senders]` or the debug hook), with hosting on; never in controls-only mode or off. Only the welcome needs hosting on: the start decides the feature, so the announcement and the key run whenever the start turned it on, paused included, as `host.senders`'s do. **Built (§8 rows 4 to 7):** the welcome, the announcement and the key; the native mailbox read on the receiving host (§11.5, "The native mailbox on the receiving host"), its admission ("Admission of natives' objects") and natives' gate ("Natives' gate"; §11.6's `waiting for the Station's mailbox`) |
 
 In an ordinary build, `[host_senders].enabled = true` activates
 `host.senders` and `host.delegated` at startup, and `[delegated].enabled =
@@ -7383,11 +7383,12 @@ vectors `fixtures/r9-vectors-native-envelope.json`, run by
 2, "The native mailbox" below); and the phone's builders in the bindings
 (§8 row 3: `native_mail_seal_task`, `native_mail_seal_stop`,
 `SigningPurpose::NativeMail`; atem-client-bindings.md, "A phone's native
-mail"). Built since (§8 rows 4 to 6): the host's feature, its native
-mailbox read ("The native mailbox on the receiving host" below) and the
-admission of what it opens ("Admission of natives' objects" below). Not
-built yet: the gate (offline-tasks.md §8 row 7) and the binary tests
-(row 8).
+mail"). Built since (§8 rows 4 to 7): the host's feature, its native
+mailbox read ("The native mailbox on the receiving host" below), the
+admission of what it opens ("Admission of natives' objects" below) and
+natives' gate ("Natives' gate" below; §11.6's `waiting for the
+Station's mailbox`). Not built yet: the binary tests (offline-tasks.md
+§8 row 8).
 
 ```json
 {"body":{"type":"atem-native-envelope","v":1,"account_id":"acct-test-1","genesis_hash":"<hex>",
@@ -7679,13 +7680,8 @@ rules (above) as they are:
   quota, and read again once room frees (an inbox row gone) or every such
   object expired; claims and evidence are pruned 24 h after their object's
   expiry.
-- **The gate's inputs for natives** (offline-tasks.md §3.7, wired by §8
-  row 7, `HostBridge::native_mail_gate`): the native mailbox's part, one
-  of not announced on the live link (nothing waits on it: the caught-up
-  channel rule applies), open (read to its announced head, no refusal,
-  fault or reset waiting, nothing left on the Station for want of room)
-  or closed (why); and the natives whose own inbox rows wait for
-  admission (`undecided`, read from the committed rows).
+- **Natives' gate** reads the native mailbox's part and the natives
+  whose own inbox rows wait for admission ("Natives' gate" below).
 - **A re-verify or a new host identity** moves the host-work store aside
   with the native mailbox's rows: an object committed and not yet
   admitted, and a done still owed, go with it (offline-tasks.md §5).
@@ -7694,12 +7690,78 @@ rules (above) as they are:
   one), so a native page over 256 KiB is never dropped on a host running
   `host.native_mail` alone.
 - `atem status`'s `Control feeds:` line has the native mailbox's part
-  once one is announced on the live link (`the native mailbox read to its
-  head`, why it isn't checked, its inbox rows waiting, its faults' and
-  refusals' count and the latest), as host senders' mailbox's; with none
-  announced, none (nothing waits on it). A debug build's crash point
+  whenever it holds natives' tasks, and once one is announced: `the native
+  mailbox read to its head`, `the native mailbox not checked (<why>)`
+  (not read to its head, or not known on the live link: `this host's
+  identity changed`, `the Station suspended this host's service`,
+  `waiting for the Station's heads`, ...), its inbox rows waiting (with
+  none announced: `the native mailbox not announced; N mailbox object(s)
+  wait for admission, holding the tasks of member:<id> only`), its
+  faults' and refusals' count and the latest, as host senders'
+  mailbox's. With nothing to wait for and no row, none. A debug build's crash point
   `crash_after_native_mailbox_commit` kills the runtime after a page's
   commit, before its dones.
+
+#### Natives' gate (offline-tasks.md §3.7; built, §8 row 7)
+
+With `host.native_mail`, a native's starts (every task of its, the
+channel-sent ones included: a stop waiting in the native mailbox may be
+for any of them) need, beside its gate as before (the host's own
+Station's gate, its feed and device-list parts, or its own caught-up
+channel), the **native mailbox's part**: the native mailbox read to its
+announced head, no refusal, fault or reset waiting, nothing left on the
+Station for want of room (the client's own part, as host senders'
+mailbox's); and **none of its own inbox rows** waiting for admission
+(read from the committed rows: another native's rows never hold it).
+Host senders' and services' gates are unchanged: they never wait for the
+native mailbox. (`runtime/delegated/gate.rs`, `start.rs`; the bridge's
+`native_mail_gate`, published to the start view after every Station
+step, mailbox step and admission.)
+
+- **None announced.** With no native mailbox to wait for, the part is
+  open and the caught-up channel still opens a native's gate alone (VII.A
+  test 20). That is only (a) no Station on the link: no link at all, or
+  Astation's local link on whose socket no Station has shown itself (no
+  route proof sent, no `host_features` announcement, no Station message
+  read: a host reached only on the local network); or (b) the live
+  link's `heads`, read after this host's `host_features` announcement on
+  that socket, carrying no `native_mailbox` (`Station::native_known`; the
+  link's client counts each socket's announcements, `RouteContact`).
+- **Not known yet counts as closed** (the gate's ruling): before the
+  first `heads` on a link generation; after an identity change on the
+  live link (§11.4); while a suspension holds (III.5: a relay or routed
+  socket's until a new socket, Astation's local link's until its feed is
+  read again); `heads` with no announcement of this host's on the socket;
+  a native mailbox the `heads` dropped after carrying it since this host's
+  latest announcement (a fresh proof under way), until its next; and the
+  native mailbox's state not loaded for this identity (its rows can't be
+  read). **Atem's readings, for Astation's agreement:** the first `heads`
+  read after an announcement doesn't tell (the Station may have sent it
+  before reading the announcement); the second does, or one carrying host
+  senders' `mailbox` (both names go in one announcement, so the Station
+  took it). On a Station that doesn't know `host.native_mail`, natives'
+  starts so wait up to its next `heads` (its 30 s) after each new
+  announcement. Residuals: the instant between Astation authenticating a
+  local link and forwarding its Station's challenge (read as no Station),
+  and a second `heads` also sent before the Station read the announcement
+  (an object stored in that instant).
+- **The wait's detail** (offline-tasks.md §3.7; Astation's ask, #120
+  7689760742, item 8): a native's task held only by the native mailbox's
+  part, or by its own inbox row, its Station's gate or caught-up channel
+  open, is `blocked`, `waiting for the Station's mailbox` (§11.6's Details
+  table, a contract text; vectors `requests-v1.json`'s `wait_details`).
+  With the Station's part closed too and no caught-up channel, it keeps
+  `revocations not yet checked`, as host senders' tasks do for their
+  mailbox part. It waits as that one does: it doesn't hold the session,
+  and a withdrawal for it at `executing` counts toward the attempt limit.
+  **Atem's reading:** a native whose caught-up channel stands in for its
+  Station's gate, the native mailbox's part closed, is held only by the
+  part (`waiting for the Station's mailbox`).
+- **Launches.** **Atem's reading, for Astation's agreement:** a native's
+  `host_launch` at the spawn boundary doesn't wait for the native
+  mailbox's part or its own inbox rows: no native mailbox object names a
+  launch (offline-tasks.md §1.5), and §3.7's reason is a stop of one of
+  its tasks.
 
 #### Admission of natives' objects (offline-tasks.md §3.3 to §3.5; built, §8 row 6)
 
@@ -7950,7 +8012,9 @@ host-work transaction (design I.4.3):
    its principals. `direct` (§4) always does while its sender is a native
    member (`member:`).
 5. The revocation gate for the sender's feed is open (for a host sender,
-   the mailbox gate too).
+   the mailbox gate too; for a native with `host.native_mail`, the native
+   mailbox's part and none of its own inbox rows waiting, §11.5,
+   "Natives' gate").
 6. The session is live, with chat, `ready`, no draft, no lease held, no
    approval open, and its attachments verified. It is one the route
    reaches: its process generation, the route's profile's provider, a
@@ -7966,9 +8030,10 @@ The sender's channel and online status are not conditions.
   receipt's `rejected` (`withdrawn by the host`), and the task takes the
   event's state: `cancelled`, `failed`, or `blocked` for a hold.
 - **Waiting doesn't hold the session.** A task `blocked` for `paused`,
-  `revocations not yet checked` or `device list update pending` doesn't
-  hold its session's queue, so later tasks of other senders, local ones
-  included, may pass it. One sender's tasks keep their order.
+  `revocations not yet checked`, `waiting for the Station's mailbox` or
+  `device list update pending` doesn't hold its session's queue, so later
+  tasks of other senders, local ones included, may pass it. One sender's
+  tasks keep their order.
 - **Deferred entries.** While the host's last carriage or relay fetch
   stopped at a deferred device-list entry, every unstarted delegated
   remote task waits (`blocked`, `device list update pending`), for at
