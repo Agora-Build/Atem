@@ -1,8 +1,8 @@
 //! No binding lock is held while the app's provider signs: a provider
 //! whose `sign` waits (as an owner-auth prompt does) until another thread
 //! has read the same objects must complete. Covers the channel signature
-//! (`ClientConnection::on_accept`), a browser grant, an entry and a K-backup
-//! entry. Before the fix, the grant and the handshake held the log's lock
+//! (`ClientConnection::on_accept`), a browser grant, an entry, a K-backup
+//! entry and a manager's credential statement. Before the fix, the grant and the handshake held the log's lock
 //! through the prompt and a UI thread reading the log blocked. The same
 //! native handshake also checks `WelcomeInfo.verifier` and
 //! `send_host_enc_key_new`.
@@ -107,11 +107,14 @@ impl AppKeyProvider for Prompting {
             atem_client::SignLabel::VerifierReport,
             atem_client::SignLabel::SignerReport,
             atem_client::SignLabel::StationBinding,
+            atem_client::SignLabel::ScopeDirectory,
         ]
         .into_iter()
         .find(|l| l.as_str().as_bytes() == fields[0])
         .ok_or_else(|| failed("label"))?;
-        let input = atem_client::SigningInput::new(label, fields[1]);
+        // A body's input is its label and the body; a credential
+        // statement's, its fields.
+        let input = atem_client::SigningInput::fields(label, &fields[1..]);
         self.book
             .provider
             .sign(&KeyId::new(request.key_id), &input)
@@ -426,6 +429,55 @@ fn a_station_binding_holds_no_lock() {
             .unwrap()
             .at_head
     );
+    let prompts = provider.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].fresh_confirmation);
+}
+
+/// A manager's credential statement (`sign_cred_statement`): the statement
+/// is checked under the log's lock, which is released before the provider
+/// asks the owner's fresh confirmation.
+#[test]
+fn a_credential_statement_holds_no_lock() {
+    use atem_client_ffi::credentials::{
+        CredDirectory, CredStatement, CredStatementKind, cred_statement_encode,
+        sign_cred_statement, verify_cred_statement,
+    };
+    let log = log_l();
+    let provider = Prompting::new();
+    let l = log.clone();
+    provider.set_probe(Box::new(move || {
+        let _ = l.head();
+        let _ = l.members();
+    }));
+    let statement = cred_statement_encode(CredStatement::Directory {
+        directory: CredDirectory {
+            account: ACCOUNT.into(),
+            signer: "dev-phone".into(),
+            counter: 1,
+            index_kid: "1d2e3f40".into(),
+            entries: vec![],
+        },
+    })
+    .unwrap();
+    let signature = sign_cred_statement(
+        provider.clone(),
+        log.clone(),
+        CredStatementKind::Directory,
+        statement.clone(),
+        "dev-phone".into(),
+        "dev-phone/auth".into(),
+    )
+    .unwrap();
+    verify_cred_statement(
+        log,
+        CredStatementKind::Directory,
+        statement,
+        signature,
+        None,
+        None,
+    )
+    .unwrap();
     let prompts = provider.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 1);
     assert!(prompts[0].fresh_confirmation);
