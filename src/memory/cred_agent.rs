@@ -10,6 +10,10 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::memory::account_keys::{AccountKeys, CryptOp, CryptOut, SignedModes};
+use crate::memory::cred_keys::{
+    CREDS_VERSION, Coded, CredHmacs, CredKeyring, CredNameRow, CredScope, Holder,
+    LIST_UNAVAILABLE,
+};
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey, decode32};
 use crate::memory::encoding::dec;
 use crate::memory::crypto::EncryptionMode;
@@ -185,6 +189,31 @@ pub enum Request {
         astation_id: String,
         storage_kid: String,
     },
+    /// Account Credentials (e2e-encryption.md "Reading" step 3; #236
+    /// question 6): `scope_hmac` of each scope and, in each, `name_hmac` of
+    /// each name, under the index grant `grant` (verified here for this
+    /// device against the committed device list, opened with the device
+    /// key; cred_keys.rs). No reply carries a key.
+    CredHmacs {
+        grant: GrantWire,
+        scopes: Vec<CredScope>,
+        #[serde(default)]
+        names: Vec<String>,
+    },
+    /// "Reading" step 7: the value of `row`, whose value's `c1.` text is
+    /// `value`, under the scope grant `grant`; only the asking command gets
+    /// it, on this same-user socket.
+    CredOpen {
+        grant: GrantWire,
+        row: SignedWire,
+        value: String,
+    },
+    /// `atem cred list`: the display names of `rows` under the scope grant
+    /// `grant` (display-name-only: no value is read).
+    CredNames {
+        grant: GrantWire,
+        rows: Vec<CredNameRow>,
+    },
     /// Wipes the keys. With `stop` (`atem cred lock`), the agent then stops
     /// listening, lets requests in flight finish (briefly) and exits; an
     /// agent from before the field ignores it and only wipes.
@@ -211,6 +240,11 @@ pub enum Reply {
         /// older than them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frames: Option<u32>,
+        /// The account Credentials ops the agent serves (`cred_hmacs`,
+        /// `cred_open`, `cred_names`: `CREDS_VERSION`); absent from an
+        /// agent older than them (#236 question 6).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        creds: Option<u32>,
     },
     PublicKeys {
         device_pub: String,
@@ -254,6 +288,17 @@ pub enum Reply {
     Abandoned {
         abandon: SignedWire,
     },
+    CredHmacs {
+        scopes: Vec<CredHmacs>,
+    },
+    /// A credential's value: read straight from the line into a wiped
+    /// buffer (agent_socket.rs), never through a `Value`.
+    CredValue {
+        value: Zeroizing<String>,
+    },
+    CredNames {
+        names: Vec<String>,
+    },
     Done,
 }
 
@@ -268,6 +313,8 @@ pub struct AgentStatus {
     pub older_build: bool,
     /// The agent's build.
     pub build: String,
+    /// It serves account Credentials' ops (`"creds": 1`).
+    pub creds: bool,
 }
 
 struct Unlocked {
@@ -344,6 +391,8 @@ pub struct CredAgent {
     unlocked: Option<Unlocked>,
     pending_unlock: Option<PendingUnlock>,
     pending_rotation: Option<PendingRotation>,
+    /// Credential keys opened from grants, until a lock (cred_keys.rs).
+    creds: CredKeyring,
     /// The last prune failure, so it is logged once, not at every call.
     last_prune_error: Option<String>,
     /// How often a prune failure was logged.
@@ -483,6 +532,7 @@ impl CredAgent {
             unlocked: None,
             pending_unlock: None,
             pending_rotation: None,
+            creds: CredKeyring::default(),
             last_prune_error: None,
             #[cfg(test)]
             prune_failures_logged: 0,
@@ -633,6 +683,25 @@ impl CredAgent {
                 astation_id,
                 storage_kid,
             } => self.abandon_pending(&astation_id, &storage_kid),
+            Request::CredHmacs {
+                grant,
+                scopes,
+                names,
+            } => {
+                let holder = self.cred_holder()?;
+                let scopes = self.creds.hmacs(&holder, &grant, &scopes, &names)?;
+                Ok(Reply::CredHmacs { scopes })
+            }
+            Request::CredOpen { grant, row, value } => {
+                let holder = self.cred_holder()?;
+                let value = self.creds.open_value(&holder, &grant, &row, &value)?;
+                Ok(Reply::CredValue { value })
+            }
+            Request::CredNames { grant, rows } => {
+                let holder = self.cred_holder()?;
+                let names = self.creds.open_names(&holder, &grant, &rows)?;
+                Ok(Reply::CredNames { names })
+            }
             // Always allowed: until Astation holds the storage key, the plain
             // device_keys file stays on disk and is re-sealed at the next start.
             Request::Lock { .. } => {
@@ -648,6 +717,32 @@ impl CredAgent {
         self.pending_unlock = None;
         self.pending_rotation = None;
         self.trust_cache = None;
+        self.creds = CredKeyring::default();
+    }
+
+    /// What a credential op runs with: this device and its key (locked:
+    /// `cred_locked`), and the host's committed device list, read now
+    /// (none that can judge a signer: `list_unavailable`; a frozen one is
+    /// named so, exit 5 either way).
+    fn cred_holder(&self) -> Result<Holder> {
+        let unlocked = self.unlocked.as_ref().ok_or_else(Coded::locked)?;
+        let pairing = crate::paths::ProfilePaths::in_dir(self.paths.profile_dir()).pairing;
+        let list = crate::session_protocol::membership::committed_list(&pairing)
+            .map_err(|refused| Coded::error(LIST_UNAVAILABLE, refused.text))?;
+        Ok(Holder {
+            device: atem_client::credentials::Device {
+                device_id: unlocked.device_id.clone(),
+                device_pub: unlocked.keys.device_pub(),
+            },
+            secret: Zeroizing::new(unlocked.keys.device_secret_bytes()),
+            list,
+        })
+    }
+
+    /// The credential keys this agent holds (tests).
+    #[cfg(test)]
+    pub(crate) fn creds_opened(&self) -> usize {
+        self.creds.opened()
     }
 
     fn unlocked(&self) -> Result<&Unlocked> {
@@ -662,6 +757,7 @@ impl CredAgent {
                 escrowed: unlocked.escrowed,
                 build: build_id().to_string(),
                 frames: None,
+                creds: Some(CREDS_VERSION),
             },
             None => Reply::Status {
                 unlocked: false,
@@ -673,6 +769,7 @@ impl CredAgent {
                 escrowed: false,
                 build: build_id().to_string(),
                 frames: None,
+                creds: Some(CREDS_VERSION),
             },
         }
     }
@@ -1461,6 +1558,7 @@ pub trait CredAgentApi: Send + Sync {
                 storage_kid,
                 escrowed,
                 build,
+                creds,
                 ..
             } => Ok(AgentStatus {
                 unlocked,
@@ -1468,7 +1566,55 @@ pub trait CredAgentApi: Send + Sync {
                 escrowed,
                 older_build: build != build_id(),
                 build,
+                creds: creds == Some(CREDS_VERSION),
             }),
+            _ => unexpected(),
+        }
+    }
+
+    /// Account Credentials: `cred_hmacs` (cred_keys.rs), each scope's
+    /// hmacs in the order asked.
+    fn cred_hmacs(
+        &self,
+        grant: &GrantWire,
+        scopes: Vec<CredScope>,
+        names: Vec<String>,
+    ) -> Result<Vec<CredHmacs>> {
+        match self.call(Request::CredHmacs {
+            grant: grant.clone(),
+            scopes,
+            names,
+        })? {
+            Reply::CredHmacs { scopes } => Ok(scopes),
+            _ => unexpected(),
+        }
+    }
+
+    /// Account Credentials: `cred_open`, a value under its scope grant.
+    fn cred_open(
+        &self,
+        grant: &GrantWire,
+        row: &SignedWire,
+        value: &str,
+    ) -> Result<Zeroizing<String>> {
+        match self.call(Request::CredOpen {
+            grant: grant.clone(),
+            row: row.clone(),
+            value: value.into(),
+        })? {
+            Reply::CredValue { value } => Ok(value),
+            _ => unexpected(),
+        }
+    }
+
+    /// Account Credentials: `cred_names`, display names under a scope
+    /// grant, in the order of `rows`.
+    fn cred_names(&self, grant: &GrantWire, rows: Vec<CredNameRow>) -> Result<Vec<String>> {
+        match self.call(Request::CredNames {
+            grant: grant.clone(),
+            rows,
+        })? {
+            Reply::CredNames { names } => Ok(names),
             _ => unexpected(),
         }
     }

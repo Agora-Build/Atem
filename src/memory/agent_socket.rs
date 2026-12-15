@@ -92,6 +92,11 @@ pub(crate) struct Response {
     ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// A refusal's code, when the agent names one (`cred_keys::Coded`:
+    /// `cred_locked`, `list_unavailable`, a credential refusal's class);
+    /// older clients ignore it, older agents send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reply: Option<Reply>,
 }
@@ -186,6 +191,8 @@ struct ResponseHead {
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
     reply: Option<ReplyHead>,
 }
 
@@ -206,6 +213,18 @@ struct CryptedReply {
     results: Vec<CryptOut>,
 }
 
+/// The `cred_value` reply carries a credential's value: parsed straight
+/// from the line into a wiped buffer.
+#[derive(Deserialize)]
+struct CredValueResponse {
+    reply: CredValueReply,
+}
+
+#[derive(Deserialize)]
+struct CredValueReply {
+    value: Zeroizing<String>,
+}
+
 /// What to do about a running agent of another protocol version.
 fn version_mismatch(version: u64) -> anyhow::Error {
     anyhow!(
@@ -221,15 +240,27 @@ pub(crate) fn decode_response(line: &str) -> Result<Reply> {
         return Err(version_mismatch(head.v));
     }
     if !head.ok {
-        bail!(
-            "{}",
-            head.error
-                .unwrap_or_else(|| "the cred agent refused the request".into())
-        );
+        let text = head
+            .error
+            .unwrap_or_else(|| "the cred agent refused the request".into());
+        if let Some(code) = head.code {
+            return Err(anyhow::Error::new(crate::memory::cred_keys::Coded {
+                code,
+                text,
+            }));
+        }
+        bail!("{text}");
     }
     let Some(reply) = head.reply else {
         bail!("the cred agent sent an empty reply");
     };
+    if reply.kind.as_deref() == Some("cred_value") {
+        let opened: CredValueResponse =
+            serde_json::from_str(line).context("the cred agent sent an unreadable reply")?;
+        return Ok(Reply::CredValue {
+            value: opened.reply.value,
+        });
+    }
     if reply.kind.as_deref() == Some("crypted") {
         let crypted: CryptedResponse =
             serde_json::from_str(line).context("the cred agent sent an unreadable reply")?;
@@ -244,12 +275,16 @@ pub(crate) fn decode_response(line: &str) -> Result<Reply> {
         .ok_or_else(|| anyhow!("the cred agent sent an empty reply"))
 }
 
-/// A refused request's response.
+/// A refused request's response, with its code when the refusal names one
+/// (`cred_keys::Coded`).
 fn refused(error: &anyhow::Error) -> Response {
     Response {
         v: PROTOCOL_VERSION,
         ok: false,
         error: Some(format!("{error:#}")),
+        code: error
+            .downcast_ref::<crate::memory::cred_keys::Coded>()
+            .map(|coded| coded.code.clone()),
         reply: None,
     }
 }
@@ -281,6 +316,7 @@ fn respond(agent: &Mutex<CredAgent>, line: &str, frames: bool) -> (SecretBytes, 
                 v: PROTOCOL_VERSION,
                 ok: true,
                 error: None,
+                code: None,
                 reply: Some(reply),
             }
         }
@@ -1655,7 +1691,12 @@ fn resendable(request: &Request) -> bool {
         | Request::HeldKid { .. }
         | Request::PendingRotation
         | Request::CheckGrant { .. }
-        | Request::MigrationComplete { .. } => true,
+        | Request::MigrationComplete { .. }
+        // Credential ops leave the agent as it was (an opened key kept or
+        // not changes no answer).
+        | Request::CredHmacs { .. }
+        | Request::CredOpen { .. }
+        | Request::CredNames { .. } => true,
         Request::CredentialProjects { .. }
         | Request::LoadUnlocked { .. }
         | Request::InstallGrant { .. }
@@ -1791,6 +1832,19 @@ impl CredAgentClient {
             None,
         );
         client.runtime_check = true;
+        client
+    }
+
+    /// A client for this user's running agent that never starts one, but
+    /// checks the agent behind every new connection against this build
+    /// (`check_build`): a locked agent of another build holds no keys and is
+    /// asked to stop; an unlocked one is used, with the warning. For `atem
+    /// cred get|list`, which never start an agent (a locked or absent one is
+    /// their exit 4).
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn existing_checked() -> Self {
+        let mut client = Self::existing();
+        client.build = Some(build_id().to_string());
         client
     }
 

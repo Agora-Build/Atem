@@ -166,6 +166,7 @@ mod tests {
                 escrowed: true,
                 older_build: build != OWN,
                 build: build.into(),
+                creds: true,
             },
             pid,
         )))

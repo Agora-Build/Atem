@@ -934,6 +934,7 @@ pub(crate) mod tests {
                     escrowed: self.escrowed,
                     build: self.build.clone(),
                     frames: None,
+                    creds: None,
                 }),
                 _ => Err(anyhow!("not in this test")),
             }

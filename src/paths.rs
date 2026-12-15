@@ -180,6 +180,13 @@ impl CredPaths {
         }
     }
 
+    /// The profile directory this cred directory is in (`<profile>`), so
+    /// the cred agent finds the pinned device list beside its key files
+    /// (`ProfilePaths::in_dir(…).pairing`).
+    pub fn profile_dir(&self) -> &Path {
+        self.dir.parent().unwrap_or(Path::new("/"))
+    }
+
     /// The agent's socket: `<runtime_dir>/atem/cred-agent.sock` when
     /// `runtime_dir` is set (the caller checked it is safe), else
     /// `cred/agent.sock`.
@@ -242,6 +249,7 @@ mod tests {
         let paths = CredPaths::in_dir(Path::new("/home/u/.config/atem"));
         let cred = Path::new("/home/u/.config/atem/cred");
         assert_eq!(paths.dir, cred);
+        assert_eq!(paths.profile_dir(), Path::new("/home/u/.config/atem"));
         for (path, name) in [
             (&paths.trust, "state.json"),
             (&paths.project_names, "project_names.json"),
