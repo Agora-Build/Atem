@@ -1280,7 +1280,10 @@ marks a task turn:
 
 - `task_id`: the task's id (a `work_enqueue` task's `task_id`, a
   message's agent recipient's `recipient_id`, a delegated or host
-  sender's task id, a local collaboration task's or a result delivery's).
+  sender's task id, a local collaboration task's). A result delivery (a
+  reply delivered as data to the session that sent its task, local or
+  another host's) is no task turn and carries none (the coordinator's
+  ruling on the task-6 review; outside what was agreed with Astation).
   `prompt`: the sender's own text as the host stores it, without Atem's
   framing (the message's text keeps that, with the task's context, mark
   and screenshots), redacted as chat-v1 text is; absent when blank or no
@@ -1292,8 +1295,10 @@ marks a task turn:
   masked for them is masked in `task` too).
 - How the host finds the message: the prompt's receipt (a v1 task's,
   fixed at its enqueue; a delegated task's current attempt) names the
-  user message the chat pairs with it; the host then stores the task's
-  `user_message_id`. A history the host replaced from its worker's (an
+  user message the chat pairs with it, a late one too (the chat's
+  acceptance timed out, the receipt `outcome_unknown`, and the agent's
+  record of the prompt arrived after: the chat still pairs it with the
+  prompt); the host then stores the task's `user_message_id`. A history the host replaced from its worker's (an
   adopted worker after a broker restart, a reload, §C), which never
   carries marks, is marked again from what it stored, for the session's
   process. A task turn whose user message the host never saw (a task

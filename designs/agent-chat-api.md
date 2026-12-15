@@ -224,7 +224,8 @@ Reply, in order: `opened` (sequence 0), the newest page as
   recovered and in every page, for view-only attachments too. `task_id` is
   the task's id (a `work_enqueue` task's `task_id`, a message's agent
   recipient's `recipient_id`, a delegated task's, a local collaboration
-  task's or a result delivery's); `prompt` is the sender's own text,
+  task's; a result delivery, a reply delivered as data, carries none);
+  `prompt` is the sender's own text,
   redacted, without Atem's framing, absent when blank or no longer kept (a
   day after the task settled past its deadline). The message's text stays
   the framed prompt. Show such a message as a task bubble from

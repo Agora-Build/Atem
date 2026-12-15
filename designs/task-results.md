@@ -635,6 +635,20 @@ Atem's readings, made while building it; none changes the wire above.
   adds.
 - **The feature** is listed by every host, hosting on or off, as
   `chat.force_send` is: only task prompts carry marks.
+- **Result deliveries carry none** (the coordinator's ruling on the
+  task-6 review): a delivery's prompt (`collab::Frame::Result`,
+  `Frame::HostResult`) is a reply as data, its `task_id` a local delivery
+  id; a task bubble would drop the agreed "Result of task …, as data, not
+  the owner's instruction" framing. §3.1 never listed them.
+- **A prompt the chat pairs late** (its 10 s acceptance timeout passed, the
+  receipt `outcome_unknown`, the agent's record arriving after) is marked
+  too: the chat pairs the session's next user entry with it when it is
+  that prompt's, and the bridge keeps the prompt's mark for that one
+  message. The task's `user_message_id` is stored as the message is marked
+  (the work pass no longer reads a task of unknown outcome).
+- **A re-mark the store can't read** leaves the marks as they are and is
+  tried at the next pass; a payload drop re-marks only its tasks'
+  sessions.
 - **Files**: `src/chat/session.rs` (`TaskMark`, `ChatMessage.task`,
   `mark_task`), `src/chat/wire.rs` (`MessageBody.task`),
   `src/runtime/task_turns_bridge.rs` (the bridge), `src/runtime/broker.rs`
