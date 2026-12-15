@@ -258,6 +258,12 @@ pub struct OpOptions {
     /// `cred_projects`: the client's working directory (its Git project).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
+    /// Run only for the owner at a terminal outside any agent session (the
+    /// check `atem task` gets: `owner_only`): `atem cred get`'s unlock
+    /// (e2e-encryption.md "Commands", #236 review M10). Same-user: a
+    /// correctness guard, not a security boundary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_only: bool,
 }
 
 /// What a client answered: `yes`/`no` (yes_no), `text`, or why it couldn't
@@ -933,6 +939,7 @@ mod tests {
                     save: true,
                     astation_id: Some("a".into()),
                     cwd: Some("/w".into()),
+                    owner_only: true,
                 },
             },
             ClientMsg::Answer {

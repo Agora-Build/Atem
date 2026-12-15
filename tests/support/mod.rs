@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod astation;
+pub mod cred_station;
 pub mod delegated;
 pub mod host_clock;
 pub mod profile;

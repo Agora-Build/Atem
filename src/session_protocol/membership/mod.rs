@@ -2745,6 +2745,74 @@ pub fn passive_status(
     ))
 }
 
+/// Why the committed device list can't judge a signer
+/// ([`committed_list`]): its state, named for the reader's refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListRefused {
+    /// `not_pinned`, `failed`, `frozen` or `held`.
+    pub state: &'static str,
+    /// What it means and what to do, for the reader's detail.
+    pub text: String,
+}
+
+/// The pinned device list as this host committed it (`membership.json`,
+/// verified as the runtime's start verifies it), for a reader that judges
+/// signers at the committed head outside the runtime: account Credentials
+/// (e2e-encryption.md "Reading" step 1; `atem cred get`, the cred agent's
+/// credential ops). Refused, naming the list's state, when none is pinned
+/// (`atem pair verify` pins one), when it doesn't read, when it is frozen
+/// (a fork: it verifies nothing), or while a recorded write fault holds it.
+/// An unfinished write a plain crash left (a carriage or an intent) is no
+/// refusal: `membership.json` is still the committed head, and the runtime's
+/// next start replays the write. Read only, and silent (no runtime.log
+/// line: the caller names the state).
+pub fn committed_list(pairing: &PairingPaths) -> Result<Membership, ListRefused> {
+    const REPAIR: &str = "re-pair this host: atem unpair, then atem pair";
+    if !store::present(&pairing.membership) {
+        return Err(ListRefused {
+            state: "not_pinned",
+            text: "no device list is pinned (`atem pair verify` pins one)".into(),
+        });
+    }
+    let failed = || ListRefused {
+        state: "failed",
+        text: format!(
+            "the device list failed to open ({} is damaged); {REPAIR}",
+            pairing.membership.display()
+        ),
+    };
+    let value = store::read_private(&pairing.membership)
+        .ok()
+        .flatten()
+        .and_then(|b| parse_json(&b))
+        .ok_or_else(failed)?;
+    if value.get("v").and_then(Value::as_u64) != Some(1) {
+        return Err(failed());
+    }
+    let account = value.get("account_id").and_then(Value::as_str);
+    let genesis = value
+        .get("genesis_hash")
+        .and_then(Value::as_str)
+        .and_then(|h| Hash32::from_hex(h).ok());
+    let (Some(account), Some(genesis)) = (account, genesis) else {
+        return Err(failed());
+    };
+    let m = Membership::from_stored(account, &genesis, &value).map_err(|_| failed())?;
+    if m.frozen().is_some() || store::present(&pairing.freeze) {
+        return Err(ListRefused {
+            state: "frozen",
+            text: format!("the device list is frozen (conflicting signed history); {REPAIR}"),
+        });
+    }
+    if fault_recorded(&Store::new(pairing, &journal_of(pairing))) {
+        return Err(ListRefused {
+            state: "held",
+            text: "the device list is held (a device-list write fault is recorded); a managing device reconciles it when it connects".into(),
+        });
+    }
+    Ok(m)
+}
+
 /// The latest wall time a pinned device list vouches for (§R9.6): its
 /// clean checkpoint's `at_wall` and the newest modification time in
 /// `pairing/`. `None` without a pinned list (`membership.json` absent): a

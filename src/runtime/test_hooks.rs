@@ -62,6 +62,11 @@
 //!   `<dir>/Library/Application Support/ClaudeCode/…`,
 //!   `agent_auth::managed_settings`), so no binary test reads the host's own
 //!   (designs/agent-auth.md §2).
+//! - `ATEM_TEST_CRED_STATION=<file>`, read by `atem cred get|list`: the
+//!   Station's credentials API answered from `<file>` (`creds::station::
+//!   FileStation`, its requests appended to `<file>.fetches`), since that
+//!   API has no agreed HTTP wire yet (`creds::station::API_PENDING`); the
+//!   binary tests run the vectors' reads through it.
 //!
 //! For chat force send's capture with the real agents
 //! (`tests/force_send_capture.rs`):
@@ -537,6 +542,10 @@ mod imp {
         std::env::var("ATEM_TEST_BUILD").ok()
     }
 
+    pub fn cred_station() -> Option<PathBuf> {
+        std::env::var_os("ATEM_TEST_CRED_STATION").map(PathBuf::from)
+    }
+
     fn faults_dir() -> Option<&'static PathBuf> {
         static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
         env_path("ATEM_TEST_PTY_FAULTS", &CELL)
@@ -901,6 +910,16 @@ pub fn keep_hook_event(
 pub fn clock_ms() -> Option<u64> {
     #[cfg(debug_assertions)]
     return imp::clock_ms();
+    #[cfg(not(debug_assertions))]
+    None
+}
+
+/// The file the Station's credentials API is answered from
+/// (`ATEM_TEST_CRED_STATION`), in debug builds only.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+pub fn cred_station() -> Option<std::path::PathBuf> {
+    #[cfg(debug_assertions)]
+    return imp::cred_station();
     #[cfg(not(debug_assertions))]
     None
 }

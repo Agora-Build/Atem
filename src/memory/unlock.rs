@@ -702,7 +702,25 @@ pub fn lock_keys_message(agent: Option<&dyn CredAgentApi>) -> Result<String> {
 /// Astation link (`runtime/ops.rs`); `lock` stays local.
 pub async fn handle_cred(command: crate::cli::CredCommands) -> Result<()> {
     use crate::cli::CredCommands;
+    use crate::creds::cmd::Choice;
     use crate::runtime::protocol::{OpKind, OpOptions};
+    // `get` and `list` gate themselves: a missing pairing is their exit 5.
+    let command = match command {
+        CredCommands::Get {
+            name,
+            project,
+            global,
+        } => {
+            let choice = match (project, global) {
+                (Some(project), _) => Choice::Project(project),
+                (None, true) => Choice::Global,
+                (None, false) => Choice::Current,
+            };
+            return crate::creds::cmd::get(name, choice).await;
+        }
+        CredCommands::List { all } => return crate::creds::cmd::list(all).await,
+        other => other,
+    };
     crate::auth::require_pairing("atem cred")?;
     match command {
         CredCommands::Projects => {
@@ -721,6 +739,7 @@ pub async fn handle_cred(command: crate::cli::CredCommands) -> Result<()> {
             println!("{message}");
             Ok(())
         }
+        CredCommands::Get { .. } | CredCommands::List { .. } => unreachable!("handled above"),
     }
 }
 

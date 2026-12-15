@@ -449,6 +449,11 @@ const UNVERIFIED: &str =
 const INSIDE_A_SESSION: &str =
     "atem task runs from the owner's terminal, not inside an Atem session";
 
+/// Refuses an Astation operation asked as the owner's own (`OpOptions::
+/// owner_only`: `atem cred get`'s unlock) inside an agent session.
+pub(super) const UNLOCK_INSIDE_A_SESSION: &str =
+    "an unlock is asked only from the owner's terminal, not inside an Atem session";
+
 /// Who calls over the local socket.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Caller {
@@ -733,10 +738,15 @@ impl Server {
     /// session they are refused, as is an unverified peer. Same-user: a
     /// correctness guard, not a security boundary.
     fn owner_only(&self, client: u64, op: &str) -> bool {
+        self.owner_only_with(client, op, INSIDE_A_SESSION)
+    }
+
+    /// [`Self::owner_only`], refusing a session with `inside`.
+    fn owner_only_with(&self, client: u64, op: &str, inside: &str) -> bool {
         match self.caller(client) {
             Caller::Owner => true,
             Caller::Session(_) => {
-                self.error(client, INSIDE_A_SESSION, op);
+                self.error(client, inside, op);
                 false
             }
             Caller::Unverified => {
@@ -1917,6 +1927,9 @@ impl Server {
         kind: super::protocol::OpKind,
         options: super::protocol::OpOptions,
     ) {
+        if options.owner_only && !self.owner_only_with(id, "astation_op", UNLOCK_INSIDE_A_SESSION) {
+            return;
+        }
         if self.op.is_some() {
             self.send(
                 id,

@@ -72,6 +72,12 @@ pub struct TrustStore {
     astations: HashMap<String, AstationTrust>,
     #[serde(default)]
     pending: HashMap<String, AstationTrust>,
+    /// Every top-level field this build doesn't know, kept as read and
+    /// written back, so a later build's fields (a ticket, a list) survive a
+    /// rewrite by this one. Builds released before it drop what they don't
+    /// know; nothing can change them.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Whether this device is verified with an Astation (`verification_status`).
@@ -494,6 +500,44 @@ impl TrustStore {
 mod tests {
     use super::*;
     use crate::memory::crypto::EncryptionMode;
+
+    /// A field this build doesn't know survives its rewrite of
+    /// cred/state.json (a later build's ticket or list), at the top
+    /// level, as it was read.
+    #[test]
+    fn a_rewrite_keeps_the_fields_a_later_build_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::paths::CredPaths::in_dir(dir.path()).trust;
+        let later =
+            serde_json::json!({"generation": 3, "kids": ["0a0b0c0d"], "nested": {"x": null}});
+        crate::paths::write_test_file(
+            &path,
+            serde_json::json!({
+                "version": 1,
+                "home_astation": "astation-1",
+                "later_field": later,
+                "later_flag": true,
+            })
+            .to_string(),
+        );
+        TrustStore::update(&path, |store| {
+            store.record_abandoned("0a0b0c0d");
+            Ok(())
+        })
+        .unwrap();
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(kept["later_field"], later);
+        assert_eq!(kept["later_flag"], true);
+        assert_eq!(kept["home_astation"], "astation-1");
+        assert_eq!(kept["abandoned_kids"], serde_json::json!(["0a0b0c0d"]));
+        // Known fields are never duplicated into the extras.
+        let store = TrustStore::load_from(&path).unwrap();
+        assert_eq!(
+            store.extra.keys().collect::<Vec<_>>(),
+            ["later_field", "later_flag"]
+        );
+    }
 
     #[cfg(unix)]
     #[test]
