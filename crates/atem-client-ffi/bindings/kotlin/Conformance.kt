@@ -2644,7 +2644,7 @@ fun main(args: Array<String>) {
         }
         eq(hostWorkRequestValid("not json"), false)
         val answers = requests["answers"].arr()
-        eq(answers.size, 86)
+        eq(answers.size, 90)
         for (c in answers) {
             eq(hostWorkResultAnswers(Json.write(c["request"]), Json.write(c["result"])), c["answers"] as Boolean, c["name"].s())
         }
@@ -2867,6 +2867,33 @@ fun main(args: Array<String>) {
         eq(hostWorkWorkspaceRoutesAllowed(listOf("host.routes")), false, "host.routes alone")
         eq(hostWorkWorkspaceRoutesAllowed(listOf("host.workspaces")), false, "host.workspaces alone")
         eq(hostWorkWorkspaceRoutesAllowed(listOf()), false, "none")
+    }
+
+    // work_interrupt's rollback (host.interrupt_rollback; owner decision
+    // 2026-12-15, for Astation's agreement) and every gate case: whether a
+    // host whose welcome lists `features` takes the named request, as
+    // sendJson checks it before sealing (its op's feature, and each gated
+    // form's own: rollback needs host.interrupt_rollback beside
+    // host.delegated). hostWorkInterruptRollbackAllowed holds only with both
+    // listed.
+    check("host work: the gates, work_interrupt's rollback among them") {
+        val cases = requests["cases"].arr()
+        fun named(name: String) = cases.first { it["name"] == name }
+        eq(named("work_interrupt_with_rollback")["valid"], true, "work_interrupt_with_rollback")
+        for (name in listOf("work_interrupt_rollback_of_itself", "work_interrupt_rollback_task_id_must_be_uuid_v4", "work_interrupt_rollback_unknown_field", "work_interrupt_rollback_null")) {
+            eq(named(name)["valid"], false, name)
+        }
+        val gates = requests["gates"].arr()
+        eq(gates.size, 14)
+        for (g in gates) {
+            val features = g["features"].arr().map { it.s() }
+            eq(hostWorkRequestAvailable(Json.write(named(g["request"].s())["message"]), features), g["available"] as Boolean, g["name"].s())
+        }
+        eq(hostWorkRequestAvailable("not json", listOf("host.delegated")), false, "not json")
+        eq(hostWorkInterruptRollbackAllowed(listOf("host.delegated", "host.interrupt_rollback")), true, "both features")
+        eq(hostWorkInterruptRollbackAllowed(listOf("host.delegated")), false, "host.delegated alone")
+        eq(hostWorkInterruptRollbackAllowed(listOf("host.interrupt_rollback")), false, "host.interrupt_rollback alone")
+        eq(hostWorkInterruptRollbackAllowed(listOf()), false, "none")
     }
 
     // --------------------------------------------------- session descriptors

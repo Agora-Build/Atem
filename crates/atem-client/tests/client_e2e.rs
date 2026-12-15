@@ -2552,6 +2552,56 @@ mod delegated_work_ops {
         );
     }
 
+    /// `work_interrupt` with `rollback` (`host.interrupt_rollback`; owner
+    /// decision 2026-12-15, for Astation's agreement): sent only to a host
+    /// whose welcome lists it beside `host.delegated`; refused before
+    /// anything is sealed otherwise, while the same interrupt without
+    /// `rollback` goes. A `rollback` naming the interrupted task itself is
+    /// no request the host reads.
+    #[test]
+    fn a_rollback_goes_only_to_a_host_listing_it() {
+        use atem_client::session::host_work::INTERRUPT_ROLLBACK_FEATURE;
+        const ROLLBACK: &str = "aaaaaaaa-0000-4000-8000-0000000000f1";
+        let world = World::new(&L);
+        let log = world.log(&L);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", log);
+        advertise_delegated(&world);
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        let with_rollback = |attached: &Attached, id: &str, rollback: &str| {
+            let mut m = message(attached, id, "work_interrupt");
+            m["data"]["rollback"] = json!({"task_id": rollback});
+            m
+        };
+        let asked = with_rollback(&attached, MINE, ROLLBACK);
+        assert_eq!(
+            attached.send(&asked, now()).err(),
+            Some(ConnectError::Request("host feature not available"))
+        );
+        attached
+            .send(&message(&attached, MINE, "work_interrupt"), now())
+            .unwrap();
+
+        world.core.lock().unwrap().welcome_override = Some(|w| {
+            w.features
+                .extend([DELEGATED_FEATURE, INTERRUPT_ROLLBACK_FEATURE].map(String::from))
+        });
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        let itself = with_rollback(&attached, "aaaaaaaa-0000-4000-8000-0000000000f2", TASK);
+        assert_eq!(
+            attached.send(&itself, now()).err(),
+            Some(ConnectError::Request("invalid_request"))
+        );
+        let asked = with_rollback(&attached, MINE, ROLLBACK);
+        attached.send(&asked, now()).unwrap();
+        assert_eq!(
+            attached.send(&asked, now()).err(),
+            Some(ConnectError::Request("duplicate host work message id"))
+        );
+    }
+
     /// Host-work-v1 §11.2 (Astation's asks, #120 comments 7028723996 and
     /// 7082465179): the owner's `work_query`, `reply_query`,
     /// `work_interrupt` and `work_resolve` go naming a host sender's

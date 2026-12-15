@@ -359,6 +359,16 @@ impl Store {
             .optional()?)
     }
 
+    /// Whether an attempt of `task_id` reached `executing` (its row ended
+    /// `started`): the task started, whatever became of it since.
+    pub fn attempt_started(&self, task_id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            r#"SELECT EXISTS(SELECT 1 FROM attempts WHERE task_id=?1 AND "end"='started')"#,
+            [task_id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Whether `attempt_id` may be submitted: only the live attempt of
     /// `task_id`, asked within this run, after its row's commit. Never one
     /// that ended, whatever ended it. At recovery a live attempt is
@@ -440,6 +450,7 @@ mod tests {
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
+            rollback_of: None,
             delegated: delegated.then(|| Admission {
                 principal: "member:dev-phone".into(),
                 principal_key: "ab".repeat(32),

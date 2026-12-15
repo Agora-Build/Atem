@@ -119,11 +119,29 @@ fn every_request_case_reads_as_the_vectors_say() {
         "launch_sign_in_code",
         "launch_with_auth_none",
         "launch_with_auth_and_model",
+        "work_interrupt_with_rollback",
+        "work_interrupt_selector_task_with_rollback",
     ] {
         assert!(
             cases
                 .iter()
                 .any(|c| c["name"] == name && c["valid"] == true),
+            "{name}"
+        );
+    }
+    // `work_interrupt`'s `rollback` (owner decision 2026-12-15): exactly
+    // `{task_id}`, a lowercase UUID v4 other than the interrupted task's.
+    for name in [
+        "work_interrupt_rollback_of_itself",
+        "work_interrupt_rollback_task_id_must_be_uuid_v4",
+        "work_interrupt_rollback_task_id_upper_case",
+        "work_interrupt_rollback_unknown_field",
+        "work_interrupt_rollback_null",
+    ] {
+        assert!(
+            cases
+                .iter()
+                .any(|c| c["name"] == name && c["valid"] == false),
             "{name}"
         );
     }
@@ -150,7 +168,7 @@ fn every_answers_case_correlates_as_the_vectors_say() {
     use atem_client_ffi::host_work::host_work_result_answers;
     let file = vectors();
     let cases = file["answers"].as_array().unwrap();
-    assert_eq!(cases.len(), 86);
+    assert_eq!(cases.len(), 90);
     for case in cases {
         assert_eq!(
             host_work_result_answers(case["request"].to_string(), case["result"].to_string()),
@@ -686,6 +704,55 @@ fn every_workspace_routes_result_reads_as_the_vectors_say() {
     ] {
         assert!(
             !host_work_workspace_routes_allowed(features(names)),
+            "{names:?}"
+        );
+    }
+}
+
+/// The `gates` vectors through `host_work_request_available`: whether a
+/// host whose welcome lists `features` takes each named request, as
+/// `ClientConnection::send_json` checks it before sealing (`work_interrupt`
+/// with `rollback` needs `host.interrupt_rollback` beside `host.delegated`;
+/// owner decision 2026-12-15, for Astation's agreement). And
+/// `host_work_interrupt_rollback_allowed`, the gate alone: both listed.
+#[test]
+fn every_gate_case_reads_as_the_vectors_say() {
+    use atem_client_ffi::host_work::{
+        host_work_interrupt_rollback_allowed, host_work_request_available,
+    };
+    let file = vectors();
+    let cases = file["cases"].as_array().unwrap();
+    let gates = file["gates"].as_array().unwrap();
+    assert_eq!(gates.len(), 14);
+    for gate in gates {
+        let named = cases
+            .iter()
+            .find(|c| c["name"] == gate["request"])
+            .unwrap_or_else(|| panic!("{}", gate["name"]));
+        let features: Vec<String> = serde_json::from_value(gate["features"].clone()).unwrap();
+        assert_eq!(
+            host_work_request_available(named["message"].to_string(), features),
+            gate["available"].as_bool().unwrap(),
+            "{}",
+            gate["name"]
+        );
+    }
+    assert!(!host_work_request_available(
+        "not json".into(),
+        vec!["host.delegated".into()]
+    ));
+    let features = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert!(host_work_interrupt_rollback_allowed(features(&[
+        "host.delegated",
+        "host.interrupt_rollback"
+    ])));
+    for names in [
+        &["host.delegated"][..],
+        &["host.interrupt_rollback"][..],
+        &[][..],
+    ] {
+        assert!(
+            !host_work_interrupt_rollback_allowed(features(names)),
             "{names:?}"
         );
     }

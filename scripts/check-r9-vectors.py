@@ -67,7 +67,10 @@ results, a launch's status with a failed launch's `detail`, and their
 correlation; and of agent sign-in modes and models (`host.agent_options`,
 designs/agent-auth.md §3, §4): `host_launch`'s optional `auth` and `model`,
 `host_agent_options`, `host_launch_report` and `host_launch_sign_in`, their
-`agent_options` and `launch_report` results, and their correlation. And
+`agent_options` and `launch_report` results, and their correlation; and
+whether a host listing a welcome's features takes each of its `gates`
+(each op's feature and each gated form's own, `work_interrupt`'s
+`rollback` among them). And
 session/descriptors-v1 (session-v1 §4): each descriptor refused, or its
 optional fields as a client reads them (`model`, `models`, `sign_in`, and
 `last_message`, feature `session.last_message`), a value the reader doesn't
@@ -6300,6 +6303,73 @@ def check_station_binding(file, data, report, context):
                     case.equal(f["code"], "bad_signature", f"{f['label']}: bad_signature")
 
 
+# ------------------------------------------- host-work/requests-v1 (gates)
+
+# The feature a host lists for each host-work op (host-work-v1 §1, §2, §11,
+# designs/agent-workspaces.md §4, designs/agent-auth.md §3).
+OP_FEATURES = {
+    "host_profiles": "host.launch",
+    "host_launch_query": "host.launch",
+    "host_launch": "host.workspaces",
+    "workspace_list": "host.workspaces",
+    "workspace_browse": "host.workspaces",
+    "workspace_delete": "host.workspaces",
+    "host_agent_options": "host.agent_options",
+    "host_launch_report": "host.agent_options",
+    "host_launch_sign_in": "host.agent_options",
+    "host_routes": "host.routes",
+    "work_enqueue": "host.work",
+    "work_query": "host.work",
+    "work_cancel": "host.work",
+    "work_complete": "host.work",
+    "reply_query": "host.reply",
+    "work_interrupt": "host.delegated",
+    "work_resolve": "host.delegated",
+    "alert_list": "host.alerts",
+    "message_publish": "host.messages",
+    "message_query": "host.messages",
+    "attachment_put": "host.attachments",
+}
+
+
+def request_available(data, features):
+    """Whether a host listing `features` takes a request (its `data`): its
+    op's feature, and each gated form's own: `host_routes` with
+    `include_workspace` also `host.workspaces`, `host_launch` with `auth` or
+    `model` also `host.agent_options`, `work_interrupt` with `rollback` also
+    `host.interrupt_rollback` (owner decision 2026-12-15, for Astation's
+    agreement)."""
+    needs = {OP_FEATURES[data["op"]]}
+    if data["op"] == "host_routes" and data.get("include_workspace") is True:
+        needs.add("host.workspaces")
+    if data["op"] == "host_launch" and ("auth" in data or "model" in data):
+        needs.add("host.agent_options")
+    if data["op"] == "work_interrupt" and "rollback" in data:
+        needs.add("host.interrupt_rollback")
+    return needs <= set(features)
+
+
+def check_host_work_gates(file, data, report):
+    """host-work/requests-v1's `gates`: whether a host whose welcome lists
+    `features` takes each named (valid) request case, recomputed from each
+    op's feature and each gated form's own (`request_available`)."""
+    with report.case(file, "gates") as case:
+        cases = {c["name"]: c for c in data["cases"]}
+        gates = data["gates"]
+        for g in gates:
+            case.check(sorted(g) == ["available", "features", "name", "request"], f"{g.get('name')}: exactly its fields")
+        case.check(any(g["available"] for g in gates) and any(not g["available"] for g in gates), "both verdicts")
+        for name, available in (("a_rollback_needs_host_interrupt_rollback", False), ("a_rollback_with_both", True)):
+            case.check(any(g["name"] == name and g["available"] == available for g in gates), name)
+        for g in gates:
+            c = cases.get(g["request"])
+            case.check(c is not None and c["valid"] and "message" in c, f"{g['name']}: a request read")
+            if c is None or "message" not in c:
+                continue
+            case.check(isinstance(g["features"], list) and all(isinstance(f, str) for f in g["features"]), f"{g['name']}: features")
+            case.equal(request_available(c["message"]["data"], g["features"]), g["available"], f"{g['name']}: available")
+
+
 # ------------------------------------------- host-work/requests-v1 (task ops)
 
 # The requests naming a task (host-work-v1 §4 "Query, cancel, complete",
@@ -6366,7 +6436,10 @@ def task_request_ok(text):
     """A whole request naming a task, as host-work-v1 §1, §4 and §11.2 write
     it: strict JSON, `{"type":"session","data":{...}}`, the op's exact
     fields, v 1, a UUID v4 id, the host, the task id (a lowercase UUID v4,
-    or for the owner's ops a UUID v5 too), and the op's own field."""
+    or for the owner's ops a UUID v5 too), and the op's own field;
+    `work_interrupt`'s optional `rollback` exactly `{task_id}`, a lowercase
+    UUID v4 other than the interrupted task's (owner decision 2026-12-15,
+    for Astation's agreement)."""
     try:
         message = json.loads(text, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant)
     except (ValueError, NotStrict):
@@ -6377,7 +6450,8 @@ def task_request_ok(text):
     if not isinstance(d, dict) or d.get("op") not in TASK_OPS:
         return False
     op = d["op"]
-    if sorted(d) != sorted(["v", "id", "host", "op", "task_id"] + TASK_OPS[op]):
+    rollback = op == "work_interrupt" and "rollback" in d
+    if sorted(d) != sorted(["v", "id", "host", "op", "task_id"] + TASK_OPS[op] + (["rollback"] if rollback else [])):
         return False
     if len(json.dumps(d, separators=(",", ":"), ensure_ascii=False).encode()) > MAX_REQUEST_BYTES:
         return False
@@ -6385,6 +6459,9 @@ def task_request_ok(text):
     task_ok = is_uuid(task, 4) or op in OWNER_TASK_OPS and is_uuid(task, 5)
     if not (d["v"] == 1 and type(d["v"]) is int and is_uuid(d["id"], 4) and host_target_ok(d["host"]) and task_ok):
         return False
+    if rollback:
+        r = d["rollback"]
+        return isinstance(r, dict) and sorted(r) == ["task_id"] and is_uuid(r["task_id"], 4) and r["task_id"] != task
     if op == "work_complete":
         return task_snapshot_ok(d["result"])
     if op == "work_resolve":
@@ -6561,6 +6638,21 @@ def check_host_work_task_requests(file, data, report):
                 any(op_of(c) == op and not c["valid"] and is_uuid(c["message"]["data"]["task_id"], 5) for c in cases),
                 f"{op}: a UUID v5 refused",
             )
+        # `work_interrupt`'s `rollback` (owner decision 2026-12-15): read,
+        # and refused naming the interrupted task itself.
+        def rollback_of(c):
+            return c["message"]["data"].get("rollback") if "message" in c else None
+
+        case.check(any(op_of(c) == "work_interrupt" and c["valid"] and isinstance(rollback_of(c), dict) for c in cases), "work_interrupt: a rollback read")
+        case.check(
+            any(
+                op_of(c) == "work_interrupt" and not c["valid"] and isinstance(rollback_of(c), dict)
+                and rollback_of(c).get("task_id") == c["message"]["data"]["task_id"]
+                for c in cases
+            ),
+            "work_interrupt: a rollback of the interrupted task itself refused",
+        )
+        case.check(any(c["name"] == "work_interrupt_rollback_null" and not c["valid"] and "raw" in c for c in data["cases"]), "work_interrupt: a rollback null refused")
         # Requests don't change with results at the turn's end (task-results
         # §1.2): a request's result is a memory or vault snapshot, never
         # the one naming the task's reply.
@@ -8102,6 +8194,7 @@ def main(argv):
     check_host_work_routes(requests, requests_data, report)
     check_host_work_workspaces(requests, requests_data, report)
     check_host_work_agent_options(requests, requests_data, report)
+    check_host_work_gates(requests, requests_data, report)
     descriptors = "session/descriptors-v1"
     check_session_descriptors(descriptors, load_strict(fixtures / f"{descriptors}.json"), report)
     submits = "session/submit-v1"

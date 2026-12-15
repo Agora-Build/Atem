@@ -568,6 +568,221 @@
       }
     },
     {
+      "name": "work_interrupt_with_rollback",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_interrupt",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "rollback": {
+            "task_id": "7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d"
+          }
+        }
+      }
+    },
+    {
+      "name": "work_interrupt_selector_task_with_rollback",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_interrupt",
+          "task_id": "80160896-4fcd-5e6e-adac-98bac5497321",
+          "rollback": {
+            "task_id": "7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d"
+          }
+        }
+      }
+    },
+    {
+      "name": "work_interrupt_rollback_of_itself",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_interrupt",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "rollback": {
+            "task_id": "22222222-2222-4222-8222-222222222222"
+          }
+        }
+      }
+    },
+    {
+      "name": "work_interrupt_rollback_task_id_must_be_uuid_v4",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_interrupt",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "rollback": {
+            "task_id": "80160896-4fcd-5e6e-adac-98bac5497321"
+          }
+        }
+      }
+    },
+    {
+      "name": "work_interrupt_rollback_task_id_upper_case",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_interrupt",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "rollback": {
+            "task_id": "7B1E2C3D-4E5F-4A6B-9C7D-8E9F0A1B2C3D"
+          }
+        }
+      }
+    },
+    {
+      "name": "work_interrupt_rollback_task_id_variant",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_interrupt",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "rollback": {
+            "task_id": "7b1e2c3d-4e5f-4a6b-7c7d-8e9f0a1b2c3d"
+          }
+        }
+      }
+    },
+    {
+      "name": "work_interrupt_rollback_needs_its_task_id",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_interrupt",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "rollback": {}
+        }
+      }
+    },
+    {
+      "name": "work_interrupt_rollback_unknown_field",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_interrupt",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "rollback": {
+            "task_id": "7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d",
+            "prompt": "Undo it"
+          }
+        }
+      }
+    },
+    {
+      "name": "work_interrupt_rollback_a_bare_id",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_interrupt",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "rollback": "7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d"
+        }
+      }
+    },
+    {
+      "name": "work_interrupt_rollback_true",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_interrupt",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "rollback": true
+        }
+      }
+    },
+    {
+      "name": "work_interrupt_rollback_null",
+      "valid": false,
+      "raw": "{\"type\":\"session\",\"data\":{\"v\":1,\"id\":\"11111111-1111-4111-8111-111111111111\",\"host\":{\"account_id\":\"account\",\"atem_device_id\":\"host\",\"host_trust_gen\":1},\"op\":\"work_interrupt\",\"task_id\":\"22222222-2222-4222-8222-222222222222\",\"rollback\":null}}"
+    },
+    {
+      "name": "work_interrupt_rollback_task_id_twice",
+      "valid": false,
+      "raw": "{\"type\":\"session\",\"data\":{\"v\":1,\"id\":\"11111111-1111-4111-8111-111111111111\",\"host\":{\"account_id\":\"account\",\"atem_device_id\":\"host\",\"host_trust_gen\":1},\"op\":\"work_interrupt\",\"task_id\":\"22222222-2222-4222-8222-222222222222\",\"rollback\":{\"task_id\":\"7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d\",\"task_id\":\"7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d\"}}}"
+    },
+    {
       "name": "work_resolve_failed",
       "valid": true,
       "message": {
@@ -54661,6 +54876,304 @@
           }
         }
       }
+    },
+    {
+      "name": "the_interrupted_tasks_status_answers_an_interrupt_with_rollback",
+      "answers": true,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_interrupt",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "rollback": {
+            "task_id": "7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d"
+          }
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "submitted",
+            "detail": "in the agent's turn",
+            "result": null
+          }
+        }
+      }
+    },
+    {
+      "name": "not_running_answers_an_interrupt_with_rollback",
+      "answers": true,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_interrupt",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "rollback": {
+            "task_id": "7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d"
+          }
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "22222222-2222-4222-8222-222222222222",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "awaiting_result",
+            "detail": "not running",
+            "result": null
+          }
+        }
+      }
+    },
+    {
+      "name": "the_rollback_tasks_status_does_not_answer_its_interrupt",
+      "answers": false,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_interrupt",
+          "task_id": "22222222-2222-4222-8222-222222222222",
+          "rollback": {
+            "task_id": "7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d"
+          }
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "queued",
+            "detail": "waiting for a ready agent",
+            "result": null
+          }
+        }
+      }
+    },
+    {
+      "name": "a_selector_tasks_status_answers_the_owners_interrupt_with_rollback",
+      "answers": true,
+      "request": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "work_interrupt",
+          "task_id": "80160896-4fcd-5e6e-adac-98bac5497321",
+          "rollback": {
+            "task_id": "7b1e2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d"
+          }
+        }
+      },
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel",
+        "result": {
+          "kind": "work",
+          "work": {
+            "task_id": "80160896-4fcd-5e6e-adac-98bac5497321",
+            "receipt_id": "55555555-5555-4555-8555-555555555555",
+            "state": "submitted",
+            "detail": "in the agent's turn",
+            "result": null
+          }
+        }
+      }
+    }
+  ],
+  "gates": [
+    {
+      "name": "an_interrupt_needs_host_delegated",
+      "request": "work_interrupt",
+      "features": [
+        "host.work"
+      ],
+      "available": false
+    },
+    {
+      "name": "an_interrupt_with_host_delegated",
+      "request": "work_interrupt",
+      "features": [
+        "host.delegated"
+      ],
+      "available": true
+    },
+    {
+      "name": "an_interrupt_without_rollback_needs_no_more",
+      "request": "work_interrupt",
+      "features": [
+        "host.delegated",
+        "host.interrupt_rollback"
+      ],
+      "available": true
+    },
+    {
+      "name": "a_rollback_needs_host_interrupt_rollback",
+      "request": "work_interrupt_with_rollback",
+      "features": [
+        "host.work",
+        "host.delegated"
+      ],
+      "available": false
+    },
+    {
+      "name": "a_rollback_needs_host_delegated_too",
+      "request": "work_interrupt_with_rollback",
+      "features": [
+        "host.work",
+        "host.interrupt_rollback"
+      ],
+      "available": false
+    },
+    {
+      "name": "a_rollback_with_both",
+      "request": "work_interrupt_with_rollback",
+      "features": [
+        "host.delegated",
+        "host.interrupt_rollback"
+      ],
+      "available": true
+    },
+    {
+      "name": "a_selector_tasks_rollback_with_both",
+      "request": "work_interrupt_selector_task_with_rollback",
+      "features": [
+        "host.delegated",
+        "host.interrupt_rollback"
+      ],
+      "available": true
+    },
+    {
+      "name": "a_selector_tasks_rollback_needs_its_feature",
+      "request": "work_interrupt_selector_task_with_rollback",
+      "features": [
+        "host.delegated"
+      ],
+      "available": false
+    },
+    {
+      "name": "workspace_routes_need_host_workspaces",
+      "request": "list_workspace_routes",
+      "features": [
+        "host.routes"
+      ],
+      "available": false
+    },
+    {
+      "name": "workspace_routes_with_both",
+      "request": "list_workspace_routes",
+      "features": [
+        "host.routes",
+        "host.workspaces"
+      ],
+      "available": true
+    },
+    {
+      "name": "ordinary_routes_need_only_host_routes",
+      "request": "list_routes",
+      "features": [
+        "host.routes"
+      ],
+      "available": true
+    },
+    {
+      "name": "a_launch_with_auth_and_model_needs_host_agent_options",
+      "request": "launch_with_auth_and_model",
+      "features": [
+        "host.workspaces"
+      ],
+      "available": false
+    },
+    {
+      "name": "a_launch_with_auth_and_model_with_both",
+      "request": "launch_with_auth_and_model",
+      "features": [
+        "host.workspaces",
+        "host.agent_options"
+      ],
+      "available": true
+    },
+    {
+      "name": "work_query_needs_host_work",
+      "request": "work_query_selector_task",
+      "features": [
+        "host.delegated",
+        "host.interrupt_rollback"
+      ],
+      "available": false
     }
   ],
   "turn_end_details": [

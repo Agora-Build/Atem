@@ -3155,7 +3155,7 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(hostWorkRequestValid(messageJson: "not json"), false)
             let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 86)
+            try eq(answers.count, 90)
             for c in answers {
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
             }
@@ -3434,6 +3434,39 @@ final class ConformanceTests: XCTestCase {
             try eq(hostWorkWorkspaceRoutesAllowed(features: ["host.routes"]), false, "host.routes alone")
             try eq(hostWorkWorkspaceRoutesAllowed(features: ["host.workspaces"]), false, "host.workspaces alone")
             try eq(hostWorkWorkspaceRoutesAllowed(features: []), false, "none")
+        }
+
+        // work_interrupt's rollback (host.interrupt_rollback; owner decision
+        // 2026-12-15, for Astation's agreement) and every gate case: whether
+        // a host whose welcome lists `features` takes the named request, as
+        // sendJson checks it before sealing (its op's feature, and each
+        // gated form's own: rollback needs host.interrupt_rollback beside
+        // host.delegated). hostWorkInterruptRollbackAllowed holds only with
+        // both listed.
+        check("host work: the gates, work_interrupt's rollback among them") {
+            let cases = a(requests["cases"]).map(o)
+            func named(_ name: String) throws -> [String: Any] {
+                guard let c = cases.first(where: { s($0["name"]) == name }) else {
+                    throw Failure(description: "\(name) missing")
+                }
+                return c
+            }
+            try eq(try named("work_interrupt_with_rollback")["valid"] as! Bool, true, "work_interrupt_with_rollback")
+            for name in ["work_interrupt_rollback_of_itself", "work_interrupt_rollback_task_id_must_be_uuid_v4", "work_interrupt_rollback_unknown_field", "work_interrupt_rollback_null"] {
+                try eq(try named(name)["valid"] as! Bool, false, name)
+            }
+            let gates = a(requests["gates"]).map(o)
+            try eq(gates.count, 14)
+            for g in gates {
+                let features = a(g["features"]).map { s($0) }
+                let message = o(try named(s(g["request"]))["message"])
+                try eq(hostWorkRequestAvailable(messageJson: js(message), features: features), g["available"] as! Bool, s(g["name"]))
+            }
+            try eq(hostWorkRequestAvailable(messageJson: "not json", features: ["host.delegated"]), false, "not json")
+            try eq(hostWorkInterruptRollbackAllowed(features: ["host.delegated", "host.interrupt_rollback"]), true, "both features")
+            try eq(hostWorkInterruptRollbackAllowed(features: ["host.delegated"]), false, "host.delegated alone")
+            try eq(hostWorkInterruptRollbackAllowed(features: ["host.interrupt_rollback"]), false, "host.interrupt_rollback alone")
+            try eq(hostWorkInterruptRollbackAllowed(features: []), false, "none")
         }
 
         // Session descriptors (session-v1 §4) over
@@ -3772,6 +3805,6 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 172)
+        XCTAssertEqual(passed, 173)
     }
 }

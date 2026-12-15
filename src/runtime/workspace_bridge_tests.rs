@@ -611,6 +611,7 @@ fn ws_routes_reach_sessions_by_workspace() {
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
+            rollback_of: None,
         };
         assert!(rig.bridge.work_route_allowed(&record, &Sender::Local));
         record.project = "local:proj-ab".into();

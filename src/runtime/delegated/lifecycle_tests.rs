@@ -244,6 +244,9 @@ enum Q<'a> {
     Message(&'a hw::Request),
     /// `work_interrupt` (`host.delegated`, host-work-v1 §11.2).
     Interrupt(&'a str),
+    /// `work_interrupt` of a task with a rollback task of this id
+    /// (`host.interrupt_rollback`; owner decision 2026-12-15).
+    InterruptRollback(&'a str, &'a str),
 }
 
 impl Q<'_> {
@@ -286,6 +289,16 @@ impl Q<'_> {
                 id,
                 host,
                 task_id: task.into(),
+                rollback: None,
+            },
+            Q::InterruptRollback(task, rollback) => hw::Request::WorkInterrupt {
+                v: 1,
+                id,
+                host,
+                task_id: task.into(),
+                rollback: Some(hw::Rollback {
+                    task_id: rollback.into(),
+                }),
             },
             Q::Message(publish) => {
                 let hw::Request::Publish { message, .. } = publish else {

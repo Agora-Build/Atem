@@ -1513,6 +1513,23 @@ pub fn host_work_workspace_routes_allowed(features: Vec<String>) -> bool {
     crate::host_work::host_work_workspace_routes_allowed(features)
 }
 
+/// Whether a host listing `features` may be sent `work_interrupt` with
+/// `rollback`: both `host.delegated` and `host.interrupt_rollback` listed
+/// (owner decision 2026-12-15, for Astation's agreement). `sendJson`
+/// refuses that request otherwise.
+#[wasm_bindgen(js_name = hostWorkInterruptRollbackAllowed)]
+pub fn host_work_interrupt_rollback_allowed(features: Vec<String>) -> bool {
+    crate::host_work::host_work_interrupt_rollback_allowed(features)
+}
+
+/// Whether a host listing `features` takes a whole host-work request: the
+/// core's reader, then `sendJson`'s feature check (its op's feature and
+/// each gated form's own).
+#[wasm_bindgen(js_name = hostWorkRequestAvailable)]
+pub fn host_work_request_available(message_json: String, features: Vec<String>) -> bool {
+    crate::host_work::host_work_request_available(message_json, features)
+}
+
 // ------------------------------------------------------------ framing
 
 #[wasm_bindgen(js_name = framingUnicodeVersion)]

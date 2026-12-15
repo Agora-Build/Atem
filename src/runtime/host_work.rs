@@ -1249,6 +1249,26 @@ pub struct WorkRecord {
     /// None on every other task, whose record is as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_stop: Option<crate::runtime::delegated::host_senders::ListStop>,
+    /// A rollback task (`work_interrupt` with `rollback`, feature
+    /// `host.interrupt_rollback`; owner decision 2026-12-15, for Astation's
+    /// agreement): the interrupted task it undoes. The same request again
+    /// is known by it (with the task's sender and digest). It runs next on
+    /// its session, ahead of the tasks queued there (`schedule_work`). Its
+    /// prompt is rendered at dispatch from that task's id and that task's
+    /// prompt as the host still keeps it (`framing::rollback_prompt`); its
+    /// own stored prompt is only Atem's instruction, untagged
+    /// (`framing::rollback_line`), for the chat's task mark and for a build
+    /// that doesn't know this field. None on every other task, whose record
+    /// is as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_of: Option<RollbackOf>,
+}
+
+/// What a rollback task undoes ([`WorkRecord::rollback_of`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackOf {
+    /// The interrupted task.
+    pub task_id: String,
 }
 
 /// What a message's task renders around its text: the message's id and
@@ -2734,6 +2754,35 @@ impl Store {
         Ok(tasks < MAX_RECORDS && active < MAX_QUEUED)
     }
 
+    /// Whether [`Store::enqueue`] has room for one more task now: the open
+    /// records' capacity and the unfinished tasks' bound. A request that
+    /// stores its task after acting (`work_interrupt` with `rollback`, whose
+    /// Esc goes first) asks before acting, so neither bound refuses it
+    /// after. `Err` only when the store can't be read.
+    pub fn work_room(&self) -> Result<bool> {
+        if open_records(&self.db, "work")? >= MAX_RECORDS {
+            return Ok(false);
+        }
+        let active: usize = self.db.query_row(UNFINISHED, [], |r| r.get(0))?;
+        Ok(active < MAX_QUEUED)
+    }
+
+    /// The rollback task of `task_id` (`work_interrupt` with `rollback`),
+    /// if one was stored: one per interrupted task. A row whose record isn't
+    /// JSON is no rollback task here (the passes that read every task settle
+    /// it, `fail_unreadable`).
+    pub fn rollback_task_of(&self, task_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id FROM work WHERE CASE WHEN json_valid(record)
+                THEN json_extract(record,'$.rollback_of.task_id') END=?1 LIMIT 1",
+                [task_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn enqueue(&self, record: &WorkRecord) -> Result<bool> {
         if let Some(old) = self.work(&record.task.task_id)? {
             if old.principal != record.principal || old.digest != record.digest {
@@ -4113,6 +4162,7 @@ mod tests {
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
+            rollback_of: None,
             principal: "member:phone".into(),
             attachment_owner: String::new(),
             control_gen: 1,

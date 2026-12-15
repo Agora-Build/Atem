@@ -650,6 +650,7 @@ fn the_capture_wait_answers_work_interrupt_not_running() {
             id: uuid::Uuid::new_v4().to_string(),
             host: rig.bridge.work_host(),
             task_id: task.clone(),
+            rollback: None,
         };
         let escs = std::fs::read(rig.fake.join("input")).unwrap().len();
         let Ok(ResultBody::Work { work }) = as_phone(&mut rig, &phone, &interrupt) else {

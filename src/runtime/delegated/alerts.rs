@@ -458,6 +458,7 @@ mod tests {
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
+            rollback_of: None,
             delegated: Some(Admission {
                 principal: sender.into(),
                 principal_key: "ab".repeat(32),

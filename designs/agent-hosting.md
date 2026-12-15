@@ -218,8 +218,9 @@ enabled = true
 It needs the top-level `enabled = true`, and is applied as host senders'
 setting is (below): read only at a runtime's start (`atem runtime check`,
 then `atem runtime restart`); a file that doesn't load at the start leaves
-it off for that whole run. Its welcome then lists `host.delegated`, not
-`host.senders`: the host reads its Station's control feed and fetches its
+it off for that whole run. Its welcome then lists `host.delegated` (and,
+with it, `host.interrupt_rollback`: `work_interrupt`'s optional `rollback`,
+designs/task-delete.md), not `host.senders`: the host reads its Station's control feed and fetches its
 device list as the revocation gate needs, but makes no host encryption key
 at its start, sends no `host_features` announcement, reads no mailbox, and
 `host_senders_status` answers `disabled`. `[host_senders] enabled = true`
@@ -1104,7 +1105,8 @@ section 2 turn on `host.delegated` (`[delegated]`, the owner's decision of
      host.delegated on, host.alerts on` (a value it refuses: `… refused (…);
      nothing turned on`). Its output goes to the terminal it runs in, not to
      `runtime.log`, unless `env.sh` redirects it there.
-   - Its `welcome` lists `host.delegated` and `host.alerts`.
+   - Its `welcome` lists `host.delegated`, `host.interrupt_rollback` and
+     `host.alerts`.
    - `atem status` shows `Control feeds:` (`revocations checked (<origin>)`
      once the gate opens, else why it is closed), `Delegated:` (the
      unresolved outcomes) and, while the delegated clock holds deadlines

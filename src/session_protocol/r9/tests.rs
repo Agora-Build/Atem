@@ -4673,8 +4673,18 @@ mod delegated_work_ops {
         use crate::runtime::test_hooks::HostFeatures;
         fn lists(rig: &mut Rig, handle: &str) -> [bool; 3] {
             let features = welcome(rig, handle).features;
-            [DELEGATED_FEATURE, ALERTS_FEATURE, SENDERS_FEATURE]
-                .map(|feature| features.iter().any(|f| f == feature))
+            let listed = [DELEGATED_FEATURE, ALERTS_FEATURE, SENDERS_FEATURE]
+                .map(|feature| features.iter().any(|f| f == feature));
+            // `work_interrupt`'s `rollback` wherever `work_interrupt` is
+            // served (owner decision 2026-12-15).
+            assert_eq!(
+                features
+                    .iter()
+                    .any(|f| f == atem_client::session::host_work::INTERRUPT_ROLLBACK_FEATURE),
+                listed[0],
+                "{features:?}"
+            );
+            listed
         }
         let both = HostFeatures::parse("host.delegated,host.alerts").unwrap();
         let mut rig = Rig::new();

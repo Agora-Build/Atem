@@ -29,7 +29,13 @@
 //!   holds (not its binding to the channel, which it has none of);
 //! - [`host_work_workspace_routes_allowed`] is the gate `send_json`
 //!   applies to `host_routes`' workspace form, for an app deciding whether
-//!   to ask for it.
+//!   to ask for it;
+//! - [`host_work_interrupt_rollback_allowed`] is the gate `send_json`
+//!   applies to `work_interrupt` with `rollback` (`host.interrupt_rollback`),
+//!   for an app deciding whether to offer "stop and roll back";
+//! - [`host_work_request_available`] is `send_json`'s whole feature check
+//!   of a request (its op's feature and each gated form's own), run over
+//!   the vectors' `gates`.
 
 use atem_client::session::host_work::{Request, Response};
 
@@ -101,4 +107,28 @@ pub fn host_work_result_answers(request_json: String, result_json: String) -> bo
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn host_work_workspace_routes_allowed(features: Vec<String>) -> bool {
     atem_client::session::host_work::workspace_routes_allowed(&features)
+}
+
+/// Whether a host whose welcome lists `features` may be sent
+/// `work_interrupt` with `rollback` (`host.interrupt_rollback`; owner
+/// decision 2026-12-15, for Astation's agreement): both `host.delegated` and
+/// `host.interrupt_rollback` listed. `ClientConnection::send_json` refuses
+/// that request otherwise (`host feature not available`); the same
+/// interrupt without `rollback` needs `host.delegated` only.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn host_work_interrupt_rollback_allowed(features: Vec<String>) -> bool {
+    atem_client::session::host_work::interrupt_rollback_allowed(&features)
+}
+
+/// Whether a host whose welcome lists `features` takes `message_json`, a
+/// whole host-work request: false when the shared core's reader refuses
+/// it ([`host_work_request_valid`]), else the feature check
+/// `ClientConnection::send_json` makes before it seals one (its op's
+/// feature listed; for `host_routes`' workspace form `host.workspaces` too,
+/// for a launch with `auth` or `model` `host.agent_options`, for
+/// `work_interrupt` with `rollback` `host.interrupt_rollback`). The host
+/// target and the welcome's other fields aren't checked.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn host_work_request_available(message_json: String, features: Vec<String>) -> bool {
+    Request::decode(message_json.as_bytes()).is_ok_and(|request| request.available_in(&features))
 }
