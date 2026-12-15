@@ -336,7 +336,6 @@ impl Opened {
 }
 
 /// Where a scope stands in a read.
-/// Where a scope stands in a read.
 #[allow(
     clippy::large_enum_variant,
     reason = "one a scope of a read, moved once; boxing adds an allocation for nothing"

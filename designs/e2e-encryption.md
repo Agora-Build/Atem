@@ -2189,8 +2189,8 @@ those other routes take (Astation's change 2). A missing `?id=` is 400.
   sessions again on their next connection; the Station then requires that
   host to be current in that genesis (a current `add_host` at the
   Station's device-list head), whose account must be the session's data
-  account (Astation's change 1). It compares `?id=` byte for byte with the
-  bound host: a mismatch is 403 `forbidden`, and so is a session not yet
+  account (Astation's change 1). It compares `?id=`, after percent-decoding
+  it, byte for byte with the bound host: a mismatch is 403 `forbidden`, and so is a session not yet
   bound again (detail "this session names no host yet"), a host that
   isn't current, a service (`svc-`) or a manager (managers use their own
   routes). It serves only that host's grants and attributes every value
