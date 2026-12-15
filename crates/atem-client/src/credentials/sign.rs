@@ -66,8 +66,12 @@ pub fn cred_statement_request(
     if parsed.account() != list.account_id() {
         return Err(Refusal::mismatch("another account"));
     }
+    // The strict parse is lossless: the statement re-encodes to the exact
+    // bytes given, which are its signing input.
+    let bytes = parsed.encode();
+    debug_assert_eq!(bytes, statement);
     Ok(CredStatementRequest {
-        bytes: parsed.encode(),
+        bytes,
         statement: parsed,
         key,
     })

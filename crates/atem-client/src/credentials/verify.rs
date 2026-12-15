@@ -27,7 +27,8 @@
 use super::statements::{Directory, Grant, Manifest, Row, Statement, StatementKind};
 use super::value::{C1, ct_hash};
 use super::{CredResult, Refusal, RefusalClass};
-use crate::domain::SignLabel;
+use crate::domain::{SignLabel, SigningInput};
+use crate::encoding::dec;
 use crate::keys::{Alg, PublicKey};
 use crate::membership::{MemberStatus, Membership};
 
@@ -66,12 +67,13 @@ pub fn signer_key(list: &Membership, signer: &str) -> CredResult<PublicKey> {
     Ok(state.member.auth_key.clone())
 }
 
-/// A signature of `statement` under `label` by `key`: 64 bytes, low S,
-/// verifying (`bad_signature` otherwise).
-pub(crate) fn check_signature(
+/// A signature of the statement's exact bytes (`statement`, as received,
+/// whose first field is `label`: its own signing input) by `key`: 64
+/// bytes, low S, verifying (`bad_signature` otherwise).
+fn check_signature(
     key: &PublicKey,
     label: SignLabel,
-    statement: &Statement,
+    statement: &[u8],
     signature: &[u8],
 ) -> CredResult<()> {
     if signature.len() != 64 {
@@ -80,14 +82,15 @@ pub(crate) fn check_signature(
             "a signature is 64 bytes",
         ));
     }
-    debug_assert_eq!(label, statement.kind().label());
-    key.verify(&statement.signing_input(), signature)
-        .map_err(|_| {
-            Refusal::new(
-                RefusalClass::BadSignature,
-                "the signature doesn't verify with the signer's auth_key (low S)",
-            )
-        })
+    let fields = dec(statement).map_err(|_| Refusal::malformed("truncated"))?;
+    let input = SigningInput::fields(label, &fields[1..]);
+    debug_assert_eq!(input.as_bytes(), statement);
+    key.verify(&input, signature).map_err(|_| {
+        Refusal::new(
+            RefusalClass::BadSignature,
+            "the signature doesn't verify with the signer's auth_key (low S)",
+        )
+    })
 }
 
 /// [`verify_statement`]'s context beyond the list: the host's own device
@@ -112,7 +115,7 @@ pub fn verify_statement(
 ) -> CredResult<Statement> {
     let parsed = Statement::parse(kind, statement)?;
     let key = signer_key(list, parsed.signer())?;
-    check_signature(&key, kind.label(), &parsed, signature)?;
+    check_signature(&key, kind.label(), statement, signature)?;
     if parsed.account() != list.account_id() {
         return Err(Refusal::mismatch("another account"));
     }
