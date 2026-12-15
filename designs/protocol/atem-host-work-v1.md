@@ -7724,16 +7724,19 @@ step, mailbox step and admission.)
   - (a) no Station on the link: no Astation link at all (no Station link,
     and the channel layer down too, so no channel can be caught up), or
     Astation's local link on whose socket no Station has shown itself
-    (no challenge or verdict read, no route proof sent, no
-    `host_features` announcement, no Station message read) 35 s after
-    that link generation began (`NO_STATION_SIGN_MS`, the local route
-    proof's own bound for a verdict that never came; on the larger of
-    the monotonic and the boot-time elapsed times): a host reached only
-    on the local network;
+    (no challenge or verdict read, one the strict reader refuses
+    included, no route proof sent, no `host_features` announcement, no
+    Station message read) 35 s after that link generation began
+    (`NO_STATION_SIGN_MS`, the local route proof's own bound for a
+    verdict that never came; on the monotonic clock alone, so the grace
+    never ends while the host sleeps): a host reached only on the local
+    network;
   - (b) the live link's `heads`, read after this host's `host_features`
-    announcement on that socket, carrying no `native_mailbox`
-    (`Station::native_known`; the link's client counts each announcement
-    handed to the socket, never one whose send failed, `RouteContact`).
+    announcement on that socket, carrying no `native_mailbox`, that
+    announcement newer than every proof and retirement on the socket
+    (`Station::native_known`; the link's client keeps, per socket, the
+    proofs sent and each announcement handed to the socket, never one
+    whose send failed, with the proofs sent when it was: `RouteContact`).
 - **Not known yet counts as closed** (the gate's ruling):
   - Astation authenticating the link again over its open socket (no
     Station link while the channel layer, and its channels, stay up:
@@ -7747,6 +7750,12 @@ step, mailbox step and admission.)
   - while a suspension holds (III.5: a relay or routed socket's until a
     new socket, Astation's local link's until its feed is read again);
   - `heads` with no announcement of this host's on the socket;
+  - a proof sent on the socket after its latest announcement (a fresh
+    challenge's, or a re-authentication's: rule 6 retires the
+    announcement, so the `heads` after it lack the native mailbox
+    whatever the Station holds), or a suspension of Astation's local
+    link since it, until this host's next announcement there; a verdict
+    that comes late or never, so no announcement follows, keeps it so;
   - the first `heads` after this host's announcement on the socket, and
     the first after one that dropped a native mailbox the `heads` carried
     (below);
@@ -7760,11 +7769,13 @@ step, mailbox step and admission.)
     announcement, so the Station took it). On a Station that doesn't know
     `host.native_mail`, natives' starts so wait up to its next `heads`
     (its 30 s) after each new announcement.
-  - A `heads` that drops a native mailbox the `heads` carried is read as
-    after an announcement: not known at the drop, none at the next `heads`
-    without it (rule (b)), so a Station that stops announcing it never
-    holds natives for good; a fresh proof's new announcement starts the
-    count again.
+  - A `heads` that drops a native mailbox the `heads` carried, with no
+    proof or retirement since this host's latest announcement (the
+    Station's own drop), is read as after an announcement: not known at
+    the drop, none at the next `heads` without it (rule (b)), so a Station
+    that stops announcing it never holds natives for good. One after a
+    proof or a retirement is the retirement's (above): not known until the
+    next announcement.
   - A fresh local link with no sign of a Station waits 35 s before it
     counts as having none, so a LAN-only native's starts wait up to 35 s
     after each (re)connect or re-authentication. **Atem's proposal:** on a

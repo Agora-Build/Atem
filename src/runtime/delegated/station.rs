@@ -178,8 +178,9 @@ pub enum MailTo {
 /// Station link ([`Station::native_known`]; designs/offline-tasks.md §3.7,
 /// and the gate's ruling on row 5's re-review: only (a) no Station on the
 /// link or (b) the live link's `heads`, read after this host's
-/// announcement on its socket, carrying none, count as not announced;
-/// what isn't known yet counts as closed).
+/// announcement on its socket, carrying none, count as not announced, the
+/// latest announcement newer than every proof and retirement on the
+/// socket; what isn't known yet counts as closed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeKnown {
     /// No Station on the link: no Astation link at all (no Station link,
@@ -208,8 +209,9 @@ pub enum NativeKnown {
 /// Station on its socket stays "not known" before it counts as one with no
 /// Station behind it (designs/offline-tasks.md §3.7; Atem's reading, for
 /// Astation's agreement): the local route proof's own bound for a verdict
-/// that never came (`route::UNANSWERED_AFTER_MS`, 35 s), on the larger of
-/// the monotonic and the boot-time elapsed times.
+/// that never came (`route::UNANSWERED_AFTER_MS`, 35 s), on the monotonic
+/// clock alone: a suspend doesn't count, so the grace never ends while the
+/// host sleeps (the review's R2).
 pub const NO_STATION_SIGN_MS: u64 = crate::session_protocol::r9::route::UNANSWERED_AFTER_MS;
 
 /// [`NativeKnown::Unknown`]: an identity change on the live link
@@ -239,6 +241,14 @@ pub const NATIVE_UNANNOUNCED: &str = "this host hasn't announced host.native_mai
 /// [`NativeKnown::Unknown`]: this host announced on the link's socket, and
 /// no `heads` read since tells yet.
 pub const NATIVE_AWAITING: &str = "waiting for the Station's heads after this host's announcement";
+/// [`NativeKnown::Unknown`]: a proof went on the socket after this host's
+/// latest announcement there (or a suspension came since it): the Station
+/// retired that announcement (host-work-v1 §11.5 rule 6), so its `heads`
+/// tell nothing of a native mailbox until this host's next announcement
+/// (the review's R1: a fresh proof whose verdict comes late, or never, is
+/// never read as the Station dropping the native mailbox).
+pub const NATIVE_RETIRED: &str =
+    "waiting for this host's next announcement (the Station retired the last one)";
 /// [`NativeKnown::Unknown`]: the `heads` dropped a native mailbox they
 /// carried since this host's latest announcement (the Station retired the
 /// announcement: a fresh proof under way, or no native mailbox for this
@@ -276,6 +286,10 @@ struct NativeSeen {
     carried: bool,
     taken: bool,
     dropped: bool,
+    /// The socket's announcement count when the Station retired its latest
+    /// announcement by a suspension (Astation's local link, which stays):
+    /// retired until a later announcement (host-work-v1 §11.5 rule 6).
+    retired_at: Option<u64>,
 }
 
 /// The time elapsed from `then` to `now`: the larger of the monotonic and
@@ -360,6 +374,22 @@ impl NativeSeen {
     /// Time since `then`, on the pass's clocks (none without them).
     fn since(&self, then: Option<Clocks>) -> Option<u64> {
         Some(elapsed(then?, self.now?))
+    }
+
+    /// Time since `then` on the monotonic clock alone (none without
+    /// clocks): a suspend doesn't count, so a fresh local link's grace never
+    /// ends while the host sleeps (the review's R2).
+    fn since_mono(&self, then: Option<Clocks>) -> Option<u64> {
+        Some(self.now?.mono_ms.saturating_sub(then?.mono_ms))
+    }
+
+    /// The Station retired the socket's latest announcement (host-work-v1
+    /// §11.5 rule 6: a fresh proof, a refusal or a suspension retires it):
+    /// a proof went after it (a refusal answers a proof too), or a
+    /// suspension since it. Its `heads` tell nothing of a native mailbox
+    /// until this host's next announcement.
+    fn retired(&self) -> bool {
+        self.contact.retired() || self.retired_at == Some(self.contact.announced)
     }
 }
 
@@ -580,7 +610,7 @@ impl Station {
         // not known for its first 35 s, then none behind it (VII.A test 20:
         // a host reached only on the local network).
         if link.kind == LinkKind::Local && !seen.station_shown() {
-            return match seen.since(seen.gen_since) {
+            return match seen.since_mono(seen.gen_since) {
                 Some(age) if age >= NO_STATION_SIGN_MS => NativeKnown::NoStation,
                 _ => NativeKnown::Unknown(NATIVE_NO_SIGN),
             };
@@ -599,6 +629,12 @@ impl Station {
         }
         if seen.contact.announced == 0 {
             return NativeKnown::Unknown(NATIVE_UNANNOUNCED);
+        }
+        // Never "none" unless the latest announcement on the socket is
+        // newer than every proof and retirement on it (the review's R1): a
+        // drop then is the Station's own (rule (b) from it).
+        if seen.retired() {
+            return NativeKnown::Unknown(NATIVE_RETIRED);
         }
         if seen.taken || seen.heads_after >= 2 {
             return NativeKnown::NotAnnounced;
@@ -907,6 +943,9 @@ impl Station {
             self.suspended = Some(link.socket);
         } else {
             self.fetch.on_refused();
+            // The Station retired the socket's announcement (rule 6): its
+            // `heads` tell nothing of a native mailbox until the next.
+            self.native_seen.retired_at = Some(self.native_seen.contact.announced);
         }
         true
     }
@@ -1311,13 +1350,14 @@ mod tests {
 
     const MAILBOX: &str = "9d2f6c1e-3b4a-4c5d-8e6f-7a8b9c0d1e2f";
 
-    /// The route on the link's socket: a proof went, `announced`
-    /// announcements.
+    /// The route on the link's socket: `announced` announcements, each after
+    /// a proof of its own (at least one proof), none since the latest.
     fn contact(announced: u64) -> RouteContact {
         RouteContact {
             station_seen: true,
-            proved: true,
+            proofs: announced.max(1),
             announced,
+            announced_proof: announced,
         }
     }
 
@@ -1483,10 +1523,91 @@ mod tests {
         assert_eq!(s.native_known(), NativeKnown::NoStation);
     }
 
+    /// The re-review's R1: a fresh proof retires the socket's announcement
+    /// (host-work-v1 §11.5 rule 6), so the `heads` after it lack the native
+    /// mailbox though the Station still holds it: never read as the Station
+    /// dropping it (rule (b) from a drop), whatever was told before, until
+    /// this host's next announcement; a verdict that comes late or never
+    /// (no announcement follows) keeps it so. A suspension on Astation's
+    /// local link (which stays) retires it the same way. Rule (b) from a
+    /// drop applies only with no proof or retirement since the latest
+    /// announcement.
+    #[test]
+    fn a_fresh_proof_or_a_suspension_retires_the_announcement() {
+        let native = Some((NATIVE_MAILBOX, 3));
+        let retired = RouteContact {
+            proofs: 2,
+            ..contact(1)
+        };
+        // Announced and carried, then a fresh proof: two `heads` without the
+        // native mailbox stay not known (the old rule read them as a drop,
+        // then "none").
+        let mut s = Station::with_features(false, true);
+        up(&mut s, 1);
+        s.on_route(contact(1));
+        s.receive(&heads_with_mailboxes(5, None, native), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Announced);
+        s.on_route(retired);
+        for _ in 0..3 {
+            s.receive(&heads(5), None, None);
+            assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_RETIRED));
+        }
+        // The fresh proof's announcement: counted from it, rule (b) again.
+        s.on_route(contact(2));
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_AWAITING));
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
+        // A "none" told before the proof is overridden by it too.
+        s.on_route(RouteContact {
+            proofs: 3,
+            ..contact(2)
+        });
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_RETIRED));
+        // Host senders' mailbox in the `heads` says nothing of this host's
+        // newer announcement either.
+        let mut s = Station::with_features(true, true);
+        up(&mut s, 1);
+        s.on_route(retired);
+        s.receive(
+            &heads_with_mailboxes(5, Some((MAILBOX, 1)), None),
+            None,
+            None,
+        );
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_RETIRED));
+        // A suspension on the local link retires it until the next.
+        let mut s = Station::with_features(false, true);
+        s.sync_link(
+            Some(1),
+            1,
+            || LinkKind::Local,
+            || Some("https://s.test".into()),
+        );
+        s.on_route(contact(1));
+        s.receive(&heads(5), None, None);
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
+        assert!(s.on_suspended(TEXT));
+        // Its hold ends with the link generation (here); still retired.
+        s.sync_link(
+            Some(2),
+            1,
+            || LinkKind::Local,
+            || Some("https://s.test".into()),
+        );
+        s.receive(&heads(5), None, None);
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_RETIRED));
+        s.on_route(contact(2));
+        s.receive(&heads(5), None, None);
+        s.receive(&heads(5), None, None);
+        assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
+    }
+
     /// The review's I1: on a fresh local link (a connect, or Astation
     /// authenticating it again) with no sign of a Station on its socket,
     /// the native mailbox isn't known for its first [`NO_STATION_SIGN_MS`]
-    /// (on the larger of the monotonic and boot-time elapsed times), then
+    /// (on the monotonic clock alone: a suspend doesn't count, R2), then
     /// there is no Station behind it (VII.A test 20); any sign of one (its
     /// challenge or verdict, a proof, an announcement, a message) makes it
     /// a Station's link, read from its `heads`. Without the pass's clocks,
@@ -1518,7 +1639,8 @@ mod tests {
         assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_NO_SIGN));
         s.on_clocks(at(5_000 + 2 * NO_STATION_SIGN_MS));
         assert_eq!(s.native_known(), NativeKnown::NoStation);
-        // A suspend counts: the boot-time counter moved on.
+        // A suspend doesn't count (R2): the boot-time counter moved on, the
+        // monotonic clock didn't, so the grace goes on.
         let mut s = Station::with_features(false, true);
         s.on_clocks(Clocks {
             mono_ms: 0,
@@ -1527,7 +1649,12 @@ mod tests {
         local(&mut s, 1, 1);
         s.on_clocks(Clocks {
             mono_ms: 1,
-            boot_ms: Some(NO_STATION_SIGN_MS),
+            boot_ms: Some(10 * NO_STATION_SIGN_MS),
+        });
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_NO_SIGN));
+        s.on_clocks(Clocks {
+            mono_ms: NO_STATION_SIGN_MS,
+            boot_ms: Some(11 * NO_STATION_SIGN_MS),
         });
         assert_eq!(s.native_known(), NativeKnown::NoStation);
         // Each sign of a Station on the socket, before the grace ends.
@@ -1542,7 +1669,7 @@ mod tests {
             (
                 "a proof",
                 RouteContact {
-                    proved: true,
+                    proofs: 1,
                     ..RouteContact::default()
                 },
             ),
@@ -1657,6 +1784,12 @@ mod tests {
             || LinkKind::Local,
             || Some("https://s.test".into()),
         );
+        s.receive(&heads(5), None, None);
+        // The suspension retired the announcement (R1): this host's next
+        // tells again.
+        assert_eq!(s.native_known(), NativeKnown::Unknown(NATIVE_RETIRED));
+        s.on_route(contact(2));
+        s.receive(&heads(5), None, None);
         s.receive(&heads(5), None, None);
         assert_eq!(s.native_known(), NativeKnown::NotAnnounced);
     }

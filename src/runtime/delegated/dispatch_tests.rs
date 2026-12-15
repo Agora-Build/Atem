@@ -386,10 +386,18 @@ fn station_tells_native(rig: &mut LocalRig, native: Option<(&str, u64)>) {
         .astation_client
         .route_contact_for_test(RouteContact {
             station_seen: true,
-            proved: true,
+            proofs: 1,
             announced: 1,
+            announced_proof: 1,
         });
     passes(rig, 1);
+    station_heads(rig, native);
+}
+
+/// The Station's `heads` on the rig's Station link, twice, carrying
+/// `native` (`(mailbox_id, head)`) or no native mailbox, read by the link's
+/// reader only; then a pass.
+fn station_heads(rig: &mut LocalRig, native: Option<(&str, u64)>) {
     let membership = rig.bridge.membership.as_ref().unwrap().head();
     let heads = atem_client::control::HeadsWithMailbox {
         heads: atem_client::control::Heads {
@@ -718,6 +726,117 @@ fn re_authentication_of_the_local_link_holds_a_caught_up_native() {
     local_test(async |root| re_authentication_holds_a_caught_up_native(root, true).await);
 }
 
+/// The re-review's R1 (a local link's fresh proof whose verdict comes
+/// after its 35 s mark, so this host never announces again): the fresh
+/// proof retires the announcement (host-work-v1 §11.5 rule 6), so the
+/// Station's `heads` after it lack the native mailbox while the Station
+/// still holds it. They are never read as a drop: a native's task behind
+/// its caught-up channel waits `waiting for the Station's mailbox` however
+/// many come, until this host's next announcement and `heads` carrying the
+/// native mailbox read to its head; then it runs.
+#[test]
+fn a_fresh_proof_with_no_announcement_keeps_natives_waiting() {
+    use super::delegated_mail_pass::NativePart;
+    use crate::runtime::delegated::station::NATIVE_RETIRED;
+    use crate::session_protocol::r9::route::RouteContact;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (phone, log) = delegated(&mut rig, root, &os, false);
+        let _channel = caught_up_on_astation(&mut rig, &log, true);
+        station_tells_native(&mut rig, Some((NM_MAILBOX, 0)));
+        let (syncs, _) = mb_out(&mut rig);
+        mb_receive(&mut rig, &mb_page(&syncs[0], 0, &[]));
+        assert_eq!(native_part(&rig), NativePart::Open);
+        // A fresh proof; its verdict never counted, so no announcement.
+        let mut contact = RouteContact {
+            station_seen: true,
+            proofs: 2,
+            announced: 1,
+            announced_proof: 1,
+        };
+        rig.app.astation_client.route_contact_for_test(contact);
+        passes(&mut rig, 1);
+        station_heads(&mut rig, None);
+        station_heads(&mut rig, None);
+        assert_eq!(native_part(&rig), NativePart::Closed(NATIVE_RETIRED.into()));
+        let task = enqueue(&mut rig, &phone, "RETIRED_WAITS");
+        waits_for_the_mailbox(&mut rig, &task, "RETIRED_WAITS").await;
+        station_heads(&mut rig, None);
+        waits_for_the_mailbox(&mut rig, &task, "RETIRED_WAITS").await;
+        // This host's next announcement, and the Station's `heads` with its
+        // native mailbox (read to its head already).
+        contact.announced = 2;
+        contact.announced_proof = 2;
+        rig.app.astation_client.route_contact_for_test(contact);
+        passes(&mut rig, 1);
+        station_heads(&mut rig, Some((NM_MAILBOX, 0)));
+        assert_eq!(native_part(&rig), NativePart::Open);
+        rig.until(|r| input(r).contains("RETIRED_WAITS")).await;
+        complete(&mut rig, &task).await;
+    });
+}
+
+/// The re-review's R4 (the review's M4): while `host.native_mail` runs the
+/// native part is never "off". The start view closes it until the bridge
+/// reads it (`refresh_start_view`), and the bridge reads it closed with no
+/// Station link object reading the native mailbox (before the first link
+/// sync, or one that doesn't read it): a native's task waits `waiting for
+/// the Station's mailbox`, its Station's gate open, never attempted.
+#[test]
+fn before_any_link_sync_a_natives_task_waits_for_the_mailbox() {
+    use super::delegated_mail_pass::NativePart;
+    use crate::runtime::delegated::station::Station;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        assert!(rig.bridge.station.is_none(), "no pass yet");
+        rig.bridge.sync_host_work(&mut Cx {
+            client: &rig.app.astation_client,
+            sessions: &mut rig.sessions,
+        });
+        let task = enqueue(&mut rig, &phone, "BEFORE_ANY_LINK");
+        let now_d = rig.bridge.take_reading();
+        rig.bridge.refresh_start_view();
+        let schedule = |rig: &mut LocalRig| {
+            let mut record = stored_record(rig, &task);
+            rig.bridge
+                .schedule_delegated(
+                    &mut record,
+                    &mut HashSet::new(),
+                    &mut super::delegated_dispatch::Waits::default(),
+                    now_d,
+                    &mut Cx {
+                        client: &rig.app.astation_client,
+                        sessions: &mut rig.sessions,
+                    },
+                )
+                .unwrap();
+            let status = stored_record(rig, &task).status;
+            (status.state, status.detail)
+        };
+        let waiting = (
+            WorkState::Blocked,
+            details::WAITING_FOR_THE_STATIONS_MAILBOX.to_string(),
+        );
+        // The start view's default.
+        assert_eq!(schedule(&mut rig), waiting, "closed by default");
+        // The bridge's reading with no Station link object, then with one
+        // that doesn't read the native mailbox.
+        let closed = NativePart::Closed("the Station link isn't up yet".into());
+        assert_eq!(native_part(&rig), closed);
+        rig.bridge.publish_native_gate();
+        assert_eq!(schedule(&mut rig), waiting, "no Station link object");
+        rig.bridge.station = Some(Station::new());
+        assert_eq!(native_part(&rig), closed);
+        rig.bridge.publish_native_gate();
+        assert_eq!(schedule(&mut rig), waiting, "a link reading none");
+        assert!(attempts(&rig, &task).is_empty());
+        assert!(!input(&rig).contains("BEFORE_ANY_LINK"));
+    });
+}
+
 /// The review's I1, no Station behind Astation's local link (VII.A test
 /// 20's host reached only on the local network): a fresh local link with
 /// no sign of a Station isn't known for its first 35 s, so a native's task
@@ -767,8 +886,9 @@ fn a_fresh_local_link_with_a_station_waits_for_its_heads() {
             .astation_client
             .route_contact_for_test(RouteContact {
                 station_seen: true,
-                proved: false,
+                proofs: 0,
                 announced: 0,
+                announced_proof: 0,
             });
         passes(&mut rig, 1);
         assert_eq!(

@@ -81,7 +81,7 @@ use atem_client::host_route::{
     HostChallenge, HostRouteBody, RelayReply, RouteKind, host_route_message, sign_host_route_as,
 };
 use atem_client::membership::Head;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -298,16 +298,49 @@ impl ProofEnd {
 /// What the host's Station link reads of the route on its socket
 /// ([`LinkRoute::contact`], through the link's client; designs/offline-
 /// tasks.md §3.7): whether a Station's challenge or verdict reached the
-/// socket, or a proof went on it (a Station is behind it), and how many
-/// `host_features` announcements were handed to the socket (a `heads`
-/// tells whether a native mailbox is announced only after one).
+/// socket, how many proofs went on it, how many `host_features`
+/// announcements were handed to it, and how many proofs had gone when the
+/// latest was (a `heads` tells whether a native mailbox is announced only
+/// after an announcement newer than every proof on the socket: a proof
+/// retires the announcement, host-work-v1 §11.5 rule 6). Kept in one cell
+/// ([`ContactCell`]), so a reader never sees a count without the others.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RouteContact {
     /// A Station's `host_challenge` or verdict reached the socket (answered,
-    /// ignored or refused).
+    /// ignored or refused, a challenge the reader refused included).
     pub station_seen: bool,
-    pub proved: bool,
+    /// Proofs sent on the socket.
+    pub proofs: u64,
+    /// `host_features` announcements handed to the socket.
     pub announced: u64,
+    /// The proofs sent when the latest announcement was handed over.
+    pub announced_proof: u64,
+}
+
+impl RouteContact {
+    /// Whether a proof went on the socket after its latest announcement
+    /// (or with none yet): the Station retired that announcement (rule 6),
+    /// so its `heads` tell nothing of a native mailbox until the next.
+    pub fn retired(&self) -> bool {
+        self.proofs > self.announced_proof
+    }
+
+    /// One more announcement handed to the socket, after the proofs so far.
+    pub fn announce(&mut self) {
+        self.announced += 1;
+        self.announced_proof = self.proofs;
+    }
+}
+
+/// A link's [`RouteContact`], shared between its route (its reader's, on a
+/// relay link) and its client.
+pub type ContactCell = Arc<Mutex<RouteContact>>;
+
+/// The announcement [`LinkRoute::announcement`] gave was handed to the
+/// socket whose route keeps `cell` (its send succeeded): counted
+/// ([`RouteContact::announce`]).
+pub fn announced_on(cell: &ContactCell) {
+    cell.lock().unwrap_or_else(|e| e.into_inner()).announce();
 }
 
 /// A local link's proof with no verdict counts as unanswered after this
@@ -335,13 +368,11 @@ pub struct LinkRoute {
     /// Set here once the relay's `host_route_ok` for the link's latest
     /// proof came: the link is routed.
     routed_ok: Arc<AtomicBool>,
-    /// How many `host_features` announcements were handed to this link's
-    /// socket ([`LinkRoute::announced_sent`], once its send succeeded; read
-    /// by the link's client for the host's Station link,
-    /// designs/offline-tasks.md §3.7).
-    announced: Arc<AtomicU64>,
-    /// A Station's challenge or verdict reached this link's socket.
-    station_seen: Arc<AtomicBool>,
+    /// What the host's Station link reads of this route (a Station's sign,
+    /// the proofs, the announcements handed to the socket, once each send
+    /// succeeded: [`LinkRoute::announced_sent`], [`announced_on`]; read by
+    /// the link's client, designs/offline-tasks.md §3.7).
+    contact: ContactCell,
     /// The route identity the link's socket is bound to: the host's at its
     /// first proof (a local link's at its first authentication, when the
     /// device list could serve then).
@@ -383,8 +414,7 @@ impl LinkRoute {
             authenticated: Arc::default(),
             proved: Arc::default(),
             routed_ok: Arc::default(),
-            announced: Arc::default(),
-            station_seen: Arc::default(),
+            contact: Arc::default(),
             bound: None,
             retired: Arc::default(),
             lines_before: Vec::new(),
@@ -464,7 +494,7 @@ impl LinkRoute {
     /// one runtime.log line within the link's bound.
     pub fn ignore(&mut self, text: &str) {
         // A sign of a Station behind the link all the same.
-        self.station_seen.store(true, Ordering::SeqCst);
+        self.seen_station();
         if is_host_challenge(text) {
             self.log("ignored: Astation hasn't authenticated this local link");
         } else {
@@ -498,16 +528,10 @@ impl LinkRoute {
         self.routed_ok.clone()
     }
 
-    /// The count of this link's `host_features` announcements (read by
-    /// the link's client: a relay link's route lives in its reader).
-    pub fn announced_flag(&self) -> Arc<AtomicU64> {
-        self.announced.clone()
-    }
-
-    /// Whether a Station's challenge or verdict reached this link's socket
-    /// (read by the link's client).
-    pub fn station_seen_flag(&self) -> Arc<AtomicBool> {
-        self.station_seen.clone()
+    /// The cell of what the host's Station link reads of this route (read
+    /// by the link's client: a relay link's route lives in its reader).
+    pub fn contact_cell(&self) -> ContactCell {
+        self.contact.clone()
     }
 
     /// The `host_features` [`LinkRoute::announcement`] gave was handed to
@@ -515,19 +539,21 @@ impl LinkRoute {
     /// Station link (designs/offline-tasks.md §3.7). One that wasn't is
     /// never counted: the Station never got it.
     pub fn announced_sent(&self) {
-        self.announced.fetch_add(1, Ordering::SeqCst);
+        announced_on(&self.contact);
     }
 
     /// What the host's Station link reads of this link's route now
-    /// (designs/offline-tasks.md §3.7): whether a Station showed itself on
-    /// its socket, whether a proof went, and how many `host_features`
-    /// announcements were handed to it.
+    /// (designs/offline-tasks.md §3.7).
     pub fn contact(&self) -> RouteContact {
-        RouteContact {
-            station_seen: self.station_seen.load(Ordering::SeqCst),
-            proved: self.proved.load(Ordering::SeqCst),
-            announced: self.announced.load(Ordering::SeqCst),
-        }
+        *self.contact.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A Station's challenge or verdict reached the socket.
+    fn seen_station(&self) {
+        self.contact
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .station_seen = true;
     }
 
     /// The flag the link's client sets when this host's identity changed on
@@ -661,13 +687,11 @@ impl LinkRoute {
     /// challenge's 30 s run from the verdict's read, whenever a pass
     /// handles it.
     pub fn answer_at(&mut self, text: &str, now: Instant) -> Option<String> {
+        // A sign of a Station behind the link (designs/offline-tasks.md
+        // §3.7), answered or not, one the strict reader refuses included.
+        self.seen_station();
         let challenge = match HostChallenge::parse(text.as_bytes()) {
-            Ok(challenge) => {
-                // A sign of a Station behind the link (designs/offline-
-                // tasks.md §3.7), answered or not.
-                self.station_seen.store(true, Ordering::SeqCst);
-                challenge
-            }
+            Ok(challenge) => challenge,
             Err(refusal) => {
                 self.log(&format!("ignored: {refusal}"));
                 return None;
@@ -729,6 +753,12 @@ impl LinkRoute {
                     end: None,
                 });
                 self.proved.store(true, Ordering::SeqCst);
+                // A proof retires the socket's announcement (rule 6) until
+                // the next (designs/offline-tasks.md §3.7).
+                self.contact
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .proofs += 1;
                 self.proof_line(format!("host_challenge answered at head {}", body.head.seq));
                 Some(host_route_message(&proof).to_string())
             }
@@ -924,7 +954,7 @@ impl LinkRoute {
     pub fn on_reply_at(&mut self, text: &str, now: Instant) -> Option<RouteResult> {
         let parsed = RelayReply::parse(text.as_bytes())?;
         // A sign of a Station behind the link, counted or not.
-        self.station_seen.store(true, Ordering::SeqCst);
+        self.seen_station();
         let reply = match parsed {
             Ok(reply) => reply,
             Err(refusal) => {
@@ -2879,77 +2909,67 @@ mod tests {
         let head = log.log.head();
         let t0 = Instant::now();
         let at = |ms| after(t0, ms);
-        let mut relay = LinkRoute::new(ready(&log), ROOM, "atem-x");
-        let flags = (
-            relay.station_seen_flag(),
-            relay.proved_flag(),
-            relay.announced_flag(),
-        );
-        let seen = || RouteContact {
-            station_seen: flags.0.load(Ordering::SeqCst),
-            proved: flags.1.load(Ordering::SeqCst),
-            announced: flags.2.load(Ordering::SeqCst),
+        let contact = |station_seen, proofs, announced, announced_proof| RouteContact {
+            station_seen,
+            proofs,
+            announced,
+            announced_proof,
         };
+        let mut relay = LinkRoute::new(ready(&log), ROOM, "atem-x");
+        let cell = relay.contact_cell();
         assert_eq!(relay.contact(), RouteContact::default());
         assert!(relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
-        assert_eq!(
-            relay.contact(),
-            RouteContact {
-                station_seen: true,
-                proved: true,
-                announced: 0
-            }
-        );
+        assert_eq!(relay.contact(), contact(true, 1, 0, 0));
+        assert!(relay.contact().retired(), "a proof with no announcement");
         let verdict = relay.on_reply_at(&ok("host-1", head), at(1_000));
         assert!(relay.announcement(verdict.as_ref(), NAMES).is_some());
         // Counted only once handed to the socket (its send succeeded).
         assert_eq!(relay.contact().announced, 0);
         relay.announced_sent();
-        assert_eq!(relay.contact().announced, 1);
+        assert_eq!(relay.contact(), contact(true, 1, 1, 1));
+        assert!(!relay.contact().retired());
         // Nothing announced: nothing to count.
         assert_eq!(relay.announcement(verdict.as_ref(), &[]), None);
         assert_eq!(relay.announcement(None, NAMES), None);
         assert_eq!(relay.contact().announced, 1);
-        assert_eq!(seen(), relay.contact());
+        let shared = *cell.lock().unwrap();
+        assert_eq!(shared, relay.contact(), "the client's cell");
         // A local link's, and a fresh proof's `ok` after Astation
-        // authenticated it again on the same socket: counted again.
+        // authenticated it again on the same socket: the fresh proof
+        // retires the announcement until the next is handed over.
         let mut local = LinkRoute::local(ready(&log), ROOM, "atem-x");
         assert_eq!(local.contact(), RouteContact::default());
         // A challenge before Astation authenticated the link: ignored, a
         // sign of a Station all the same.
         local.ignore(&challenge_for(ROOM).1);
-        assert_eq!(
-            local.contact(),
-            RouteContact {
-                station_seen: true,
-                proved: false,
-                announced: 0
-            }
-        );
+        assert_eq!(local.contact(), contact(true, 0, 0, 0));
         local.authenticated();
         assert!(local.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
         let verdict = local.on_reply_at(&ok("host-1", head), at(1_000));
         assert!(local.announcement(verdict.as_ref(), NAMES).is_some());
         local.announced_sent();
-        assert_eq!(
-            local.contact(),
-            RouteContact {
-                station_seen: true,
-                proved: true,
-                announced: 1
-            }
-        );
+        assert_eq!(local.contact(), contact(true, 1, 1, 1));
         local.authenticated();
         assert!(local.answer_at(&challenge_for(ROOM).1, at(2_000)).is_some());
+        assert_eq!(local.contact(), contact(true, 2, 1, 1));
+        assert!(local.contact().retired(), "the fresh proof");
         let verdict = local.on_reply_at(&ok("host-1", head), at(3_000));
         assert!(local.announcement(verdict.as_ref(), NAMES).is_some());
         local.announced_sent();
-        assert_eq!(local.contact().announced, 2);
-        // A verdict alone is a sign of a Station too.
+        assert_eq!(local.contact(), contact(true, 2, 2, 2));
+        assert!(!local.contact().retired());
+        // A verdict alone is a sign of a Station too, and so is a challenge
+        // the strict reader refuses.
         let mut verdict_only = LinkRoute::local(ready(&log), ROOM, "atem-x");
         verdict_only.authenticated();
         assert_eq!(verdict_only.on_reply_at(&ok("host-1", head), at(0)), None);
         assert!(verdict_only.contact().station_seen);
+        let mut refused = LinkRoute::local(ready(&log), ROOM, "atem-x");
+        refused.authenticated();
+        let bad = r#"{"type":"relay","op":"host_challenge","nonce":"not a nonce"}"#;
+        assert!(is_host_challenge(bad));
+        assert_eq!(refused.answer_at(bad, at(0)), None);
+        assert_eq!(refused.contact(), contact(true, 0, 0, 0));
     }
 
     /// #120 7428460136: `host_features` listing `host.senders` follows each

@@ -540,6 +540,29 @@ mod tests {
         assert_eq!(gates.wait_for(&native("dev-phone"), None), None);
     }
 
+    /// The re-review's R4: while `host.native_mail` runs the part is never
+    /// `Off`: closed by default (`native_runs(true)` from `Off`), a part the
+    /// bridge read kept; with it off, `Off` again and no rows.
+    #[test]
+    fn the_native_part_is_closed_by_default_while_native_mail_runs() {
+        let mut gates = Gates::default();
+        gates.open_own_station(ORIGIN);
+        assert_eq!(gates.native_mail(), NativeMail::Off);
+        assert_eq!(gates.wait_for(&native("dev-phone"), None), None);
+        gates.native_runs(true);
+        assert_eq!(gates.native_mail(), NativeMail::Closed);
+        assert_eq!(
+            gates.wait_for(&native("dev-phone"), None),
+            Some(GateWait::Mailbox)
+        );
+        gates.set_native_mail(NativeMail::Open, BTreeSet::from(["dev-tablet".to_string()]));
+        gates.native_runs(true);
+        assert_eq!(gates.native_mail(), NativeMail::Open, "kept");
+        gates.native_runs(false);
+        assert_eq!(gates.native_mail(), NativeMail::Off);
+        assert_eq!(gates.wait_for(&native("dev-tablet"), None), None, "no rows");
+    }
+
     /// Final readings item 6's proviso (#120 comment 7028723996): a host
     /// sender's committed inbox rows waiting for admission hold its own
     /// task starts only; another host sender's, natives' and services'
