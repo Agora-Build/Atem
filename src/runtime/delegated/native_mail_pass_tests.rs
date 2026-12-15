@@ -732,14 +732,37 @@ fn a_refusal_holds_only_the_mailbox_whose_call_it_answers() {
             nm_out_of(&out, NM_MAILBOX).0.is_empty(),
             "the native backoff"
         );
-        // Past the backoff, both syncs live: a refusal holds both.
+        // Past the backoff, both syncs live: a refusal holds both. Host
+        // senders' gate is closed already (its head ahead of its cursor),
+        // so what shows the refusal reached them is their own count and
+        // closed text (re-review of row 5, Minor 1).
         mb_tick(&mut rig, &mut host, 31_000);
         nm_heads(&mut rig, Some((MB_MAILBOX, 3)), Some((NM_MAILBOX, 2)));
         let out = mb_out(&mut rig);
         assert_eq!(nm_out_of(&out, NM_MAILBOX).0.len(), 1);
+        let host_client = |rig: &LocalRig| {
+            let station = rig.bridge.station.as_ref().unwrap();
+            (
+                station.mailbox.dump()["refusals"].as_u64().unwrap(),
+                station.mailbox.closed(),
+            )
+        };
+        let (refusals, closed) = host_client(&rig);
+        assert_ne!(
+            closed.as_deref(),
+            Some("Station refused mailbox access (forbidden); retrying")
+        );
         mb_receive(&mut rig, &refusal(MailboxRefusedCall::Sync));
         assert!(nm_closed(&rig));
-        assert!(!mb_gate(&rig), "both take it");
+        assert_eq!(
+            host_client(&rig),
+            (
+                refusals + 1,
+                Some("Station refused mailbox access (forbidden); retrying".into())
+            ),
+            "both take it"
+        );
+        assert!(!mb_gate(&rig));
     });
 }
 
