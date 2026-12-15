@@ -3624,6 +3624,39 @@ final class ConformanceTests: XCTestCase {
                 _ = try verifyCredStatement(log: log, kind: credKind(s(c["kind"])), statement: unhex(s(c["statement"])),
                     signature: unhex(s(c["signature"])), device: credDevice, valueC1: nil)
             }
+            // A frozen (forked) list verifies and signs nothing (list_frozen, exit 5).
+            let row = o(a(cred["rows"])[2])
+            let frozen = try credLog()
+            let n = o(credList["now"])
+            _ = try frozen.extend(entries: [js(credList["fork"]!)], now: HostClock(wallMs: u(n["wall_ms"]), monoMs: u(n["mono_ms"]), bootId: s(n["boot_id"])))
+            try eq(frozen.frozen() != nil, true, "the fork freezes the list")
+            try eq(try credRefusal {
+                _ = try verifyCredStatement(log: frozen, kind: .row, statement: unhex(s(row["statement"])), signature: unhex(s(row["signature"])),
+                    device: nil, valueC1: nil)
+            }.0, "list_frozen")
+            try eq(credRefusalExit(code: "list_frozen"), UInt8(5))
+            try eq(try credRefusal {
+                _ = try CredStatementRequest(log: frozen, kind: .row, statement: unhex(s(row["statement"])), signer: "mgr-1", keyId: "mgr-1")
+            }.0, "list_frozen")
+            // A host, a removed host and the recovery key are never signers.
+            guard case let .row(fields) = try credStatementParse(kind: .row, statement: unhex(s(row["statement"]))) else {
+                throw Failure(description: "a row")
+            }
+            for signer in ["dev-1", "host-old", "recovery"] {
+                var changed = fields
+                changed.signer = signer
+                let bytes = try credStatementEncode(statement: .row(row: changed))
+                try eq(try credRefusal {
+                    _ = try verifyCredStatement(log: log, kind: .row, statement: bytes, signature: Data(count: 64), device: nil, valueC1: nil)
+                }.0, "signer_not_manager", signer)
+            }
+            // A grant is verified for this host's device; the Station's any-device check apart.
+            let g = o(a(cred["grants"])[1])
+            try eq(try credRefusal {
+                _ = try verifyCredStatement(log: log, kind: .grant, statement: unhex(s(g["statement"])), signature: unhex(s(g["signature"])),
+                    device: nil, valueC1: nil)
+            }.0, "mismatch")
+            try eq(try verifyCredGrantAnyDevice(log: log, statement: unhex(s(g["statement"])), signature: unhex(s(g["signature"]))).kid, s(g["kid"]))
         }
         check("credentials: whole reads and the floor") {
             let log = try credLog()

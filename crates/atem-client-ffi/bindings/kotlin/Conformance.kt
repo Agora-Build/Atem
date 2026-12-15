@@ -3034,6 +3034,27 @@ fun main(args: Array<String>) {
         for (c in cred["at_cap"].arr()) {
             verifyCredStatement(log, credKind(c["kind"].s()), unhex(c["statement"].s()), unhex(c["signature"].s()), credDevice, null)
         }
+        // A frozen (forked) list verifies and signs nothing (list_frozen, exit 5).
+        val row = cred["rows"][2]
+        val frozen = credLog()
+        val n = credList["now"]
+        frozen.extend(listOf(Json.write(credList["fork"])), HostClock(n["wall_ms"].l().toULong(), n["mono_ms"].l().toULong(), n["boot_id"].s()))
+        eq(frozen.frozen() != null, true, "the fork freezes the list")
+        eq(credCode { verifyCredStatement(frozen, CredStatementKind.ROW, unhex(row["statement"].s()), unhex(row["signature"].s()), null, null) }.first,
+            "list_frozen")
+        eq(credRefusalExit("list_frozen")?.toInt(), 5)
+        eq(credCode { CredStatementRequest(frozen, CredStatementKind.ROW, unhex(row["statement"].s()), "mgr-1", "mgr-1") }.first, "list_frozen")
+        // A host, a removed host and the recovery key are never signers.
+        val fields = (credStatementParse(CredStatementKind.ROW, unhex(row["statement"].s())) as CredStatement.Row).row
+        for (signer in listOf("dev-1", "host-old", "recovery")) {
+            val bytes = credStatementEncode(CredStatement.Row(fields.copy(signer = signer)))
+            eq(credCode { verifyCredStatement(log, CredStatementKind.ROW, bytes, ByteArray(64), null, null) }.first, "signer_not_manager", signer)
+        }
+        // A grant is verified for this host's device; the Station's any-device check apart.
+        val g = cred["grants"][1]
+        eq(credCode { verifyCredStatement(log, CredStatementKind.GRANT, unhex(g["statement"].s()), unhex(g["signature"].s()), null, null) }.first,
+            "mismatch")
+        eq(verifyCredGrantAnyDevice(log, unhex(g["statement"].s()), unhex(g["signature"].s())).kid, g["kid"].s())
     }
     check("credentials: whole reads and the floor") {
         val log = credLog()

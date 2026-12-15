@@ -2605,6 +2605,24 @@ check("credentials: every refusal, its class and reason in the order, and the ca
     if (c.expect.exit !== undefined) eq(m.credRefusalExit(code), c.expect.exit, c.name);
   }
   for (const c of cred.at_cap) m.verifyCredStatement(log, c.kind, unhex(c.statement), unhex(c.signature), credDevice, null);
+  // A frozen (forked) list verifies and signs nothing (list_frozen, exit 5).
+  const row = cred.rows[2];
+  const frozen = credLog();
+  frozen.extend([str(credList.fork)], { wallMs: credList.now.wall_ms, monoMs: credList.now.mono_ms, bootId: credList.now.boot_id });
+  eq(frozen.frozen() != null, true, "the fork freezes the list");
+  eq(credRefusal(() => m.verifyCredStatement(frozen, "row", unhex(row.statement), unhex(row.signature), null, null))[0], "list_frozen");
+  eq(m.credRefusalExit("list_frozen"), 5);
+  eq(credRefusal(() => new m.CredStatementRequest(frozen, "row", unhex(row.statement), "mgr-1", "mgr-1"))[0], "list_frozen");
+  // A host, a removed host and the recovery key are never signers.
+  const fields = m.credStatementParse("row", unhex(row.statement)).row;
+  for (const signer of ["dev-1", "host-old", "recovery"]) {
+    const bytes = m.credStatementEncode({ type: "row", row: { ...fields, signer } });
+    eq(credRefusal(() => m.verifyCredStatement(log, "row", bytes, new Uint8Array(64), null, null))[0], "signer_not_manager", signer);
+  }
+  // A grant is verified for this host's device; the Station's any-device check apart.
+  const g = cred.grants[1];
+  eq(credRefusal(() => m.verifyCredStatement(log, "grant", unhex(g.statement), unhex(g.signature), null, null))[0], "mismatch");
+  eq(m.verifyCredGrantAnyDevice(log, unhex(g.statement), unhex(g.signature)).kid, g.kid);
 });
 check("credentials: whole reads and the floor", () => {
   const log = credLog();
