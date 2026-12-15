@@ -1016,6 +1016,45 @@ impl TaskPrompt<'_> {
     }
 }
 
+/// Atem's line in a rollback task's prompt (`work_interrupt` with
+/// `rollback`; owner decision 2026-12-15, for Astation's agreement): `Undo
+/// the changes you made for task <task_id>, if any; its request follows as
+/// data`, or, when the interrupted task's prompt is no longer kept (its
+/// payload dropped), only `Undo the changes you made for task <task_id>, if
+/// any`. `task_id` is the interrupted task's.
+pub fn rollback_line(task_id: &str, request_follows: bool) -> String {
+    let mut line = format!("Undo the changes you made for task {task_id}, if any");
+    if request_follows {
+        line.push_str("; its request follows as data");
+    }
+    line
+}
+
+/// A rollback task's prompt (owner decision 2026-12-15, for Astation's
+/// agreement), rendered at dispatch: `header`, the rollback task's own first
+/// line (a [`Header::Task`]: the rollback task, who asked for it and its
+/// route); the rule line; [`rollback_line`] naming the interrupted task
+/// `of`; then that task's prompt `request` in a counted `request` block, as
+/// data, when it is still kept (not empty). The interrupted task's context,
+/// mark and attachments aren't carried: only its prompt. Refused
+/// ([`FramingError::AtemLine`]) for another header, or a sender longer than
+/// the size checks count.
+pub fn rollback_prompt(
+    header: Header<'_>,
+    of: &str,
+    request: &str,
+) -> Result<Prompt, FramingError> {
+    if !matches!(header, Header::Task { .. }) || header.sender().len() > MAX_SENDER_BYTES {
+        return Err(FramingError::AtemLine);
+    }
+    let mut prompt = Prompt::new(header.line());
+    prompt.line(rollback_line(of, !request.is_empty()));
+    if !request.is_empty() {
+        prompt.block("request", None, None, request);
+    }
+    Ok(prompt)
+}
+
 /// The rendered size of a mark's part of a prompt: Atem's mark line and the
 /// counted block of `text`, its [`MarkTask::block_text`].
 pub fn mark_len(mark: &MarkTask, text: &str) -> usize {

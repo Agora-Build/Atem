@@ -5831,6 +5831,7 @@ principals = ["local"]
                 id: id(),
                 host: host.clone(),
                 task_id: id(),
+                rollback: None,
             },
             hw::Request::WorkResolve {
                 v: 1,

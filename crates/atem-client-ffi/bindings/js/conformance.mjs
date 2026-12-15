@@ -2237,7 +2237,7 @@ check("host work: request vectors and result correlation (§11.2, §11.5)", () =
     if (!requests.cases.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
   }
   eq(m.hostWorkRequestValid("not json"), false);
-  eq(requests.answers.length, 86);
+  eq(requests.answers.length, 90);
   for (const c of requests.answers) eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), c.answers, c.name);
   // Read as strictly as the connection reads a record: a duplicate key
   // (here a wrong `re` before the right one) is no result.
@@ -2445,6 +2445,33 @@ check("host work: workspace routes results read as the core reads them (include_
   eq(m.hostWorkWorkspaceRoutesAllowed(["host.routes"]), false, "host.routes alone");
   eq(m.hostWorkWorkspaceRoutesAllowed(["host.workspaces"]), false, "host.workspaces alone");
   eq(m.hostWorkWorkspaceRoutesAllowed([]), false, "none");
+});
+
+// work_interrupt's rollback (host.interrupt_rollback; owner decision
+// 2026-12-15, for Astation's agreement) and every gate case: whether a host
+// whose welcome lists `features` takes the named request, as sendJson checks
+// it before sealing (its op's feature, and each gated form's own: rollback
+// needs host.interrupt_rollback beside host.delegated).
+// hostWorkInterruptRollbackAllowed holds only with both listed.
+check("host work: the gates, work_interrupt's rollback among them", () => {
+  const named = (name) => {
+    const c = requests.cases.find((x) => x.name === name);
+    if (!c) throw new Error(`${name} missing`);
+    return c;
+  };
+  eq(named("work_interrupt_with_rollback").valid, true);
+  for (const name of ["work_interrupt_rollback_of_itself", "work_interrupt_rollback_task_id_must_be_uuid_v4", "work_interrupt_rollback_unknown_field", "work_interrupt_rollback_null"]) {
+    eq(named(name).valid, false, name);
+  }
+  eq(requests.gates.length, 14);
+  for (const g of requests.gates) {
+    eq(m.hostWorkRequestAvailable(str(named(g.request).message), g.features), g.available, g.name);
+  }
+  eq(m.hostWorkRequestAvailable("not json", ["host.delegated"]), false, "not json");
+  eq(m.hostWorkInterruptRollbackAllowed(["host.delegated", "host.interrupt_rollback"]), true, "both features");
+  eq(m.hostWorkInterruptRollbackAllowed(["host.delegated"]), false, "host.delegated alone");
+  eq(m.hostWorkInterruptRollbackAllowed(["host.interrupt_rollback"]), false, "host.interrupt_rollback alone");
+  eq(m.hostWorkInterruptRollbackAllowed([]), false, "none");
 });
 
 // ------------------------------------------------------ session descriptors

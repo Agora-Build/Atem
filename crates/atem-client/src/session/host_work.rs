@@ -60,6 +60,13 @@ pub fn workspace_routes_allowed<S: AsRef<str>>(features: &[S]) -> bool {
     let listed = |name: &str| features.iter().any(|f| f.as_ref() == name);
     listed(ROUTES_FEATURE) && listed(WORKSPACES_FEATURE)
 }
+/// Whether a client may send a `work_interrupt` carrying `rollback`: only
+/// when the host's welcome lists both `host.delegated` (the op's own
+/// feature) and `host.interrupt_rollback`.
+pub fn interrupt_rollback_allowed<S: AsRef<str>>(features: &[S]) -> bool {
+    let listed = |name: &str| features.iter().any(|f| f.as_ref() == name);
+    listed(DELEGATED_FEATURE) && listed(INTERRUPT_ROLLBACK_FEATURE)
+}
 /// Whether a client may send a `host_launch` carrying `auth` or `model`:
 /// only when the host's welcome lists both `host.workspaces` (the launch's
 /// own feature) and `host.agent_options`.
@@ -79,6 +86,14 @@ pub const MAX_ROUTE_SESSIONS: usize = 64;
 /// plan decision 4). Planned: no host advertises it yet, so a client never
 /// sends either op and a host refuses them.
 pub const DELEGATED_FEATURE: &str = "host.delegated";
+/// `work_interrupt`'s optional `rollback` ([`Rollback`]; owner decision
+/// 2026-12-15, for Astation's agreement): the interrupted task's session
+/// gets a rollback task, queued behind the stopped turn, whose prompt asks
+/// the agent to undo what it did for the task. A host lists it wherever it
+/// lists [`DELEGATED_FEATURE`] (it serves `work_interrupt`); a client sends
+/// `rollback` only when both are listed ([`interrupt_rollback_allowed`]).
+/// The agent does any rollback: the host touches no file.
+pub const INTERRUPT_ROLLBACK_FEATURE: &str = "host.interrupt_rollback";
 /// `alert_list`: the host's alerts. Planned: no host advertises it yet.
 pub const ALERTS_FEATURE: &str = "host.alerts";
 /// Host senders (`control_records`, `host_enc_key_get`: the ops that exist
@@ -483,13 +498,20 @@ pub enum Request {
         result: ContextSnapshot,
     },
     /// Interrupts the task's turn if it is the session's current turn
-    /// (`host.delegated`, I.4.5).
+    /// (`host.delegated`, I.4.5). With `rollback` (`host.interrupt_rollback`
+    /// too: [`interrupt_rollback_allowed`]), a task that started also gets
+    /// a rollback task of that id queued to its session behind the stopped
+    /// turn, whether or not the turn still ran; one that never started gets
+    /// none (host-work-v1 §11.2). Omitted when absent: the request is then
+    /// today's, byte for byte.
     #[serde(rename = "work_interrupt")]
     WorkInterrupt {
         v: u8,
         id: String,
         host: HostTarget,
         task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rollback: Option<Rollback>,
     },
     /// Resolves an `outcome_unknown` task (`host.delegated`, I.4.6).
     #[serde(rename = "work_resolve")]
@@ -526,6 +548,21 @@ pub enum Request {
         host: HostTarget,
         message_id: String,
     },
+}
+
+/// `work_interrupt`'s `rollback` (owner decision 2026-12-15, for Astation's
+/// agreement): exactly `{task_id}`, the rollback task's id, a fresh
+/// lowercase UUID v4 the client chose, never the interrupted task's own. The
+/// host queues the task under it, the requester its sender; the client
+/// follows it with `work_query`. The same request again (the same
+/// interrupted task, rollback id and requester) is answered as the first
+/// was, with nothing written or queued again; another request naming that
+/// id is `request_id_reused`, as for `work_enqueue`. The offline `interrupt`
+/// envelope's `rollback` has the same shape.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rollback {
+    pub task_id: String,
 }
 
 /// How `work_resolve` settles an `outcome_unknown` task: `failed`, with the
@@ -651,6 +688,17 @@ impl Request {
         )
     }
 
+    /// Whether it is a `work_interrupt` carrying `rollback`.
+    pub fn asks_interrupt_rollback(&self) -> bool {
+        matches!(
+            self,
+            Self::WorkInterrupt {
+                rollback: Some(_),
+                ..
+            }
+        )
+    }
+
     /// Whether it is a `host_launch` carrying `auth` or `model`.
     pub fn asks_launch_options(&self) -> bool {
         matches!(self, Self::Launch { auth, model, .. } if auth.is_some() || model.is_some())
@@ -658,14 +706,16 @@ impl Request {
 
     /// Whether a host listing `features` takes it: its [`Request::feature`]
     /// listed, for the workspace form of `host_routes`
-    /// [`workspace_routes_allowed`] too, and for a `host_launch` with
-    /// `auth` or `model` [`launch_options_allowed`]. The one check a client
+    /// [`workspace_routes_allowed`] too, for a `host_launch` with `auth` or
+    /// `model` [`launch_options_allowed`], and for a `work_interrupt` with
+    /// `rollback` [`interrupt_rollback_allowed`]. The one check a client
     /// makes before it seals a request.
     pub fn available_in<S: AsRef<str>>(&self, features: &[S]) -> bool {
         let feature = self.feature();
         features.iter().any(|f| f.as_ref() == feature)
             && (!self.asks_workspace_routes() || workspace_routes_allowed(features))
             && (!self.asks_launch_options() || launch_options_allowed(features))
+            && (!self.asks_interrupt_rollback() || interrupt_rollback_allowed(features))
     }
 
     pub fn is_launch(&self) -> bool {
@@ -807,9 +857,19 @@ impl Request {
                 }
                 // The owner's ops also name a host sender's selector task
                 // (§11.2, §11.5); the others a UUID v4 only.
-                Self::WorkQuery { task_id, .. }
-                | Self::ReplyQuery { task_id, .. }
-                | Self::WorkInterrupt { task_id, .. } => is_owner_task_id(task_id),
+                Self::WorkQuery { task_id, .. } | Self::ReplyQuery { task_id, .. } => {
+                    is_owner_task_id(task_id)
+                }
+                // A rollback task's id is a fresh UUID v4, never the
+                // interrupted task's.
+                Self::WorkInterrupt {
+                    task_id, rollback, ..
+                } => {
+                    is_owner_task_id(task_id)
+                        && rollback
+                            .as_ref()
+                            .is_none_or(|r| is_uuid_v4(&r.task_id) && r.task_id != *task_id)
+                }
                 Self::Cancel { task_id, .. } => is_uuid_v4(task_id),
                 Self::WorkResolve {
                     task_id,
@@ -1684,7 +1744,8 @@ impl Response {
                 },
             ) => &work.task_id == task_id && work.result.as_ref() == Some(result),
             // `work_interrupt`: the task's status as it is, `not running`
-            // and unchanged included.
+            // and unchanged included; with `rollback` too (the rollback
+            // task's own status answers nothing: its client queries it).
             (ResultBody::Work { work }, Request::WorkInterrupt { task_id, .. }) => {
                 &work.task_id == task_id
             }
@@ -1807,6 +1868,30 @@ mod tests {
             // `memory` or `vault` snapshot, never the one naming a reply.
             ("work_complete_result_naming_its_reply", false),
             ("work_resolve_done_naming_its_reply", false),
+        ] {
+            assert!(
+                cases
+                    .iter()
+                    .any(|c| c["name"] == name && c["valid"] == valid),
+                "{name}"
+            );
+        }
+        // `work_interrupt`'s optional `rollback` (`host.interrupt_rollback`;
+        // owner decision 2026-12-15, for Astation's agreement): exactly
+        // `{task_id}`, a lowercase UUID v4 other than the interrupted task's.
+        for (name, valid) in [
+            ("work_interrupt_with_rollback", true),
+            ("work_interrupt_selector_task_with_rollback", true),
+            ("work_interrupt_rollback_of_itself", false),
+            ("work_interrupt_rollback_task_id_must_be_uuid_v4", false),
+            ("work_interrupt_rollback_task_id_upper_case", false),
+            ("work_interrupt_rollback_task_id_variant", false),
+            ("work_interrupt_rollback_needs_its_task_id", false),
+            ("work_interrupt_rollback_unknown_field", false),
+            ("work_interrupt_rollback_a_bare_id", false),
+            ("work_interrupt_rollback_true", false),
+            ("work_interrupt_rollback_null", false),
+            ("work_interrupt_rollback_task_id_twice", false),
         ] {
             assert!(
                 cases
@@ -2430,6 +2515,23 @@ mod tests {
                 "a_status_naming_its_reply_does_not_answer_a_work_complete",
                 false,
             ),
+            // A `work_interrupt` with `rollback` is answered by the
+            // interrupted task's status, as without it (`not running`
+            // included); the rollback task's own status answers nothing
+            // (its client asks `work_query` for it).
+            (
+                "the_interrupted_tasks_status_answers_an_interrupt_with_rollback",
+                true,
+            ),
+            ("not_running_answers_an_interrupt_with_rollback", true),
+            (
+                "the_rollback_tasks_status_does_not_answer_its_interrupt",
+                false,
+            ),
+            (
+                "a_selector_tasks_status_answers_the_owners_interrupt_with_rollback",
+                true,
+            ),
         ] {
             assert!(
                 cases
@@ -2448,6 +2550,52 @@ mod tests {
                 case["answers"].as_bool().unwrap(),
                 "{}",
                 case["name"]
+            );
+        }
+    }
+
+    /// The shared `gates` vectors: whether a host whose welcome lists
+    /// `features` takes a request (`Request::available_in`, `Attached::send`'s
+    /// check before it seals one): its op's feature, and each gated form's
+    /// own (`work_interrupt` with `rollback` needs `host.interrupt_rollback`
+    /// beside `host.delegated`; the workspace form of `host_routes`, and a
+    /// launch with `auth` or `model`, theirs).
+    #[test]
+    fn shared_host_work_fixture_gates() {
+        let fixtures: Value = serde_json::from_str(include_str!(
+            "../../../../designs/protocol/fixtures/host-work/requests-v1.json"
+        ))
+        .unwrap();
+        let cases = fixtures["cases"].as_array().unwrap();
+        let gates = fixtures["gates"].as_array().unwrap();
+        for (name, available) in [
+            ("an_interrupt_needs_host_delegated", false),
+            ("an_interrupt_with_host_delegated", true),
+            ("an_interrupt_without_rollback_needs_no_more", true),
+            ("a_rollback_needs_host_interrupt_rollback", false),
+            ("a_rollback_needs_host_delegated_too", false),
+            ("a_rollback_with_both", true),
+        ] {
+            assert!(
+                gates
+                    .iter()
+                    .any(|g| g["name"] == name && g["available"] == available),
+                "{name}"
+            );
+        }
+        for gate in gates {
+            let named = cases
+                .iter()
+                .find(|c| c["name"] == gate["request"])
+                .unwrap_or_else(|| panic!("{}: no case {}", gate["name"], gate["request"]));
+            let request = Request::decode(named["message"].to_string().as_bytes())
+                .unwrap_or_else(|e| panic!("{}: {e}", gate["name"]));
+            let features: Vec<String> = serde_json::from_value(gate["features"].clone()).unwrap();
+            assert_eq!(
+                request.available_in(&features),
+                gate["available"].as_bool().unwrap(),
+                "{}",
+                gate["name"]
             );
         }
     }
@@ -3058,7 +3206,68 @@ mod tests {
             id: super::super::new_id(),
             host: reply_host(),
             task_id: super::super::new_id(),
+            rollback: None,
         }
+    }
+
+    /// `work_interrupt` with `rollback` (`host.interrupt_rollback`; owner
+    /// decision 2026-12-15, for Astation's agreement): the field is exactly
+    /// `{task_id}`, the rollback task's fresh UUID v4, never the interrupted
+    /// task's; it is sent only to a host listing both `host.delegated` and
+    /// `host.interrupt_rollback`; its answer is the interrupted task's
+    /// status, as without it, never the rollback task's.
+    #[test]
+    fn work_interrupt_with_rollback() {
+        assert_eq!(INTERRUPT_ROLLBACK_FEATURE, "host.interrupt_rollback");
+        let plain = work_interrupt();
+        let Request::WorkInterrupt { task_id, .. } = &plain else {
+            unreachable!()
+        };
+        let rollback_id = super::super::new_id();
+        let asked = Request::WorkInterrupt {
+            v: 1,
+            id: plain.id().into(),
+            host: reply_host(),
+            task_id: task_id.clone(),
+            rollback: Some(Rollback {
+                task_id: rollback_id.clone(),
+            }),
+        };
+        let data = asked.to_json()["data"].clone();
+        assert_eq!(
+            data,
+            json!({
+                "v": 1, "id": plain.id(), "host": reply_host(), "op": "work_interrupt",
+                "task_id": task_id, "rollback": {"task_id": rollback_id},
+            })
+        );
+        assert_eq!(Request::from_data(&data), Ok(asked.clone()));
+        // Absent, the request is today's, byte for byte.
+        assert!(plain.to_json()["data"].get("rollback").is_none());
+        assert!(!plain.asks_interrupt_rollback() && asked.asks_interrupt_rollback());
+        // Its own feature, beside `host.delegated`'s.
+        assert_eq!(asked.feature(), DELEGATED_FEATURE);
+        let both = [DELEGATED_FEATURE, INTERRUPT_ROLLBACK_FEATURE];
+        assert!(interrupt_rollback_allowed(&both));
+        assert!(!interrupt_rollback_allowed(&[DELEGATED_FEATURE]));
+        assert!(!interrupt_rollback_allowed(&[INTERRUPT_ROLLBACK_FEATURE]));
+        assert!(asked.available_in(&both));
+        assert!(!asked.available_in(&[DELEGATED_FEATURE]));
+        assert!(!asked.available_in(&[INTERRUPT_ROLLBACK_FEATURE]));
+        assert!(plain.available_in(&[DELEGATED_FEATURE]));
+        assert!(plain.available_in(&both));
+        // Never the interrupted task's own id; a UUID v4 only.
+        let mut itself = data.clone();
+        itself["rollback"]["task_id"] = json!(task_id);
+        assert_eq!(Request::from_data(&itself), Err("invalid_request"));
+        let mut v5 = data.clone();
+        v5["rollback"]["task_id"] = json!(SELECTOR_TASK);
+        assert_eq!(Request::from_data(&v5), Err("invalid_request"));
+        // Answered by the interrupted task's status only.
+        let answer = work_answer(&asked, work_status(task_id, WorkState::Submitted)).unwrap();
+        assert!(answer.answers(&asked));
+        let other = work_answer(&asked, work_status(&rollback_id, WorkState::Queued)).unwrap();
+        assert!(!other.answers(&asked));
     }
 
     fn work_resolve(resolution: Resolution) -> Request {

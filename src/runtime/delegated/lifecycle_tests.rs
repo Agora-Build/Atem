@@ -286,6 +286,7 @@ impl Q<'_> {
                 id,
                 host,
                 task_id: task.into(),
+                rollback: None,
             },
             Q::Message(publish) => {
                 let hw::Request::Publish { message, .. } = publish else {
