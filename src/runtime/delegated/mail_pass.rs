@@ -750,16 +750,20 @@ impl HostBridge {
     /// link's `heads`, read after this host's announcement on its socket,
     /// tell none; the client's own gate part once one is announced;
     /// closed for whatever isn't known yet, and while the native mailbox's
-    /// state isn't loaded (its rows can't be read: fail closed). None while
-    /// `host.native_mail` is off, or before the bridge has a Station link.
+    /// state isn't loaded (its rows can't be read: fail closed). Closed
+    /// too while it runs and the bridge has no Station link object that
+    /// reads it (before the first link sync: never open by default). None
+    /// only while `host.native_mail` is off.
     pub(crate) fn native_mail_gate(&self) -> Option<NativeMailGate> {
         if !self.mailbox_runs(MailboxKind::Native) {
             return None;
         }
-        let station = self.station.as_ref()?;
-        if !station.native_mail() {
-            return None;
-        }
+        let Some(station) = self.station.as_ref().filter(|s| s.native_mail()) else {
+            return Some(NativeMailGate {
+                part: NativePart::Closed(NO_NATIVE_LINK.into()),
+                undecided: std::collections::BTreeSet::new(),
+            });
+        };
         let client = &station.native;
         let part = match station.native_known() {
             NativeKnown::Announced => match client.closed() {
@@ -850,6 +854,10 @@ impl HostBridge {
         calls
     }
 }
+
+/// Why the native part is closed with `host.native_mail` running and no
+/// Station link object reading it yet (the first link sync makes one).
+const NO_NATIVE_LINK: &str = "the Station link isn't up yet";
 
 /// The native mailbox's part of natives' gate (designs/offline-tasks.md
 /// §3.7), as the bridge reads it ([`HostBridge::native_mail_gate`]).

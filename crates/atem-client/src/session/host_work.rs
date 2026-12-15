@@ -5695,7 +5695,7 @@ mod tests {
         ))
         .unwrap();
         let cases = fixtures["wait_details"].as_array().unwrap();
-        assert_eq!(cases.len(), 4);
+        assert_eq!(cases.len(), 5);
         for case in cases {
             let state: WorkState = serde_json::from_value(case["state"].clone()).unwrap();
             assert_eq!(state, WorkState::Blocked, "{case}");

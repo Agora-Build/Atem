@@ -1966,9 +1966,14 @@ impl HostBridge {
         };
         let config = self.work.config.clone();
         let senders = self.features.senders;
+        let native_mail =
+            self.mailbox_runs(crate::runtime::delegated::mailbox::MailboxKind::Native);
         let mut view = self.start_view();
         view.host_id = host_id;
         view.senders = senders;
+        // Natives' native mailbox part closed by default while it runs
+        // (designs/offline-tasks.md §3.7), never "as before".
+        view.gates.native_runs(native_mail);
         view.scopes = scopes;
         // As `work_config` gave it when it loaded (a pass runs only with a
         // file that loaded and hosting on).

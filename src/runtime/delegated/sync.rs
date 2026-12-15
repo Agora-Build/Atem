@@ -140,7 +140,7 @@
 //!   up, a `heads` came within 60 seconds, its `station_time` is within the
 //!   cap, no refusal, fault or reset waits, and the feed the last `heads`
 //!   announced is read up to its head. The device-list part is the host's
-//!   own fetch's ([`super::fetch::ListPart`]): [`GateView`] ANDs them. The
+//!   own fetch's ([`super::fetch::ListPart`]): the gates AND them. The
 //!   native gate is the host's own Station's. Closed on any disconnect (a
 //!   new link generation starts afresh), on an identity change until a new
 //!   socket's link has read the feed, on a reset, after 60 seconds
@@ -150,11 +150,13 @@
 //! - **The start view** ([`super::gate::Gates`]) gets the feed part as it
 //!   changes ([`FeedSync::take_gates`]), so the start check reads it at
 //!   once (Decision 16).
+#[cfg(test)]
 use super::DelegatedSender;
 use super::acks::Acked;
 use super::effects::{Followup, act};
 use super::feeds::{FeedStore, ListNotServing, NotOwnStation, Reapplied};
 use super::fetch::{HEADS_PACE_MS, REFUSAL_BACKOFF_MS, STALL_PAUSE_MS};
+#[cfg(test)]
 use super::gate::GateView;
 use super::station::StationLink;
 use crate::runtime::host_clock::{HostClock, StationTime};
@@ -1680,6 +1682,7 @@ fn fresh_request_id() -> String {
         .to_string()
 }
 
+#[cfg(test)]
 impl GateView for FeedSync {
     /// The feed part (this sync's) AND the device-list part (`fetched`,
     /// the host's own fetch's): only the host's own Station's gate can

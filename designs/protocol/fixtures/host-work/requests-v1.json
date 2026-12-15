@@ -55240,6 +55240,12 @@
       "case": "A host sender's task held by its mailbox part (host senders' mailbox not read to its head, or its own inbox row waiting for admission)",
       "state": "blocked",
       "detail": "revocations not yet checked"
+    },
+    {
+      "name": "native_behind_its_caught_up_channel",
+      "case": "A native's task behind its own caught-up channel, the gate's feed or device-list part closed, the native mailbox's part closed: the channel stands in for those parts, so only the mailbox holds it (Atem's reading, for Astation's agreement)",
+      "state": "blocked",
+      "detail": "waiting for the Station's mailbox"
     }
   ]
 }

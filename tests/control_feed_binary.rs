@@ -1403,6 +1403,13 @@ fn the_hosts_station_calls_match_the_goldens() {
 fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
     let rig = Rig::full(Via::Local);
     rig.prove_local();
+    // Proved, no `heads` yet: the feed part and the native mailbox's part
+    // (designs/offline-tasks.md §3.7) wait for them, as `atem status` says.
+    let line = rig.status_feeds(&format!("{GATE_CLOSED} (waiting for the Station's heads)"));
+    assert!(
+        line.contains("the native mailbox not checked (waiting for the Station's heads)"),
+        "{line}"
+    );
     // The Station's first `heads`: the host reads its native mailbox (the
     // Station answering) and the feed (empty) from its start, the sync
     // held unanswered: the gate stays closed.

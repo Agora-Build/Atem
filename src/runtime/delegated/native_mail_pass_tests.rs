@@ -840,6 +840,7 @@ fn the_native_part_reaches_the_start_view_as_the_link_tells_it() {
         // This host's announcement on the socket, then `heads` with none:
         // the first may have crossed it, the second tells.
         rig.bridge.station.as_mut().unwrap().on_route(RouteContact {
+            station_seen: true,
             proved: true,
             announced: 1,
         });
@@ -890,6 +891,7 @@ fn rows_hold_their_native_with_none_announced_and_an_unloaded_store_holds_all() 
             device_id: "dev-phone".into(),
         };
         rig.bridge.station.as_mut().unwrap().on_route(RouteContact {
+            station_seen: true,
             proved: true,
             announced: 1,
         });
@@ -902,6 +904,7 @@ fn rows_hold_their_native_with_none_announced_and_an_unloaded_store_holds_all() 
         nm_heads(&mut rig, None, None);
         assert!(nm_closed(&rig));
         rig.bridge.station.as_mut().unwrap().on_route(RouteContact {
+            station_seen: true,
             proved: true,
             announced: 2,
         });
@@ -947,6 +950,7 @@ fn a_suspension_leaves_the_native_part_closed_with_why() {
         let os = ManualOs::at(host_now().wall_ms);
         let _host = nm_host(&mut rig, root, &os);
         rig.bridge.station.as_mut().unwrap().on_route(RouteContact {
+            station_seen: true,
             proved: true,
             announced: 1,
         });

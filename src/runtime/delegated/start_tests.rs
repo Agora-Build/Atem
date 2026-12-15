@@ -504,6 +504,14 @@ fn the_wait_details_are_the_start_checks() {
     let mut v = host_view(&host_log, &["project:build"]);
     v.gates.set_mailbox(false);
     let host = may_start(&v, &host, Some(0)).unwrap_err();
+    // Behind its own caught-up channel, the Station's parts closed (Atem's
+    // reading, for Astation's agreement: the channel stands in for them).
+    let native_behind_its_channel = {
+        let mut v = view(&log);
+        v.gates.close_stations();
+        v.gates.set_native_mail(NativeMail::Closed, BTreeSet::new());
+        may_start(&v, &phone, Some(0)).unwrap_err()
+    };
     let ours: Vec<(&str, Event)> = vec![
         (
             "native_mailbox_part_closed",
@@ -518,6 +526,10 @@ fn the_wait_details_are_the_start_checks() {
             native(NativeMail::Closed, &[], false),
         ),
         ("host_sender_mailbox_part", host),
+        (
+            "native_behind_its_caught_up_channel",
+            native_behind_its_channel,
+        ),
     ];
     for (_, event) in &ours {
         assert!(!event.holds_session(), "{event:?}");

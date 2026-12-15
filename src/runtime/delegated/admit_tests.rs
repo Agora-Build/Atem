@@ -1344,7 +1344,7 @@ fn unread_objects_a_reset_and_a_skipped_request_hold_every_host_sender() {
         ad_inbox_request(&rig, &message);
         mb_tick(&mut rig, &mut host, 0);
         assert_eq!(both(&rig), (false, true));
-        // (No native mailbox part: this test's Station link announces none.)
+        // (No native mailbox part: this rig runs host senders alone.)
         assert_eq!(
             rig.bridge.mail_status().as_deref(),
             Some(

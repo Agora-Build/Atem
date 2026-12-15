@@ -52,10 +52,11 @@
 use super::DelegatedSender;
 use std::collections::BTreeSet;
 
-/// Whether a delegated sender's gate is open now; `fetched`: the Station
-/// whose gate has its device-list part (`StartView::fetched`). The start
-/// check reads [`Gates::wait_for`], which says which part holds it.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Tests: whether a delegated sender's gate is open now; `fetched`: the
+/// Station whose gate has its device-list part (`StartView::fetched`).
+/// The start check reads [`Gates::wait_for`], which also says which part
+/// holds it; the tests ask the gates and the feed sync alike through this.
+#[cfg(test)]
 pub trait GateView {
     fn open_for(&self, sender: &DelegatedSender, fetched: Option<&str>) -> bool;
 }
@@ -166,6 +167,18 @@ impl Gates {
         self.native_undecided = undecided;
     }
 
+    /// Whether `host.native_mail` runs: while it does, the part is never
+    /// `Off` (closed until the bridge reads it, designs/offline-tasks.md
+    /// §3.7); while it doesn't, it is `Off`.
+    pub fn native_runs(&mut self, runs: bool) {
+        if !runs {
+            self.native = NativeMail::Off;
+            self.native_undecided.clear();
+        } else if self.native == NativeMail::Off {
+            self.native = NativeMail::Closed;
+        }
+    }
+
     /// The native mailbox's part as the view holds it now (tests).
     #[cfg(test)]
     pub fn native_mail(&self) -> NativeMail {
@@ -263,6 +276,7 @@ impl Gates {
     }
 }
 
+#[cfg(test)]
 impl GateView for Gates {
     fn open_for(&self, sender: &DelegatedSender, fetched: Option<&str>) -> bool {
         self.wait_for(sender, fetched).is_none()

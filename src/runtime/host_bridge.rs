@@ -1599,25 +1599,33 @@ impl HostBridge {
         // The identity first: a new socket is authenticated under the
         // host's identity now (§11.4 "An identity change").
         self.station_identity();
+        let clocks = host_work_bridge::sync_clocks();
+        let channels_up = self.channel_link.is_some();
         let station = self
             .station
             .get_or_insert_with(|| Station::with_features(senders, native_mail));
+        // The pass's clocks first: a new link generation begins now (a
+        // fresh local link's grace runs from it).
+        station.on_clocks(clocks);
         station.sync_link(
             link_gen,
             app.astation_client.socket_id(),
             || station_link_kind(app),
             || app.astation_client.selected_station_origin(),
         );
-        // The route on the link's socket (a proof, the `host_features`
-        // announcements), for what the link tells of the native mailbox's
-        // announcement (designs/offline-tasks.md §3.7).
+        // What the link tells of the native mailbox's announcement
+        // (designs/offline-tasks.md §3.7): the route on its socket (a
+        // Station's challenge or verdict, a proof, the `host_features`
+        // announcements handed to it), and whether the channel layer is up
+        // (with no Station link, a caught-up channel can exist only then).
         station.on_route(app.astation_client.route_contact());
+        station.on_channels(channels_up);
         // The native mailbox's rows as committed, before its gate part goes
         // to the start view with the feed's (designs/offline-tasks.md §3.7).
         self.mail_observe_of(crate::runtime::delegated::mailbox::MailboxKind::Native);
         // The gate follows the link and the time (60 s without `heads`)
         // at every pass, whatever the Station sends.
-        self.feed_advance(host_work_bridge::sync_clocks());
+        self.feed_advance(clocks);
         self.refresh_fetch_view();
     }
 
@@ -1671,6 +1679,9 @@ impl HostBridge {
         let Some(station) = self.station.as_mut() else {
             return;
         };
+        // The pass's clocks for what the link tells of the native mailbox
+        // (its `heads` stamped with them).
+        station.on_clocks(now);
         let mut calls: Vec<StationCall> = station
             .tick(now.mono_ms, applied, deferred)
             .into_iter()

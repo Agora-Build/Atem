@@ -205,14 +205,16 @@ impl Rig {
 
     /// Waits until the host's own Station's gate is open (state dump),
     /// and its native mailbox's part with it when the host runs one
-    /// (designs/offline-tasks.md §3.7).
+    /// (designs/offline-tasks.md §3.7): announced on the Station's `heads`
+    /// and read to its head (`open`; none announced would be a fake
+    /// Station that stopped carrying it).
     fn gate_open(&self) {
         within("the host's own Station's gate", || {
             let station = dumped(self)["station"].clone();
             let native = station["native_part"].as_str();
             station["feed"]["open"] == true
                 && station["list_part"] == true
-                && native.is_none_or(|part| !part.starts_with("closed"))
+                && native.is_none_or(|part| part == "open")
         });
     }
 

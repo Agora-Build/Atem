@@ -7720,31 +7720,60 @@ step, mailbox step and admission.)
 
 - **None announced.** With no native mailbox to wait for, the part is
   open and the caught-up channel still opens a native's gate alone (VII.A
-  test 20). That is only (a) no Station on the link: no link at all, or
-  Astation's local link on whose socket no Station has shown itself (no
-  route proof sent, no `host_features` announcement, no Station message
-  read: a host reached only on the local network); or (b) the live
-  link's `heads`, read after this host's `host_features` announcement on
-  that socket, carrying no `native_mailbox` (`Station::native_known`; the
-  link's client counts each socket's announcements, `RouteContact`).
-- **Not known yet counts as closed** (the gate's ruling): before the
-  first `heads` on a link generation; after an identity change on the
-  live link (§11.4); while a suspension holds (III.5: a relay or routed
-  socket's until a new socket, Astation's local link's until its feed is
-  read again); `heads` with no announcement of this host's on the socket;
-  a native mailbox the `heads` dropped after carrying it since this host's
-  latest announcement (a fresh proof under way), until its next; and the
-  native mailbox's state not loaded for this identity (its rows can't be
-  read). **Atem's readings, for Astation's agreement:** the first `heads`
-  read after an announcement doesn't tell (the Station may have sent it
-  before reading the announcement); the second does, or one carrying host
-  senders' `mailbox` (both names go in one announcement, so the Station
-  took it). On a Station that doesn't know `host.native_mail`, natives'
-  starts so wait up to its next `heads` (its 30 s) after each new
-  announcement. Residuals: the instant between Astation authenticating a
-  local link and forwarding its Station's challenge (read as no Station),
-  and a second `heads` also sent before the Station read the announcement
-  (an object stored in that instant).
+  test 20). That is only:
+  - (a) no Station on the link: no Astation link at all (no Station link,
+    and the channel layer down too, so no channel can be caught up), or
+    Astation's local link on whose socket no Station has shown itself
+    (no challenge or verdict read, no route proof sent, no
+    `host_features` announcement, no Station message read) 35 s after
+    that link generation began (`NO_STATION_SIGN_MS`, the local route
+    proof's own bound for a verdict that never came; on the larger of
+    the monotonic and the boot-time elapsed times): a host reached only
+    on the local network;
+  - (b) the live link's `heads`, read after this host's `host_features`
+    announcement on that socket, carrying no `native_mailbox`
+    (`Station::native_known`; the link's client counts each announcement
+    handed to the socket, never one whose send failed, `RouteContact`).
+- **Not known yet counts as closed** (the gate's ruling):
+  - Astation authenticating the link again over its open socket (no
+    Station link while the channel layer, and its channels, stay up:
+    R9.7a item 6 as amended);
+  - a fresh local link (a connect, or Astation authenticating it again)
+    with no sign of a Station on its socket, for its first 35 s;
+  - before the first `heads` on a link generation;
+  - no `heads` for 60 s on the live link (the feed part's own rule, which
+    a native's caught-up channel would otherwise bypass);
+  - after an identity change on the live link (§11.4);
+  - while a suspension holds (III.5: a relay or routed socket's until a
+    new socket, Astation's local link's until its feed is read again);
+  - `heads` with no announcement of this host's on the socket;
+  - the first `heads` after this host's announcement on the socket, and
+    the first after one that dropped a native mailbox the `heads` carried
+    (below);
+  - the native mailbox's state not loaded for this identity (its rows
+    can't be read), and, while `host.native_mail` runs, before the
+    bridge's first link sync (the part is never "off" then).
+- **Atem's readings, for Astation's agreement:**
+  - The first `heads` read after an announcement doesn't tell (the Station
+    may have sent it before reading the announcement); the second does,
+    or one carrying host senders' `mailbox` (both names go in one
+    announcement, so the Station took it). On a Station that doesn't know
+    `host.native_mail`, natives' starts so wait up to its next `heads`
+    (its 30 s) after each new announcement.
+  - A `heads` that drops a native mailbox the `heads` carried is read as
+    after an announcement: not known at the drop, none at the next `heads`
+    without it (rule (b)), so a Station that stops announcing it never
+    holds natives for good; a fresh proof's new announcement starts the
+    count again.
+  - A fresh local link with no sign of a Station waits 35 s before it
+    counts as having none, so a LAN-only native's starts wait up to 35 s
+    after each (re)connect or re-authentication. **Atem's proposal:** on a
+    local link Astation forwards its Station's challenge, or a notice that
+    it has no Station, before it routes any channel `open` to the host:
+    the host could then read a channel before any such sign as not known,
+    and nothing would wait.
+  - Residual: a second `heads` also sent before the Station read the
+    announcement (an object stored in that instant).
 - **The wait's detail** (offline-tasks.md §3.7; Astation's ask, #120
   7689760742, item 8): a native's task held only by the native mailbox's
   part, or by its own inbox row, its Station's gate or caught-up channel
@@ -7754,9 +7783,10 @@ step, mailbox step and admission.)
   `revocations not yet checked`, as host senders' tasks do for their
   mailbox part. It waits as that one does: it doesn't hold the session,
   and a withdrawal for it at `executing` counts toward the attempt limit.
-  **Atem's reading:** a native whose caught-up channel stands in for its
-  Station's gate, the native mailbox's part closed, is held only by the
-  part (`waiting for the Station's mailbox`).
+  **Atem's reading, for Astation's agreement:** a native whose caught-up
+  channel stands in for its Station's gate, the native mailbox's part
+  closed, is held only by the part (`waiting for the Station's mailbox`),
+  pinned by `wait_details`' case `native_behind_its_caught_up_channel`.
 - **Launches.** **Atem's reading, for Astation's agreement:** a native's
   `host_launch` at the spawn boundary doesn't wait for the native
   mailbox's part or its own inbox rows: no native mailbox object names a

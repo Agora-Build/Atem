@@ -42,8 +42,9 @@ object's `open_native_envelope` verdict (a refused task carrying
 `NativeClosed` kept as a `closed` inbox row for admission's closed
 record, §3.4), back-pressure and pruning as host senders', the mailbox
 messages' 512 KiB bound and their routing to the Station link with
-either mailbox and `atem status`'s part; §8 row 6, admission (§3.3 to §3.5; host-work-v1 §11.5,
-"Admission of natives' objects"): each inbox row in its own transaction
+either mailbox and `atem status`'s part; §8 row 6, admission (§3.3 to
+§3.5; host-work-v1 §11.5, "Admission of natives' objects"): each inbox
+row in its own transaction
 with its removal, in §3.3's order (dedup, the standing before any
 record, then the closed records with §3.4's details, compared with its
 table by a test, and §11.6's), the task a delegated task with
@@ -54,10 +55,14 @@ tries and a minute; and §8 row 7, the gate (§3.7; host-work-v1 §11.5,
 "Natives' gate"): the native mailbox's part beside a native's Station's
 gate or caught-up channel, its own inbox rows holding only its starts, the
 caught-up channel alone only with no native mailbox to wait for (no
-Station on the link, or the live link's `heads`, read after this host's
-announcement on its socket, carrying none; what isn't known yet counts as
-closed: the gate's ruling, with Atem's readings there for Astation's
-agreement, among them that a native's launch doesn't wait for the part),
+Astation link at all, the channel layer down too; Astation's local link
+with no sign of a Station on its socket 35 s after it began; or the live
+link's `heads`, read after this host's announcement on its socket,
+carrying none; what isn't known yet counts as closed, Astation
+authenticating the link again included: the gate's ruling, with Atem's
+readings there for Astation's agreement, among them that a native's
+launch doesn't wait for the part, the 35 s grace and a proposal that
+removes it),
 the wait's detail `waiting for the Station's mailbox` (a new start-check
 event, compared with host-work-v1 §11.6's table and §7.3's below, with
 vectors in `requests-v1.json`'s `wait_details` and the independent
@@ -1055,6 +1060,7 @@ As Astation lists it (#120 7689760742):
   | A native's task held by an inbox row of its own sender | `blocked`, `waiting for the Station's mailbox` |
   | The same with the gate's feed or device-list part closed too | `blocked`, `revocations not yet checked` |
   | A host sender's task held by its mailbox part | `blocked`, `revocations not yet checked` |
+  | A native's task behind its own caught-up channel, the feed or device-list part closed, the native mailbox part closed (Atem's reading, for Astation's agreement: the channel stands in for those parts) | `blocked`, `waiting for the Station's mailbox` |
 - **The independent checker** (`scripts/check-r9-vectors.py`): a native
   envelope checker (P-256 with Python `cryptography`) and the second mailbox
   in its model. Swift, Kotlin and JS conformance suites.

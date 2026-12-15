@@ -22,7 +22,17 @@ struct MbHost {
 }
 
 fn mb_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
-    mb_host_with(rig, root, os, "host.delegated,host.senders", (true, false))
+    // Host senders' mailbox alone: the runtime's features as its Station
+    // link reads them (the native mailbox off, designs/offline-tasks.md
+    // §3.7: with it on, natives' gate would wait for a native mailbox this
+    // link never reads).
+    mb_host_with(
+        rig,
+        root,
+        os,
+        "host.delegated,host.senders,-host.native_mail",
+        (true, false),
+    )
 }
 
 /// [`mb_host`] running `features` (the debug hook's value), its Station
@@ -614,7 +624,7 @@ fn without_host_senders_no_mailbox_table_is_made() {
         let os = ManualOs::at(host_now().wall_ms);
         let _s = host_senders_host(&mut rig, root, &os);
         rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
-        let mut station = Station::new();
+        let mut station = Station::with_features(false, true);
         station.sync_link(Some(1), 1, || LinkKind::Routed, || Some(ORIGIN.into()));
         rig.bridge.station = Some(station);
         let membership = rig.bridge.membership.as_ref().unwrap().head();
@@ -646,9 +656,13 @@ fn without_host_senders_no_mailbox_table_is_made() {
         rig.bridge.mail_step();
         rig.bridge.mail_tick(1_000_000);
         assert!(rig.bridge.mail_outgoing().is_empty());
-        // No part: host senders' mailbox doesn't run, and no native
-        // mailbox is announced (`host.delegated` brings native mail).
-        assert!(rig.bridge.mail_status().is_none());
+        // No host senders' part: their mailbox doesn't run. The native
+        // mailbox (`host.delegated` brings native mail) isn't known on the
+        // link yet: closed, saying why (designs/offline-tasks.md §3.7).
+        assert_eq!(
+            rig.bridge.mail_status().as_deref(),
+            Some("the native mailbox not checked (waiting for the Station's heads)")
+        );
         assert!(!crate::runtime::delegated::mailbox_store::made_in(
             rig.bridge.work.store.as_ref().unwrap()
         ));
