@@ -1731,7 +1731,12 @@ mod tests {
     #[tokio::test]
     async fn stop_lets_the_agent_exit_on_its_own_hangup() {
         // Exits 7 on SIGHUP, as an agent saving its session would exit by itself.
-        let status = status_after_stop("trap 'exit 7' HUP; echo up; sleep 30 & wait").await;
+        // A loop of short foreground sleeps, not `sleep 30 & wait`: a hangup
+        // that lands while the shell forks its background child, before
+        // `wait` begins, can leave macOS's bash 3.2 in `wait` until the
+        // child ends, past the grace (seen on the arm64 runner).
+        let status =
+            status_after_stop("trap 'exit 7' HUP; echo up; while :; do sleep 0.1; done").await;
         assert!(!status.contains("Killed"), "{status}");
         assert!(status.contains('7'), "{status}");
     }
