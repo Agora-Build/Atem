@@ -190,18 +190,37 @@ fn sealed_of(grant: &GrantWire) -> Result<SealedGrant> {
     })
 }
 
-/// The opened credential keys, until the agent locks or exits.
-#[derive(Default)]
+/// The opened credential keys, until the agent locks or exits. Each key is
+/// boxed (one allocation of its own, wiped when it is dropped), and the
+/// maps are allocated for the bound up front, so they never grow: no copy
+/// of a key is left in memory a map freed or moved.
 pub(crate) struct CredKeyring {
     /// An index grant's subkeys, by its statement's SHA-256.
-    index: HashMap<[u8; 32], IndexKeys>,
+    index: HashMap<[u8; 32], Box<IndexKeys>>,
     /// A scope grant's key, by its statement's SHA-256.
-    scopes: HashMap<[u8; 32], Zeroizing<[u8; 32]>>,
+    scopes: HashMap<[u8; 32], Box<Zeroizing<[u8; 32]>>>,
     /// Statement hashes in the order they were opened, for the bound.
     order: Vec<[u8; 32]>,
 }
 
+impl Default for CredKeyring {
+    fn default() -> Self {
+        // One over the bound: a key is kept, then the oldest dropped.
+        Self {
+            index: HashMap::with_capacity(MAX_OPENED + 1),
+            scopes: HashMap::with_capacity(MAX_OPENED + 1),
+            order: Vec::with_capacity(MAX_OPENED + 1),
+        }
+    }
+}
+
 impl CredKeyring {
+    /// The maps' capacities (tests: they never grow).
+    #[cfg(test)]
+    pub(crate) fn capacities(&self) -> (usize, usize) {
+        (self.index.capacity(), self.scopes.capacity())
+    }
+
     /// How many keys are kept (tests).
     #[cfg(test)]
     pub(crate) fn opened(&self) -> usize {
@@ -249,10 +268,10 @@ impl CredKeyring {
         if let Entry::Vacant(slot) = self.index.entry(id) {
             let key = open_grant_with_secret(&verified, &sealed, &holder.secret)
                 .map_err(Coded::refusal)?;
-            slot.insert(IndexKeys::derive(&key));
+            slot.insert(Box::new(IndexKeys::derive(&key)));
             self.remember(id);
         }
-        Ok(&self.index[&id])
+        Ok(&*self.index[&id])
     }
 
     fn scope_key(
@@ -264,10 +283,10 @@ impl CredKeyring {
         if let Entry::Vacant(slot) = self.scopes.entry(id) {
             let key = open_grant_with_secret(&verified, &sealed, &holder.secret)
                 .map_err(Coded::refusal)?;
-            slot.insert(key);
+            slot.insert(Box::new(key));
             self.remember(id);
         }
-        Ok((verified, Zeroizing::new(*self.scopes[&id])))
+        Ok((verified, Zeroizing::new(**self.scopes[&id])))
     }
 
     /// `cred_hmacs`: each scope's `scope_hmac` and each name's `name_hmac`

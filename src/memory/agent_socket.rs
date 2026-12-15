@@ -213,8 +213,9 @@ struct CryptedReply {
     results: Vec<CryptOut>,
 }
 
-/// The `cred_value` reply carries a credential's value: parsed straight
-/// from the line into a wiped buffer.
+/// The `cred_value` reply carries a credential's value, base64 (no JSON
+/// escapes, so no unwiped scratch copy): parsed straight from the line
+/// into a wiped buffer.
 #[derive(Deserialize)]
 struct CredValueResponse {
     reply: CredValueReply,
@@ -222,7 +223,7 @@ struct CredValueResponse {
 
 #[derive(Deserialize)]
 struct CredValueReply {
-    value: Zeroizing<String>,
+    value_b64: Zeroizing<String>,
 }
 
 /// What to do about a running agent of another protocol version.
@@ -258,7 +259,7 @@ pub(crate) fn decode_response(line: &str) -> Result<Reply> {
         let opened: CredValueResponse =
             serde_json::from_str(line).context("the cred agent sent an unreadable reply")?;
         return Ok(Reply::CredValue {
-            value: opened.reply.value,
+            value_b64: opened.reply.value_b64,
         });
     }
     if reply.kind.as_deref() == Some("crypted") {

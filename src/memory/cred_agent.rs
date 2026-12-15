@@ -291,10 +291,12 @@ pub enum Reply {
     CredHmacs {
         scopes: Vec<CredHmacs>,
     },
-    /// A credential's value: read straight from the line into a wiped
-    /// buffer (agent_socket.rs), never through a `Value`.
+    /// A credential's value, base64 (RFC 4648 standard): a JSON string
+    /// with no escapes, read straight from the line into a wiped buffer
+    /// (agent_socket.rs), never through serde's scratch copy of an escaped
+    /// string (a PEM key's newlines, a JSON file's quotes).
     CredValue {
-        value: Zeroizing<String>,
+        value_b64: Zeroizing<String>,
     },
     CredNames {
         names: Vec<String>,
@@ -517,6 +519,7 @@ impl CredAgent {
         // Temps a crashed writer left behind can hold key material.
         for path in [
             &paths.trust,
+            &paths.cred_floors,
             &paths.device_keys,
             &paths.device_keys_sealed,
             &paths.device_keys_next,
@@ -695,7 +698,9 @@ impl CredAgent {
             Request::CredOpen { grant, row, value } => {
                 let holder = self.cred_holder()?;
                 let value = self.creds.open_value(&holder, &grant, &row, &value)?;
-                Ok(Reply::CredValue { value })
+                Ok(Reply::CredValue {
+                    value_b64: Zeroizing::new(STANDARD.encode(value.as_bytes())),
+                })
             }
             Request::CredNames { grant, rows } => {
                 let holder = self.cred_holder()?;
@@ -743,6 +748,12 @@ impl CredAgent {
     #[cfg(test)]
     pub(crate) fn creds_opened(&self) -> usize {
         self.creds.opened()
+    }
+
+    /// Its credential key maps' capacities (tests: they never grow).
+    #[cfg(test)]
+    pub(crate) fn creds_capacities(&self) -> (usize, usize) {
+        self.creds.capacities()
     }
 
     fn unlocked(&self) -> Result<&Unlocked> {
@@ -1602,7 +1613,7 @@ pub trait CredAgentApi: Send + Sync {
             row: row.clone(),
             value: value.into(),
         })? {
-            Reply::CredValue { value } => Ok(value),
+            Reply::CredValue { value_b64 } => decode_value(&value_b64),
             _ => unexpected(),
         }
     }
@@ -1804,6 +1815,22 @@ pub trait CredAgentApi: Send + Sync {
             _ => unexpected(),
         }
     }
+}
+
+/// A `cred_value` reply's value: its base64 decoded into a wiped buffer
+/// sized for it, then taken as UTF-8 without a copy.
+fn decode_value(value_b64: &str) -> Result<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(value_b64.len() / 4 * 3));
+    STANDARD
+        .decode_vec(value_b64, &mut bytes)
+        .map_err(|_| anyhow!("the cred agent sent a value that isn't base64"))?;
+    let text = String::from_utf8(std::mem::take(&mut *bytes))
+        .map_err(|e| {
+            // The buffer it gives back is wiped as it drops.
+            drop(Zeroizing::new(e.into_bytes()));
+            anyhow!("the cred agent sent a value that isn't UTF-8")
+        })?;
+    Ok(Zeroizing::new(text))
 }
 
 fn unexpected<T>() -> Result<T> {

@@ -135,6 +135,10 @@ pub struct CredPaths {
     /// `state.json`: pinned Astations, the signed account state (its lock:
     /// `state.lock`).
     pub trust: PathBuf,
+    /// `cred_floors.json`: account Credentials' floor per data account
+    /// (`creds::floors`), under `state.lock`; a file older builds never
+    /// touch, so their rewrites of `state.json` can't drop it.
+    pub cred_floors: PathBuf,
     /// The plain file (a step-1 device's, or a fresh device's until its
     /// first escrow); the cred agent seals it into `device_keys_sealed` and
     /// deletes it once Astation is known to hold the storage key.
@@ -167,6 +171,7 @@ impl CredPaths {
         Self {
             project_names: dir.join("project_names.json"),
             trust: dir.join("state.json"),
+            cred_floors: dir.join("cred_floors.json"),
             device_keys: dir.join("device_keys"),
             device_keys_sealed: dir.join("device_keys.sealed"),
             device_keys_next: dir.join("device_keys.sealed.next"),
@@ -252,6 +257,7 @@ mod tests {
         assert_eq!(paths.profile_dir(), Path::new("/home/u/.config/atem"));
         for (path, name) in [
             (&paths.trust, "state.json"),
+            (&paths.cred_floors, "cred_floors.json"),
             (&paths.project_names, "project_names.json"),
             (&paths.device_keys, "device_keys"),
             (&paths.device_keys_sealed, "device_keys.sealed"),
