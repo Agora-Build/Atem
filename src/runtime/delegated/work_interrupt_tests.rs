@@ -822,7 +822,7 @@ fn a_running_task_interrupted_with_rollback_gets_its_rollback_after_the_turn() {
         assert_eq!(escs(&rig), 1);
         assert_eq!(
             settled(&rig, &task),
-            (WorkState::AwaitingResult, TURN_INTERRUPTED.into())
+            (WorkState::Failed, TURN_INTERRUPTED.into())
         );
         rig.until(|r| intents(r, &task)[0].done_ms.is_some()).await;
         assert!(intents(&rig, &task)[0].delivered_by_request);
@@ -878,14 +878,14 @@ fn the_same_rollback_request_is_answered_again_and_its_id_is_kept() {
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
         turn_interrupted(&mut rig, &task).await;
-        rig.until(|r| stored_record(r, &task).status.state == WorkState::AwaitingResult)
+        rig.until(|r| stored_record(r, &task).status.state == WorkState::Failed)
             .await;
         // The turn ended: the current status, `not running`, nothing
         // written.
         let now = status(ask(&mut rig, &s.phone, Q::InterruptRollback(&task, &rb)));
         assert_eq!(
             (now.state, now.detail.as_str()),
-            (WorkState::AwaitingResult, details::NOT_RUNNING)
+            (WorkState::Failed, details::NOT_RUNNING)
         );
         assert_eq!(task_count(&rig), tasks);
         settle(&mut rig).await;
@@ -911,7 +911,7 @@ fn a_task_that_ended_gets_its_rollback_without_an_esc() {
         let got = status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
         assert_eq!(
             (got.state, got.detail.as_str()),
-            (WorkState::AwaitingResult, details::NOT_RUNNING)
+            (WorkState::Completed, details::NOT_RUNNING)
         );
         let r = rollback_record(&rig, &rb).expect("queued");
         assert_eq!(r.rollback_of.unwrap().task_id, task);
@@ -1152,7 +1152,7 @@ fn a_rollback_in_the_not_shown_window_stops_the_turn_once_it_shows() {
         assert_eq!(escs(&rig), 1);
         assert_eq!(
             settled(&rig, &task),
-            (WorkState::AwaitingResult, TURN_INTERRUPTED.into())
+            (WorkState::Failed, TURN_INTERRUPTED.into())
         );
     });
 }

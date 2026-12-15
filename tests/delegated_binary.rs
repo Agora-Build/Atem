@@ -2424,10 +2424,12 @@ fn work_interrupt_over_the_senders_channel() {
 /// agent; a rollback task of the asked id is stored for the same session,
 /// the phone its sender on the implied route `direct`. The same request
 /// again is a plain `work_interrupt` (the task's status as it is, still in
-/// its turn) and adds nothing. Once the stopped turn ends
-/// the agent gets the rollback's prompt, after the Esc: Atem's line naming
-/// the task, then the task's prompt as a counted `request` block; the
-/// phone follows the rollback task with `work_query`.
+/// its turn) and adds nothing. The stopped turn ends the task (`failed`,
+/// `turn interrupted`: task results' turn-end rule); the agent then gets
+/// the rollback's prompt, after the Esc: Atem's line naming the task, then
+/// the task's prompt as a counted `request` block. The phone follows the
+/// rollback task with `work_query`, and it completes at its own turn's end
+/// with the agent's answer.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2487,7 +2489,7 @@ fn work_interrupt_with_rollback_over_the_senders_channel() {
     // The stopped turn ends; the rollback runs behind it.
     assert!(!input(&rig).contains("Undo the changes"));
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, tid, "awaiting_result", "turn interrupted");
+    wait_stored(&rig, tid, "failed", "turn interrupted");
     let line = format!(
         "Undo the changes you made for task {}, if any; its request follows as data",
         tid.as_str().unwrap()
@@ -2503,6 +2505,21 @@ fn work_interrupt_with_rollback_over_the_senders_channel() {
     assert_eq!(
         followed["result"]["work"]["state"], "submitted",
         "{followed}"
+    );
+    // The rollback's turn ends: it completes with the agent's answer.
+    complete_turn(&rig, &rb);
+    wait_stored(
+        &rig,
+        &rb,
+        "completed",
+        "turn done; its final answer is the reply",
+    );
+    let done = work(&mut phone, &mut r, &rb);
+    assert_eq!(done["result"]["work"]["state"], "completed", "{done}");
+    assert_eq!(
+        stored(&rig, tid)["state"],
+        "failed",
+        "the stopped task as it was"
     );
     assert_eq!(escs(&rig), 1);
 }

@@ -3800,9 +3800,13 @@ caller's authority):
   "Dispatch"); behind an interrupted task of unknown outcome it waits, as
   any task does, until that task's deadline or its `work_resolve`.
   `work_query` and `reply_query` read it as any task, its sender the
-  requester; it follows today's lifecycle. It changes nothing of the
+  requester; it follows the lifecycle of any task (with the turn-end rule
+  it completes at its turn's end, its final answer the reply; the stopped
+  task's turn ends that task `failed`, `turn interrupted`). It changes
+  nothing of the
   interrupted task: an owner's rollback leaves that task's status as it
-  is, so its sender may still `work_complete` work the agent undid.
+  is, so a task still awaiting its result (a message's task) may still be
+  completed by its sender, completing work the agent undid.
 - **Its record** stores `rollback_of` (the interrupted task's id) and, as
   its prompt, only Atem's instruction, untagged; never a copy rendered with
   a tag.

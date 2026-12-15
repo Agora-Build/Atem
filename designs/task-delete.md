@@ -14,8 +14,8 @@ Status: owner decisions 2026-12-15. The wire (`work_interrupt`'s
 - **A single request from the phone,** whose option the user chooses: stop,
   or stop and roll back.
 
-Related designs: task-results.md (a task completes at its turn's end; held,
-PR #257); offline-tasks.md (the same ops as envelopes while the host is
+Related designs: task-results.md (a task completes at its turn's end,
+#257); offline-tasks.md (the same ops as envelopes while the host is
 offline: the `interrupt` envelope's `rollback` has this request's shape);
 protocol/atem-host-work-v1.md §11.2 (`work_interrupt`).
 
@@ -90,8 +90,9 @@ says "if any".
 | Its record | `rollback_of`: the interrupted task's id. Its stored prompt is only Atem's instruction, untagged (for the chat's task mark, and for a build that doesn't know `rollback_of`), never a copy rendered with a tag |
 | Order | Next on its session: after the turn it follows, ahead of the tasks queued there. Behind an interrupted task of unknown outcome it waits, as any task does, until that task's deadline or its `work_resolve` |
 
-It is queryable with `work_query`, and follows today's lifecycle (it completes
-at its turn's end once task results ship, held PR #257).
+It is queryable with `work_query`, and follows the task lifecycle of
+task-results.md: it completes at its turn's end, its final answer the
+reply. The stopped task's turn ends it `failed`, `turn interrupted`.
 
 **Its prompt**, rendered at dispatch with the agreed framing
 (session/framing.rs, `framing::rollback_prompt`):
@@ -155,8 +156,10 @@ before an older build runs on it.
 - **Best effort.** The agent undoes its own work, so the result is what the
   agent reports, not a guarantee. Atem makes no claim about the workspace.
 - **The interrupted task's status doesn't change.** An owner's rollback of
-  another sender's task leaves that task as it is: its sender may still
-  `work_complete` it, completing work the agent undid.
+  another sender's task leaves that task as it is: a task still awaiting its
+  result (a message's task, which keeps explicit completion under
+  task-results.md) may still be completed by its sender, completing work
+  the agent undid.
 - **A done task whose session has ended.** The rollback task faces what a
   `work_enqueue` to that session faces: the request is refused (`forbidden`)
   when the host no longer has the session at that process generation, else
