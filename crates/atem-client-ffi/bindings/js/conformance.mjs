@@ -3,8 +3,9 @@
 // framing-size-v1.json), the host-work request, result_id, answers, reply
 // result, routes result and workspace result vectors
 // (fixtures/host-work/requests-v1.json) and the session descriptor vectors
-// (fixtures/session/descriptors-v1.json) run through the WASM binding under
-// Node. Usage:
+// (fixtures/session/descriptors-v1.json) and the account Credentials vectors
+// (fixtures/credentials/credentials-v1.json) run through the WASM binding
+// under Node. Usage:
 //   node conformance.mjs <wasm-bindgen nodejs pkg dir> <fixtures dir>
 // The same checks run through Kotlin (bindings/kotlin/Conformance.kt) and
 // Swift (bindings/swift/Tests/…/ConformanceTests.swift).
@@ -2474,6 +2475,217 @@ check("session descriptors: each read as the vectors say", () => {
     };
     same({ model: info.model ?? null, models: info.models, sign_in: info.signIn ?? null, last_message: last }, c.read, c.name);
   }
+});
+
+// ------------------------------------------------------ account Credentials
+// designs/protocol/fixtures/credentials/credentials-v1.json (e2e-encryption
+// "Test vectors (build step 5)"), with credentials/device-list-v1.json, its
+// inputs.device_list signed: the derivations, the c1. seals, the four
+// statements built and verified against that log, the grants' seals, every
+// refusal (class and reason), the cap, the whole reads, the floor, the
+// base-URL and key rules, and a manager's CredStatementRequest and signer.
+// Counters, versions and dirCounter are bigints.
+const cred = JSON.parse(readFileSync(join(fixturesDir, "credentials", "credentials-v1.json"), "utf8"));
+const credList = JSON.parse(readFileSync(join(fixturesDir, "credentials", "device-list-v1.json"), "utf8"));
+const credLog = () =>
+  m.MembershipLog.verify(credList.account_id, credList.genesis_hash, credList.entries.map(str), {
+    wallMs: credList.now.wall_ms,
+    monoMs: credList.now.mono_ms,
+    bootId: credList.now.boot_id,
+  });
+const credIndex = unhex(cred.inputs.index_key);
+const credAccount = cred.inputs.account;
+const credSigner = cred.inputs.signer;
+const credDevice = { deviceId: cred.inputs.device_id, devicePub: unhex(cred.derived.device_pub) };
+const credScope = (scope) => cred.derived[`scope_hmac_${scope}`];
+const credSigned = (v) => ({ statement: unhex(v.statement), signature: unhex(v.signature) });
+const credFloor = (f) => ({ counter: BigInt(f.counter), hash: f.hash });
+const credFloorEq = (a, b, what) => eq({ counter: String(a.counter), hash: a.hash ?? null }, { counter: String(b.counter), hash: b.hash ?? null }, what);
+function credRefusal(f) {
+  try {
+    f();
+  } catch (e) {
+    if (e.kind !== "credential") throw new Error(`not a credential refusal: ${e.kind}/${e.code}/${e.detail}`);
+    return [e.code, e.detail];
+  }
+  throw new Error("expected a credential refusal");
+}
+check("credentials: derivations, remotes and names", () => {
+  eq(m.credScopeHmac(credIndex, null), credScope("global"));
+  eq(m.credScopeHmac(credIndex, cred.inputs.project_key), credScope("project"));
+  for (const c of cred.remotes.same_scope) eq(m.credScopeHmac(credIndex, m.projectKeyOfRemote(c.remote)), c.scope_hmac, c.remote);
+  eq(credRefusal(() => m.credScopeHmac(credIndex, cred.remotes.label_is_never_hashed.label))[0], "malformed");
+  for (const k of cred.remotes.no_scope) eq(credRefusal(() => m.credScopeHmac(credIndex, k))[0], "malformed", k);
+  for (const n of cred.names.valid) eq(m.credNameValid(n), true, n);
+  for (const n of cred.names.invalid) eq(m.credNameValid(n), false, n);
+  for (const sp of cred.names.same_hmac.spellings) eq(m.credNameHmac(credIndex, credScope("project"), sp), cred.names.same_hmac.name_hmac);
+  const per = cred.names.per_scope;
+  eq(m.credNameHmac(credIndex, credScope("global"), per.name), per.global);
+  eq(m.credNameHmac(credIndex, credScope("project"), per.name), per.project);
+});
+check("credentials: rows, c1. texts and their statements", () => {
+  const log = credLog();
+  for (const r of cred.rows) {
+    const sk = cred.inputs.scope_keys[r.scope];
+    const binding = { account: credAccount, scopeHmac: credScope(r.scope), kid: sk.kid, nameHmac: r.name_hmac, version: r.version };
+    const key = unhex(sk.key);
+    eq(hex(m.credAssociatedData("value", binding)), r.value_aad);
+    eq(hex(m.credAssociatedData("display_name", binding)), r.name_aad);
+    eq(m.credSealWithNonce("value", key, binding, r.value, unhex(r.value_nonce)), r.value_c1);
+    eq(m.credSealWithNonce("display_name", key, binding, r.name, unhex(r.name_nonce)), r.name_c1);
+    eq(m.credCtHash(r.value_c1), r.ct_hash);
+    eq(m.credCtHash(r.name_c1), r.name_ct_hash);
+    eq(m.credOpen("value", key, binding, r.value_c1), r.value);
+    eq(m.credOpen("display_name", key, binding, r.name_c1), r.name);
+    eq(credRefusal(() => m.credOpen("display_name", key, binding, r.value_c1))[0], "mismatch");
+    eq(m.credOpen("value", key, binding, m.credSeal("value", key, binding, r.value)), r.value);
+    const row = {
+      type: "row",
+      row: { account: credAccount, signer: credSigner, scopeHmac: credScope(r.scope), kid: sk.kid, nameHmac: r.name_hmac,
+        version: r.version, ctHash: r.ct_hash, nameCtHash: r.name_ct_hash },
+    };
+    const bytes = m.credStatementEncode(row);
+    eq(hex(bytes), r.statement);
+    const parsed = m.credStatementParse("row", bytes);
+    eq(typeof parsed.row.version, "bigint", "a version is a bigint");
+    eq(String(parsed.row.version), String(r.version));
+    eq(parsed.row.nameHmac, r.name_hmac);
+    const verified = m.verifyCredStatement(log, "row", bytes, unhex(r.signature), null, r.value_c1);
+    eq(verified.row.ctHash, r.ct_hash);
+  }
+});
+check("credentials: manifests, the directory and grants", () => {
+  const log = credLog();
+  for (const mf of cred.manifests) {
+    const bytes = m.credStatementEncode({
+      type: "manifest",
+      manifest: { account: credAccount, signer: credSigner, scopeHmac: credScope(mf.scope), kid: mf.kid, counter: mf.counter,
+        entries: [...mf.entries].reverse().map((e) => ({ nameHmac: e.name_hmac, version: e.version, ctHash: e.ct_hash })) },
+    });
+    eq(hex(bytes), mf.statement);
+    eq(m.credStatementHash(bytes), mf.manifest_hash);
+    m.verifyCredStatement(log, "manifest", bytes, unhex(mf.signature), null, null);
+  }
+  const d = cred.directory;
+  const dbytes = m.credStatementEncode({
+    type: "directory",
+    directory: { account: credAccount, signer: credSigner, counter: BigInt(d.counter), indexKid: d.index_kid,
+      entries: [...d.entries].reverse().map((e) => ({ scopeHmac: e.scope_hmac, manifestCounter: e.manifest_counter,
+        manifestHash: e.manifest_hash, kid: e.kid })) },
+  });
+  eq(hex(dbytes), d.statement);
+  m.verifyCredStatement(log, "directory", dbytes, unhex(d.signature), null, null);
+  for (const g of cred.grants) {
+    const scope = g.scope_hmac === "" ? null : g.scope_hmac;
+    eq(hex(m.credGrantInfo(credAccount, g.type, credDevice, g.kid, scope)), g.info);
+    const sealed = m.credSealGrantWithIkm(credAccount, g.type, credDevice, g.kid, scope, unhex(g.key), unhex(g.ikm_e));
+    eq(hex(sealed.encappedKey), g.encapped_key);
+    eq(hex(sealed.ciphertext), g.ciphertext);
+    eq(sealed.sealedHash, g.sealed_hash);
+    const bytes = m.credStatementEncode({
+      type: "grant",
+      grant: { account: credAccount, signer: credSigner, grantType: g.type, deviceId: credDevice.deviceId, devicePub: credDevice.devicePub,
+        kid: g.kid, scopeHmac: scope, dirCounter: g.dir_counter, sealedHash: sealed.sealedHash },
+    });
+    eq(hex(bytes), g.statement);
+    const v = m.verifyCredStatement(log, "grant", bytes, unhex(g.signature), credDevice, null);
+    eq(v.grant.kid, g.kid);
+    eq(String(v.grant.dirCounter), String(g.dir_counter));
+    eq(hex(v.grant.devicePub), cred.derived.device_pub);
+  }
+});
+check("credentials: every refusal, its class and reason in the order, and the cap", () => {
+  const log = credLog();
+  eq(cred.refusals.length, 44);
+  for (const c of cred.refusals) {
+    const [code, detail] = credRefusal(() =>
+      m.verifyCredStatement(log, c.kind, unhex(c.statement), unhex(c.signature), credDevice, c.context ? c.context.value_c1 : null));
+    eq(code, c.expect.class, c.name);
+    eq(detail, c.expect.reason, c.name);
+    if (c.expect.exit !== undefined) eq(m.credRefusalExit(code), c.expect.exit, c.name);
+  }
+  for (const c of cred.at_cap) m.verifyCredStatement(log, c.kind, unhex(c.statement), unhex(c.signature), credDevice, null);
+});
+check("credentials: whole reads and the floor", () => {
+  const log = credLog();
+  const grants = cred.grants.map(credSigned);
+  eq(cred.reads.length, 13);
+  for (const c of cred.reads) {
+    const o = m.credCheckRead(log, {
+      device: credDevice, floor: credFloor(c.floor), grants: c.grant_refs.map((i) => grants[i]), directory: credSigned(c.directory),
+      refetch: c.refetch ? credSigned(c.refetch) : null, scopeHmac: c.scope_hmac, nameHmac: c.name_hmac,
+      manifest: credSigned(c.manifest), row: credSigned(c.row), valueC1: c.value_c1, nameC1: c.name_c1,
+    });
+    eq(o.exit, c.expect.exit, c.case);
+    eq(o.code ?? null, c.expect.class ?? null, c.case);
+    eq(o.reason ?? null, c.expect.reason ?? null, c.case);
+    credFloorEq(o.floor, c.expect.floor_after, c.case);
+  }
+  let floor = credFloor(cred.floor.start);
+  for (const step of cred.floor.steps) {
+    if (step.grant_dir_counter !== undefined) {
+      floor = m.credFloorAfterGrant(floor, BigInt(step.grant_dir_counter));
+    } else if (step.accepted) {
+      floor = m.credFloorAcceptDirectory(floor, BigInt(step.directory_counter), step.directory_hash);
+    } else {
+      eq(credRefusal(() => m.credFloorAcceptDirectory(floor, BigInt(step.directory_counter), step.directory_hash)), ["mismatch", step.refused]);
+    }
+    credFloorEq(floor, step.floor_after);
+  }
+});
+check("credentials: the base-URL and key rules", () => {
+  let checked = 0;
+  for (const c of cred.resolve_anthropic) {
+    const e = c.expect;
+    if (!e.scope) continue;
+    const entries = c.scopes[e.scope].entries;
+    const get = (n) => Object.entries(entries).find(([k]) => k.toLowerCase() === n.toLowerCase())?.[1];
+    const key = get("ANTHROPIC_API_KEY") ?? get("ANTHROPIC_AUTH_TOKEN");
+    if (e.detail === "base_url_invalid") {
+      eq(m.credBaseUrlValid(get("ANTHROPIC_BASE_URL")), false, c.case);
+      checked++;
+    } else if (e.detail === "key_invalid") {
+      eq(m.credKeyValid(key), false, c.case);
+      checked++;
+    } else if (e.upstream !== undefined) {
+      eq(m.credKeyValid(key), true, c.case);
+      const url = get("ANTHROPIC_BASE_URL");
+      eq(url === undefined ? e.upstream === m.credDefaultUpstream() : m.credBaseUrlValid(url), true, c.case);
+      checked++;
+    }
+  }
+  eq(checked, 29);
+});
+check("credentials: a manager's request and signer (a fresh confirmation)", () => {
+  const log = credLog();
+  const store = new m.SoftwareKeyStore();
+  for (const mem of cred.inputs.device_list) {
+    if (mem.alg === "p256") store.insertP256(mem.device_id, unhex(mem.secret));
+    else store.insertEd25519(mem.device_id, unhex(mem.secret));
+  }
+  for (const [kind, v] of [["row", cred.rows[2]], ["manifest", cred.manifests[1]], ["directory", cred.directory], ["grant", cred.grants[0]]]) {
+    const statement = unhex(v.statement);
+    const request = new m.CredStatementRequest(log, kind, statement, "mgr-1", "mgr-1");
+    const sr = request.signRequest();
+    eq(sr.purpose, "credentials", "purpose");
+    eq(sr.freshConfirmation, true, "a fresh confirmation");
+    eq(sr.bodyJson ?? null, null, "no body");
+    eq(hex(sr.input), v.statement, "the statement is the input");
+    eq(hex(request.statementBytes()), v.statement);
+    eq(request.statement().type, kind);
+    eq(hex(request.finish(unhex(v.signature))), v.signature, "the vector's signature");
+    // The software store's P-256 is RFC 6979: the vector's signature.
+    eq(hex(m.signCredStatement(store, log, kind, statement, "mgr-1", "mgr-1")), v.signature);
+    eq(credRefusal(() => m.signCredStatement(store, log, kind, statement, "mgr-1", "viewer-1"))[0], "bad_signature");
+  }
+  eq(credRefusal(() => new m.CredStatementRequest(log, "row", unhex(cred.rows[2].statement), "mgr-ed", "mgr-ed"))[0], "signer_mismatch");
+  for (const c of cred.refusals) {
+    if (!c.name.startsWith("row signed by ") || !c.expect.class.startsWith("signer_")) continue;
+    const signer = c.name.slice("row signed by ".length).split(",")[0];
+    eq(credRefusal(() => new m.CredStatementRequest(log, "row", unhex(c.statement), signer, signer))[0], c.expect.class, c.name);
+  }
+  eq(String(m.credTakeoverCounter(7n)), String(7n + (1n << 32n)));
+  eq(credRefusal(() => m.credCheckCounter(7n, 7n))[0], "counter_refused");
 });
 
 console.log(`wasm conformance: ${passed} passed, ${failures.length} failed`);

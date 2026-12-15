@@ -3,7 +3,8 @@
 // framing-size-v1.json), the host-work request, result_id, answers, reply
 // result, routes result and workspace result vectors
 // (fixtures/host-work/requests-v1.json) and the session descriptor vectors
-// (fixtures/session/descriptors-v1.json) run through the Kotlin binding
+// (fixtures/session/descriptors-v1.json) and the account Credentials vectors
+// (fixtures/credentials/credentials-v1.json) run through the Kotlin binding
 // (UniFFI + JNA), the same checks as the WASM
 // (bindings/js/conformance.mjs) and Swift runs. Usage:
 //   java -Djna.library.path=<dir of libatem_client_ffi.so> -cp … \
@@ -42,6 +43,7 @@ fun AtemException.codeOf(): String = when (this) {
     is AtemException.Push -> code
     is AtemException.Stored -> code
     is AtemException.Report -> code
+    is AtemException.Credential -> code
     is AtemException.BadWelcome -> "bad_welcome"
     is AtemException.Request -> "request"
     is AtemException.State -> "state"
@@ -57,6 +59,7 @@ fun AtemException.detailOf(): String? = when (this) {
     is AtemException.Push -> detail
     is AtemException.Stored -> detail
     is AtemException.Report -> detail
+    is AtemException.Credential -> detail
     is AtemException.BadWelcome -> check
     is AtemException.Request -> detail
     is AtemException.State -> detail
@@ -2898,6 +2901,225 @@ fun main(args: Array<String>) {
             }
             eq(last, read["last_message"], "$name: last_message")
         }
+    }
+
+    // --------------------------------------------------- account Credentials
+    // designs/protocol/fixtures/credentials/credentials-v1.json (e2e-encryption
+    // "Test vectors (build step 5)"), with credentials/device-list-v1.json, its
+    // inputs.device_list signed: the derivations, the c1. seals, the four
+    // statements built and verified against that log, the grants' seals,
+    // every refusal (class and reason), the cap, the whole reads, the floor,
+    // the base-URL and key rules, and a manager's CredStatementRequest and
+    // synchronous signer. JDK ECDSA is randomized, so its signatures verify
+    // (the RFC 6979 ones are the vectors' own).
+    val cred = Json.parse(File(File(dir, "credentials"), "credentials-v1.json").readText())
+    val credList = Json.parse(File(File(dir, "credentials"), "device-list-v1.json").readText())
+    fun credLog() = MembershipLog.verify(
+        credList["account_id"].s(), credList["genesis_hash"].s(),
+        credList["entries"].arr().map { Json.write(it) },
+        HostClock(credList["now"]["wall_ms"].l().toULong(), credList["now"]["mono_ms"].l().toULong(), credList["now"]["boot_id"].s()))
+    val credIndex = unhex(cred["inputs"]["index_key"].s())
+    val credAccount = cred["inputs"]["account"].s()
+    val credSigner = cred["inputs"]["signer"].s()
+    val credDevice = CredDevice(cred["inputs"]["device_id"].s(), unhex(cred["derived"]["device_pub"].s()))
+    fun credScope(scope: String) = cred["derived"]["scope_hmac_$scope"].s()
+    fun credKind(k: String) = when (k) {
+        "row" -> CredStatementKind.ROW
+        "manifest" -> CredStatementKind.MANIFEST
+        "directory" -> CredStatementKind.DIRECTORY
+        else -> CredStatementKind.GRANT
+    }
+    fun credCode(f: () -> Unit): Pair<String, String> {
+        try {
+            f()
+        } catch (e: AtemException.Credential) {
+            return Pair(e.code, e.detail)
+        }
+        throw AssertionError("expected a credential refusal")
+    }
+    fun credSigned(v: Any?) = CredSigned(unhex(v["statement"].s()), unhex(v["signature"].s()))
+    fun credFloor(f: Any?) = CredFloor(f["counter"].l().toULong(), f["hash"] as String?)
+    check("credentials: derivations, remotes and names") {
+        eq(credScopeHmac(credIndex, null), credScope("global"))
+        eq(credScopeHmac(credIndex, cred["inputs"]["project_key"].s()), credScope("project"))
+        for (c in cred["remotes"]["same_scope"].arr()) {
+            eq(credScopeHmac(credIndex, projectKeyOfRemote(c["remote"].s())), c["scope_hmac"].s(), c["remote"].s())
+        }
+        eq(credCode { credScopeHmac(credIndex, cred["remotes"]["label_is_never_hashed"]["label"].s()) }.first, "malformed")
+        for (k in cred["remotes"]["no_scope"].arr()) eq(credCode { credScopeHmac(credIndex, k.s()) }.first, "malformed")
+        for (n in cred["names"]["valid"].arr()) eq(credNameValid(n.s()), true, n.s())
+        for (n in cred["names"]["invalid"].arr()) eq(credNameValid(n.s()), false, n.s())
+        val same = cred["names"]["same_hmac"]
+        for (sp in same["spellings"].arr()) eq(credNameHmac(credIndex, credScope("project"), sp.s()), same["name_hmac"].s())
+        val per = cred["names"]["per_scope"]
+        eq(credNameHmac(credIndex, credScope("global"), per["name"].s()), per["global"].s())
+        eq(credNameHmac(credIndex, credScope("project"), per["name"].s()), per["project"].s())
+    }
+    check("credentials: rows, c1. texts and their statements") {
+        val log = credLog()
+        for (r in cred["rows"].arr()) {
+            val scope = r["scope"].s()
+            val sk = cred["inputs"]["scope_keys"][scope]
+            val binding = CredTextBinding(credAccount, credScope(scope), sk["kid"].s(), r["name_hmac"].s(), r["version"].l().toULong())
+            val key = unhex(sk["key"].s())
+            eq(hex(credAssociatedData(CredTextKind.VALUE, binding)), r["value_aad"].s())
+            eq(hex(credAssociatedData(CredTextKind.DISPLAY_NAME, binding)), r["name_aad"].s())
+            eq(credSealWithNonce(CredTextKind.VALUE, key, binding, r["value"].s(), unhex(r["value_nonce"].s())), r["value_c1"].s())
+            eq(credSealWithNonce(CredTextKind.DISPLAY_NAME, key, binding, r["name"].s(), unhex(r["name_nonce"].s())), r["name_c1"].s())
+            eq(credCtHash(r["value_c1"].s()), r["ct_hash"].s())
+            eq(credCtHash(r["name_c1"].s()), r["name_ct_hash"].s())
+            eq(credOpen(CredTextKind.VALUE, key, binding, r["value_c1"].s()), r["value"].s())
+            eq(credOpen(CredTextKind.DISPLAY_NAME, key, binding, r["name_c1"].s()), r["name"].s())
+            eq(credCode { credOpen(CredTextKind.DISPLAY_NAME, key, binding, r["value_c1"].s()) }.first, "mismatch")
+            val fresh = credSeal(CredTextKind.VALUE, key, binding, r["value"].s())
+            eq(credOpen(CredTextKind.VALUE, key, binding, fresh), r["value"].s())
+            val row = CredStatement.Row(CredRow(credAccount, credSigner, credScope(scope), sk["kid"].s(), r["name_hmac"].s(),
+                r["version"].l().toULong(), r["ct_hash"].s(), r["name_ct_hash"].s()))
+            val bytes = credStatementEncode(row)
+            eq(hex(bytes), r["statement"].s())
+            eq(credStatementParse(CredStatementKind.ROW, bytes), row)
+            eq(verifyCredStatement(log, CredStatementKind.ROW, bytes, unhex(r["signature"].s()), null, r["value_c1"].s()), row)
+        }
+    }
+    check("credentials: manifests, the directory and grants") {
+        val log = credLog()
+        for (m in cred["manifests"].arr()) {
+            val manifest = CredStatement.Manifest(CredManifest(credAccount, credSigner, credScope(m["scope"].s()), m["kid"].s(),
+                m["counter"].l().toULong(),
+                m["entries"].arr().reversed().map { CredManifestEntry(it["name_hmac"].s(), it["version"].l().toULong(), it["ct_hash"].s()) }))
+            val bytes = credStatementEncode(manifest)
+            eq(hex(bytes), m["statement"].s())
+            eq(credStatementHash(bytes), m["manifest_hash"].s())
+            verifyCredStatement(log, CredStatementKind.MANIFEST, bytes, unhex(m["signature"].s()), null, null)
+        }
+        val d = cred["directory"]
+        val directory = CredStatement.Directory(CredDirectory(credAccount, credSigner, d["counter"].l().toULong(), d["index_kid"].s(),
+            d["entries"].arr().reversed().map {
+                CredDirectoryPin(it["scope_hmac"].s(), it["manifest_counter"].l().toULong(), it["manifest_hash"].s(), it["kid"].s())
+            }))
+        val dbytes = credStatementEncode(directory)
+        eq(hex(dbytes), d["statement"].s())
+        verifyCredStatement(log, CredStatementKind.DIRECTORY, dbytes, unhex(d["signature"].s()), null, null)
+        for (g in cred["grants"].arr()) {
+            val type = if (g["type"] == "index") CredGrantType.INDEX else CredGrantType.SCOPE
+            val scope = g["scope_hmac"].s().ifEmpty { null }
+            eq(hex(credGrantInfo(credAccount, type, credDevice, g["kid"].s(), scope)), g["info"].s())
+            val sealed = credSealGrantWithIkm(credAccount, type, credDevice, g["kid"].s(), scope, unhex(g["key"].s()), unhex(g["ikm_e"].s()))
+            eq(hex(sealed.encappedKey), g["encapped_key"].s())
+            eq(hex(sealed.ciphertext), g["ciphertext"].s())
+            eq(sealed.sealedHash, g["sealed_hash"].s())
+            val bytes = credStatementEncode(CredStatement.Grant(CredGrant(credAccount, credSigner, type, credDevice.deviceId,
+                credDevice.devicePub, g["kid"].s(), scope, g["dir_counter"].l().toULong(), sealed.sealedHash)))
+            eq(hex(bytes), g["statement"].s())
+            val v = verifyCredStatement(log, CredStatementKind.GRANT, bytes, unhex(g["signature"].s()), credDevice, null) as CredStatement.Grant
+            eq(v.grant.kid, g["kid"].s())
+            eq(v.grant.dirCounter, g["dir_counter"].l().toULong())
+        }
+    }
+    check("credentials: every refusal, its class and reason in the order, and the cap") {
+        val log = credLog()
+        val refusals = cred["refusals"].arr()
+        eq(refusals.size, 44)
+        for (c in refusals) {
+            val ctx = c.obj()["context"]
+            val (code, detail) = credCode {
+                verifyCredStatement(log, credKind(c["kind"].s()), unhex(c["statement"].s()), unhex(c["signature"].s()),
+                    credDevice, ctx?.let { it["value_c1"].s() })
+            }
+            val e = c["expect"]
+            eq(code, e["class"].s(), c["name"].s())
+            eq(detail, e["reason"].s(), c["name"].s())
+            if (e.obj().containsKey("exit")) eq(credRefusalExit(code)?.toLong(), e["exit"].l(), c["name"].s())
+        }
+        for (c in cred["at_cap"].arr()) {
+            verifyCredStatement(log, credKind(c["kind"].s()), unhex(c["statement"].s()), unhex(c["signature"].s()), credDevice, null)
+        }
+    }
+    check("credentials: whole reads and the floor") {
+        val log = credLog()
+        val grants = cred["grants"].arr().map { credSigned(it) }
+        val reads = cred["reads"].arr()
+        eq(reads.size, 13)
+        for (c in reads) {
+            val o = credCheckRead(log, CredReadInput(credDevice, credFloor(c["floor"]),
+                c["grant_refs"].arr().map { grants[it.l().toInt()] }, credSigned(c["directory"]),
+                if (c.obj().containsKey("refetch")) credSigned(c["refetch"]) else null,
+                c["scope_hmac"].s(), c["name_hmac"].s(), credSigned(c["manifest"]), credSigned(c["row"]),
+                c["value_c1"].s(), c["name_c1"].s()))
+            val e = c["expect"]
+            eq(o.exit.toLong(), e["exit"].l(), c["case"].s())
+            eq(o.code, e.obj()["class"], c["case"].s())
+            eq(o.reason, e.obj()["reason"], c["case"].s())
+            eq(o.floor, credFloor(e["floor_after"]), c["case"].s())
+        }
+        var floor = credFloor(cred["floor"]["start"])
+        for (step in cred["floor"]["steps"].arr()) {
+            if (step.obj().containsKey("grant_dir_counter")) {
+                floor = credFloorAfterGrant(floor, step["grant_dir_counter"].l().toULong())
+            } else if (step["accepted"] == true) {
+                floor = credFloorAcceptDirectory(floor, step["directory_counter"].l().toULong(), step["directory_hash"].s())
+            } else {
+                eq(credCode { credFloorAcceptDirectory(floor, step["directory_counter"].l().toULong(), step["directory_hash"].s()) },
+                    Pair("mismatch", step["refused"].s()))
+            }
+            eq(floor, credFloor(step["floor_after"]))
+        }
+    }
+    check("credentials: the base-URL and key rules") {
+        var checked = 0
+        for (c in cred["resolve_anthropic"].arr()) {
+            val e = c["expect"]
+            val scope = e.obj()["scope"] as String? ?: continue
+            val entries = c["scopes"][scope]["entries"].obj()
+            fun get(n: String) = entries.entries.firstOrNull { it.key.equals(n, ignoreCase = true) }?.value as String?
+            val key = get("ANTHROPIC_API_KEY") ?: get("ANTHROPIC_AUTH_TOKEN")
+            when (e.obj()["detail"]) {
+                "base_url_invalid" -> { eq(credBaseUrlValid(get("ANTHROPIC_BASE_URL")!!), false, c["case"].s()); checked++ }
+                "key_invalid" -> { eq(credKeyValid(key!!), false, c["case"].s()); checked++ }
+                null -> if (e.obj().containsKey("upstream")) {
+                    eq(credKeyValid(key!!), true, c["case"].s())
+                    eq(get("ANTHROPIC_BASE_URL")?.let { credBaseUrlValid(it) } ?: (e["upstream"] == credDefaultUpstream()), true, c["case"].s())
+                    checked++
+                }
+            }
+        }
+        eq(checked, 29)
+    }
+    check("credentials: a manager's request and synchronous signer (a fresh confirmation)") {
+        val log = credLog()
+        val managers = JdkKeys()
+        for (m in cred["inputs"]["device_list"].arr()) {
+            if (m["alg"] == "p256") managers.addP256(m["device_id"].s(), unhex(m["secret"].s()), unhex(m["pub"].s()))
+            else managers.addEd25519(m["device_id"].s(), unhex(m["secret"].s()), unhex(m["pub"].s()))
+        }
+        for ((kind, v) in listOf(CredStatementKind.ROW to cred["rows"][2], CredStatementKind.MANIFEST to cred["manifests"][1],
+                CredStatementKind.DIRECTORY to cred["directory"], CredStatementKind.GRANT to cred["grants"][0])) {
+            val statement = unhex(v["statement"].s())
+            val request = CredStatementRequest(log, kind, statement, "mgr-1", "mgr-1")
+            val sr = request.signRequest()
+            eq(sr.purpose, SigningPurpose.CREDENTIALS, "purpose")
+            eq(sr.freshConfirmation, true, "a fresh confirmation")
+            eq(sr.bodyJson, null, "no body")
+            eq(hex(sr.input), v["statement"].s(), "the statement is the input")
+            eq(hex(request.statementBytes()), v["statement"].s())
+            eq(hex(request.finish(unhex(v["signature"].s()))), v["signature"].s(), "the vector's signature")
+            val raw = managers.sign(sr)
+            verifyCredStatement(log, kind, statement, request.finish(raw), credDevice, if (kind == CredStatementKind.ROW) cred["rows"][2]["value_c1"].s() else null)
+            val synced = signCredStatement(managers, log, kind, statement, "mgr-1", "mgr-1")
+            verifyCredStatement(log, kind, statement, synced, credDevice, null)
+            eq(credCode { signCredStatement(managers, log, kind, statement, "mgr-1", "viewer-1") }.first, "bad_signature")
+        }
+        eq(credCode { CredStatementRequest(log, CredStatementKind.ROW, unhex(cred["rows"][2]["statement"].s()), "mgr-ed", "mgr-ed") }.first,
+            "signer_mismatch")
+        for (c in cred["refusals"].arr()) {
+            val name = c["name"].s()
+            val cls = c["expect"]["class"].s()
+            if (!name.startsWith("row signed by ") || !cls.startsWith("signer_")) continue
+            val signer = name.removePrefix("row signed by ").substringBefore(',')
+            eq(credCode { CredStatementRequest(log, CredStatementKind.ROW, unhex(c["statement"].s()), signer, signer) }.first, cls, name)
+        }
+        eq(credTakeoverCounter(7uL), 7uL + (1uL shl 32))
+        eq(credCode { credCheckCounter(7uL, 7uL) }.first, "counter_refused")
     }
 
     println("kotlin conformance: $passed passed, ${failures.size} failed")
