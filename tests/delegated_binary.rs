@@ -2423,7 +2423,8 @@ fn work_interrupt_over_the_senders_channel() {
 /// answer is the task's status before the interrupt; one Esc reaches the
 /// agent; a rollback task of the asked id is stored for the same session,
 /// the phone its sender on the implied route `direct`. The same request
-/// again gets the same answer and adds nothing. Once the stopped turn ends
+/// again is a plain `work_interrupt` (the task's status as it is, still in
+/// its turn) and adds nothing. Once the stopped turn ends
 /// the agent gets the rollback's prompt, after the Esc: Atem's line naming
 /// the task, then the task's prompt as a counted `request` block; the
 /// phone follows the rollback task with `work_query`.

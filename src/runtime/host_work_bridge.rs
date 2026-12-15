@@ -1368,10 +1368,8 @@ impl HostBridge {
     }
 
     /// Stores `record`, a new task of `a` that passed [`HostBridge::admit_new_task`],
-    /// durable before the reply, with its admission record; its sender's
-    /// control generation kept from now on, its launch project registered,
-    /// and a scoped sender's task kept in its scope by its project once its
-    /// session is gone (`route_target_in_scope`).
+    /// durable before the reply, with its admission record
+    /// ([`HostBridge::new_task_kept`] then).
     fn store_new_task(&mut self, record: &WorkRecord, a: &Sender) -> Result<(), HostWorkError> {
         self.work
             .store
@@ -1379,6 +1377,15 @@ impl HostBridge {
             .ok_or("busy")?
             .enqueue(record)
             .map_err(crate::runtime::store_busy::store_busy("enqueue"))?;
+        self.new_task_kept(record, a);
+        Ok(())
+    }
+
+    /// A new task of `a` was stored (`record`): its sender's control
+    /// generation kept from now on, its launch project registered, and a
+    /// scoped sender's task kept in its scope by its project once its
+    /// session is gone (`route_target_in_scope`).
+    fn new_task_kept(&mut self, record: &WorkRecord, a: &Sender) {
         self.host.keep_principal(&record.principal);
         self.keep_task_project(record);
         if projects_scoped(a) {
@@ -1388,7 +1395,6 @@ impl HostBridge {
                 &record.project,
             );
         }
-        Ok(())
     }
 
     fn work_host(&self) -> HostTarget {
@@ -3437,7 +3443,14 @@ impl HostBridge {
             self.work.named = named;
             self.work.recheck_tasks = false;
         }
-        let tasks = self.work.store.as_ref().unwrap().active_tasks()?;
+        let mut tasks = self.work.store.as_ref().unwrap().active_tasks()?;
+        // FIFO per session, with one exception (owner decision 2026-12-15,
+        // for Astation's agreement): a rollback task runs next on its
+        // session, after the turn it follows and ahead of the tasks
+        // queued there. A stable sort: the tasks in flight first (their
+        // sessions held before anything waiting is looked at), then the
+        // waiting rollback tasks, then the rest, each in rowid order.
+        tasks.sort_by_key(dispatch_rank);
         self.work
             .named
             .extend(tasks.iter().map(|r| r.principal.clone()));
@@ -3731,7 +3744,7 @@ impl HostBridge {
         let frame = self.collab_frame(r)?;
         // A rollback task (`work_interrupt` with `rollback`): the task it
         // undoes, and that task's prompt as the host keeps it now (`""` once
-        // its payload was dropped).
+        // its payload was dropped, or its record can't be read).
         let rollback = match &r.rollback_of {
             Some(of) => {
                 let store = self
@@ -3739,8 +3752,12 @@ impl HostBridge {
                     .store
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("no host-work store"))?;
+                // One that can't be read is as one whose payload went:
+                // the instruction alone, never a halt of host work.
                 let request: String = store
-                    .work(&of.task_id)?
+                    .work(&of.task_id)
+                    .ok()
+                    .flatten()
                     .map(|of| of.task.prompt)
                     .unwrap_or_default();
                 Some((of.task_id.as_str(), request))
@@ -4514,6 +4531,20 @@ fn routes_unlisted_reason(routes: &[hw::RouteInfo]) -> String {
             format!("route `{}`: {what} is not one a reader takes", route.id)
         }
         None => "a route listed twice".into(),
+    }
+}
+
+/// Where `schedule_work` looks at a task among the active ones (a stable
+/// sort; each group in rowid order): 0 in flight (`submitting`,
+/// `submitted`), 1 a waiting rollback task (`work_interrupt` with
+/// `rollback`: it runs next on its session, ahead of the tasks queued
+/// there; owner decision 2026-12-15, for Astation's agreement), 2 every
+/// other waiting task.
+fn dispatch_rank(r: &WorkRecord) -> u8 {
+    match r.status.state {
+        WorkState::Submitting | WorkState::Submitted => 0,
+        WorkState::Queued | WorkState::Blocked if r.rollback_of.is_some() => 1,
+        _ => 2,
     }
 }
 

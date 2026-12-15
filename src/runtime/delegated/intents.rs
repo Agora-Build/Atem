@@ -5,9 +5,12 @@
 //!
 //! - **Made by** a task's deadline (a delegated turn still running at it,
 //!   or an attempt still waiting `accepted`: [`IntentReason::Deadline`]),
-//!   and a `revoke` with `interrupt_running` or a later `interrupt_running`
+//!   a `revoke` with `interrupt_running` or a later `interrupt_running`
 //!   record ([`IntentReason::Revoke`], written by the record's effects in
-//!   its own transaction, `effects::act`). Written in a `BEGIN IMMEDIATE`
+//!   its own transaction, `effects::act`), and a `work_interrupt` with
+//!   `rollback` of an executing attempt ([`IntentReason::Stop`], written
+//!   with the rollback task in one transaction: the stop lands even while
+//!   the turn isn't shown yet, or is being rebound after a restart). Written in a `BEGIN IMMEDIATE`
 //!   transaction (`Store::immediate`, or the feed store's `FeedTx`) and
 //!   committed before it is carried out; one per attempt and reason (and
 //!   revocation). Only the intent that decided an interrupt records the
@@ -83,6 +86,9 @@ use std::collections::HashMap;
 /// after (session-v1 R9.14 item 5, §6's bound for an interrupt).
 pub const REWRITE_AFTER_ERROR_MS: u64 = 10_000;
 
+/// `work_cancel`'s detail (host-work-v1 §4), a stop's withdrawal's too.
+pub const CANCELLED_BEFORE_SUBMISSION: &str = "cancelled before submission";
+
 /// Why an intent was made (design I.5.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntentReason {
@@ -92,6 +98,11 @@ pub enum IntentReason {
     /// A `revoke` with `interrupt_running` (or a later `interrupt_running`
     /// record): the record's id.
     Revoke { revocation: String },
+    /// A `work_interrupt` with `rollback` (host-work-v1 §11.2; owner
+    /// decision 2026-12-15) of an executing attempt: its stop, durable
+    /// with the rollback task queued behind it. Its turn, if this ends it,
+    /// reads `turn interrupted`, as `work_interrupt`'s does.
+    Stop,
 }
 
 impl IntentReason {
@@ -99,12 +110,13 @@ impl IntentReason {
         match self {
             IntentReason::Deadline => "deadline",
             IntentReason::Revoke { .. } => "revoke",
+            IntentReason::Stop => "stop",
         }
     }
 
     fn revocation(&self) -> Option<&str> {
         match self {
-            IntentReason::Deadline => None,
+            IntentReason::Deadline | IntentReason::Stop => None,
             IntentReason::Revoke { revocation } => Some(revocation),
         }
     }
@@ -113,17 +125,22 @@ impl IntentReason {
         match (name, revocation) {
             ("deadline", None) => Some(IntentReason::Deadline),
             ("revoke", Some(revocation)) => Some(IntentReason::Revoke { revocation }),
+            ("stop", None) => Some(IntentReason::Stop),
             _ => None,
         }
     }
 
     /// The state and detail the task takes when its unstarted attempt is
     /// withdrawn (I.5.7): expired (§4's `expired before submission`) for a
-    /// deadline, cancelled (`sender revoked`) for a revocation.
+    /// deadline, cancelled (`sender revoked`) for a revocation, and
+    /// cancelled (`cancelled before submission`, `work_cancel`'s) for a
+    /// stop (written only for an executing attempt, which never goes back
+    /// to waiting: kept for completeness).
     pub fn withdrawn(&self) -> (WorkState, &'static str) {
         match self {
             IntentReason::Deadline => (WorkState::Expired, EXPIRED_BEFORE_SUBMISSION),
             IntentReason::Revoke { .. } => (WorkState::Cancelled, details::SENDER_REVOKED),
+            IntentReason::Stop => (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION),
         }
     }
 }

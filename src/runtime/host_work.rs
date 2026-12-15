@@ -1251,14 +1251,15 @@ pub struct WorkRecord {
     pub list_stop: Option<crate::runtime::delegated::host_senders::ListStop>,
     /// A rollback task (`work_interrupt` with `rollback`, feature
     /// `host.interrupt_rollback`; owner decision 2026-12-15, for Astation's
-    /// agreement): the interrupted task it undoes, and the answer the
-    /// request got, given again to the same request (`work_interrupt`).
-    /// Its prompt is rendered at dispatch from that task's id and that
-    /// task's prompt as the host still keeps it
-    /// (`framing::rollback_prompt`); its own stored prompt is only Atem's
-    /// instruction, untagged (`framing::rollback_line`), for the chat's
-    /// task mark and for a build that doesn't know this field. None on
-    /// every other task, whose record is as before.
+    /// agreement): the interrupted task it undoes. The same request again
+    /// is known by it (with the task's sender and digest). It runs next on
+    /// its session, ahead of the tasks queued there (`schedule_work`). Its
+    /// prompt is rendered at dispatch from that task's id and that task's
+    /// prompt as the host still keeps it (`framing::rollback_prompt`); its
+    /// own stored prompt is only Atem's instruction, untagged
+    /// (`framing::rollback_line`), for the chat's task mark and for a build
+    /// that doesn't know this field. None on every other task, whose record
+    /// is as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_of: Option<RollbackOf>,
 }
@@ -1268,9 +1269,6 @@ pub struct WorkRecord {
 pub struct RollbackOf {
     /// The interrupted task.
     pub task_id: String,
-    /// The `work_interrupt` answer, the interrupted task's status as it was
-    /// given (`not running` included).
-    pub answer: WorkStatus,
 }
 
 /// What a message's task renders around its text: the message's id and
@@ -2760,9 +2758,9 @@ impl Store {
     /// records' capacity and the unfinished tasks' bound. A request that
     /// stores its task after acting (`work_interrupt` with `rollback`, whose
     /// Esc goes first) asks before acting, so neither bound refuses it
-    /// after.
+    /// after. `Err` only when the store can't be read.
     pub fn work_room(&self) -> Result<bool> {
-        if self.capacity("work").is_err() {
+        if open_records(&self.db, "work")? >= MAX_RECORDS {
             return Ok(false);
         }
         let active: usize = self.db.query_row(UNFINISHED, [], |r| r.get(0))?;
