@@ -79,6 +79,12 @@ pub struct TrustStore {
     /// it, and no command lowers it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     cred_floors: BTreeMap<String, CredFloor>,
+    /// Every top-level field this build doesn't know, kept as read and
+    /// written back, so a later build's fields (a floor, a ticket) survive a
+    /// rewrite by this one. Builds released before it drop what they don't
+    /// know; nothing can change them.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// One account's credentials floor as `cred/state.json` keeps it: the
@@ -647,6 +653,48 @@ mod tests {
         );
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains(&h.to_hex()), "{text}");
+    }
+
+    /// A field this build doesn't know survives its rewrite of
+    /// cred/state.json (a later build's floor, ticket or list), at the top
+    /// level, as it was read.
+    #[test]
+    fn a_rewrite_keeps_the_fields_a_later_build_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::paths::CredPaths::in_dir(dir.path()).trust;
+        let later =
+            serde_json::json!({"generation": 3, "kids": ["0a0b0c0d"], "nested": {"x": null}});
+        crate::paths::write_test_file(
+            &path,
+            serde_json::json!({
+                "version": 1,
+                "home_astation": "astation-1",
+                "later_field": later,
+                "later_flag": true,
+            })
+            .to_string(),
+        );
+        TrustStore::update(&path, |store| {
+            store.record_abandoned("0a0b0c0d");
+            Ok(())
+        })
+        .unwrap();
+        TrustStore::advance_cred_floor(&path, "acct-1", |f| (f.after_grant(5).unwrap(), ()))
+            .unwrap()
+            .unwrap();
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(kept["later_field"], later);
+        assert_eq!(kept["later_flag"], true);
+        assert_eq!(kept["home_astation"], "astation-1");
+        assert_eq!(kept["cred_floors"]["acct-1"]["counter"], 5);
+        assert_eq!(kept["abandoned_kids"], serde_json::json!(["0a0b0c0d"]));
+        // Known fields are never duplicated into the extras.
+        let store = TrustStore::load_from(&path).unwrap();
+        assert_eq!(
+            store.extra.keys().collect::<Vec<_>>(),
+            ["later_field", "later_flag"]
+        );
     }
 
     /// A kept floor that doesn't read is refused, never taken for `(0,
