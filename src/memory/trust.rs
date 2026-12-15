@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::memory::device_keys::PublicKeys;
@@ -72,6 +72,23 @@ pub struct TrustStore {
     astations: HashMap<String, AstationTrust>,
     #[serde(default)]
     pending: HashMap<String, AstationTrust>,
+    /// Account Credentials' floor, one per data account (e2e-encryption.md
+    /// "Floors"; #236 question 1, review I1): `(counter, hash or none)`,
+    /// `(0, none)` when absent. It only rises (`advance_cred_floor`), and
+    /// survives `atem unpair` and every key rotation: nothing here removes
+    /// it, and no command lowers it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cred_floors: BTreeMap<String, CredFloor>,
+}
+
+/// One account's credentials floor as `cred/state.json` keeps it: the
+/// counter and, once a directory was accepted at it, the SHA-256 of that
+/// directory's statement (64 lowercase hex characters).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredFloor {
+    pub counter: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
 }
 
 /// Whether this device is verified with an Astation (`verification_status`).
@@ -173,12 +190,87 @@ impl TrustStore {
 
     /// Loads the store at `path`, applies `change` and saves it, all under
     /// the store's lock. Nothing is saved when `change` fails.
+    /// One step of a credentials read on `account`'s floor, under the
+    /// store's lock (e2e-encryption.md "Floors"): `step` takes the kept
+    /// floor and gives the floor after it with its outcome; a floor that
+    /// changed is written (atomically) before this returns, so nothing from
+    /// a directory is used before its floor is durable. A floor is never
+    /// lowered: a step that would (none does: the shared core's floor only
+    /// rises) writes nothing. The outer error is the file's (it can't be
+    /// read or written); the inner, a kept floor that doesn't read. Never
+    /// call the cred agent from `step`.
+    pub fn advance_cred_floor<T>(
+        path: &Path,
+        account: &str,
+        step: impl FnOnce(atem_client::credentials::Floor) -> (atem_client::credentials::Floor, T),
+    ) -> Result<atem_client::credentials::CredResult<T>> {
+        let _lock = Self::lock(path)?;
+        let mut store = Self::load_from(path)?;
+        let kept = match store.cred_floor(account) {
+            Ok(floor) => floor,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let (next, out) = step(kept);
+        if next != kept && next.counter() >= kept.counter() {
+            store.set_cred_floor(account, next);
+            store.save_to(path)?;
+        }
+        Ok(Ok(out))
+    }
+
     pub fn update<T>(path: &Path, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let _lock = Self::lock(path)?;
         let mut store = Self::load_from(path)?;
         let out = change(&mut store)?;
         store.save_to(path)?;
         Ok(out)
+    }
+
+    /// `account`'s credentials floor, `(0, none)` when none is kept. A kept
+    /// floor that doesn't read (a hash that isn't 32 bytes of hex, a counter
+    /// above 2^62, a hash at 0) is refused `malformed`: the reader fails
+    /// closed, and only a manager signing above it, or editing the file by
+    /// hand, moves on (e2e-encryption.md "Floors": no local reset).
+    pub fn cred_floor(
+        &self,
+        account: &str,
+    ) -> atem_client::credentials::CredResult<atem_client::credentials::Floor> {
+        use atem_client::credentials::{Floor, Refusal, RefusalClass};
+        let Some(kept) = self.cred_floors.get(account) else {
+            return Ok(Floor::START);
+        };
+        let hash = match kept.hash.as_deref() {
+            None => None,
+            Some(text) => Some(
+                atem_client::encoding::Hash32::from_hex(text)
+                    .ok()
+                    .filter(|h| h.to_hex() == text)
+                    .ok_or_else(|| {
+                        Refusal::new(
+                            RefusalClass::Malformed,
+                            "cred/state.json's credentials floor hash isn't 64 lowercase hex characters",
+                        )
+                    })?,
+            ),
+        };
+        Floor::new(kept.counter, hash).map_err(|r| {
+            Refusal::new(
+                r.class,
+                format!("cred/state.json's credentials floor: {}", r.reason),
+            )
+        })
+    }
+
+    /// Sets `account`'s credentials floor (callers only raise it:
+    /// `advance_cred_floor`).
+    pub fn set_cred_floor(&mut self, account: &str, floor: atem_client::credentials::Floor) {
+        self.cred_floors.insert(
+            account.into(),
+            CredFloor {
+                counter: floor.counter(),
+                hash: floor.hash().map(|h| h.to_hex()),
+            },
+        );
     }
 
     pub fn verified(&self, astation_id: &str) -> Option<&AstationTrust> {
@@ -494,6 +586,109 @@ impl TrustStore {
 mod tests {
     use super::*;
     use crate::memory::crypto::EncryptionMode;
+    use atem_client::credentials::Floor;
+    use atem_client::encoding::Hash32;
+
+    /// The credentials floor (e2e-encryption.md "Floors"): one per account,
+    /// `(0, none)` until a read raises it, written only when it moves,
+    /// never lowered, kept beside every other field and across the
+    /// revocation's forget (`atem unpair`).
+    #[test]
+    fn the_credentials_floor_is_kept_per_account_and_only_rises() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::paths::CredPaths::in_dir(dir.path()).trust;
+        TrustStore::update(&path, |store| {
+            store.set_home("astation-1");
+            store.record_abandoned("0a0b0c0d");
+            Ok(())
+        })
+        .unwrap();
+        let read = |account: &str| TrustStore::load_from(&path).unwrap().cred_floor(account);
+        assert_eq!(read("acct-1").unwrap(), Floor::START);
+        let h = Hash32([7; 32]);
+        let seen = TrustStore::advance_cred_floor(&path, "acct-1", |f| {
+            let f = f.after_grant(7).unwrap();
+            (f.accept_directory(7, h).unwrap(), f.counter())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(seen, 7);
+        assert_eq!(read("acct-1").unwrap(), Floor::new(7, Some(h)).unwrap());
+        assert_eq!(read("acct-2").unwrap(), Floor::START);
+        // Nothing moves: nothing is written.
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        TrustStore::advance_cred_floor(&path, "acct-1", |f| (f.after_grant(3).unwrap(), ()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before
+        );
+        // A step below is never written.
+        TrustStore::advance_cred_floor(&path, "acct-1", |_| (Floor::new(2, None).unwrap(), ()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(read("acct-1").unwrap().counter(), 7);
+        // The other fields stay, and the forget of a revocation keeps it.
+        TrustStore::update(&path, |store| {
+            store.record_revoked("astation-1", 1);
+            store.forget_revoked_keys();
+            Ok(())
+        })
+        .unwrap();
+        let store = TrustStore::load_from(&path).unwrap();
+        // The forget took the revoked home, as it does; nothing else went.
+        assert_eq!(store.recorded_home(), None);
+        assert!(store.was_abandoned("0a0b0c0d"));
+        assert_eq!(
+            store.cred_floor("acct-1").unwrap(),
+            Floor::new(7, Some(h)).unwrap()
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(&h.to_hex()), "{text}");
+    }
+
+    /// A kept floor that doesn't read is refused, never taken for `(0,
+    /// none)`: there is no local reset (#236 re-review N-I1).
+    #[test]
+    fn a_damaged_floor_is_refused_not_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::paths::CredPaths::in_dir(dir.path()).trust;
+        for (floor, reason) in [
+            (
+                serde_json::json!({"counter": 4611686018427387905u64}),
+                "cred/state.json's credentials floor: a floor's counter is above 2^62",
+            ),
+            (
+                serde_json::json!({"counter": 3, "hash": "AB"}),
+                "cred/state.json's credentials floor hash isn't 64 lowercase hex characters",
+            ),
+            (
+                serde_json::json!({"counter": 3, "hash": "A".repeat(64)}),
+                "cred/state.json's credentials floor hash isn't 64 lowercase hex characters",
+            ),
+            (
+                serde_json::json!({"counter": 0, "hash": "a".repeat(64)}),
+                "cred/state.json's credentials floor: a floor at 0 records no hash",
+            ),
+        ] {
+            crate::paths::write_test_file(
+                &path,
+                serde_json::json!({"version": 1, "cred_floors": {"acct-1": floor}}).to_string(),
+            );
+            let refused = TrustStore::load_from(&path)
+                .unwrap()
+                .cred_floor("acct-1")
+                .unwrap_err();
+            assert_eq!(
+                (refused.code(), refused.reason.as_str()),
+                ("malformed", reason)
+            );
+            let stepped = TrustStore::advance_cred_floor(&path, "acct-1", |f| (f, ())).unwrap();
+            assert_eq!(stepped.unwrap_err().reason, reason);
+        }
+    }
 
     #[cfg(unix)]
     #[test]
