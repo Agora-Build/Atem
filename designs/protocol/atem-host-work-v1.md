@@ -7383,10 +7383,11 @@ vectors `fixtures/r9-vectors-native-envelope.json`, run by
 2, "The native mailbox" below); and the phone's builders in the bindings
 (§8 row 3: `native_mail_seal_task`, `native_mail_seal_stop`,
 `SigningPurpose::NativeMail`; atem-client-bindings.md, "A phone's native
-mail"). Built since (§8 rows 4 and 5): the host's feature and its
-native mailbox read ("The native mailbox on the receiving host" below).
-Not built yet: admission and the gate
-(offline-tasks.md §8 rows 4 to 8).
+mail"). Built since (§8 rows 4 to 6): the host's feature, its native
+mailbox read ("The native mailbox on the receiving host" below) and the
+admission of what it opens ("Admission of natives' objects" below). Not
+built yet: the gate (offline-tasks.md §8 row 7) and the binary tests
+(row 8).
 
 ```json
 {"body":{"type":"atem-native-envelope","v":1,"account_id":"acct-test-1","genesis_hash":"<hex>",
@@ -7699,6 +7700,108 @@ rules (above) as they are:
   announced, none (nothing waits on it). A debug build's crash point
   `crash_after_native_mailbox_commit` kills the runtime after a page's
   commit, before its dones.
+
+#### Admission of natives' objects (offline-tasks.md §3.3 to §3.5; built, §8 row 6)
+
+A host running `host.native_mail` admits what its native mailbox opened
+(`runtime/delegated/admit_native.rs`), as host senders' admission does
+theirs:
+
+- **When.** While hosting runs, gate open or not (an inbox row holds its
+  own sender's starts, so admission never waits for the gate): on the pass
+  after a page's commit or a re-judging decided an object, else on host
+  work's 100 ms cadence; while hosting is paused the rows wait. Each inbox
+  row is decided in its own `BEGIN IMMEDIATE` transaction with its
+  removal, at most 128 a pass, so no crash comes between a row's admission
+  and its removal. A row that can't be decided (a fault, not a refusal)
+  stays and is tried again; one still failing after 8 tries in a row and a
+  minute on the monotonic clock is settled: a refusal row `busy`, removed,
+  a runtime.log line.
+- **A `task`**, in `work_enqueue`'s order, on the committed device list
+  and the delegated clock's `D`:
+  1. **Duplicate:** a record of its `task_id` with the same principal and
+     digest (`work_enqueue`'s, over `host`, `route_id`, `route_revision`,
+     `task`) is nothing more, whichever transport came first; another is
+     `request_id_reused`: a refusal row (the native mailbox's, under the
+     object's `object_hash`, reported to no one) and a runtime.log line,
+     no record.
+  2. **The sender's standing** (`native_standing`: `control` at the
+     committed head and at every head since `signed_at_head.seq`): else a
+     refusal row with its reason (`no_control`, `control_lapsed`, …), no
+     record. Before any record (security review M1).
+  3. **The deadline** (the envelope's `expires_at`) past on `D`, not
+     judged under a clock anchor: a closed record, `expired`, `expired
+     before the host took it`.
+  4. **The route:** `direct` (a native holding `control`) or a configured
+     route whose principals name it, at the revision named, by the
+     channel's own consent check: else closed, `not admitted: route
+     changed`, the route recorded as named.
+  5. **The target:** a session registered at the task's `process_gen`,
+     `running`, its launch project known, matching the route (the
+     channel's own match): else closed, `not admitted: target session
+     ended`; its project still being read, the row waits (nothing
+     written, nothing counted).
+  6. **Capacity:** the 64 or 256 unresolved outcomes, `not admitted: too
+     many unresolved outcomes`; then the 256 unfinished tasks or the
+     store's open records, `not admitted: the host is at capacity`.
+  7. **The record:** a delegated task, `queued`, its admission record
+     `Admission::for_native` (what the native's channel's `work_enqueue`
+     would freeze: `member:<id>`, its `auth_key`'s digest, every op, no
+     scope or expiry, the committed head's `seq`) with the object it came
+     in (`mailbox: {object_id, signed_seq}`, for logs); its early stops
+     taken in the same transaction.
+
+  A closed record is a delegated task settled at once (`failed` or
+  `expired`, §11.6's details), its deadline the envelope's, so its
+  sender's `work_query` finds it; it takes no queue slot and is stored
+  whatever the open records' capacity (each one a claimed object of a
+  native holding `control`, bounded by the native mailbox). A refused
+  task's `closed` row becomes `not admitted: <reason>` (`invalid_task`,
+  `attachments_not_allowed`) after the same dedup and standing; with no
+  task to digest, its digest is of what the row holds (its ids, the
+  envelope's `expires_at` and the reason), so the same refusal again is a
+  duplicate and a channel's task of that id `request_id_reused`.
+- **Stops**, each the sender's own delegated task's, after its standing
+  (else a refusal row): a `cancel` by `work_cancel`'s delegated rule
+  (`queued` or `blocked` becomes `cancelled before submission`; an attempt
+  that hasn't started gets the durable cancel mark, `cancel_id`, and its
+  withdrawal once the row commits, so the task settles `cancelled`; one
+  that started runs); a `complete` by `work_complete`'s (a task awaiting
+  its result completes with the snapshot; a completed one with another
+  result is `request_id_reused`); an `interrupt` by `work_interrupt`'s
+  own checks and effects (§11.2), `rollback` included: the rollback task
+  (the native's, through `direct`, with the stop's provenance) and its
+  durable stop intent are stored with the row's removal, and the Esc of a
+  turn shown running goes once that commits; a rollback part refused
+  (`forbidden`, `request_id_reused`, a full queue, too many unresolved
+  outcomes) refuses the whole stop, a refusal row. An `interrupt` of a
+  task that ended, without `rollback`, does nothing. A stop of another
+  principal's task, or of a v1 task, changes nothing: an `interrupt` by
+  mail reaches only its sender's own tasks, never another's as a native
+  holding `control` may over a channel (offline-tasks.md §3.5, "Each names
+  the sender's own task"; Atem's reading). A stop's answer goes nowhere:
+  the task's own state says what it did.
+- **Early stops:** a stop whose task isn't here yet is kept
+  (`native_stops`, made with the native mailbox's tables), bound to its
+  sender, until its object's expiry (pruned with the mailbox's minute
+  prune, never under a clock anchor), at most 32 per native (a 33rd stays
+  in the inbox, held, holding its sender's starts). The task's admission
+  takes them in its own transaction, and so does a channel `work_enqueue`
+  of that `task_id` by the same native (offline-tasks.md §3.5, item 7's
+  reading): a `cancel` still in effect cancels the task. **Atem's
+  readings, for Astation's agreement:** an early stop applies only while
+  its sender's standing holds at the head it signed at and before its
+  expiry on `D` (as a host sender's early stop is bound to its generation
+  and epoch); an early `interrupt` or `complete` finds a task just
+  admitted neither running nor awaiting its result, so it is taken and
+  changes nothing; a channel `work_enqueue` finding early stops it can't
+  judge (no committed list) is `busy`.
+- **Across transports** (offline-tasks.md §1.6, §3.8): a channel
+  `work_enqueue` and the mailbox copy of the same task are one task;
+  whichever comes second is a duplicate (the channel answers the task's
+  status). The same holds for the stops, which find the state the first
+  left. A request naming an older `host` is `stale_target`, before any
+  other check.
 
 #### Readings waiting for Astation
 

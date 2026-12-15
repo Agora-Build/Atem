@@ -44,8 +44,15 @@ record, §3.4), back-pressure and pruning as host senders', the mailbox
 messages' 512 KiB bound and their routing to the Station link with
 either mailbox, `atem status`'s part, and the gate's inputs exposed for
 row 7 (the native part, not announced, open or closed, and the inbox's
-natives); admission (row 6) and
-the gate (row 7) not yet. Read on main `d5593d0c`; every
+natives); and §8 row 6, admission (§3.3 to §3.5; host-work-v1 §11.5,
+"Admission of natives' objects"): each inbox row in its own transaction
+with its removal, in §3.3's order (dedup, the standing before any
+record, then the closed records with §3.4's details, compared with its
+table by a test, and §11.6's), the task a delegated task with
+`Admission::for_native` and its mailbox provenance, the stops by their
+channel ops' rules (`interrupt` with `rollback` through #265's own path),
+early stops (also taken by a channel `work_enqueue`), settled after 8
+tries and a minute; the gate (row 7) not yet. Read on main `d5593d0c`; every
 `file:line` cites that tree, except `task-results.md` (PR #242,
 `origin/docs/task-results`, `9e712ebd`), the
 withdrawn `work_delete` design (PR #246, `origin/docs/task-delete`,
