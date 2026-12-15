@@ -73,6 +73,8 @@ pub use agent_auth_bridge::{Prepared, Ready, SignInWait};
 mod collab_bridge;
 #[path = "collab_launch_bridge.rs"]
 mod collab_launch_bridge;
+#[path = "delegated/admit_native.rs"]
+mod delegated_admit_native;
 #[path = "delegated/admit_pass.rs"]
 mod delegated_admit_pass;
 #[path = "delegated/dispatch.rs"]
@@ -442,6 +444,10 @@ pub(super) struct State {
     /// monotonic clock (reviews M2, N2: one is settled after a bound of
     /// both). This store's: cleared when another opens.
     admit_failures: HashMap<String, (u32, u64)>,
+    /// The native inbox's rows admission failed to decide, by row number,
+    /// as [`Work::admit_failures`] (designs/offline-tasks.md §3.3). This
+    /// store's.
+    native_admit_failures: HashMap<i64, (u32, u64)>,
     /// The owed results (by task) whose sealing failed: their tries in a
     /// row so far and when the first failed (review N4). This store's.
     result_failures: HashMap<String, (u32, u64)>,
@@ -593,6 +599,7 @@ impl State {
             host_key_checked: None,
             mail_limits: Default::default(),
             admit_failures: HashMap::new(),
+            native_admit_failures: HashMap::new(),
             result_failures: HashMap::new(),
             admit_due: true,
             results_due: true,
@@ -929,6 +936,7 @@ impl HostBridge {
                     // Admission's failure counts are a store's (its rows'
                     // numbers; review N2).
                     self.work.admit_failures.clear();
+                    self.work.native_admit_failures.clear();
                     self.work.result_failures.clear();
                     // Load retained control state before admitting services.
                     self.work.kept = (!prepared).then_some(KeptControls::Unreadable);
@@ -2187,6 +2195,9 @@ impl HostBridge {
         if self.work.admit_due || Instant::now() >= self.work.scheduled {
             self.work.admit_due = false;
             self.admit_mail(cx);
+            // Natives' objects the native mailbox committed (with
+            // `host.native_mail`; designs/offline-tasks.md §3.3).
+            self.admit_native(cx);
         }
         if Instant::now() >= self.work.scheduled {
             self.work.scheduled = Instant::now() + Duration::from_millis(100);
@@ -2365,6 +2376,7 @@ impl HostBridge {
                 // The new store numbers its inbox rows afresh: no failure
                 // count of the old one's carries over (review N2).
                 self.work.admit_failures.clear();
+                self.work.native_admit_failures.clear();
                 self.work.result_failures.clear();
                 true
             }
@@ -2758,7 +2770,9 @@ impl HostBridge {
                     return Ok(ResultBody::Work { work: old.status });
                 }
                 self.admit_new_task(&mut record, &a, cx.sessions, wall)?;
-                self.store_new_task(&record, &a)?;
+                // A native's early stops its native mailbox kept for this
+                // task taken with it (designs/offline-tasks.md §3.5).
+                self.store_enqueued_task(&mut record, &a)?;
                 Ok(ResultBody::Work {
                     work: record.status,
                 })
@@ -4603,6 +4617,7 @@ mod local_tests {
         include!("delegated/host_effects_tests.rs");
         include!("delegated/mail_pass_tests.rs");
         include!("delegated/native_mail_pass_tests.rs");
+        include!("delegated/admit_native_tests.rs");
         include!("delegated/host_key_tests.rs");
         include!("delegated/send_pass_tests.rs");
         include!("delegated/admit_tests.rs");

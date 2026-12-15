@@ -1800,7 +1800,7 @@ impl HostBridge {
 
     /// Whether attempt `attempt_id` of `task_id` started: its receipt
     /// `executing` or past it (design I.6.4).
-    fn attempt_started(&self, attempt_id: &str, task_id: &str) -> bool {
+    pub(super) fn attempt_started(&self, attempt_id: &str, task_id: &str) -> bool {
         self.host
             .attempt_receipt(attempt_id, task_id)
             .is_some_and(|rc| {

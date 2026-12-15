@@ -1,0 +1,1433 @@
+// Admission of natives' objects on the receiving host
+// (designs/offline-tasks.md §3.3 to §3.5, §3.8; host-work-v1 §11.5): the
+// rig's host as a `[delegated]` host (`nm_host`: native mail alone, its
+// encryption key set by a manager's entry, its Station link up by hand),
+// the phone (`dev-phone`, a native holding `control`) and its objects
+// written into the native inbox as the native mailbox writes an opened one
+// (or, end to end, sealed with the shared core and read through the
+// mailbox), then admission (`admit_native`). Included beside the native
+// mailbox's tests, whose rig and helpers it shares; every name here starts
+// with `an_`.
+
+use crate::runtime::delegated::start::CANCELLED_BEFORE_SUBMISSION;
+use atem_client::host_mail::NativePlain;
+
+/// The phone's device id.
+const AN_PHONE: &str = "dev-phone";
+/// Another native holding `control`, added by the tests that need one.
+const AN_TABLET: &str = "dev-tablet";
+
+/// An object id and evidence of a row written into the native inbox.
+struct AnRow {
+    id: String,
+    hash: String,
+}
+
+/// The phone's task of `prompt` through route `rm` to the rig's session,
+/// its deadline `expires_at`: its plaintext and the channel's
+/// `work_enqueue` of the same request.
+fn an_task(rig: &LocalRig, prompt: &str, expires_at: u64) -> (NativePlain, hw::Request) {
+    let mut req = phone_enqueue(rig, prompt);
+    if let hw::Request::Enqueue { task, .. } = &mut req {
+        task.expires_at = expires_at;
+    }
+    (an_plain_of(&req), req)
+}
+
+/// A `work_enqueue` request as a native's `task` plaintext.
+fn an_plain_of(req: &hw::Request) -> NativePlain {
+    let hw::Request::Enqueue {
+        host,
+        route_id,
+        route_revision,
+        task,
+        ..
+    } = req
+    else {
+        unreachable!()
+    };
+    NativePlain::Task {
+        host: host.clone(),
+        route_id: route_id.clone(),
+        route_revision: *route_revision,
+        task: task.clone(),
+    }
+}
+
+/// `plain`'s task as `edit` changes it (its route, its target, its text).
+fn an_edit(
+    plain: &NativePlain,
+    edit: impl FnOnce(&mut String, &mut u64, &mut hw::WorkTask),
+) -> NativePlain {
+    let mut plain = plain.clone();
+    if let NativePlain::Task {
+        route_id,
+        route_revision,
+        task,
+        ..
+    } = &mut plain
+    {
+        edit(route_id, route_revision, task);
+    }
+    plain
+}
+
+/// The inbox kind of `plain`.
+fn an_kind(plain: &NativePlain) -> &'static str {
+    match plain {
+        NativePlain::Task { .. } => "task",
+        NativePlain::Cancel { .. } => "cancel",
+        NativePlain::Interrupt { .. } => "interrupt",
+        NativePlain::Complete { .. } => "complete",
+    }
+}
+
+/// The list's head now.
+fn an_head(rig: &LocalRig) -> u64 {
+    rig.bridge.membership.as_ref().unwrap().head().seq
+}
+
+/// A row of the native inbox as the native mailbox writes one: `device`'s
+/// object of `kind` holding `plain`, its envelope expiring at
+/// `expires_at`, signed at `signed_seq` (the list's head unless given).
+fn an_row(
+    rig: &LocalRig,
+    device: &str,
+    kind: &str,
+    plain: &[u8],
+    expires_at: u64,
+    signed_seq: Option<u64>,
+) -> AnRow {
+    let id = uuid::Uuid::new_v4().to_string();
+    let hash = hw::digest(id.as_bytes());
+    let seq = signed_seq.unwrap_or_else(|| an_head(rig));
+    rig.bridge
+        .work
+        .store
+        .as_ref()
+        .unwrap()
+        .db
+        .execute(
+            "INSERT INTO native_mailbox_inbox(device_id, object_id, kind, plain, object_hash,
+                at_ms, expires_at, signed_seq) VALUES(?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
+            rusqlite::params![device, id, kind, plain, hash, expires_at, seq],
+        )
+        .unwrap();
+    AnRow { id, hash }
+}
+
+/// The phone's `plain`, written into the native inbox, signed at the
+/// list's head.
+fn an_inbox(rig: &LocalRig, plain: &NativePlain, expires_at: u64) -> AnRow {
+    an_inbox_from(rig, AN_PHONE, plain, expires_at, None)
+}
+
+/// [`an_inbox`] of `device`'s object, signed at `signed_seq`.
+fn an_inbox_from(
+    rig: &LocalRig,
+    device: &str,
+    plain: &NativePlain,
+    expires_at: u64,
+    signed_seq: Option<u64>,
+) -> AnRow {
+    an_row(
+        rig,
+        device,
+        an_kind(plain),
+        &plain.to_bytes().unwrap(),
+        expires_at,
+        signed_seq,
+    )
+}
+
+/// The phone's refused task's `closed` row (the native mailbox's, for a
+/// task refused `reason` after its copy proved the phone's).
+fn an_closed(rig: &LocalRig, task_id: &str, expires_at: u64, reason: &str) -> AnRow {
+    let closed = crate::runtime::delegated::native_mail_store::ClosedRow {
+        task_id: task_id.into(),
+        workflow_id: uuid::Uuid::new_v4().to_string(),
+        expires_at,
+        reason: reason.into(),
+    };
+    an_row(
+        rig,
+        AN_PHONE,
+        "closed",
+        &serde_json::to_vec(&closed).unwrap(),
+        expires_at,
+        None,
+    )
+}
+
+fn an_cancel(task_id: &str) -> NativePlain {
+    NativePlain::Cancel {
+        task_id: task_id.into(),
+    }
+}
+
+fn an_interrupt(task_id: &str, rollback: Option<&str>) -> NativePlain {
+    NativePlain::Interrupt {
+        task_id: task_id.into(),
+        rollback: rollback.map(|id| hw::Rollback { task_id: id.into() }),
+    }
+}
+
+/// One admission pass.
+fn an_admit(rig: &mut LocalRig) {
+    rig.bridge.admit_native(&mut Cx {
+        client: &rig.app.astation_client,
+        sessions: &mut rig.sessions,
+    });
+}
+
+fn an_inbox_rows(rig: &LocalRig) -> i64 {
+    rows(rig, "native_mailbox_inbox")
+}
+
+/// The reason of the native mailbox's refusal row for `row`, if any.
+fn an_refusal(rig: &LocalRig, row: &AnRow) -> Option<String> {
+    crate::runtime::delegated::native_mail_store::refusal_of(
+        &rig.bridge.work.store.as_ref().unwrap().db,
+        &row.hash,
+    )
+    .unwrap()
+}
+
+/// The record of `task_id`, if the host has one.
+fn an_record(rig: &LocalRig, task_id: &str) -> Option<WorkRecord> {
+    rig.bridge
+        .work
+        .store
+        .as_ref()
+        .unwrap()
+        .work(task_id)
+        .unwrap()
+}
+
+/// A record as stored, to compare.
+fn an_json(r: &WorkRecord) -> Value {
+    serde_json::to_value(r).unwrap()
+}
+
+/// The early stops kept: `(device, task, kind)`.
+fn an_stops(rig: &LocalRig) -> Vec<(String, String, String)> {
+    crate::runtime::delegated::native_mail_store::stops(&rig.bridge.work.store.as_ref().unwrap().db)
+        .unwrap()
+}
+
+/// `entry` (signed into the host's list by the Mac) carried to the host.
+fn an_carry(rig: &mut LocalRig, host: &MbHost, entry: Value) {
+    carry(rig, &host.s.log, entry);
+}
+
+/// The tablet joins the list holding `control`: its channel's authority.
+fn an_tablet(rig: &mut LocalRig, host: &mut MbHost) -> Authority {
+    let entry = host.s.log.add_native(AN_TABLET, &["control", "view"]);
+    an_carry(rig, host, entry);
+    resolve(
+        &host.s.log,
+        atem_client::channel::Principal::Native {
+            device_id: AN_TABLET.into(),
+        },
+    )
+}
+
+/// The phone's object `plain` to this host, created at `created_at` and
+/// expiring at `expires_at`, signed at the list's head, sealed with the
+/// shared core.
+fn an_sealed(
+    rig: &LocalRig,
+    host: &MbHost,
+    plain: &NativePlain,
+    created_at: u64,
+    expires_at: u64,
+) -> Value {
+    use crate::session_protocol::membership::r9log::auth;
+    let list = rig.bridge.membership.as_ref().unwrap().membership();
+    let fields = atem_client::host_mail::NativeFields {
+        account_id: "acct".into(),
+        genesis_hash: list.genesis_hash(),
+        device_id: AN_PHONE.into(),
+        recipient: atem_client::host_mail::HostRef {
+            host_id: "host".into(),
+            host_trust_gen: 1,
+        },
+        enc_kid: atem_client::keys::enc_kid(&host.enc_pub).unwrap(),
+        id: uuid::Uuid::new_v4().to_string(),
+        created_at,
+        expires_at,
+        signed_at_head: list.head(),
+    };
+    atem_client::host_mail::seal_native_envelope(
+        &host.s.log.keys,
+        &auth(AN_PHONE),
+        &fields,
+        plain,
+        &host.enc_pub,
+    )
+    .unwrap()
+    .to_json()
+}
+
+/// designs/offline-tasks.md §3.3 step 7, §3.6: the phone's task from its
+/// native mailbox becomes its delegated task, as its channel's
+/// `work_enqueue` of the same request would: principal `member:dev-phone`,
+/// that request's digest, an admission record built from the committed
+/// list (`Admission::for_native`) with the object it came in, `queued`;
+/// the row goes with it. The phone reads it over a channel, and it runs to
+/// its turn's end, completed with its answer.
+#[test]
+fn an_a_mailbox_task_is_the_phones_delegated_task() {
+    use crate::runtime::delegated::MailboxProvenance;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let (plain, req) = an_task(&rig, "AN_RUNS", start + HOUR);
+        let task = plain.task_id().to_owned();
+        let row = an_inbox(&rig, &plain, start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        let r = stored_record(&rig, &task);
+        assert_eq!(r.principal, PHONE);
+        let hw::Request::Enqueue {
+            host: target,
+            route_id,
+            route_revision,
+            task: t,
+            ..
+        } = &req
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            r.digest,
+            hw::digest(&serde_json::to_vec(&(target, route_id, route_revision, t)).unwrap()),
+            "work_enqueue's digest of the same request"
+        );
+        let list = rig.bridge.membership.as_ref().unwrap().membership();
+        assert_eq!(
+            r.delegated,
+            Admission::for_native(
+                list,
+                AN_PHONE,
+                "rm",
+                1,
+                MailboxProvenance {
+                    object_id: row.id.clone(),
+                    signed_seq: list.head().seq,
+                }
+            )
+        );
+        assert_eq!(
+            (r.status.state, r.status.detail.as_str()),
+            (WorkState::Queued, "waiting for a ready agent")
+        );
+        assert_eq!(an_refusal(&rig, &row), None);
+        assert_eq!(
+            status(ask(&mut rig, &host.s.phone, Q::Query(&task))),
+            r.status
+        );
+        run(&mut rig, &task, "AN_RUNS").await;
+        assert_eq!(
+            stored_record(&rig, &task).status.state,
+            WorkState::Completed
+        );
+    });
+}
+
+/// §3.3 ("on the pass after a commit decided an object"): a task sealed by
+/// the phone is read through the native mailbox; its page's commit marks
+/// admission due, and the very next pass admits it, host work's cadence
+/// held off.
+#[test]
+fn an_admission_runs_on_the_pass_after_a_page_commits() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        let (plain, _) = an_task(&rig, "AN_E2E", start + HOUR);
+        let object = an_sealed(&rig, &host, &plain, start - 1_000, start + HOUR);
+        rig.bridge.work.admit_due = false;
+        nm_heads(&mut rig, None, Some((NM_MAILBOX, 1)));
+        let (syncs, _) = mb_out(&mut rig);
+        mb_receive(&mut rig, &mb_page(&syncs[0], 1, &[object]));
+        assert_eq!(nm_store(&rig).inbox, 1);
+        assert!(rig.bridge.work.admit_due, "admission due on the next pass");
+        hold_host_work(&mut rig);
+        rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+        assert!(an_record(&rig, plain.task_id()).is_some(), "admitted");
+        assert_eq!(an_inbox_rows(&rig), 0);
+    });
+}
+
+/// §3.3 step 2, before any record (security review M1): a native without
+/// `control` at the committed head (`no_control`), or without it at some
+/// head since the one it signed at (`control_lapsed`: a regained control
+/// doesn't revive what was signed before it was lost), gets a refusal row
+/// and no record, whatever its object: a task, a task already past its
+/// deadline (no closed record either), a refused task's `closed` row, a
+/// stop. The row goes. What it signs once it holds `control` again is
+/// admitted.
+#[test]
+fn an_the_senders_standing_comes_before_any_record() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut host = nm_host(&mut rig, root, &os);
+        let signed = an_head(&rig);
+        let (queued, _) = an_task(&rig, "AN_NO_CONTROL", start + HOUR);
+        let (late, _) = an_task(&rig, "AN_NO_CONTROL_LATE", start + HOUR);
+        let entry = host.s.log.set_native_roles(AN_PHONE, &["view"]);
+        an_carry(&mut rig, &host, entry);
+        let task_row = an_inbox_from(&rig, AN_PHONE, &queued, start + HOUR, Some(signed));
+        // Its deadline passed: a closed `expired` record if it stood.
+        let late_row = an_row(
+            &rig,
+            AN_PHONE,
+            "task",
+            &late.to_bytes().unwrap(),
+            start - 1,
+            Some(signed),
+        );
+        let closed_task = uuid::Uuid::new_v4().to_string();
+        let closed_row = an_closed(&rig, &closed_task, start + HOUR, "invalid_task");
+        let cancel_row = an_inbox(&rig, &an_cancel(queued.task_id()), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        for row in [&task_row, &late_row, &closed_row, &cancel_row] {
+            assert_eq!(an_refusal(&rig, row).as_deref(), Some("no_control"));
+        }
+        for task in [queued.task_id(), late.task_id(), closed_task.as_str()] {
+            assert!(an_record(&rig, task).is_none(), "no record of {task}");
+        }
+        assert!(an_stops(&rig).is_empty(), "no early stop kept");
+        // `control` again: what was signed before it lapsed stays refused.
+        let entry = host.s.log.set_native_roles(AN_PHONE, &["control", "view"]);
+        an_carry(&mut rig, &host, entry);
+        let (again, _) = an_task(&rig, "AN_LAPSED", start + HOUR);
+        let lapsed = an_inbox_from(&rig, AN_PHONE, &again, start + HOUR, Some(signed));
+        an_admit(&mut rig);
+        assert_eq!(an_refusal(&rig, &lapsed).as_deref(), Some("control_lapsed"));
+        assert!(an_record(&rig, again.task_id()).is_none());
+        let (now, _) = an_task(&rig, "AN_REGAINED", start + HOUR);
+        let fresh = an_inbox(&rig, &now, start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_refusal(&rig, &fresh), None);
+        assert_eq!(
+            stored_record(&rig, now.task_id()).status.state,
+            WorkState::Queued
+        );
+    });
+}
+
+/// §3.3 step 3, §3.4: a task whose deadline passed on `D` before admission
+/// took it is a closed record, `expired`, `expired before the host took
+/// it`, its deadline the envelope's (the row's `expires_at`, here not the
+/// plaintext's, which a real object can't differ from), delegated with its
+/// provenance, so the phone's `work_query` finds it; no reply. Not judged
+/// expired under a pending clock anchor.
+#[test]
+fn an_a_task_past_its_deadline_is_a_closed_expired_record() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        let (plain, _) = an_task(&rig, "AN_EXPIRED", start + HOUR);
+        let task = plain.task_id().to_owned();
+        let row = an_row(
+            &rig,
+            AN_PHONE,
+            "task",
+            &plain.to_bytes().unwrap(),
+            start + 1_000,
+            None,
+        );
+        os.pass(2_000);
+        rig.bridge.take_reading();
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert_eq!(
+            settled(&rig, &task),
+            (WorkState::Expired, details::EXPIRED_BEFORE_TAKEN.into())
+        );
+        let r = stored_record(&rig, &task);
+        assert_eq!(r.task.expires_at, start + 1_000, "the envelope's deadline");
+        assert_eq!(r.principal, PHONE);
+        let admission = r.delegated.clone().expect("delegated");
+        assert_eq!(admission.mailbox.unwrap().object_id, row.id);
+        assert_eq!(an_refusal(&rig, &row), None);
+        let read = status(ask(&mut rig, &host.s.phone, Q::Query(&task)));
+        assert_eq!(
+            (read.state, read.detail.as_str()),
+            (WorkState::Expired, details::EXPIRED_BEFORE_TAKEN)
+        );
+        assert_eq!(
+            ask(&mut rig, &host.s.phone, Q::Reply(&task)),
+            Ok(ResultBody::Reply { reply: None })
+        );
+    });
+}
+
+/// §3.3 step 4: the route, `direct` (a native holding `control`) or a
+/// configured route whose principals name it, at the revision named. A
+/// route the host doesn't have, another revision, a route that doesn't
+/// consent to the phone (`rh`, `project:build`'s), or `direct` at another
+/// revision: a closed record, `failed`, `not admitted: route changed`,
+/// recording the route as named. `direct` at revision 1 admits it.
+#[test]
+fn an_a_route_that_doesnt_admit_it_closes_the_task() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let _host = nm_host(&mut rig, root, &os);
+        let (base, _) = an_task(&rig, "AN_ROUTE", start + HOUR);
+        let routes = [("zz", 1), ("rm", 2), ("rh", 1), (hw::DIRECT_ROUTE, 2)];
+        for (id, revision) in routes {
+            let plain = an_edit(&base, |route_id, route_revision, task| {
+                *route_id = id.into();
+                *route_revision = revision;
+                task.task_id = uuid::Uuid::new_v4().to_string();
+            });
+            let row = an_inbox(&rig, &plain, start + HOUR);
+            an_admit(&mut rig);
+            assert_eq!(
+                settled(&rig, plain.task_id()),
+                (
+                    WorkState::Failed,
+                    details::NOT_ADMITTED_ROUTE_CHANGED.into()
+                ),
+                "{id} at {revision}"
+            );
+            let r = stored_record(&rig, plain.task_id());
+            assert_eq!((r.route_id.as_str(), r.route_revision), (id, revision));
+            assert_eq!(an_refusal(&rig, &row), None);
+        }
+        let direct = an_edit(&base, |route_id, _, task| {
+            *route_id = hw::DIRECT_ROUTE.into();
+            task.task_id = uuid::Uuid::new_v4().to_string();
+        });
+        an_inbox(&rig, &direct, start + HOUR);
+        an_admit(&mut rig);
+        let r = stored_record(&rig, direct.task_id());
+        assert_eq!(
+            (r.status.state, r.route_id.as_str()),
+            (WorkState::Queued, hw::DIRECT_ROUTE)
+        );
+    });
+}
+
+/// §3.3 step 5 (owner decision 2026-12-14): a target session the host
+/// doesn't have, of another process generation, or no longer running is a
+/// closed record, `failed`, `not admitted: target session ended`. One whose
+/// project is still being read waits in the inbox (no record, no failure
+/// counted) and is admitted once it is known.
+#[test]
+fn an_a_target_session_that_ended_closes_the_task() {
+    use crate::runtime::broker::SessionState;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let _host = nm_host(&mut rig, root, &os);
+        let (base, _) = an_task(&rig, "AN_TARGET", start + HOUR);
+        let fresh = |edit: &dyn Fn(&mut hw::WorkTask)| {
+            an_edit(&base, |_, _, task| {
+                task.task_id = uuid::Uuid::new_v4().to_string();
+                edit(task);
+            })
+        };
+        let unknown = fresh(&|task| task.target.session_id = SessionId::new().to_string());
+        let other_gen = fresh(&|task| task.target.process_gen = uuid::Uuid::new_v4().to_string());
+        for plain in [&unknown, &other_gen] {
+            an_inbox(&rig, plain, start + HOUR);
+        }
+        an_admit(&mut rig);
+        let ended = (
+            WorkState::Failed,
+            details::NOT_ADMITTED_TARGET_ENDED.to_string(),
+        );
+        assert_eq!(settled(&rig, unknown.task_id()), ended);
+        assert_eq!(settled(&rig, other_gen.task_id()), ended);
+        // The session exited.
+        let exited = fresh(&|_| {});
+        an_inbox(&rig, &exited, start + HOUR);
+        rig.sessions.get_mut(&rig.sid).unwrap().state = SessionState::Exited;
+        an_admit(&mut rig);
+        rig.sessions.get_mut(&rig.sid).unwrap().state = SessionState::Running;
+        assert_eq!(settled(&rig, exited.task_id()), ended);
+        // Its project still being read: the row waits.
+        let sid = rig.sid.to_string();
+        let key = rig.bridge.projects.key_of(&sid).map(String::from);
+        rig.bridge.projects.forget(&sid);
+        let reading = fresh(&|_| {});
+        an_inbox(&rig, &reading, start + HOUR);
+        an_admit(&mut rig);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 1, "it waits");
+        assert!(an_record(&rig, reading.task_id()).is_none());
+        assert!(
+            rig.bridge.work.native_admit_failures.is_empty(),
+            "no failure"
+        );
+        rig.bridge.projects.session(&sid, key);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert_eq!(
+            stored_record(&rig, reading.task_id()).status.state,
+            WorkState::Queued
+        );
+    });
+}
+
+/// §3.3 step 6: the phone's 64 unresolved outcomes close a new task
+/// `not admitted: too many unresolved outcomes`; the 256 unfinished tasks
+/// close one `not admitted: the host is at capacity`, stored all the same
+/// (a closed record takes no queue slot).
+#[test]
+fn an_the_limits_close_the_task_with_their_text() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let _host = nm_host(&mut rig, root, &os);
+        let (first, _) = an_task(&rig, "AN_FIRST", start + HOUR);
+        an_inbox(&rig, &first, start + HOUR);
+        an_admit(&mut rig);
+        let template = stored_record(&rig, first.task_id());
+        let unknown = unknown_outcomes(&rig, &template, PHONE, 64);
+        let (over, _) = an_task(&rig, "AN_UNRESOLVED", start + HOUR);
+        an_inbox(&rig, &over, start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(
+            settled(&rig, over.task_id()),
+            (WorkState::Failed, details::NOT_ADMITTED_UNRESOLVED.into())
+        );
+        for id in &unknown {
+            end_alert(&rig, id);
+        }
+        // The host's 256 unfinished tasks.
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        for _ in 1..crate::runtime::host_work::MAX_QUEUED {
+            let mut r = template.clone();
+            let id = uuid::Uuid::new_v4().to_string();
+            r.task.task_id = id.clone();
+            r.status.task_id = id;
+            assert!(store.enqueue(&r).unwrap());
+        }
+        let (full, _) = an_task(&rig, "AN_FULL", start + HOUR);
+        an_inbox(&rig, &full, start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(
+            settled(&rig, full.task_id()),
+            (WorkState::Failed, details::NOT_ADMITTED_AT_CAPACITY.into())
+        );
+        assert_eq!(an_inbox_rows(&rig), 0);
+    });
+}
+
+/// §3.4: a task the native mailbox refused after its copy proved the
+/// phone's, for what it says (`invalid_task`), kept as a `closed` row,
+/// becomes a closed record after its dedup and the phone's standing:
+/// `failed`, `not admitted: invalid_task`, its ids as read, its deadline
+/// the envelope's, nothing else of the task (no prompt). The same refusal
+/// again (a copy sealed again) is nothing more; another of that task id is
+/// `request_id_reused` (a refusal row, no record); so is the phone's
+/// channel `work_enqueue` of that id.
+#[test]
+fn an_a_refused_tasks_closed_row_becomes_not_admitted() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        let task = uuid::Uuid::new_v4().to_string();
+        let row = an_closed(&rig, &task, start + HOUR, "invalid_task");
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert_eq!(
+            settled(&rig, &task),
+            (WorkState::Failed, details::NOT_ADMITTED_INVALID_TASK.into())
+        );
+        let r = stored_record(&rig, &task);
+        assert_eq!(r.task.expires_at, start + HOUR);
+        assert!(r.task.prompt.is_empty() && r.task.context.is_empty());
+        assert_eq!(r.principal, PHONE);
+        assert_eq!(r.delegated.unwrap().mailbox.unwrap().object_id, row.id);
+        let read = status(ask(&mut rig, &host.s.phone, Q::Query(&task)));
+        assert_eq!(read.detail, details::NOT_ADMITTED_INVALID_TASK);
+        // The same refusal again: nothing more.
+        let mut kept = an_record(&rig, &task).unwrap();
+        let db = &rig.bridge.work.store.as_ref().unwrap().db;
+        let workflow: String = db
+            .query_row(
+                "SELECT json_extract(record,'$.task.workflow_id') FROM work WHERE id=?1",
+                [&task],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let again = crate::runtime::delegated::native_mail_store::ClosedRow {
+            task_id: task.clone(),
+            workflow_id: workflow,
+            expires_at: start + HOUR,
+            reason: "invalid_task".into(),
+        };
+        let again_row = an_row(
+            &rig,
+            AN_PHONE,
+            "closed",
+            &serde_json::to_vec(&again).unwrap(),
+            start + HOUR,
+            None,
+        );
+        an_admit(&mut rig);
+        assert_eq!(an_refusal(&rig, &again_row), None);
+        kept.status.receipt_id = an_record(&rig, &task).unwrap().status.receipt_id;
+        assert_eq!(
+            an_json(&an_record(&rig, &task).unwrap()),
+            an_json(&kept),
+            "unchanged"
+        );
+        // Another refusal of that id: `request_id_reused`.
+        let other = an_closed(&rig, &task, start + HOUR, "attachments_not_allowed");
+        an_admit(&mut rig);
+        assert_eq!(
+            an_refusal(&rig, &other).as_deref(),
+            Some("request_id_reused")
+        );
+        assert_eq!(an_json(&an_record(&rig, &task).unwrap()), an_json(&kept));
+        // The channel's task of that id.
+        let (_, mut req) = an_task(&rig, "AN_CLOSED_ID", start + HOUR);
+        if let hw::Request::Enqueue { task: t, .. } = &mut req {
+            t.task_id = task.clone();
+        }
+        assert_eq!(
+            as_phone(&mut rig, &host.s.phone, &req),
+            Err("request_id_reused".into())
+        );
+    });
+}
+
+/// §1.6, §3.8: one task, one identity, two transports. The channel's
+/// `work_enqueue` first, then the mailbox copy of the same request: a
+/// duplicate, nothing more (no refusal row, the record as it was). The
+/// mailbox copy first, then the channel's: the channel's answer is the
+/// task's status, nothing stored again. Another request of that task id is
+/// `request_id_reused` either way (a refusal row from the mailbox, the
+/// error on the channel), and so is another native's. The stops too: a
+/// channel `work_cancel`, then the mailbox's `cancel` of the same task,
+/// changes nothing more.
+#[test]
+fn an_one_task_whichever_transport_comes_first() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut host = nm_host(&mut rig, root, &os);
+        // The channel first.
+        let (plain, req) = an_task(&rig, "AN_CHANNEL_FIRST", start + HOUR);
+        let task = plain.task_id().to_owned();
+        as_phone(&mut rig, &host.s.phone, &req).unwrap();
+        let before = stored_record(&rig, &task);
+        let copy = an_inbox(&rig, &plain, start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert_eq!(an_refusal(&rig, &copy), None);
+        assert_eq!(
+            an_json(&stored_record(&rig, &task)),
+            an_json(&before),
+            "the channel's record"
+        );
+        let other = an_edit(&plain, |_, _, t| t.prompt = "AN_OTHER".into());
+        let reused = an_inbox(&rig, &other, start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(
+            an_refusal(&rig, &reused).as_deref(),
+            Some("request_id_reused")
+        );
+        assert_eq!(an_json(&stored_record(&rig, &task)), an_json(&before));
+        // The mailbox first.
+        let (plain, req) = an_task(&rig, "AN_MAILBOX_FIRST", start + HOUR);
+        let task = plain.task_id().to_owned();
+        an_inbox(&rig, &plain, start + HOUR);
+        an_admit(&mut rig);
+        let before = stored_record(&rig, &task);
+        assert_eq!(
+            status(as_phone(&mut rig, &host.s.phone, &req)),
+            before.status
+        );
+        assert_eq!(
+            an_json(&stored_record(&rig, &task)),
+            an_json(&before),
+            "nothing stored again"
+        );
+        let mut other = req.clone();
+        if let hw::Request::Enqueue { task: t, .. } = &mut other {
+            t.prompt = "AN_OTHER".into();
+        }
+        assert_eq!(
+            as_phone(&mut rig, &host.s.phone, &other),
+            Err("request_id_reused".into())
+        );
+        // Another native's task of that id.
+        an_tablet(&mut rig, &mut host);
+        let theirs = an_inbox_from(&rig, AN_TABLET, &plain, start + HOUR, None);
+        an_admit(&mut rig);
+        assert_eq!(
+            an_refusal(&rig, &theirs).as_deref(),
+            Some("request_id_reused")
+        );
+        assert_eq!(an_json(&stored_record(&rig, &task)), an_json(&before));
+        // A channel cancel, then the mailbox's.
+        status(ask(&mut rig, &host.s.phone, Q::Cancel(&task)));
+        let cancelled = stored_record(&rig, &task);
+        assert_eq!(cancelled.status.state, WorkState::Cancelled);
+        let cancel = an_inbox(&rig, &an_cancel(&task), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_refusal(&rig, &cancel), None);
+        assert_eq!(an_json(&stored_record(&rig, &task)), an_json(&cancelled));
+        assert!(an_stops(&rig).is_empty());
+    });
+}
+
+/// §3.5, `cancel`: `work_cancel`'s delegated rule on the phone's own task.
+/// Queued (behind another turn): `cancelled before submission`. Its attempt
+/// waiting `accepted`: the durable cancel mark (`cancel_id`, the stop's
+/// object id) in the row's transaction, then its withdrawal: the task
+/// settles `cancelled`, never written. Running: nothing. Another native's
+/// cancel of the phone's task: nothing, no refusal.
+#[test]
+fn an_cancel_follows_work_cancels_delegated_rule() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut host = nm_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let phone = host.s.phone.clone();
+        let running = phone_task(&mut rig, &phone, "AN_C_RUN", start + 3 * HOUR);
+        turn_journaled(&mut rig, &running, "AN_C_RUN").await;
+        let behind = "waiting for an earlier task on this session";
+        let queued = phone_task(&mut rig, &phone, "AN_C_QUEUED", start + 3 * HOUR);
+        blocked(&mut rig, &queued, behind).await;
+        an_inbox(&rig, &an_cancel(&queued), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(
+            settled(&rig, &queued),
+            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
+        );
+        // Its attempt waits `accepted` behind the turn.
+        let accepted = phone_task(&mut rig, &phone, "AN_C_ACCEPTED", start + 3 * HOUR);
+        blocked(&mut rig, &accepted, behind).await;
+        let attempt = attempt_behind_the_turn(&mut rig, &accepted, "AN_C_ACCEPTED");
+        let row = an_inbox(&rig, &an_cancel(&accepted), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert_eq!(stored_record(&rig, &accepted).cancel_id, Some(row.id));
+        rig.until(|r| stored_record(r, &accepted).status.state == WorkState::Cancelled)
+            .await;
+        let receipt = rig
+            .bridge
+            .host
+            .attempt_receipt(&attempt, &accepted)
+            .unwrap();
+        assert_eq!(receipt.state, wire::ReceiptState::Rejected);
+        // Running: nothing.
+        let before = stored_record(&rig, &running).status;
+        let row = an_inbox(&rig, &an_cancel(&running), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(stored_record(&rig, &running).status, before);
+        assert_eq!(an_refusal(&rig, &row), None);
+        // Another native's cancel of the phone's task.
+        an_tablet(&mut rig, &mut host);
+        let fourth = phone_task(&mut rig, &phone, "AN_C_THEIRS", start + 3 * HOUR);
+        blocked(&mut rig, &fourth, behind).await;
+        let theirs = an_inbox_from(&rig, AN_TABLET, &an_cancel(&fourth), start + HOUR, None);
+        an_admit(&mut rig);
+        assert_eq!(
+            stored_record(&rig, &fourth).status.state,
+            WorkState::Blocked
+        );
+        assert_eq!(an_refusal(&rig, &theirs), None);
+        assert!(!input(&rig).contains("AN_C_QUEUED") && !input(&rig).contains("AN_C_ACCEPTED"));
+    });
+}
+
+/// §3.5, `complete`: `work_complete`'s rule. The phone's task awaiting its
+/// result (its reply's context still publishing, task-results.md §1.5)
+/// completes with the snapshot; the same complete again changes nothing;
+/// another result is `request_id_reused` (a refusal row), the task as it
+/// was. A task not awaiting its result: nothing.
+#[test]
+fn an_complete_follows_work_completes_rule() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let phone = host.s.phone.clone();
+        let task = phone_task(&mut rig, &phone, "AN_COMPLETE", start + 3 * HOUR);
+        run_awaiting(&mut rig, &task, "AN_COMPLETE", "the answer").await;
+        let done = NativePlain::Complete {
+            task_id: task.clone(),
+            result: ad_snapshot(),
+        };
+        an_inbox(&rig, &done, start + HOUR);
+        an_admit(&mut rig);
+        let r = stored_record(&rig, &task);
+        assert_eq!(
+            (r.status.state, r.status.detail.as_str()),
+            (
+                WorkState::Completed,
+                crate::runtime::host_work::RESULT_PUBLISHED
+            )
+        );
+        assert_eq!(r.status.result, Some(ad_snapshot()));
+        let again = an_inbox(&rig, &done, start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_refusal(&rig, &again), None);
+        let mut other = ad_snapshot();
+        other.text = "another".into();
+        other.digest = hw::digest(b"another");
+        let other = an_inbox(
+            &rig,
+            &NativePlain::Complete {
+                task_id: task.clone(),
+                result: other,
+            },
+            start + HOUR,
+        );
+        an_admit(&mut rig);
+        assert_eq!(
+            an_refusal(&rig, &other).as_deref(),
+            Some("request_id_reused")
+        );
+        assert_eq!(an_json(&stored_record(&rig, &task)), an_json(&r));
+        // Not awaiting its result.
+        let queued = phone_task(&mut rig, &phone, "AN_COMPLETE_Q", start + 3 * HOUR);
+        let before = stored_record(&rig, &queued).status;
+        an_inbox(
+            &rig,
+            &NativePlain::Complete {
+                task_id: queued.clone(),
+                result: ad_snapshot(),
+            },
+            start + HOUR,
+        );
+        an_admit(&mut rig);
+        assert_eq!(stored_record(&rig, &queued).status, before);
+    });
+}
+
+/// §3.5, `interrupt` (no `rollback`): `work_interrupt`'s rule. The phone's
+/// running task's turn gets one Esc, written once the row's removal
+/// commits (no intent: one-shot); the turn ends interrupted and the task
+/// fails with it. Another interrupt of the ended task does nothing; nor
+/// does one of a task not running yet.
+#[test]
+fn an_interrupt_stops_a_running_turn_once() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let phone = host.s.phone.clone();
+        let task = phone_task(&mut rig, &phone, "AN_I_RUN", start + 3 * HOUR);
+        turn_journaled(&mut rig, &task, "AN_I_RUN").await;
+        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let waiting = phone_task(&mut rig, &phone, "AN_I_WAIT", start + 3 * HOUR);
+        blocked(
+            &mut rig,
+            &waiting,
+            "waiting for an earlier task on this session",
+        )
+        .await;
+        an_inbox(&rig, &an_interrupt(&waiting, None), start + HOUR);
+        an_inbox(&rig, &an_interrupt(&task, None), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert!(pending_write(&rig, &attempt).is_some(), "the Esc");
+        settle(&mut rig).await;
+        rig.until(|r| escs(r) == 1).await;
+        assert!(intents(&rig, &task).is_empty(), "one-shot");
+        assert!(intents(&rig, &waiting).is_empty());
+        turn_interrupted(&mut rig, &task).await;
+        rig.until(|r| stored_record(r, &task).status.state == WorkState::Failed)
+            .await;
+        an_inbox(&rig, &an_interrupt(&task, None), start + HOUR);
+        an_admit(&mut rig);
+        settle(&mut rig).await;
+        passes(&mut rig, 2);
+        assert_eq!(escs(&rig), 1, "nothing for an ended task");
+        assert_eq!(
+            settled(&rig, &task),
+            (WorkState::Failed, TURN_INTERRUPTED.into())
+        );
+    });
+}
+
+/// §3.5, `interrupt` with `rollback` (#265's code path): the running
+/// task's turn gets its Esc, and the rollback task, the phone's through
+/// `direct`, `rollback_of` the task, its provenance the stop's object, is
+/// stored with a durable stop intent in the row's transaction; it runs
+/// after the stopped turn. The same rollback again is a plain interrupt
+/// (no second task, no second Esc); another rollback of the task is
+/// refused whole (`forbidden`, a refusal row, nothing stored).
+#[test]
+fn an_interrupt_with_rollback_stops_and_queues_the_rollback() {
+    use atem_client::session::framing;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let phone = host.s.phone.clone();
+        let task = phone_task(&mut rig, &phone, "AN_RB_RUN", start + 3 * HOUR);
+        turn_journaled(&mut rig, &task, "AN_RB_RUN").await;
+        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let rb = rollback_id();
+        let row = an_inbox(&rig, &an_interrupt(&task, Some(&rb)), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert!(pending_write(&rig, &attempt).is_some(), "the Esc");
+        let r = rollback_record(&rig, &rb).expect("the rollback task stored");
+        assert_eq!(r.principal, PHONE);
+        assert_eq!(r.route_id, hw::DIRECT_ROUTE);
+        assert_eq!(r.rollback_of.clone().unwrap().task_id, task);
+        assert_eq!(r.task.prompt, framing::rollback_line(&task, false));
+        assert_eq!(
+            r.delegated.clone().unwrap().mailbox.unwrap().object_id,
+            row.id
+        );
+        let stops = intents(&rig, &task);
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert_eq!(
+            (&stops[0].attempt_id, &stops[0].reason),
+            (&attempt, &IntentReason::Stop)
+        );
+        settle(&mut rig).await;
+        rig.until(|r| escs(r) == 1).await;
+        // The same request again: a plain interrupt.
+        let tasks = task_count(&rig);
+        let again = an_inbox(&rig, &an_interrupt(&task, Some(&rb)), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_refusal(&rig, &again), None);
+        assert_eq!(task_count(&rig), tasks, "no second task");
+        // Another rollback of it: refused whole.
+        let rb2 = rollback_id();
+        let second = an_inbox(&rig, &an_interrupt(&task, Some(&rb2)), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_refusal(&rig, &second).as_deref(), Some("forbidden"));
+        assert!(rollback_record(&rig, &rb2).is_none());
+        assert_eq!(task_count(&rig), tasks);
+        turn_interrupted(&mut rig, &task).await;
+        turn_journaled(&mut rig, &rb, &framing::rollback_line(&task, true)).await;
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 1);
+        assert_eq!(
+            settled(&rig, &task),
+            (WorkState::Failed, TURN_INTERRUPTED.into())
+        );
+    });
+}
+
+/// §3.5 `interrupt` with `rollback`, the turn not shown running yet (its
+/// prompt just pasted): no Esc can go, so the rollback task is stored with
+/// its durable stop intent, which delivers the Esc once the turn shows.
+/// A task that ended gets its rollback task and no Esc; one that never
+/// started gets nothing.
+#[test]
+fn an_rollback_when_the_turn_isnt_shown_ended_or_never_started() {
+    use atem_client::session::framing;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = nm_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let phone = host.s.phone.clone();
+        let task = phone_task(&mut rig, &phone, "AN_RB_SHOWN", start + 3 * HOUR);
+        turn_journaled(&mut rig, &task, "AN_RB_SHOWN").await;
+        let attempt = stored_record(&rig, &task).status.receipt_id;
+        let waiting = phone_task(&mut rig, &phone, "AN_RB_NEVER", start + 3 * HOUR);
+        blocked(
+            &mut rig,
+            &waiting,
+            "waiting for an earlier task on this session",
+        )
+        .await;
+        let never = rollback_id();
+        an_inbox(&rig, &an_interrupt(&waiting, Some(&never)), start + HOUR);
+        rig.sessions.get_mut(&rig.sid).unwrap().chat_v1 = false;
+        let rb = rollback_id();
+        an_inbox(&rig, &an_interrupt(&task, Some(&rb)), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert!(rollback_record(&rig, &never).is_none(), "never started");
+        assert_eq!(pending_write(&rig, &attempt), None, "no Esc yet");
+        assert!(rollback_record(&rig, &rb).is_some());
+        assert_eq!(intents(&rig, &task)[0].reason, IntentReason::Stop);
+        rig.sessions.get_mut(&rig.sid).unwrap().chat_v1 = true;
+        rig.until(|r| escs(r) == 1).await;
+        turn_interrupted(&mut rig, &task).await;
+        turn_journaled(&mut rig, &rb, &framing::rollback_line(&task, true)).await;
+        complete(&mut rig, &rb).await;
+        // The waiting task runs and ends: its rollback, no Esc.
+        run(&mut rig, &waiting, "AN_RB_NEVER").await;
+        let ended = rollback_id();
+        an_inbox(&rig, &an_interrupt(&waiting, Some(&ended)), start + HOUR);
+        an_admit(&mut rig);
+        let r = rollback_record(&rig, &ended).expect("queued");
+        assert_eq!(r.rollback_of.unwrap().task_id, waiting);
+        assert!(intents(&rig, &waiting).is_empty(), "nothing to stop");
+        turn_journaled(&mut rig, &ended, &framing::rollback_line(&waiting, true)).await;
+        settle(&mut rig).await;
+        assert_eq!(escs(&rig), 1, "never an Esc for an ended task");
+    });
+}
+
+/// §3.5's early stops: a stop whose task isn't here yet is kept, bound to
+/// its sender. The task's admission from the mailbox takes it in its own
+/// transaction: a `cancel` cancels it; an `interrupt` (with or without
+/// rollback) or a `complete` finds it neither running nor awaiting its
+/// result, so the task is queued as it came. A channel `work_enqueue` of
+/// the task by the same native takes it too (item 7's reading): the reply
+/// says `cancelled`. Another native's stop of that task id changes nothing
+/// of the phone's task and stays its own.
+#[test]
+fn an_early_stops_wait_for_their_task_whichever_transport_brings_it() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut host = nm_host(&mut rig, root, &os);
+        // By mail.
+        let (plain, _) = an_task(&rig, "AN_EARLY_MAIL", start + HOUR);
+        let task = plain.task_id().to_owned();
+        an_inbox(&rig, &an_cancel(&task), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert_eq!(
+            an_stops(&rig),
+            [(AN_PHONE.into(), task.clone(), "cancel".into())]
+        );
+        an_inbox(&rig, &plain, start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(
+            settled(&rig, &task),
+            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
+        );
+        assert!(an_stops(&rig).is_empty(), "taken");
+        // By a channel.
+        let (_, req) = an_task(&rig, "AN_EARLY_CHANNEL", start + HOUR);
+        let task = enqueued(&req);
+        an_inbox(&rig, &an_cancel(&task), start + HOUR);
+        an_admit(&mut rig);
+        let answer = status(as_phone(&mut rig, &host.s.phone, &req));
+        assert_eq!(
+            (answer.state, answer.detail.as_str()),
+            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION)
+        );
+        assert!(an_stops(&rig).is_empty());
+        // An interrupt and a complete: taken, nothing changed.
+        let (plain, _) = an_task(&rig, "AN_EARLY_OTHERS", start + HOUR);
+        let task = plain.task_id().to_owned();
+        let rb = rollback_id();
+        an_inbox(&rig, &an_interrupt(&task, Some(&rb)), start + HOUR);
+        an_inbox(
+            &rig,
+            &NativePlain::Complete {
+                task_id: task.clone(),
+                result: ad_snapshot(),
+            },
+            start + HOUR,
+        );
+        an_admit(&mut rig);
+        assert_eq!(an_stops(&rig).len(), 2);
+        an_inbox(&rig, &plain, start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(stored_record(&rig, &task).status.state, WorkState::Queued);
+        assert!(an_stops(&rig).is_empty());
+        assert!(rollback_record(&rig, &rb).is_none());
+        // Another native's cancel of a task id the phone then sends.
+        an_tablet(&mut rig, &mut host);
+        let (plain, _) = an_task(&rig, "AN_EARLY_THEIRS", start + HOUR);
+        let task = plain.task_id().to_owned();
+        an_inbox_from(&rig, AN_TABLET, &an_cancel(&task), start + HOUR, None);
+        an_admit(&mut rig);
+        an_inbox(&rig, &plain, start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(stored_record(&rig, &task).status.state, WorkState::Queued);
+        assert_eq!(
+            an_stops(&rig),
+            [(AN_TABLET.into(), task.clone(), "cancel".into())]
+        );
+    });
+}
+
+/// An early stop applies only while it would be admitted now: its sender's
+/// standing at the head it signed at (a `cancel` signed before the phone
+/// lost `control`, then its task sent once it holds it again, cancels
+/// nothing), and before its expiry on `D` (one expired meanwhile cancels
+/// nothing). The mailbox's minute prune drops an expired one.
+#[test]
+fn an_an_early_stop_that_no_longer_holds_cancels_nothing() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut host = nm_host(&mut rig, root, &os);
+        let (lapsed, _) = an_task(&rig, "AN_EARLY_LAPSED", start + HOUR);
+        an_inbox(&rig, &an_cancel(lapsed.task_id()), start + HOUR);
+        an_admit(&mut rig);
+        let entry = host.s.log.set_native_roles(AN_PHONE, &["view"]);
+        an_carry(&mut rig, &host, entry);
+        let entry = host.s.log.set_native_roles(AN_PHONE, &["control", "view"]);
+        an_carry(&mut rig, &host, entry);
+        let lapsed = an_edit(&lapsed, |_, _, _| {});
+        an_inbox(&rig, &lapsed, start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(
+            stored_record(&rig, lapsed.task_id()).status.state,
+            WorkState::Queued,
+            "signed before control lapsed"
+        );
+        // Expired before its task came.
+        let (late, _) = an_task(&rig, "AN_EARLY_EXPIRED", start + HOUR);
+        an_inbox(&rig, &an_cancel(late.task_id()), start + 1_000);
+        an_admit(&mut rig);
+        assert_eq!(an_stops(&rig).len(), 1);
+        os.pass(2_000);
+        rig.bridge.take_reading();
+        an_inbox(&rig, &late, start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(
+            stored_record(&rig, late.task_id()).status.state,
+            WorkState::Queued
+        );
+        // One kept past its expiry: pruned.
+        let (gone, _) = an_task(&rig, "AN_EARLY_PRUNED", start + HOUR);
+        an_inbox(&rig, &an_cancel(gone.task_id()), start + 3_000);
+        an_admit(&mut rig);
+        assert_eq!(an_stops(&rig).len(), 1);
+        os.pass(2_000);
+        rig.bridge.take_reading();
+        rig.bridge.work.native_mail.pruned_at = None;
+        mb_tick(&mut rig, &mut host, 1_000);
+        assert!(an_stops(&rig).is_empty(), "pruned");
+    });
+}
+
+/// §3.5: at most 32 early stops per native; a 33rd stays in the inbox,
+/// held (holding the phone's starts, as every row does), unchanged pass
+/// after pass, and is kept once one of the 32 is taken by its task.
+#[test]
+fn an_the_33rd_early_stop_stays_held_in_the_inbox() {
+    use crate::runtime::delegated::native_mail_store::MAX_EARLY_STOPS;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let _host = nm_host(&mut rig, root, &os);
+        let (first, _) = an_task(&rig, "AN_33", start + HOUR);
+        an_inbox(&rig, &an_cancel(first.task_id()), start + HOUR);
+        for _ in 1..MAX_EARLY_STOPS {
+            an_inbox(
+                &rig,
+                &an_cancel(&uuid::Uuid::new_v4().to_string()),
+                start + HOUR,
+            );
+        }
+        let last = uuid::Uuid::new_v4().to_string();
+        an_inbox(&rig, &an_cancel(&last), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(an_stops(&rig).len() as u64, MAX_EARLY_STOPS);
+        assert_eq!(an_inbox_rows(&rig), 1, "the 33rd stays");
+        let held = |rig: &LocalRig| -> bool {
+            rig.bridge
+                .work
+                .store
+                .as_ref()
+                .unwrap()
+                .db
+                .query_row("SELECT held FROM native_mailbox_inbox", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert!(held(&rig));
+        assert_eq!(
+            nm_store(&rig).undecided,
+            [AN_PHONE.to_string()].into_iter().collect(),
+            "holding the phone's starts"
+        );
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 1, "still held");
+        // A task takes its stop (its row after the held one: the 33rd
+        // still finds no room in that pass), then the 33rd is kept.
+        an_inbox(&rig, &first, start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(
+            settled(&rig, first.task_id()),
+            (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION.into())
+        );
+        assert_eq!(an_inbox_rows(&rig), 1);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert!(an_stops(&rig).iter().any(|(_, task, _)| *task == last));
+    });
+}
+
+/// §3.3: a row that can't be decided (a store fault on its own record)
+/// never wedges admission: the rows after it, another native's included,
+/// are decided all the same, and it is tried again pass after pass; after
+/// `MAX_ADMIT_FAILURES` tries in a row and a minute on the monotonic clock
+/// since its first failure (never before both) it is settled: a refusal
+/// row `busy`, removed, no record.
+#[test]
+fn an_a_row_that_keeps_failing_is_settled_after_eight_tries_and_a_minute() {
+    use super::super::delegated_admit_pass::MAX_ADMIT_FAILURES;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut host = nm_host(&mut rig, root, &os);
+        an_tablet(&mut rig, &mut host);
+        let (stuck, _) = an_task(&rig, "AN_STUCK", start + HOUR);
+        let row = an_inbox(&rig, &stuck, start + HOUR);
+        rig.bridge
+            .work
+            .store
+            .as_ref()
+            .unwrap()
+            .db
+            .execute_batch(&format!(
+                "CREATE TRIGGER an_fault BEFORE INSERT ON work WHEN NEW.id = '{}'
+                BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;",
+                stuck.task_id()
+            ))
+            .unwrap();
+        let next = uuid::Uuid::new_v4().to_string();
+        an_inbox_from(&rig, AN_TABLET, &an_cancel(&next), start + HOUR, None);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 1, "the next row decided");
+        assert_eq!(an_stops(&rig).len(), 1);
+        for _ in 1..MAX_ADMIT_FAILURES + 4 {
+            an_admit(&mut rig);
+        }
+        assert_eq!(an_inbox_rows(&rig), 1, "not within a minute");
+        rig.bridge.clock.skip(59_000);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 1, "not within a minute");
+        rig.bridge.clock.skip(1_000);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0, "settled");
+        assert_eq!(an_refusal(&rig, &row).as_deref(), Some("busy"));
+        assert!(an_record(&rig, stuck.task_id()).is_none());
+        assert!(rig.bridge.work.native_admit_failures.is_empty());
+    });
+}
+
+/// §3.3: a row's admission and its removal are one `BEGIN IMMEDIATE`
+/// transaction, so no crash can come between them. Shown by a removal that
+/// can't be written (a trigger aborts it): the record the admission wrote
+/// in that transaction is rolled back with it (no task), the row stays and
+/// is tried again; once the removal writes, the task is admitted once.
+#[test]
+fn an_a_rows_admission_and_its_removal_commit_together() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let _host = nm_host(&mut rig, root, &os);
+        let (plain, _) = an_task(&rig, "AN_ATOMIC", start + HOUR);
+        an_inbox(&rig, &plain, start + HOUR);
+        let db = |rig: &LocalRig, sql: &str| {
+            rig.bridge
+                .work
+                .store
+                .as_ref()
+                .unwrap()
+                .db
+                .execute_batch(sql)
+                .unwrap()
+        };
+        db(
+            &rig,
+            "CREATE TRIGGER an_keep BEFORE DELETE ON native_mailbox_inbox
+            BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;",
+        );
+        an_admit(&mut rig);
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 1);
+        assert!(an_record(&rig, plain.task_id()).is_none(), "rolled back");
+        db(&rig, "DROP TRIGGER an_keep");
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert_eq!(
+            stored_record(&rig, plain.task_id()).status.state,
+            WorkState::Queued
+        );
+    });
+}
+
+/// §3.3: while hosting is paused the rows wait (host work's pass admits
+/// nothing then); once hosting is back the next pass admits them.
+#[test]
+fn an_rows_wait_while_hosting_is_paused() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let _host = nm_host(&mut rig, root, &os);
+        let (plain, _) = an_task(&rig, "AN_PAUSED", start + HOUR);
+        an_inbox(&rig, &plain, start + HOUR);
+        rig.bridge.work.config.enabled = false;
+        passes(&mut rig, 3);
+        assert_eq!(an_inbox_rows(&rig), 1, "waits");
+        assert!(an_record(&rig, plain.task_id()).is_none());
+        rig.bridge.work.config.enabled = true;
+        passes(&mut rig, 1);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert!(an_record(&rig, plain.task_id()).is_some());
+    });
+}
+
+/// §3.8: a host at a newer trust generation answers a request naming the
+/// old `host` `stale_target`: the phone's `work_enqueue` and `work_cancel`
+/// built for generation 0 here, before any other check.
+#[test]
+fn an_a_request_naming_an_older_generation_is_stale() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let _host = nm_host(&mut rig, root, &os);
+        let (_, mut req) = an_task(&rig, "AN_STALE", start + HOUR);
+        let mut old = rig.bridge.work_host();
+        old.host_trust_gen -= 1;
+        if let hw::Request::Enqueue { host, .. } = &mut req {
+            *host = old.clone();
+        }
+        let cancel = Q::Cancel(&enqueued(&req)).request(old);
+        for request in [&req, &cancel] {
+            let answer = rig.bridge.work_request(
+                "att-phone",
+                request,
+                &mut Cx {
+                    client: &rig.app.astation_client,
+                    sessions: &mut rig.sessions,
+                },
+            );
+            assert_eq!(answer, Err("stale_target".into()));
+        }
+        assert!(an_record(&rig, &enqueued(&req)).is_none());
+    });
+}

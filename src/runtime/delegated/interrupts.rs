@@ -75,6 +75,12 @@
 //!   started gets nothing. The rollback task's record is the request's: the
 //!   same request again gets the answer it holds, with nothing written or
 //!   queued again (`rollback_again`).
+//! - **A native's `interrupt` from its native mailbox**
+//!   (designs/offline-tasks.md §3.5) takes the same path: the same checks
+//!   (`interrupt_plan`), the same rollback task and stop intent
+//!   (`store_rollback`, in the inbox row's own transaction), the same Esc
+//!   (`interrupt_now`, once that commits). Its answer goes nowhere
+//!   (`admit_native.rs`).
 use super::*;
 use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
 use crate::runtime::delegated::authority::interrupter;
@@ -554,10 +560,11 @@ impl HostBridge {
     /// the attempt now, a task that never started (answered `not running`,
     /// nothing done: [`Interrupt::NotRunning`]), and the rollback task
     /// checked as a `work_enqueue` of `a` ([`HostBridge::rollback_task`])
-    /// with room for it. Split from its effects ([`HostBridge::interrupt_now`],
-    /// [`HostBridge::store_rollback`]) so a caller can store the rollback
-    /// task in a transaction of its own: a channel's Esc goes first and its
-    /// rollback task is stored after.
+    /// with room for it. Shared by a channel's `work_interrupt` and a
+    /// native's `interrupt` from its native mailbox (designs/offline-tasks.md
+    /// §3.5), which differ only in their order: a channel's Esc goes first
+    /// and its rollback task is stored after; a mailbox's rollback task is
+    /// stored with the row's removal, and its Esc goes after that commits.
     pub(super) fn interrupt_plan(
         &mut self,
         a: &Sender,

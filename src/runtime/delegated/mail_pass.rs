@@ -178,7 +178,7 @@ impl HostBridge {
         }
     }
 
-    fn mail_observe_of(&mut self, kind: MailboxKind) {
+    pub(super) fn mail_observe_of(&mut self, kind: MailboxKind) {
         if !self.mailbox_runs(kind) || self.station.is_none() {
             return;
         }
@@ -427,13 +427,13 @@ impl HostBridge {
         }
         self.mail_observe_of(kind);
         // Admission takes what the page opened on the next pass (host
-        // senders'; the native mailbox's admission is §8 row 6's).
-        if kind == MailboxKind::Host
-            && matches!(&committed, Ok(Commit::Committed(c)) if !c.decided.is_empty())
-        {
+        // senders' and natives', designs/offline-tasks.md §3.3).
+        if matches!(&committed, Ok(Commit::Committed(c)) if !c.decided.is_empty()) {
             self.work.admit_due = true;
             // And the sending host's results back what it kept.
-            self.work.results_due = true;
+            if kind == MailboxKind::Host {
+                self.work.results_due = true;
+            }
         }
         let Some(station) = self.station.as_mut() else {
             return;
@@ -621,11 +621,8 @@ impl HostBridge {
         match judged {
             Ok(decided) => {
                 self.mail_state(kind).rejudged = Some(key);
-                // Admission takes what opened on the next pass (host
-                // senders'; the native mailbox's is §8 row 6's).
-                if kind == MailboxKind::Host {
-                    self.work.admit_due |= !decided.is_empty();
-                }
+                // Admission takes what opened on the next pass.
+                self.work.admit_due |= !decided.is_empty();
             }
             Err(error) => log_limited(&UNJUDGED[slot(kind)], || {
                 format!(
@@ -676,7 +673,11 @@ impl HostBridge {
                     crate::runtime::delegated::results_back::prune_replies(&store.db, now_ms)
                 })
                 .map(drop),
-            MailboxKind::Native => mailbox_store::prune_in(store, kind, now_ms).map(drop),
+            // Admission's early stops past their expiry too (offline-
+            // tasks.md §3.5).
+            MailboxKind::Native => mailbox_store::prune_in(store, kind, now_ms)
+                .and_then(|_| native_mail_store::prune_stops(&store.db, now_ms))
+                .map(drop),
         };
         if let Err(error) = pruned {
             log_limited(&UNPRUNED[slot(kind)], || {
