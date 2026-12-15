@@ -936,7 +936,7 @@ fn rb_restart(rig: &mut LocalRig, root: &Path, os: &ManualOs) {
         .pairing;
     rig.bridge.pairing = Some(pairing);
     rig.bridge.start_view().now_d_ms = Some(host_now().wall_ms);
-    let mut station = Station::with_senders(true);
+    let mut station = Station::with_features(true, false);
     station.sync_link(Some(1), 1, || LinkKind::Routed, || Some(ORIGIN.into()));
     rig.bridge.station = Some(station);
     rig.bridge.station_identity();

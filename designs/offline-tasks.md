@@ -503,7 +503,10 @@ may ask again before it shows a task as refused.
   or off: a native's offline objects then expire on the Station.
 - **Listed in the welcome** beside `host.delegated`, and **announced** in
   `host_features` after each verified route proof, with `host.senders` when
-  that is on (`src/session_protocol/r9/route.rs:980`).
+  that is on (`src/session_protocol/r9/route.rs:980`). (As built, §8 row 4:
+  only the welcome needs hosting on; the start decides the feature, so a
+  host with hosting paused still announces it and keeps its key
+  reconciled, as `host.senders`'s do.)
 - **It brings the host encryption key's machinery**, today `host.senders`'s
   only: the key made at a start that finds none
   (`src/runtime/host_bridge.rs:882-893`), the commit watch's stamp
@@ -513,7 +516,8 @@ may ask again before it shows a task as refused.
   `Host key:`. They run when `host.senders` or `host.native_mail` runs.
 - **A new `HostFeatures::native_mail`** (`src/runtime/test_hooks.rs:178-200`),
   true with `delegated` in the on mode; the debug hook gains
-  `host.native_mail` to turn it off for tests of the old behaviour.
+  `host.native_mail` to turn it off for tests of the old behaviour (built
+  as `-host.native_mail`; see the status line).
 
 ### 3.2 Reading the native mailbox
 

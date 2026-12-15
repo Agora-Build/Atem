@@ -2014,9 +2014,10 @@ impl HostBridge {
         if Instant::now() >= self.work.read_due {
             self.take_reading();
         }
-        // Host senders' encryption key brought to the committed list (a
-        // rotation's promotion, a retirement at its deadline), hosting on
-        // or off, before anything of the pass opens mail.
+        // The host encryption key (`host.senders` or `host.native_mail`)
+        // brought to the committed list (a rotation's promotion, a
+        // retirement at its deadline), hosting on or off, before anything
+        // of the pass opens mail.
         self.host_key_pass();
         let identity = self.work_host();
         // A stop always wins (ruling T27a): while hosting is paused the r9

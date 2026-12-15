@@ -57,7 +57,7 @@ fn mb_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
     rig.bridge.pairing = Some(pairing);
     // `D` and the clock as a pass reads them (the manual OS's).
     rig.bridge.take_reading();
-    let mut station = Station::with_senders(true);
+    let mut station = Station::with_features(true, false);
     station.sync_link(Some(1), 1, || LinkKind::Routed, || Some(ORIGIN.into()));
     rig.bridge.station = Some(station);
     rig.bridge.station_identity();

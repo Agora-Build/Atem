@@ -2069,7 +2069,7 @@ fn an_identity_change_on_the_live_link_sends_no_done_under_the_new_identity() {
 fn without_host_senders_heads_mailbox_is_refused_and_no_mailbox_table_is_made() {
     use support::station::{HOST_NATIVE_MAIL, HOST_SENDERS};
     let rig = Rig::start(Via::Relay, Hook::Delegated);
-    let to = Receiver::other(HOST, 1, "the host's key, never made");
+    let to = Receiver::other(HOST, 1, "a key the host doesn't hold");
     rig.put(&rig.sender.request(&to, rig.log.log.head(), "A"));
     let native_mail = atem_client::host_features::HostFeatures::new(&[HOST_NATIVE_MAIL])
         .unwrap()

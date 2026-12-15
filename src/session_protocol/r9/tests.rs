@@ -4831,6 +4831,32 @@ mod delegated_work_ops {
                 "{hook} hosting {hosting}: {features:?}"
             );
         }
+        // Native mail alone, hosting on: a manager's `host_senders_status`
+        // still reads `disabled`.
+        rig.engine.set_delegated_features(true, false);
+        rig.engine.set_senders_feature(false);
+        rig.engine.set_native_mail_feature(true);
+        rig.engine.enable_host_work(true);
+        rig.advance(1000);
+        rig.connect(
+            "ch-nm-mac",
+            Identity::native(r9log::MAC, r9log::auth(r9log::MAC)),
+        );
+        assert!(
+            welcome(&mut rig, "ch-nm-mac")
+                .features
+                .iter()
+                .any(|f| f == NATIVE_MAIL_FEATURE)
+        );
+        let mono = rig.now.host.mono_ms;
+        let (id, request) = rig.attached("ch-nm-mac").host_senders_status(mono).unwrap();
+        rig.send_frame("ch-nm-mac", &request);
+        assert!(matches!(
+            &rig.events("ch-nm-mac")[..],
+            [CEvent::HostSendersStatus(result)]
+                if result.re == id
+                    && result.state == atem_client::session::host_senders_status::State::Disabled
+        ));
         // Handed native mail without `host.delegated`: not listed.
         rig.engine.set_delegated_features(false, false);
         rig.engine.set_senders_feature(false);

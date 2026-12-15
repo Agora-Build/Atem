@@ -218,17 +218,10 @@ fn call_name(call: RefusedCall) -> &'static str {
 
 impl Station {
     /// A host's link without `host.senders` (tests; the bridge says which:
-    /// [`Station::with_senders`]).
+    /// [`Station::with_features`]).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new() -> Station {
         Station::default()
-    }
-
-    /// A Station link of a host that runs `host.senders` (`senders`), or
-    /// not ([`Station::new`]), without `host.native_mail`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn with_senders(senders: bool) -> Station {
-        Station::with_features(senders, false)
     }
 
     /// A Station link of a host that runs `host.senders` (`senders`) and
@@ -825,7 +818,7 @@ mod tests {
         assert_eq!(s.dump()["unread"], 0);
 
         // Without `host.native_mail` (senders alone, or neither): refused.
-        for mut s in [Station::with_senders(true), Station::new()] {
+        for mut s in [Station::with_features(true, false), Station::new()] {
             up(&mut s, 1);
             assert_eq!(
                 s.receive(&heads_with_mailboxes(5, None, native), None, None),
@@ -846,7 +839,7 @@ mod tests {
     /// before.
     #[test]
     fn heads_carry_the_mailbox_head_only_with_host_senders() {
-        let mut s = Station::with_senders(true);
+        let mut s = Station::with_features(true, false);
         up(&mut s, 1);
         assert!(matches!(
             s.receive(&heads_with_mailbox(5, Some((MAILBOX, 12))), None, None),
@@ -909,7 +902,7 @@ mod tests {
         .to_string();
         let not_strict = wire.replacen(r#""head":0"#, r#""head":0.5"#, 1);
         let extra = done.replacen('{', r#"{"extra":1,"#, 1);
-        let mut s = Station::with_senders(true);
+        let mut s = Station::with_features(true, false);
         up(&mut s, 1);
         assert_eq!(
             s.receive(&wire, None, None),
@@ -941,7 +934,7 @@ mod tests {
     #[test]
     fn an_identity_change_retires_the_mailbox_calls() {
         use crate::runtime::delegated::mailbox::{Observed, PageCheck};
-        let mut s = Station::with_senders(true);
+        let mut s = Station::with_features(true, false);
         s.on_identity(identity(1));
         up(&mut s, 1);
         let observed = |generation| Observed {

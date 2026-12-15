@@ -1424,6 +1424,11 @@ mod tests {
         ] {
             assert_eq!(parse(value).host_key(), key, "{value}");
             assert_eq!(parse(value).announced(), announced, "{value}");
+            // What the route announces: the shared builder takes it whole.
+            assert!(
+                atem_client::host_features::HostFeatures::new(&parse(value).announced()).is_ok(),
+                "{value}"
+            );
         }
         // Controls only: neither.
         let controls = HostFeatures {

@@ -977,14 +977,37 @@ impl LinkRoute {
     /// reply the route didn't count (a duplicate, an earlier proof's),
     /// nothing on a socket where this host's identity changed
     /// ([`LinkRoute::retired`]), and nothing with no name to announce (a
-    /// host that isn't opted in, or runs neither).
-    pub fn announcement(&self, verdict: Option<&RouteResult>, names: &[&str]) -> Option<String> {
-        (!names.is_empty()
-            && !self.retired()
-            && matches!(verdict, Some(RouteResult::Routed { .. })))
-        .then(|| atem_client::host_features::HostFeatures::new(names))
-        .and_then(Result::ok)
-        .map(|features| features.to_json())
+    /// host that isn't opted in, or runs neither). A name the shared
+    /// builder refuses (one breaking the name rule, a duplicate, a ninth:
+    /// never one this build defines, `HostFeatures::announced`'s test) is
+    /// left out with a runtime.log line, never the whole announcement, so
+    /// it can't silently take `host.senders`' with it.
+    pub fn announcement(
+        &mut self,
+        verdict: Option<&RouteResult>,
+        names: &[&str],
+    ) -> Option<String> {
+        use atem_client::host_features::HostFeatures;
+        if names.is_empty()
+            || self.retired()
+            || !matches!(verdict, Some(RouteResult::Routed { .. }))
+        {
+            return None;
+        }
+        let mut kept: Vec<&str> = Vec::with_capacity(names.len());
+        for name in names {
+            kept.push(name);
+            if HostFeatures::new(&kept).is_err() {
+                kept.pop();
+                self.write(format!(
+                    "host_features: {name:?} left out (the announcement's builder refuses it)"
+                ));
+            }
+        }
+        HostFeatures::new(&kept)
+            .ok()
+            .filter(|_| !kept.is_empty())
+            .map(|features| features.to_json())
     }
 
     /// The verdict for the link's latest proof came at `now`.
@@ -2925,5 +2948,53 @@ mod tests {
             relay.retire();
             assert_eq!(relay.announcement(verdict.as_ref(), names), None, "retired");
         }
+    }
+
+    /// A name the shared builder refuses (one breaking the name rule, a
+    /// duplicate) is left out of the announcement with a runtime.log line;
+    /// the others still go, `host.senders` included (review of row 4, M2).
+    /// Nothing at all only when no name is left.
+    #[test]
+    fn a_name_the_builder_refuses_is_left_out_not_the_announcement() {
+        use atem_client::host_features::HostFeatures;
+        let mut log = TestLog::genesis("acct-1", &secret("route astation"));
+        log.add_host("host-1", 1, &secret("route host"));
+        let head = log.log.head();
+        let t0 = Instant::now();
+        let at = |ms| after(t0, ms);
+        let mut relay = LinkRoute::new(ready(&log), ROOM, "atem-x");
+        assert!(relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        let verdict = relay.on_reply_at(&ok("host-1", head), at(1_000));
+        let sent = relay.announcement(
+            verdict.as_ref(),
+            &[
+                "host.senders",
+                "Not A Name",
+                "host.senders",
+                "host.native_mail",
+            ],
+        );
+        assert_eq!(
+            sent,
+            Some(
+                HostFeatures::new(&["host.senders", "host.native_mail"])
+                    .unwrap()
+                    .to_json()
+            )
+        );
+        let left_out: Vec<_> = relay
+            .written
+            .iter()
+            .filter(|line| line.starts_with("host_features: "))
+            .cloned()
+            .collect();
+        assert_eq!(
+            left_out,
+            [
+                "host_features: \"Not A Name\" left out (the announcement's builder refuses it)",
+                "host_features: \"host.senders\" left out (the announcement's builder refuses it)",
+            ]
+        );
+        assert_eq!(relay.announcement(verdict.as_ref(), &["Not A Name"]), None);
     }
 }

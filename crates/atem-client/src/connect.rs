@@ -1218,9 +1218,9 @@ impl Attached {
     /// ([`crate::session::r9::host_enc_key_get`]). Only to a host that
     /// advertised `host.senders` or `host.native_mail`, either of which
     /// brings the key (designs/offline-tasks.md §3.1; "host feature not
-    /// available" otherwise: nothing is sealed). The answer, a `host_enc_key` of this channel's
-    /// host at its trust generation, arrives as a `session`
-    /// [`Event::Family`] message (read it with
+    /// available" otherwise: nothing is sealed). The answer, a
+    /// `host_enc_key` of this channel's host at its trust generation,
+    /// arrives as a `session` [`Event::Family`] message (read it with
     /// [`crate::session::r9::HostEncKey::from_data`]).
     pub fn send_host_enc_key_get(
         &mut self,
@@ -1264,8 +1264,9 @@ impl Attached {
     /// which gets the same pending key, as does any other manager's request
     /// while that key is pending. Only to a host that advertised
     /// `host.senders` or `host.native_mail` ("host feature not available"
-    /// otherwise: nothing is sealed). The answer, a `host_enc_key` echoing this request's `id` and
-    /// `request_id` with `state: "pending"`, of this channel's host at its
+    /// otherwise: nothing is sealed). The answer, a `host_enc_key` echoing
+    /// this request's `id` and `request_id` with `state: "pending"`, of
+    /// this channel's host at its
     /// trust generation, arrives as a `session` [`Event::Family`] message
     /// (read it with [`crate::session::r9::HostEncKey::from_data`]). Verify
     /// its `enc_sig` against the manager's own log, and run `check_change`
