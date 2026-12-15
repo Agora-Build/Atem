@@ -26,7 +26,6 @@
 //! only: no fetch logged), up to the first scope not granted; a value is
 //! fetched only for the name and scope the read returns.
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use atem_client::credentials::base_url::{DEFAULT_UPSTREAM, base_url_ok, key_ok};
 use atem_client::credentials::read::{
@@ -35,7 +34,7 @@ use atem_client::credentials::read::{
 };
 use atem_client::credentials::statements::Row;
 use atem_client::credentials::value::{C1, ct_hash};
-use atem_client::credentials::verify::{Device, VerifiedGrant, verify_row};
+use atem_client::credentials::verify::{Device, VerifiedGrant, verify_grant, verify_row};
 use atem_client::credentials::{CredResult, Floor, Refusal, RefusalClass, Scope};
 use atem_client::encoding::Hash32;
 use atem_client::membership::Membership;
@@ -47,7 +46,7 @@ use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::{CRED_LOCKED, Coded, CredNameRow, CredScope, LIST_UNAVAILABLE};
 use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
-use crate::memory::trust::TrustStore;
+use crate::paths::CredPaths;
 
 /// `cred_unavailable`: anything that can clear without a change to the
 /// account's Credentials (exit 1).
@@ -315,45 +314,64 @@ struct Manifests {
 /// One read's state once `GET device` was taken.
 struct Opened {
     grants: ReadGrants,
-    /// Each verified grant's statement bytes and wire, to hand the cred
-    /// agent the grant this read verified.
-    wires: Vec<(Vec<u8>, GrantWire)>,
+    /// The wire of each grant `grants` holds, in its order: what the cred
+    /// agent is handed for the grant this read verified.
+    wires: Vec<GrantWire>,
     directory: VerifiedDirectory,
     /// The directory was fetched once more (a manifest above its pin).
     refetched: bool,
 }
 
 impl Opened {
-    fn wire_of(&self, grant: &VerifiedGrant) -> GrantWire {
-        let bytes = grant.grant().encode();
-        self.wires
+    /// The wire of `grant`, one of `grants`' own (found by its place).
+    fn wire_of(&self, grant: &VerifiedGrant) -> Result<GrantWire, Failure> {
+        self.grants
+            .grants()
             .iter()
-            .find(|(statement, _)| *statement == bytes)
-            .map(|(_, wire)| wire.clone())
-            .expect("a verified grant is one of the response's")
+            .position(|g| std::ptr::eq(g, grant))
+            .and_then(|i| self.wires.get(i))
+            .cloned()
+            .ok_or_else(|| Failure::unavailable("a grant this read verified isn't one it holds"))
     }
 }
 
+/// Where a scope stands in a read.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one a scope of a read, moved once; boxing adds an allocation for nothing"
+)]
+enum Reached {
+    /// Not in the directory: the order passes it over.
+    NotInDirectory,
+    /// Its manifest, exactly its pin, and this read's grant for it.
+    Pinned(PinnedManifest, GrantWire),
+    /// The directory fetched again names another index key: every hmac of
+    /// the read is computed again under its index grant, and the scope
+    /// tried again.
+    Rotated,
+}
+
 /// A read's inputs: the host's committed device list (it judges every
-/// signer), this device (`device_id` and pinned `device_pub`),
-/// `cred/state.json` (the floor), the Station and the cred agent.
+/// signer), this device (`device_id` and pinned `device_pub`), the cred
+/// directory (the floor, `cred/cred_floors.json` under `state.lock`), the
+/// Station and the cred agent.
 pub struct Reader<'a> {
     pub list: &'a Membership,
     pub device: &'a Device,
-    pub state: &'a Path,
+    pub cred: &'a CredPaths,
     pub station: &'a dyn CredStation,
     pub agent: &'a dyn CredAgentApi,
 }
 
 impl Reader<'_> {
-    /// One step on the account's floor, under `cred/state.json`'s lock
-    /// (written before it returns when it moved).
+    /// One step on the account's floor, under `state.lock` (written before
+    /// it returns when it rose).
     fn floor<T>(&self, step: impl FnOnce(Floor) -> (Floor, T)) -> Result<T, Failure> {
-        match TrustStore::advance_cred_floor(self.state, self.list.account_id(), step) {
+        match super::floors::advance(self.cred, self.list.account_id(), step) {
             Ok(Ok(out)) => Ok(out),
             Ok(Err(refusal)) => Err(Failure::refusal(refusal)),
             Err(error) => Err(Failure::unavailable(format!(
-                "the credentials floor in cred/state.json: {error:#}"
+                "the credentials floor in cred/cred_floors.json: {error:#}"
             ))),
         }
     }
@@ -362,38 +380,55 @@ impl Reader<'_> {
     /// checked against it and recorded.
     fn open(&self) -> Result<Opened, Failure> {
         let view = self.station.device().map_err(Failure::station)?;
+        // The grants that verify, in the order received, each with its
+        // wire (a grant that doesn't decode or verify is ignored).
         let mut signed = Vec::new();
         let mut wires = Vec::new();
         for grant in view.grants {
-            // A grant that doesn't decode is ignored, as one that doesn't
-            // verify.
-            if let Ok(s) = signed_of(&grant.signed) {
-                wires.push((s.statement.clone(), grant));
+            if let Ok(s) = signed_of(&grant.signed)
+                && verify_grant(self.list, self.device, &s.statement, &s.signature).is_ok()
+            {
                 signed.push(s);
+                wires.push(grant);
             }
         }
         let grants = ReadGrants::verify(self.list, self.device, &signed);
+        if grants.grants().len() != wires.len() {
+            return Err(Failure::unavailable(
+                "the grants verified twice gave two answers",
+            ));
+        }
         let directory = view.directory.as_ref().map(signed_of).transpose()?;
-        let checked = self.floor(|kept| {
+        let (checked, raised) = self.floor(|kept| {
             let raised = match grants.raise(kept) {
                 Ok(raised) => raised,
-                Err(refusal) => return (kept, Err(refusal)),
+                Err(refusal) => return (kept, (Err(refusal), kept.counter())),
             };
             match &directory {
-                None => (raised, Ok(None)),
+                None => (raised, (Ok(None), raised.counter())),
                 Some(d) => {
                     let (next, checked) = check_directory(self.list, raised, d);
-                    (next, checked.map(Some))
+                    (next, (checked.map(Some), raised.counter()))
                 }
             }
         })?;
-        let directory = checked.map_err(Failure::refusal)?.ok_or_else(|| {
-            Failure::new(
-                3,
-                RefusalClass::NoGrant.code(),
-                "this device has no credentials grant yet (the Station holds no credentials directory for this account)",
-            )
-        })?;
+        let directory = match checked.map_err(Failure::refusal)? {
+            Some(directory) => directory,
+            // A verified grant (its `dir_counter` is at least 1) or this
+            // host's floor shows a directory existed: withheld.
+            None if raised > 0 => {
+                return Err(Failure::unavailable(
+                    "the Station sent no credentials directory, but this read's grants or this host's floor show one exists: it withholds it",
+                ));
+            }
+            None => {
+                return Err(Failure::new(
+                    3,
+                    RefusalClass::NoGrant.code(),
+                    "this device has no credentials grant yet (the Station holds no credentials directory for this account)",
+                ));
+            }
+        };
         Ok(Opened {
             grants,
             wires,
@@ -411,7 +446,7 @@ impl Reader<'_> {
                 format!("this device has no credentials grant yet ({})", r.reason),
             )
         })?;
-        Ok(opened.wire_of(grant))
+        opened.wire_of(grant)
     }
 
     /// Each scope's `scope_hmac` and the `name_hmac` of each name in it.
@@ -421,6 +456,15 @@ impl Reader<'_> {
         scopes: &[Scope],
         names: &[&str],
     ) -> Result<Vec<(Hash32, Vec<Hash32>)>, Failure> {
+        // The agent's bounds, a local limit: never an integrity failure.
+        if scopes.len() > crate::memory::cred_keys::MAX_SCOPES
+            || names.len() > crate::memory::cred_keys::MAX_NAMES
+        {
+            return Err(Failure::unavailable(format!(
+                "more than {} scopes to read at once: this host knows too many projects to list them all (`atem cred list` without --all lists the current one)",
+                crate::memory::cred_keys::MAX_SCOPES
+            )));
+        }
         let asked: Vec<CredScope> = scopes.iter().map(CredScope::from).collect();
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         let answered = self
@@ -456,7 +500,7 @@ impl Reader<'_> {
             return Ok(None);
         };
         let grant = opened.grants.scope_grant(pin).map_err(Failure::refusal)?;
-        Ok(Some(opened.wire_of(grant)))
+        opened.wire_of(grant).map(Some)
     }
 
     /// One `POST read` for the manifests `order` may need: each scope in
@@ -490,10 +534,13 @@ impl Reader<'_> {
     }
 
     /// `GET device` once more, for a manifest above its pin: the directory
-    /// checked against the floor (and recorded), this read's index grant at
-    /// its `index_kid` (exit 3), and the manifests asked before dropped (the
-    /// next scope asks again, against the new pins).
-    fn refetch(&self, opened: &mut Opened, manifests: &mut Manifests) -> Result<(), Failure> {
+    /// checked against the floor (and recorded), the manifests asked before
+    /// dropped (the next scope asks again, against the new pins). Whether
+    /// it names another index key (a rotation): then this read must hold
+    /// the index grant at the new `index_kid`, else exit 1 (the Station
+    /// serves the new grants with the new directory: a read again clears
+    /// it), and its hmacs are computed again under it.
+    fn refetch(&self, opened: &mut Opened, manifests: &mut Manifests) -> Result<bool, Failure> {
         let view = self.station.device().map_err(Failure::station)?;
         let directory = view
             .directory
@@ -501,15 +548,27 @@ impl Reader<'_> {
             .ok_or_else(|| Failure::unavailable("the directory fetched again didn't come"))
             .and_then(signed_of)?;
         let checked = self.floor(|kept| check_directory(self.list, kept, &directory))?;
+        let before = opened.directory.index_kid.clone();
         opened.directory = checked.map_err(Failure::refusal)?;
         opened.refetched = true;
-        self.index(opened)?;
         *manifests = Manifests::default();
-        Ok(())
+        if opened.directory.index_kid == before {
+            return Ok(false);
+        }
+        opened
+            .grants
+            .index_grant(&opened.directory)
+            .map_err(|_| {
+                Failure::unavailable(format!(
+                    "the directory fetched again names a new index key ({}) this read holds no grant for; read again",
+                    opened.directory.index_kid
+                ))
+            })?;
+        Ok(true)
     }
 
     /// The pinned manifest of `scope_hmac` and the scope grant this read
-    /// holds for it: `None` when the scope isn't in the directory. A granted
+    /// holds for it (`Reached`). A granted
     /// scope's manifest that doesn't come is exit 1, never a fallback; a
     /// manifest above its pin fetches the directory once more and must be
     /// exactly the new pin.
@@ -518,9 +577,9 @@ impl Reader<'_> {
         opened: &mut Opened,
         manifests: &mut Manifests,
         scope_hmac: &Hash32,
-    ) -> Result<Option<(PinnedManifest, GrantWire)>, Failure> {
+    ) -> Result<Reached, Failure> {
         let Some(mut grant) = self.reach(opened, scope_hmac)? else {
-            return Ok(None);
+            return Ok(Reached::NotInDirectory);
         };
         if !manifests.asked.contains(&scope_hmac.0) {
             self.fetch_manifests(manifests, &[*scope_hmac])?;
@@ -536,9 +595,11 @@ impl Reader<'_> {
         {
             ManifestPin::Pinned(m) => m,
             ManifestPin::AbovePin(_) if !opened.refetched => {
-                self.refetch(opened, manifests)?;
+                if self.refetch(opened, manifests)? {
+                    return Ok(Reached::Rotated);
+                }
                 let Some(again) = self.reach(opened, scope_hmac)? else {
-                    return Ok(None);
+                    return Ok(Reached::NotInDirectory);
                 };
                 grant = again;
                 match check_manifest(self.list, &opened.directory, scope_hmac, &manifest)
@@ -550,7 +611,7 @@ impl Reader<'_> {
             }
             ManifestPin::AbovePin(_) => return Err(above_pin()),
         };
-        Ok(Some((pinned, grant)))
+        Ok(Reached::Pinned(pinned, grant))
     }
 
     /// The value of `name_hmac` in a pinned manifest that lists it: its
@@ -588,28 +649,36 @@ impl Reader<'_> {
     /// lists it, by "Reading"'s rules.
     pub fn get(&self, order: &[Scope], name: &str) -> Result<Found, Failure> {
         let mut opened = self.open()?;
-        let index = self.index(&opened)?;
-        let hmacs = self.hmacs(&index, order, &[name])?;
-        let scopes: Vec<Hash32> = hmacs.iter().map(|(s, _)| *s).collect();
-        let mut manifests = self.prefetch(&opened, &scopes)?;
-        for (scope, (scope_hmac, names)) in order.iter().zip(&hmacs) {
-            let Some((manifest, grant)) = self
-                .scope_manifest(&mut opened, &mut manifests, scope_hmac)
+        let mut hmacs = self.hmacs(&self.index(&opened)?, order, &[name])?;
+        let mut manifests = self.prefetch(&opened, &scopes_of(&hmacs))?;
+        let mut i = 0;
+        while let Some(scope) = order.get(i) {
+            let (scope_hmac, names) = hmacs[i].clone();
+            match self
+                .scope_manifest(&mut opened, &mut manifests, &scope_hmac)
                 .map_err(|f| f.at(scope))?
-            else {
-                continue;
-            };
-            if manifest.entry(&names[0]).is_none() {
-                continue;
+            {
+                Reached::Rotated => {
+                    // Every scope decided again, under the new directory.
+                    hmacs = self.hmacs(&self.index(&opened)?, order, &[name])?;
+                    i = 0;
+                    continue;
+                }
+                Reached::NotInDirectory => {}
+                Reached::Pinned(manifest, grant) => {
+                    if manifest.entry(&names[0]).is_some() {
+                        let (row, value) = self
+                            .value(&manifest, &grant, &names[0])
+                            .map_err(|f| f.at(scope))?;
+                        return Ok(Found {
+                            scope: scope.clone(),
+                            version: row.version,
+                            value,
+                        });
+                    }
+                }
             }
-            let (row, value) = self
-                .value(&manifest, &grant, &names[0])
-                .map_err(|f| f.at(scope))?;
-            return Ok(Found {
-                scope: scope.clone(),
-                version: row.version,
-                value,
-            });
+            i += 1;
         }
         Err(Failure::not_found())
     }
@@ -620,26 +689,36 @@ impl Reader<'_> {
     /// isn't granted stops the listing, as it stops `get` (exit 3).
     pub fn list(&self, order: &[Scope]) -> Result<Vec<ListedScope>, Failure> {
         let mut opened = self.open()?;
-        let index = self.index(&opened)?;
-        let hmacs = self.hmacs(&index, order, &[])?;
-        let scopes: Vec<Hash32> = hmacs.iter().map(|(s, _)| *s).collect();
-        let mut manifests = self.prefetch(&opened, &scopes)?;
+        let mut hmacs = self.hmacs(&self.index(&opened)?, order, &[])?;
+        let mut manifests = self.prefetch(&opened, &scopes_of(&hmacs))?;
         let mut out = Vec::new();
-        for (scope, scope_hmac) in order.iter().zip(&scopes) {
-            let Some((manifest, grant)) = self
-                .scope_manifest(&mut opened, &mut manifests, scope_hmac)
+        let mut i = 0;
+        while let Some(scope) = order.get(i) {
+            let scope_hmac = hmacs[i].0;
+            match self
+                .scope_manifest(&mut opened, &mut manifests, &scope_hmac)
                 .map_err(|f| f.at(scope))?
-            else {
-                continue;
-            };
-            let names = self
-                .display_names(&manifest, &grant)
-                .map_err(|f| f.at(scope))?;
-            out.push(ListedScope {
-                scope: Some(scope.clone()),
-                scope_hmac: *scope_hmac,
-                names: Some(names),
-            });
+            {
+                Reached::Rotated => {
+                    // Every scope listed so far was under the old index.
+                    hmacs = self.hmacs(&self.index(&opened)?, order, &[])?;
+                    out.clear();
+                    i = 0;
+                    continue;
+                }
+                Reached::NotInDirectory => {}
+                Reached::Pinned(manifest, grant) => {
+                    let names = self
+                        .display_names(&manifest, &grant)
+                        .map_err(|f| f.at(scope))?;
+                    out.push(ListedScope {
+                        scope: Some(scope.clone()),
+                        scope_hmac,
+                        names: Some(names),
+                    });
+                }
+            }
+            i += 1;
         }
         Ok(out)
     }
@@ -650,57 +729,59 @@ impl Reader<'_> {
     /// goes on.
     pub fn list_all(&self, known: &[Scope]) -> Result<Vec<ListedScope>, Failure> {
         let mut opened = self.open()?;
-        let index = self.index(&opened)?;
-        let hmacs = self.hmacs(&index, known, &[])?;
-        let named: Vec<([u8; 32], &Scope)> = hmacs.iter().map(|(h, _)| h.0).zip(known).collect();
-        let pins: Vec<Hash32> = opened
-            .directory
-            .entries
-            .iter()
-            .map(|pin| pin.scope_hmac)
-            .collect();
         let mut manifests = Manifests::default();
-        let granted: Vec<Hash32> = pins
-            .iter()
-            .filter(|h| matches!(self.reach(&opened, h), Ok(Some(_))))
-            .copied()
-            .collect();
-        self.fetch_manifests(&mut manifests, &granted)?;
-        let mut out = Vec::new();
-        for scope_hmac in pins {
-            let scope = named
+        // Once more from the start when a directory fetched again names
+        // another index key (at most once: one fetch again a read).
+        'listing: loop {
+            let hmacs = self.hmacs(&self.index(&opened)?, known, &[])?;
+            let named: Vec<([u8; 32], &Scope)> =
+                hmacs.iter().map(|(h, _)| h.0).zip(known).collect();
+            let pins: Vec<Hash32> = opened
+                .directory
+                .entries
                 .iter()
-                .find(|(h, _)| *h == scope_hmac.0)
-                .map(|(_, s)| (*s).clone());
-            let listed = match self.reach(&opened, &scope_hmac) {
-                Err(_) => None,
-                Ok(_) => {
-                    let found = self
+                .map(|pin| pin.scope_hmac)
+                .collect();
+            if manifests.asked.is_empty() {
+                let granted: Vec<Hash32> = pins
+                    .iter()
+                    .filter(|h| matches!(self.reach(&opened, h), Ok(Some(_))))
+                    .copied()
+                    .collect();
+                self.fetch_manifests(&mut manifests, &granted)?;
+            }
+            let mut out = Vec::new();
+            for scope_hmac in pins {
+                let scope = named
+                    .iter()
+                    .find(|(h, _)| *h == scope_hmac.0)
+                    .map(|(_, s)| (*s).clone());
+                let at = |f: Failure| match &scope {
+                    Some(s) => f.at(s),
+                    None => f,
+                };
+                let listed = match self.reach(&opened, &scope_hmac) {
+                    Err(_) => None,
+                    Ok(_) => match self
                         .scope_manifest(&mut opened, &mut manifests, &scope_hmac)
-                        .map_err(|f| match &scope {
-                            Some(s) => f.at(s),
-                            None => f,
-                        })?;
-                    match found {
-                        Some((manifest, grant)) => Some(
-                            self.display_names(&manifest, &grant)
-                                .map_err(|f| match &scope {
-                                    Some(s) => f.at(s),
-                                    None => f,
-                                })?,
-                        ),
+                        .map_err(at)?
+                    {
+                        Reached::Rotated => continue 'listing,
                         // Gone from a directory fetched again.
-                        None => continue,
-                    }
-                }
-            };
-            out.push(ListedScope {
-                scope,
-                scope_hmac,
-                names: listed,
-            });
+                        Reached::NotInDirectory => continue,
+                        Reached::Pinned(manifest, grant) => {
+                            Some(self.display_names(&manifest, &grant).map_err(at)?)
+                        }
+                    },
+                };
+                out.push(ListedScope {
+                    scope,
+                    scope_hmac,
+                    names: listed,
+                });
+            }
+            return Ok(out);
         }
-        Ok(out)
     }
 
     /// The display names of a pinned manifest's entries, each from its row
@@ -769,17 +850,26 @@ impl Reader<'_> {
     }
 
     fn resolve(&self, order: &[Scope], values: bool) -> Result<Resolution, LaunchRefusal> {
+        const NAMES: [&str; 3] = [API_KEY, AUTH_TOKEN, BASE_URL];
         let mut opened = self.open()?;
-        let index = self.index(&opened)?;
-        let hmacs = self.hmacs(&index, order, &[API_KEY, AUTH_TOKEN, BASE_URL])?;
-        let scopes: Vec<Hash32> = hmacs.iter().map(|(s, _)| *s).collect();
-        let mut manifests = self.prefetch(&opened, &scopes)?;
-        for (scope, (scope_hmac, names)) in order.iter().zip(&hmacs) {
-            let Some((manifest, grant)) = self
-                .scope_manifest(&mut opened, &mut manifests, scope_hmac)
+        let mut hmacs = self.hmacs(&self.index(&opened)?, order, &NAMES)?;
+        let mut manifests = self.prefetch(&opened, &scopes_of(&hmacs))?;
+        let mut i = 0;
+        while let Some(scope) = order.get(i) {
+            i += 1;
+            let (scope_hmac, names) = hmacs[i - 1].clone();
+            let (manifest, grant) = match self
+                .scope_manifest(&mut opened, &mut manifests, &scope_hmac)
                 .map_err(|f| f.at(scope))?
-            else {
-                continue;
+            {
+                Reached::Rotated => {
+                    // Every scope decided again, under the new directory.
+                    hmacs = self.hmacs(&self.index(&opened)?, order, &NAMES)?;
+                    i = 0;
+                    continue;
+                }
+                Reached::NotInDirectory => continue,
+                Reached::Pinned(manifest, grant) => (manifest, grant),
             };
             let [api, token, url] = [0, 1, 2].map(|i| manifest.entry(&names[i]).is_some());
             if !api && !token && !url {
@@ -863,6 +953,11 @@ impl Reader<'_> {
 enum Resolution {
     Resolved(Resolved),
     Previewed(Previewed),
+}
+
+/// The scope hmacs of a read's hmacs, in order.
+fn scopes_of(hmacs: &[(Hash32, Vec<Hash32>)]) -> Vec<Hash32> {
+    hmacs.iter().map(|(s, _)| *s).collect()
 }
 
 fn above_pin() -> Failure {

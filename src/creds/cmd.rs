@@ -13,10 +13,12 @@
 //! caller's process ancestry, the one `atem task` gets); anywhere else it
 //! exits 4 at once, asking nothing. `list` and the launch mode never ask.
 //!
-//! The value goes to stdout only, followed by a newline; every message to
-//! stderr. Nothing here logs a value or keeps it on disk.
+//! The value goes to stdout only (a newline after it only when stdout is a
+//! terminal); every message to stderr. Nothing here logs a value or keeps
+//! it on disk. The Station is reached first: a read that can't fetch asks
+//! for no unlock.
 use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use atem_client::credentials::names::name_ok;
@@ -47,10 +49,10 @@ pub enum Choice {
 pub struct Local {
     pub list: Membership,
     pub device: Device,
-    /// `cred/state.json`: the floor.
-    pub state: PathBuf,
-    /// `cred/project_names.json`: the project keys this host can name.
-    pub project_names: PathBuf,
+    /// The cred directory: the floor (`cred/cred_floors.json`, under
+    /// `state.lock`) and the project keys this host can name
+    /// (`cred/project_names.json`).
+    pub cred: crate::paths::CredPaths,
 }
 
 fn not_ready(detail: impl Into<String>) -> Failure {
@@ -100,8 +102,7 @@ pub fn local(src: &crate::profile::Sources) -> Result<Local, Failure> {
             device_id: entry.device_id.clone(),
             device_pub,
         },
-        state: src.paths.cred.trust.clone(),
-        project_names: src.paths.cred.project_names.clone(),
+        cred: src.paths.cred.clone(),
     })
 }
 
@@ -127,7 +128,7 @@ pub fn project_key(raw: &str, local: &Local, cwd: Option<&Path>) -> Result<Strin
         return crate::memory::credential_projects::canonical_project(raw)
             .ok_or_else(|| usage(format!("{raw:?} isn't a project key (host/owner/repo)")));
     }
-    let names = crate::memory::project_names::ProjectNames::load_from(&local.project_names)
+    let names = crate::memory::project_names::ProjectNames::load_from(&local.cred.project_names)
         .map(|n| n.projects(local.list.account_id()))
         .unwrap_or_default();
     let mut known: Vec<String> = names
@@ -304,10 +305,16 @@ fn exit(failure: Failure, name: Option<&str>) -> anyhow::Error {
 
 /// Steps 1 and the agent, for `get` (which may ask for an unlock) and
 /// `list` (which doesn't).
-async fn prepare(
-    choice: Choice,
-    ask_unlock: bool,
-) -> Result<(Local, Vec<Scope>, Arc<dyn CredAgentApi>), Failure> {
+/// What a command's read needs: the local context, the scopes, the Station
+/// and the agent.
+type Prepared = (
+    Local,
+    Vec<Scope>,
+    Box<dyn CredStation + Send>,
+    Arc<dyn CredAgentApi>,
+);
+
+async fn prepare(choice: Choice, ask_unlock: bool) -> Result<Prepared, Failure> {
     let src = crate::profile::Sources::current()
         .map_err(|e| not_ready(format!("the atem config can't be read: {e:#}")))?;
     let (local, order) = {
@@ -320,6 +327,9 @@ async fn prepare(
         })
         .await?
     };
+    // The Station before the agent: a read that can't fetch never asks
+    // for an unlock (no Station API yet: exit 1, nothing asked).
+    let station = station()?;
     let agent = match off_runtime(|| ready(running_agent())).await {
         Err(failure) if failure.exit == 4 && ask_unlock && may_ask_unlock() => {
             unlock(&src).await?;
@@ -327,7 +337,7 @@ async fn prepare(
         }
         other => other?,
     };
-    Ok((local, order, agent))
+    Ok((local, order, station, agent))
 }
 
 /// `atem cred get NAME [--project …|--global]`: the value on stdout, or
@@ -344,13 +354,12 @@ pub async fn get(name: String, choice: Choice) -> anyhow::Result<()> {
     let read = {
         let name = name.clone();
         async move {
-            let (local, order, agent) = prepare(choice, true).await?;
+            let (local, order, station, agent) = prepare(choice, true).await?;
             off_runtime(move || {
-                let station = station()?;
                 Reader {
                     list: &local.list,
                     device: &local.device,
-                    state: &local.state,
+                    cred: &local.cred,
                     station: station.as_ref(),
                     agent: agent.as_ref(),
                 }
@@ -360,9 +369,18 @@ pub async fn get(name: String, choice: Choice) -> anyhow::Result<()> {
         }
     };
     let found = read.await.map_err(|f| exit(f, Some(&name)))?;
+    // The value exactly; a newline after it only on a terminal, so `> file`
+    // and a pipe get its very bytes.
+    let terminal = std::io::stdout().is_terminal();
     let mut out = std::io::stdout().lock();
     out.write_all(found.value.as_bytes())
-        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| {
+            if terminal {
+                out.write_all(b"\n")
+            } else {
+                Ok(())
+            }
+        })
         .and_then(|()| out.flush())
         .map_err(|e| {
             anyhow::Error::new(Exit {
@@ -377,13 +395,12 @@ pub async fn get(name: String, choice: Choice) -> anyhow::Result<()> {
 /// never a value.
 pub async fn list(all: bool) -> anyhow::Result<()> {
     let read = async move {
-        let (local, order, agent) = prepare(Choice::Current, false).await?;
+        let (local, order, station, agent) = prepare(Choice::Current, false).await?;
         off_runtime(move || {
-            let station = station()?;
             let reader = Reader {
                 list: &local.list,
                 device: &local.device,
-                state: &local.state,
+                cred: &local.cred,
                 station: station.as_ref(),
                 agent: agent.as_ref(),
             };
@@ -391,9 +408,10 @@ pub async fn list(all: bool) -> anyhow::Result<()> {
                 return reader.list(&order);
             }
             let mut known = vec![Scope::Global];
-            let names = crate::memory::project_names::ProjectNames::load_from(&local.project_names)
-                .map(|n| n.projects(local.list.account_id()))
-                .unwrap_or_default();
+            let names =
+                crate::memory::project_names::ProjectNames::load_from(&local.cred.project_names)
+                    .map(|n| n.projects(local.list.account_id()))
+                    .unwrap_or_default();
             for key in order.iter().filter_map(project_of).chain(names) {
                 if let Ok(scope) = Scope::project(&key)
                     && !known.contains(&scope)
@@ -463,13 +481,13 @@ fn launch_reader<T>(
             format!("the launch's project key: {}", r.reason),
         ))
     })?;
-    let agent = ready(running_agent())?;
     let station = station()?;
+    let agent = ready(running_agent())?;
     read(
         &Reader {
             list: &local.list,
             device: &local.device,
-            state: &local.state,
+            cred: &local.cred,
             station: station.as_ref(),
             agent: agent.as_ref(),
         },

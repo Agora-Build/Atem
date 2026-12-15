@@ -59,7 +59,8 @@ fn the_vectors_cred_get_cases_through_the_binary() {
         assert_eq!(i64::from(ran.code), exit, "{name}: {ran:?}");
         if exit == 0 {
             let scope = s(&case["expect"]["scope"]);
-            assert_eq!(ran.stdout, format!("{}\n", value_of(case, scope)), "{name}");
+            // The value exactly: no newline on a pipe.
+            assert_eq!(ran.stdout, value_of(case, scope), "{name}");
             assert_eq!(ran.stderr, "", "{name}");
             assert_eq!(
                 fetched.iter().filter(|f| f.starts_with("row ")).count(),
@@ -118,7 +119,7 @@ fn the_current_repository_names_the_project() {
         &repo,
         Some(&doc),
     );
-    assert_eq!((ran.code, ran.stdout.as_str()), (0, "sk-o\n"), "{ran:?}");
+    assert_eq!((ran.code, ran.stdout.as_str()), (0, "sk-o"), "{ran:?}");
     let project = account
         .index
         .scope_hmac(
@@ -136,7 +137,7 @@ fn the_current_repository_names_the_project() {
         &sandbox.home,
         Some(&doc),
     );
-    assert_eq!((ran.code, ran.stdout.as_str()), (0, "sk-o\n"), "{ran:?}");
+    assert_eq!((ran.code, ran.stdout.as_str()), (0, "sk-o"), "{ran:?}");
     assert!(!fetched[1].contains(&project), "{fetched:?}");
     // `--global` too; `--project` and `--global` together are refused.
     let (ran, _) = run(
@@ -145,7 +146,7 @@ fn the_current_repository_names_the_project() {
         &repo,
         Some(&doc),
     );
-    assert_eq!((ran.code, ran.stdout.as_str()), (0, "sk-o\n"), "{ran:?}");
+    assert_eq!((ran.code, ran.stdout.as_str()), (0, "sk-o"), "{ran:?}");
     let (ran, _) = run(
         &sandbox,
         &["cred", "get", "X", "--global", "--project", "a/b"],
@@ -199,7 +200,7 @@ fn the_vectors_whole_reads_through_the_binary() {
             "{name}: {ran:?}"
         );
         match expect.get("reason") {
-            None => assert_eq!(ran.stdout, "sk-ant-test-dialf\n", "{name}"),
+            None => assert_eq!(ran.stdout, "sk-ant-test-dialf", "{name}"),
             Some(reason) => {
                 assert_eq!(ran.stdout, "", "{name}");
                 assert!(ran.stderr.contains(s(reason)), "{name}: {ran:?}");
@@ -317,6 +318,12 @@ fn the_steps_before_a_read_give_their_exit_codes() {
     assert_eq!(ran.code, 5, "{ran:?}");
     assert!(ran.stderr.contains("frozen"), "{ran:?}");
     std::fs::remove_file(&pairing.freeze).unwrap();
+    // Held: a device-list write fault is recorded.
+    std::fs::write(&pairing.fault, "{}").unwrap();
+    let ran = get(&sandbox, Some(&doc));
+    assert_eq!(ran.code, 5, "{ran:?}");
+    assert!(ran.stderr.contains("held"), "{ran:?}");
+    std::fs::remove_file(&pairing.fault).unwrap();
     // No cred agent running: exit 4, nothing asked, nothing started.
     let ran = get(&sandbox, Some(&doc));
     assert_eq!(ran.code, 4, "{ran:?}");
@@ -330,7 +337,7 @@ fn the_steps_before_a_read_give_their_exit_codes() {
     assert_eq!(ran.code, 4, "{ran:?}");
     assert_eq!(sandbox.runtime_pid(), None);
     cs::unlock_agent(&sandbox);
-    assert_eq!(get(&sandbox, Some(&doc)).stdout, "sk-o\n");
+    assert_eq!(get(&sandbox, Some(&doc)).stdout, "sk-o");
     // The Station unreachable: exit 1; no Station API (no stand-in): exit 1.
     let mut down = doc.clone();
     down["unreachable"] = Value::from("connection refused");
@@ -369,10 +376,15 @@ fn a_terminal_asks_for_the_unlock() {
     write_trust(&sandbox.config(), None);
     write_list(&sandbox.config());
     let _agent = start_agent(&sandbox);
+    // A Station to fetch from: without one nothing is asked.
+    let v = scenario::vectors();
+    let doc = scenario::case_doc(&scenario::Account::new(), &v, &v["cred_get"][0]);
+    let station = sandbox.config().join("station.json");
+    std::fs::write(&station, doc.to_string()).unwrap();
     let mut frontend = sandbox.spawn(
         &["cred", "get", "OPENAI_API_KEY", "--global"],
         &sandbox.home,
-        &[],
+        &[("ATEM_TEST_CRED_STATION", station.to_str().unwrap())],
     );
     // The runtime waits up to 15 s for its Astation link, which never comes.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
@@ -392,4 +404,160 @@ fn a_terminal_asks_for_the_unlock() {
     assert_eq!(status.exit_code(), 4, "{written}");
     assert!(written.contains("the unlock didn't complete"), "{written}");
     assert!(!written.contains("sk-o"), "{written}");
+}
+
+/// A value goes out exactly: a multi-line one (a PEM key) byte for byte on
+/// a pipe, a newline after it only on a terminal.
+#[test]
+fn a_value_goes_out_exactly() {
+    let sandbox = Sandbox::new();
+    let _agent = ready_host(&sandbox);
+    let account = scenario::Account::new();
+    let pem = "-----BEGIN PRIVATE KEY-----\nMIIB\"q\"\n-----END PRIVATE KEY-----\n";
+    let scope = scenario::ScenarioScope {
+        scope_hmac: account
+            .index
+            .scope_hmac(&atem_client::credentials::Scope::Global),
+        in_directory: true,
+        kid: "2a3b4c5d".into(),
+        key: [0x13; 32],
+        granted: Some(("2a3b4c5d".into(), [0x13; 32])),
+        manifest_counter: 3,
+        entries: vec![("PEM_KEY".into(), pem.into())],
+        manifest_served: true,
+        rows_served: true,
+    };
+    let doc = scenario::scenario_doc(&account, &[scope], true);
+    let (ran, _) = run(
+        &sandbox,
+        &["cred", "get", "pem_key", "--global"],
+        &sandbox.home,
+        Some(&doc),
+    );
+    assert_eq!((ran.code, ran.stdout.as_str()), (0, pem), "{ran:?}");
+    let mut frontend = sandbox.spawn(
+        &["cred", "get", "PEM_KEY", "--global"],
+        &sandbox.home,
+        &[(
+            "ATEM_TEST_CRED_STATION",
+            sandbox.config().join("station.json").to_str().unwrap(),
+        )],
+    );
+    assert!(frontend.exits(), "{}", frontend.written());
+    assert!(
+        frontend
+            .written()
+            .ends_with("-----END PRIVATE KEY-----\r\n\r\n"),
+        "{:?}",
+        frontend.written()
+    );
+}
+
+/// An unlocked cred agent of a build before the credential ops (no
+/// `"creds": 1`) is exit 1 with what to do, never exit 4.
+#[test]
+fn an_older_agent_is_exit_1() {
+    use std::io::{BufRead, BufReader, Write};
+    let sandbox = Sandbox::new();
+    support::profile::write_pairing(&sandbox.config(), cs::ASTATION, 1);
+    write_trust(&sandbox.config(), None);
+    write_list(&sandbox.config());
+    // An agent that answers every line as an older, unlocked build.
+    let socket = support::profile::agent_sock(&sandbox.run);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    std::fs::set_permissions(
+        socket.parent().unwrap(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut writer = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    let reply = if line.contains("\"status\"") {
+                        r#"{"v":2,"ok":true,"reply":{"kind":"status","unlocked":true,"storage_kid":"0a1b2c3d","escrowed":true,"build":"0.0.0+older"}}"#
+                    } else {
+                        r#"{"v":2,"ok":false,"error":"cred agent request is malformed: unknown variant `cred_hmacs`"}"#
+                    };
+                    if writeln!(writer, "{reply}").is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let v = scenario::vectors();
+    let doc = scenario::case_doc(&scenario::Account::new(), &v, &v["cred_get"][0]);
+    let ran = get(&sandbox, Some(&doc));
+    assert_eq!(ran.code, 1, "{ran:?}");
+    assert!(ran.stderr.contains("atem cred lock"), "{ran:?}");
+}
+
+/// From a terminal with no Station API to fetch from, a locked agent asks
+/// for no unlock: exit 1 at once, nothing started.
+#[test]
+fn no_unlock_is_asked_when_nothing_can_be_fetched() {
+    let sandbox = Sandbox::new();
+    support::profile::write_pairing(&sandbox.config(), cs::ASTATION, 1);
+    write_trust(&sandbox.config(), None);
+    write_list(&sandbox.config());
+    let _agent = start_agent(&sandbox);
+    let mut frontend = sandbox.spawn(&["cred", "get", "OPENAI_API_KEY"], &sandbox.home, &[]);
+    assert!(!frontend.exits());
+    let written = frontend.written();
+    assert!(written.contains("/api/cred/v1"), "{written}");
+    assert!(!written.contains("unlock"), "{written}");
+    sandbox.track();
+    assert_eq!(sandbox.runtime_pid(), None);
+}
+
+/// Inside an agent session, from the session's terminal, `get` asks the
+/// runtime for the unlock as the owner's own (`owner_only`), and the
+/// runtime refuses it: the caller has an agent of its in its process
+/// ancestry. Exit 4, nothing unlocked.
+#[test]
+fn the_runtime_refuses_an_unlock_asked_inside_an_agent_session() {
+    let sandbox = Sandbox::new();
+    support::profile::write_pairing(&sandbox.config(), cs::ASTATION, 1);
+    write_trust(&sandbox.config(), None);
+    write_list(&sandbox.config());
+    let _agent = start_agent(&sandbox);
+    let v = scenario::vectors();
+    let doc = scenario::case_doc(&scenario::Account::new(), &v, &v["cred_get"][0]);
+    let station = sandbox.config().join("station.json");
+    std::fs::write(&station, doc.to_string()).unwrap();
+    let out = sandbox.dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    // The agent: `atem cred get` on the session's terminal (stdin and
+    // stdout), its stderr and exit code kept.
+    let agent = sandbox.script(
+        "agent",
+        "\"$CRED_ATEM\" cred get OPENAI_API_KEY --global 2> \"$CRED_OUT/stderr\"\necho $? > \"$CRED_OUT/code.partial\"\nmv \"$CRED_OUT/code.partial\" \"$CRED_OUT/code\"\necho AGENT_READY\nwhile IFS= read -r line; do :; done",
+    );
+    let atem = support::atem_bin();
+    let mut frontend = sandbox.spawn(
+        &["agent", "launch", "claude"],
+        &sandbox.home,
+        &[
+            ("CLAUDE_CLI_BIN", agent.to_str().unwrap()),
+            ("CRED_ATEM", atem.to_str().unwrap()),
+            ("CRED_OUT", out.to_str().unwrap()),
+            ("ATEM_TEST_CRED_STATION", station.to_str().unwrap()),
+        ],
+    );
+    support::within("the agent's `atem cred get`", || out.join("code").exists());
+    let code = std::fs::read_to_string(out.join("code")).unwrap();
+    let stderr = std::fs::read_to_string(out.join("stderr")).unwrap();
+    assert_eq!(code.trim(), "4", "{stderr}\n{}", frontend.text());
+    assert!(
+        stderr.contains(
+            "an unlock is asked only from the owner's terminal, not inside an Atem session"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(cs::agent_status(&sandbox)["unlocked"], false);
+    frontend.send(b"\x1dx");
+    sandbox.track();
 }

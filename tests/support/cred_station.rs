@@ -35,8 +35,8 @@ fn private_file(path: &Path, text: &str) {
 }
 
 /// `cred/state.json`: verified with [`ASTATION`] as the vectors' `dev-1` of
-/// `acct-1` (its device key pinned), the credentials floor `floor` when
-/// given.
+/// `acct-1` (its device key pinned); and `cred/cred_floors.json` holding
+/// the credentials floor `floor` (none: no file, the floor at (0, none)).
 pub fn write_trust(config: &Path, floor: Option<&Value>) {
     let v = scenario::vectors();
     let device_pub = STANDARD.encode(scenario::unhex(
@@ -48,37 +48,68 @@ pub fn write_trust(config: &Path, floor: Option<&Value>) {
         "device_pub": device_pub, "device_sign_pub": "", "unlock_auth_pub": "",
         "safety_code": "", "epoch_floor": 0, "account_state": null, "account_epoch": 0,
     });
-    let mut state =
-        json!({"version": 1, "home_astation": ASTATION, "astations": {ASTATION: entry}});
-    if let Some(floor) = floor {
-        let mut kept = json!({"counter": floor["counter"]});
-        if let Some(hash) = floor["hash"].as_str() {
-            kept["hash"] = json!(hash);
+    let state = json!({"version": 1, "home_astation": ASTATION, "astations": {ASTATION: entry}});
+    let paths = super::profile::CredPaths::in_dir(config);
+    private_file(&paths.trust, &state.to_string());
+    match floor {
+        Some(floor) => {
+            let mut kept = json!({"counter": floor["counter"]});
+            if let Some(hash) = floor["hash"].as_str() {
+                kept["hash"] = json!(hash);
+            }
+            private_file(
+                &paths.cred_floors,
+                &json!({"version": 1, "floors": {"acct-1": kept}}).to_string(),
+            );
         }
-        state["cred_floors"] = json!({"acct-1": kept});
+        None => {
+            let _ = std::fs::remove_file(&paths.cred_floors);
+        }
     }
-    private_file(
-        &super::profile::CredPaths::in_dir(config).trust,
-        &state.to_string(),
-    );
 }
 
-/// The credentials floor `cred/state.json` keeps for `acct-1`, as the
-/// vectors write one (`{"counter", "hash"}`).
+/// The credentials floor `cred/cred_floors.json` keeps for `acct-1`, as
+/// the vectors write one (`{"counter", "hash"}`; no file: `(0, null)`).
 pub fn kept_floor(config: &Path) -> Value {
-    let text = std::fs::read_to_string(super::profile::CredPaths::in_dir(config).trust).unwrap();
-    let state: Value = serde_json::from_str(&text).unwrap();
-    let floor = &state["cred_floors"]["acct-1"];
+    let path = super::profile::CredPaths::in_dir(config).cred_floors;
+    let file: Value = std::fs::read_to_string(path)
+        .map(|t| serde_json::from_str(&t).unwrap())
+        .unwrap_or(Value::Null);
+    let floor = &file["floors"]["acct-1"];
     json!({"counter": floor["counter"].as_u64().unwrap_or(0), "hash": floor["hash"]})
 }
 
-/// `pairing/membership.json`: the vectors' device list pinned for `dev-1`.
+/// The vectors' device list pinned for `dev-1` as the pin writes it:
+/// `pairing/membership.json`, the host's `host_channel_key` (dev-1's
+/// `host_key`, the Ed25519 key of 32 × 5c), the journal's applied head and
+/// the revoked grants' files, so a runtime opens it too.
 pub fn write_list(config: &Path) {
     let list = scenario::device_list();
+    let pairing = super::profile::ProfilePaths::in_dir(config).pairing;
+    let seed = [0x5cu8; 32];
+    let host_pub = ed25519_dalek::SigningKey::from_bytes(&seed)
+        .verifying_key()
+        .to_bytes();
     private_file(
-        &super::profile::ProfilePaths::in_dir(config)
-            .pairing
-            .membership,
+        &pairing.host_channel_key,
+        &json!({"v": 1, "seed": atem_client::encoding::b64u(&seed),
+                "pub": atem_client::encoding::b64u(&host_pub)})
+        .to_string(),
+    );
+    let journal = config.join("runtime").join("journal");
+    let head = list.head();
+    private_file(
+        &journal.join("membership_applied"),
+        &json!({"seq": head.seq, "hash": head.hash.to_hex()}).to_string(),
+    );
+    std::fs::set_permissions(
+        config.join("runtime"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    super::r9::seed_revoked(&journal);
+    private_file(
+        &pairing.membership,
         &scenario::membership_json(&list).to_string(),
     );
 }

@@ -4,7 +4,7 @@
 //!
 //! - [`read`]: one read, the shared core's checks
 //!   (`atem_client::credentials`) with the Station fetches between, the
-//!   floor kept in `cred/state.json` (`TrustStore::advance_cred_floor`),
+//!   floor kept in `cred/cred_floors.json` ([`floors`], under `state.lock`),
 //!   the keys only in the cred agent (`memory::cred_keys`): `get`, `list`
 //!   and `resolve_anthropic` (with its manifest-only preview) for the
 //!   `credentials` launch mode;
@@ -14,6 +14,7 @@
 //! - [`cmd`]: `atem cred get` and `atem cred list`, with the design's exit
 //!   codes ([`Exit`]).
 pub mod cmd;
+pub mod floors;
 pub mod read;
 pub mod station;
 

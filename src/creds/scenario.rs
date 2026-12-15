@@ -420,6 +420,143 @@ pub fn scenario_doc(account: &Account, scopes: &[ScenarioScope], index_grant: bo
     })
 }
 
+impl Account {
+    /// A manifest of `entries` (name, value) at `counter` in `scope_hmac`
+    /// under `index` (its names' hmacs), sealed with `key` (`kid`), version
+    /// 1 each: its statement and its rows as the Station serves them
+    /// (signed), keyed by `name_hmac`.
+    pub fn manifest_of(
+        &self,
+        index: &IndexKeys,
+        scope_hmac: Hash32,
+        (kid, key): (&str, &[u8; 32]),
+        counter: u64,
+        entries: &[(&str, &str)],
+    ) -> (Vec<u8>, serde_json::Map<String, Value>) {
+        let mut listed = Vec::new();
+        let mut rows = serde_json::Map::new();
+        for (name, value) in entries {
+            let name_hmac = index.name_hmac(&scope_hmac, name).unwrap();
+            let binding = TextBinding {
+                account: self.account.clone(),
+                scope_hmac,
+                kid: kid.into(),
+                name_hmac,
+                version: 1,
+            };
+            let value_c1 = seal(CredText::Value, key, &binding, value).unwrap();
+            let name_c1 = seal(CredText::DisplayName, key, &binding, name).unwrap();
+            let row = Row::new(Row {
+                account: self.account.clone(),
+                signer: self.signer.clone(),
+                scope_hmac,
+                kid: kid.into(),
+                name_hmac,
+                version: 1,
+                ct_hash: ct_hash(&value_c1),
+                name_ct_hash: ct_hash(&name_c1),
+            })
+            .unwrap()
+            .encode();
+            listed.push(ManifestEntry {
+                name_hmac,
+                version: 1,
+                ct_hash: ct_hash(&value_c1),
+            });
+            rows.insert(
+                name_hmac.to_hex(),
+                json!({"row": self.sign(StatementKind::Row, &row), "value": value_c1, "name": name_c1}),
+            );
+        }
+        listed.sort_by(|a, b| a.name_hmac.0.cmp(&b.name_hmac.0));
+        let manifest = Manifest::new(Manifest {
+            account: self.account.clone(),
+            signer: self.signer.clone(),
+            scope_hmac,
+            kid: kid.into(),
+            counter,
+            entries: listed,
+        })
+        .unwrap()
+        .encode();
+        (manifest, rows)
+    }
+
+    /// A directory at `counter` naming `index_kid`, pinning each of `pins`
+    /// (scope, its manifest's statement, the scope's kid).
+    pub fn directory_of(
+        &self,
+        counter: u64,
+        index_kid: &str,
+        pins: &[(Hash32, &[u8], &str)],
+    ) -> Vec<u8> {
+        let mut entries: Vec<DirectoryPin> = pins
+            .iter()
+            .map(|(scope_hmac, manifest, kid)| DirectoryPin {
+                scope_hmac: *scope_hmac,
+                manifest_counter: Manifest::parse(manifest).unwrap().counter,
+                manifest_hash: Hash32::of(manifest),
+                kid: (*kid).into(),
+            })
+            .collect();
+        entries.sort_by(|a, b| a.scope_hmac.0.cmp(&b.scope_hmac.0));
+        Directory::new(Directory {
+            account: self.account.clone(),
+            signer: self.signer.clone(),
+            counter,
+            index_kid: index_kid.into(),
+            entries,
+        })
+        .unwrap()
+        .encode()
+    }
+}
+
+/// The index key a rotation moves to, and its kid.
+pub const ROTATED_INDEX_KEY: [u8; 32] = [0x17; 32];
+pub const ROTATED_INDEX_KID: &str = "5f6e7d8c";
+
+/// An index-key rotation landing between a read's two `GET device`s: the
+/// first directory (counter 7, the vectors' index key) pins the project's
+/// manifest at 5 while the Station serves it at 6 (above the pin), so the
+/// read fetches the directory again: counter 8, the rotated index key, the
+/// project's scope renamed (its first manifest at 8) and holding
+/// `OPENAI_API_KEY` = `sk-rotated`; global in neither. This read's grants:
+/// the old index and scope grants and, with `granted`, the new index and
+/// scope grants (signed at 7, before the new directory was committed).
+pub fn rotation_doc(account: &Account, granted: bool) -> Value {
+    let project = Scope::project(&account.project_key).unwrap();
+    let scope_key = ("3c4d5e6f", &[0x14u8; 32]);
+    let entries = [("OPENAI_API_KEY", "sk-rotated")];
+    let old_scope = account.index.scope_hmac(&project);
+    let (m5, _) = account.manifest_of(&account.index, old_scope, scope_key, 5, &entries);
+    let (m6, _) = account.manifest_of(&account.index, old_scope, scope_key, 6, &entries);
+    let d7 = account.directory_of(7, &account.index_kid, &[(old_scope, &m5, scope_key.0)]);
+    let rotated = IndexKeys::derive(&ROTATED_INDEX_KEY);
+    let new_scope = rotated.scope_hmac(&project);
+    let (m8, rows8) = account.manifest_of(&rotated, new_scope, scope_key, 8, &entries);
+    let d8 = account.directory_of(8, ROTATED_INDEX_KID, &[(new_scope, &m8, scope_key.0)]);
+    let mut grants = vec![
+        account.grant(None, &account.index_kid, &account.index_key, 7),
+        account.grant(Some(old_scope), scope_key.0, scope_key.1, 7),
+    ];
+    if granted {
+        grants.push(account.grant(None, ROTATED_INDEX_KID, &ROTATED_INDEX_KEY, 7));
+        grants.push(account.grant(Some(new_scope), scope_key.0, scope_key.1, 7));
+    }
+    json!({
+        "device": [
+            {"v": 1, "directory": account.sign(StatementKind::Directory, &d7), "grants": grants},
+            {"v": 1, "directory": account.sign(StatementKind::Directory, &d8), "grants": grants},
+        ],
+        "manifests": {
+            old_scope.to_hex(): account.sign(StatementKind::Manifest, &m6),
+            new_scope.to_hex(): account.sign(StatementKind::Manifest, &m8),
+        },
+        "rows": {new_scope.to_hex(): rows8},
+    })
+}
+
 /// The Station's answers for one of the vectors' `cred_get` or
 /// `resolve_anthropic` cases.
 pub fn case_doc(account: &Account, v: &Value, case: &Value) -> Value {

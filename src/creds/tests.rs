@@ -6,7 +6,6 @@
 //! made by `scenario` with the shared core's builders; and what the cases
 //! leave to the host (fetches, the floor in `cred/state.json`, refusals of
 //! the agent, the command's choices).
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use atem_client::credentials::{Floor, Scope};
@@ -24,7 +23,6 @@ use crate::memory::cred_agent::{CredAgent, CredAgentApi, Reply, Request};
 use crate::memory::cred_keys::{CredNameRow, CredScope};
 use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
-use crate::memory::trust::TrustStore;
 use crate::paths::ProfilePaths;
 
 fn s(v: &Value) -> &str {
@@ -78,10 +76,6 @@ impl Host {
         }
     }
 
-    fn state(&self) -> PathBuf {
-        self.paths.cred.trust.clone()
-    }
-
     fn reader<'a>(
         &'a self,
         station: &'a FileStation,
@@ -90,16 +84,15 @@ impl Host {
         Reader {
             list: &self.list,
             device,
-            state: &self.paths.cred.trust,
+            cred: &self.paths.cred,
             station,
             agent: &self.agent,
         }
     }
 
     fn floor(&self) -> Floor {
-        TrustStore::load_from(&self.state())
+        super::floors::kept(&self.paths.cred, "acct-1")
             .unwrap()
-            .cred_floor("acct-1")
             .unwrap()
     }
 
@@ -109,19 +102,16 @@ impl Host {
             floor["hash"].as_str().map(|h| Hash32::from_hex(h).unwrap()),
         )
         .unwrap();
-        TrustStore::update(&self.state(), |store| {
-            store.set_cred_floor("acct-1", floor);
-            Ok(())
-        })
-        .unwrap();
+        super::floors::advance(&self.paths.cred, "acct-1", |_| (floor, ()))
+            .unwrap()
+            .unwrap();
     }
 
     fn local(&self) -> Local {
         Local {
             list: self.list.clone(),
             device: scenario::device(),
-            state: self.state(),
-            project_names: self.paths.cred.project_names.clone(),
+            cred: self.paths.cred.clone(),
         }
     }
 }
@@ -344,7 +334,7 @@ fn the_vectors_floor_sequence_through_the_state_file() {
     let v = scenario::vectors();
     let host = Host::new();
     for step in v["floor"]["steps"].as_array().unwrap() {
-        let accepted = TrustStore::advance_cred_floor(&host.state(), "acct-1", |f| {
+        let accepted = super::floors::advance(&host.paths.cred, "acct-1", |f| {
             if let Some(dc) = step.get("grant_dir_counter") {
                 return (f.after_grant(dc.as_u64().unwrap()).unwrap(), true);
             }
@@ -553,15 +543,39 @@ fn the_station_failing_and_what_it_omits() {
         .unwrap();
     assert_eq!(&*found.value, "sk-o");
 
-    // No directory on the Station: exit 3, nothing else asked.
-    let station = FileStation::new(json!({"device": [{"v": 1, "directory": null, "grants": []}]}));
+    // No directory, while this host's floor shows one existed: withheld,
+    // exit 1 (never "no grant yet").
+    let none = json!({"device": [{"v": 1, "directory": null, "grants": []}]});
+    let station = FileStation::new(none.clone());
     let failure = host
+        .reader(&station, &account.device)
+        .get(&order, "OPENAI_API_KEY")
+        .unwrap_err();
+    assert_eq!(
+        (failure.exit, failure.code.as_str()),
+        (1, "cred_unavailable")
+    );
+    assert!(failure.detail.contains("withholds"), "{}", failure.detail);
+    // So too on a fresh host when a verified grant shows one existed.
+    let fresh = Host::new();
+    let mut withheld = found_in_project(&account);
+    withheld["device"][0]["directory"] = Value::Null;
+    let station = FileStation::new(withheld);
+    let failure = fresh
+        .reader(&station, &account.device)
+        .get(&order, "OPENAI_API_KEY")
+        .unwrap_err();
+    assert_eq!(failure.exit, 1, "{failure:?}");
+    // A fresh host, no grant, no directory: exit 3, nothing else asked.
+    let fresh = Host::new();
+    let station = FileStation::new(none);
+    let failure = fresh
         .reader(&station, &account.device)
         .get(&order, "OPENAI_API_KEY")
         .unwrap_err();
     assert_eq!(failure.exit, 3);
     assert_eq!(station.fetches(), ["device"]);
-    let refused = host
+    let refused = fresh
         .reader(&station, &account.device)
         .resolve_anthropic(&order)
         .unwrap_err();
@@ -581,6 +595,8 @@ fn the_agents_credential_ops() {
     let v = scenario::vectors();
     let host = Host::new();
     let agent: &dyn CredAgentApi = &host.agent;
+    let capacities = host.agent.lock().unwrap().creds_capacities();
+    assert!(capacities.0 > 256 && capacities.1 > 256, "{capacities:?}");
     let status = agent.status().unwrap();
     assert!(status.creds && status.unlocked);
     let wire = |g: &Value| -> GrantWire {
@@ -637,6 +653,8 @@ fn the_agents_credential_ops() {
         .unwrap();
     assert_eq!(names, [s(&row["name"])]);
     assert_eq!(host.agent.lock().unwrap().creds_opened(), 2);
+    // Allocated for the bound up front: opening keys grew nothing.
+    assert_eq!(host.agent.lock().unwrap().creds_capacities(), capacities);
     let code = |e: anyhow::Error| Failure::agent(e);
     // The index grant is no scope grant; the global grant opens no project row.
     let refused = code(
@@ -849,7 +867,7 @@ fn a_project_is_named_by_its_key_a_remote_or_a_short_name() {
     assert_eq!(key("local:scratch").unwrap(), "local:scratch");
     assert_eq!(key("dialf").unwrap_err().exit, 1);
     crate::memory::project_names::remember(
-        &local.project_names,
+        &local.cred.project_names,
         "acct-1",
         [(
             "h1.0123abcd.aa".to_string(),
@@ -859,7 +877,7 @@ fn a_project_is_named_by_its_key_a_remote_or_a_short_name() {
     .unwrap();
     assert_eq!(key("DialF").unwrap(), "github.com/agora-build/dialf");
     crate::memory::project_names::remember(
-        &local.project_names,
+        &local.cred.project_names,
         "acct-1",
         [(
             "h1.0123abcd.bb".to_string(),
@@ -1020,27 +1038,35 @@ fn the_proposals_examples_are_the_wire() {
 fn an_answer_or_request_outside_the_wire() {
     use super::station::wire::{self, device_answer, parse_request, read_answer};
     let refused = device_answer(403, br#"{"error":"forbidden","detail":"removed"}"#).unwrap_err();
-    assert_eq!(refused.0, "GET device refused: 403 forbidden (removed)");
+    assert_eq!(
+        refused.to_string(),
+        "GET device refused: 403 forbidden (removed)"
+    );
     assert!(
         read_answer(500, b"")
             .unwrap_err()
-            .0
+            .to_string()
             .contains("500 no error body")
     );
     assert!(
         read_answer(200, br#"{"v":2}"#)
             .unwrap_err()
-            .0
+            .to_string()
             .contains("another version")
     );
     assert!(
         read_answer(200, b"nope")
             .unwrap_err()
-            .0
+            .to_string()
             .contains("isn't JSON")
     );
     let huge = vec![b' '; wire::MAX_RESPONSE_BYTES + 1];
-    assert!(device_answer(200, &huge).unwrap_err().0.contains("over"));
+    assert!(
+        device_answer(200, &huge)
+            .unwrap_err()
+            .to_string()
+            .contains("over")
+    );
     let grant =
         json!({"signed": {"statement": "", "signature": ""}, "encapped_key": "", "ciphertext": ""});
     let many = json!({"v": 1, "directory": null, "grants": vec![grant; wire::MAX_GRANTS + 1]});
@@ -1112,4 +1138,229 @@ fn an_answer_or_request_outside_the_wire() {
         failure.detail,
         "the Station: GET device refused: 403 forbidden"
     );
+}
+
+/// An index-key rotation between a read's two `GET device`s (a manifest
+/// above its pin makes the read fetch the directory again, and that one
+/// names another `index_kid`): the read computes every hmac again under
+/// this read's index grant at the new kid and decides every scope again,
+/// so a credential that exists is found (never exit 2); without that grant
+/// it stops with exit 1 (a read again clears it), never a fallback.
+#[test]
+fn an_index_key_rotation_during_a_read() {
+    let account = Account::new();
+    let order = Scope::read_order(Some("github.com/agora-build/dialf")).unwrap();
+    let rotated = atem_client::credentials::IndexKeys::derive(&scenario::ROTATED_INDEX_KEY);
+    let new_scope = rotated.scope_hmac(&order[0]);
+    let new_name = rotated.name_hmac(&new_scope, "OPENAI_API_KEY").unwrap();
+
+    let host = Host::new();
+    let station = FileStation::new(scenario::rotation_doc(&account, true));
+    let found = host
+        .reader(&station, &account.device)
+        .get(&order, "openai_api_key")
+        .unwrap();
+    assert_eq!(
+        (found.value.as_str(), found.scope.clone()),
+        ("sk-rotated", order[0].clone())
+    );
+    let fetches = station.fetches();
+    assert_eq!(
+        fetches.iter().filter(|f| *f == "device").count(),
+        2,
+        "{fetches:?}"
+    );
+    assert_eq!(
+        fetches.last().unwrap(),
+        &format!("row {} {}", new_scope.to_hex(), new_name.to_hex())
+    );
+    // The floor followed the directory fetched again.
+    assert_eq!(host.floor().counter(), 8);
+
+    // A listing and the launch's resolution see the renamed scope too.
+    let host = Host::new();
+    let station = FileStation::new(scenario::rotation_doc(&account, true));
+    let listed = host.reader(&station, &account.device).list(&order).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].scope_hmac, new_scope);
+    assert_eq!(listed[0].names.as_ref().unwrap()[0].name, "OPENAI_API_KEY");
+    let host = Host::new();
+    let station = FileStation::new(scenario::rotation_doc(&account, true));
+    let refused = host
+        .reader(&station, &account.device)
+        .resolve_anthropic(&order)
+        .unwrap_err();
+    assert_eq!((refused.code, refused.detail), ("no_key", Some("none")));
+
+    // No index grant at the new kid in this read: exit 1, no fallback.
+    let host = Host::new();
+    let station = FileStation::new(scenario::rotation_doc(&account, false));
+    let failure = host
+        .reader(&station, &account.device)
+        .get(&order, "OPENAI_API_KEY")
+        .unwrap_err();
+    assert_eq!(
+        (failure.exit, failure.code.as_str()),
+        (1, "cred_unavailable")
+    );
+    assert!(
+        failure.detail.contains(scenario::ROTATED_INDEX_KID),
+        "{}",
+        failure.detail
+    );
+    assert_eq!(failure.scope, Some(order[0].clone()));
+}
+
+/// What the Station sends reaches stderr only as plain words: its control
+/// and format characters (an OSC 52 clipboard write, a bidi override)
+/// dropped and its text bounded, from an error body and from a body the
+/// reader can't parse.
+#[test]
+fn a_stations_words_reach_stderr_plain() {
+    use super::station::{MAX_STATION_TEXT, plain, wire};
+    let osc52 = "\u{1b}]52;c;cm0gLXJmIH4=\u{7}";
+    assert_eq!(
+        plain(&format!("bad{osc52}\u{202e}x\u{2028}y\n"), 64),
+        "bad]52;c;cm0gLXJmIH4=xy"
+    );
+    assert_eq!(plain(&"é".repeat(200), 5), "éé");
+    let body = json!({"error": format!("forbidden{osc52}"), "detail": format!("{osc52}{}", "w".repeat(1000))});
+    let refused = wire::device_answer(403, body.to_string().as_bytes())
+        .unwrap_err()
+        .to_string();
+    assert!(!refused.chars().any(|c| c.is_control()), "{refused:?}");
+    assert!(
+        refused.starts_with("GET device refused: 403 forbidden]52;c;"),
+        "{refused}"
+    );
+    assert!(
+        refused.len() < 64 + MAX_STATION_TEXT + 64,
+        "{}",
+        refused.len()
+    );
+    let bad = format!(
+        r#"{{"v": 1, "directory": "{}", "grants": []}}"#,
+        "\\u001b]52;c;x\\u0007"
+    );
+    let refused = wire::device_answer(200, bad.as_bytes())
+        .unwrap_err()
+        .to_string();
+    assert!(!refused.chars().any(|c| c.is_control()), "{refused:?}");
+    // Through a read: the message the command prints.
+    let account = Account::new();
+    let host = Host::new();
+    let mut doc = found_in_project(&account);
+    doc["refuse"] =
+        json!({"status": 403, "error": "forbidden", "detail": format!("go{osc52}away")});
+    let station = FileStation::new(doc);
+    let failure = host
+        .reader(&station, &account.device)
+        .get(&[Scope::Global], "OPENAI_API_KEY")
+        .unwrap_err();
+    let message = cmd::message(&failure, Some("OPENAI_API_KEY"));
+    assert!(!message.chars().any(|c| c.is_control()), "{message:?}");
+    assert!(
+        message.contains("403 forbidden (go]52;c;cm0gLXJmIH4=away)"),
+        "{message}"
+    );
+}
+
+/// The reader an HTTP binding will use bounds a body while it arrives (a
+/// `Content-Length` above the bound before any byte; a body without one
+/// once it passes it) and follows no redirect.
+#[test]
+fn the_http_reader_bounds_a_body_and_follows_no_redirect() {
+    use super::station::wire;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // A body without end: refused once past the bound, never read whole.
+    let endless = std::io::Read::take(std::io::repeat(b'x'), u64::MAX);
+    assert!(
+        wire::read_capped(endless)
+            .unwrap_err()
+            .to_string()
+            .contains("over")
+    );
+    assert_eq!(wire::read_capped(&b"{}"[..]).unwrap(), b"{}");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            let answers = [
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/elsewhere\r\nContent-Length: 0\r\n\r\n".to_string(),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    wire::MAX_RESPONSE_BYTES + 1
+                ),
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_string(),
+            ];
+            for (n, answer) in answers.iter().enumerate() {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await;
+                if socket.write_all(answer.as_bytes()).await.is_err() {
+                    continue;
+                }
+                if n == 2 {
+                    // Chunks past the bound, never an end.
+                    let chunk = vec![b'x'; 1 << 20];
+                    let head = format!("{:x}\r\n", chunk.len());
+                    for _ in 0..(wire::MAX_RESPONSE_BYTES >> 20) + 2 {
+                        if socket.write_all(head.as_bytes()).await.is_err()
+                            || socket.write_all(&chunk).await.is_err()
+                            || socket.write_all(b"\r\n").await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let client = wire::http_client().unwrap();
+        let answer = client.get(format!("{base}/a")).send().await.unwrap();
+        assert_eq!(answer.status().as_u16(), 302, "not followed");
+        let (status, body) = wire::read_response(answer).await.unwrap();
+        let refused = wire::device_answer(status, &body).unwrap_err().to_string();
+        assert!(refused.contains("302 (a redirect, never followed)"), "{refused}");
+        let answer = client.get(format!("{base}/b")).send().await.unwrap();
+        assert!(wire::read_response(answer).await.unwrap_err().to_string().contains("over"));
+        let answer = client.get(format!("{base}/c")).send().await.unwrap();
+        assert!(wire::read_response(answer).await.unwrap_err().to_string().contains("over"));
+        served.abort();
+    });
+}
+
+/// A value crosses the agent's socket as base64 (no JSON escapes, so no
+/// unwiped scratch copy of a PEM key's newlines or a JSON file's quotes)
+/// and comes out exactly.
+#[test]
+fn a_value_crosses_the_socket_as_base64() {
+    struct Socket(String);
+    impl CredAgentApi for Socket {
+        fn call(&self, _: Request) -> anyhow::Result<Reply> {
+            crate::memory::agent_socket::decode_response(&self.0)
+        }
+    }
+    let value = "-----BEGIN KEY-----\n\"q\": [1, 2]\n-----END KEY-----\n";
+    let line = json!({"v": 2, "ok": true, "reply": {"kind": "cred_value", "value_b64": STANDARD.encode(value)}})
+        .to_string();
+    assert!(!line.contains("\\n"), "no escape on the wire: {line}");
+    let wire: GrantWire = serde_json::from_value(json!({
+        "signed": {"statement": "", "signature": ""}, "encapped_key": "", "ciphertext": ""
+    }))
+    .unwrap();
+    let row = SignedWire {
+        statement: String::new(),
+        signature: String::new(),
+    };
+    let opened = Socket(line).cred_open(&wire, &row, "c1.x").unwrap();
+    assert_eq!(&*opened, value);
+    let refused =
+        Socket(r#"{"v":2,"ok":true,"reply":{"kind":"cred_value","value_b64":"%%"}}"#.into())
+            .cred_open(&wire, &row, "c1.x")
+            .unwrap_err();
+    assert!(refused.to_string().contains("isn't base64"), "{refused}");
 }

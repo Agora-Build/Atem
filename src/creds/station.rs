@@ -53,14 +53,47 @@ pub struct NameView {
 }
 
 /// The Station unreachable, refusing, or answering outside the wire:
-/// exit 1 (`cred_unavailable`).
+/// exit 1 (`cred_unavailable`). Its words are always [`plain`]: whatever
+/// part of them came from the Station can't reach a terminal as an escape
+/// sequence.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StationError(pub String);
+pub struct StationError(String);
+
+impl StationError {
+    pub fn new(text: impl AsRef<str>) -> Self {
+        Self(plain(text.as_ref(), MAX_ERROR_TEXT))
+    }
+}
 
 impl std::fmt::Display for StationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
+}
+
+/// The most bytes of a Station-provided text (an error code, a detail, a
+/// parser's words about an answer) a message carries.
+pub const MAX_STATION_TEXT: usize = 256;
+/// The most bytes of a whole Station error's words.
+const MAX_ERROR_TEXT: usize = 1024;
+
+/// `text` without its control (Cc), format (Cf) and line or paragraph
+/// separator characters, cut at `cap` bytes on a character boundary: what
+/// a Station sent can reach stderr only as plain words (no ESC, no OSC 52
+/// clipboard write, no bidi override).
+pub fn plain(text: &str, cap: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(cap));
+    for c in text.chars().filter(|&c| {
+        !c.is_control()
+            && !atem_client::session::framing::is_format(c)
+            && !matches!(c, '\u{2028}' | '\u{2029}')
+    }) {
+        if out.len() + c.len_utf8() > cap {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// What the read path asks of the Station.
@@ -107,7 +140,7 @@ pub mod wire {
 
     use serde::{Deserialize, Serialize};
 
-    use super::{DeviceView, StationError};
+    use super::{DeviceView, MAX_STATION_TEXT, StationError, plain};
     use crate::memory::grant::GrantWire;
     use crate::memory::statements::SignedWire;
 
@@ -266,23 +299,36 @@ pub mod wire {
         body: &[u8],
     ) -> Result<serde_json::Value, StationError> {
         if body.len() > MAX_RESPONSE_BYTES {
-            return Err(StationError(format!(
+            return Err(StationError::new(format!(
                 "{what}: an answer over {MAX_RESPONSE_BYTES} bytes"
             )));
         }
+        if (300..400).contains(&status) {
+            return Err(StationError::new(format!(
+                "{what} refused: {status} (a redirect, never followed)"
+            )));
+        }
         if status != 200 {
+            // The code and the words are the Station's: plain, bounded.
             let refused = serde_json::from_slice::<ErrorBody>(body)
-                .map(|e| match e.detail {
-                    Some(detail) => format!("{} ({detail})", e.error),
-                    None => e.error,
+                .map(|e| {
+                    let error = plain(&e.error, 64);
+                    match e.detail {
+                        Some(detail) => {
+                            format!("{error} ({})", plain(&detail, MAX_STATION_TEXT))
+                        }
+                        None => error,
+                    }
                 })
                 .unwrap_or_else(|_| "no error body".into());
-            return Err(StationError(format!("{what} refused: {status} {refused}")));
+            return Err(StationError::new(format!(
+                "{what} refused: {status} {refused}"
+            )));
         }
         let value: serde_json::Value = serde_json::from_slice(body)
-            .map_err(|_| StationError(format!("{what}: an answer that isn't JSON")))?;
+            .map_err(|_| StationError::new(format!("{what}: an answer that isn't JSON")))?;
         if value.get("v").and_then(serde_json::Value::as_u64) != Some(VERSION) {
-            return Err(StationError(format!(
+            return Err(StationError::new(format!(
                 "{what}: an answer of another version than {VERSION}"
             )));
         }
@@ -292,10 +338,14 @@ pub mod wire {
     /// `GET device`'s answer (`status`, `body`) as the read takes it.
     pub fn device_answer(status: u16, body: &[u8]) -> Result<DeviceView, StationError> {
         let value = answer_body("GET device", status, body)?;
-        let answer: DeviceResponse = serde_json::from_value(value)
-            .map_err(|e| StationError(format!("GET device: an answer outside the wire ({e})")))?;
+        let answer: DeviceResponse = serde_json::from_value(value).map_err(|e| {
+            StationError::new(format!(
+                "GET device: an answer outside the wire ({})",
+                plain(&e.to_string(), MAX_STATION_TEXT)
+            ))
+        })?;
         if answer.grants.len() > MAX_GRANTS {
-            return Err(StationError(format!(
+            return Err(StationError::new(format!(
                 "GET device: more than {MAX_GRANTS} grants"
             )));
         }
@@ -305,11 +355,78 @@ pub mod wire {
         })
     }
 
+    /// An answer's body as it arrives, never read past
+    /// [`MAX_RESPONSE_BYTES`]: a body one byte over is refused there, the
+    /// rest left unread (the stand-in reads its answers with it).
+    pub fn read_capped(body: impl std::io::Read) -> Result<Vec<u8>, StationError> {
+        use std::io::Read;
+        let mut out = Vec::new();
+        body.take(MAX_RESPONSE_BYTES as u64 + 1)
+            .read_to_end(&mut out)
+            .map_err(|e| StationError::new(format!("an answer that didn't arrive whole ({e})")))?;
+        if out.len() > MAX_RESPONSE_BYTES {
+            return Err(StationError::new(format!(
+                "an answer over {MAX_RESPONSE_BYTES} bytes"
+            )));
+        }
+        Ok(out)
+    }
+
+    /// The HTTP client of the Station's credentials API: no redirect is
+    /// followed (a 3xx is a refusal, `answer_body`), bounded in time.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the HTTP binding calls it once the API is agreed")
+    )]
+    pub fn http_client() -> reqwest::Result<reqwest::Client> {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+    }
+
+    /// An HTTP answer's status and body, the body read as it arrives and
+    /// refused once it passes [`MAX_RESPONSE_BYTES`] (a `Content-Length`
+    /// above it before any byte): never buffered whole first.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the HTTP binding calls it once the API is agreed")
+    )]
+    pub async fn read_response(
+        mut response: reqwest::Response,
+    ) -> Result<(u16, Vec<u8>), StationError> {
+        let status = response.status().as_u16();
+        let over = || StationError::new(format!("an answer over {MAX_RESPONSE_BYTES} bytes"));
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(over());
+        }
+        let mut out = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| StationError::new(format!("an answer that didn't arrive whole ({e})")))?
+        {
+            if out.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(over());
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok((status, out))
+    }
+
     /// `POST read`'s answer (`status`, `body`) as the read takes it.
     pub fn read_answer(status: u16, body: &[u8]) -> Result<ReadResponse, StationError> {
         let value = answer_body("POST read", status, body)?;
-        serde_json::from_value(value)
-            .map_err(|e| StationError(format!("POST read: an answer outside the wire ({e})")))
+        serde_json::from_value(value).map_err(|e| {
+            StationError::new(format!(
+                "POST read: an answer outside the wire ({})",
+                plain(&e.to_string(), MAX_STATION_TEXT)
+            ))
+        })
     }
 }
 
@@ -356,9 +473,9 @@ impl FileStation {
     /// The document at `path`; requests appended to `<path>.fetches`.
     pub fn open(path: &std::path::Path) -> Result<Self, StationError> {
         let text = std::fs::read_to_string(path)
-            .map_err(|e| StationError(format!("the test Station {}: {e}", path.display())))?;
+            .map_err(|e| StationError::new(format!("the test Station {}: {e}", path.display())))?;
         let doc = serde_json::from_str(&text)
-            .map_err(|e| StationError(format!("the test Station {}: {e}", path.display())))?;
+            .map_err(|e| StationError::new(format!("the test Station {}: {e}", path.display())))?;
         let mut log = path.as_os_str().to_owned();
         log.push(".fetches");
         Ok(Self {
@@ -382,15 +499,15 @@ impl FileStation {
                 .create(true)
                 .append(true)
                 .open(path)
-                .map_err(|e| StationError(format!("the test Station's log: {e}")))?;
+                .map_err(|e| StationError::new(format!("the test Station's log: {e}")))?;
             writeln!(file, "{line}")
-                .map_err(|e| StationError(format!("the test Station's log: {e}")))?;
+                .map_err(|e| StationError::new(format!("the test Station's log: {e}")))?;
         }
         if let Ok(mut fetches) = self.fetches.lock() {
             fetches.push(line);
         }
         if let Some(why) = self.doc.get("unreachable").and_then(|w| w.as_str()) {
-            return Err(StationError(why.into()));
+            return Err(StationError::new(why));
         }
         Ok(())
     }
@@ -477,10 +594,10 @@ impl FileStation {
             v: wire::VERSION,
             form,
         };
-        let body =
-            serde_json::to_vec(&request).map_err(|e| StationError(format!("POST read: {e}")))?;
+        let body = serde_json::to_vec(&request)
+            .map_err(|e| StationError::new(format!("POST read: {e}")))?;
         let (status, answer) = self.serve_read(&body);
-        wire::read_answer(status, &answer)
+        wire::read_answer(status, &wire::read_capped(&answer[..])?)
     }
 }
 
@@ -513,7 +630,7 @@ impl CredStation for FileStation {
     fn device(&self) -> Result<DeviceView, StationError> {
         self.record("device".into())?;
         let (status, body) = self.serve_device();
-        wire::device_answer(status, &body)
+        wire::device_answer(status, &wire::read_capped(&body[..])?)
     }
 
     fn manifests(&self, scopes: &[Hash32]) -> Result<BTreeMap<[u8; 32], SignedWire>, StationError> {
@@ -535,9 +652,10 @@ impl CredStation for FileStation {
         let Some(served) = answer.rows.get(&name.to_hex()) else {
             return Ok(None);
         };
-        let value = served.value.clone().ok_or_else(|| {
-            StationError("POST read: a value form's row without its value".into())
-        })?;
+        let value = served
+            .value
+            .clone()
+            .ok_or_else(|| StationError::new("POST read: a value form's row without its value"))?;
         Ok(Some(RowView {
             row: served.row.clone(),
             value,
