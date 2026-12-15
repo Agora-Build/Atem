@@ -238,9 +238,14 @@ fn the_vectors_cred_get_cases() {
             case["scopes"][expect["scope"].as_str().unwrap_or("global")]["rows_served"]
                 .as_bool()
                 .unwrap_or(true);
-        let fetched =
-            matches!(expect["exit"].as_u64(), Some(0)) || (expect["exit"] == 1 && !rows_served);
-        assert_eq!(rows.len(), usize::from(fetched), "{name}: {rows:?}");
+        // A listed name's row that doesn't come is asked again after one
+        // `GET device` again (a delete may have landed in between).
+        let fetched = match expect["exit"].as_u64() {
+            Some(0) => 1,
+            Some(1) if !rows_served => 2,
+            _ => 0,
+        };
+        assert_eq!(rows.len(), fetched, "{name}: {rows:?}");
     }
 }
 
@@ -959,7 +964,7 @@ fn the_proposals_examples_are_the_wire() {
     )
     .unwrap();
     let start = design
-        .find("### The Station's credentials read API (Atem's proposal")
+        .find("### The Station's credentials read API (agreed with Astation")
         .unwrap();
     let end = start + design[start..].find("\n### Commands").unwrap();
     for path in [wire::DEVICE_PATH, wire::READ_PATH] {
@@ -1005,7 +1010,7 @@ fn the_proposals_examples_are_the_wire() {
     let v = scenario::vectors();
     let station = FileStation::new(scenario::read_case_doc(&v, &v["reads"][0]));
     for (request, example) in requests.iter().zip([blocks[2], blocks[4], blocks[6]]) {
-        let (status, body) = station.serve(request.as_bytes());
+        let (status, body) = station.serve(wire::CONTENT_TYPE, request.as_bytes());
         assert_eq!(status, 200);
         let answer: Value = serde_json::from_slice(&body).unwrap();
         let example: Value = serde_json::from_str(example).unwrap();
@@ -1058,7 +1063,7 @@ fn an_answer_or_request_outside_the_wire() {
         read_answer(200, b"nope")
             .unwrap_err()
             .to_string()
-            .contains("isn't JSON")
+            .contains("isn't strict JSON")
     );
     let huge = vec![b' '; wire::MAX_RESPONSE_BYTES + 1];
     assert!(
@@ -1116,7 +1121,7 @@ fn an_answer_or_request_outside_the_wire() {
         let refused = parse_request(bad.as_bytes()).unwrap_err();
         assert!(refused.contains(why), "{bad}: {refused}");
         let station = FileStation::new(json!({}));
-        let (status, body) = station.serve(bad.as_bytes());
+        let (status, body) = station.serve(wire::CONTENT_TYPE, bad.as_bytes());
         assert_eq!(status, 400, "{bad}");
         assert!(String::from_utf8_lossy(&body).contains("invalid_request"));
     }
@@ -1363,4 +1368,234 @@ fn a_value_crosses_the_socket_as_base64() {
             .cred_open(&wire, &row, "c1.x")
             .unwrap_err();
     assert!(refused.to_string().contains("isn't base64"), "{refused}");
+}
+
+/// A write landing between a read's requests (the Station keeps only the
+/// current manifest and row, each request read from its own snapshot) never
+/// ends the read wrongly: a row above its manifest entry, a listed row
+/// that doesn't come (a delete), a row under another kid (a scope-key
+/// rotation) each first take `GET device` once more and decide every scope
+/// again; only what still doesn't match then fails (exit 6, or 1).
+#[test]
+fn a_write_between_a_reads_requests() {
+    use scenario::Race;
+    let account = Account::new();
+    let order = Scope::read_order(Some("github.com/agora-build/dialf")).unwrap();
+    let read = |race: Race| {
+        let host = Host::new();
+        let station = FileStation::new(scenario::race_doc(&account, race, "OPENAI_API_KEY"));
+        let got = host
+            .reader(&station, &account.device)
+            .get(&order, "OPENAI_API_KEY");
+        (got, station.fetches(), host.floor().counter())
+    };
+    let kinds = |fetches: &[String]| -> Vec<String> {
+        fetches
+            .iter()
+            .map(|f| f.split(' ').next().unwrap().to_string())
+            .collect()
+    };
+    let devices = |fetches: &[String]| fetches.iter().filter(|f| *f == "device").count();
+    // A write: the newer value, from the newer directory.
+    let (got, fetches, floor) = read(Race::Write);
+    let found = got.unwrap();
+    assert_eq!((found.value.as_str(), found.version), ("sk-new", 2));
+    assert_eq!(found.scope, order[0]);
+    assert_eq!(
+        kinds(&fetches),
+        ["device", "manifests", "row", "device", "manifests", "row"]
+    );
+    assert_eq!(floor, 8);
+    // A delete: the project no longer lists it; global's value.
+    let (got, fetches, _) = read(Race::Delete);
+    let found = got.unwrap();
+    assert_eq!(
+        (found.value.as_str(), found.scope.clone()),
+        ("sk-global", Scope::Global)
+    );
+    assert_eq!(devices(&fetches), 2);
+    // A scope-key rotation: the grant at the new kid came with the new
+    // directory, the value re-encrypted under it at its version.
+    let (got, fetches, _) = read(Race::KidRotation);
+    let found = got.unwrap();
+    assert_eq!((found.value.as_str(), found.version), ("sk-old", 1));
+    assert_eq!(devices(&fetches), 2);
+    // No move: still above its entry after `GET device` again: exit 6.
+    let (got, fetches, _) = read(Race::StaleRow);
+    let failure = got.unwrap_err();
+    assert_eq!((failure.exit, failure.code.as_str()), (6, "mismatch"));
+    assert_eq!(failure.detail, "the row isn't its manifest entry");
+    assert_eq!(failure.scope, Some(order[0].clone()));
+    assert_eq!(devices(&fetches), 2);
+
+    // The `names` form: a listing sees the write too, or fails as `get`.
+    let host = Host::new();
+    let station = FileStation::new(scenario::race_doc(&account, Race::Write, "OPENAI_API_KEY"));
+    let listed = host.reader(&station, &account.device).list(&order).unwrap();
+    assert_eq!(
+        kinds(&station.fetches())[..4],
+        ["device", "manifests", "names", "device"]
+    );
+    assert_eq!(listed[0].names.as_ref().unwrap()[0].version, 2);
+    let host = Host::new();
+    let station = FileStation::new(scenario::race_doc(
+        &account,
+        Race::StaleRow,
+        "OPENAI_API_KEY",
+    ));
+    let refused = host
+        .reader(&station, &account.device)
+        .list(&order)
+        .unwrap_err();
+    assert_eq!(
+        (refused.exit, refused.detail.as_str()),
+        (6, "the row isn't its manifest entry")
+    );
+
+    // The launch's resolution (the same walk): a write between its
+    // manifests and its key's row resolves the newer key; a delete falls to
+    // the global key; no move is `cred_integrity`.
+    let resolve = |race: Race| {
+        let host = Host::new();
+        let station = FileStation::new(scenario::race_doc(&account, race, "ANTHROPIC_API_KEY"));
+        host.reader(&station, &account.device)
+            .resolve_anthropic(&order)
+    };
+    let resolved = resolve(Race::Write).unwrap();
+    assert_eq!(
+        (resolved.credential.as_str(), resolved.scope.clone()),
+        ("sk-new", order[0].clone())
+    );
+    let resolved = resolve(Race::Delete).unwrap();
+    assert_eq!(
+        (resolved.credential.as_str(), resolved.scope.clone()),
+        ("sk-global", Scope::Global)
+    );
+    assert_eq!(
+        resolve(Race::KidRotation).unwrap().credential.as_str(),
+        "sk-old"
+    );
+    let refused = resolve(Race::StaleRow).unwrap_err();
+    assert_eq!(
+        (refused.code, refused.scope.clone()),
+        ("cred_integrity", Some(order[0].clone()))
+    );
+}
+
+/// Astation's question 2 (#236 7727695169): a rotation's grants committed
+/// in the same transaction as the directory that pins the new kid, each
+/// with `dir_counter` that directory's own counter. The host's floor (the
+/// directory at 7, its hash recorded) rises to (8, none) with the grants,
+/// then takes the directory at 8 at that counter (no hash recorded yet):
+/// it works with the core's `Floor` as built, and the read finds the value
+/// under the rotated index key.
+#[test]
+fn a_grant_at_its_own_directorys_counter() {
+    let account = Account::new();
+    let order = Scope::read_order(Some("github.com/agora-build/dialf")).unwrap();
+    let (doc, d7) = scenario::rotation_commit_doc(&account);
+    let host = Host::new();
+    host.set_floor(&json!({"counter": 7, "hash": d7.to_hex()}));
+    let station = FileStation::new(doc);
+    let found = host
+        .reader(&station, &account.device)
+        .get(&order, "OPENAI_API_KEY")
+        .unwrap();
+    assert_eq!(found.value.as_str(), "sk-rotated");
+    let floor = host.floor();
+    assert_eq!(floor.counter(), 8);
+    assert!(floor.hash().is_some());
+    // The same steps on the core's floor.
+    let f = Floor::new(7, Some(d7)).unwrap().after_grant(8).unwrap();
+    assert_eq!((f.counter(), f.hash()), (8, None));
+    assert_eq!(f.accept_directory(8, floor.hash().unwrap()).unwrap(), floor);
+}
+
+/// The agreed wire's URL and header, and the Station's strictness on a
+/// request: `?id=` is the host's `atem_device_id`, percent-encoded (never
+/// the `instance_id`); a duplicate JSON key and another `Content-Type` are
+/// 400 `invalid_request`; a 429 in plain text (the per-IP limit, with
+/// `x-ratelimit-after`) reads as plainly as the JSON one, both exit 1.
+#[test]
+fn the_wire_as_agreed() {
+    use super::station::wire;
+    assert_eq!(
+        wire::url(
+            "https://relay.example/",
+            wire::DEVICE_PATH,
+            "Genie-dc1649f-956631ec"
+        ),
+        "https://relay.example/api/cred/v1/device?id=Genie-dc1649f-956631ec"
+    );
+    assert_eq!(
+        wire::url("https://relay.example", wire::READ_PATH, "精灵 a/b&c"),
+        "https://relay.example/api/cred/v1/read?id=%E7%B2%BE%E7%81%B5%20a%2Fb%26c"
+    );
+    assert_eq!(
+        wire::authorization("sess-1"),
+        ("Authorization", "session sess-1".to_string())
+    );
+    let station = FileStation::new(json!({}));
+    let h = "ab".repeat(32);
+    let ok = format!(r#"{{"v": 1, "form": "manifests", "scopes": ["{h}"]}}"#);
+    assert_eq!(station.serve(wire::CONTENT_TYPE, ok.as_bytes()).0, 200);
+    assert_eq!(
+        station
+            .serve("application/json; charset=utf-8", ok.as_bytes())
+            .0,
+        200
+    );
+    for content_type in ["text/plain", "application/x-www-form-urlencoded", ""] {
+        let (status, body) = station.serve(content_type, ok.as_bytes());
+        assert_eq!(status, 400, "{content_type}");
+        assert!(String::from_utf8_lossy(&body).contains("invalid_request"));
+    }
+    let twice = format!(r#"{{"v": 1, "form": "manifests", "scopes": ["{h}"], "form": "names"}}"#);
+    assert!(
+        wire::parse_request(twice.as_bytes())
+            .unwrap_err()
+            .contains("strict")
+    );
+    assert_eq!(station.serve(wire::CONTENT_TYPE, twice.as_bytes()).0, 400);
+    // A duplicate key in an answer is refused too.
+    let dup = br#"{"v": 1, "directory": null, "directory": null, "grants": []}"#;
+    assert!(
+        wire::device_answer(200, dup)
+            .unwrap_err()
+            .to_string()
+            .contains("strict JSON")
+    );
+    // The two 429s: both exit 1, both read plainly.
+    assert_eq!(
+        wire::read_answer(429, b"Too Many Requests\n")
+            .unwrap_err()
+            .to_string(),
+        "POST read refused: 429 rate limited (Too Many Requests)"
+    );
+    assert_eq!(
+        wire::read_answer(
+            429,
+            br#"{"error": "rate_limited", "detail": "retry in 30 s"}"#
+        )
+        .unwrap_err()
+        .to_string(),
+        "POST read refused: 429 rate_limited (retry in 30 s)"
+    );
+    assert_eq!(
+        wire::read_answer(429, b"").unwrap_err().to_string(),
+        "POST read refused: 429 rate limited"
+    );
+    let account = Account::new();
+    let host = Host::new();
+    let mut doc = found_in_project(&account);
+    doc["refuse"] = json!({"status": 429, "error": "rate_limited"});
+    let station = FileStation::new(doc);
+    let failure = host
+        .reader(&station, &account.device)
+        .get(&[Scope::Global], "OPENAI_API_KEY")
+        .unwrap_err();
+    assert_eq!(
+        (failure.exit, failure.detail.as_str()),
+        (1, "the Station: GET device refused: 429 rate_limited")
+    );
 }

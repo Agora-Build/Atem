@@ -336,6 +336,7 @@ impl Opened {
 }
 
 /// Where a scope stands in a read.
+/// Where a scope stands in a read.
 #[allow(
     clippy::large_enum_variant,
     reason = "one a scope of a read, moved once; boxing adds an allocation for nothing"
@@ -345,10 +346,55 @@ enum Reached {
     NotInDirectory,
     /// Its manifest, exactly its pin, and this read's grant for it.
     Pinned(PinnedManifest, GrantWire),
-    /// The directory fetched again names another index key: every hmac of
-    /// the read is computed again under its index grant, and the scope
-    /// tried again.
-    Rotated,
+}
+
+/// Why a step of a read stops.
+enum Stop {
+    /// For good.
+    Fail(Failure),
+    /// What a write landing between two of the read's requests looks like
+    /// (the Station keeps only the current manifest and row, each request
+    /// read from its own snapshot): a manifest above its pin, a granted
+    /// scope's manifest or a listed name's row that doesn't come, a row
+    /// (or a name's row) that isn't its manifest entry. The read takes
+    /// `GET device` once more and decides every scope again; the failure
+    /// stands only when that was done already.
+    Stale(Failure),
+}
+
+impl From<Failure> for Stop {
+    fn from(failure: Failure) -> Self {
+        Stop::Fail(failure)
+    }
+}
+
+impl Stop {
+    fn at(self, scope: &Scope) -> Self {
+        match self {
+            Stop::Fail(f) => Stop::Fail(f.at(scope)),
+            Stop::Stale(f) => Stop::Stale(f.at(scope)),
+        }
+    }
+}
+
+/// A shared-core refusal of a row against its manifest entry: a validly
+/// signed row that isn't the entry (`mismatch`) may be a write between the
+/// requests; any other (malformed, a bad signature, a signer refused) is
+/// for good.
+fn row_refusal(refusal: Refusal) -> Stop {
+    if refusal.class == RefusalClass::Mismatch {
+        Stop::Stale(Failure::refusal(refusal))
+    } else {
+        Stop::Fail(Failure::refusal(refusal))
+    }
+}
+
+/// One attempt at a read's walk: the read's state, the manifests asked in
+/// it, and the scopes' hmacs under the read's index grant.
+struct Walk<'o> {
+    opened: &'o mut Opened,
+    manifests: &'o mut Manifests,
+    hmacs: &'o [(Hash32, Vec<Hash32>)],
 }
 
 /// A read's inputs: the host's committed device list (it judges every
@@ -376,12 +422,17 @@ impl Reader<'_> {
         }
     }
 
-    /// `GET device`, its grants verified, the floor raised, the directory
-    /// checked against it and recorded.
-    fn open(&self) -> Result<Opened, Failure> {
-        let view = self.station.device().map_err(Failure::station)?;
-        // The grants that verify, in the order received, each with its
-        // wire (a grant that doesn't decode or verify is ignored).
+    /// One `GET device` taken: its grants that verify (each with its wire,
+    /// in the order received; one that doesn't decode or verify is
+    /// ignored), the floor raised by them, then its directory checked
+    /// against the floor and recorded, all in one step on the floor. The
+    /// directory is `None` when the Station sent none; the raised floor's
+    /// counter says whether one existed.
+    #[allow(clippy::type_complexity)]
+    fn take(
+        &self,
+        view: super::station::DeviceView,
+    ) -> Result<(ReadGrants, Vec<GrantWire>, Option<VerifiedDirectory>, u64), Failure> {
         let mut signed = Vec::new();
         let mut wires = Vec::new();
         for grant in view.grants {
@@ -412,7 +463,16 @@ impl Reader<'_> {
                 }
             }
         })?;
-        let directory = match checked.map_err(Failure::refusal)? {
+        let directory = checked.map_err(Failure::refusal)?;
+        Ok((grants, wires, directory, raised))
+    }
+
+    /// `GET device`, its grants verified, the floor raised, the directory
+    /// checked against it and recorded.
+    fn open(&self) -> Result<Opened, Failure> {
+        let view = self.station.device().map_err(Failure::station)?;
+        let (grants, wires, directory, raised) = self.take(view)?;
+        let directory = match directory {
             Some(directory) => directory,
             // A verified grant (its `dir_counter` is at least 1) or this
             // host's floor shows a directory existed: withheld.
@@ -435,6 +495,82 @@ impl Reader<'_> {
             directory,
             refetched: false,
         })
+    }
+
+    /// `GET device` once more, when a step of the read looked like a write
+    /// landing between its requests (`Stop::Stale`; at most once a read):
+    /// its answer is one snapshot, so its directory and its grants replace
+    /// the read's (the floor raised by those grants, the directory checked
+    /// against it and recorded), and the manifests asked before are
+    /// dropped. When the directory names another `index_kid` (an index-key
+    /// rotation), the read's grants must hold the index grant at the new
+    /// kid, else exit 1 (a read again clears it); the caller computes every
+    /// hmac again under it. Whether it did.
+    fn refetch(&self, opened: &mut Opened, manifests: &mut Manifests) -> Result<bool, Failure> {
+        let view = self.station.device().map_err(Failure::station)?;
+        let (grants, wires, directory, _) = self.take(view)?;
+        let directory = directory
+            .ok_or_else(|| Failure::unavailable("the directory fetched again didn't come"))?;
+        let rotated = directory.index_kid != opened.directory.index_kid;
+        *opened = Opened {
+            grants,
+            wires,
+            directory,
+            refetched: true,
+        };
+        *manifests = Manifests::default();
+        if rotated {
+            opened
+                .grants
+                .index_grant(&opened.directory)
+                .map_err(|_| {
+                    Failure::unavailable(format!(
+                        "the directory fetched again names a new index key ({}) this read holds no grant for; read again",
+                        opened.directory.index_kid
+                    ))
+                })?;
+        }
+        Ok(rotated)
+    }
+
+    /// The read's walk: `attempt` over the scopes' hmacs (of `scopes` and
+    /// `names` under the read's index grant), once more after a `GET
+    /// device` again when it stops `Stale` and none was taken yet (the
+    /// hmacs computed again when the index key rotated), every scope
+    /// decided again under the new directory.
+    fn walk<T>(
+        &self,
+        scopes: &[Scope],
+        names: &[&str],
+        mut attempt: impl FnMut(&Self, Walk<'_>) -> Result<T, Stop>,
+    ) -> Result<T, Failure> {
+        let mut opened = self.open()?;
+        let mut manifests = Manifests::default();
+        let mut hmacs = self.hmacs(&self.index(&opened)?, scopes, names)?;
+        loop {
+            let walk = Walk {
+                opened: &mut opened,
+                manifests: &mut manifests,
+                hmacs: &hmacs,
+            };
+            match attempt(self, walk) {
+                Ok(out) => return Ok(out),
+                Err(Stop::Fail(failure)) => return Err(failure),
+                Err(Stop::Stale(failure)) if opened.refetched => return Err(failure),
+                Err(Stop::Stale(failure)) => {
+                    let scope = failure.scope.clone();
+                    let again = |f: Failure| match &scope {
+                        Some(s) => f.at(s),
+                        None => f,
+                    };
+                    if self.refetch(&mut opened, &mut manifests).map_err(again)? {
+                        hmacs = self
+                            .hmacs(&self.index(&opened).map_err(again)?, scopes, names)
+                            .map_err(again)?;
+                    }
+                }
+            }
+        }
     }
 
     /// This read's index grant at the directory's `index_kid` (exit 3).
@@ -503,20 +639,22 @@ impl Reader<'_> {
         opened.wire_of(grant).map(Some)
     }
 
-    /// One `POST read` for the manifests `order` may need: each scope in
-    /// the directory up to the first this read isn't granted.
-    fn prefetch(&self, opened: &Opened, order: &[Hash32]) -> Result<Manifests, Failure> {
+    /// One `POST read` for the manifests `order` may need, when none was
+    /// asked in this attempt: each scope in the directory up to the first
+    /// this read isn't granted.
+    fn prefetch(&self, walk: &mut Walk<'_>) -> Result<(), Failure> {
+        if !walk.manifests.asked.is_empty() {
+            return Ok(());
+        }
         let mut ask = Vec::new();
-        for scope in order {
-            match self.reach(opened, scope) {
+        for (scope, _) in walk.hmacs {
+            match self.reach(walk.opened, scope) {
                 Ok(None) => continue,
                 Ok(Some(_)) => ask.push(*scope),
                 Err(_) => break,
             }
         }
-        let mut manifests = Manifests::default();
-        self.fetch_manifests(&mut manifests, &ask)?;
-        Ok(manifests)
+        self.fetch_manifests(walk.manifests, &ask)
     }
 
     fn fetch_manifests(&self, manifests: &mut Manifests, scopes: &[Hash32]) -> Result<(), Failure> {
@@ -533,101 +671,48 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// `GET device` once more, for a manifest above its pin: the directory
-    /// checked against the floor (and recorded), the manifests asked before
-    /// dropped (the next scope asks again, against the new pins). Whether
-    /// it names another index key (a rotation): then this read must hold
-    /// the index grant at the new `index_kid`, else exit 1 (the Station
-    /// serves the new grants with the new directory: a read again clears
-    /// it), and its hmacs are computed again under it.
-    fn refetch(&self, opened: &mut Opened, manifests: &mut Manifests) -> Result<bool, Failure> {
-        let view = self.station.device().map_err(Failure::station)?;
-        let directory = view
-            .directory
-            .as_ref()
-            .ok_or_else(|| Failure::unavailable("the directory fetched again didn't come"))
-            .and_then(signed_of)?;
-        let checked = self.floor(|kept| check_directory(self.list, kept, &directory))?;
-        let before = opened.directory.index_kid.clone();
-        opened.directory = checked.map_err(Failure::refusal)?;
-        opened.refetched = true;
-        *manifests = Manifests::default();
-        if opened.directory.index_kid == before {
-            return Ok(false);
-        }
-        opened
-            .grants
-            .index_grant(&opened.directory)
-            .map_err(|_| {
-                Failure::unavailable(format!(
-                    "the directory fetched again names a new index key ({}) this read holds no grant for; read again",
-                    opened.directory.index_kid
-                ))
-            })?;
-        Ok(true)
-    }
-
     /// The pinned manifest of `scope_hmac` and the scope grant this read
-    /// holds for it (`Reached`). A granted
-    /// scope's manifest that doesn't come is exit 1, never a fallback; a
-    /// manifest above its pin fetches the directory once more and must be
-    /// exactly the new pin.
-    fn scope_manifest(
-        &self,
-        opened: &mut Opened,
-        manifests: &mut Manifests,
-        scope_hmac: &Hash32,
-    ) -> Result<Reached, Failure> {
-        let Some(mut grant) = self.reach(opened, scope_hmac)? else {
+    /// holds for it (`Reached`). A granted scope's manifest that doesn't
+    /// come (exit 1), or one above its pin (exit 6), is `Stale`: never a
+    /// fallback.
+    fn scope_manifest(&self, walk: &mut Walk<'_>, scope_hmac: &Hash32) -> Result<Reached, Stop> {
+        let Some(grant) = self.reach(walk.opened, scope_hmac)? else {
             return Ok(Reached::NotInDirectory);
         };
-        if !manifests.asked.contains(&scope_hmac.0) {
-            self.fetch_manifests(manifests, &[*scope_hmac])?;
+        if !walk.manifests.asked.contains(&scope_hmac.0) {
+            self.fetch_manifests(walk.manifests, &[*scope_hmac])?;
         }
-        let Some(wire) = manifests.served.get(&scope_hmac.0) else {
-            return Err(Failure::unavailable(
+        let Some(wire) = walk.manifests.served.get(&scope_hmac.0) else {
+            return Err(Stop::Stale(Failure::unavailable(
                 "the manifest of a granted scope didn't come",
-            ));
+            )));
         };
         let manifest = signed_of(wire)?;
-        let pinned = match check_manifest(self.list, &opened.directory, scope_hmac, &manifest)
+        match check_manifest(self.list, &walk.opened.directory, scope_hmac, &manifest)
             .map_err(Failure::refusal)?
         {
-            ManifestPin::Pinned(m) => m,
-            ManifestPin::AbovePin(_) if !opened.refetched => {
-                if self.refetch(opened, manifests)? {
-                    return Ok(Reached::Rotated);
-                }
-                let Some(again) = self.reach(opened, scope_hmac)? else {
-                    return Ok(Reached::NotInDirectory);
-                };
-                grant = again;
-                match check_manifest(self.list, &opened.directory, scope_hmac, &manifest)
-                    .map_err(Failure::refusal)?
-                {
-                    ManifestPin::Pinned(m) => m,
-                    ManifestPin::AbovePin(_) => return Err(above_pin()),
-                }
-            }
-            ManifestPin::AbovePin(_) => return Err(above_pin()),
-        };
-        Ok(Reached::Pinned(pinned, grant))
+            ManifestPin::Pinned(m) => Ok(Reached::Pinned(m, grant)),
+            ManifestPin::AbovePin(_) => Err(Stop::Stale(above_pin())),
+        }
     }
 
     /// The value of `name_hmac` in a pinned manifest that lists it: its
-    /// row (exit 1 when it doesn't come), exactly its manifest entry, then
-    /// opened by the cred agent under `grant`.
+    /// row, exactly its manifest entry, then opened by the cred agent under
+    /// `grant`. A row that doesn't come (exit 1) or that isn't its entry
+    /// (exit 6: a write, a delete or a kid rotation in between) is `Stale`.
     fn value(
         &self,
         manifest: &PinnedManifest,
         grant: &GrantWire,
         name_hmac: &Hash32,
-    ) -> Result<(Row, Zeroizing<String>), Failure> {
+    ) -> Result<(Row, Zeroizing<String>), Stop> {
         let served = self
             .station
             .row(&manifest.scope_hmac, name_hmac)
             .map_err(Failure::station)?
-            .ok_or_else(|| Failure::unavailable("the row of a listed name didn't come"))?;
+            .ok_or_else(|| {
+                Stop::Stale(Failure::unavailable("the row of a listed name didn't come"))
+            })?;
         let row = signed_of(&served.row)?;
         let checked = check_row(
             self.list,
@@ -637,7 +722,7 @@ impl Reader<'_> {
             &served.value,
             &served.name,
         )
-        .map_err(Failure::refusal)?;
+        .map_err(row_refusal)?;
         let value = self
             .agent
             .cred_open(grant, &served.row, &served.value)
@@ -648,39 +733,27 @@ impl Reader<'_> {
     /// `atem cred get`: `name`'s value in the first scope of `order` that
     /// lists it, by "Reading"'s rules.
     pub fn get(&self, order: &[Scope], name: &str) -> Result<Found, Failure> {
-        let mut opened = self.open()?;
-        let mut hmacs = self.hmacs(&self.index(&opened)?, order, &[name])?;
-        let mut manifests = self.prefetch(&opened, &scopes_of(&hmacs))?;
-        let mut i = 0;
-        while let Some(scope) = order.get(i) {
-            let (scope_hmac, names) = hmacs[i].clone();
-            match self
-                .scope_manifest(&mut opened, &mut manifests, &scope_hmac)
-                .map_err(|f| f.at(scope))?
-            {
-                Reached::Rotated => {
-                    // Every scope decided again, under the new directory.
-                    hmacs = self.hmacs(&self.index(&opened)?, order, &[name])?;
-                    i = 0;
+        self.walk(order, &[name], |reader, mut walk| {
+            reader.prefetch(&mut walk)?;
+            for (scope, (scope_hmac, names)) in order.iter().zip(walk.hmacs) {
+                let at = |stop: Stop| stop.at(scope);
+                let Reached::Pinned(manifest, grant) =
+                    reader.scope_manifest(&mut walk, scope_hmac).map_err(at)?
+                else {
+                    continue;
+                };
+                if manifest.entry(&names[0]).is_none() {
                     continue;
                 }
-                Reached::NotInDirectory => {}
-                Reached::Pinned(manifest, grant) => {
-                    if manifest.entry(&names[0]).is_some() {
-                        let (row, value) = self
-                            .value(&manifest, &grant, &names[0])
-                            .map_err(|f| f.at(scope))?;
-                        return Ok(Found {
-                            scope: scope.clone(),
-                            version: row.version,
-                            value,
-                        });
-                    }
-                }
+                let (row, value) = reader.value(&manifest, &grant, &names[0]).map_err(at)?;
+                return Ok(Found {
+                    scope: scope.clone(),
+                    version: row.version,
+                    value,
+                });
             }
-            i += 1;
-        }
-        Err(Failure::not_found())
+            Err(Stop::Fail(Failure::not_found()))
+        })
     }
 
     /// `atem cred list`: the display names and versions of `order`'s scopes
@@ -688,39 +761,25 @@ impl Reader<'_> {
     /// in the directory is left out; the first one in it that this read
     /// isn't granted stops the listing, as it stops `get` (exit 3).
     pub fn list(&self, order: &[Scope]) -> Result<Vec<ListedScope>, Failure> {
-        let mut opened = self.open()?;
-        let mut hmacs = self.hmacs(&self.index(&opened)?, order, &[])?;
-        let mut manifests = self.prefetch(&opened, &scopes_of(&hmacs))?;
-        let mut out = Vec::new();
-        let mut i = 0;
-        while let Some(scope) = order.get(i) {
-            let scope_hmac = hmacs[i].0;
-            match self
-                .scope_manifest(&mut opened, &mut manifests, &scope_hmac)
-                .map_err(|f| f.at(scope))?
-            {
-                Reached::Rotated => {
-                    // Every scope listed so far was under the old index.
-                    hmacs = self.hmacs(&self.index(&opened)?, order, &[])?;
-                    out.clear();
-                    i = 0;
+        self.walk(order, &[], |reader, mut walk| {
+            reader.prefetch(&mut walk)?;
+            let mut out = Vec::new();
+            for (scope, (scope_hmac, _)) in order.iter().zip(walk.hmacs) {
+                let at = |stop: Stop| stop.at(scope);
+                let Reached::Pinned(manifest, grant) =
+                    reader.scope_manifest(&mut walk, scope_hmac).map_err(at)?
+                else {
                     continue;
-                }
-                Reached::NotInDirectory => {}
-                Reached::Pinned(manifest, grant) => {
-                    let names = self
-                        .display_names(&manifest, &grant)
-                        .map_err(|f| f.at(scope))?;
-                    out.push(ListedScope {
-                        scope: Some(scope.clone()),
-                        scope_hmac,
-                        names: Some(names),
-                    });
-                }
+                };
+                let names = reader.display_names(&manifest, &grant).map_err(at)?;
+                out.push(ListedScope {
+                    scope: Some(scope.clone()),
+                    scope_hmac: *scope_hmac,
+                    names: Some(names),
+                });
             }
-            i += 1;
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// `atem cred list --all`: every scope in the directory, named when it
@@ -728,27 +787,23 @@ impl Reader<'_> {
     /// scope not granted to this device is listed as such, and the listing
     /// goes on.
     pub fn list_all(&self, known: &[Scope]) -> Result<Vec<ListedScope>, Failure> {
-        let mut opened = self.open()?;
-        let mut manifests = Manifests::default();
-        // Once more from the start when a directory fetched again names
-        // another index key (at most once: one fetch again a read).
-        'listing: loop {
-            let hmacs = self.hmacs(&self.index(&opened)?, known, &[])?;
+        self.walk(known, &[], |reader, mut walk| {
             let named: Vec<([u8; 32], &Scope)> =
-                hmacs.iter().map(|(h, _)| h.0).zip(known).collect();
-            let pins: Vec<Hash32> = opened
+                walk.hmacs.iter().map(|(h, _)| h.0).zip(known).collect();
+            let pins: Vec<Hash32> = walk
+                .opened
                 .directory
                 .entries
                 .iter()
                 .map(|pin| pin.scope_hmac)
                 .collect();
-            if manifests.asked.is_empty() {
+            if walk.manifests.asked.is_empty() {
                 let granted: Vec<Hash32> = pins
                     .iter()
-                    .filter(|h| matches!(self.reach(&opened, h), Ok(Some(_))))
+                    .filter(|h| matches!(reader.reach(walk.opened, h), Ok(Some(_))))
                     .copied()
                     .collect();
-                self.fetch_manifests(&mut manifests, &granted)?;
+                reader.fetch_manifests(walk.manifests, &granted)?;
             }
             let mut out = Vec::new();
             for scope_hmac in pins {
@@ -756,21 +811,16 @@ impl Reader<'_> {
                     .iter()
                     .find(|(h, _)| *h == scope_hmac.0)
                     .map(|(_, s)| (*s).clone());
-                let at = |f: Failure| match &scope {
-                    Some(s) => f.at(s),
-                    None => f,
+                let at = |stop: Stop| match &scope {
+                    Some(s) => stop.at(s),
+                    None => stop,
                 };
-                let listed = match self.reach(&opened, &scope_hmac) {
+                let listed = match reader.reach(walk.opened, &scope_hmac) {
                     Err(_) => None,
-                    Ok(_) => match self
-                        .scope_manifest(&mut opened, &mut manifests, &scope_hmac)
-                        .map_err(at)?
-                    {
-                        Reached::Rotated => continue 'listing,
-                        // Gone from a directory fetched again.
+                    Ok(_) => match reader.scope_manifest(&mut walk, &scope_hmac).map_err(at)? {
                         Reached::NotInDirectory => continue,
                         Reached::Pinned(manifest, grant) => {
-                            Some(self.display_names(&manifest, &grant).map_err(at)?)
+                            Some(reader.display_names(&manifest, &grant).map_err(at)?)
                         }
                     },
                 };
@@ -780,18 +830,19 @@ impl Reader<'_> {
                     names: listed,
                 });
             }
-            return Ok(out);
-        }
+            Ok(out)
+        })
     }
 
     /// The display names of a pinned manifest's entries, each from its row
     /// (display-name-only: no value), checked as the shared core checks a
-    /// row against its manifest entry, then opened by the cred agent.
+    /// row against its manifest entry, then opened by the cred agent. A
+    /// name's row that doesn't come, or that isn't its entry, is `Stale`.
     fn display_names(
         &self,
         manifest: &PinnedManifest,
         grant: &GrantWire,
-    ) -> Result<Vec<Listed>, Failure> {
+    ) -> Result<Vec<Listed>, Stop> {
         let entries: Vec<Hash32> = manifest.entries.iter().map(|e| e.name_hmac).collect();
         if entries.is_empty() {
             return Ok(Vec::new());
@@ -803,12 +854,12 @@ impl Reader<'_> {
         let mut rows = Vec::new();
         let mut versions = Vec::new();
         for name_hmac in &entries {
-            let view = served
-                .get(&name_hmac.0)
-                .ok_or_else(|| Failure::unavailable("the row of a listed name didn't come"))?;
+            let view = served.get(&name_hmac.0).ok_or_else(|| {
+                Stop::Stale(Failure::unavailable("the row of a listed name didn't come"))
+            })?;
             let row = signed_of(&view.row)?;
             let checked = check_name_row(self.list, manifest, name_hmac, &row, &view.name)
-                .map_err(Failure::refusal)?;
+                .map_err(row_refusal)?;
             versions.push(checked.version);
             rows.push(CredNameRow {
                 row: view.row.clone(),
@@ -817,9 +868,9 @@ impl Reader<'_> {
         }
         let names = self.agent.cred_names(grant, rows).map_err(Failure::agent)?;
         if names.len() != versions.len() {
-            return Err(Failure::unavailable(
+            return Err(Stop::Fail(Failure::unavailable(
                 "the cred agent answered cred_names with another count",
-            ));
+            )));
         }
         Ok(names
             .into_iter()
@@ -851,113 +902,96 @@ impl Reader<'_> {
 
     fn resolve(&self, order: &[Scope], values: bool) -> Result<Resolution, LaunchRefusal> {
         const NAMES: [&str; 3] = [API_KEY, AUTH_TOKEN, BASE_URL];
-        let mut opened = self.open()?;
-        let mut hmacs = self.hmacs(&self.index(&opened)?, order, &NAMES)?;
-        let mut manifests = self.prefetch(&opened, &scopes_of(&hmacs))?;
-        let mut i = 0;
-        while let Some(scope) = order.get(i) {
-            i += 1;
-            let (scope_hmac, names) = hmacs[i - 1].clone();
-            let (manifest, grant) = match self
-                .scope_manifest(&mut opened, &mut manifests, &scope_hmac)
-                .map_err(|f| f.at(scope))?
-            {
-                Reached::Rotated => {
-                    // Every scope decided again, under the new directory.
-                    hmacs = self.hmacs(&self.index(&opened)?, order, &NAMES)?;
-                    i = 0;
+        // The walk's outcome is a decision (a resolution or one of its
+        // refusals) or a failure; only failures go through `Stop`.
+        self.walk(order, &NAMES, |reader, mut walk| {
+            reader.prefetch(&mut walk)?;
+            for (scope, (scope_hmac, names)) in order.iter().zip(walk.hmacs) {
+                let at = |stop: Stop| stop.at(scope);
+                let Reached::Pinned(manifest, grant) =
+                    reader.scope_manifest(&mut walk, scope_hmac).map_err(at)?
+                else {
+                    continue;
+                };
+                let [api, token, url] = [0, 1, 2].map(|i| manifest.entry(&names[i]).is_some());
+                if !api && !token && !url {
                     continue;
                 }
-                Reached::NotInDirectory => continue,
-                Reached::Pinned(manifest, grant) => (manifest, grant),
-            };
-            let [api, token, url] = [0, 1, 2].map(|i| manifest.entry(&names[i]).is_some());
-            if !api && !token && !url {
-                continue;
-            }
-            let words = scope_words(scope);
-            let kind = match (api, token) {
-                (true, true) => {
-                    return Err(LaunchRefusal::no_key(
-                        scope,
-                        "both_kinds",
-                        format!("{words} holds both {API_KEY} and {AUTH_TOKEN}: keep one"),
-                    ));
+                let words = scope_words(scope);
+                let kind = match (api, token) {
+                    (true, true) => {
+                        return Ok(Err(LaunchRefusal::no_key(
+                            scope,
+                            "both_kinds",
+                            format!("{words} holds both {API_KEY} and {AUTH_TOKEN}: keep one"),
+                        )));
+                    }
+                    (false, false) => {
+                        return Ok(Err(LaunchRefusal::no_key(
+                            scope,
+                            "base_url_only",
+                            format!(
+                                "{words} holds {BASE_URL} and no key; its base URL never goes with another scope's key"
+                            ),
+                        )));
+                    }
+                    (true, false) => KeyKind::ApiKey,
+                    (false, true) => KeyKind::AuthToken,
+                };
+                if !values {
+                    return Ok(Ok(Resolution::Previewed(Previewed {
+                        scope: scope.clone(),
+                        kind,
+                        base_url: url,
+                    })));
                 }
-                (false, false) => {
-                    return Err(LaunchRefusal::no_key(
+                let key_hmac = &names[if kind == KeyKind::ApiKey { 0 } else { 1 }];
+                let (_, credential) = reader.value(&manifest, &grant, key_hmac).map_err(at)?;
+                if !key_ok(&credential) {
+                    return Ok(Err(LaunchRefusal::no_key(
                         scope,
-                        "base_url_only",
+                        "key_invalid",
                         format!(
-                            "{words} holds {BASE_URL} and no key; its base URL never goes with another scope's key"
+                            "{words}: {} isn't 1 to 4,096 bytes of visible ASCII",
+                            kind.name()
                         ),
-                    ));
+                    )));
                 }
-                (true, false) => KeyKind::ApiKey,
-                (false, true) => KeyKind::AuthToken,
-            };
-            if !values {
-                return Ok(Resolution::Previewed(Previewed {
+                let upstream = if url {
+                    let (_, base) = reader.value(&manifest, &grant, &names[2]).map_err(at)?;
+                    if !base_url_ok(&base) {
+                        return Ok(Err(LaunchRefusal::no_key(
+                            scope,
+                            "base_url_invalid",
+                            format!(
+                                "{words}: {BASE_URL} isn't an https URL with a DNS name (no user info, query or fragment)"
+                            ),
+                        )));
+                    }
+                    base.to_string()
+                } else {
+                    DEFAULT_UPSTREAM.to_string()
+                };
+                return Ok(Ok(Resolution::Resolved(Resolved {
                     scope: scope.clone(),
                     kind,
-                    base_url: url,
-                }));
+                    credential,
+                    upstream,
+                })));
             }
-            let key_hmac = &names[if kind == KeyKind::ApiKey { 0 } else { 1 }];
-            let (_, credential) = self
-                .value(&manifest, &grant, key_hmac)
-                .map_err(|f| f.at(scope))?;
-            if !key_ok(&credential) {
-                return Err(LaunchRefusal::no_key(
-                    scope,
-                    "key_invalid",
-                    format!(
-                        "{words}: {} isn't 1 to 4,096 bytes of visible ASCII",
-                        kind.name()
-                    ),
-                ));
-            }
-            let upstream = if url {
-                let (_, base) = self
-                    .value(&manifest, &grant, &names[2])
-                    .map_err(|f| f.at(scope))?;
-                if !base_url_ok(&base) {
-                    return Err(LaunchRefusal::no_key(
-                        scope,
-                        "base_url_invalid",
-                        format!(
-                            "{words}: {BASE_URL} isn't an https URL with a DNS name (no user info, query or fragment)"
-                        ),
-                    ));
-                }
-                base.to_string()
-            } else {
-                DEFAULT_UPSTREAM.to_string()
-            };
-            return Ok(Resolution::Resolved(Resolved {
-                scope: scope.clone(),
-                kind,
-                credential,
-                upstream,
-            }));
-        }
-        Err(LaunchRefusal {
-            code: "no_key",
-            detail: Some("none"),
-            scope: None,
-            text: format!("no scope holds {API_KEY}, {AUTH_TOKEN} or {BASE_URL}"),
-        })
+            Ok(Err(LaunchRefusal {
+                code: "no_key",
+                detail: Some("none"),
+                scope: None,
+                text: format!("no scope holds {API_KEY}, {AUTH_TOKEN} or {BASE_URL}"),
+            }))
+        })?
     }
 }
 
 enum Resolution {
     Resolved(Resolved),
     Previewed(Previewed),
-}
-
-/// The scope hmacs of a read's hmacs, in order.
-fn scopes_of(hmacs: &[(Hash32, Vec<Hash32>)]) -> Vec<Hash32> {
-    hmacs.iter().map(|(s, _)| *s).collect()
 }
 
 fn above_pin() -> Failure {
