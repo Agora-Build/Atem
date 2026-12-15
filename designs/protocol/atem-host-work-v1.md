@@ -7713,10 +7713,17 @@ theirs:
   work's 100 ms cadence; while hosting is paused the rows wait. Each inbox
   row is decided in its own `BEGIN IMMEDIATE` transaction with its
   removal, at most 128 a pass, so no crash comes between a row's admission
-  and its removal. A row that can't be decided (a fault, not a refusal)
+  and its removal. A row that can't be decided (a fault, not a verdict)
   stays and is tried again; one still failing after 8 tries in a row and a
   minute on the monotonic clock is settled: a refusal row `busy`, removed,
-  a runtime.log line.
+  a runtime.log line. A fault inside the rules admission reuses is no
+  verdict either: a store that can't be read, a caller rule not decidable
+  yet, a device list not serving, an `interrupt`'s rollback task to a
+  session whose launch project isn't read yet (after a restart); only a
+  verdict refuses or settles a row. A held stop (below) is decided again
+  only when something it waits on changed (an early stop taken or pruned,
+  a task stored) or every 10 s, never with a write transaction while it
+  still finds no room.
 - **A `task`**, in `work_enqueue`'s order, on the committed device list
   and the delegated clock's `D`:
   1. **Duplicate:** a record of its `task_id` with the same principal and
@@ -7740,7 +7747,10 @@ theirs:
      `running`, its launch project known, matching the route (the
      channel's own match): else closed, `not admitted: target session
      ended`; its project still being read, the row waits (nothing
-     written, nothing counted).
+     written, nothing counted). **Atem's reading, for Astation's
+     agreement:** a running session the route doesn't reach is `not
+     admitted: target session ended` too, the text §3.3 step 5 gives its
+     whole step (with `direct` it can't arise).
   6. **Capacity:** the 64 or 256 unresolved outcomes, `not admitted: too
      many unresolved outcomes`; then the 256 unfinished tasks or the
      store's open records, `not admitted: the host is at capacity`.
@@ -7753,37 +7763,59 @@ theirs:
 
   A closed record is a delegated task settled at once (`failed` or
   `expired`, §11.6's details), its deadline the envelope's, so its
-  sender's `work_query` finds it; it takes no queue slot and is stored
-  whatever the open records' capacity (each one a claimed object of a
-  native holding `control`, bounded by the native mailbox). A refused
-  task's `closed` row becomes `not admitted: <reason>` (`invalid_task`,
-  `attachments_not_allowed`) after the same dedup and standing; with no
-  task to digest, its digest is of what the row holds (its ids, the
-  envelope's `expires_at` and the reason), so the same refusal again is a
-  duplicate and a channel's task of that id `request_id_reused`.
+  sender's `work_query` finds it; it takes no queue slot. **Atem's
+  reading, for Astation's agreement:** it is stored whatever the open
+  records' capacity (each one a claimed object of a native holding
+  `control`, bounded by the native mailbox, and closed as any settled
+  record a day past its deadline), since §3.4 never drops a task the host
+  took. A refused task's `closed` row becomes `not admitted: <reason>`
+  (`invalid_task`, `attachments_not_allowed`) after the same dedup and
+  standing; with no task to digest, its digest is of what the row holds
+  (its ids, the envelope's `expires_at` and the reason), so the same
+  refusal again is a duplicate and a channel's task of that id
+  `request_id_reused`. Its record keeps only the task's ids and the
+  envelope's deadline: its target is this host's triple with an empty
+  `session_id` and `process_gen` (code walking records' targets checks
+  for that), no prompt, no context, no route or profile. **Atem's
+  reading, for Astation's agreement:** it is `not admitted: <reason>`
+  whatever its deadline (the task was never admissible), never `expired
+  before the host took it`.
 - **Stops**, each the sender's own delegated task's, after its standing
-  (else a refusal row): a `cancel` by `work_cancel`'s delegated rule
-  (`queued` or `blocked` becomes `cancelled before submission`; an attempt
-  that hasn't started gets the durable cancel mark, `cancel_id`, and its
-  withdrawal once the row commits, so the task settles `cancelled`; one
-  that started runs); a `complete` by `work_complete`'s (a task awaiting
-  its result completes with the snapshot; a completed one with another
-  result is `request_id_reused`); an `interrupt` by `work_interrupt`'s
-  own checks and effects (§11.2), `rollback` included: the rollback task
-  (the native's, through `direct`, with the stop's provenance) and its
-  durable stop intent are stored with the row's removal, and the Esc of a
-  turn shown running goes once that commits; a rollback part refused
+  (else a refusal row), an `outcome_unknown` task reconciled from its
+  receipt first, as the channel's ops reconcile one (one rule for host
+  senders' and natives' admission, `mailbox_cancel`, `mailbox_complete`):
+  a `cancel` by `work_cancel`'s delegated rule (`queued` or `blocked`
+  becomes `cancelled before submission`; an attempt that hasn't started
+  gets the durable cancel mark, `cancel_id`, and its withdrawal once the
+  row commits, so the task settles `cancelled`; one that started runs); a
+  `complete` by `work_complete`'s (a task awaiting its result completes
+  with the snapshot; a completed one with another result is
+  `request_id_reused`); an `interrupt` by `work_interrupt`'s own checks
+  and effects (§11.2), `rollback` included: the rollback task (the
+  native's, through `direct`, with the stop's provenance) and its durable
+  stop intent are stored with the row's removal, and the Esc of a turn
+  shown running goes once that commits; a rollback part refused
   (`forbidden`, `request_id_reused`, a full queue, too many unresolved
   outcomes) refuses the whole stop, a refusal row. An `interrupt` of a
-  task that ended, without `rollback`, does nothing. A stop of another
+  task that ended, without `rollback`, does nothing. **Atem's reading,
+  for Astation's agreement: a plain `interrupt` is at most once.** Its Esc
+  goes after the row's commit, so a crash between the two loses it (as a
+  channel request lost in flight is), and nothing writes it twice: a
+  second Esc to the same turn could read as Claude Code's rewind (Esc
+  Esc). The reports of earlier Escs are read before the row is decided,
+  and while the session journal is halted a plain `interrupt` of a
+  running turn waits in the inbox, uncounted, until the restart (its Esc
+  can't go before it); with `rollback`, the durable stop intent carries
+  the Esc instead. A stop of another
   principal's task, or of a v1 task, changes nothing: an `interrupt` by
   mail reaches only its sender's own tasks, never another's as a native
   holding `control` may over a channel (offline-tasks.md §3.5, "Each names
   the sender's own task"; Atem's reading). A stop's answer goes nowhere:
   the task's own state says what it did.
 - **Early stops:** a stop whose task isn't here yet is kept
-  (`native_stops`, made with the native mailbox's tables), bound to its
-  sender, until its object's expiry (pruned with the mailbox's minute
+  (`native_stops`, made with the native mailbox's tables: its kind,
+  expiry and signed head, never its plaintext, which applying it doesn't
+  read), bound to its sender, until its object's expiry (pruned with the mailbox's minute
   prune, never under a clock anchor), at most 32 per native (a 33rd stays
   in the inbox, held, holding its sender's starts). The task's admission
   takes them in its own transaction, and so does a channel `work_enqueue`

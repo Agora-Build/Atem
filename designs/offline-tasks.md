@@ -206,7 +206,7 @@ Strict I-JSON with no `null`, canonical, as §11.5's (host-work-v1:5067-5111).
 |---|---|---|
 | `task` | `{"kind":"task","host":<HostTarget>,"route_id":"…","route_revision":n,"task":<WorkTask>}` | `work_enqueue`'s fields (host-work-v1 §4 "Task", `:877-900`), read with the same readers. No `attachments` in this version |
 | `cancel` | `{"kind":"cancel","task_id":"<UUID v4>"}` | `work_cancel` |
-| `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>"}` | `work_interrupt` (host-work-v1 §11.2), with the authority rules it has there (the sender holding `interrupt`, or the owner) |
+| `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>"}` | `work_interrupt` (host-work-v1 §11.2), the sender holding `interrupt`; by mail it reaches only the sender's own task (§3.5), never another's as a native holding `control` may over a channel |
 | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>","rollback":{"task_id":"<UUID v4>"}}` | Stop and roll back (owner decision 2026-12-15, for Astation's agreement): `work_interrupt {task_id, rollback}`; the host stops the turn, then queues a rollback task of that id to the same session, behind the stopped turn (the agent does the undo). `rollback` is exactly `{task_id}`, a fresh UUID v4 other than `task_id` |
 | `complete` | `{"kind":"complete","task_id":"<UUID v4>","result":<memory or vault snapshot>}` | `work_complete`. Under task-results.md §1.5 it matters only in the publishing window; kept for parity |
 
@@ -579,8 +579,10 @@ admission time:
    active native member
    holding `control` at the committed head **and at every head since
    `signed_at_head.seq`**: no `remove`, and no `set_roles` without `control`,
-   between them. Else refused `forbidden`: a refusal row, no record (such a
-   sender can't read one: `work_query` needs `notify`, host-work-v1:89-97).
+   between them. Else refused: a refusal row naming the standing's own
+   reason (`no_control`, `control_lapsed`, …: local evidence, reported to
+   no one), no record (such a sender can't read one: `work_query` needs
+   `notify`, host-work-v1:89-97).
    Atem's reading, agreed with Astation, #120 7689760742 (item 5): as for
    host senders, a regained authority doesn't revive work signed before it
    was lost (host-work-v1:5885-5891; delegated-host-work.md:1803-1805).
