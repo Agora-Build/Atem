@@ -162,6 +162,10 @@ fn label(name: &str) -> JsResult<SignLabelKind> {
         "verifier_report" => SignLabelKind::VerifierReport,
         "signer_report" => SignLabelKind::SignerReport,
         "station_binding" => SignLabelKind::StationBinding,
+        "cred_row" => SignLabelKind::CredRow,
+        "cred_manifest" => SignLabelKind::CredManifest,
+        "scope_directory" => SignLabelKind::ScopeDirectory,
+        "cred_grant" => SignLabelKind::CredGrant,
         _ => return Err(bad("unknown label")),
     })
 }

@@ -60,6 +60,19 @@ pub enum SignLabel {
     /// transfers or unbinds an R9 account's Agora.Build owner at a
     /// Station. The body is the Station's challenge, exactly.
     StationBinding,
+    /// `atem-cred-row-v1` (`credentials`; e2e-encryption.md "Credentials
+    /// formats (build step 5)", Atem #236): one credential's row, signed
+    /// over its fields (the statement is `enc([label, f1, …])`, no JSON
+    /// body) by a current P-256 manager's `auth_key`.
+    CredRow,
+    /// `atem-cred-manifest-v1`: one scope's manifest, over fields.
+    CredManifest,
+    /// `atem-scope-directory-v1`: the account's scope directory, over
+    /// fields.
+    ScopeDirectory,
+    /// `atem-cred-grant-v1`: an index or scope key sealed to a host, over
+    /// fields (its own statement, never `atem-grant-v1`).
+    CredGrant,
 }
 
 impl SignLabel {
@@ -81,6 +94,10 @@ impl SignLabel {
             SignLabel::VerifierReport => "atem-verifier-report-v1",
             SignLabel::SignerReport => "atem-signer-report-v2",
             SignLabel::StationBinding => "atem-station-binding-v1",
+            SignLabel::CredRow => "atem-cred-row-v1",
+            SignLabel::CredManifest => "atem-cred-manifest-v1",
+            SignLabel::ScopeDirectory => "atem-scope-directory-v1",
+            SignLabel::CredGrant => "atem-cred-grant-v1",
         }
     }
 
@@ -196,6 +213,17 @@ pub const SIGNER_REPORT_DRAFTS: &str = "atem-signer-report-drafts-v1";
 /// A signer report's `journal.processes_hash`: SHA-256 over this label and
 /// the attached process generations (16 raw bytes each), sorted by bytes.
 pub const SIGNER_REPORT_PROCESSES: &str = "atem-signer-report-processes-v1";
+/// Account Credentials (`credentials`; e2e-encryption.md "Credentials
+/// formats (build step 5)"): a value's `c1.` associated data.
+pub const CRED_VALUE: &str = "atem-cred-v1";
+/// A display name's `c1.` associated data.
+pub const CRED_NAME: &str = "atem-cred-name-v1";
+/// The HPKE `info` of an index or scope grant.
+pub const CRED_GRANT_INFO: &str = "atem-cred-grant-info-v1";
+/// `I_name = HKDF-SHA256(salt = empty, IKM = index key, info = this)`.
+pub const IDX_NAME: &str = "atem-idx-name-v1";
+/// `I_scope`, the same under this `info`.
+pub const IDX_SCOPE: &str = "atem-idx-scope-v1";
 
 #[cfg(test)]
 mod tests {
@@ -203,7 +231,7 @@ mod tests {
 
     /// Every label, in one list. The match fails to compile until a new
     /// label is listed here too, so the distinctness test covers it.
-    const LABELS: [SignLabel; 16] = [
+    const LABELS: [SignLabel; 20] = [
         SignLabel::MembershipEntry,
         SignLabel::RecoveryCosign,
         SignLabel::BrowserGrant,
@@ -220,6 +248,10 @@ mod tests {
         SignLabel::VerifierReport,
         SignLabel::SignerReport,
         SignLabel::StationBinding,
+        SignLabel::CredRow,
+        SignLabel::CredManifest,
+        SignLabel::ScopeDirectory,
+        SignLabel::CredGrant,
     ];
 
     const fn listed(label: SignLabel) -> usize {
@@ -240,6 +272,10 @@ mod tests {
             SignLabel::VerifierReport => 13,
             SignLabel::SignerReport => 14,
             SignLabel::StationBinding => 15,
+            SignLabel::CredRow => 16,
+            SignLabel::CredManifest => 17,
+            SignLabel::ScopeDirectory => 18,
+            SignLabel::CredGrant => 19,
         }
     }
 
@@ -341,6 +377,31 @@ mod tests {
         assert_eq!(SignLabel::of_body_type("atem-station-binding-2"), None);
     }
 
+    /// Account Credentials' four statements (e2e-encryption.md
+    /// "Credentials formats (build step 5)", #236 review M4): signing
+    /// inputs over fields, no body type of their own, and their five other
+    /// domain strings, never signing inputs.
+    #[test]
+    fn the_credential_statements_have_their_own_labels() {
+        let labels = [
+            (SignLabel::CredRow, "atem-cred-row-v1"),
+            (SignLabel::CredManifest, "atem-cred-manifest-v1"),
+            (SignLabel::ScopeDirectory, "atem-scope-directory-v1"),
+            (SignLabel::CredGrant, "atem-cred-grant-v1"),
+        ];
+        for (label, text) in labels {
+            assert_eq!(label.as_str(), text);
+            // No JSON body carries them.
+            assert_eq!(SignLabel::of_body_type(text), None);
+            assert_eq!(SignLabel::of_body_type(text.trim_end_matches("-v1")), None);
+        }
+        assert_eq!(CRED_VALUE, "atem-cred-v1");
+        assert_eq!(CRED_NAME, "atem-cred-name-v1");
+        assert_eq!(CRED_GRANT_INFO, "atem-cred-grant-info-v1");
+        assert_eq!(IDX_NAME, "atem-idx-name-v1");
+        assert_eq!(IDX_SCOPE, "atem-idx-scope-v1");
+    }
+
     #[test]
     fn every_domain_string_is_distinct() {
         let signing = LABELS.map(SignLabel::as_str);
@@ -370,6 +431,11 @@ mod tests {
             SIGNER_REPORT_RECORDS,
             SIGNER_REPORT_DRAFTS,
             SIGNER_REPORT_PROCESSES,
+            CRED_VALUE,
+            CRED_NAME,
+            CRED_GRANT_INFO,
+            IDX_NAME,
+            IDX_SCOPE,
             // The signer report's retired v1 label: never reused.
             "atem-signer-report-v1",
         ];

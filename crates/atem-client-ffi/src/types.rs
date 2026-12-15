@@ -129,6 +129,18 @@ unit_enum! {
         /// The body is the Station's challenge, exactly (`body_json` shows
         /// it); the core checks every field before it asks.
         StationBinding,
+        /// A manager's account Credentials statement
+        /// (`atem-cred-row-v1`, `atem-cred-manifest-v1`,
+        /// `atem-scope-directory-v1` or `atem-cred-grant-v1`;
+        /// e2e-encryption.md "Credentials formats (build step 5)", #236
+        /// review M4): signed over its fields by a current manager's P-256
+        /// `auth_key`. **A fresh confirmation every time**, never a cached
+        /// approval: one confirmation may cover the statements of one
+        /// write (show the scope, the names and what changes) or of one
+        /// grant (the host and the scope); how is the app's. The statement
+        /// isn't JSON: `body_json` is absent, and the request's
+        /// `statement()` shows its fields.
+        Credentials,
     }
 }
 
@@ -169,6 +181,14 @@ unit_enum! {
         /// `atem-station-binding-v1`: a native manager's Station binding
         /// proof (`verify_station_binding`).
         StationBinding,
+        /// `atem-cred-row-v1`: a credential's row (account Credentials).
+        CredRow,
+        /// `atem-cred-manifest-v1`: a scope's manifest.
+        CredManifest,
+        /// `atem-scope-directory-v1`: the account's scope directory.
+        ScopeDirectory,
+        /// `atem-cred-grant-v1`: an index or scope grant.
+        CredGrant,
     }
 }
 
