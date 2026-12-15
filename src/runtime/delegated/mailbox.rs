@@ -353,6 +353,19 @@ impl MailboxClient {
             || self.retired_dones.iter().any(|id| id == request_id)
     }
 
+    /// Whether a sync of this client is live on the link (handed to it, not
+    /// yet answered, retired or timed out): a `mailbox_sync_refused` on
+    /// the link may answer it.
+    pub fn live_sync(&self) -> bool {
+        self.in_flight.as_ref().is_some_and(|ask| ask.sent)
+    }
+
+    /// Whether a done of this client is live on the link: a
+    /// `mailbox_done_refused` on the link may answer it.
+    pub fn live_dones(&self) -> bool {
+        !self.dones.is_empty()
+    }
+
     /// Whether `mailbox_id` is this client's mailbox: the one announced on
     /// this link generation, or the one its store read.
     pub fn names(&self, mailbox_id: &str) -> bool {
@@ -884,8 +897,9 @@ impl MailboxClient {
         (self.alerts_in_run, self.last_alert.as_deref())
     }
 
-    /// The host's own mailbox as last announced.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The host's own mailbox as last announced on this link generation
+    /// (none: none announced, or not since the link's last change, an
+    /// identity change or a suspension).
     pub fn announced(&self) -> Option<&MailboxHead> {
         self.announced.as_ref()
     }

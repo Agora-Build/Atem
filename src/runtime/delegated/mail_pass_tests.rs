@@ -646,11 +646,9 @@ fn without_host_senders_no_mailbox_table_is_made() {
         rig.bridge.mail_step();
         rig.bridge.mail_tick(1_000_000);
         assert!(rig.bridge.mail_outgoing().is_empty());
-        // Only the native mailbox's part (`host.delegated` brings it),
-        // never host senders'.
-        let status = rig.bridge.mail_status().unwrap();
-        assert!(status.starts_with("the native mailbox"), "{status}");
-        assert!(!status.contains("host senders'"), "{status}");
+        // No part: host senders' mailbox doesn't run, and no native
+        // mailbox is announced (`host.delegated` brings native mail).
+        assert!(rig.bridge.mail_status().is_none());
         assert!(!crate::runtime::delegated::mailbox_store::made_in(
             rig.bridge.work.store.as_ref().unwrap()
         ));

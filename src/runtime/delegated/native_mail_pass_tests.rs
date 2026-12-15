@@ -140,6 +140,27 @@ fn nm_positions(dones: &[atem_client::host_mail::mailbox::MailboxDone]) -> Vec<u
     dones.iter().map(|d| d.position).collect()
 }
 
+/// The native mailbox's part of natives' gate now.
+fn nm_part(rig: &LocalRig) -> delegated_mail_pass::NativePart {
+    rig.bridge
+        .native_mail_gate()
+        .expect("native mail runs")
+        .part
+}
+
+/// Whether the native part is closed (announced and not open).
+fn nm_closed(rig: &LocalRig) -> bool {
+    matches!(nm_part(rig), delegated_mail_pass::NativePart::Closed(_))
+}
+
+/// The native gate's inputs: its part open, these natives undecided.
+fn nm_open_with(devices: &[&str]) -> Option<delegated_mail_pass::NativeMailGate> {
+    Some(delegated_mail_pass::NativeMailGate {
+        part: delegated_mail_pass::NativePart::Open,
+        undecided: devices.iter().map(|d| d.to_string()).collect(),
+    })
+}
+
 /// designs/offline-tasks.md §3.2 on a `[delegated]` host (native mail
 /// alone): `heads.native_mailbox` asks a sync of that mailbox; the page's
 /// verdicts, rows, owed dones and cursor commit before any done goes (at
@@ -170,13 +191,7 @@ fn a_native_mailbox_page_commits_before_its_done_goes() {
             (observed.cursor, observed.inbox),
             (Some((NM_MAILBOX.into(), 1)), 1)
         );
-        assert_eq!(
-            rig.bridge.native_mail_gate(),
-            Some((
-                true,
-                std::collections::BTreeSet::from(["dev-phone".to_string()])
-            ))
-        );
+        assert_eq!(rig.bridge.native_mail_gate(), nm_open_with(&["dev-phone"]));
         let (syncs, dones) = mb_out(&mut rig);
         assert!(syncs.is_empty());
         assert_eq!(
@@ -322,10 +337,7 @@ fn a_native_mailbox_reset_is_marked_before_anything_is_asked() {
             (syncs[0].mailbox_id.as_str(), syncs[0].after),
             (NM_MAILBOX_2, 0)
         );
-        assert!(
-            !rig.bridge.native_mail_gate().unwrap().0,
-            "read to the head first"
-        );
+        assert!(nm_closed(&rig), "read to the head first");
     });
 }
 
@@ -361,7 +373,7 @@ fn lost_and_late_native_mailbox_answers() {
         assert!(nm_store(&rig).owed.is_empty());
         mb_receive(&mut rig, &mb_page(&syncs[0], 2, &[json!("junk 2")]));
         assert_eq!(nm_store(&rig).cursor, Some((NM_MAILBOX.into(), 2)));
-        assert!(rig.bridge.native_mail_gate().unwrap().0);
+        assert_eq!(nm_part(&rig), delegated_mail_pass::NativePart::Open);
     });
 }
 
@@ -389,7 +401,7 @@ fn a_full_native_inbox_is_read_again_once_room_frees() {
         let observed = nm_store(&rig);
         assert!(observed.skipped_inbox);
         assert_eq!(observed.owed, [1]);
-        assert!(!rig.bridge.native_mail_gate().unwrap().0);
+        assert!(nm_closed(&rig));
         assert!(
             rig.bridge.mail_status().unwrap().contains("room"),
             "{:?}",
@@ -411,13 +423,7 @@ fn a_full_native_inbox_is_read_again_once_room_frees() {
         let observed = nm_store(&rig);
         assert!(!observed.skipped_inbox);
         assert_eq!((observed.inbox, observed.owed), (1, vec![1, 2]));
-        assert_eq!(
-            rig.bridge.native_mail_gate(),
-            Some((
-                true,
-                std::collections::BTreeSet::from(["dev-phone".to_string()])
-            ))
-        );
+        assert_eq!(rig.bridge.native_mail_gate(), nm_open_with(&["dev-phone"]));
     });
 }
 
@@ -450,12 +456,11 @@ fn an_identity_change_retires_the_native_mailbox_calls() {
         mb_tick(&mut rig, &mut host, 40_000);
         nm_heads(&mut rig, None, Some((NM_MAILBOX, 2)));
         assert_eq!(mb_out(&mut rig), (vec![], vec![]), "that socket");
-        assert!(
-            rig.bridge
-                .mail_status()
-                .unwrap()
-                .contains("this host's identity changed")
-        );
+        // That socket's announcement is gone: the part isn't announced
+        // (natives' gate waits on the feed gate, which the identity change
+        // closed), and no status part.
+        assert_eq!(nm_part(&rig), delegated_mail_pass::NativePart::NotAnnounced);
+        assert_eq!(rig.bridge.mail_status(), None);
     });
 }
 
@@ -494,7 +499,7 @@ fn both_mailboxes_run_apart_on_one_link() {
         let mut stranger = native_syncs[0].clone();
         stranger.request_id = "b06daa5d-9f48-4512-8a98-c6d98b159d8e".into();
         mb_receive(&mut rig, &mb_page(&stranger, 2, &[]));
-        assert!(!rig.bridge.native_mail_gate().unwrap().0);
+        assert!(nm_closed(&rig));
         mb_receive(&mut rig, &mb_page(&host_syncs[0], 2, &[json!("junk 2")]));
         assert!(mb_gate(&rig), "host senders' gate stays open");
         assert_eq!(mb_store(&rig).cursor, Some((MB_MAILBOX.into(), 2)));
@@ -514,7 +519,7 @@ fn both_mailboxes_run_apart_on_one_link() {
         .to_string();
         mb_receive(&mut rig, &refused);
         assert!(!mb_gate(&rig));
-        assert!(!rig.bridge.native_mail_gate().unwrap().0);
+        assert!(nm_closed(&rig));
         let status = rig.bridge.mail_status().unwrap();
         assert!(
             status.starts_with("host senders' mailbox not checked (Station refused mailbox access"),
@@ -568,13 +573,10 @@ fn the_status_counts_the_native_mailboxs_alerts() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = nm_host(&mut rig, root, &os);
+        // No native mailbox announced: no part (nothing waits on it).
         let status = rig.bridge.feeds_status().unwrap();
-        assert!(
-            status.contains(
-                "the native mailbox not checked (the Station announced no native mailbox for this host)"
-            ),
-            "{status}"
-        );
+        assert!(!status.contains("native mailbox"), "{status}");
+        assert_eq!(nm_part(&rig), delegated_mail_pass::NativePart::NotAnnounced);
         nm_heads(&mut rig, None, Some((NM_MAILBOX, 0)));
         let (syncs, _) = mb_out(&mut rig);
         mb_receive(&mut rig, &mb_page(&syncs[0], 0, &[]));
@@ -656,5 +658,110 @@ fn a_new_identity_retires_the_native_mailbox_with_the_store() {
         };
         assert_eq!(count("native_mailbox_inbox"), 1, "never admitted");
         assert_eq!(count("native_mailbox_dones"), 1, "the done it still owed");
+    });
+}
+
+/// A refusal on a link carrying both mailboxes holds only the client(s)
+/// whose call of its kind is live (review I1): the native mailbox's done
+/// refused while host senders' have none live holds the native dones only,
+/// host senders' go on; the native mailbox's sync refused while host
+/// senders' have none live closes the native part only, host senders' gate
+/// stays open and their sync goes on; with both syncs live, both take it.
+#[test]
+fn a_refusal_holds_only_the_mailbox_whose_call_it_answers() {
+    use atem_client::host_mail::mailbox::{MailboxCallRefused, MailboxRefusedCall};
+    let refusal = |call| {
+        MailboxCallRefused {
+            call,
+            code: atem_client::control::RefusalCode::Forbidden,
+        }
+        .to_json()
+        .unwrap()
+        .to_string()
+    };
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = nm_both(&mut rig, root, &os);
+        nm_heads(&mut rig, Some((MB_MAILBOX, 1)), Some((NM_MAILBOX, 1)));
+        let out = mb_out(&mut rig);
+        let (host_syncs, _) = nm_out_of(&out, MB_MAILBOX);
+        let (native_syncs, _) = nm_out_of(&out, NM_MAILBOX);
+        mb_receive(&mut rig, &mb_page(&native_syncs[0], 1, &[json!("junk")]));
+        mb_receive(&mut rig, &mb_page(&host_syncs[0], 1, &[json!("junk")]));
+        let out = mb_out(&mut rig);
+        let (_, host_dones) = nm_out_of(&out, MB_MAILBOX);
+        let (_, native_dones) = nm_out_of(&out, NM_MAILBOX);
+        assert_eq!((host_dones.len(), native_dones.len()), (1, 1));
+        // Host senders' done answered: only the native done is live.
+        mb_receive(&mut rig, &nm_done_answer(&host_dones[0]));
+        mb_receive(&mut rig, &refusal(MailboxRefusedCall::Done));
+        // Host senders' next page's done goes; the native mailbox's owed
+        // done doesn't (refused on this link generation).
+        mb_tick(&mut rig, &mut host, 2_000);
+        nm_heads(&mut rig, Some((MB_MAILBOX, 2)), Some((NM_MAILBOX, 1)));
+        let (host_syncs, _) = nm_out_of(&mb_out(&mut rig), MB_MAILBOX);
+        mb_receive(&mut rig, &mb_page(&host_syncs[0], 2, &[json!("junk 2")]));
+        mb_tick(&mut rig, &mut host, 36_000);
+        let out = mb_out(&mut rig);
+        assert_eq!(nm_positions(&nm_out_of(&out, MB_MAILBOX).1), [2]);
+        assert!(
+            nm_out_of(&out, NM_MAILBOX).1.is_empty(),
+            "the native dones held"
+        );
+        assert_eq!(nm_store(&rig).owed, [1]);
+        assert!(mb_gate(&rig), "host senders' gate open");
+        // The native sync alone live: refused, its part closed only.
+        mb_tick(&mut rig, &mut host, 2_000);
+        nm_heads(&mut rig, Some((MB_MAILBOX, 2)), Some((NM_MAILBOX, 2)));
+        let out = mb_out(&mut rig);
+        assert_eq!(nm_out_of(&out, NM_MAILBOX).0.len(), 1);
+        assert!(nm_out_of(&out, MB_MAILBOX).0.is_empty(), "read to its head");
+        mb_receive(&mut rig, &refusal(MailboxRefusedCall::Sync));
+        assert!(nm_closed(&rig));
+        assert!(mb_gate(&rig), "host senders' gate stays open");
+        mb_tick(&mut rig, &mut host, 2_000);
+        nm_heads(&mut rig, Some((MB_MAILBOX, 3)), Some((NM_MAILBOX, 2)));
+        let out = mb_out(&mut rig);
+        assert_eq!(
+            nm_out_of(&out, MB_MAILBOX).0.len(),
+            1,
+            "host senders' sync goes on"
+        );
+        assert!(
+            nm_out_of(&out, NM_MAILBOX).0.is_empty(),
+            "the native backoff"
+        );
+        // Past the backoff, both syncs live: a refusal holds both.
+        mb_tick(&mut rig, &mut host, 31_000);
+        nm_heads(&mut rig, Some((MB_MAILBOX, 3)), Some((NM_MAILBOX, 2)));
+        let out = mb_out(&mut rig);
+        assert_eq!(nm_out_of(&out, NM_MAILBOX).0.len(), 1);
+        mb_receive(&mut rig, &refusal(MailboxRefusedCall::Sync));
+        assert!(nm_closed(&rig));
+        assert!(!mb_gate(&rig), "both take it");
+    });
+}
+
+/// A put's answer on a host running the native mailbox alone (review
+/// M3): it answers no put of this host's, so host senders' puts client
+/// counts it as unsolicited; nothing else changes.
+#[test]
+fn a_puts_answer_on_a_native_only_host_is_counted_unsolicited() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let _host = nm_host(&mut rig, root, &os);
+        let stored = atem_client::host_mail::mailbox::MailboxStored {
+            request_id: "55aa5bab-e253-4b6c-a83f-c86e6b028aa1".into(),
+            id: uuid::Uuid::new_v4().to_string(),
+        }
+        .to_json()
+        .unwrap()
+        .to_string();
+        mb_receive(&mut rig, &stored);
+        let station = rig.bridge.station.as_ref().unwrap();
+        assert_eq!(station.puts.dump()["unsolicited"], 1);
+        assert!(rig.bridge.mail_outgoing().is_empty());
     });
 }

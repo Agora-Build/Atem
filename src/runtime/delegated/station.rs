@@ -139,7 +139,8 @@ pub enum Inbound {
 /// Which of the host's two mailbox clients a Station's mailbox message is
 /// for ([`Station::receive`]), with both running on one link
 /// (designs/offline-tasks.md §3.2). With one alone, every message is its
-/// own (a put's answer is host senders', whose puts it answers).
+/// own, but a put's answer, which is always host senders' puts client's
+/// (it counts one it never asked for as unsolicited).
 ///
 /// - A page goes to the client that asked its `request_id` (live, or
 ///   retired and still kept); one neither asked goes to the client whose
@@ -151,11 +152,20 @@ pub enum Inbound {
 ///   by its `mailbox_id`, else to host senders' (an unsolicited answer,
 ///   only counted).
 /// - `mailbox_sync_refused` and `mailbox_done_refused` name a call kind,
-///   never a request or a mailbox (rule 8): both clients take them. A
-///   refusal is the Station's word on the link's association (rule 1),
-///   which both mailboxes share, as §11.4's refusal closes every gate the
-///   link serves. **Atem's reading.**
-/// - A put's answer: host senders' (only they put).
+///   never a request or a mailbox (rule 8), yet a refusal can be one
+///   mailbox's alone (rules 1 and 7: a call naming that mailbox's
+///   `mailbox_id` from before its reset). So a refusal goes to the
+///   client(s) with a call of its kind live on this link generation (a
+///   refusal answers a call sent on the link): the one that has one, or
+///   both when both have one (whose it was can't be told: both fail
+///   closed). With neither, it answers no live call: both take it, as
+///   each client takes such a refusal on its own (fail closed). The
+///   residual: with both live (or neither), a refusal meant for one holds
+///   the other too, a done refusal its dones for the link generation.
+///   **Atem's reading**, until both refusals echo the refused call's
+///   `mailbox_id` (Atem's proposal, for Astation's agreement: host-work-v1
+///   §11.5, "The native mailbox on the receiving host").
+/// - A put's answer: host senders' puts client's (only they put).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MailTo {
     Host,
@@ -189,7 +199,7 @@ impl Call {
 }
 
 /// The host's side of its Station (the module docs give the rules).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Station {
     link: Option<StationLink>,
     pub fetch: DeviceListFetch,
@@ -208,9 +218,7 @@ pub struct Station {
     pub mailbox: MailboxClient,
     /// The host's native mailbox (natives' sealed objects,
     /// designs/offline-tasks.md §3.2), only with `native_mail`: a second
-    /// client on the same link ([`MailboxClient::native`], which every
-    /// constructor here sets: `Station::default()` alone would leave a host
-    /// senders' client there).
+    /// client on the same link ([`MailboxClient::native`]).
     pub native: MailboxClient,
     /// The host's puts into other hosts' mailboxes, only with `senders`.
     pub puts: PutClient,
@@ -250,12 +258,37 @@ fn call_name(call: RefusedCall) -> &'static str {
     }
 }
 
+impl Default for Station {
+    /// A host's link running neither mailbox, its native mailbox's client
+    /// the native kind all the same.
+    fn default() -> Station {
+        Station {
+            link: None,
+            fetch: DeviceListFetch::default(),
+            feed: FeedSync::default(),
+            senders: false,
+            native_mail: false,
+            mailbox: MailboxClient::default(),
+            native: MailboxClient::native(),
+            puts: PutClient::default(),
+            now: 0,
+            heads: 0,
+            refusals: [0; 3],
+            logged: [None; 3],
+            unread: 0,
+            suspended: None,
+            suspensions: 0,
+            after_suspension: 0,
+        }
+    }
+}
+
 impl Station {
     /// A host's link without `host.senders` (tests; the bridge says which:
     /// [`Station::with_features`]).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new() -> Station {
-        Station::with_features(false, false)
+        Station::default()
     }
 
     /// A Station link of a host that runs `host.senders` (`senders`) and
@@ -264,7 +297,6 @@ impl Station {
         Station {
             senders,
             native_mail,
-            native: MailboxClient::native(),
             ..Station::default()
         }
     }
@@ -443,8 +475,8 @@ impl Station {
         match (self.senders, self.native_mail) {
             (_, false) => return MailTo::Host,
             (false, true) => {
-                // Only host senders put: a put's answer is theirs, whose
-                // puts client answers it as unsolicited.
+                // Only host senders put: a put's answer is their puts
+                // client's, which counts it as unsolicited here.
                 return match message {
                     Ok(MailboxToHost::Stored(_) | MailboxToHost::PutRefused(_)) => MailTo::Host,
                     _ => MailTo::Native,
@@ -452,6 +484,13 @@ impl Station {
             }
             (true, true) => {}
         }
+        // A refusal: to the client(s) with a call of its kind live on this
+        // link generation; both with both or neither ([`MailTo`]).
+        let refused = |native: bool, host: bool| match (native, host) {
+            (true, false) => MailTo::Native,
+            (false, true) => MailTo::Host,
+            _ => MailTo::Both,
+        };
         let by_ids = |request_id: Option<&str>, mailbox_id: Option<&str>, page: bool| {
             let asked = |c: &MailboxClient, id: &str| {
                 if page {
@@ -478,7 +517,12 @@ impl Station {
             }
         };
         match message {
-            Ok(MailboxToHost::SyncRefused(_) | MailboxToHost::DoneRefused(_)) => MailTo::Both,
+            Ok(MailboxToHost::SyncRefused(_)) => {
+                refused(self.native.live_sync(), self.mailbox.live_sync())
+            }
+            Ok(MailboxToHost::DoneRefused(_)) => {
+                refused(self.native.live_dones(), self.mailbox.live_dones())
+            }
             Ok(MailboxToHost::Stored(_) | MailboxToHost::PutRefused(_)) => MailTo::Host,
             Ok(MailboxToHost::SyncResult(page)) => {
                 by_ids(Some(&page.request_id), Some(&page.mailbox_id), true)
@@ -1058,12 +1102,114 @@ mod tests {
         assert_eq!(s.dump()["unread"], 3);
     }
 
+    /// [`MailTo`]'s refusals with both mailboxes on one link: a
+    /// `mailbox_sync_refused` or `mailbox_done_refused` goes to the client
+    /// with a call of its kind live on the link (handed to it, unanswered),
+    /// to both when both have one, and to both when neither has (fail
+    /// closed); a call built and not yet handed to the link isn't live.
+    #[test]
+    fn refusals_go_to_the_clients_with_a_live_call() {
+        use crate::runtime::delegated::mailbox::Observed;
+        use atem_client::host_mail::mailbox::{MailboxCallRefused, MailboxRefusedCall};
+        let observed = |owed: bool| Observed {
+            identity: identity(1),
+            cursor: Some(("x".into(), 0)),
+            inbox: 0,
+            owed: if owed { vec![1] } else { vec![] },
+            owed_count: u64::from(owed),
+            skipped: false,
+            skipped_inbox: false,
+            read_to: 0,
+            waiting_for_room: 0,
+            rewind_due: false,
+            skip_expires: None,
+            undecided: Default::default(),
+        };
+        let never_read = || Observed {
+            cursor: None,
+            ..observed(false)
+        };
+        let with_cursor = |mailbox: &str, owed: bool| Observed {
+            cursor: Some((mailbox.to_string(), 0)),
+            ..observed(owed)
+        };
+        let refusal = |call| {
+            MailboxCallRefused {
+                call,
+                code: RefusalCode::Forbidden,
+            }
+            .to_json()
+            .unwrap()
+            .to_string()
+        };
+        let to = |s: &mut Station, call| match s.receive(&refusal(call), None, None) {
+            Inbound::Mailbox(to, _) => to,
+            other => panic!("not a mailbox message: {other:?}"),
+        };
+        let sync = MailboxRefusedCall::Sync;
+        let done = MailboxRefusedCall::Done;
+        let fresh = || {
+            let mut s = Station::with_features(true, true);
+            s.on_identity(identity(1));
+            up(&mut s, 1);
+            s
+        };
+        // Neither has a call live: both.
+        let mut s = fresh();
+        assert_eq!(to(&mut s, sync), MailTo::Both);
+        assert_eq!(to(&mut s, done), MailTo::Both);
+        // The native mailbox's done alone live: a done refusal is its own;
+        // a sync refusal (no sync live) both.
+        let mut s = fresh();
+        s.mailbox.observe(Some(with_cursor(MAILBOX, false)));
+        s.native.observe(Some(with_cursor(NATIVE_MAILBOX, true)));
+        s.receive(
+            &heads_with_mailboxes(5, Some((MAILBOX, 0)), Some((NATIVE_MAILBOX, 1))),
+            None,
+            None,
+        );
+        assert_eq!(s.native.take_outgoing().dones.len(), 1);
+        assert!(s.mailbox.take_outgoing().dones.is_empty());
+        assert_eq!(to(&mut s, done), MailTo::Native);
+        // Host senders' sync alone live (handed to the link): its own; a
+        // native sync built but not handed to the link isn't live.
+        let mut s = fresh();
+        for c in [&mut s.mailbox, &mut s.native] {
+            c.observe(Some(never_read()));
+            c.tick(10_000);
+        }
+        s.receive(
+            &heads_with_mailboxes(5, Some((MAILBOX, 2)), Some((NATIVE_MAILBOX, 2))),
+            None,
+            None,
+        );
+        assert_eq!(s.mailbox.take_outgoing().sync.len(), 1);
+        assert!(!s.native.live_dones() && !s.native.live_sync());
+        assert_eq!(to(&mut s, sync), MailTo::Host);
+        // Both live: both.
+        assert_eq!(s.native.take_outgoing().sync.len(), 1);
+        let mut s2 = fresh();
+        for c in [&mut s2.mailbox, &mut s2.native] {
+            c.observe(Some(never_read()));
+            c.tick(10_000);
+        }
+        s2.receive(
+            &heads_with_mailboxes(5, Some((MAILBOX, 2)), Some((NATIVE_MAILBOX, 2))),
+            None,
+            None,
+        );
+        s2.mailbox.take_outgoing();
+        s2.native.take_outgoing();
+        assert_eq!(to(&mut s2, sync), MailTo::Both);
+    }
+
     /// designs/offline-tasks.md §3.2 ([`MailTo`]): with both mailboxes on
     /// one link, a page goes to the client that asked its `request_id`
     /// (live or retired), else to the one whose mailbox its `mailbox_id`
     /// names, else (and a refused page whose ids can't be read) to both;
-    /// a done's answer to the client that sent it; both refusals to both;
-    /// a put's answer to host senders'. Each client's sync is its own.
+    /// a done's answer to the client that sent it; a refusal with both
+    /// clients' calls of its kind live to both; a put's answer to host
+    /// senders'. Each client's sync is its own.
     #[test]
     fn both_mailboxes_route_each_message_to_its_client() {
         use crate::runtime::delegated::mailbox::Observed;
@@ -1165,7 +1311,8 @@ mod tests {
         };
         assert_eq!(to(&mut s, &answer(&native_done)), MailTo::Native);
         assert_eq!(to(&mut s, &answer(&host_done)), MailTo::Host);
-        // Refusals: both. A put's answer: host senders'.
+        // Refusals, each client's done live: both. A put's answer: host
+        // senders'.
         for call in [MailboxRefusedCall::Sync, MailboxRefusedCall::Done] {
             let refusal = MailboxCallRefused {
                 call,

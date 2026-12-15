@@ -6111,7 +6111,9 @@ choice, a Station that answers otherwise doesn't match the vectors):
 **On the receiving host** (built with `host.senders`, the release opt-in or
 the debug hook's, which needs `host.delegated`; `runtime/delegated/mailbox.rs`,
 `mailbox_store.rs`, `mail_pass.rs`; with it off a host reads its link
-exactly as without this section):
+exactly as without this section, unless it runs `host.native_mail`, whose
+native mailbox is read the same way: "The native mailbox on the receiving
+host" below):
 
 - its Station link reads `heads` with its mailbox head (rule 6), keeps 512
   KiB for the mailbox messages it tells by their top-level `type` and `op`
@@ -7616,17 +7618,33 @@ rules (above) as they are:
   `host.native_mail` on that socket; its calls name that `mailbox_id`. An
   identity change on the live link or a suspension retires its calls as
   host senders' are retired.
+- **Rule 8's limits are per mailbox** (Atem's reading, for Astation's
+  agreement): a link carrying both mailboxes has up to two `mailbox_sync`
+  live at once (one per mailbox) and up to 16 `mailbox_done` (8 per
+  mailbox). A Station counting rule 8's limits per link must count them per
+  mailbox, or it would refuse the second mailbox's calls.
 - **Routing on the one link** (`station.rs`, `MailTo`), with both
   mailboxes running: a page goes to the client that asked its
   `request_id` (live, or retired and still kept), else to the client whose
   mailbox its `mailbox_id` names, where it is a fault; a page naming
   neither, or one the reader refused whose ids can't be read, is a fault
   for both. A done's answer goes to the client that sent its
-  `request_id`. **Atem's reading:** `mailbox_sync_refused` and
-  `mailbox_done_refused` name a call kind, never a request or a mailbox
-  (rule 8), so both clients take them: a refusal is the Station's word on
-  the link's association (rule 1), which both mailboxes share, as §11.4's
-  refusal closes every gate the link serves.
+  `request_id`. **Refusals (Atem's reading):** `mailbox_sync_refused`
+  and `mailbox_done_refused` name a call kind, never a request or a
+  mailbox (rule 8), yet one can be a single mailbox's (rules 1 and 7: a
+  call naming that mailbox's `mailbox_id` from before its reset). A
+  refusal answers a call sent on the link, so it goes to the client whose
+  call of that kind is live on this link generation (handed to the link,
+  unanswered); to both when both have one (whose it answers can't be
+  told: both fail closed); and to both when neither has one (it answers
+  no live call: fail closed). The residual: when both have a live call of
+  its kind, a refusal meant for one holds the other too (a done refusal
+  holds its dones for the link generation, a sync refusal closes its part
+  until a page asked after the 30 s backoff reads).
+  **Atem's proposal, for Astation's agreement:** both refusals echo the
+  refused call's `mailbox_id` (its caller's own id, which reveals nothing,
+  as a put's refusal echoes its put, rule 3), so a host routes each to its
+  own mailbox and no refusal crosses over.
 - **Its tables** (`runtime/host-work.sqlite`, made only with
   `host.native_mail`): host senders' mailbox's shape under a
   `native_mailbox_` prefix, each row's sender a native's `device_id`: the
@@ -7661,10 +7679,12 @@ rules (above) as they are:
   object expired; claims and evidence are pruned 24 h after their object's
   expiry.
 - **The gate's inputs for natives** (offline-tasks.md §3.7, wired by §8
-  row 7): the native mailbox's part (`open`: read to its announced head,
-  no refusal, fault or reset waiting, nothing left on the Station for
-  want of room) and the natives whose own inbox rows wait for admission
-  (`undecided`, read from the committed rows).
+  row 7, `HostBridge::native_mail_gate`): the native mailbox's part, one
+  of not announced on the live link (nothing waits on it: the caught-up
+  channel rule applies), open (read to its announced head, no refusal,
+  fault or reset waiting, nothing left on the Station for want of room)
+  or closed (why); and the natives whose own inbox rows wait for
+  admission (`undecided`, read from the committed rows).
 - **A re-verify or a new host identity** moves the host-work store aside
   with the native mailbox's rows: an object committed and not yet
   admitted, and a done still owed, go with it (offline-tasks.md §5).
@@ -7673,9 +7693,10 @@ rules (above) as they are:
   one), so a native page over 256 KiB is never dropped on a host running
   `host.native_mail` alone.
 - `atem status`'s `Control feeds:` line has the native mailbox's part
-  (`the native mailbox read to its head`, why it isn't checked, its inbox
-  rows waiting, its faults' and refusals' count and the latest), as host
-  senders' mailbox's. A debug build's crash point
+  once one is announced on the live link (`the native mailbox read to its
+  head`, why it isn't checked, its inbox rows waiting, its faults' and
+  refusals' count and the latest), as host senders' mailbox's; with none
+  announced, none (nothing waits on it). A debug build's crash point
   `crash_after_native_mailbox_commit` kills the runtime after a page's
   commit, before its dones.
 

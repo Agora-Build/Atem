@@ -39,13 +39,23 @@ pub(super) fn log_limited(count: &AtomicU64, line: impl FnOnce() -> String) {
     }
 }
 
-static UNPREPARED: AtomicU64 = AtomicU64::new(0);
-static UNREADABLE: AtomicU64 = AtomicU64::new(0);
-static UNJUDGED: AtomicU64 = AtomicU64::new(0);
-static UNPRUNED: AtomicU64 = AtomicU64::new(0);
-static UNMARKED: AtomicU64 = AtomicU64::new(0);
-static UNREWOUND: AtomicU64 = AtomicU64::new(0);
+/// Each mailbox's own count per kind of line (by [`slot`]), so one
+/// mailbox's lasting fault never spends the other's log lines.
+static UNPREPARED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static UNREADABLE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static UNJUDGED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static UNPRUNED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static UNMARKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static UNREWOUND: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static UNKEYED: AtomicU64 = AtomicU64::new(0);
+
+/// A mailbox's slot in the per-mailbox line counts.
+fn slot(kind: MailboxKind) -> usize {
+    match kind {
+        MailboxKind::Host => 0,
+        MailboxKind::Native => 1,
+    }
+}
 
 /// While the device list stands still, the waiting objects are judged
 /// again for a passed expiry at most this often.
@@ -187,7 +197,7 @@ impl HostBridge {
             };
             match made {
                 Ok(()) => self.mail_state(kind).prepared = Some(identity.host),
-                Err(error) => log_limited(&UNPREPARED, || {
+                Err(error) => log_limited(&UNPREPARED[slot(kind)], || {
                     format!(
                         "atem runtime: {}'s tables couldn't be made ({error:#})",
                         noun(kind)
@@ -199,7 +209,7 @@ impl HostBridge {
             match mailbox_store::read_in(store, kind, &identity) {
                 Ok(observed) => Some(observed),
                 Err(error) => {
-                    log_limited(&UNREADABLE, || {
+                    log_limited(&UNREADABLE[slot(kind)], || {
                         format!(
                             "atem runtime: {}'s state unreadable ({error:#})",
                             noun(kind)
@@ -226,6 +236,15 @@ impl HostBridge {
     /// client the Station link routed it to ([`MailTo`]; both take a
     /// refusal).
     pub(crate) fn mail_inbound(&mut self, to: MailTo, message: Result<MailboxToHost, RelayError>) {
+        // Answers to this host's own puts (the sending host's outbox): host
+        // senders' puts client's whichever mailbox runs, which counts one
+        // it never asked for as unsolicited (a host running the native
+        // mailbox alone puts nothing).
+        if let Ok(answer @ (MailboxToHost::Stored(_) | MailboxToHost::PutRefused(_))) = message {
+            self.outbox_answer(answer);
+            self.mail_step();
+            return;
+        }
         let kinds: &[MailboxKind] = match to {
             MailTo::Host => &[MailboxKind::Host],
             MailTo::Native => &[MailboxKind::Native],
@@ -263,14 +282,8 @@ impl HostBridge {
                 }
                 PageCheck::Nothing
             }
-            // Answers to this host's own puts (the sending host's outbox):
-            // host senders' only.
-            Ok(answer @ (MailboxToHost::Stored(_) | MailboxToHost::PutRefused(_))) => {
-                if kind == MailboxKind::Host {
-                    self.outbox_answer(answer);
-                }
-                PageCheck::Nothing
-            }
+            // Answers to this host's own puts: `mail_inbound`'s.
+            Ok(MailboxToHost::Stored(_) | MailboxToHost::PutRefused(_)) => PageCheck::Nothing,
         };
         if let PageCheck::Apply(applying) = check {
             self.mail_commit(kind, applying);
@@ -486,7 +499,7 @@ impl HostBridge {
                     }
                 }
                 // Nothing is asked of it until it is marked.
-                Some(Err(error)) => log_limited(&UNMARKED, || {
+                Some(Err(error)) => log_limited(&UNMARKED[slot(kind)], || {
                     format!(
                         "atem runtime: a reset of {} not marked ({error:#})",
                         noun(kind)
@@ -520,7 +533,7 @@ impl HostBridge {
                         station.client_mut(kind).cursor_rewound();
                     }
                 }
-                Some(Err(error)) => log_limited(&UNREWOUND, || {
+                Some(Err(error)) => log_limited(&UNREWOUND[slot(kind)], || {
                     format!("atem runtime: {} not rewound ({error:#})", noun(kind))
                 }),
                 _ => {}
@@ -614,7 +627,7 @@ impl HostBridge {
                     self.work.admit_due |= !decided.is_empty();
                 }
             }
-            Err(error) => log_limited(&UNJUDGED, || {
+            Err(error) => log_limited(&UNJUDGED[slot(kind)], || {
                 format!(
                     "atem runtime: {}'s waiting objects not judged again ({error:#})",
                     noun(kind)
@@ -666,7 +679,7 @@ impl HostBridge {
             MailboxKind::Native => mailbox_store::prune_in(store, kind, now_ms).map(drop),
         };
         if let Err(error) = pruned {
-            log_limited(&UNPRUNED, || {
+            log_limited(&UNPRUNED[slot(kind)], || {
                 format!(
                     "atem runtime: {}'s records not pruned ({error:#})",
                     noun(kind)
@@ -722,18 +735,27 @@ impl HostBridge {
     }
 
     /// The native mailbox's inputs to natives' gate (designs/offline-
-    /// tasks.md §3.7, for §8 row 7): its part (`open`: read to its
-    /// announced head, no refusal, fault or reset waiting, nothing left on
-    /// the Station for want of room), and the natives (`device_id`s) whose
-    /// starts their own inbox rows hold, read from the committed rows.
-    /// None while `host.native_mail` is off or there is no Station link.
+    /// tasks.md §3.7, for §8 row 7): its part ([`NativePart`]: none
+    /// announced on the live link, so nothing waits on it and the caught-up
+    /// channel rule applies; else open or closed), and the natives
+    /// (`device_id`s) whose starts their own inbox rows hold, read from the
+    /// committed rows. None while `host.native_mail` is off or there is no
+    /// Station link.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn native_mail_gate(&self) -> Option<(bool, std::collections::BTreeSet<String>)> {
+    pub(crate) fn native_mail_gate(&self) -> Option<NativeMailGate> {
         if !self.mailbox_runs(MailboxKind::Native) {
             return None;
         }
         let client = &self.station.as_ref()?.native;
-        Some((client.open(), client.undecided()))
+        let part = match (client.announced(), client.closed()) {
+            (None, _) => NativePart::NotAnnounced,
+            (Some(_), None) => NativePart::Open,
+            (Some(_), Some(why)) => NativePart::Closed(why),
+        };
+        Some(NativeMailGate {
+            part,
+            undecided: client.undecided(),
+        })
     }
 
     /// `atem status`'s mailboxes' part, on the `Control feeds:` line: each
@@ -742,9 +764,16 @@ impl HostBridge {
     /// head, the inbox rows that wait and the mailbox's alerts.
     pub(crate) fn mail_status(&self) -> Option<String> {
         let station = self.station.as_ref()?;
+        // The native mailbox's part only once one is announced on the live
+        // link: with none, nothing waits on it (designs/offline-tasks.md
+        // §3.7).
+        let shown = |kind: MailboxKind| match kind {
+            MailboxKind::Host => true,
+            MailboxKind::Native => station.native.announced().is_some(),
+        };
         let parts: Vec<String> = KINDS
             .into_iter()
-            .filter(|&kind| self.mailbox_runs(kind))
+            .filter(|&kind| self.mailbox_runs(kind) && shown(kind))
             .map(|kind| mail_part(kind, station.client(kind)))
             .collect();
         (!parts.is_empty()).then(|| parts.join("; "))
@@ -770,6 +799,31 @@ impl HostBridge {
         }
         calls
     }
+}
+
+/// The native mailbox's part of natives' gate (designs/offline-tasks.md
+/// §3.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum NativePart {
+    /// No native mailbox announced on the live Station link (or not since
+    /// its last change): nothing waits on this part; the caught-up channel
+    /// opens a native's gate.
+    NotAnnounced,
+    /// Announced and read to its head, nothing waiting for room.
+    Open,
+    /// Announced and closed: why, as `atem status` says it.
+    Closed(String),
+}
+
+/// The native mailbox's inputs to natives' gate
+/// ([`HostBridge::native_mail_gate`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct NativeMailGate {
+    pub part: NativePart,
+    /// The natives whose own inbox rows wait for admission.
+    pub undecided: std::collections::BTreeSet<String>,
 }
 
 /// One mailbox's part of `atem status`'s `Control feeds:` line.

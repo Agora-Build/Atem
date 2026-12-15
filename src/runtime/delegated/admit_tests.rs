@@ -1344,14 +1344,12 @@ fn unread_objects_a_reset_and_a_skipped_request_hold_every_host_sender() {
         ad_inbox_request(&rig, &message);
         mb_tick(&mut rig, &mut host, 0);
         assert_eq!(both(&rig), (false, true));
-        // Host senders' part first, then the native mailbox's (which this
-        // test's Station link doesn't announce).
+        // (No native mailbox part: this test's Station link announces none.)
         assert_eq!(
             rig.bridge.mail_status().as_deref(),
             Some(
                 "host senders' mailbox read to its head; 1 mailbox object(s) wait for \
-                admission, holding the tasks of host:host-b only; the native mailbox not \
-                checked (the Station announced no native mailbox for this host)"
+                admission, holding the tasks of host:host-b only"
             )
         );
         // Unread objects.

@@ -710,3 +710,217 @@ fn native_resets_dones_and_pruning() {
     assert_eq!(prune_in(&b.store, NATIVE, now_ms()).unwrap(), 0);
     assert_eq!(prune_in(&b.store, NATIVE, later).unwrap(), 2);
 }
+
+/// §3.4 with a full inbox (review M5): a refused task a closed record is
+/// made of needs its inbox row, so with no room it is left on the Station
+/// (no row, no claim, no refusal, no done) and holds the native part; once
+/// room frees the re-read keeps it as a `closed` row, claimed.
+#[test]
+fn a_refused_task_with_no_room_is_left_on_the_station() {
+    let phone = Phone::new();
+    let mut b = Box::new();
+    let cx = phone.cx_with(Limits {
+        inbox_per_sender: 1,
+        ..Limits::default()
+    });
+    assert_eq!(
+        decided(b.put_with(&phone, &cx, &phone.cancel().to_json())),
+        Decision::Opened
+    );
+    let fields = phone.fields("dev-phone", phone.log.log.head());
+    let raw = phone.seal_raw(&fields, &phone.task_plain(&fields, "").to_bytes().unwrap());
+    assert_eq!(
+        decided(b.put_with(&phone, &cx, &raw.to_json())),
+        Decision::Skipped
+    );
+    assert_eq!(b.count("native_mailbox_claims"), 1, "unclaimed");
+    assert_eq!(b.count("native_mailbox_refused"), 0);
+    assert_eq!(b.owed(&phone), [1]);
+    let observed = read_in(&b.store, NATIVE, &phone.identity()).unwrap();
+    assert!(observed.skipped && observed.skipped_inbox);
+    // Admission takes the cancel: the rewind, then the re-read.
+    b.store
+        .db
+        .execute("DELETE FROM native_mailbox_inbox", [])
+        .unwrap();
+    assert!(rewind_if_room_in(&b.store, NATIVE, &phone.identity(), now_ms()).unwrap());
+    b.at = 1;
+    assert_eq!(
+        decided(b.put_with(&phone, &cx, &raw.to_json())),
+        Decision::Refused(reason::INVALID_TASK)
+    );
+    let kind: String = b
+        .store
+        .db
+        .query_row("SELECT kind FROM native_mailbox_inbox", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kind, kind::CLOSED);
+    assert_eq!(b.count("native_mailbox_claims"), 2);
+    assert_eq!(b.owed(&phone), [1, 2]);
+}
+
+/// Ruling R39 for natives (review M5): a waiting object that decides to
+/// open when the inbox has no room for it keeps waiting, marked `no_room`,
+/// owing no done; it holds the native part (`waiting_for_room`); once room
+/// frees it is judged again and opens.
+#[test]
+fn a_waiting_native_object_that_opens_with_no_room_holds_the_part() {
+    use crate::runtime::delegated::mailbox::MailboxClient;
+    use crate::runtime::delegated::station::{LinkKind, StationLink};
+    let mut phone = Phone::new();
+    let mut b = Box::new();
+    let limits = Limits {
+        inbox_per_sender: 1,
+        ..Limits::default()
+    };
+    let before = phone.log.log.clone();
+    phone.log.add_native("dev-tablet", &["view"]);
+    let early = NativeCx {
+        list: &before,
+        recipient: &phone.recipient,
+        provider: &phone.keys,
+        now_ms: now_ms(),
+        limits,
+    };
+    // A cancel signed at the list's newest head waits on the earlier list;
+    // another, at the earlier head, fills the phone's share.
+    let fields = phone.fields("dev-phone", phone.log.log.head());
+    let waiting = phone.seal(&fields, &NativePlain::Cancel { task_id: uuid() });
+    assert_eq!(
+        decided(b.put_with(&phone, &early, &waiting.to_json())),
+        Decision::Pending
+    );
+    let fields = phone.fields("dev-phone", before.head());
+    let open = phone.seal(&fields, &NativePlain::Cancel { task_id: uuid() });
+    assert_eq!(
+        decided(b.put_with(&phone, &early, &open.to_json())),
+        Decision::Opened
+    );
+    // The list moves: the waiting one decides to open, with no room.
+    let cx = phone.cx_with(limits);
+    assert!(
+        rejudge_in(&b.store, NATIVE, &phone.identity(), &cx)
+            .unwrap()
+            .is_empty()
+    );
+    let observed = read_in(&b.store, NATIVE, &phone.identity()).unwrap();
+    assert_eq!(observed.waiting_for_room, 1);
+    assert_eq!(observed.owed, [2], "none for the waiting one");
+    // The native part closed on it.
+    let mut client = MailboxClient::native();
+    client.on_link(Some(&StationLink {
+        link_gen: 1,
+        socket: 1,
+        kind: LinkKind::Routed,
+        origin: Some("https://s.test".into()),
+    }));
+    client.observe(Some(observed));
+    client.on_heads(Some(atem_client::control::MailboxHead {
+        mailbox_id: MAILBOX.into(),
+        head: 2,
+    }));
+    assert!(
+        client.closed().unwrap().contains("wait for room"),
+        "{:?}",
+        client.closed()
+    );
+    // Room frees: judged again, it opens and owes its done.
+    b.store
+        .db
+        .execute("DELETE FROM native_mailbox_inbox", [])
+        .unwrap();
+    assert_eq!(
+        rejudge_in(&b.store, NATIVE, &phone.identity(), &cx).unwrap(),
+        [Decision::Opened]
+    );
+    let observed = read_in(&b.store, NATIVE, &phone.identity()).unwrap();
+    assert_eq!((observed.waiting_for_room, observed.inbox), (0, 1));
+    assert_eq!(observed.owed, [1, 2]);
+}
+
+/// A copy arriving a day or more past its expiry (review M5): done as
+/// expired, evidence only, claiming nothing, judged no further.
+#[test]
+fn a_native_copy_a_day_past_its_expiry_is_evidence_only() {
+    let phone = Phone::new();
+    let mut b = Box::new();
+    let mut fields = phone.fields("dev-phone", phone.log.log.head());
+    fields.expires_at = now_ms() - mailbox_store::KEEP_MARGIN_MS - 60_000;
+    fields.created_at = fields.expires_at - HOUR;
+    let late = phone.seal(&fields, &NativePlain::Cancel { task_id: uuid() });
+    assert_eq!(
+        decided(b.put(&phone, &late.to_json())),
+        Decision::Refused(reason::EXPIRED)
+    );
+    let (evidence, device): (String, Option<String>) = b
+        .store
+        .db
+        .query_row(
+            "SELECT evidence, device_id FROM native_mailbox_refused",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        evidence,
+        atem_client::host_mail::object_hash(&late).to_hex()
+    );
+    assert_eq!(device, None, "not judged as the phone's");
+    assert_eq!(b.count("native_mailbox_claims"), 0);
+    assert_eq!(b.owed(&phone), [1]);
+}
+
+/// The native mailbox's tables keep host senders' shape (review M8): the
+/// shared SQL runs on both, so every column of host senders' tables is one
+/// of the native mailbox's, the sender column `sender_host` named
+/// `device_id` and a waiting object's `host_id, host_trust_gen` its
+/// `device_id`; host senders' results table alone has no native twin.
+#[test]
+fn the_native_tables_keep_host_senders_shape() {
+    let b = Box::new();
+    let tables = |prefix: &str| -> Vec<String> {
+        let mut q = b
+            .store
+            .db
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB ?1 ORDER BY name",
+            )
+            .unwrap();
+        q.query_map([format!("{prefix}*")], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|name| name[prefix.len()..].to_string())
+            .collect()
+    };
+    let columns = |table: &str| -> Vec<String> {
+        let mut q = b
+            .store
+            .db
+            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+            .unwrap();
+        q.query_map([table], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let host: Vec<String> = tables("mailbox_")
+        .into_iter()
+        .filter(|t| t != "results")
+        .collect();
+    assert_eq!(host, tables("native_mailbox_"));
+    for table in host {
+        let mut expected = Vec::new();
+        for column in columns(&format!("mailbox_{table}")) {
+            match column.as_str() {
+                "sender_host" => expected.push("device_id".to_string()),
+                "host_id" if table == "pending" => expected.push("device_id".to_string()),
+                "host_trust_gen" if table == "pending" => {}
+                _ => expected.push(column),
+            }
+        }
+        let mut native = columns(&format!("native_mailbox_{table}"));
+        expected.sort();
+        native.sort();
+        assert_eq!(native, expected, "{table}");
+    }
+}

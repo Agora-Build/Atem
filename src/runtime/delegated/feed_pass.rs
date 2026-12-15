@@ -1209,7 +1209,9 @@ impl HostBridge {
         } else {
             "; services are refused (busy) until the control state loads".to_string()
         };
-        // Host senders' mailbox part (design II.5), with `host.senders`.
+        // The mailboxes' parts (design II.5; designs/offline-tasks.md
+        // §3.2): host senders' with `host.senders`, the native mailbox's
+        // with `host.native_mail` once one is announced.
         let mail = self
             .mail_status()
             .map(|m| format!("; {m}"))
