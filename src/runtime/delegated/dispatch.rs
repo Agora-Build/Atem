@@ -116,7 +116,9 @@ impl HostBridge {
 
     /// `r`'s last attempt started: the task follows that receipt (the turn
     /// its prompt became and its user message, stored once known), written
-    /// when it changed.
+    /// when it changed; a task whose turn ended reads its answer from its
+    /// session's history and is written with it (designs/task-results.md
+    /// §1.3, §1.4).
     pub(super) fn follow_receipt(&mut self, r: &mut WorkRecord, cx: &Cx) -> anyhow::Result<()> {
         let before = (
             r.status.clone(),
@@ -129,11 +131,8 @@ impl HostBridge {
         if r.user_message_id.is_none() {
             r.user_message_id = self.collab_task_user_message(r, cx.sessions);
         }
-        self.reconcile_work(r)?;
-        if (&r.status, &r.turn_id, &r.user_message_id) != (&before.0, &before.1, &before.2) {
-            self.work.store.as_ref().unwrap().save_work(r)?;
-        }
-        Ok(())
+        let ended = self.reconcile_at(r, Some(&*cx.sessions))?;
+        self.save_turn_end(r, ended, &before)
     }
 
     /// A waiting delegated task: an attempt when conditions 1 to 6 hold.

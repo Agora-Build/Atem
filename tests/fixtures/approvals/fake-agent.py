@@ -48,7 +48,9 @@
 # output).
 # With --settings each bracketed paste is a prompt (chat hooks and a
 # transcript as Claude Code writes them); a turn ends when $FAKE_DIR/complete
-# appears. Signed out ($FAKE_AUTH_STATUS=signed_out) it answers each prompt at
+# appears, its last assistant message the text "done", or, when the file holds
+# a JSON list, that list as the message's content blocks (as Claude writes
+# them: [] or tool_use blocks only for a turn without text). Signed out ($FAKE_AUTH_STATUS=signed_out) it answers each prompt at
 # once with Claude Code's "Not logged in · Please run /login" ("signed_out
 # <turn>"). A typed "/model <name>" line switches the model: "Set model to
 # <name>" on the screen, the name in $FAKE_DIR/model, "model <name>".
@@ -370,6 +372,13 @@ while True:
         events.write("interrupted %s\n" % turn)
     complete = os.path.join(ctl, "complete")
     if turns and os.path.exists(complete):
+        content = [{"type": "text", "text": "done"}]
+        try:
+            given = json.load(open(complete))
+            if isinstance(given, list):
+                content = given
+        except ValueError:
+            pass
         os.remove(complete)
         turn = turns.pop(0)
         later = [q for q in queued if q[2] == "text"]
@@ -383,7 +392,7 @@ while True:
         queued = []
         log({"type": "assistant", "uuid": "a-" + turn, "promptId": turn,
              "message": {"id": "msg-" + turn, "role": "assistant",
-                         "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"}})
+                         "content": content, "stop_reason": "end_turn"}})
         fire("Stop", {})
         events.write("completed %s\n" % turn)
         for text, _, _ in later:

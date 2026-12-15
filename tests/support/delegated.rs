@@ -420,14 +420,29 @@ pub fn in_turn(rig: &impl HostRig, tid: &Value, text: &str) {
     wait_stored(rig, tid, "submitted", "in the agent's turn");
 }
 
-/// The rig's agent ends its turn: task `tid` awaits its result.
+/// The rig's agent ends its turn: task `tid` completes with its answer (a
+/// `work_enqueue` task, designs/task-results.md §1.4), or awaits its
+/// result (a message's task).
 #[track_caller]
 pub fn complete_turn(rig: &impl HostRig, tid: &Value) {
-    std::fs::write(rig.fake_dir().join("complete"), "").unwrap();
+    complete_turn_with(
+        rig,
+        tid,
+        &serde_json::json!([{"type": "text", "text": "done"}]),
+    );
+}
+
+/// [`complete_turn`], the turn's last assistant message `content` (Claude's
+/// content blocks), the file written whole before the agent reads it.
+#[track_caller]
+pub fn complete_turn_with(rig: &impl HostRig, tid: &Value, content: &Value) {
+    let tmp = rig.fake_dir().join("complete.tmp");
+    std::fs::write(&tmp, content.to_string()).unwrap();
+    std::fs::rename(&tmp, rig.fake_dir().join("complete")).unwrap();
     let deadline = Instant::now() + WAIT;
     loop {
         let status = stored(rig, tid);
-        if status["state"] == "awaiting_result" {
+        if status["state"] == "awaiting_result" || status["state"] == "completed" {
             return;
         }
         assert!(Instant::now() < deadline, "the turn never ended: {status}");

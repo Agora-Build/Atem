@@ -64,7 +64,30 @@ const GRANTS_PER_PASS: i64 = 256;
 /// the deadline's), the one its alert names (§11.6 Details; PR 7 review
 /// I1): a reply publishing or refused shows in `reply_query`, not there. A
 /// v1 task's detail says how its reply stands, as before.
+///
+/// A `work_enqueue` task (designs/task-results.md §1.4, §1.8) is
+/// completed by its submitted reply once its turn ended: from the
+/// publishing window (`awaiting_result`) and from an unknown outcome (a
+/// reply proves the prompt ran; an explicit reply takes precedence, and is
+/// final), its result the snapshot naming the reply; never a delegated
+/// task past its deadline unresolved, as above. In its turn its detail
+/// says how the reply stands, and its turn's end completes it.
 pub(super) fn apply_reply(task: &mut WorkRecord, reply: &ResultRow) {
+    if task.is_task()
+        && reply.state == ReplyState::Submitted
+        && (task.status.state == WorkState::AwaitingResult
+            || task.status.state == WorkState::OutcomeUnknown && !task.deadline_passed)
+    {
+        task.status.state = WorkState::Completed;
+        task.status.result = Some(
+            atem_client::session::host_work::ContextSnapshot::naming_reply(
+                &task.task.task_id,
+                Some(&reply.digest),
+            ),
+        );
+        task.status.detail = crate::runtime::turn_results::REPLY_IS_THE_RESULT.into();
+        return;
+    }
     if reply.state == ReplyState::Submitted
         && task.status.state == WorkState::OutcomeUnknown
         && !task.deadline_passed
@@ -361,6 +384,7 @@ impl HostBridge {
             references,
             context: vec![],
             dropped: false,
+            turn: false,
         };
         let digest = reply.digest();
         let store = self.work.store.as_ref().unwrap();
@@ -529,7 +553,10 @@ impl HostBridge {
     /// stored with each, whatever its session does meanwhile. A reply to a
     /// local task waits while local collaboration is paused; one to a remote
     /// sender's task only while hosting is (`work_pass` doesn't run then).
-    pub(super) fn collab_reply_pass(&mut self) -> Result<()> {
+    pub(super) fn collab_reply_pass(
+        &mut self,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+    ) -> Result<()> {
         let local_waits = !self.collab_paused().is_empty() || !self.local_authorized();
         let now = host_now().wall_ms;
         let due =
@@ -545,7 +572,7 @@ impl HostBridge {
             };
             if self.reply_past_deadline(&task, now, &mut d) {
                 self.work.context_jobs.remove(&row.result_id);
-                self.collab_reply_refused(&task_id, results::EXPIRED)?;
+                self.collab_reply_refused(&task_id, results::EXPIRED, sessions)?;
                 continue;
             }
             let Some(job) = self.work.context_jobs.get_mut(&row.result_id) else {
@@ -578,7 +605,7 @@ impl HostBridge {
                     tx.commit()?;
                 }
                 Err(error) if publication_refused(&error.to_string()) => {
-                    self.collab_reply_refused(&task_id, &error.to_string())?;
+                    self.collab_reply_refused(&task_id, &error.to_string(), sessions)?;
                 }
                 Err(_) => {
                     let delay = 1_000u64
@@ -597,14 +624,36 @@ impl HostBridge {
     }
 
     /// A reply's publication was refused for good; its task says so, and a
-    /// corrected reply may replace it while the task has not expired.
-    fn collab_reply_refused(&self, task_id: &str, detail: &str) -> Result<()> {
+    /// corrected reply may replace it while the task has not expired. A
+    /// task in its publishing window (designs/task-results.md §1.8: its
+    /// turn ended while the reply's context was publishing) completes with
+    /// its turn's final answer instead, read now from its session's
+    /// history in `sessions` and written with the refusal (the capture
+    /// waits, `submitted`, while that history settles); refused at its
+    /// deadline, it expires as any task awaiting its result.
+    pub(super) fn collab_reply_refused(
+        &self,
+        task_id: &str,
+        detail: &str,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+    ) -> Result<()> {
         let store = self.work.store.as_ref().unwrap();
         let tx = store.db.unchecked_transaction()?;
         results::refuse(&tx, task_id, detail)?;
         if let (Some(mut task), Some(row)) = (store.work(task_id)?, results::load(&tx, task_id)?) {
             apply_reply(&mut task, &row);
-            store.save_work(&task)?;
+            let replaced = task.is_task()
+                && task.status.state == WorkState::AwaitingResult
+                && detail != results::EXPIRED;
+            let ended = if replaced {
+                self.reconcile_at(&mut task, Some(sessions))?
+            } else {
+                None
+            };
+            match ended {
+                Some(ended) => store.write_completed(&tx, &task, ended.reply.as_ref())?,
+                None => store.save_work(&task)?,
+            }
         }
         tx.commit()?;
         Ok(())
@@ -618,7 +667,12 @@ impl HostBridge {
     /// (`deadline_passed`). A reply then is refused, `expired`, whatever the
     /// task's state, so a task of unknown outcome past its deadline stays
     /// so until it is resolved (design I.4.4, I.4.6).
-    fn reply_past_deadline(&self, task: &WorkRecord, wall: u64, d: &mut Option<u64>) -> bool {
+    pub(super) fn reply_past_deadline(
+        &self,
+        task: &WorkRecord,
+        wall: u64,
+        d: &mut Option<u64>,
+    ) -> bool {
         if task.delegated.is_none() {
             return wall >= task.task.expires_at;
         }

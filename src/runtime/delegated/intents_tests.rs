@@ -342,13 +342,12 @@ fn a_paused_host_withdraws_an_accepted_attempt_and_the_task_expires() {
 }
 
 /// Design I.4.4: the turn interrupted at its deadline ends `interrupted`
-/// (the attempt's prompt receipt completes so, R9.14 item 5): the task goes
-/// to `awaiting_result`, detail `interrupted at deadline` (§11.6), then
-/// expires as today (`expired awaiting a result`) at the next pass. The
+/// (the attempt's prompt receipt completes so, R9.14 item 5): the task
+/// expires with it, detail `interrupted at deadline` (§11.6; a
+/// `work_enqueue` task, designs/task-results.md §1.4), and stays so. The
 /// intent is done once the turn ended. One Esc in all.
 #[test]
 fn interrupted_at_deadline_then_expired() {
-    use crate::runtime::host_work::EXPIRED_AWAITING;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -367,16 +366,13 @@ fn interrupted_at_deadline_then_expired() {
         passes(&mut rig, 1);
         assert_eq!(
             settled(&rig, &task),
-            (
-                WorkState::AwaitingResult,
-                details::INTERRUPTED_AT_DEADLINE.into()
-            )
+            (WorkState::Expired, details::INTERRUPTED_AT_DEADLINE.into())
         );
         assert!(intents(&rig, &task)[0].done_ms.is_some(), "the turn ended");
         passes(&mut rig, 1);
         assert_eq!(
             settled(&rig, &task),
-            (WorkState::Expired, EXPIRED_AWAITING.into())
+            (WorkState::Expired, details::INTERRUPTED_AT_DEADLINE.into())
         );
         passes(&mut rig, 3);
         escs_reach(&rig, 1).await;
@@ -393,10 +389,9 @@ fn interrupted_at_deadline_then_expired() {
 /// stays pending and nothing is written). A second crash after the Esc was
 /// delivered, the turn still running: the next run delivers it once more
 /// (delivery is per run). Its turn then ends interrupted, and the task
-/// awaits its result, `interrupted at deadline`, then expires.
+/// expires with it, `interrupted at deadline`.
 #[test]
 fn an_intent_survives_a_restart_and_is_carried_out() {
-    use crate::runtime::host_work::EXPIRED_AWAITING;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -451,15 +446,7 @@ fn an_intent_survives_a_restart_and_is_carried_out() {
         passes(&mut rig, 1);
         assert_eq!(
             settled(&rig, &task),
-            (
-                WorkState::AwaitingResult,
-                details::INTERRUPTED_AT_DEADLINE.into()
-            )
-        );
-        passes(&mut rig, 1);
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Expired, EXPIRED_AWAITING.into())
+            (WorkState::Expired, details::INTERRUPTED_AT_DEADLINE.into())
         );
         let all = intents(&rig, &task);
         assert_eq!(all.len(), 1, "{all:?}");
@@ -472,11 +459,11 @@ fn an_intent_survives_a_restart_and_is_carried_out() {
 /// nothing"): an intent committed just before a crash whose turn then ended
 /// on its own while no broker ran (its receipt reconciled `completed` at
 /// the start) is done at the recovery's step 3 with nothing written: no
-/// Esc, no delivery recorded. The task follows its receipt
-/// (`awaiting_result`, not `interrupted at deadline`) and expires at step 6.
+/// Esc, no delivery recorded. The task follows its receipt: its turn done,
+/// it completes with its answer (designs/task-results.md §1.4), never
+/// `interrupted at deadline`, and step 6 expires nothing.
 #[test]
 fn an_ended_turn_makes_the_intent_do_nothing() {
-    use crate::runtime::host_work::EXPIRED_AWAITING;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -497,10 +484,13 @@ fn an_ended_turn_makes_the_intent_do_nothing() {
         let all = intents(&rig, &task);
         assert!(all[0].done_ms.is_some(), "done at step 3: {all:?}");
         assert_eq!(all[0].delivered_turn, None);
-        assert_eq!(expired(&steps), std::slice::from_ref(&task));
+        assert!(expired(&steps).is_empty(), "{steps:?}");
         assert_eq!(
             settled(&rig, &task),
-            (WorkState::Expired, EXPIRED_AWAITING.into())
+            (
+                WorkState::Completed,
+                crate::runtime::turn_results::ANSWER_IS_THE_REPLY.into()
+            )
         );
         passes(&mut rig, 5);
         settle(&mut rig).await;
@@ -637,11 +627,10 @@ fn an_intent_revokes_a_native_takeover_again() {
 /// deadline's intent is written and the Esc delivered once, while paused.
 /// Host-work dispatches nothing during the pause: the next task of the
 /// session gets no attempt, even once the interrupted turn ended. When the file loads
-/// again, the task awaits its result, `interrupted at deadline`, then
-/// expires, and the next task runs.
+/// again, the task expires, `interrupted at deadline`, and the next task
+/// runs.
 #[test]
 fn a_paused_host_still_interrupts_a_turn_at_its_deadline() {
-    use crate::runtime::host_work::EXPIRED_AWAITING;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -693,15 +682,7 @@ fn a_paused_host_still_interrupts_a_turn_at_its_deadline() {
         passes(&mut rig, 1);
         assert_eq!(
             settled(&rig, &task),
-            (
-                WorkState::AwaitingResult,
-                details::INTERRUPTED_AT_DEADLINE.into()
-            )
-        );
-        passes(&mut rig, 1);
-        assert_eq!(
-            settled(&rig, &task),
-            (WorkState::Expired, EXPIRED_AWAITING.into())
+            (WorkState::Expired, details::INTERRUPTED_AT_DEADLINE.into())
         );
         rig.until(|r| input(r).contains("PAUSED_NEXT")).await;
         complete(&mut rig, &next).await;
@@ -743,11 +724,11 @@ fn hosting_switched_off_still_interrupts_a_turn_at_its_deadline() {
 /// Esc at the terminal, before the deadline) reads `turn interrupted`, not
 /// `interrupted at deadline`, though the pass that reconciles it after the
 /// deadline writes the deadline's intent too: only a turn the deadline's
-/// interrupt reached is the deadline's. The intent is done, with nothing
-/// written.
+/// interrupt reached is the deadline's: the task fails with it
+/// (designs/task-results.md §1.4), and stays so. The intent is done, with
+/// nothing written.
 #[test]
 fn a_turn_interrupted_otherwise_reads_turn_interrupted() {
-    use crate::runtime::host_work::EXPIRED_AWAITING;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -760,7 +741,7 @@ fn a_turn_interrupted_otherwise_reads_turn_interrupted() {
         passes(&mut rig, 1);
         assert_eq!(
             settled(&rig, &task),
-            (WorkState::AwaitingResult, TURN_INTERRUPTED.into())
+            (WorkState::Failed, TURN_INTERRUPTED.into())
         );
         let all = intents(&rig, &task);
         assert_eq!(all.len(), 1, "{all:?}");
@@ -769,7 +750,7 @@ fn a_turn_interrupted_otherwise_reads_turn_interrupted() {
         passes(&mut rig, 1);
         assert_eq!(
             settled(&rig, &task),
-            (WorkState::Expired, EXPIRED_AWAITING.into())
+            (WorkState::Failed, TURN_INTERRUPTED.into())
         );
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 0);
@@ -805,10 +786,7 @@ fn a_delivery_reported_with_the_turns_end_reads_interrupted_at_deadline() {
         assert!(intents(&rig, &task)[0].delivered_turn.is_some());
         assert_eq!(
             settled(&rig, &task),
-            (
-                WorkState::AwaitingResult,
-                details::INTERRUPTED_AT_DEADLINE.into()
-            )
+            (WorkState::Expired, details::INTERRUPTED_AT_DEADLINE.into())
         );
     });
 }

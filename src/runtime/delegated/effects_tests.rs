@@ -203,7 +203,7 @@ fn a_task_never_shows_cancelled_while_its_turn_runs() {
             [(attempt, Some("started".into()), true)]
         );
         assert!(input(&rig).contains("LIVE_BOT_STARTS"));
-        assert_eq!(settled(&rig, &running).0, WorkState::AwaitingResult);
+        assert_eq!(settled(&rig, &running).0, WorkState::Completed);
         complete(&mut rig, &task).await;
     });
 }
@@ -211,10 +211,10 @@ fn a_task_never_shows_cancelled_while_its_turn_runs() {
 /// Design I.5.5 step 3, I.5.7 (VII.A test 3): a revoke with
 /// `interrupt_running` writes, in its own transaction, an interrupt intent
 /// for the bot's started task (reason `revoke`, the revocation's record
-/// id), none for a task awaiting its result (its turn ended) nor for an
-/// unstarted one (cancelled); the next passes interrupt the turn with host
-/// authority, once, and the turn it ended reads `turn interrupted` (not
-/// the deadline's text).
+/// id), none for a task whose turn ended (completed) nor for an unstarted
+/// one (cancelled); the next passes interrupt the turn with host authority,
+/// once, and the turn it ended fails its task, `turn interrupted` (not the
+/// deadline's text; designs/task-results.md §1.4).
 #[test]
 fn revoke_with_interrupt_writes_intents() {
     use crate::runtime::delegated::intents::IntentReason;
@@ -258,7 +258,7 @@ fn revoke_with_interrupt_writes_intents() {
         passes(&mut rig, 3);
         assert_eq!(escs(&rig), 1, "once per turn");
         turn_interrupted(&mut rig, &running).await;
-        rig.until(|r| settled(r, &running).0 == WorkState::AwaitingResult)
+        rig.until(|r| settled(r, &running).0 == WorkState::Failed)
             .await;
         assert_eq!(settled(&rig, &running).1, "turn interrupted");
         rig.until(|r| intents(r, &running)[0].done_ms.is_some())
@@ -305,7 +305,7 @@ fn a_later_interrupt_record_writes_intents_once() {
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 1);
         turn_interrupted(&mut rig, &running).await;
-        rig.until(|r| settled(r, &running).0 == WorkState::AwaitingResult)
+        rig.until(|r| settled(r, &running).0 == WorkState::Failed)
             .await;
         assert_eq!(escs(&rig), 1);
     });
@@ -857,7 +857,7 @@ fn a_turn_a_revoke_interrupted_reads_turn_interrupted_beside_a_deadline_intent()
         assert!(stored[0].delivered_turn.is_some(), "the revoke's Esc");
         assert_eq!(stored[1].delivered_turn, None, "not the deadline's");
         turn_interrupted(&mut rig, &running).await;
-        rig.until(|r| settled(r, &running).0 == WorkState::AwaitingResult)
+        rig.until(|r| settled(r, &running).0 == WorkState::Failed)
             .await;
         assert_eq!(settled(&rig, &running).1, "turn interrupted");
         assert_eq!(escs(&rig), 1);
@@ -997,10 +997,11 @@ fn the_hook_off_refuses_and_carries_out_nothing() {
 
 /// PR 11 setup review note 4 (design I.3.3's "awaiting_result,
 /// outcome_unknown" column): a revoke with `interrupt_running` leaves the
-/// bot's task awaiting its result and its task of unknown outcome as they
-/// are, writing no intent for either (their turn ended, or none can be tied
-/// to them), so no acknowledgment can count one; the owner still reads
-/// both, the bot neither.
+/// bot's task awaiting its result (its reply's context still publishing
+/// as its turn ended, designs/task-results.md §1.5) and its task of unknown
+/// outcome as they are, writing no intent for either (their turn ended, or
+/// none can be tied to them), so no acknowledgment can count one; the owner
+/// still reads both, the bot neither.
 #[test]
 fn a_revoke_leaves_awaiting_and_unknown_outcomes_alone() {
     local_test(async |root| {
@@ -1009,7 +1010,7 @@ fn a_revoke_leaves_awaiting_and_unknown_outcomes_alone() {
         let os = ManualOs::at(start);
         let s = covered_bot(&mut rig, root, &os, start);
         let awaiting = bot_running(&mut rig, &s, "REVOKE_LEAVES_AWAITING", start).await;
-        complete(&mut rig, &awaiting).await;
+        end_awaiting(&mut rig, &awaiting, "REVOKE_LEAVES_REPLY").await;
         let template = stored_record(&rig, &awaiting);
         let [unknown] = unknown_outcomes(&rig, &template, BOT, 1)
             .try_into()

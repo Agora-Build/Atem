@@ -158,6 +158,7 @@ src/
 │   ├── collab_context.rs #  publish/read-back exact Memory/Vault snapshots before delivery (background jobs with durable retries)
 │   ├── collab_bridge.rs #   internal attachment, sending/replying/completing, workflow inheritance, pauses, correlated results, return grants that end early (the task goes on; the reply is kept, not delivered) and automatic status reports
 │   ├── collab_launch_bridge.rs # local launch-on-message: reserve identities atomically, reuse approved worker launches, never retry uncertain spawns
+│   ├── turn_results.rs  #   a `work_enqueue` task's exact details as its turn ends (designs/task-results.md §1.4; matchable ones pinned by `requests-v1.json`'s `turn_end_details`); the rule itself is `HostBridge::task_turn_end` (host_work_bridge.rs), its tests turn_results_tests.rs
 │   ├── refusal_log.rs   #   runtime.log lines for refused session-family requests (no content; rate-limited per link)
 │   ├── ops.rs           #   Astation operations on the broker's link: pair, pair verify, cred unlock/projects, paired-token refresh
 │   ├── op_client.rs     #   the CLI side of an operation: print/ask/answer/done (answers from /dev/tty)
@@ -380,12 +381,30 @@ off; `runtime.log`, `atem runtime check` and `atem status` name the field
 and point to the design's §2), and an older build refuses version 2. `work_enqueue`/`work_query`/
 `work_cancel`/`work_complete` use a private durable task queue, current scoped
 authority and normal session-v1 prompt receipts, blocking on drafts, busy or
-unknown readiness, approvals and leases. Turn-end waits for an explicit result;
+unknown readiness, approvals and leases. A `work_enqueue` task completes at
+its turn's end (feature `host.turn_results`, listed with hosting on;
+`designs/task-results.md` §1, agreed with Astation, #120 7689758065): its
+result is the snapshot naming its one
+reply (`ContextSnapshot::naming_reply`), the agent's explicit reply when it
+made one, else the turn's last assistant text read from the session's chat
+history (`chat::history::turn_answer`: redacted, controls dropped, cut to 16
+KiB; unreadable after a hole), stored with the task's `completed` in one
+transaction (`Store::complete_task`, `Reply.turn`); the capture waits
+(`submitted`, `turn ended; reading its answer`) while the session's history
+reloads or a live adopted worker's chat snapshot hasn't come
+(`BrokerSession::history_settling`), at most until the task's deadline (then
+`turn done; its answer could not be read`); a turn done past the deadline
+still completes; an `awaiting_result` task from before the upgrade completes
+by its next reply; an interrupted turn fails it (`turn interrupted`), the
+deadline's interrupt expires it (`interrupted at deadline`); the exact details
+(`runtime/turn_results.rs`) are pinned by `requests-v1.json`'s
+`turn_end_details`. A message's task's turn-end waits for an explicit result;
 a task still awaiting it, or of unknown outcome, at its deadline expires. A
 task whose sender's authority, authorization or route approval changed fails
 at once with its own detail (`sender's authority changed`, `sender's
-authorization expired`, `route changed`), a running turn never interrupted, and
-its sender then gets `forbidden` reading it; an interrupted turn leaves it
+authorization expired`, `route changed`), a running turn never interrupted (a
+v1 task whose turn ends then fails, its answer not kept), and its sender then
+gets `forbidden` reading it; an interrupted turn leaves a message's task
 awaiting its result (`turn interrupted`).
 `reply_query` (feature `host.reply`, `notify` and `prompt` ops: `work_query`'s
 authorization, returning `{kind:"reply", reply}`) reads the reply the task's
@@ -831,8 +850,9 @@ per session. Blocked/submitted/uncertain work holds later work on that session
 (uncertain work until it expires, an offline sender's unstarted work until its
 deadline); independent sessions can proceed. All use current r9 sender
 authority, notify/prompt route consent, readiness/draft/approval/lease checks
-and normal session-v1 prompt receipts. Turn-end is `awaiting_result`;
-completion is explicit. No separate mark queue, model triage or background
+and normal session-v1 prompt receipts. A message's (mark tasks') turn-end is
+`awaiting_result` and its completion explicit; a `work_enqueue` task completes
+at its turn's end (see "Host work extension"). No separate mark queue, model triage or background
 `claude -p` remains. A 100 ms pass where nothing relevant changed reads no task
 awaiting its result (or of unknown outcome) and no return grant: deadlines and
 authorization expiries come from the `work_waits` table's due index (kept by

@@ -180,9 +180,27 @@ pub struct Reply {
     /// Its text and context are no longer kept (`drop_payload`).
     #[serde(default)]
     pub dropped: bool,
+    /// The turn's final answer, stored as its task's reply at the turn's
+    /// end (designs/task-results.md §1.8), not one its agent submitted:
+    /// for details and tests, never sent (no wire form or digest has it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn: bool,
 }
 
 impl Reply {
+    /// A turn's final answer `text` as its task's reply (§1.8): bound to
+    /// the task, session, process and turn, with no context.
+    pub fn answer(binding: Binding, text: String) -> Self {
+        Self {
+            binding,
+            text,
+            references: vec![],
+            context: vec![],
+            dropped: false,
+            turn: true,
+        }
+    }
+
     /// Drops its text and context a day after its task settled past its
     /// deadline (`Store::drop_payloads`), or, a delegated task's, 30 days
     /// after the task settled (`Store::drop_kept_replies`, design I.4.7):
@@ -470,6 +488,24 @@ pub fn submit(tx: &Transaction<'_>, reply: &ResultRow) -> Result<Submission> {
             bail!("request_id_reused");
         }
     }
+    write(tx, reply)?;
+    Ok(Submission::Stored(reply.clone()))
+}
+
+/// Stores `answer`, its turn's final answer, as its task's one reply
+/// (designs/task-results.md §1.8): in place of a reply refused for good,
+/// as a corrected reply takes its place, whatever its digest; a reply
+/// publishing or submitted is the task's own and stays
+/// (`request_id_reused`, nothing written).
+pub fn store_answer(tx: &Transaction<'_>, answer: &ResultRow) -> Result<()> {
+    if load(tx, answer.task_id())?.is_some_and(|old| old.state != ReplyState::Refused) {
+        bail!("request_id_reused");
+    }
+    write(tx, answer)
+}
+
+/// Writes `reply` as its task's row, in place of the one there.
+fn write(tx: &Transaction<'_>, reply: &ResultRow) -> Result<()> {
     tx.execute(
         "INSERT INTO results(task_id,result_id,state,detail,digest,created_ms,submitted_at,record,next_try_ms,attempts,work_id)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,0,NULL)
@@ -487,7 +523,7 @@ pub fn submit(tx: &Transaction<'_>, reply: &ResultRow) -> Result<Submission> {
             serde_json::to_string(&reply.reply)?
         ],
     )?;
-    Ok(Submission::Stored(reply.clone()))
+    Ok(())
 }
 
 /// Its context was published and read back: the reply is submitted. A
@@ -556,6 +592,7 @@ mod tests {
             references,
             context: vec![],
             dropped: false,
+            turn: false,
         }
     }
 
@@ -727,6 +764,60 @@ mod tests {
         assert_eq!(row.reply.text, "smaller");
         assert_eq!(row.created_ms, 140);
         assert!(row.detail.is_empty());
+    }
+
+    /// designs/task-results.md §1.8: a turn's answer is a reply row like
+    /// any other, marked `turn` (an older row reads unmarked, and an
+    /// unmarked one writes no mark), the mark in neither its digest nor
+    /// what its sender reads; `store_answer` takes a refused reply's place
+    /// and never a live one's.
+    #[test]
+    fn a_turns_answer_is_a_reply_marked_turn() {
+        let answer = Reply::answer(reply("done", vec![]).binding, "done".into());
+        assert!(answer.turn);
+        assert!(answer.references.is_empty() && answer.context.is_empty());
+        let unmarked = reply("done", vec![]);
+        assert_eq!(answer.digest(), unmarked.digest());
+        let json = serde_json::to_value(&unmarked).unwrap();
+        assert!(json.get("turn").is_none(), "{json}");
+        let read: Reply = serde_json::from_value(json).unwrap();
+        assert!(!read.turn);
+        let marked: Reply = serde_json::from_str(&serde_json::to_string(&answer).unwrap()).unwrap();
+        assert!(marked.turn);
+        let row = ResultRow::new(answer.clone(), 100);
+        assert_eq!(row.state, ReplyState::Submitted);
+        assert_eq!(
+            serde_json::to_value(row.wire()).unwrap(),
+            serde_json::to_value(ResultRow::new(unmarked, 100).wire()).unwrap()
+        );
+
+        let store_now = |store: &Store, row: &ResultRow| {
+            let tx = store.db.unchecked_transaction()?;
+            store_answer(&tx, row)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        };
+        // In place of a refused reply.
+        let (_dir, store) = store();
+        let held = ResultRow::new(reply("with context", vec![vault(1)]), 50);
+        submit_now(&store, &held).unwrap();
+        store_now(&store, &row).unwrap_err();
+        refuse(&store.db, held.task_id(), "context changed").unwrap();
+        store_now(&store, &row).unwrap();
+        let stored = load(&store.db, row.task_id()).unwrap().unwrap();
+        assert_eq!(
+            (stored.state, stored.reply.turn),
+            (ReplyState::Submitted, true)
+        );
+        assert_eq!(stored.created_ms, 100);
+        // Never a live one's, its digest the same or not.
+        let (_dir, store) = self::store();
+        submit_now(&store, &ResultRow::new(reply("done", vec![]), 50)).unwrap();
+        assert_eq!(
+            store_now(&store, &row).unwrap_err().to_string(),
+            "request_id_reused"
+        );
+        assert!(!load(&store.db, row.task_id()).unwrap().unwrap().reply.turn);
     }
 
     /// An expired task takes no new reply, so a reply refused because the

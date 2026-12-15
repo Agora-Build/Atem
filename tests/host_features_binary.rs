@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use support::astation::{ASTATION, Event, FakeAstation, RelayEvent, Reply, write_verified_pairing};
 use support::delegated::{
     Dev, HostIds, HostRig, WAIT, attempts, complete_turn, enqueue, hosting_toml, in_turn, input,
-    private, record, task,
+    private, record, stored, task,
 };
 use support::host_clock::HostClock;
 use support::r9::{Router, client_ms, write_pin};
@@ -915,8 +915,10 @@ fn the_delegated_opt_in_alone_runs_delegated_work_without_host_senders() {
 /// which delegated_binary runs behind the hook): the Mac enqueues two and
 /// goes while the first runs; the second starts and ends with no channel
 /// of the Mac open, the Station online opening the gate. Each ran once, on
-/// one attempt. Started again opted out, the two tasks awaiting their
-/// results keep the control feeds only (controls only).
+/// one attempt, and completed at its turn's end (designs/task-results.md
+/// §1.4). Two more of its tasks are still open at the restart (the third
+/// running, the fourth queued behind it): started again opted out, they
+/// keep the control feeds only (controls only).
 #[test]
 fn a_native_members_task_runs_with_its_channel_closed_on_a_delegated_only_host() {
     let mut rig = Rig::opted(Via::Relay, Hook::Off, false, DELEGATED);
@@ -930,7 +932,9 @@ fn a_native_members_task_runs_with_its_channel_closed_on_a_delegated_only_host()
     let launch = mac.session(&mut router, &rig);
     let first = task(IDS, &launch, "DELEGATED_ONLY_FIRST", 3_600_000);
     let second = task(IDS, &launch, "DELEGATED_ONLY_SECOND", 3_600_000);
-    for t in [&first, &second] {
+    let third = task(IDS, &launch, "DELEGATED_ONLY_THIRD", 3_600_000);
+    let fourth = task(IDS, &launch, "DELEGATED_ONLY_FOURTH", 3_600_000);
+    for t in [&first, &second, &third, &fourth] {
         assert_eq!(enqueue(&mut mac, &mut router, t)["state"], "queued");
         assert!(
             record(&rig, &t["task_id"])["delegated"].is_object(),
@@ -952,7 +956,11 @@ fn a_native_members_task_runs_with_its_channel_closed_on_a_delegated_only_host()
             .map(|(_, end)| end)
             .collect();
         assert_eq!(ends, [Some("started".to_string())]);
+        assert_eq!(stored(&rig, &t["task_id"])["state"], "completed");
     }
+    // The third runs (its turn never ends here), the fourth waits behind it.
+    in_turn(&rig, &third["task_id"], "DELEGATED_ONLY_THIRD");
+    assert_ne!(stored(&rig, &fourth["task_id"])["state"], "completed");
     drop(pump);
 
     rig.restart_opted("");

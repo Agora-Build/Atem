@@ -1991,7 +1991,7 @@ fn a_routed_hosts_revoke_with_interrupt_running_interrupts_the_turn_after_a_take
     assert_eq!(intents(&rig, tid).len(), 1);
     assert_eq!(escs(&rig), 1);
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, tid, "awaiting_result", "turn interrupted");
+    wait_stored(&rig, tid, "failed", "turn interrupted");
     assert_eq!(escs(&rig), 1);
     never_ran(&rig, &second["task_id"], "INTERRUPTED_ROUTED_BEHIND");
     assert_eq!(rig.dump()["station"]["link"]["kind"], "routed");
@@ -2035,7 +2035,7 @@ fn a_later_interrupt_running_record_interrupts_a_routed_hosts_turn_after_a_takeo
     rig.two_passes();
     assert_eq!(escs(&rig), 1);
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-    wait_stored(&rig, tid, "awaiting_result", "turn interrupted");
+    wait_stored(&rig, tid, "failed", "turn interrupted");
     assert_eq!(intents(&rig, tid).len(), 1);
 }
 
@@ -3291,8 +3291,10 @@ fn resume_host_work(rig: &Rig) {
 /// while its task's turn runs, a second of its tasks and the phone's task
 /// queued behind it. The service's queued task is cancelled (`sender
 /// revoked`), never run; its running turn is left alone (no intent, no
-/// Esc) and finishes. That task then awaits a result nobody may complete,
-/// and expires at its deadline. The phone's task, another sender's, runs
+/// Esc) and finishes. That task then completes at its turn's end with its
+/// answer (designs/task-results.md §1.4: a revoke leaves a started turn
+/// alone, and its end completes the task), and its deadline passing later
+/// changes nothing. The phone's task, another sender's, runs
 /// once the turn ends. The revoke's result reaches the Station only once
 /// the service is fenced (Task 36 review note 3, as its re-review worded
 /// it: on the wire the `control_ack` may precede the channel's `close`
@@ -3378,13 +3380,21 @@ fn revoke_without_interrupt_lets_the_running_turn_finish() {
     assert!(intents(&rig, tid).is_empty(), "no intent");
     assert_eq!(escs(&rig), 0, "no interrupt");
     assert_eq!(stored(&rig, tid)["state"], "submitted");
-    // It finishes, and awaits a result; the phone's task runs then.
+    // It finishes and completes with its answer; the phone's task runs
+    // then.
     complete_turn(&rig, tid);
+    wait_stored(
+        &rig,
+        tid,
+        "completed",
+        "turn done; its final answer is the reply",
+    );
     in_turn(&rig, &other["task_id"], "ANOTHER_SENDERS");
     complete_turn(&rig, &other["task_id"]);
-    // Nobody completes the revoked service's: it expires at its deadline.
+    // Past its deadline it stays so: completed, never expired.
     rig.clock.add_mono(HOUR + MIN);
-    wait_stored(&rig, tid, "expired", "expired awaiting a result");
+    rig.two_passes();
+    assert_eq!(stored(&rig, tid)["state"], "completed");
     never_ran(&rig, &queued["task_id"], "REVOKED_QUEUED");
     let text = input(&rig);
     for prompt in ["REVOKED_TURN_RUNS", "ANOTHER_SENDERS"] {
@@ -3477,7 +3487,7 @@ fn revoke_with_interrupt_after_a_native_takeover() {
             ]
         );
         std::fs::write(rig.fake.join("interrupt"), "").unwrap();
-        wait_stored(&rig, tid, "awaiting_result", "turn interrupted");
+        wait_stored(&rig, tid, "failed", "turn interrupted");
         within("the intent done", || intents(&rig, tid)[0].done);
         (first, second, revoke)
     };
@@ -3514,8 +3524,8 @@ fn revoke_with_interrupt_after_a_native_takeover() {
 /// task doesn't start (`revocations not yet checked`, the gate closed with
 /// the link). Back online, the gate stays closed until the host read the
 /// revoke, whose page cancels the queued task (`sender revoked`): it never
-/// started. The turn that ended awaits its result, and the revocation is
-/// counted once.
+/// started. The turn that ended completed its task (designs/task-results.md
+/// §1.4), and the revocation is counted once.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -3576,10 +3586,8 @@ fn revoke_while_offline_then_reconnect_never_starts() {
     wait_stored(&rig, &queued["task_id"], "cancelled", REVOKED);
     rig.serve_until("open again", |rig| rig.gate_open());
     never_ran(&rig, &queued["task_id"], "OFFLINE_QUEUED");
-    assert_eq!(
-        stored(&rig, &running["task_id"])["state"],
-        "awaiting_result"
-    );
+    // The running turn finished: its task completed at its end.
+    assert_eq!(stored(&rig, &running["task_id"])["state"], "completed");
     assert_eq!(input(&rig).matches("OFFLINE_RUNNING").count(), 1);
     rig.serve_until("the revocation counted", |rig| !counted(rig).is_empty());
     assert_eq!(

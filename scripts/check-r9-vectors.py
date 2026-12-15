@@ -54,7 +54,9 @@ verdicts of `host-work/requests-v1`'s requests that name a task (the
 owner's ops naming a host sender's selector task among them), of its `work`
 results (a completed status whose result names its task's own reply among
 them: designs/task-results.md §1.2) and `reply` results and of its
-`answers` correlation; and of its
+`answers` correlation; its `turn_end_details`, the contract texts of a
+task's status as its turn ends (designs/task-results.md §1.4, §1.12),
+each read as a status; and of its
 `host_routes` requests, `routes` results and their correlation (agreed
 with Astation, #120 comment 7370905131), the workspace form's too
 (`include_workspace`, `workspace_routes`; #120 comment 7476817767); and of agent workspaces'
@@ -6647,6 +6649,82 @@ def check_host_work_task_requests(file, data, report):
             )
 
 
+# ------------------------------- host-work/requests-v1 (turn end details)
+
+# The contract texts of a task's status as its turn ends
+# (designs/task-results.md §1.4, §1.12; agreed with Astation, #120
+# 7689758065): (case name, state, detail, whether reply_query answers null).
+TURN_END_DETAILS = [
+    ("turn_interrupted", "failed", "turn interrupted", False),
+    ("interrupted_at_deadline", "expired", "interrupted at deadline", False),
+    ("turn_done_without_an_answer", "completed", "turn done without an answer", True),
+    ("answer_unreadable", "completed", "turn done; its answer could not be read", True),
+    ("answer_cut", "completed", "turn done; its final answer is the reply, cut to 16 KiB", False),
+    ("reading_its_answer", "submitted", "turn ended; reading its answer", False),
+]
+
+
+def naming_snapshot(task_id, reply_digest):
+    """The `result` snapshot naming task `task_id`'s own reply (host-work-v1
+    §11.5): jcs({digest?, result_id, task_id}), without `digest` when it
+    names no reply."""
+    named = {"result_id": result_id_of(task_id), "task_id": task_id}
+    if reply_digest is not None:
+        named["digest"] = reply_digest
+    text = jcs(named)
+    return {"kind": "result", "id": "result:" + named["result_id"], "version": 1,
+            "digest": sha256(text.encode()).hex(), "text": text}
+
+
+def check_host_work_turn_end_details(file, data, report):
+    """host-work/requests-v1's `turn_end_details` (designs/task-results.md
+    §1.12): the contract texts clients match, case to state and detail,
+    exactly §1.4's; each read as a `work` status in its state (a `completed`
+    one carrying the result naming its task's own reply, with the reply's
+    digest, or without it where `reply_query` answers null); and each
+    `completed` one is the detail of a `work` result vector read with that
+    naming."""
+    with report.case(file, "turn end details") as case:
+        cases = data.get("turn_end_details")
+        if not case.check(isinstance(cases, list) and all(isinstance(c, dict) for c in cases), "a list of cases"):
+            return
+        got = [(c.get("name"), c.get("state"), c.get("detail"), "reply" in c and c["reply"] is None) for c in cases]
+        case.equal(got, TURN_END_DETAILS, "§1.4's contract texts, case to state and detail")
+        case.check(
+            all(set(c) <= {"name", "case", "state", "detail", "reply"} and isinstance(c.get("case"), str) and c["case"] for c in cases),
+            "each case named, described and nothing else",
+        )
+        works = [
+            c["result"]["result"]["work"] for c in data["results"]
+            if c["valid"] and isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "work"
+        ]
+        task_id = "22222222-2222-4222-8222-222222222222"
+        for name, state, detail, null_reply in TURN_END_DETAILS:
+            result = None
+            if state == "completed":
+                result = naming_snapshot(task_id, None if null_reply else sha256(b"the reply").hex())
+            status = {"task_id": task_id, "receipt_id": "55555555-5555-4555-8555-555555555555",
+                      "state": state, "detail": detail, "result": result}
+            case.check(work_status_ok(status), f"{name}: its status ({state}) reads")
+            if state != "completed":
+                continue
+
+            def named(w):
+                r = w.get("result")
+                if not (isinstance(r, dict) and r.get("kind") == "result" and naming_result_ok(r, w["task_id"])):
+                    return None
+                return json.loads(r["text"])
+
+            case.check(
+                any(
+                    w["state"] == state and w["detail"] == detail and named(w) is not None
+                    and ("digest" in named(w)) != null_reply
+                    for w in works
+                ),
+                f"{name}: a work result vector with it",
+            )
+
+
 # ------------------------------------------ host-work/requests-v1 (routes)
 
 # `host_routes` (`host.routes`, agreed with Astation, #120 comment
@@ -8020,6 +8098,7 @@ def main(argv):
     requests = "host-work/requests-v1"
     requests_data = load_strict(fixtures / f"{requests}.json")
     check_host_work_task_requests(requests, requests_data, report)
+    check_host_work_turn_end_details(requests, requests_data, report)
     check_host_work_routes(requests, requests_data, report)
     check_host_work_workspaces(requests, requests_data, report)
     check_host_work_agent_options(requests, requests_data, report)

@@ -47,9 +47,19 @@ use crate::runtime::delegated::details::AUTHORITY_CHANGED;
 /// (evicted or lost): its outcome can't be known any more.
 const RECEIPT_GONE: &str = "receipt no longer available";
 
-/// A task whose turn ended interrupted (its prompt receipt completed with
-/// the outcome `interrupted`): it awaits its result like any other.
-const TURN_INTERRUPTED: &str = "turn interrupted";
+// A turn that ended interrupted (its prompt receipt completed with the
+// outcome `interrupted`): a message's task awaits its result like any
+// other; a task fails with it (designs/task-results.md §1.4).
+use crate::runtime::turn_results::{self as turn_end, TURN_INTERRUPTED};
+
+/// A task completed at its turn's end (designs/task-results.md §1.4,
+/// [`HostBridge::reconcile_at`]): its record goes with its answer, the
+/// reply to store (none: the turn had none, or it couldn't be read), in
+/// one transaction ([`HostBridge::save_turn_end`]).
+#[must_use]
+pub(super) struct TurnEnd {
+    pub(super) reply: Option<crate::runtime::collab::results::ResultRow>,
+}
 
 /// A task held back while the agent asks something an Enter would answer
 /// as it may read ready (Codex's plan and rate-limit prompts): its prompt
@@ -2101,7 +2111,7 @@ impl HostBridge {
                     if looked {
                         self.work.recheck_grants = false;
                     }
-                    self.collab_reply_pass()
+                    self.collab_reply_pass(cx.sessions)
                 })
                 .and_then(|_| {
                     // Debug builds: held by the test (`hold_host_work`).
@@ -3431,32 +3441,42 @@ impl HostBridge {
                     r.user_message_id.clone(),
                 );
                 // The turn its prompt became, stored once known: a reply is
-                // bound to it, after a restart too (spec section 10), and
-                // its user message, where its turn is marked again
-                // (designs/task-results.md §3.2).
+                // bound to it, after a restart too (spec section 10); a
+                // task's answer is read from it (designs/task-results.md
+                // §1.3), and its user message is where its turn is marked
+                // again (§3.2).
                 if r.turn_id.is_none() {
                     r.turn_id = self.collab_task_turn(&r, cx.sessions);
                 }
                 if r.user_message_id.is_none() {
                     r.user_message_id = self.collab_task_user_message(&r, cx.sessions);
                 }
-                self.reconcile_work(&mut r)?;
+                let receipt = self.task_receipt(&r);
                 // A turn that ended (or an outcome no longer known) under a
                 // sender's authority, a route or a profile approval that is
-                // gone: the task fails. A turn that runs is left to its end,
-                // never interrupted.
-                if matches!(
-                    r.status.state,
-                    WorkState::AwaitingResult | WorkState::OutcomeUnknown
-                ) && let Some(lost) = self.work_lost(&r.accepted(), now)
+                // gone: the task fails, whatever its turn's answer or its
+                // explicit reply (a task completes at its turn's end, or by
+                // its reply after an unknown outcome). A turn that runs is
+                // left to its end, never interrupted.
+                let turn_ended = receipt
+                    .as_ref()
+                    .is_some_and(|rc| rc.state == wire::ReceiptState::Completed);
+                let ended = self.reconcile_receipt(&mut r, receipt, Some(&*cx.sessions))?;
+                let task_ended =
+                    r.is_task() && (turn_ended || r.status.state == WorkState::Completed);
+                if (task_ended
+                    || matches!(
+                        r.status.state,
+                        WorkState::AwaitingResult | WorkState::OutcomeUnknown
+                    ))
+                    && let Some(lost) = self.work_lost(&r.accepted(), now)
                 {
+                    // Nothing of it goes on: its answer isn't kept.
+                    drop(ended);
                     self.work_fail_lost(&mut r, lost)?;
                     continue;
                 }
-                if (&r.status, &r.turn_id, &r.user_message_id) != (&before.0, &before.1, &before.2)
-                {
-                    self.work.store.as_ref().unwrap().save_work(&r)?;
-                }
+                self.save_turn_end(&r, ended, &before)?;
                 self.note_task_turn(&r, cx);
                 if matches!(
                     r.status.state,
@@ -3771,9 +3791,38 @@ impl HostBridge {
         }
     }
 
+    /// `r` follows its prompt's receipt. A task whose turn ended done is
+    /// left in the capture wait (designs/task-results.md §1.3): its answer
+    /// is read where the sessions are at hand ([`Self::reconcile_at`]).
     fn reconcile_work(&self, r: &mut WorkRecord) -> anyhow::Result<()> {
+        let ended = self.reconcile_at(r, None)?;
+        debug_assert!(ended.is_none(), "no answer is read without the sessions");
+        Ok(())
+    }
+
+    /// `r` follows its prompt's receipt; with `sessions`, a task whose turn
+    /// ended reads its answer from its session's history
+    /// (designs/task-results.md §1.4): `Some` when it completed so, the
+    /// record to be written with its answer by [`Self::save_turn_end`].
+    fn reconcile_at(
+        &self,
+        r: &mut WorkRecord,
+        sessions: Option<&BTreeMap<SessionId, BrokerSession>>,
+    ) -> anyhow::Result<Option<TurnEnd>> {
+        let receipt = self.task_receipt(r);
+        self.reconcile_receipt(r, receipt, sessions)
+    }
+
+    /// [`Self::reconcile_at`] with `r`'s prompt's receipt as the caller
+    /// read it ([`Self::task_receipt`]).
+    fn reconcile_receipt(
+        &self,
+        r: &mut WorkRecord,
+        receipt: Option<wire::Receipt>,
+        sessions: Option<&BTreeMap<SessionId, BrokerSession>>,
+    ) -> anyhow::Result<Option<TurnEnd>> {
         use crate::session_protocol::wire::ReceiptState;
-        let Some(receipt) = self.task_receipt(r) else {
+        let Some(receipt) = receipt else {
             // Submitted, and its receipt gone (evicted or lost): what became
             // of it can't be known any more. A delegated task says so with
             // §11.6's reason, the one its alert names (no turn state proves
@@ -3787,7 +3836,7 @@ impl HostBridge {
                 }
                 .into();
             }
-            return Ok(());
+            return Ok(None);
         };
         r.status.state = match receipt.state {
             ReceiptState::Accepted | ReceiptState::Executing => WorkState::Submitted,
@@ -3795,13 +3844,19 @@ impl HostBridge {
             ReceiptState::Rejected => WorkState::Failed,
             ReceiptState::OutcomeUnknown => WorkState::OutcomeUnknown,
         };
+        // A task completes at its turn's end (designs/task-results.md
+        // §1.4); a message's task and the runtime's own wait for an
+        // explicit result.
+        if r.is_task() && receipt.state == ReceiptState::Completed {
+            return self.task_turn_end(r, &receipt, sessions);
+        }
         if receipt.state == ReceiptState::Completed
             && let Ok(Some((_, result))) = self.collab_result_delivery(r)
         {
             r.status.state = WorkState::Completed;
             r.status.result = Some(result.snapshot());
             r.status.detail = "explicit result delivered to the originating agent".into();
-            return Ok(());
+            return Ok(None);
         }
         // Another host's reply delivered (design II.4.4): the same.
         if receipt.state == ReceiptState::Completed
@@ -3814,13 +3869,13 @@ impl HostBridge {
                 &task_id, &host_id, &reply,
             ));
             r.status.detail = "explicit result delivered to the originating agent".into();
-            return Ok(());
+            return Ok(None);
         }
         // A rejected receipt says why (`control revoked`, `host trust
         // changed`, `session closed`, …).
         if let (ReceiptState::Rejected, Some(detail)) = (receipt.state, &receipt.detail) {
             r.status.detail = detail.clone();
-            return Ok(());
+            return Ok(None);
         }
         // A delegated task of unknown outcome says why, as its receipt does
         // (§11.6's `agent exited`, `outcome could not be established`,
@@ -3844,7 +3899,7 @@ impl HostBridge {
                 collab_bridge::apply_reply(r, &reply);
             }
             self.collab_early_end(r)?;
-            return Ok(());
+            return Ok(None);
         }
         let interrupted = turn_interrupted(&receipt);
         r.status.detail = if r.status.state == WorkState::Submitted && r.turn_id.is_some() {
@@ -3854,6 +3909,10 @@ impl HostBridge {
             details::INTERRUPTED_AT_DEADLINE
         } else if interrupted {
             TURN_INTERRUPTED
+        } else if r.is_task() {
+            // A task needs no explicit result (its turn's end completes it):
+            // its turn not yet known, or its outcome no longer known.
+            "agent submission receipt reconciled"
         } else {
             "agent submission receipt reconciled; task completion requires an explicit result"
         }
@@ -3862,7 +3921,151 @@ impl HostBridge {
             collab_bridge::apply_reply(r, &reply);
         }
         self.collab_early_end(r)?;
-        Ok(())
+        Ok(None)
+    }
+
+    /// A task's turn ended, its prompt's receipt `completed`
+    /// (designs/task-results.md §1.4): interrupted, it fails `turn
+    /// interrupted`, or expires `interrupted at deadline` when the
+    /// deadline's interrupt ended it; done, its explicit reply is its
+    /// result once submitted (`awaiting_result` while its context
+    /// publishes), else its turn's final answer, read from `sessions`
+    /// (§1.3), replacing a reply refused for good. The capture waits
+    /// (`submitted`, `turn ended; reading its answer`) without the
+    /// sessions or while its session's history settles. Whatever its
+    /// explicit reply, an interrupted turn fails: the reply stays readable.
+    fn task_turn_end(
+        &self,
+        r: &mut WorkRecord,
+        receipt: &wire::Receipt,
+        sessions: Option<&BTreeMap<SessionId, BrokerSession>>,
+    ) -> anyhow::Result<Option<TurnEnd>> {
+        use crate::chat::history::{Answer, turn_answer};
+        use crate::runtime::collab::results::{Binding, Reply, ReplyState, ResultRow};
+        r.status.result = None;
+        if turn_interrupted(receipt) {
+            (r.status.state, r.status.detail) = if self.interrupted_at_deadline(r, receipt)? {
+                (WorkState::Expired, turn_end::INTERRUPTED_AT_DEADLINE.into())
+            } else {
+                (WorkState::Failed, turn_end::TURN_INTERRUPTED.into())
+            };
+            return Ok(None);
+        }
+        let store = self.work.store.as_ref().unwrap();
+        let explicit = crate::runtime::collab::results::load(&store.db, &r.task.task_id)?;
+        match &explicit {
+            Some(row) if row.state == ReplyState::Submitted => {
+                r.status.state = WorkState::Completed;
+                r.status.result = Some(hw::ContextSnapshot::naming_reply(
+                    &r.task.task_id,
+                    Some(&row.digest),
+                ));
+                r.status.detail = turn_end::REPLY_IS_THE_RESULT.into();
+                return Ok(None);
+            }
+            Some(row) if row.state == ReplyState::Publishing => {
+                r.status.state = WorkState::AwaitingResult;
+                r.status.detail = row.task_detail();
+                return Ok(None);
+            }
+            // Refused for good, or none: the turn's final answer.
+            _ => {}
+        }
+        let session = sessions.map(|sessions| {
+            SessionId::parse(&r.task.target.session_id)
+                .and_then(|sid| sessions.get(&sid))
+                .filter(|s| s.process_gen == r.task.target.process_gen)
+        });
+        // Its deadline bounds the wait (on `D` for a delegated task): past
+        // it, a history still settling isn't read, and the answer couldn't
+        // be (a worker that never answers holds neither the task nor its
+        // session's queue).
+        let settled = |s: &BrokerSession| {
+            !s.history_settling() || self.reply_past_deadline(r, host_now().wall_ms, &mut None)
+        };
+        let session = match session {
+            // Read where the sessions are, once its history settled.
+            None => None,
+            Some(Some(s)) if !settled(s) => None,
+            Some(session) => Some(session),
+        };
+        let Some(session) = session else {
+            r.status.state = WorkState::Submitted;
+            r.status.detail = turn_end::READING_ITS_ANSWER.into();
+            return Ok(None);
+        };
+        // The receipt names the turn (r8 §D); the record, what the runtime
+        // saw of it.
+        let (turn_id, user_message_id) = match &receipt.result {
+            Some(result) => (
+                Some(result.turn_id.clone()),
+                Some(result.user_message_id.clone()),
+            ),
+            None => (r.turn_id.clone(), r.user_message_id.clone()),
+        };
+        let answer = match (session, &turn_id) {
+            (Some(s), Some(turn)) if !s.history_settling() => {
+                turn_answer(&s.chat, turn, user_message_id.as_deref().unwrap_or(""))
+            }
+            // Its session or process gone, its turn never named, or its
+            // history still settling at its deadline (a reload's gap may
+            // hold the answer; an adopted chat never arrived): no history
+            // of it to read.
+            _ => Answer::Unreadable,
+        };
+        let refused = explicit.filter(|row| row.state == ReplyState::Refused);
+        r.status.state = WorkState::Completed;
+        let (reply, detail) = match answer {
+            Answer::Text { text, cut } => {
+                let binding = Binding {
+                    task_id: r.task.task_id.clone(),
+                    session_id: r.task.target.session_id.clone(),
+                    process_gen: r.task.target.process_gen.clone(),
+                    turn_id: turn_id.unwrap_or_default(),
+                };
+                let row = ResultRow::new(Reply::answer(binding, text), host_now().wall_ms);
+                // The cut is the text a client matches; the refusal is shown.
+                let detail = match (cut, &refused) {
+                    (true, _) => turn_end::ANSWER_CUT.into(),
+                    (false, Some(refused)) => turn_end::answer_replacing(&refused.detail),
+                    (false, None) => turn_end::ANSWER_IS_THE_REPLY.into(),
+                };
+                (Some(row), detail)
+            }
+            Answer::None => (None, turn_end::WITHOUT_AN_ANSWER.into()),
+            Answer::Unreadable => (None, turn_end::ANSWER_UNREADABLE.into()),
+        };
+        r.status.result = Some(hw::ContextSnapshot::naming_reply(
+            &r.task.task_id,
+            reply.as_ref().map(|row| row.digest.as_str()),
+        ));
+        r.status.detail = detail;
+        if r.turn_id.is_none() {
+            r.turn_id = reply.as_ref().map(|row| row.reply.binding.turn_id.clone());
+        }
+        Ok(Some(TurnEnd { reply }))
+    }
+
+    /// Writes `r` as reconciled: with the answer its turn's end read
+    /// (`ended`), both in one transaction (`Store::complete_task`, a
+    /// refused reply replaced or, with no answer, gone); else when it
+    /// changed from `before` (its status and turn).
+    fn save_turn_end(
+        &self,
+        r: &WorkRecord,
+        ended: Option<TurnEnd>,
+        before: &(WorkStatus, Option<String>, Option<String>),
+    ) -> anyhow::Result<()> {
+        let store = self.work.store.as_ref().unwrap();
+        match ended {
+            Some(ended) => store.complete_task(r, ended.reply.as_ref()),
+            None if (&r.status, &r.turn_id, &r.user_message_id)
+                != (&before.0, &before.1, &before.2) =>
+            {
+                store.save_work(r)
+            }
+            None => Ok(()),
+        }
     }
 
     /// A delegated task's turn, ended interrupted (`receipt`), was the
@@ -3941,6 +4144,7 @@ impl HostBridge {
         let store = self.work.store.as_ref().unwrap();
         r.status.state = WorkState::Failed;
         r.status.detail = lost.into();
+        r.status.result = None;
         let tx = store.db.unchecked_transaction()?;
         store.save_work(r)?;
         tx.execute(
@@ -4304,6 +4508,9 @@ mod local_tests {
         include!("delegated/results_tests.rs");
         include!("delegated/remote_stops_tests.rs");
         include!("delegated/host_launch_tests.rs");
+        // Results at the turn's end (designs/task-results.md §1.12), v1
+        // and delegated, on the helpers above.
+        include!("turn_results_tests.rs");
     }
     /// `host_routes` (`host.routes`), beside the rig.
     mod host_routes_tests {

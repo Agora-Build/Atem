@@ -33,7 +33,8 @@ fn not_running(rig: &mut LocalRig, who: &Authority, task: &str) {
 /// running turn. The result is a `work` result with the task's status, and
 /// the Esc is written at once on the host's authority, once (it is no
 /// submission: no receipt of its own, and no intent: a one-shot request).
-/// The turn ends interrupted and the task awaits its result.
+/// The turn ends interrupted, and the task fails with it (a `work_enqueue`
+/// task, designs/task-results.md §1.4).
 #[test]
 fn work_interrupt_by_the_sender_with_interrupt() {
     local_test(async |root| {
@@ -54,11 +55,11 @@ fn work_interrupt_by_the_sender_with_interrupt() {
         assert_eq!(escs(&rig), 1, "one-shot: nothing repeats it");
         assert!(intents(&rig, &task).is_empty(), "no intent");
         turn_interrupted(&mut rig, &task).await;
-        rig.until(|r| stored_record(r, &task).status.state == WorkState::AwaitingResult)
+        rig.until(|r| stored_record(r, &task).status.state == WorkState::Failed)
             .await;
         assert_eq!(
             settled(&rig, &task),
-            (WorkState::AwaitingResult, TURN_INTERRUPTED.into())
+            (WorkState::Failed, TURN_INTERRUPTED.into())
         );
         assert_eq!(escs(&rig), 1);
         assert_eq!(input(&rig).matches("SENDER_INTERRUPT").count(), 1);
@@ -101,11 +102,11 @@ fn work_interrupt_by_the_owner() {
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
         turn_interrupted(&mut rig, &task).await;
-        rig.until(|r| stored_record(r, &task).status.state == WorkState::AwaitingResult)
+        rig.until(|r| stored_record(r, &task).status.state == WorkState::Failed)
             .await;
         assert_eq!(
             settled(&rig, &task),
-            (WorkState::AwaitingResult, TURN_INTERRUPTED.into())
+            (WorkState::Failed, TURN_INTERRUPTED.into())
         );
         assert_eq!(escs(&rig), 1);
     });
@@ -182,8 +183,9 @@ fn not_running_detail_is_not_stored() {
 /// Host-work-v1 §11.2: the result is the task's status as it stood when
 /// the interrupt was accepted, before the interrupt is written (`submitted`,
 /// in the agent's turn, its current attempt's `receipt_id`); the turn's end
-/// shows in later queries (`awaiting_result`, `turn interrupted`), and the
-/// same request then answers that status, `not running`.
+/// shows in later queries (`failed`, `turn interrupted`: a `work_enqueue`
+/// task, designs/task-results.md §1.4), and the same request then answers
+/// that status, `not running`.
 #[test]
 fn the_result_is_the_status_before_the_interrupt() {
     local_test(async |root| {
@@ -211,17 +213,17 @@ fn the_result_is_the_status_before_the_interrupt() {
             "its current attempt"
         );
         turn_interrupted(&mut rig, &task).await;
-        rig.until(|r| stored_record(r, &task).status.state == WorkState::AwaitingResult)
+        rig.until(|r| stored_record(r, &task).status.state == WorkState::Failed)
             .await;
         let after = status(ask(&mut rig, &phone, Q::Query(&task)));
         assert_eq!(
             (after.state, after.detail.as_str()),
-            (WorkState::AwaitingResult, TURN_INTERRUPTED)
+            (WorkState::Failed, TURN_INTERRUPTED)
         );
         let again = status(ask(&mut rig, &phone, Q::Interrupt(&task)));
         assert_eq!(
             (again.state, again.detail.as_str()),
-            (WorkState::AwaitingResult, details::NOT_RUNNING)
+            (WorkState::Failed, details::NOT_RUNNING)
         );
         assert_eq!(settled(&rig, &task).1, TURN_INTERRUPTED);
         settle(&mut rig).await;
@@ -334,10 +336,7 @@ fn a_pending_intent_and_work_interrupt_give_one_esc() {
         passes(&mut rig, 1);
         assert_eq!(
             settled(&rig, &next),
-            (
-                WorkState::AwaitingResult,
-                details::INTERRUPTED_AT_DEADLINE.into()
-            ),
+            (WorkState::Expired, details::INTERRUPTED_AT_DEADLINE.into()),
             "the deadline's Esc ended it"
         );
     });
@@ -347,11 +346,11 @@ fn a_pending_intent_and_work_interrupt_give_one_esc() {
 /// ended reads `turn interrupted`, never `interrupted at deadline`, even
 /// with the deadline's intent pending for it (the request's write counted
 /// as that intent's delivery, so no second Esc, and stored on it as the
-/// request's, ruling T27a: the turn isn't the deadline's). The task then
-/// expires at its deadline as any other.
+/// request's, ruling T27a: the turn isn't the deadline's). The task fails
+/// with it (a `work_enqueue` task, designs/task-results.md §1.4), and stays
+/// so past its deadline.
 #[test]
 fn a_turn_ended_by_work_interrupt_reads_turn_interrupted() {
-    use crate::runtime::host_work::EXPIRED_AWAITING;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -369,7 +368,7 @@ fn a_turn_ended_by_work_interrupt_reads_turn_interrupted() {
         passes(&mut rig, 1);
         assert_eq!(
             settled(&rig, &task),
-            (WorkState::AwaitingResult, TURN_INTERRUPTED.into())
+            (WorkState::Failed, TURN_INTERRUPTED.into())
         );
         let all = intents(&rig, &task);
         assert!(all[0].done_ms.is_some(), "the turn ended: {all:?}");
@@ -379,7 +378,7 @@ fn a_turn_ended_by_work_interrupt_reads_turn_interrupted() {
         passes(&mut rig, 1);
         assert_eq!(
             settled(&rig, &task),
-            (WorkState::Expired, EXPIRED_AWAITING.into())
+            (WorkState::Failed, TURN_INTERRUPTED.into())
         );
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
@@ -446,10 +445,10 @@ fn a_receipt_database_fault_makes_work_interrupt_busy() {
 /// intent exists; the deadline then comes while the same turn still runs
 /// (the agent hasn't stopped), and its intent writes nothing: the turn had
 /// its interrupt (this run's record, kept with no intent). One Esc. The
-/// turn the request ended reads `turn interrupted`, then expires.
+/// turn the request ended reads `turn interrupted`: its task fails, and
+/// stays so past its deadline (designs/task-results.md §1.4).
 #[test]
 fn a_request_then_the_deadline_in_one_turn_give_one_esc() {
-    use crate::runtime::host_work::EXPIRED_AWAITING;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -481,12 +480,12 @@ fn a_request_then_the_deadline_in_one_turn_give_one_esc() {
         passes(&mut rig, 1);
         assert_eq!(
             settled(&rig, &task),
-            (WorkState::AwaitingResult, TURN_INTERRUPTED.into())
+            (WorkState::Failed, TURN_INTERRUPTED.into())
         );
         passes(&mut rig, 1);
         assert_eq!(
             settled(&rig, &task),
-            (WorkState::Expired, EXPIRED_AWAITING.into())
+            (WorkState::Failed, TURN_INTERRUPTED.into())
         );
         assert_eq!(escs(&rig), 1);
     });

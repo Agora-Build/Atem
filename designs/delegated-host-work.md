@@ -765,6 +765,10 @@ R4 bounds accepted tasks by their original deadline (at most 24 h after admissio
   recovery may queue a fresh, authorized attempt. The client queries the task and may cancel again; it never shows a
   cancellation as confirmed from the withdrawal alone. This version keeps no cancel intent (**added 2026-11-13, #120
   comment 6848463998**).
+- **A task completes at its turn's end** (designs/task-results.md §1, agreed with Astation, #120 7689758065): a
+  `work_enqueue` task's result is its agent's explicit reply or, without one, the turn's final answer, stored as its
+  reply, so `work_complete` of it is `request_id_reused`. An interrupted turn fails it (`turn interrupted`); the
+  deadline's interrupt expires it (`interrupted at deadline`). A message's task keeps the rules above.
 
 **The owner.** A native member holding `control` at the host's current device-list head is the owner's voice. It may
 `work_query`, `reply_query` and `work_resolve` any task, including those of a revoked sender.
@@ -801,7 +805,8 @@ UUID v5; anyone else is answered as for a missing task; host-work-v1 §11.2).
   `work_resolve`. The resolver and the time are recorded.
 - A reply the agent submits for the task proves its turn ran, so it moves the task to `awaiting_result`, as today.
   That isn't success: the task still needs `work_complete`. A reply that arrives after a `failed` resolution is stored
-  and the task stays `failed`.
+  and the task stays `failed`. (A `work_enqueue` task completes with that reply instead, its result naming it:
+  designs/task-results.md §1.4.)
   - **Atem's reading (agreed with Astation (2026-11-13, #120 comment 6848463998)):** both hold for a reply before the task's deadline; after it, as for every task, a
     reply is refused (`expired`) and nothing is stored (host-work-v1 §11.6, "Unknown outcomes").
 - Nothing ever treats `outcome_unknown` as success. To try again, the sender enqueues a **new** task.
@@ -820,7 +825,8 @@ UUID v5; anyone else is answered as for a missing task; host-work-v1 §11.2).
 - **On the host.** `atem status` shows the number of unresolved outcomes. `atem task list --unknown` lists them, and
   `atem task resolve <task_id> failed|done` resolves one.
 - **Reminders.** While any stay unresolved, Astation reminds the owner once a day.
-- **Ending.** An alert ends when its task is resolved, or a reply moves it to `awaiting_result`.
+- **Ending.** An alert ends when its task is resolved, or a reply moves it to `awaiting_result` (or completes it, a
+  `work_enqueue` task).
 
 **Capacity.**
 - An unresolved task drops its prompt and context a day after its deadline and stops being an open record.
@@ -842,6 +848,9 @@ UUID v5; anyone else is answered as for a missing task; host-work-v1 §11.2).
   - **The budget (Atem's choice, owner-approved in step 4):** 64 MiB per host. Over it the oldest replies drop first,
     before their 30 days, and one `runtime.log` line says how many went early (host-work-v1 §11.6, "On the host").
 - The owner can read the replies of their own hosts (I.4.5), including those of a revoked sender.
+- **A task's reply may be its turn's final answer** (designs/task-results.md §1.8): a `work_enqueue` task completed at
+  its turn's end stores that answer as its one reply, written with the task's `completed`, so it gets the same 30 days
+  from the task's settling. Retention is unchanged.
 - **Changed for host senders.** A host sender's reply travels back to it as an `atem-result` object through the
   mailbox (II.4.4), within the mailbox size bound. The reply is checked against that bound when the agent submits it
   (collaboration §10: a reply the grant can't carry is checked "when it is submitted and published").

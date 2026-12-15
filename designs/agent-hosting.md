@@ -707,8 +707,9 @@ fixed receipt id, then submits a session-v1 `prompt` with `acquire: true` on the
 sender's channel. It is remote input under the sender's principal: no takeover,
 no local-input exception, no typing into a running tool or approval dialog. The
 scheduler never renews or takes over a lease. The prompt receipt decides the
-task's state: `submitted`, then `awaiting_result` when the turn ends (detail
-`turn interrupted` when it ended interrupted), `failed` when rejected (with the
+task's state: `submitted`, then, for a message's task, `awaiting_result` when
+the turn ends (detail `turn interrupted` when it ended interrupted; a
+`work_enqueue` task follows "Results" below), `failed` when rejected (with the
 receipt's own detail, for example `control revoked`, `host trust changed` or
 `session closed`), `outcome_unknown` when uncertain. A submitted task whose
 receipt the session host no longer has becomes `outcome_unknown` (detail
@@ -716,25 +717,39 @@ receipt the session host no longer has becomes `outcome_unknown` (detail
 becomes `outcome_unknown` and is reconciled from its receipt; it is never sent
 again.
 
-**Results.** A finished turn is not a finished task. The sender calls
-`work_complete` with an immutable result snapshot (e.g. the vault entry the
-work produced); the task becomes `completed`. A task awaiting its result no
-longer holds the session.
+**Results.** A `work_enqueue` task completes at its turn's end, with the
+turn's final answer as its result (feature `host.turn_results`, listed with
+hosting on; designs/task-results.md §1, agreed with Astation, #120
+7689758065; [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md)
+§4, "Results at the turn's end"): the agent's explicit reply when it made
+one (`atem message reply`), else the turn's last assistant text in the
+session's chat history, redacted and cut to 16 KiB, stored as the task's
+reply; its `result` is the snapshot naming that reply, read with
+`reply_query`. An interrupted turn fails the task (`turn interrupted`), the
+deadline's interrupt expires it (`interrupted at deadline`); the details
+are exact texts clients match. For a message's task a finished turn is not
+a finished task: the sender calls `work_complete` with an immutable result
+snapshot (e.g. the vault entry the work produced); the task becomes
+`completed`. A task awaiting its result no longer holds the session.
 
 **Replies.** The agent working on a task can answer it with `atem message
 reply`, for a task of any sender. The reply is durable, bound to the task, its
-session, process and turn, and never completes the task. The sender reads it
+session, process and turn; it never completes a message's task, and is a
+`work_enqueue` task's result at its turn's end. The sender reads it
 with `reply_query{task_id}` (feature `host.reply`, ops `notify` and `prompt`):
 the same authorization as `work_query`, answered `{kind:"reply", reply}` with
 `reply` `null` until one exists, else `{result_id, state, digest, text,
 context, submitted_at, dropped}` and a state of `publishing`, `submitted` or
 `refused`
 ([protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md#reply)). The
-reply isn't pushed: poll it, and complete the task with `work_complete`.
+reply isn't pushed: poll it, and complete a message's task with
+`work_complete` (a `work_enqueue` task completed at its turn's end takes none:
+`request_id_reused`).
 
 **Cancel and expiry.** `work_cancel` works only while a task is `queued` or
 `blocked`; it never interrupts a turn (use session-v1 `interrupt`, which ends
-the turn and leaves the task awaiting its result). A task not submitted by its
+the turn and leaves a message's task awaiting its result, and fails a
+`work_enqueue` task, `turn interrupted`). A task not submitted by its
 `expires_at`, or still awaiting its result or of unknown outcome at it,
 becomes `expired`; nothing is resubmitted. A task whose sender's authority or
 whose route approval changed fails before its deadline (section 4, section 2).
@@ -753,7 +768,8 @@ itself, not on its sender's channel:
   hold). At most 8 attempts count (`too many attempts`); those a hold
   withdrew don't.
 - **The deadline.** A turn still running at the task's deadline is
-  interrupted (`interrupted at deadline`), and the task then expires. An
+  interrupted (`interrupted at deadline`), and the task then expires (a
+  `work_enqueue` task at once, `expired`, `interrupted at deadline`). An
   attempt still waiting `accepted` then is withdrawn (`expired before
   submission`). Deadlines are read on the delegated clock (§11.6,
   "Clocks"): its elapsed time counts suspend, and setting the wall clock

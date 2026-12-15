@@ -401,9 +401,10 @@ fn alert_list_answers_native_control_only() {
 /// Design I.4.6 ("Ending"), host-work-v1 §11.3 ("What is listed"): the
 /// phone's task runs and its outcome becomes unknown (`write
 /// interrupted`); its agent then submits a reply, which proves the turn
-/// ran: the task moves to `awaiting_result`, and its alert ends in the same
-/// write. It is no longer listed, its id is an unknown cursor, and nothing
-/// is unresolved; the row stays.
+/// ran: the task completes with it (a `work_enqueue` task,
+/// designs/task-results.md §1.4), and its alert ends in the same write. It
+/// is no longer listed, its id is an unknown cursor, and nothing is
+/// unresolved; the row stays.
 #[test]
 fn an_alert_ends_when_a_reply_moves_its_task() {
     local_test(async |root| {
@@ -421,7 +422,7 @@ fn an_alert_ends_when_a_reply_moves_its_task() {
         assert_eq!(alerts[0].reason, details::WRITE_INTERRUPTED);
         let alert = alerts[0].alert_id.clone();
         reply(&mut rig, &task, "ALERT_REPLY_TEXT", &[]).unwrap();
-        assert_eq!(settled(&rig, &task).0, WorkState::AwaitingResult);
+        assert_eq!(settled(&rig, &task).0, WorkState::Completed);
         assert_eq!(page_for(&mut rig, &phone, None), (vec![], false));
         assert_eq!(
             list_alerts(&mut rig, &phone, Some(&alert)).1,
@@ -436,10 +437,10 @@ fn an_alert_ends_when_a_reply_moves_its_task() {
             (alert.as_str(), task.as_str())
         );
         assert!(rows[0].3.is_some(), "ended, kept");
-        // The task still needs its result.
+        // Its reply is its result.
         assert_eq!(
             status(ask(&mut rig, &phone, Q::Query(&task))).state,
-            WorkState::AwaitingResult
+            WorkState::Completed
         );
     });
 }
@@ -869,6 +870,7 @@ async fn exits_with_a_reply(root: &Path, refused: bool) {
             }],
             context: vec![],
             dropped: false,
+            turn: false,
         },
         start,
     );
@@ -993,8 +995,10 @@ fn a_delegated_task_whose_receipt_is_gone_alerts_outcome_could_not_be_establishe
 /// outcome's detail (its reason stays, as its alert names it; the reply is
 /// `reply_query`'s), while a v1 task of unknown outcome still shows how its
 /// reply stands, as before. A submitted reply before the deadline still
-/// moves either to `awaiting_result`. An alert raised on a detail that is
-/// no §11.6 reason names `outcome could not be established`.
+/// moves either to `awaiting_result` when it is a message's task, and
+/// completes it when it is a `work_enqueue` task (designs/task-results.md
+/// §1.4). An alert raised on a detail that is no §11.6 reason names
+/// `outcome could not be established`.
 #[test]
 fn a_reply_never_becomes_a_delegated_unknown_outcomes_detail() {
     use crate::runtime::collab::results::{Binding, Reply, ReplyState, ResultRow};
@@ -1020,6 +1024,7 @@ fn a_reply_never_becomes_a_delegated_unknown_outcomes_detail() {
                 references: vec![],
                 context: vec![],
                 dropped: false,
+                turn: false,
             },
             start,
         );
@@ -1042,10 +1047,27 @@ fn a_reply_never_becomes_a_delegated_unknown_outcomes_detail() {
         }
         row.state = ReplyState::Submitted;
         for mut record in [delegated_record.clone(), v1_record] {
+            let mut message = record.clone();
+            message.message = Some(crate::runtime::host_work::MessageFrame {
+                message_id: uuid::Uuid::new_v4().to_string(),
+                mark: None,
+            });
+            collab_bridge::apply_reply(&mut message, &row);
+            assert_eq!(
+                (message.status.state, message.status.detail.as_str()),
+                (WorkState::AwaitingResult, "reply submitted")
+            );
             collab_bridge::apply_reply(&mut record, &row);
             assert_eq!(
                 (record.status.state, record.status.detail.as_str()),
-                (WorkState::AwaitingResult, "reply submitted")
+                (
+                    WorkState::Completed,
+                    crate::runtime::turn_results::REPLY_IS_THE_RESULT
+                )
+            );
+            assert_eq!(
+                record.status.result,
+                Some(hw::ContextSnapshot::naming_reply(&task, Some(&row.digest)))
             );
         }
         // (c): another delegated task written `outcome_unknown` with a

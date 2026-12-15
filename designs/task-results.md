@@ -1,6 +1,6 @@
 # Task bundle: results at the turn's end, the direct route, task turns in the history
 
-Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken 2026-12-14). Built: task 1 (#252), task 5 (§2, the `direct` route) and task 6 (§3, task turns in the history; as built, §3.7); the rest is planned (§4). Read on main `4915bee3`; every `file:line` cites that tree.
+Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken 2026-12-14). Built: tasks 1 to 6 (task 1 #252, task 5 #256, task 6 #258, §3, task turns in the history, as built in §3.7; tasks 2–4 with this change). Read on main `4915bee3`; every `file:line` cites that tree.
 
 **Owner decisions, 2026-12-13 (#120 7676079373):**
 - A task completes at its turn's end, with the turn's final answer as its
@@ -45,7 +45,8 @@ The host tells them apart from the record. A `work_enqueue` task has no
 `message` frame and a channel principal (`host_work.rs:1107-1113` documents
 `message: None` for `work_enqueue` and local tasks; host senders' tasks carry
 one, `delegated/admit_pass.rs:1622`). A new `WorkRecord::is_task()` is
-`message.is_none() && principal != "local"`. It reads records written before
+`message.is_none() && principal != "local"`, and, as built, never a `host:`
+principal's, whatever its record holds. It reads records written before
 this build too.
 
 The prompt needs no change. A remote task's rendering has no closing line
@@ -135,6 +136,22 @@ may match it to hide Stop.
   decided at the first pass after the reload is answered or fails (a failed
   reload leaves a hole, then rule 2 or 3 decides). The task's detail is
   `turn ended; reading its answer` until then (§1.4).
+- **An adopted worker's chat** (as built): the capture also waits while a
+  live worker that offers chat hasn't sent its `chat_snapshot` (after a
+  restart, its chat is the broker's empty one until then; the arrival
+  `reconcile_host_work` reads), so the crash row of §1.4 reads the history
+  restored from that snapshot. A worker offering no chat, one gone and one
+  whose agent ended send none, and are never waited on: a worker adopted
+  after its agent exited sends no snapshot, so a capture a crash cut off
+  there reads `turn done; its answer could not be read`.
+- **The wait is bounded by the task's deadline** (as built; Atem's
+  reading, for Astation's agreement): once the deadline passes (on `D` for
+  a delegated task), the task is decided. A history still settling then
+  isn't read (while a reload is in flight it may lack the turn's last text,
+  so an older one would pass for the answer): the task completes `turn
+  done; its answer could not be read`, with no reply. So a worker that never
+  answers holds neither the task nor its session's queue past its
+  deadline.
 - **Chat not available.** A task is dispatched only to a session with chat
   that is `ready` (`host_work_bridge.rs:3437-3442`; delegated,
   `delegated/dispatch.rs:626-628`), and a prompt receipt without chat is
@@ -194,6 +211,12 @@ texts: clients may match them, and the vectors pin them, §1.12):
   owner's rule says an explicit reply takes precedence, and a submitted
   reply is final. A delegated task past its deadline unresolved is moved by
   no reply, as today (`collab_bridge.rs:67-82`).
+- **A turn that ends `done` after the task's deadline** (Atem's reading, for
+  Astation's agreement) completes the task as any turn done does: the work
+  finished and its answer is valid. A v1 turn isn't interrupted at its
+  deadline; a delegated one is, but a turn that ends `done` before the
+  deadline's Esc reaches it (or with the Esc never delivered) is `done`,
+  not `interrupted at deadline`.
 
 ### 1.5 States
 
@@ -282,7 +305,11 @@ the turn (`collab_reply`, `collab_bridge.rs:277`).
   `collab_bridge.rs:403`, `545-547`, `576-578`;
   `host_work_bridge.rs:3741`, `3759`). For a task it completes it from
   `outcome_unknown` and from the publishing window. The refusal path also
-  reads the history, so it runs in the bridge, not in `apply_reply`.
+  reads the history, so it runs in the bridge, not in `apply_reply`. When
+  that history is still settling (§1.3), the refusal moves the task from
+  `awaiting_result` back to `submitted` (`turn ended; reading its answer`)
+  for the next pass to capture: its `work_waits` row goes, and it holds its
+  session's queue again until it is decided (as built).
 - After the task completed, `atem message reply` for it is refused: a
   completed task takes no reply (`takes_reply`, `collab_bridge.rs:89-97`),
   as today.
@@ -309,7 +336,7 @@ the turn (`collab_reply`, `collab_bridge.rs:277`).
 |---|---|
 | A host of this build, an SDK before the reader change | The first `completed` status of such a task is refused by `WorkStatus::valid`, the result is malformed (`connect.rs:1324-1333`) and the channel drops. So the SDK pin ships first, as for `LaunchStatus.detail` (host-work-v1 `:204-226`, the project's rule of no backward compatibility) |
 | A new SDK, an older host | Tasks still wait in `awaiting_result`; no `host.turn_results` says so |
-| Tasks in flight at the upgrade | A `submitted` task's turn end follows the new rule; an `awaiting_result` task keeps today's (no turn end to see), `work_complete` and expiry included |
+| Tasks in flight at the upgrade | A `submitted` task's turn end follows the new rule. An `awaiting_result` task (its turn ended before the upgrade) follows it from its next reply transition, as built: its agent's reply, once submitted or published, completes it, its result naming the reply; a reply refused for good is replaced by the turn's answer read from the history then (`completed`), or the task fails `turn interrupted` when its turn had ended so. Until then `work_complete` completes it with the sender's snapshot and it expires at its deadline, as today. With `host.turn_results` listed, Astation offers no Complete for tasks, so a reply is how such a task completes |
 | A downgrade | Records are additive (`WorkRecord`, `Reply`, `ChatMessage` deny no unknown field), but an older host serves a stored naming result to its readers. Move `runtime/host-work.sqlite` aside, as for every downgrade |
 
 ### 1.11 What Astation changes

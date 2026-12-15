@@ -1277,6 +1277,19 @@ pub struct Accepted {
 }
 
 impl WorkRecord {
+    /// A `work_enqueue` task (designs/task-results.md §1.1): a channel
+    /// sender's (`member:`, `service:`, `browser:`), v1 or delegated, with
+    /// no message frame. It completes at its turn's end, with the turn's
+    /// final answer as its result. A message's agent recipient and a host
+    /// sender's task carry a frame (a `host:` principal is never a task's,
+    /// whatever its record holds), and the runtime's own tasks (local
+    /// collaboration, result deliveries) are `local`'s: they keep explicit
+    /// replies and completion. Records written before this build read the
+    /// same.
+    pub fn is_task(&self) -> bool {
+        self.message.is_none() && self.principal != "local" && !self.principal.starts_with("host:")
+    }
+
     /// The route principal the task was admitted under (condition 4 of the
     /// start check): its sender, or for a host sender the route entry that
     /// consented (`project:<name>` or `host:<host_id>`, design II.2.3).
@@ -3263,6 +3276,47 @@ impl Store {
         Ok(())
     }
 
+    /// A task completed at its turn's end (designs/task-results.md §1.8):
+    /// `record` (`completed`) and its answer `reply` (a submitted row, the
+    /// task's one reply, replacing one refused for good) in one `BEGIN
+    /// IMMEDIATE` transaction, so a crash before it leaves the task as it
+    /// was and the next pass decides again. Without an answer, a refused
+    /// reply goes with it: the task completed with none, so `reply_query`
+    /// answers `null`. A reply publishing or submitted is never replaced
+    /// (`request_id_reused`, nothing written). The row is written first,
+    /// so a delegated task's reply gets its 30 days as the task settles
+    /// (`write_work`).
+    pub fn complete_task(
+        &self,
+        record: &WorkRecord,
+        reply: Option<&super::collab::results::ResultRow>,
+    ) -> Result<()> {
+        let tx = self.immediate()?;
+        self.write_completed(&tx, record, reply)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// [`Store::complete_task`]'s writes, in the caller's transaction `tx`
+    /// (a reply's refusal and the answer that replaces it, one commit).
+    pub fn write_completed(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        record: &WorkRecord,
+        reply: Option<&super::collab::results::ResultRow>,
+    ) -> Result<()> {
+        match reply {
+            Some(row) => super::collab::results::store_answer(tx, row)?,
+            None => {
+                tx.execute(
+                    "DELETE FROM results WHERE task_id=?1 AND state='refused'",
+                    [&record.task.task_id],
+                )?;
+            }
+        }
+        self.write_work(record)
+    }
+
     fn write_work(&self, record: &WorkRecord) -> Result<()> {
         let state = serde_json::to_value(record.status.state)?;
         if self.db.execute(
@@ -4174,6 +4228,169 @@ mod tests {
         assert_eq!(store.task_turns(sid, pg).unwrap(), [unread]);
     }
 
+    /// designs/task-results.md §1.1: a `work_enqueue` task is a channel
+    /// sender's task with no message frame; a message's task (a host
+    /// sender's among them) and the runtime's own local tasks are not.
+    /// Records written before this build (no `user_message_id`) read the
+    /// same, and a record that never learnt it writes none.
+    #[test]
+    fn a_work_enqueue_task_is_told_apart_by_its_record() {
+        let mut record = task();
+        for principal in ["member:phone", "service:svc-bot", "browser:grant-1"] {
+            record.principal = principal.into();
+            assert!(record.is_task(), "{principal}");
+        }
+        record.principal = "local".into();
+        assert!(!record.is_task());
+        let mut message = task();
+        message.message = Some(MessageFrame {
+            message_id: uuid::Uuid::new_v4().to_string(),
+            mark: None,
+        });
+        assert!(!message.is_task());
+        message.principal = "host:other-host".into();
+        assert!(!message.is_task());
+        // A host sender's principal is never a task's, even without a frame.
+        record.principal = "host:other-host".into();
+        assert!(!record.is_task());
+
+        let before = serde_json::to_value(task()).unwrap();
+        assert!(before.get("user_message_id").is_none(), "{before}");
+        let read: WorkRecord = serde_json::from_value(before).unwrap();
+        assert_eq!(read.user_message_id, None);
+        assert!(read.is_task());
+        let mut known = task();
+        known.turn_id = Some("turn-1".into());
+        known.user_message_id = Some("u-1".into());
+        let back: WorkRecord =
+            serde_json::from_str(&serde_json::to_string(&known).unwrap()).unwrap();
+        assert_eq!(back.user_message_id.as_deref(), Some("u-1"));
+    }
+
+    /// designs/task-results.md §1.8: `complete_task` writes the task
+    /// `completed` and its turn's answer as its one reply in one
+    /// transaction: neither without the other (a task with no reservation
+    /// leaves no row), a refused reply replaced by the answer or, with no
+    /// answer, gone with it; a reply publishing or submitted is the task's
+    /// own and stays, nothing written.
+    #[test]
+    fn complete_task_writes_the_task_and_its_answer_together() {
+        use crate::runtime::collab::results::{self, Binding, Reply, ReplyState, ResultRow};
+        use crate::runtime::collab_context::{ContextSpec, VaultRef};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.bind(&host()).unwrap();
+        let binding = |r: &WorkRecord| Binding {
+            task_id: r.task.task_id.clone(),
+            session_id: r.task.target.session_id.clone(),
+            process_gen: r.task.target.process_gen.clone(),
+            turn_id: "turn-1".into(),
+        };
+        let answer = |r: &WorkRecord, text: &str| {
+            ResultRow::new(Reply::answer(binding(r), text.into()), 100)
+        };
+        let completed = |r: &WorkRecord, row: Option<&ResultRow>| {
+            let mut r = r.clone();
+            r.status.state = WorkState::Completed;
+            r.status.result = Some(ContextSnapshot::naming_reply(
+                &r.task.task_id,
+                row.map(|row| row.digest.as_str()),
+            ));
+            r
+        };
+        let state = |r: &WorkRecord| store.work(&r.task.task_id).unwrap().unwrap().status.state;
+        let reply_of = |r: &WorkRecord| results::load(&store.db, &r.task.task_id).unwrap();
+        let explicit = |r: &WorkRecord, text: &str, refused: bool| {
+            let mut reply = Reply::answer(binding(r), text.into());
+            reply.turn = false;
+            if refused {
+                reply.references = vec![ContextSpec::Vault {
+                    reference: VaultRef::parse("v-result:1@1").unwrap(),
+                }];
+            }
+            let row = ResultRow::new(reply, 50);
+            let tx = store.db.unchecked_transaction().unwrap();
+            results::submit(&tx, &row).unwrap();
+            tx.commit().unwrap();
+            if refused {
+                results::refuse(&store.db, &r.task.task_id, "context changed").unwrap();
+            }
+        };
+
+        let record = task();
+        assert!(store.enqueue(&record).unwrap());
+        let row = answer(&record, "the answer");
+        assert_eq!(row.state, ReplyState::Submitted);
+        let done = completed(&record, Some(&row));
+        store.complete_task(&done, Some(&row)).unwrap();
+        assert_eq!(
+            store.work(&record.task.task_id).unwrap().unwrap().status,
+            done.status
+        );
+        let stored = reply_of(&record).unwrap();
+        assert_eq!(
+            (stored.state, stored.reply.text.as_str(), stored.reply.turn),
+            (ReplyState::Submitted, "the answer", true)
+        );
+        assert_eq!(
+            (stored.digest, stored.submitted_at),
+            (row.digest, Some(100))
+        );
+
+        // Neither without the other: a task never reserved writes no row.
+        let never = task();
+        let row = answer(&never, "lost");
+        assert!(
+            store
+                .complete_task(&completed(&never, Some(&row)), Some(&row))
+                .is_err()
+        );
+        assert!(reply_of(&never).is_none());
+
+        // A refused reply: replaced by the answer.
+        let refused = task();
+        assert!(store.enqueue(&refused).unwrap());
+        explicit(&refused, "with context", true);
+        let row = answer(&refused, "the answer");
+        store
+            .complete_task(&completed(&refused, Some(&row)), Some(&row))
+            .unwrap();
+        let stored = reply_of(&refused).unwrap();
+        assert_eq!(
+            (stored.state, stored.reply.text.as_str()),
+            (ReplyState::Submitted, "the answer")
+        );
+        assert_eq!(state(&refused), WorkState::Completed);
+        // ... or gone with it when the turn had no answer.
+        let silent = task();
+        assert!(store.enqueue(&silent).unwrap());
+        explicit(&silent, "with context", true);
+        store
+            .complete_task(&completed(&silent, None), None)
+            .unwrap();
+        assert!(reply_of(&silent).is_none());
+        assert_eq!(state(&silent), WorkState::Completed);
+
+        // A submitted reply is the task's own: never replaced, nothing
+        // written.
+        let live = task();
+        assert!(store.enqueue(&live).unwrap());
+        explicit(&live, "the agent's reply", false);
+        let row = answer(&live, "another");
+        assert_eq!(
+            store
+                .complete_task(&completed(&live, Some(&row)), Some(&row))
+                .unwrap_err()
+                .to_string(),
+            "request_id_reused"
+        );
+        assert_eq!(reply_of(&live).unwrap().reply.text, "the agent's reply");
+        assert_eq!(state(&live), WorkState::Queued);
+        // Without an answer it stays too (only a refused reply goes).
+        store.complete_task(&completed(&live, None), None).unwrap();
+        assert_eq!(reply_of(&live).unwrap().reply.text, "the agent's reply");
+    }
+
     #[test]
     fn launch_reservation_survives_reopen_and_conflicting_retries_are_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -5062,6 +5279,7 @@ mod tests {
             }],
             context: vec![],
             dropped: false,
+            turn: false,
         };
         let tx = store.db.unchecked_transaction().unwrap();
         let row = ResultRow::new(reply, 500);
@@ -5172,6 +5390,7 @@ mod tests {
                 references: vec![],
                 context: vec![],
                 dropped: false,
+                turn: false,
             };
             let tx = store.db.unchecked_transaction().unwrap();
             results::submit(&tx, &ResultRow::new(reply, stored_from)).unwrap();
@@ -5738,6 +5957,7 @@ mod tests {
                 }],
                 context: vec![snapshot("the reply's context")],
                 dropped: false,
+                turn: false,
             };
             store
                 .db
