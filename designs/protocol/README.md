@@ -135,6 +135,9 @@ vectors, and host, client and relay scenarios). `digest-vectors.json` holds
 the canonical-digest vectors. `credentials/credentials-v1.json` holds the
 account Credentials vectors (e2e-encryption.md, "Test vectors (build step
 5)"), written by `scripts/gen-cred-vectors.py`; no runner reads it yet.
+`custody/custody-v1.json` holds the unlock custody vectors
+(e2e-encryption.md, "Unlock custody (#234)"), written by
+`scripts/gen-custody-vectors.py`; no runner reads it yet.
 Atem and Astation share the fixtures, so a
 change needs both sides. When code and a fixture disagree, the fixture
 wins, unless it contradicts the contract text: then stop and report.
