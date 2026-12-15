@@ -710,9 +710,10 @@ pub struct AstationClient {
     /// `host_features` after each verified route proof, on the same socket
     /// (#120 7428460136; `LinkRoute::announcement`).
     announce: Vec<&'static str>,
-    /// The runtime's `host.senders` (`HostFeatures::senders`): a mailbox
-    /// message keeps its own bound (host-work-v1 §11.5 rule 9).
-    senders_mailbox: bool,
+    /// A mailbox of the runtime's own runs (`HostFeatures::mailboxes`:
+    /// `host.senders` or `host.native_mail`): a mailbox message keeps its
+    /// own bound (host-work-v1 §11.5 rule 9; designs/offline-tasks.md §2.4).
+    mailbox_bound: bool,
     /// The runtime's control feeds (`HostFeatures::controls`): a Station's
     /// message to this host that the peek can't read still reaches the
     /// Station link (`is_relay_message_with`).
@@ -882,7 +883,7 @@ impl AstationClient {
             local_route: None,
             connect_suspension: None,
             announce: Vec::new(),
-            senders_mailbox: false,
+            mailbox_bound: false,
             station_messages: false,
         }
     }
@@ -892,7 +893,7 @@ impl AstationClient {
         features: crate::runtime::test_hooks::HostFeatures,
     ) -> Self {
         self.announce = features.announced();
-        self.senders_mailbox = features.senders;
+        self.mailbox_bound = features.mailboxes();
         self.station_messages = features.controls;
         self
     }
@@ -1344,12 +1345,19 @@ impl AstationClient {
     }
 
     /// Pretend the runtime announces `names` on this client's links (and
-    /// runs `host.senders` when they name it), mid-test
+    /// runs a mailbox of its own when they name `host.senders` or
+    /// `host.native_mail`), mid-test
     /// (`with_runtime_host_features` sets them when a client is built).
     #[cfg(test)]
     pub(crate) fn announce_for_test(&mut self, names: &[&'static str]) {
         self.announce = names.to_vec();
-        self.senders_mailbox = names.contains(&atem_client::host_features::HOST_SENDERS);
+        self.mailbox_bound = names.iter().any(|name| {
+            [
+                atem_client::host_features::HOST_SENDERS,
+                atem_client::host_features::HOST_NATIVE_MAIL,
+            ]
+            .contains(name)
+        });
     }
 
     /// Pretend Astation began authenticating this local link again, as
@@ -1604,7 +1612,7 @@ impl AstationClient {
 
         let route_tx = msg_tx.clone();
         let announce = self.announce.clone();
-        let senders_mailbox = self.senders_mailbox;
+        let mailbox_bound = self.mailbox_bound;
         let station_messages = self.station_messages;
         let mut route_ignored = false;
         let mut unread_notices: u64 = 0;
@@ -1679,12 +1687,13 @@ impl AstationClient {
                             // 256 KiB is dropped before anything else reads it:
                             // the length first, then a scan of its `type` that
                             // builds no tree; only its size is passed on.
-                            // With `host.senders`, a mailbox message keeps
-                            // 512 KiB (host-work-v1
+                            // While a mailbox of the host's own runs
+                            // (`host.senders` or `host.native_mail`), a
+                            // mailbox message keeps 512 KiB (host-work-v1
                             // §11.5 rule 9).
                             None if text.len() > crate::app::hosted::RELAY_MESSAGE_BYTES
                                 && is_relay_message_with(&text, station_messages)
-                                && text.len() > crate::app::hosted::relay_bound_with(&text, senders_mailbox) => {
+                                && text.len() > crate::app::hosted::relay_bound_with(&text, mailbox_bound) => {
                                 Some(AstationMessage::RelayTooLarge(text.len()))
                             }
                             None if removed_op_detail(&text).is_some() => {
@@ -4696,6 +4705,53 @@ mod tests {
         assert!(matches!(&got[2], AstationMessage::RelayTooLarge(n) if *n > RELAY_MESSAGE_BYTES), "{:?}", got[2..].iter().map(|m| format!("{m:?}").len()).collect::<Vec<_>>());
         assert!(matches!(&got[3], AstationMessage::Channel(t) if t.contains("\"h2\"")), "{got:?}");
         server.abort();
+    }
+
+    /// host-work-v1 §11.5 rule 9, designs/offline-tasks.md §2.4: with only
+    /// `host.native_mail` running (`[delegated]` alone), a mailbox page
+    /// over 256 KiB is passed on whole (its 512 KiB bound), while a `heads`
+    /// that size is still dropped; with no mailbox of the host's own, the
+    /// page is dropped too, as on main.
+    #[tokio::test]
+    async fn a_native_mailbox_page_over_256_kib_is_passed_on_with_native_mail_alone() {
+        use crate::app::hosted::RELAY_MESSAGE_BYTES;
+        let relay = |op: &str, total: usize| {
+            let head = r#"{"pad":""#;
+            let tail = format!(r#"","op":"{op}","type":"relay"}}"#);
+            format!("{head}{}{tail}", "A".repeat(total - head.len() - tail.len()))
+        };
+        let big = RELAY_MESSAGE_BYTES + 1024;
+        for (features, kept) in [("host.delegated", true), ("host.delegated,-host.native_mail", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (page, heads) = (relay("mailbox_sync_result", big), relay("heads", big));
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async_with_config(socket, Some(super::link_ws_config())).await.unwrap();
+                socket.send(Message::Text(page)).await.unwrap();
+                socket.send(Message::Text(heads)).await.unwrap();
+                let _ = socket.next().await;
+            });
+            let features = crate::runtime::test_hooks::HostFeatures::parse(features).unwrap();
+            let mut client = AstationClient::new().with_runtime_host_features(features);
+            client.connect_raw(&format!("ws://{address}")).await.unwrap();
+            let mut got = Vec::new();
+            tokio::time::timeout(WAIT, async {
+                while got.len() < 2 {
+                    match client.recv_message() {
+                        Some(message) => got.push(message),
+                        None => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                }
+            }).await.expect("two messages");
+            if kept {
+                assert!(matches!(&got[0], AstationMessage::Relay(t) if t.len() == big), "{:?}", got.iter().map(|m| format!("{m:?}").len()).collect::<Vec<_>>());
+            } else {
+                assert!(matches!(&got[0], AstationMessage::RelayTooLarge(n) if *n == big), "{:?}", got.iter().map(|m| format!("{m:?}").len()).collect::<Vec<_>>());
+            }
+            assert!(matches!(&got[1], AstationMessage::RelayTooLarge(n) if *n == big), "heads keep 256 KiB");
+            server.abort();
+        }
     }
 
     /// The race at a close, pinned: the reader queues its last message and

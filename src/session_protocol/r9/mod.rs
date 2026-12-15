@@ -3302,11 +3302,12 @@ impl R9Host {
             struct Peek {
                 op: Option<String>,
             }
-            // With `host.senders` too, the Station's mailbox messages to
-            // this host (host-work-v1 §11.5).
-            let senders = self.senders;
+            // With a mailbox of the host's own too (`host.senders`, or
+            // `host.native_mail`: designs/offline-tasks.md §2.4), the
+            // Station's mailbox messages to this host (host-work-v1 §11.5).
+            let mailboxes = self.senders || self.native_mail;
             let is_station =
-                |op: &str| is_station_message(op) || (senders && is_mailbox_message_to_host(op));
+                |op: &str| is_station_message(op) || (mailboxes && is_mailbox_message_to_host(op));
             let station = match serde_json::from_str::<Peek>(text) {
                 Ok(Peek { op }) => op.as_deref().is_some_and(is_station),
                 Err(_) => peek::relay_op(text, is_station),

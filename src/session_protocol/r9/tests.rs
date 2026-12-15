@@ -5375,11 +5375,12 @@ fn a_station_page_that_isnt_strict_still_reaches_the_station_link() {
 }
 
 /// host-work-v1 §11.5: the Station's mailbox messages to this host (a
-/// page that isn't strict JSON included) go to the Station link only with
-/// `host.senders` on (and `host.delegated`); off, they don't (as on main).
-/// The host's own calls never do.
+/// page that isn't strict JSON included) go to the Station link only while
+/// a mailbox of the host's own runs: `host.senders`, or `host.native_mail`
+/// alone (designs/offline-tasks.md §2.4), with `host.delegated`; with
+/// neither, they don't (as on main). The host's own calls never do.
 #[test]
-fn mailbox_messages_go_to_the_station_link_only_with_host_senders() {
+fn mailbox_messages_go_to_the_station_link_only_with_a_mailbox() {
     let mut rig = Rig::new();
     rig.link_up();
     rig.engine.set_delegated_features(true, false);
@@ -5396,18 +5397,23 @@ fn mailbox_messages_go_to_the_station_link_only_with_host_senders() {
         rig.engine.relay_message(text);
     }
     assert!(rig.engine.take_station_messages().is_empty());
-    rig.engine.set_senders_feature(true);
-    for text in mailbox {
-        rig.engine.relay_message(text);
-    }
-    for text in [
+    let calls = [
         r#"{"type":"relay","op":"mailbox_sync","after":0}"#,
         r#"{"type":"relay","op":"mailbox_done","position":1}"#,
         r#"{"type":"relay","op":"mailbox_put"}"#,
-    ] {
-        rig.engine.relay_message(text);
+    ];
+    for (senders, native_mail) in [(true, false), (false, true), (true, true)] {
+        rig.engine.set_senders_feature(senders);
+        rig.engine.set_native_mail_feature(native_mail);
+        for text in mailbox.iter().chain(&calls) {
+            rig.engine.relay_message(text);
+        }
+        assert_eq!(
+            rig.engine.take_station_messages(),
+            mailbox,
+            "senders {senders}, native mail {native_mail}"
+        );
     }
-    assert_eq!(rig.engine.take_station_messages(), mailbox);
 }
 
 /// Ruling T33c, N1: with `host.delegated` off (as on main, and in every

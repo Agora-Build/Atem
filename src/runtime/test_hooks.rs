@@ -324,6 +324,15 @@ impl HostFeatures {
         self.delegated && (self.senders || self.native_mail)
     }
 
+    /// A mailbox of the host's own is read on its Station link: host
+    /// senders' (`host.senders`, host-work-v1 §11.5) or its native mailbox
+    /// (`host.native_mail`, designs/offline-tasks.md §3.2), each with
+    /// `delegated`. The Station's mailbox messages then reach the Station
+    /// link and keep their own 512 KiB bound (rule 9).
+    pub fn mailboxes(&self) -> bool {
+        self.delegated && (self.senders || self.native_mail)
+    }
+
     /// The names `host_features` announces after each verified route proof
     /// (session-v1 R9.7b "Host features"; designs/offline-tasks.md §2.4):
     /// `host.senders` and `host.native_mail` as each runs, in one message;
@@ -1423,6 +1432,9 @@ mod tests {
             ("host.delegated,-host.native_mail", false, &[][..]),
         ] {
             assert_eq!(parse(value).host_key(), key, "{value}");
+            // A mailbox of the host's own runs exactly when a name is
+            // announced (offline-tasks.md §3.2).
+            assert_eq!(parse(value).mailboxes(), key, "{value}");
             assert_eq!(parse(value).announced(), announced, "{value}");
             // What the route announces: the shared builder takes it whole.
             assert!(
@@ -1436,7 +1448,15 @@ mod tests {
             ..HostFeatures::default()
         };
         assert!(!controls.host_key());
+        assert!(!controls.mailboxes());
         assert!(controls.announced().is_empty());
+        // Native mail without `delegated` (a hand-made value): no mailbox.
+        let lone = HostFeatures {
+            native_mail: true,
+            senders: true,
+            ..HostFeatures::default()
+        };
+        assert!(!lone.mailboxes());
     }
 
     /// Decision 10: `host.delegated[,host.alerts][,host.senders]`;

@@ -20,12 +20,15 @@ pub const INBOX_LIMIT: usize = 1024;
 /// identity).
 pub const RELAY_MESSAGE_BYTES: usize = 256 * 1024;
 /// The bound of the relay message `text` (bytes): [`RELAY_MESSAGE_BYTES`],
-/// or, with `host.senders` on (the opt-in, or the debug hook), 512 KiB for
-/// a mailbox message (host-work-v1 §11.5 rule 9), told by its top-level
-/// `type` and `op` (a scan that builds no tree). With it off, as on main.
-pub fn relay_bound_with(text: &str, senders: bool) -> usize {
+/// or, while a mailbox of the host's own runs (`mailboxes`:
+/// `HostFeatures::mailboxes`, host senders' with `host.senders` or the
+/// native mailbox with `host.native_mail`), 512 KiB for a mailbox message
+/// (host-work-v1 §11.5 rule 9; designs/offline-tasks.md §2.4), told by its
+/// top-level `type` and `op` (a scan that builds no tree). With neither,
+/// as on main.
+pub fn relay_bound_with(text: &str, mailboxes: bool) -> usize {
     use atem_client::host_mail::mailbox::{MAX_MAILBOX_MESSAGE_BYTES, is_mailbox_op};
-    if senders && crate::session_protocol::r9::peek::relay_op(text, is_mailbox_op) {
+    if mailboxes && crate::session_protocol::r9::peek::relay_op(text, is_mailbox_op) {
         MAX_MAILBOX_MESSAGE_BYTES
     } else {
         RELAY_MESSAGE_BYTES
@@ -150,7 +153,7 @@ impl App {
         };
         if hosted.relay.len() < RELAY_LIMIT
             && (text.len() <= RELAY_MESSAGE_BYTES
-                || text.len() <= relay_bound_with(&text, self.host_features.senders))
+                || text.len() <= relay_bound_with(&text, self.host_features.mailboxes()))
         {
             hosted.relay.push_back((link, text));
             return;
@@ -497,12 +500,14 @@ mod tests {
         assert_eq!(app.hosted.as_ref().unwrap().relay_dropped, 1);
     }
 
-    /// host-work-v1 §11.5 rule 9: with `host.senders` on, a mailbox
-    /// message (told by its top-level `type` and `op`, scanned) keeps a
-    /// 512 KiB bound; every other relay message, `heads` included, and every
-    /// message with the hook off (as on main) keeps 256 KiB.
+    /// host-work-v1 §11.5 rule 9: while a mailbox of the host's own runs
+    /// (`host.senders`, or `host.native_mail` alone:
+    /// designs/offline-tasks.md §2.4), a mailbox message (told by its
+    /// top-level `type` and `op`, scanned) keeps a 512 KiB bound; every
+    /// other relay message, `heads` included, and every message with
+    /// neither (as on main) keeps 256 KiB.
     #[test]
-    fn mailbox_messages_keep_their_own_bound_only_with_host_senders() {
+    fn mailbox_messages_keep_their_own_bound_only_with_a_mailbox() {
         let padded = |op: &str, len: usize| {
             let head = format!(r#"{{"type":"relay","op":"{op}","pad":""#);
             let pad = "a".repeat(len - head.len() - 2);
@@ -516,7 +521,31 @@ mod tests {
         assert_eq!(relay_bound_with(&heads, true), RELAY_MESSAGE_BYTES);
         let not_relay = big.replacen(r#""relay""#, r#""other""#, 1);
         assert_eq!(relay_bound_with(&not_relay, true), RELAY_MESSAGE_BYTES);
-        // In tests the hook is off: main's bound.
+        // The App keeps such a page for the broker with either mailbox,
+        // `host.native_mail` alone included (offline-tasks.md §2.4: a native
+        // page over 256 KiB is never dropped), and drops it with neither.
+        let _profile = crate::test_profile::temp();
+        let kept = |features: crate::runtime::test_hooks::HostFeatures| {
+            let mut app = App::new();
+            app.hosted = Some(Hosted::default());
+            app.astation_routed = true;
+            app.host_features = features;
+            app.relay_message(big.clone());
+            let hosted = app.hosted.as_ref().unwrap();
+            (hosted.relay.len(), hosted.relay_dropped)
+        };
+        let parse = |v: &str| crate::runtime::test_hooks::HostFeatures::parse(v).unwrap();
+        assert_eq!(kept(parse("host.delegated")), (1, 0), "native mail alone");
+        assert_eq!(
+            kept(parse("host.delegated,host.senders,-host.native_mail")),
+            (1, 0),
+            "host senders alone"
+        );
+        assert_eq!(
+            kept(parse("host.delegated,-host.native_mail")),
+            (0, 1),
+            "neither"
+        );
     }
 
     /// §R9.7b: the reconnect after a pin waits for a running operation (or
