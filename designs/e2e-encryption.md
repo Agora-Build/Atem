@@ -2842,9 +2842,29 @@ A grant refused at any step is ignored rather than failing the read.
 
 **The shared core's readings** (Atem's, where this text leaves a case open;
 for Astation's confirmation, #236):
+- A frozen device list (a fork) verifies and signs no statement:
+  `list_frozen`, exit 5 ("Commands": a list held, frozen or faulted fails
+  closed), judged before the signer, after the parse; as every other
+  verifier of the core refuses on a frozen list.
 - A signer that is in the list but not in effect (the subject of a
   `recovery_add` still pending or cancelled) is `signer_not_manager`, exit
   6, as a removed one: the list isn't behind, so it isn't `signer_unknown`.
+  So is a host's id (current or removed) or the recovery key named as the
+  signer: in the list, never a member.
+- A grant is verified only for this host's own `device_id` and
+  `device_pub`, and a key opens only from a grant so verified, with that
+  device's key; the Station's check of the grants it stores for every
+  host is a separate entry. The builder doesn't check that a grant's
+  device is a current host: binding the device key to the host's newest
+  current `add_host` before sealing is the manager's ("Writing").
+- A statement is at most 256 KiB, refused before its fields are decoded
+  (a full directory is about 105 KB). A floor's counter is at most 2^62
+  wherever it comes from (a stored floor, a `dir_counter`, a directory).
+- `ANTHROPIC_BASE_URL`'s host also passes the WHATWG host parser itself (an
+  `xn--` label as UTS 46 `domain_to_ascii` takes it), and its path is RFC
+  3986 `pchar` and `/` only (no `\`). A single-label name, `localhost`
+  included, is a DNS name: TLS to that name is what guards the
+  credential.
 - A display name's `c1.` text must name the row's kid too ("Reading" step
   6: "both `c1.` texts name that kid"), checked just before
   `name_ct_hash`; the generator's read model checks the value's only. No
