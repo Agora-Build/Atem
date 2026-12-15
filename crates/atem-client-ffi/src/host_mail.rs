@@ -230,7 +230,7 @@ impl MailFieldsData {
 }
 
 impl MailRecipientData {
-    fn to_recipient(&self) -> Result<Recipient> {
+    pub(crate) fn to_recipient(&self) -> Result<Recipient> {
         let keys = self
             .keys
             .iter()
@@ -276,7 +276,7 @@ fn plaintext(plain_json: &str) -> Result<Vec<u8>> {
 }
 
 /// A mailbox object's wire JSON as a signed object (at most 512 KiB).
-fn mail_object(object_json: &str) -> Result<SignedObject> {
+pub(crate) fn mail_object(object_json: &str) -> Result<SignedObject> {
     let value =
         StrictValue::parse(object_json.as_bytes(), MAX_MAIL_OBJECT_BYTES).map_err(Error::from)?;
     Ok(SignedObject::from_strict(&value)?)

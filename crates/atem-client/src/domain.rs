@@ -42,6 +42,13 @@ pub enum SignLabel {
     /// `atem-result` bodies (II.4.4): the status or result the host that ran
     /// the work sends back, signed by its `host_key`.
     Result,
+    /// `atem-native-envelope` bodies (designs/offline-tasks.md §1, agreed
+    /// with Astation, #120 7689760742): a native member's task, cancel,
+    /// interrupt or complete, signed by its device-list `auth_key` and
+    /// sealed to a host, for the host's native mailbox at the Station. Its
+    /// own label, so neither a host's object nor a native's passes for the
+    /// other.
+    NativeEnvelope,
     /// `atem-verifier-report` bodies (`member_report`; session-v1 R9.2 "How
     /// a verifier reports itself", agreed for implementation on Astation
     /// #101): a native member's or a service's signed report of the
@@ -91,6 +98,7 @@ impl SignLabel {
             SignLabel::HostWorkControl => "atem-host-work-control-v1",
             SignLabel::Envelope => "atem-envelope-v1",
             SignLabel::Result => "atem-result-v1",
+            SignLabel::NativeEnvelope => "atem-native-envelope-v1",
             SignLabel::VerifierReport => "atem-verifier-report-v1",
             SignLabel::SignerReport => "atem-signer-report-v2",
             SignLabel::StationBinding => "atem-station-binding-v1",
@@ -132,6 +140,7 @@ impl SignLabel {
             "atem-host-work-control" => Some(SignLabel::HostWorkControl),
             "atem-envelope" => Some(SignLabel::Envelope),
             "atem-result" => Some(SignLabel::Result),
+            "atem-native-envelope" => Some(SignLabel::NativeEnvelope),
             "atem-verifier-report" => Some(SignLabel::VerifierReport),
             "atem-signer-report" => Some(SignLabel::SignerReport),
             "atem-station-binding" => Some(SignLabel::StationBinding),
@@ -193,6 +202,9 @@ pub const PUSH_SEAL: &str = "atem-push-seal-v1";
 pub const ENVELOPE_SEAL: &str = "atem-envelope-seal-v1";
 /// The HPKE `info` label of an `atem-result`'s sealed part (II.4.4).
 pub const RESULT_SEAL: &str = "atem-result-seal-v1";
+/// The HPKE `info` label of an `atem-native-envelope`'s sealed part
+/// (designs/offline-tasks.md §1.4).
+pub const NATIVE_ENVELOPE_SEAL: &str = "atem-native-envelope-seal-v1";
 pub const ENC_KID: &str = "atem-enc-kid-v1";
 pub const K_BACKUP: &str = "atem-k-backup-v2";
 pub const RECOVERY_KIT: &str = "atem-recovery-kit-v2";
@@ -205,6 +217,9 @@ pub const STATION_REPORT_ID: &str = "atem-station-report-id-v1";
 /// The `mailbox_id`s the reference mailbox mints from its seed
 /// (`host_mail::reference`).
 pub const REFERENCE_MAILBOX_ID: &str = "atem-reference-mailbox-id-v1";
+/// The native mailboxes' `mailbox_id`s the reference mailbox mints
+/// (`host_mail::reference`, designs/offline-tasks.md §2.1).
+pub const REFERENCE_NATIVE_MAILBOX_ID: &str = "atem-reference-native-mailbox-id-v1";
 /// A signer report's `journal.records_hash`: SHA-256 over this label and
 /// the sorted SHA-256 of each record body (`member_report::signer`).
 pub const SIGNER_REPORT_RECORDS: &str = "atem-signer-report-records-v1";
@@ -231,7 +246,7 @@ mod tests {
 
     /// Every label, in one list. The match fails to compile until a new
     /// label is listed here too, so the distinctness test covers it.
-    const LABELS: [SignLabel; 20] = [
+    const LABELS: [SignLabel; 21] = [
         SignLabel::MembershipEntry,
         SignLabel::RecoveryCosign,
         SignLabel::BrowserGrant,
@@ -252,6 +267,7 @@ mod tests {
         SignLabel::CredManifest,
         SignLabel::ScopeDirectory,
         SignLabel::CredGrant,
+        SignLabel::NativeEnvelope,
     ];
 
     const fn listed(label: SignLabel) -> usize {
@@ -276,6 +292,7 @@ mod tests {
             SignLabel::CredManifest => 17,
             SignLabel::ScopeDirectory => 18,
             SignLabel::CredGrant => 19,
+            SignLabel::NativeEnvelope => 20,
         }
     }
 
@@ -316,6 +333,23 @@ mod tests {
         assert_eq!(SignLabel::Result.as_str(), "atem-result-v1");
         assert_eq!(ENVELOPE_SEAL, "atem-envelope-seal-v1");
         assert_eq!(RESULT_SEAL, "atem-result-seal-v1");
+    }
+
+    /// A native member's sealed object (designs/offline-tasks.md §1.1): a
+    /// third mailbox object under its own body type, signing label and seal
+    /// label, distinct from a host's (`every_domain_string_is_distinct`).
+    #[test]
+    fn the_native_envelope_has_its_own_labels() {
+        assert_eq!(
+            SignLabel::of_body_type("atem-native-envelope"),
+            Some(SignLabel::NativeEnvelope)
+        );
+        assert_eq!(
+            SignLabel::NativeEnvelope.as_str(),
+            "atem-native-envelope-v1"
+        );
+        assert_eq!(NATIVE_ENVELOPE_SEAL, "atem-native-envelope-seal-v1");
+        assert_eq!(SignLabel::of_body_type("atem-native-envelope-v1"), None);
     }
 
     /// A member's signed verifier report (Astation #101): its own body
@@ -419,6 +453,7 @@ mod tests {
             PUSH_SEAL,
             ENVELOPE_SEAL,
             RESULT_SEAL,
+            NATIVE_ENVELOPE_SEAL,
             ENC_KID,
             K_BACKUP,
             RECOVERY_KIT,
@@ -428,6 +463,7 @@ mod tests {
             SAFETY_CODE,
             STATION_REPORT_ID,
             REFERENCE_MAILBOX_ID,
+            REFERENCE_NATIVE_MAILBOX_ID,
             SIGNER_REPORT_RECORDS,
             SIGNER_REPORT_DRAFTS,
             SIGNER_REPORT_PROCESSES,

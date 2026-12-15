@@ -289,6 +289,42 @@
       },
       {
         "expect": {
+          "features": [
+            "host.native_mail"
+          ],
+          "lists_senders": false
+        },
+        "label": "native_mail",
+        "message": {
+          "features": [
+            "host.native_mail"
+          ],
+          "op": "host_features",
+          "type": "relay",
+          "v": 1
+        }
+      },
+      {
+        "expect": {
+          "features": [
+            "host.senders",
+            "host.native_mail"
+          ],
+          "lists_senders": true
+        },
+        "label": "senders_and_native_mail",
+        "message": {
+          "features": [
+            "host.native_mail",
+            "host.senders"
+          ],
+          "op": "host_features",
+          "type": "relay",
+          "v": 1
+        }
+      },
+      {
+        "expect": {
           "features": [],
           "lists_senders": false
         },

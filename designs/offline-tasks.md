@@ -5,8 +5,24 @@ its notes and one change (item 9), taken 2026-12-14 (Atem's answer, #120
 7699548079). **Changed by owner decision 2026-12-15:** the `delete` kind
 (`work_delete`) is replaced by an `interrupt` kind (`work_interrupt`), since
 rollback is now done by the agent (task-delete.md); replaces the `delete`
-kind agreed in #120 7689760742; for Astation's agreement. Nothing here is
-built. Read on main `d5593d0c`; every
+kind agreed in #120 7689760742; for Astation's agreement. **Owner
+decision 2026-12-15 (later):** `interrupt` gains an optional
+`rollback{task_id}`, stop and roll back (§1.5); for Astation's agreement.
+Built: §8 rows 1 to 3, the object and the mailbox wire in the shared
+core (`native_put_check`, the reference mailbox's native mailbox and
+natives' quotas, `heads.native_mailbox`, `host.native_mail`) with their
+vectors and the independent checker (host-work-v1 §11.5, "Native
+envelopes"), and the bindings: the phone's builders
+(`native_mail_seal_task`, `native_mail_seal_stop` over the core's
+`seal_native_for`, `SigningPurpose::NativeMail` in R9.6 rule 3's routine
+class as §1.3 says), `native_mail_recipient`, `native_mail_standing`,
+`relay_mailbox_put` and the readers of a native's put and native heads,
+run by the Swift, Kotlin and JS conformance suites
+(atem-client-bindings.md, "A phone's native mail"; the SDK pin follows
+the merge); the security review's fixes of 2026-12-15 and the review of
+rows 1 and 2 (a task's `pad`, §1.5 and §2.3, Atem's proposal for
+Astation's agreement; the Station's far-ahead `expired`, §2.2; a refusal's
+`NativeClosed`, §3.4); nothing else. Read on main `d5593d0c`; every
 `file:line` cites that tree, except `task-results.md` (PR #242,
 `origin/docs/task-results`, `9e712ebd`), the
 withdrawn `work_delete` design (PR #246, `origin/docs/task-delete`,
@@ -161,12 +177,25 @@ Strict I-JSON with no `null`, canonical, as §11.5's (host-work-v1:5067-5111).
 | `task` | `{"kind":"task","host":<HostTarget>,"route_id":"…","route_revision":n,"task":<WorkTask>}` | `work_enqueue`'s fields (host-work-v1 §4 "Task", `:877-900`), read with the same readers. No `attachments` in this version |
 | `cancel` | `{"kind":"cancel","task_id":"<UUID v4>"}` | `work_cancel` |
 | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>"}` | `work_interrupt` (host-work-v1 §11.2), with the authority rules it has there (the sender holding `interrupt`, or the owner) |
+| `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>","rollback":{"task_id":"<UUID v4>"}}` | Stop and roll back (owner decision 2026-12-15, for Astation's agreement): `work_interrupt {task_id, rollback}`; the host stops the turn, then queues a rollback task of that id to the same session, behind the stopped turn (the agent does the undo). `rollback` is exactly `{task_id}`, a fresh UUID v4 other than `task_id` |
 | `complete` | `{"kind":"complete","task_id":"<UUID v4>","result":<memory or vault snapshot>}` | `work_complete`. Under task-results.md §1.5 it matters only in the publishing window; kept for parity |
 
 - `host` and `task.target` name the body's account and recipient
   (`host_id`, `host_trust_gen`); else `plaintext_mismatch`.
 - `task.expires_at` equals the body's `expires_at`; else
   `plaintext_mismatch`.
+- **A task's `pad`** (review of rows 1 and 2, 2026-12-15; **Atem's
+  proposal, for Astation's agreement**, a wire change to the agreed
+  plaintext): a `task` may also carry `"pad"`, spaces (U+0020) only, at
+  most 4,096 bytes, part of its canonical bytes. The shared core's builder
+  writes the fewest spaces, at least one, that put the sealed object, as a
+  put carries it, over 4,096 bytes, and none when the task is over
+  already; the receiver reads it, bounded, and drops it: no part of the
+  task, its digest or its record. A pad holding anything else (no
+  free-form field from a phone, review of rows 1 to 3), and a stop
+  carrying one, are `plaintext_malformed`. So every task object is over
+  4 KiB and §2.3's reserve stays free for a `cancel` or `interrupt`, and a
+  `complete` whose result is small.
 - An offline Delete with rollback is an `interrupt` envelope plus a `task`
   envelope (the rollback prompt, task-delete.md); the task queues behind the
   stopped turn (FIFO per session). An offline Delete of a task not started
@@ -181,7 +210,11 @@ with attachments waits on the phone for a channel.
 
 ### 1.6 Ids, dedup, expiry, the head signed at
 
-- **The object id** is fresh per object. The Station sees it
+- **The object id** is fresh per object, never an id the plaintext names
+  (a task's, its workflow's, a stop's or a rollback's: else
+  `plaintext_mismatch`). The phone's builder mints it from the OS's CSPRNG
+  and never takes it from the app (`seal_native_for`; the bindings'
+  `native_mail_seal_task` and `native_mail_seal_stop`). The Station sees it
   (it keys idempotency on `(device_id, id)`, §2.2); a task id is never
   outside a seal, as design II.4.3 promises ("never the text, the context,
   task ids or results", delegated-host-work.md:2332-2337). A resend of the
@@ -211,10 +244,17 @@ with attachments waits on the phone for a channel.
 ### 1.7 Bounds
 
 Every plaintext at most 240 KiB (`host_mail/mod.rs:95`), so every object fits
-a mailbox call (`:100`). A task's prompt is 17 KiB at most and its context 8
-snapshots of 128 KiB (host-work-v1 §4); a task over the bound waits for a
-channel (256 KiB requests, host-work-v1 §1). The builder refuses one over it
-before anything is signed.
+a mailbox call (`:100`). **A valid task never comes near it:** `WorkTask::valid`
+holds the framed prompt, its text and its context snapshots together, to
+32,768 bytes (`framing::checked_len`; host-work-v1 §4), so a task's
+plaintext, JSON-escaped, stays well under 100 KiB. **Only a `complete` can
+pass the bound:** its result snapshot holds up to 128 KiB of text, which
+JSON escaping can more than double. The builder refuses such a `complete`
+before anything is signed (`TooLarge`), and it waits for a channel, where
+`work_complete` keeps its own 256 KiB request bound (host-work-v1 §1).
+Corrected 2026-12-15: the first version reasoned from a prompt of 17 KiB
+and 8 snapshots of 128 KiB, which `WorkTask::valid` never admits together,
+and said a task over the bound waits for a channel; none can be.
 
 ### 1.8 The receiver's checks (`open_native_envelope`)
 
@@ -241,9 +281,11 @@ before anything is signed.
    `WorkTask` isn't valid (prompt, context, expiry shape).
 
 **Pending** (`Pending{device_id}`): beyond this host's head, unless settled at
-any head. Two settle at any head: `not_a_native` (a member's kind never
-changes) and `removed_sender` (ids never return,
-`membership/mod.rs:1124-1127`), after the body's times. **Verify before
+any head. Three settle at any head: `not_a_native` (a member's kind never
+changes), `removed_sender` (ids never return,
+`membership/mod.rs:1124-1127`) and a cancelled `recovery_add`'s
+`sender_not_active` (final, security review L3, 2026-12-15), after the
+body's times. **Verify before
 waiting:** when the list already holds the device, its one key verifies the
 copy first (`bad_signature`, `sealed_hash_mismatch`), as §11.5 does for a
 known `(host_id, host_trust_gen)` (host-work-v1:5226-5236). The limits are
@@ -322,13 +364,17 @@ The Station stores it only when all hold, else `forbidden`:
    in the Station's copy of the device list.
 3. **The signature verifies** with that member's `auth_key` over the label
    above (P-256 and Ed25519; the Station already verifies natives' entry
-   signatures as a convenience, atem-session-v1.md:2891-2892). Without it, a
-   stranger who learned a device id could charge that device's quota.
+   signatures as a convenience, atem-session-v1.md:2891-2892), and its
+   `sealed_hash` names its sealed part. Without it, a stranger who learned a
+   device id could charge that device's quota.
 4. **The recipient** is a current host at the named generation, as for host
    senders.
 5. Times and size as rule 3: `expired`, and `too_large` (HTTP 413 here,
    where a relay link drops it unanswered, the reference mailbox's
-   reading, host-work-v1:5675-5686).
+   reading, host-work-v1:5675-5686). Also `expired`: a `created_at` more
+   than 60 s after the Station's clock, so no far-future object holds a
+   quota (review of rows 1 and 2, L2, 2026-12-15; Atem's reading, for
+   Astation's agreement).
 
 Checks 2 to 4 run on the Station's own copy of the list under its
 recovery-root lock, as its control-record publishing does (Astation
@@ -360,14 +406,27 @@ and the Station follows the reference mailbox (#120 7689760742, item 4):
   §2.1), so neither starves the other;
 - **reserved for stops, within each of the three limits:** 1/16 of the
   limit's objects, and that many times 4 KiB of its bytes, kept for objects
-  of at most 4 KiB. An object over 4 KiB never takes them, so a full queue
-  of tasks never blocks their `cancel` or `interrupt`, whichever limit is full.
+  of at most 4 KiB. An object over 4 KiB never takes them. **Every task's
+  object is over 4 KiB:** the shared core's builder pads every `task`
+  plaintext with the fewest spaces that put its object, as a put carries it,
+  over 4,096 bytes (§1.5's `pad`), and never pads a stop. A `cancel` or
+  `interrupt` is at most 4 KiB, and so is a `complete` whose result is
+  small; a `complete` with a large result is over 4 KiB and gets no
+  reserve. So the reserve stays free for them, and a full queue of tasks
+  never blocks their `cancel` or `interrupt` (or a small `complete`),
+  whichever limit is full. Without the pad a typical task (1.3 to 1.6 KB) would be small
+  too, and 64 of them would hold a stop out of the sender's share (review
+  of rows 1 and 2, 2026-12-15). The pad is **Atem's proposal, for
+  Astation's agreement** (a wire change to the agreed plaintext); host
+  senders' reserve has the same property, for Astation's own builder.
   With the figures above: 4 objects (16 KiB) of a sending native's share,
   16 (64 KiB) of a mailbox's, 32 (128 KiB) of the account's. The Station
   tells them by size only (the kind is sealed, rule 3's "Reserved
   capacity", host-work-v1:6459-6462). This is Astation's reserve for host
   senders, as its Station computes it (Astation `host_mailbox.rs:264-269`,
-  `exceeds`), and it replaces this design's first figure, 16 objects beyond
+  `exceeds`; the reference mailbox's arithmetic confirmed against it,
+  `host_mailbox.rs:266-269` at `216a01c`), and it replaces this design's
+  first figure, 16 objects beyond
   the sender's share only (agreed change, #120 7689760742, item 4; Atem's
   answer, 7699548079). The reference mailbox models it for natives
   (`reference.rs:83` leaves host senders' reserve to the Station), so the
@@ -482,8 +541,8 @@ admission time:
 1. **Duplicate:** a record of this `task_id` with the same principal and
    digest: nothing more (its status stands). Another principal or digest:
    `request_id_reused`, a refusal row and a runtime.log line, no record.
-2. **The deadline:** past on `D` → a closed record, `expired` (§3.4).
-3. **The sender's standing on the committed list:** an active native member
+2. **The sender's standing on the committed list** (`native_standing`): an
+   active native member
    holding `control` at the committed head **and at every head since
    `signed_at_head.seq`**: no `remove`, and no `set_roles` without `control`,
    between them. Else refused `forbidden`: a refusal row, no record (such a
@@ -491,6 +550,10 @@ admission time:
    Atem's reading, agreed with Astation, #120 7689760742 (item 5): as for
    host senders, a regained authority doesn't revive work signed before it
    was lost (host-work-v1:5885-5891; delegated-host-work.md:1803-1805).
+   **Before any record** (security review M1, 2026-12-15): a native without
+   `control` never gets one, a closed one included; the standing came
+   third in the first version, after the deadline's closed record.
+3. **The deadline:** past on `D` → a closed record, `expired` (§3.4).
 4. **The route:** `direct` (task-results.md §2) for a native holding
    `control`, or a configured route whose `principals` name it, at the
    revision named. Else a closed record, `failed`, `route changed`.
@@ -534,11 +597,24 @@ details (display text, exact. Atem's reading, agreed with Astation, #120
 | `failed` | `not admitted: target session ended` | step 5 |
 | `failed` | `not admitted: too many unresolved outcomes` | step 6 |
 | `failed` | `not admitted: the host is at capacity` | step 6, the other limits |
-| `failed` | `not admitted: <reason>` | step 6 of §1.8 refused it after the copy proved its sender's (`attachments_not_allowed`, `invalid_task`, …) and the task id read |
+| `failed` | `not admitted: <reason>` | step 6 of §1.8 refused it after the copy proved its sender's, for what a strictly read task says without contradicting its body (`attachments_not_allowed`, `invalid_task`), its task and workflow ids UUID v4s |
+
+**A closed record is built only after step 1's dedup and once step 2's
+standing holds, and its deadline is the body's `expires_at`, never the
+plaintext's** (security review M1, 2026-12-15): the body is what the
+signature covers and the Station saw. Such a refusal hands back only what
+the record needs, `NativeClosed {task_id, workflow_id, expires_at}`: the
+task's ids as read (UUID v4s) and the body's `expires_at`, never the task
+that failed its checks (review of rows 1 and 2, L3; for admission, §8
+row 6). A `plaintext_mismatch` (the task's `host`, target or deadline
+contradicting the body, or the object's `id` equal to an id the plaintext
+names: the task's, its workflow's, a stop's or a rollback's) carries
+nothing and leaves no record.
 
 A refusal before the copy is shown to be the sender's, a plaintext that
-doesn't read, a sender without `control`, or a reused id leaves no record:
-nothing the sender could read. The phone's copy then expires unanswered
+doesn't read (a task or workflow id that isn't a UUID v4 included), a
+plaintext that contradicts its body, a sender without `control`, or a
+reused id leaves no record: nothing the sender could read. The phone's copy then expires unanswered
 (§4.3); once the Station said the host picked it up (§2.6), the phone
 shows it as refused.
 

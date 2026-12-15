@@ -257,6 +257,7 @@ fn every_vectors_file_has_a_runner() {
             // Its runner is tests/mailbox_calls.rs.
             "r9-vectors-mailbox-calls.json",
             "r9-vectors-membership-log.json",
+            "r9-vectors-native-envelope.json", // tests/native_envelope.rs
             "r9-vectors-pairing.json",
             "r9-vectors-push-hint.json",
             "r9-vectors-recovery.json",

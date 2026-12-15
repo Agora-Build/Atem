@@ -2626,6 +2626,296 @@ final class ConformanceTests: XCTestCase {
             if n < 20 { throw Failure(description: "\(n) checks") }
         }
 
+        // ------------------------------------------------- a phone's native mail
+        // r9-vectors-native-envelope (designs/offline-tasks.md §1, §7.3): the
+        // entries extend log L, sealNativeEnvelopeWithIkm reproduces every
+        // built object (a task's pad included), every check's verdict through
+        // openNativeEnvelope (host role) or a host's reader, the standings and
+        // recipients, and the phone's builders (CryptoKit, as Astation's):
+        // the recipient, pin and head from its own list, the id minted, a task
+        // over 4 KiB, signed under NativeMail (routine), opened by the host as
+        // composed; what no host takes refused before signing.
+        let nat = try load("r9-vectors-native-envelope")
+        var natEntry: [String: [String: Any]] = [:]
+        for e in a(nat["entries"]).map(o) { natEntry[s(e["label"])] = e }
+        var natObject: [String: [String: Any]] = [:]
+        for x in a(nat["objects"]).map(o) { natObject[s(x["label"])] = x }
+        let natNow = u(nat["now"])
+        let natClock = HostClock(wallMs: natNow, monoMs: 1000, bootId: "boot-1")
+        let natWait: UInt64 = 24 * 3600 * 1000 + 1
+        let natB = ["N7_add_host_b", "N8_enc_b", "N9_add_desk"]
+        func natList(_ chain: [String], _ waitEnded: Bool = false) throws -> MembershipLog {
+            let log = try MembershipLog.verify(accountId: account, genesisHash: genesis, entries: l, now: natClock)
+            try eq(try log.extend(entries: chain.map { js(natEntry[$0]!["entry"]!) }, now: natClock).stop, nil, "chain \(chain)")
+            if waitEnded { _ = try log.advance(now: HostClock(wallMs: natNow + natWait, monoMs: 1000 + natWait, bootId: "boot-1")) }
+            return log
+        }
+        // Every device key under <name>/auth, every host key and host
+        // encryption key under its name.
+        func natStore() throws -> AppKeyProvider {
+            let store = SoftwareKeyStore()
+            for (name, value) in keys {
+                guard let parts = value as? [String: Any] else { continue }
+                if let k = parts["host_key"] { try store.insertEd25519(keyId: name, seed: unhex(s(o(k)["secret_hex"]))) }
+                if name.hasPrefix("host-"), let k = parts["enc"] { try store.insertX25519(keyId: name, secret: unhex(s(o(k)["secret_hex"]))) }
+                if let k = parts["auth"] {
+                    let auth = o(k)
+                    if (auth["alg"] as? String) == "p256" { try store.insertP256(keyId: "\(name)/auth", secret: unhex(s(auth["secret_hex"]))) }
+                    if (auth["alg"] as? String) == "ed25519" { try store.insertEd25519(keyId: "\(name)/auth", seed: unhex(s(auth["secret_hex"]))) }
+                }
+            }
+            return store.provider()
+        }
+        // What a receiver reads: a task's pad dropped.
+        func unpadded(_ text: String) throws -> String {
+            var v = o(try JSONSerialization.jsonObject(with: utf8(text)))
+            if s(v["kind"]) == "task" { v.removeValue(forKey: "pad") }
+            return try canonicalJson(json: js(v))
+        }
+        func natVerdict(_ got: NativeVerdictInfo) -> ([String: Any], String?) {
+            switch got {
+            case let .open(plainJson, sender): return (["verdict": "open", "sender": sender], plainJson)
+            case let .pending(deviceId): return (["verdict": "pending", "device_id": deviceId], nil)
+            case let .refused(reason, evidence): return (["verdict": "refused", "reason": reason, "evidence": evidence], nil)
+            case let .refusedAuthenticated(objectId, reason, deviceId, closed):
+                var v: [String: Any] = ["verdict": "refused_authenticated", "object_id": objectId, "reason": reason, "device_id": deviceId]
+                if let c = closed { v["closed"] = ["task_id": c.taskId, "workflow_id": c.workflowId, "expires_at": c.expiresAt] }
+                return (v, nil)
+            case let .unavailable(code, detail): return (["verdict": "unavailable", "code": code, "detail": detail], nil)
+            }
+        }
+        func natMail(_ label: String) -> NativeMailData {
+            let b = o(o(natObject[label]!["object"])["body"])
+            return NativeMailData(deviceId: s(o(b["sender"])["device_id"]), hostId: s(o(b["recipient"])["host_id"]), createdAt: u(b["created_at"]), expiresAt: u(b["expires_at"]))
+        }
+        func natStop(_ text: String) throws -> NativeStopData {
+            let v = o(try JSONSerialization.jsonObject(with: utf8(text)))
+            let taskId = s(v["task_id"])
+            switch s(v["kind"]) {
+            case "cancel": return .cancel(taskId: taskId)
+            case "interrupt": return .interrupt(taskId: taskId, rollbackTaskId: (v["rollback"] as? [String: Any]).map { s($0["task_id"]) })
+            default: return .complete(taskId: taskId, resultJson: js(v["result"]!))
+            }
+        }
+        func natSealed(_ label: String) -> String { s(o(natObject[label]!["sealed"])["plaintext"]) }
+        func toHostB() throws -> MailRecipientData {
+            try mailRecipient(["host_id": "host-b", "host_trust_gen": 1, "keys": ["host-b-enc-1"], "generated": ["host-b-enc-1"]])
+        }
+        check("native mail: the entries extend log L to their hashes") {
+            for e in a(nat["entries"]).map(o) {
+                let r = try natList(a(e["chain"]).map(s)).extend(entries: [js(e["entry"]!)], now: natClock)
+                try eq(r.stop, nil, s(e["label"]))
+                try eq(r.head.hash, s(e["entry_hash"]), s(e["label"]))
+            }
+        }
+        check("native mail: the builder reproduces every built object (a task's pad included)") {
+            let store = try natStore()
+            var built = 0
+            for x in a(nat["objects"]).map(o) where s(x["kind"]) == "native" && (x["built"] as? Bool) == true {
+                let sealed = o(x["sealed"])
+                guard let plain = sealed["plaintext"] as? String else { continue }
+                let b = o(o(x["object"])["body"])
+                let head = o(b["signed_at_head"])
+                let fields = NativeFieldsData(
+                    accountId: s(b["account_id"]), genesisHash: s(b["genesis_hash"]), deviceId: s(o(b["sender"])["device_id"]),
+                    recipient: mailHost(b["recipient"]), encKid: s(o(b["recipient"])["enc_kid"]), id: s(b["id"]),
+                    createdAt: u(b["created_at"]), expiresAt: u(b["expires_at"]), signedAtHead: LogHead(seq: u(head["seq"]), hash: s(head["hash"])))
+                let made = try sealNativeEnvelopeWithIkm(provider: store, authKeyId: s(x["signed_with"]), fields: fields, plainJson: plain, recipientEnc: encKey(s(sealed["to"])), ikmE: unhex(s(sealed["ikmE_hex"])))
+                try eq(made, try canonicalJson(json: js(x["object"]!)), s(x["label"]))
+                built += 1
+            }
+            if built < 10 { throw Failure(description: "\(built) built") }
+        }
+        check("native mail: every check's verdict (openNativeEnvelope; a host's reader, openEnvelope)") {
+            let store = try natStore()
+            var n = 0
+            for c in a(nat["checks"]).map(o) {
+                let label = s(c["label"])
+                let x = natObject[s(c["object"])]!
+                let object = js(x["object"]!)
+                let log = try natList(a(c["chain"]).map(s), (c["wait_ended"] as? Bool) == true)
+                if s(c["call"]) == "open_native_envelope" {
+                    let (verdict, plain) = natVerdict(try openNativeEnvelope(objectJson: object, log: log, me: try mailRecipient(c["receiver"]), provider: store, nowMs: u(c["now"])))
+                    try eq(canon(verdict), canon(o(c["expect"])), label)
+                    if let plain = plain {
+                        let sealed = o(x["sealed"])
+                        if let text = sealed["plaintext"] {
+                            try eq(plain, try unpadded(s(text)), label)
+                        } else {
+                            try eq(UInt64(Data(plain.utf8).count), u(sealed["plaintext_bytes"]), label)
+                            try eq(sha256Hex(plain), s(sealed["plaintext_sha256"]), label)
+                        }
+                    }
+                } else {
+                    let (verdict, _) = envelopeVerdict(try openEnvelope(objectJson: object, log: log, me: try mailRecipient(c["receiver"]), provider: store, nowMs: u(c["now"])))
+                    try eq(canon(verdict), canon(o(c["expect"])), label)
+                }
+                n += 1
+            }
+            if n < 70 { throw Failure(description: "\(n) checks") }
+        }
+        check("native mail: standings and recipients (nativeMailStanding, nativeMailRecipient)") {
+            for c in a(nat["standings"]).map(o) {
+                let got = nativeMailStanding(log: try natList(a(c["chain"]).map(s), (c["wait_ended"] as? Bool) == true), deviceId: s(c["device_id"]), signedSeq: u(c["signed_seq"]))
+                try eq(got ?? "holds", s(c["expect"]), s(c["label"]))
+            }
+            for c in a(nat["recipients"]).map(o) {
+                let want = o(c["expect"])
+                switch nativeMailRecipient(log: try natList(a(c["chain"]).map(s)), hostId: s(c["host_id"])) {
+                case let .recipient(host, encKidGot):
+                    let keyName = s(want["key"])
+                    try eq(encKidGot, try encKid(encKey: encKey(keyName)), s(c["label"]))
+                    try eq(canon(["host_id": host.hostId, "host_trust_gen": host.hostTrustGen, "enc_kid": encKidGot, "key": keyName] as [String: Any]), canon(want), s(c["label"]))
+                case let .noRecipient(reason):
+                    try eq(canon(["reason": reason]), canon(want), s(c["label"]))
+                }
+            }
+        }
+        #if canImport(CryptoKit)
+        check("native mail: the phone's builders seal what the host opens; what no host takes is refused") {
+            let host = try natStore()
+            let phone = CryptoKitKeys()
+            try phone.addP256("dev-phone/auth", secret: unhex(s(key("dev-phone", "auth")["secret_hex"])))
+            try phone.addEd25519("dev-desk/auth", seed: unhex(s(key("dev-desk", "auth")["secret_hex"])))
+            func opened(_ x: NativeMailObject) throws -> NativeVerdictInfo {
+                try openNativeEnvelope(objectJson: x.objectJson, log: try natList(natB), me: try toHostB(), provider: host, nowMs: natNow)
+            }
+            func sameBody(_ x: NativeMailObject, _ label: String) throws {
+                var got = o(o(try JSONSerialization.jsonObject(with: utf8(x.objectJson)))["body"])
+                var want = o(o(natObject[label]!["object"])["body"])
+                try eq(s(got["id"]), x.id, label)
+                if s(got["id"]) == s(want["id"]) { throw Failure(description: "\(label): the id is minted") }
+                for k in ["id", "sealed_hash"] { got.removeValue(forKey: k); want.removeValue(forKey: k) }
+                try eq(canon(got), canon(want), label)
+            }
+            let t = o(try JSONSerialization.jsonObject(with: utf8(natSealed("task"))))
+            let task = try nativeMailSealTask(provider: phone, authKeyId: "dev-phone/auth", log: try natList(natB), mail: natMail("task"), routeId: s(t["route_id"]), routeRevision: u(t["route_revision"]), taskJson: js(t["task"]!))
+            try sameBody(task, "task")
+            if Data(task.objectJson.utf8).count <= 4096 { throw Failure(description: "a task over 4 KiB") }
+            try eq(try opened(task), .open(plainJson: try unpadded(natSealed("task")), sender: "member:dev-phone"))
+            for label in ["cancel", "interrupt", "interrupt_rollback", "complete"] {
+                let text = natSealed(label)
+                let stop = try nativeMailSealStop(provider: phone, authKeyId: "dev-phone/auth", log: try natList(natB), mail: natMail(label), stop: try natStop(text))
+                try sameBody(stop, label)
+                if Data(stop.objectJson.utf8).count > 4096 { throw Failure(description: "\(label): a stop at most 4 KiB") }
+                try eq(try opened(stop), .open(plainJson: text, sender: "member:dev-phone"), label)
+            }
+            let d = o(try JSONSerialization.jsonObject(with: utf8(natSealed("task_desk"))))
+            let desk = try nativeMailSealTask(provider: phone, authKeyId: "dev-desk/auth", log: try natList(natB), mail: natMail("task_desk"), routeId: s(d["route_id"]), routeRevision: u(d["route_revision"]), taskJson: js(d["task"]!))
+            guard case let .open(_, sender) = try opened(desk) else { throw Failure(description: "dev-desk's task doesn't open") }
+            try eq(sender, "member:dev-desk")
+            // Every signature a routine NativeMail one, its body shown.
+            try eq(phone.requests.count, 6)
+            for r in phone.requests {
+                try eq(r.purpose, .nativeMail)
+                try eq(r.freshConfirmation, false)
+                try eq(r.label, "atem-native-envelope-v1")
+                try eq(s(o(try JSONSerialization.jsonObject(with: utf8(r.bodyJson!)))["type"]), "atem-native-envelope")
+            }
+            // Refused before anything is signed, naming why.
+            let cancel = try natStop(natSealed("cancel"))
+            let m0 = natMail("cancel")
+            func refused(_ mail: NativeMailData, _ key: String, _ why: String) throws {
+                do {
+                    _ = try nativeMailSealStop(provider: host, authKeyId: key, log: try natList(natB), mail: mail, stop: cancel)
+                } catch let e as AtemError {
+                    let (code, detail) = codeOf(e)
+                    try eq(code, "malformed", why)
+                    if !(detail ?? "").hasSuffix(why) { throw Failure(description: "\(why): \(detail ?? "")") }
+                    return
+                }
+                throw Failure(description: "\(why): sealed")
+            }
+            try refused(NativeMailData(deviceId: m0.deviceId, hostId: "host-z", createdAt: m0.createdAt, expiresAt: m0.expiresAt), "dev-phone/auth", "unknown_host")
+            try refused(NativeMailData(deviceId: m0.deviceId, hostId: "host-a", createdAt: m0.createdAt, expiresAt: m0.expiresAt), "dev-phone/auth", "no_host_enc_key")
+            try refused(NativeMailData(deviceId: "dev-ipad", hostId: m0.hostId, createdAt: m0.createdAt, expiresAt: m0.expiresAt), "dev-ipad/auth", "removed_sender")
+            try refused(NativeMailData(deviceId: "svc-discord", hostId: m0.hostId, createdAt: m0.createdAt, expiresAt: m0.expiresAt), "svc-discord/auth", "not_a_native")
+            try refused(m0, "dev-desk/auth", "auth_key_mismatch")
+            try refused(NativeMailData(deviceId: m0.deviceId, hostId: m0.hostId, createdAt: m0.createdAt, expiresAt: m0.createdAt), "dev-phone/auth", "times")
+            guard case let .cancel(taskId) = cancel else { throw Failure(description: "a cancel") }
+            try throwsCode("malformed") { _ = try nativeMailSealStop(provider: host, authKeyId: "dev-phone/auth", log: try natList(natB), mail: m0, stop: .interrupt(taskId: taskId, rollbackTaskId: taskId)) }
+        }
+        #endif
+
+        // r9-vectors-mailbox-calls' natives' parts: heads with the native
+        // mailbox, natives' objects' hash, every native's put of the scenarios
+        // read as one and answered, and a phone's put frame. Its put_checks are
+        // the Station's native_put_check, in the crate it links, not the
+        // bindings.
+        let mcalls = try load("r9-vectors-mailbox-calls")
+        func fill(_ c: [String: Any]) -> String {
+            guard let f = c["wire_fill"] as? [String: Any] else { return s(c["wire"]) }
+            return s(f["prefix"]) + String(repeating: s(f["fill"]), count: Int(u(f["count"]))) + s(f["suffix"])
+        }
+        func mboxHead(_ h: Any?) -> RelayMailboxHead? {
+            guard let x = h as? [String: Any] else { return nil }
+            return RelayMailboxHead(mailboxId: s(x["mailbox_id"]), head: u(x["head"]))
+        }
+        check("native mailbox: heads with the native mailbox (relayDecodeToHostWith)") {
+            let readers: [String: RelayAccept] = [
+                "strict": RelayAccept(mailbox: false, nativeMailbox: false), "mailbox": RelayAccept(mailbox: true, nativeMailbox: false),
+                "native_mail": RelayAccept(mailbox: false, nativeMailbox: true), "both": RelayAccept(mailbox: true, nativeMailbox: true),
+            ]
+            var natives = 0
+            for c in a(mcalls["heads"]).map(o) {
+                let accept = readers[s(c["reader"])]!
+                if let code = c["code"] as? String {
+                    try throwsCode(code) { _ = try relayDecodeToHostWith(message: fill(c), accept: accept) }
+                    continue
+                }
+                let got = try relayDecodeToHostWith(message: fill(c), accept: accept)
+                let accepts = o(c["accepts"])
+                try eq(got.mailbox, mboxHead(accepts["mailbox"]), s(c["name"]))
+                try eq(got.nativeMailbox, mboxHead(accepts["native_mailbox"]), s(c["name"]))
+                if got.nativeMailbox != nil { natives += 1 }
+            }
+            if natives < 2 { throw Failure(description: "\(natives) native heads") }
+            for sc in a(mcalls["scenarios"]).map(o) {
+                for e in a(sc["events"]).map(o) where s(e["event"]) == "heads" && (e["native_mail"] as? Bool) == true {
+                    let got = try relayDecodeToHostWith(message: s(e["answer"]), accept: RelayAccept(mailbox: (e["host_senders"] as? Bool) == true, nativeMailbox: true))
+                    try eq(got.nativeMailbox, mboxHead(o(e["expect"])["native_mailbox"]), s(sc["name"]))
+                }
+            }
+        }
+        check("native mailbox: natives' objects and puts (mailboxObjectHash, relayMailboxDecodeToStation, relayMailboxPut)") {
+            for x in a(mcalls["native_objects"]).map(o) { try eq(try mailboxObjectHash(objectJson: js(x["object"]!)), s(x["object_hash"]), s(x["label"])) }
+            var n = 0
+            for sc in a(mcalls["scenarios"]).map(o) {
+                for e in a(sc["events"]).map(o) where s(e["event"]) == "native_put" {
+                    guard let call = e["call"] as? String else { continue }
+                    let read: RelayMailboxToStation
+                    do {
+                        read = try relayMailboxDecodeToStation(message: call)
+                    } catch {
+                        try eq(s(o(e["expect"])["outcome"]), "dropped", s(sc["name"]))
+                        continue
+                    }
+                    switch read {
+                    case let .nativeMailboxPut(_, objectJson, objectHash, body):
+                        let b = o(o(o(try JSONSerialization.jsonObject(with: utf8(call)))["object"])["body"])
+                        try eq(objectHash, try mailboxObjectHash(objectJson: objectJson), s(sc["name"]))
+                        try eq([body.deviceId, body.id, body.sealedHash], [s(o(b["sender"])["device_id"]), s(b["id"]), s(b["sealed_hash"])], s(sc["name"]))
+                        n += 1
+                    case .mailboxPut:
+                        try eq(s(o(e["expect"])["code"]), "forbidden", s(sc["name"]))
+                    default:
+                        throw Failure(description: "\(s(sc["name"])): not a put")
+                    }
+                    if let answer = e["answer"] as? String {
+                        try eq(try relayMailboxAnswers(call: call, answer: answer), .answers, s(sc["name"]))
+                    }
+                }
+            }
+            if n < 30 { throw Failure(description: "\(n) natives' puts") }
+            let first = o(a(mcalls["native_objects"])[0])
+            let frame = try relayMailboxPut(requestId: "55aa5bab-e253-4b6c-a83f-c86e6b028aa1", objectJson: js(first["object"]!))
+            guard case let .nativeMailboxPut(requestId, _, objectHash, _) = try relayMailboxDecodeToStation(message: frame) else {
+                throw Failure(description: "a native's put")
+            }
+            try eq([requestId, objectHash], ["55aa5bab-e253-4b6c-a83f-c86e6b028aa1", s(first["object_hash"])])
+            try throwsCode("malformed") { _ = try relayMailboxPut(requestId: "not-an-id", objectJson: js(first["object"]!)) }
+        }
+
         // ------------------------------------------------------------ recovery
         let kit = o(rec["kit"])
         func kit1() throws -> RecoveryKitHandle {
@@ -3805,6 +4095,6 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 173)
+        XCTAssertEqual(passed, 180)
     }
 }

@@ -1,6 +1,8 @@
 //! Fixtures the `host_mail` tests share (test builds only).
 use crate::encoding::Hash32;
-use crate::host_mail::{HostRef, MailFields, ResultPlain};
+use crate::host_mail::{
+    HostRef, MailFields, NativeFields, NativePlain, ResultPlain, seal_native_envelope,
+};
 use crate::host_principal::host_principal;
 use crate::keys::{PublicKey, enc_kid};
 use crate::membership::Head;
@@ -9,6 +11,7 @@ use crate::session::host_work::{
     ContextKind, ContextSnapshot, HostTarget, ReplyState, ResultReply, digest,
 };
 use crate::session::messages::{Destination, Message, MessageKind, Recipient};
+use crate::signed::SignedObject;
 use crate::software::SoftwareKeys;
 
 /// UUID v4s.
@@ -75,6 +78,43 @@ impl Rig {
 
     pub fn host_key_public(&self) -> PublicKey {
         self.sender.public_key(&self.host_key).unwrap()
+    }
+
+    /// A native member's object from `dev-phone` (a fixed P-256 key,
+    /// [`Rig::native_key`]) to host B, sealed to its `enc_key`: a cancel.
+    pub fn native_object(&self) -> SignedObject {
+        let mut keys = SoftwareKeys::new();
+        keys.insert_p256(KeyId::new("dev-phone"), &[5u8; 32])
+            .unwrap();
+        let f = self.fields();
+        let fields = NativeFields {
+            account_id: f.account_id,
+            genesis_hash: f.genesis_hash,
+            device_id: "dev-phone".into(),
+            recipient: f.recipient,
+            enc_kid: f.enc_kid,
+            id: ID2.into(),
+            created_at: f.created_at,
+            expires_at: f.expires_at,
+            signed_at_head: f.signed_at_head,
+        };
+        let plain = NativePlain::Cancel { task_id: ID.into() };
+        seal_native_envelope(
+            &keys,
+            &KeyId::new("dev-phone"),
+            &fields,
+            &plain,
+            &self.enc_pub,
+        )
+        .unwrap()
+    }
+
+    /// The key [`Rig::native_object`] is signed with.
+    pub fn native_key(&self) -> PublicKey {
+        let mut keys = SoftwareKeys::new();
+        keys.insert_p256(KeyId::new("dev-phone"), &[5u8; 32])
+            .unwrap();
+        keys.public_key(&KeyId::new("dev-phone")).unwrap()
     }
 }
 

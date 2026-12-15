@@ -147,6 +147,7 @@ fn mb_heads(rig: &mut LocalRig, mailbox_id: &str, head: u64) {
             mailbox_id: mailbox_id.into(),
             head,
         }),
+        native_mailbox: None,
     }
     .to_json()
     .unwrap()
@@ -612,6 +613,7 @@ fn without_host_senders_no_mailbox_table_is_made() {
                 mailbox_id: MB_MAILBOX.into(),
                 head: 1,
             }),
+            native_mailbox: None,
         }
         .to_json()
         .unwrap()

@@ -26,15 +26,18 @@ use atem_client::host_mail::mailbox::{
     MailboxDoneResult, MailboxEntry, MailboxPut, MailboxPutRefused, MailboxRefusedCall,
     MailboxStored, MailboxSync, MailboxSyncResult, MailboxToHost, MailboxToStation, PutRefusal,
 };
+use atem_client::host_mail::receive::MAX_CREATED_AHEAD_MS;
 use atem_client::host_mail::reference::{
     CurrentHosts, Dropped, MAX_LIFETIME_MS, Outcome, Quota, Quotas, ReferenceMailbox, Reset,
 };
+use atem_client::host_mail::reference::{MailboxKind, RESERVED_OBJECT_BYTES, native_mailbox_id};
 use atem_client::host_mail::{
-    EnvelopePlain, HostRef, MailFields, ResultPlain, object_hash, seal_envelope_with_ikm,
-    seal_result_with_ikm,
+    EnvelopePlain, HostRef, MailFields, NativeFields, NativePlain, NativeSenders, ResultPlain,
+    object_hash, seal_envelope_with_ikm, seal_native_envelope_with_ikm, seal_result_with_ikm,
 };
 use atem_client::keys::enc_kid;
 use atem_client::membership::Head;
+use atem_client::session::host_work::{ContextKind, ContextSnapshot, digest};
 use atem_client::{KeyId, KeyProvider, SignedObject, SoftwareKeys};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -115,9 +118,32 @@ impl Keys {
             let secret = unhex32(s(&keys[enc]["enc"], "secret_hex"));
             provider.insert_x25519(KeyId::new(enc), &secret);
         }
+        // Natives' device-list keys (designs/offline-tasks.md §1.3), and a
+        // service's.
+        for device in NATIVE_SIGNERS {
+            let auth = &keys[device]["auth"];
+            let secret = unhex32(s(auth, "secret_hex"));
+            match s(auth, "alg") {
+                "p256" => provider.insert_p256(KeyId::new(device), &secret).unwrap(),
+                _ => provider.insert_ed25519(KeyId::new(device), &secret),
+            }
+        }
         Keys { provider }
     }
+
+    fn public(&self, id: &str) -> atem_client::PublicKey {
+        self.provider.public_key(&KeyId::new(id)).unwrap()
+    }
 }
+
+/// The devices whose objects the file's native puts carry.
+const NATIVE_SIGNERS: [&str; 5] = [
+    "dev-phone",
+    "dev-desk",
+    "dev-evil",
+    "dev-newmac",
+    "svc-discord",
+];
 
 /// One object of the file: who sends it, to whom, its id's label and the
 /// label of its sealed part (the ephemeral and the plaintext's ids), and a
@@ -391,7 +417,11 @@ fn make(keys: &Keys, spec: &Spec) -> SignedObject {
 }
 
 /// Every object, by label.
-struct Objects(Vec<(&'static str, &'static str, SignedObject)>);
+struct Objects(
+    Vec<(&'static str, &'static str, SignedObject)>,
+    /// Natives' objects: label, note, object, the key that signed it.
+    Vec<(String, String, SignedObject, String)>,
+);
 
 impl Objects {
     fn make() -> Self {
@@ -401,16 +431,40 @@ impl Objects {
                 .iter()
                 .map(|spec| (spec.label, spec.note, make(&keys, spec)))
                 .collect(),
+            native_objects(&keys),
         )
     }
 
     fn get(&self, label: &str) -> &SignedObject {
-        &self
-            .0
+        self.0
             .iter()
             .find(|(l, _, _)| *l == label)
+            .map(|(_, _, o)| o)
+            .or_else(|| {
+                self.1
+                    .iter()
+                    .find(|(l, ..)| l == label)
+                    .map(|(_, _, o, _)| o)
+            })
             .unwrap_or_else(|| panic!("no object {label}"))
-            .2
+    }
+
+    fn native_file(&self) -> Value {
+        Value::Array(
+            self.1
+                .iter()
+                .map(|(label, note, object, signer)| {
+                    json!({
+                        "label": label,
+                        "note": note,
+                        "signed_with": format!("{signer}/auth"),
+                        "object": object.to_json(),
+                        "object_hash": object_hash(object).to_hex(),
+                        "bytes": object.to_json().to_string().len(),
+                    })
+                })
+                .collect(),
+        )
     }
 
     fn file(&self) -> Value {
@@ -431,6 +485,325 @@ impl Objects {
     }
 }
 
+// ------------------------------------------------- natives' objects
+
+/// A native's object to `to`: a complete whose snapshot is `text_len`
+/// bytes (a small one is a stop's size, at most 4 KiB as received; a large
+/// one a task's, over it), body id `uuid4("id " + id)`, sealed from
+/// `derived("seal " + seal)`, `edit` applied to its fields.
+fn native_object(
+    keys: &Keys,
+    from: &str,
+    to: (&str, u64),
+    id: &str,
+    seal: &str,
+    text_len: usize,
+    edit: impl FnOnce(&mut NativeFields),
+) -> SignedObject {
+    let enc_name = if to.0 == "host-a" {
+        "host-a-enc-1"
+    } else {
+        "host-b-enc-1"
+    };
+    let enc_pub = keys.public(enc_name);
+    let mut fields = NativeFields {
+        account_id: ACCOUNT.into(),
+        genesis_hash: genesis_hash(),
+        device_id: from.into(),
+        recipient: HostRef {
+            host_id: to.0.into(),
+            host_trust_gen: to.1,
+        },
+        enc_kid: enc_kid(&enc_pub).unwrap(),
+        id: uuid4(&format!("id {id}")),
+        created_at: T0,
+        expires_at: T0 + HOUR,
+        signed_at_head: head(),
+    };
+    edit(&mut fields);
+    let text = "a".repeat(text_len);
+    let plain = NativePlain::Complete {
+        task_id: uuid4(&format!("task {seal}")),
+        result: ContextSnapshot {
+            kind: ContextKind::Memory,
+            id: "ctx".into(),
+            version: 1,
+            digest: digest(text.as_bytes()),
+            text,
+        },
+    };
+    let ikm = derived(&format!("seal {seal}"));
+    // The times no builder writes are sealed raw (the Station reads the
+    // body only).
+    let lifetime = fields.expires_at.saturating_sub(fields.created_at);
+    if fields.expires_at <= fields.created_at || lifetime > MAX_LIFETIME_MS {
+        let info = atem_client::host_mail::native_seal_info(&fields);
+        let sealed = atem_client::hpke::seal_with_ikm(
+            enc_pub.as_32().unwrap(),
+            &info,
+            b"",
+            &plain.to_bytes().unwrap(),
+            &ikm,
+        )
+        .unwrap();
+        let body = atem_client::host_mail::NativeBody {
+            fields,
+            sealed_hash: sealed.hash(),
+        };
+        return SignedObject::sign(&keys.provider, &KeyId::new(from), body.to_value())
+            .unwrap()
+            .with_sealed(atem_client::signed::SealedPart {
+                enc: sealed.enc.to_vec(),
+                ct: sealed.ct,
+            });
+    }
+    seal_native_envelope_with_ikm(
+        &keys.provider,
+        &KeyId::new(from),
+        &fields,
+        &plain,
+        &enc_pub,
+        &ikm,
+    )
+    .unwrap()
+}
+
+/// A small stop's snapshot.
+const SMALL_TEXT: usize = 10;
+/// How many tasks to each host the reserve scenarios use.
+const LARGE_TO_B: usize = 16;
+const LARGE_TO_A: usize = 8;
+
+/// A native's task to `to` (body id `uuid4("id " + id)`, sealed from
+/// `derived("seal " + seal)`), as the builder seals it: padded so its
+/// object, as a put carries it, is over 4 KiB (review of row 2).
+fn native_task(keys: &Keys, from: &str, to: (&str, u64), id: &str, seal: &str) -> SignedObject {
+    use atem_client::session::host_work::WorkTask;
+    use atem_client::session::wire::Target;
+    let enc_name = if to.0 == "host-a" {
+        "host-a-enc-1"
+    } else {
+        "host-b-enc-1"
+    };
+    let enc_pub = keys.public(enc_name);
+    let fields = NativeFields {
+        account_id: ACCOUNT.into(),
+        genesis_hash: genesis_hash(),
+        device_id: from.into(),
+        recipient: HostRef {
+            host_id: to.0.into(),
+            host_trust_gen: to.1,
+        },
+        enc_kid: enc_kid(&enc_pub).unwrap(),
+        id: uuid4(&format!("id {id}")),
+        created_at: T0,
+        expires_at: T0 + HOUR,
+        signed_at_head: head(),
+    };
+    let host = fields.host_target();
+    let plain = NativePlain::Task {
+        task: WorkTask {
+            task_id: uuid4(&format!("task {seal}")),
+            workflow_id: uuid4(&format!("workflow {seal}")),
+            target: Target {
+                account_id: host.account_id.clone(),
+                atem_device_id: host.atem_device_id.clone(),
+                host_trust_gen: host.host_trust_gen,
+                session_id: "ses-ab23cd45ef67".into(),
+                process_gen: uuid4("process"),
+            },
+            expires_at: fields.expires_at,
+            prompt: "Fix the failing test".into(),
+            context: vec![],
+            attachments: vec![],
+        },
+        host,
+        route_id: "direct".into(),
+        route_revision: 1,
+    };
+    seal_native_envelope_with_ikm(
+        &keys.provider,
+        &KeyId::new(from),
+        &fields,
+        &plain,
+        &enc_pub,
+        &derived(&format!("seal {seal}")),
+    )
+    .unwrap()
+}
+
+/// A stop (a complete) from dev-phone to host-b of exactly `bytes` as a put
+/// carries it: its snapshot's length and the head it names (the Station
+/// reads neither) chosen by the size's arithmetic, then sealed once.
+fn stop_of(keys: &Keys, label: &str, bytes: u64) -> SignedObject {
+    let b64 = |n: u64| (4 * n).div_ceil(3);
+    let len_of = |object: &SignedObject| object.to_json().to_string().len() as u64;
+    for seq in [9, 90, 900, 9000] {
+        let at = |text: usize| {
+            native_object(keys, "dev-phone", ("host-b", 1), label, label, text, |f| {
+                f.signed_at_head.seq = seq
+            })
+        };
+        let base = at(2000);
+        let ct = |text: u64| b64(base.sealed().unwrap().ct.len() as u64 - 2000 + text);
+        if let Some(text) = (2000..3200u64).find(|t| len_of(&base) - ct(2000) + ct(*t) == bytes) {
+            let object = at(text as usize);
+            assert_eq!(len_of(&object), bytes, "{label}");
+            return object;
+        }
+    }
+    panic!("no stop of {bytes} bytes")
+}
+
+fn native_objects(keys: &Keys) -> Vec<(String, String, SignedObject, String)> {
+    let b = ("host-b", 1);
+    let mut out: Vec<(String, String, SignedObject, String)> = Vec::new();
+    let mut add = |label: &str, note: &str, object: SignedObject, signer: &str| {
+        out.push((label.into(), note.into(), object, signer.into()))
+    };
+    let small = |from: &str, id: &str, seal: &str| {
+        native_object(keys, from, b, id, seal, SMALL_TEXT, |_| {})
+    };
+    for n in 1..=4 {
+        add(
+            &format!("n{n}"),
+            "a small object (a stop's size) from dev-phone to host-b",
+            small("dev-phone", &format!("n{n}"), &format!("n{n}")),
+            "dev-phone",
+        );
+    }
+    add(
+        "n1_other",
+        "n1's id from dev-phone with another sealed part: other bytes under n1's key",
+        small("dev-phone", "n1", "n1 other"),
+        "dev-phone",
+    );
+    add(
+        "d1",
+        "dev-desk's (Ed25519) object to host-b with n1's id: another device's key",
+        small("dev-desk", "n1", "d1"),
+        "dev-desk",
+    );
+    add(
+        "evil1",
+        "an object signed by dev-evil, no native of the Station's",
+        small("dev-evil", "evil1", "evil1"),
+        "dev-evil",
+    );
+    add(
+        "svc1",
+        "an object signed by svc-discord, a service member, not a native",
+        small("svc-discord", "svc1", "svc1"),
+        "svc-discord",
+    );
+    add(
+        "newmac1",
+        "an object signed by dev-newmac (a recovery_add's subject in r9-vectors-native-envelope)",
+        small("dev-newmac", "newmac1", "newmac1"),
+        "dev-newmac",
+    );
+    let n1 = small("dev-phone", "n1", "n1");
+    let body = atem_client::host_mail::NativeBody::from_object(&n1).unwrap();
+    let forged = SignedObject::sign(&keys.provider, &KeyId::new("dev-desk"), body.to_value())
+        .unwrap()
+        .with_sealed(n1.sealed().unwrap().clone());
+    add(
+        "n_forged",
+        "n1's body (sender dev-phone) signed by dev-desk: not its sender's signature",
+        forged,
+        "dev-desk",
+    );
+    let mut sealed = n1.sealed().unwrap().clone();
+    sealed.ct[3] ^= 1;
+    add(
+        "n_tampered",
+        "n1 with a byte of its ciphertext changed after signing: no copy of the sender's (sealed_hash doesn't name it)",
+        n1.clone().with_sealed(sealed),
+        "dev-phone",
+    );
+    type Edit = fn(&mut NativeFields);
+    let edited: [(&str, &str, Edit); 5] = [
+        (
+            "n_to_b2",
+            "dev-phone to host-b at generation 2, which isn't current",
+            |f| f.recipient.host_trust_gen = 2,
+        ),
+        (
+            "n_to_z",
+            "dev-phone to host-z, no host of the account",
+            |f| f.recipient.host_id = "host-z".into(),
+        ),
+        (
+            "n_other_account",
+            "dev-phone to host-b, naming another account",
+            |f| f.account_id = "acct-test-2".into(),
+        ),
+        (
+            "n_short",
+            "dev-phone to host-b, expiring 10 minutes after its created_at",
+            |f| f.expires_at = T0 + 10 * MINUTE,
+        ),
+        (
+            "n_long",
+            "dev-phone to host-b, expiring 24 hours and 1 ms after its created_at (no builder seals it)",
+            |f| f.expires_at = T0 + MAX_LIFETIME_MS + 1,
+        ),
+    ];
+    for (label, note, edit) in edited {
+        let object = native_object(keys, "dev-phone", b, label, label, SMALL_TEXT, edit);
+        add(label, note, object, "dev-phone");
+    }
+    add(
+        "n_to_a",
+        "a small object from dev-phone to host-a",
+        native_object(
+            keys,
+            "dev-phone",
+            ("host-a", 1),
+            "n to a",
+            "n to a",
+            SMALL_TEXT,
+            |_| {},
+        ),
+        "dev-phone",
+    );
+    for i in 1..=LARGE_TO_B {
+        add(
+            &format!("big{i}"),
+            "a task from dev-phone to host-b, as the builder seals it: padded over 4 KiB",
+            native_task(keys, "dev-phone", b, &format!("big{i}"), &format!("big{i}")),
+            "dev-phone",
+        );
+    }
+    add(
+        "stop_4096",
+        "a stop (a complete) from dev-phone to host-b of exactly 4,096 bytes as received: at most 4 KiB",
+        stop_of(keys, "stop 4096", RESERVED_OBJECT_BYTES),
+        "dev-phone",
+    );
+    add(
+        "stop_4097",
+        "a stop (a complete) from dev-phone to host-b of exactly 4,097 bytes as received: one byte over the line, large whatever it carries",
+        stop_of(keys, "stop 4097", RESERVED_OBJECT_BYTES + 1),
+        "dev-phone",
+    );
+    for i in 1..=LARGE_TO_A {
+        add(
+            &format!("big_a{i}"),
+            "a task from dev-phone to host-a, as the builder seals it: padded over 4 KiB",
+            native_task(
+                keys,
+                "dev-phone",
+                ("host-a", 1),
+                &format!("big a{i}"),
+                &format!("big a{i}"),
+            ),
+            "dev-phone",
+        );
+    }
+    out
+}
+
 /// The object as a page or a put writes it, with its keys in another order
 /// and spaces: the same object (`object_hash` is of its canonical form).
 fn respaced(object: &SignedObject) -> String {
@@ -448,6 +821,7 @@ const R1: &str = "55aa5bab-e253-4b6c-a83f-c86e6b028aa1";
 const R2: &str = "3e9fd05f-183e-4b70-be0e-3ffa66120f48";
 const R3: &str = "e5df8ab5-b35a-40f6-8536-8e17b8634743";
 const MAILBOX: &str = "9d2f6c1e-3b4a-4c5d-8e6f-7a8b9c0d1e2f";
+const NATIVE_MAILBOX: &str = "4c3b2a19-8d7e-4f60-9a1b-2c3d4e5f6071";
 
 /// A valid message: its name, `op`, who reads it, a note, its fields and
 /// the message the builders make from them.
@@ -1322,6 +1696,7 @@ fn heads_cases() -> Vec<Value> {
         HeadsWithMailbox {
             heads: heads_base(),
             mailbox,
+            native_mailbox: None,
         }
         .to_json()
         .unwrap()
@@ -1330,17 +1705,52 @@ fn heads_cases() -> Vec<Value> {
         mailbox_id: MAILBOX.into(),
         head: 12,
     }));
+    let native_head = MailboxHead {
+        mailbox_id: NATIVE_MAILBOX.into(),
+        head: 3,
+    };
+    let native_alone_value = HeadsWithMailbox {
+        heads: heads_base(),
+        mailbox: None,
+        native_mailbox: Some(native_head.clone()),
+    }
+    .to_json()
+    .unwrap();
+    let native_alone = text(&native_alone_value);
+    let both = HeadsWithMailbox {
+        heads: heads_base(),
+        mailbox: Some(MailboxHead {
+            mailbox_id: MAILBOX.into(),
+            head: 12,
+        }),
+        native_mailbox: Some(native_head),
+    }
+    .to_json()
+    .unwrap();
+    let native_changed = |edit: &dyn Fn(&mut Value)| {
+        let mut w = native_alone_value.clone();
+        edit(&mut w);
+        text(&w)
+    };
     let changed = |edit: &dyn Fn(&mut Value)| {
         let mut w = announced.clone();
         edit(&mut w);
         text(&w)
     };
     let accepted = |name: &str, reader: &str, note: &str, wire: String, mailbox: Option<Value>| {
-        let mut case = json!({"name": name, "reader": reader, "note": note, "wire": wire});
+        let mut case = json!({"name": name, "reader": reader, "note": note, "wire": wire.clone()});
         case["accepts"] = match mailbox {
             Some(m) => json!({"mailbox": m}),
             None => json!({}),
         };
+        // A native mailbox the case's text announces, where read.
+        if matches!(reader, "native_mail" | "both")
+            && let Some(native) = serde_json::from_str::<Value>(&wire)
+                .unwrap()
+                .get("native_mailbox")
+        {
+            case["accepts"]["native_mailbox"] = native.clone();
+        }
         case
     };
     let refused = |name: &str, reader: &str, note: &str, wire: String, code: &str| json!({"name": name, "reader": reader, "note": note, "wire": wire, "code": code});
@@ -1455,6 +1865,65 @@ fn heads_cases() -> Vec<Value> {
             changed(&|w| w["mailbox"] = json!(MAILBOX)),
             "malformed",
         ),
+        // The native mailbox (designs/offline-tasks.md §2.4): a host that
+        // announced host.native_mail reads its own; every other reader
+        // refuses the field, as `mailbox`'s.
+        accepted(
+            "heads_with_its_native_mailbox",
+            "native_mail",
+            "a host that announced host.native_mail (and not host.senders) reads its own native mailbox's id and head",
+            native_alone.clone(),
+            None,
+        ),
+        accepted(
+            "heads_with_both_mailboxes",
+            "both",
+            "a host that announced both reads both mailboxes",
+            text(&both),
+            Some(json!({"mailbox_id": MAILBOX, "head": 12})),
+        ),
+        refused(
+            "native_mailbox_read_by_the_host_senders_reader",
+            "mailbox",
+            "a host with host.senders only refuses the native mailbox",
+            native_alone.clone(),
+            "unknown_field",
+        ),
+        refused(
+            "native_mailbox_read_strictly",
+            "strict",
+            "every other host refuses it",
+            native_alone.clone(),
+            "unknown_field",
+        ),
+        refused(
+            "mailbox_read_by_the_native_reader",
+            "native_mail",
+            "a host with host.native_mail only refuses host senders' mailbox",
+            text(&announced),
+            "unknown_field",
+        ),
+        refused(
+            "native_mailbox_unknown_field",
+            "native_mail",
+            "exactly {mailbox_id, head}",
+            native_changed(&|w| w["native_mailbox"]["extra"] = json!(1)),
+            "unknown_field",
+        ),
+        refused(
+            "native_mailbox_id_not_uuid_v4",
+            "native_mail",
+            "a lowercase UUID v4",
+            native_changed(&|w| w["native_mailbox"]["mailbox_id"] = json!("not-a-uuid")),
+            "malformed",
+        ),
+        refused(
+            "native_mailbox_null",
+            "native_mail",
+            "omitted, never null",
+            native_changed(&|w| w["native_mailbox"] = Value::Null),
+            "malformed",
+        ),
         fill_case(
             "heads_at_the_bound",
             "a heads with a mailbox of exactly 262,144 bytes (spaces in its feeds): read",
@@ -1473,17 +1942,34 @@ fn heads_cases() -> Vec<Value> {
 /// A heads case read by its reader: the mailbox it announces (`Value::Null`
 /// for none) or the code it refuses with.
 fn read_heads(reader: &str, bytes: &[u8]) -> Result<Value, RelayError> {
-    let accept = Accept {
-        mailbox: reader == "mailbox",
-    };
-    match reader {
-        "mailbox" | "strict" => Heads::decode_with(bytes, accept).map(|read| {
-            read.mailbox
-                .map(|m| json!({"mailbox_id": m.mailbox_id, "head": m.head}))
-                .unwrap_or(Value::Null)
-        }),
+    let accept = match reader {
+        "mailbox" => Accept {
+            mailbox: true,
+            native_mailbox: false,
+        },
+        "native_mail" => Accept {
+            mailbox: false,
+            native_mailbox: true,
+        },
+        "both" => Accept {
+            mailbox: true,
+            native_mailbox: true,
+        },
+        "strict" => Accept::default(),
         other => panic!("no reader {other}"),
-    }
+    };
+    Heads::decode_with(bytes, accept).map(|read| {
+        let mut accepts = json!({});
+        for (key, head) in [
+            ("mailbox", read.mailbox),
+            ("native_mailbox", read.native_mailbox),
+        ] {
+            if let Some(m) = head {
+                accepts[key] = json!({"mailbox_id": m.mailbox_id, "head": m.head});
+            }
+        }
+        accepts
+    })
 }
 
 // --------------------------------------------------------- object_hash
@@ -1594,10 +2080,16 @@ fn outcome_json(o: &Outcome) -> Value {
         }
         Outcome::Done { removed } => json!({"outcome": "done", "removed": removed}),
         Outcome::Refused(call) => json!({"outcome": "refused", "op": call.op()}),
-        Outcome::Heads { mailbox } => {
+        Outcome::Heads {
+            mailbox,
+            native_mailbox,
+        } => {
             let mut v = json!({"outcome": "heads"});
             if let Some(m) = mailbox {
                 v["mailbox"] = json!({"mailbox_id": m.mailbox_id, "head": m.head});
+            }
+            if let Some(m) = native_mailbox {
+                v["native_mailbox"] = json!({"mailbox_id": m.mailbox_id, "head": m.head});
             }
             v
         }
@@ -1605,16 +2097,27 @@ fn outcome_json(o: &Outcome) -> Value {
 }
 
 fn state_json(m: &ReferenceMailbox) -> Value {
-    let mailboxes: Vec<Value> = m
-        .receivers()
+    let mut state =
+        json!({"dropped": m.dropped(), "mailboxes": mailboxes_json(m, MailboxKind::Host)});
+    // Natives' mailboxes, listed only once there is one (the host senders'
+    // scenarios' states are as they were).
+    let native = mailboxes_json(m, MailboxKind::Native);
+    if !native.is_empty() {
+        state["native_mailboxes"] = json!(native);
+    }
+    state
+}
+
+fn mailboxes_json(m: &ReferenceMailbox, kind: MailboxKind) -> Vec<Value> {
+    m.receivers_of(kind)
         .map(|(host_id, host_trust_gen)| {
-            let head = m.mailbox(host_id, host_trust_gen).unwrap();
+            let head = m.mailbox_of(kind, host_id, host_trust_gen).unwrap();
             json!({
                 "host_id": host_id,
                 "host_trust_gen": host_trust_gen,
                 "mailbox_id": head.mailbox_id,
                 "head": head.head,
-                "stored": m.stored(host_id, host_trust_gen).iter().map(|v| json!({
+                "stored": m.stored_of(kind, host_id, host_trust_gen).iter().map(|v| json!({
                     "position": v.position,
                     "sender": v.sender,
                     "id": v.id,
@@ -1624,8 +2127,7 @@ fn state_json(m: &ReferenceMailbox) -> Value {
                 })).collect::<Vec<_>>(),
             })
         })
-        .collect();
-    json!({"dropped": m.dropped(), "mailboxes": mailboxes})
+        .collect()
 }
 
 /// A scenario being written: the reference mailbox it runs on and the
@@ -1633,6 +2135,7 @@ fn state_json(m: &ReferenceMailbox) -> Value {
 /// against the mailbox's.
 struct Scenario<'a> {
     objects: &'a Objects,
+    keys: &'a Keys,
     number: u64,
     calls: u64,
     file: Value,
@@ -1645,6 +2148,17 @@ const EVIL: (&str, u64) = ("host-evil", 1);
 
 impl<'a> Scenario<'a> {
     fn new(objects: &'a Objects, number: u64, name: &str, note: &str, quotas: Quotas) -> Self {
+        Self::new_with(objects, &KEYS, number, name, note, quotas)
+    }
+
+    fn new_with(
+        objects: &'a Objects,
+        keys: &'a Keys,
+        number: u64,
+        name: &str,
+        note: &str,
+        quotas: Quotas,
+    ) -> Self {
         let hosts = [A, B, EVIL];
         let m = ReferenceMailbox::new(ACCOUNT, genesis_hash(), quotas, seed())
             .unwrap()
@@ -1660,6 +2174,7 @@ impl<'a> Scenario<'a> {
         });
         Scenario {
             objects,
+            keys,
             number,
             calls: 0,
             file,
@@ -1790,7 +2305,7 @@ impl<'a> Scenario<'a> {
             .heads(&link(caller.0, caller.1), &heads_base(), host_senders, at)
             .unwrap();
         let got = match &t.outcome {
-            Outcome::Heads { mailbox } => mailbox.as_ref().map(|m| m.head),
+            Outcome::Heads { mailbox, .. } => mailbox.as_ref().map(|m| m.head),
             other => panic!("{other:?}"),
         };
         assert_eq!(got, expect_head, "{}: {note}", self.file["name"]);
@@ -1834,10 +2349,123 @@ impl<'a> Scenario<'a> {
         self.push(json!({"event": "tick", "at": at}), note);
     }
 
+    /// The Station's natives holding `control` (designs/offline-tasks.md
+    /// §2.2) and natives' quotas, given for the scenario.
+    fn with_natives(mut self, native_quotas: Quotas, natives: &[&str]) -> Self {
+        self.m = self
+            .m
+            .with_native_quotas(native_quotas)
+            .natives_moved(natives_of(self.keys(), natives));
+        self.file["native_quotas"] = quotas_json(&native_quotas);
+        self.file["natives"] = json!(natives);
+        self
+    }
+
+    fn keys(&self) -> &Keys {
+        self.keys
+    }
+
+    /// The Station's natives moved.
+    fn natives(&mut self, natives: &[&str], note: &str) {
+        self.m = self.m.natives_moved(natives_of(self.keys, natives));
+        self.push(json!({"event": "natives", "natives": natives}), note);
+    }
+
+    /// A phone's put of `label` over its HTTPS carrier at `at`.
+    fn native_put(&mut self, at: u64, label: &str, expect: Value, note: &str) {
+        let put = MailboxPut::new(self.request_id(), self.objects.get(label).clone());
+        self.native_put_text(at, text(&put.to_json().unwrap()), expect, note);
+    }
+
+    fn native_put_text(&mut self, at: u64, call: String, expect: Value, note: &str) {
+        let t = self.m.native_put(call.as_bytes(), at);
+        assert_eq!(
+            outcome_json(&t.outcome),
+            expect,
+            "{}: {note}",
+            self.file["name"]
+        );
+        self.m = t.next;
+        let mut event = json!({"event": "native_put", "at": at, "call": call, "expect": expect});
+        if let Some(answer) = t.answer {
+            event["answer"] = json!(text(&answer));
+        }
+        self.push(event, note);
+    }
+
+    /// A heads on a connection that announced `host.senders` and, or,
+    /// `host.native_mail`, with the native mailbox head it names.
+    fn heads_with(
+        &mut self,
+        at: u64,
+        caller: (&str, u64),
+        host_senders: bool,
+        native_mail: bool,
+        expect_native: Option<u64>,
+        note: &str,
+    ) {
+        let t = self
+            .m
+            .heads_with(
+                &link(caller.0, caller.1),
+                &heads_base(),
+                host_senders,
+                native_mail,
+                at,
+            )
+            .unwrap();
+        let got = match &t.outcome {
+            Outcome::Heads { native_mailbox, .. } => native_mailbox.as_ref().map(|m| m.head),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(got, expect_native, "{}: {note}", self.file["name"]);
+        let expect = outcome_json(&t.outcome);
+        self.m = t.next;
+        let mut event = json!({
+            "event": "heads",
+            "at": at,
+            "caller": host_json(caller.0, caller.1),
+            "host_senders": host_senders,
+            "expect": expect,
+            "answer": text(&t.answer.unwrap()),
+        });
+        if native_mail {
+            event["native_mail"] = json!(true);
+        }
+        self.push(event, note);
+    }
+
+    /// The caller's native mailbox id now.
+    fn native_mailbox_id(&self, host: (&str, u64)) -> String {
+        self.m.native_mailbox(host.0, host.1).unwrap().mailbox_id
+    }
+
+    fn reset_native(&mut self, host: (&str, u64), reset: Reset, note: &str) {
+        self.m = self
+            .m
+            .reset_of(MailboxKind::Native, host.0, host.1, reset)
+            .unwrap();
+        let reset = match reset {
+            Reset::NewMailbox => json!("new_mailbox"),
+            Reset::HeadBack { head } => json!({"head_back": head}),
+        };
+        let event = json!({"event": "reset", "kind": "native", "host_id": host.0,
+                           "host_trust_gen": host.1, "reset": reset});
+        self.push(event, note);
+    }
+
     fn finish(self) -> Value {
         self.file
     }
 }
+
+/// The Station's natives: each device's key as r9-vectors-keys has it.
+fn natives_of(keys: &Keys, natives: &[&str]) -> NativeSenders {
+    NativeSenders::new(natives.iter().map(|d| (d.to_string(), keys.public(d))))
+}
+
+/// The keys, loaded once.
+static KEYS: std::sync::LazyLock<Keys> = std::sync::LazyLock::new(Keys::load);
 
 fn stored(position: u64) -> Value {
     json!({"outcome": "stored", "position": position})
@@ -2679,12 +3307,655 @@ fn scenarios(objects: &Objects) -> Vec<Value> {
     sc.sync(at(4), b2, &new, 0, page(1, Some(1)), "");
     out.push(sc.finish());
 
+    out.extend(native_scenarios(objects));
     out
+}
+
+/// Natives' mailboxes (designs/offline-tasks.md §2, agreed with Astation,
+/// #120 7689760742): a phone's puts over its carrier, each carrier's own
+/// kind, who may put, the key (device_id, id), natives' quotas with the
+/// reserve within each limit, heads and the host's sync and done of its
+/// native mailbox, and a native mailbox's reset.
+fn native_scenarios(objects: &Objects) -> Vec<Value> {
+    let at = |minutes: u64| T0 + minutes * MINUTE;
+    let natives = ["dev-desk", "dev-phone"];
+    let roomy = Quota {
+        objects: 1 << 20,
+        bytes: 1 << 40,
+    };
+    let mut out = Vec::new();
+    let new = |number, name: &str, note: &str, native_quotas: Quotas| {
+        Scenario::new_with(objects, &KEYS, number, name, note, Quotas::default())
+            .with_natives(native_quotas, &natives)
+    };
+
+    // 23
+    let mut sc = new(
+        23,
+        "native_put_then_the_same_object_again",
+        "a phone's put over its carrier goes to its recipient's native mailbox, minted then, apart from host senders' mailbox; the same bytes again are stored already and charged once, other bytes under (device_id, id) are id_reused, another device's same id is another key; host-b reads its native mailbox with heads.native_mailbox, a page and done",
+        Quotas::native(),
+    );
+    sc.native_put(at(1), "n1", stored(1), "minted by the store");
+    sc.native_put(
+        at(2),
+        "n1",
+        already(1),
+        "the same bytes under a fresh request_id",
+    );
+    sc.native_put(
+        at(2),
+        "n1_other",
+        put_refused("id_reused"),
+        "other bytes under n1's key",
+    );
+    sc.native_put(
+        at(2),
+        "d1",
+        stored(2),
+        "dev-desk's object with n1's id: another key",
+    );
+    sc.heads_with(at(3), B, true, true, Some(2), "host-b announced host.senders and host.native_mail: both mailboxes, its host senders' one minted now");
+    let native = sc.native_mailbox_id(B);
+    sc.sync(
+        at(3),
+        B,
+        &native,
+        0,
+        page(1, Some(1)),
+        "its native mailbox, by its id",
+    );
+    sc.done(at(3), B, &native, 1, done(true), "");
+    sc.sync(at(3), B, &native, 1, page(2, Some(2)), "");
+    sc.done(at(3), B, &native, 2, done(true), "");
+    sc.native_put(
+        at(4),
+        "n1",
+        stored(3),
+        "the key free again after done: stored and charged again",
+    );
+    sc.sync(
+        at(4),
+        A,
+        &native,
+        0,
+        refused("mailbox_sync_refused"),
+        "another host never reads it",
+    );
+    sc.done(at(4), A, &native, 3, refused("mailbox_done_refused"), "");
+    out.push(sc.finish());
+
+    // 24
+    let mut sc = new(
+        24,
+        "each_carrier_takes_only_its_own_kind",
+        "routed by type alone: a host link putting a native's object is forbidden, a phone putting a host's object is forbidden, and neither mints a mailbox; a put the reader refuses is dropped (no frame on the phone's carrier)",
+        Quotas::native(),
+    );
+    sc.put(
+        at(1),
+        A,
+        "n1",
+        put_refused("forbidden"),
+        "a native's object on host-a's link",
+    );
+    sc.native_put(
+        at(1),
+        "o1",
+        put_refused("forbidden"),
+        "a host sender's envelope on the phone's carrier",
+    );
+    sc.native_put_text(
+        at(1),
+        "{".into(),
+        dropped("not_strict"),
+        "not strict JSON: no frame",
+    );
+    let mut broken: Value = serde_json::from_str(&text(
+        &MailboxPut::new(sc.request_id(), objects.get("n2").clone())
+            .to_json()
+            .unwrap(),
+    ))
+    .unwrap();
+    broken["object"]["body"]["sender"] = json!({"device_id": "dev phone"});
+    sc.native_put_text(
+        at(1),
+        text(&broken),
+        dropped("malformed"),
+        "a body no reader reads",
+    );
+    sc.heads_with(
+        at(2),
+        B,
+        false,
+        true,
+        Some(0),
+        "host.native_mail alone: its native mailbox only, minted now",
+    );
+    out.push(sc.finish());
+
+    // 25
+    let mut sc = new(
+        25,
+        "a_natives_put_is_forbidden_unless_its_sender_may_put",
+        "the Station's check (native_put_check): forbidden unless a native of this account, holding control in the Station's copy of the list, whose key signed it, intact, to a current host at that generation; then expired; nothing refused mints a mailbox",
+        Quotas::native(),
+    );
+    sc.native_put(
+        at(1),
+        "evil1",
+        put_refused("forbidden"),
+        "dev-evil, no native of the Station's",
+    );
+    sc.native_put(
+        at(1),
+        "svc1",
+        put_refused("forbidden"),
+        "svc-discord, a service",
+    );
+    sc.native_put(
+        at(1),
+        "n_forged",
+        put_refused("forbidden"),
+        "dev-phone's body signed by dev-desk",
+    );
+    sc.native_put(
+        at(1),
+        "n_tampered",
+        put_refused("forbidden"),
+        "a sealed part its sealed_hash doesn't name",
+    );
+    sc.native_put(
+        at(1),
+        "n_to_b2",
+        put_refused("forbidden"),
+        "host-b at generation 2, not current",
+    );
+    sc.native_put(
+        at(1),
+        "n_to_z",
+        put_refused("forbidden"),
+        "no host of the account",
+    );
+    sc.native_put(
+        at(1),
+        "n_other_account",
+        put_refused("forbidden"),
+        "another account than the one admitted",
+    );
+    sc.native_put(
+        at(1),
+        "n_long",
+        put_refused("expired"),
+        "a lifetime over 24 hours",
+    );
+    sc.native_put(
+        at(10),
+        "n_short",
+        put_refused("expired"),
+        "at its expires_at",
+    );
+    sc.native_put(
+        at(1),
+        "n1",
+        stored(1),
+        "dev-phone, a native holding control",
+    );
+    sc.natives(
+        &["dev-desk"],
+        "dev-phone demoted or removed in the Station's copy of the list",
+    );
+    sc.native_put(
+        at(2),
+        "n2",
+        put_refused("forbidden"),
+        "dev-phone no longer may put",
+    );
+    out.push(sc.finish());
+
+    // 26, 27, 28: the reserve within each limit, in objects.
+    let by_objects = Quota {
+        objects: 16,
+        bytes: 1 << 40,
+    };
+    for (number, name, limit) in [
+        (26, "native_quota_per_sending_native_keeps_a_reserve", 0),
+        (27, "native_quota_per_native_mailbox_keeps_a_reserve", 1),
+        (28, "native_quota_per_account_keeps_a_reserve", 2),
+    ] {
+        let mut q = Quotas {
+            sender: roomy,
+            receiver: roomy,
+            account: roomy,
+        };
+        *[&mut q.sender, &mut q.receiver, &mut q.account][limit] = by_objects;
+        let mut sc = new(
+            number,
+            name,
+            "one limit of 16 objects: 1/16 of it, 1 object (and 4 KiB of its bytes), is reserved for objects of at most 4 KiB as received; 15 tasks (the builder pads each over 4 KiB) take the rest, a 16th task is refused quota, a stop takes the reserve, and the limit itself refuses the next",
+            q,
+        );
+        for i in 1..=15 {
+            sc.native_put(at(1), &format!("big{i}"), stored(i as u64), "");
+        }
+        sc.native_put(
+            at(1),
+            "big16",
+            put_refused("quota"),
+            "a task: never the reserve",
+        );
+        sc.native_put(at(1), "n1", stored(16), "a stop takes the reserve");
+        sc.native_put(at(1), "n2", put_refused("quota"), "the limit itself");
+        out.push(sc.finish());
+    }
+
+    // 29: the account's limit counts every native mailbox.
+    let mut q = Quotas {
+        sender: roomy,
+        receiver: roomy,
+        account: by_objects,
+    };
+    q.account = by_objects;
+    let mut sc = new(
+        29,
+        "native_quota_per_account_counts_every_native_mailbox",
+        "the account's limit of 16 objects over host-a's and host-b's native mailboxes: 8 tasks to host-a and 7 to host-b take all but the reserve; a task is refused, a stop takes the reserve",
+        q,
+    );
+    for i in 1..=8 {
+        sc.native_put(at(1), &format!("big_a{i}"), stored(i as u64), "to host-a");
+    }
+    for i in 1..=7 {
+        sc.native_put(at(1), &format!("big{i}"), stored(i as u64), "to host-b");
+    }
+    sc.native_put(at(1), "big8", put_refused("quota"), "");
+    sc.native_put(
+        at(1),
+        "n_to_a",
+        stored(9),
+        "a small one to host-a takes the reserve",
+    );
+    sc.native_put(at(1), "n1", put_refused("quota"), "the limit itself");
+    out.push(sc.finish());
+
+    // 30: the reserve in bytes.
+    let large = objects.get("big1").to_json().to_string().len() as u64;
+    let small = objects.get("n1").to_json().to_string().len() as u64;
+    assert!(small <= RESERVED_OBJECT_BYTES && large > RESERVED_OBJECT_BYTES);
+    let mut sc = new(
+        30,
+        "native_quota_reserve_in_bytes",
+        "a native mailbox's limit of 16 objects and two tasks' bytes plus 4 KiB: the reserve's 4 KiB of bytes is kept from a third task, and a stop takes it",
+        Quotas {
+            sender: roomy,
+            receiver: Quota {
+                objects: 16,
+                bytes: 2 * large + RESERVED_OBJECT_BYTES,
+            },
+            account: roomy,
+        },
+    );
+    sc.native_put(at(1), "big1", stored(1), "");
+    sc.native_put(at(1), "big2", stored(2), "");
+    sc.native_put(
+        at(1),
+        "big3",
+        put_refused("quota"),
+        "into the reserved bytes",
+    );
+    sc.native_put(at(1), "n1", stored(3), "a stop takes them");
+    out.push(sc.finish());
+
+    // 33: the line itself, at 4,096 and 4,097 bytes.
+    let mut sc = new(
+        33,
+        "a_padded_task_is_large_and_a_stop_small_at_the_4_kib_line",
+        "a sending native's limit of 16 objects: 15 tasks stored; a 16th task, padded over 4 KiB however short its prompt, is refused quota, as is a stop of 4,097 bytes; a stop of exactly 4,096 bytes takes the reserve. The Station tells a task from a stop by size only, and the builder keeps every task over the line (review of row 2)",
+        Quotas {
+            sender: by_objects,
+            receiver: roomy,
+            account: roomy,
+        },
+    );
+    for i in 1..=15 {
+        sc.native_put(at(1), &format!("big{i}"), stored(i as u64), "");
+    }
+    sc.native_put(
+        at(1),
+        "big16",
+        put_refused("quota"),
+        "a task: over the line",
+    );
+    sc.native_put(
+        at(1),
+        "stop_4097",
+        put_refused("quota"),
+        "4,097 bytes: over the line",
+    );
+    sc.native_put(at(1), "stop_4096", stored(16), "4,096 bytes: the reserve's");
+    out.push(sc.finish());
+
+    // 31: the two kinds' quotas apart.
+    let one = Quota {
+        objects: 1,
+        bytes: 1 << 30,
+    };
+    let ones = Quotas {
+        sender: one,
+        receiver: one,
+        account: one,
+    };
+    let mut sc = Scenario::new_with(
+        objects,
+        &KEYS,
+        31,
+        "host_senders_and_natives_quotas_are_apart",
+        "one object at every limit of each kind: a host sender's object and a native's are both stored, each at its own limits; the next of each is refused quota",
+        ones,
+    )
+    .with_natives(ones, &natives);
+    sc.put(at(1), A, "o1", stored(1), "host-a's envelope to host-b");
+    sc.native_put(at(1), "n1", stored(1), "dev-phone's object to host-b");
+    sc.put(at(1), A, "o2", put_refused("quota"), "");
+    sc.native_put(at(1), "n2", put_refused("quota"), "");
+    out.push(sc.finish());
+
+    // 32: a native mailbox's reset.
+    let mut sc = new(
+        32,
+        "a_native_mailbox_resets_on_its_own",
+        "a reset of host-b's native mailbox under a new id loses what it held and leaves host senders' mailbox as it was; the old id is no mailbox now",
+        Quotas::native(),
+    );
+    sc.put(at(1), A, "o1", stored(1), "");
+    sc.native_put(at(1), "n1", stored(1), "");
+    sc.heads_with(at(1), B, true, true, Some(1), "");
+    let old = sc.native_mailbox_id(B);
+    sc.reset_native(
+        B,
+        Reset::NewMailbox,
+        "the Station can't vouch for the native mailbox's positions",
+    );
+    sc.heads_with(at(2), B, true, true, Some(0), "a new id, head 0");
+    sc.sync(
+        at(2),
+        B,
+        &old,
+        0,
+        refused("mailbox_sync_refused"),
+        "the old id",
+    );
+    let host = sc.mailbox_id(B);
+    sc.sync(
+        at(2),
+        B,
+        &host,
+        0,
+        page(1, Some(1)),
+        "host senders' mailbox, as it was",
+    );
+    out.push(sc.finish());
+
+    out
+}
+
+// ----------------------------------------------------------- put checks
+
+/// The Station's copy of the device list: log L of r9-vectors-membership-log
+/// followed by `chain`, labels of r9-vectors-native-envelope's entries,
+/// verified at T0.
+fn native_list(chain: &[&str]) -> atem_client::membership::Membership {
+    use atem_client::membership::{Entry, HostNow, Membership};
+    let v = support::Vectors::load();
+    let file = load("r9-vectors-native-envelope");
+    let by_label: std::collections::BTreeMap<String, Entry> = file["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                s(e, "label").to_owned(),
+                Entry::from_strict(&support::strict(&e["entry"])).unwrap(),
+            )
+        })
+        .collect();
+    let mut entries = v.entries(&["E1", "E2", "E3", "E4", "E5", "E6"]);
+    entries.extend(chain.iter().map(|l| by_label[*l].clone()));
+    let now = HostNow {
+        wall_ms: T0,
+        mono_ms: 1_000,
+        boot_id: "boot-1".into(),
+    };
+    let verified = Membership::verify_chain(ACCOUNT, &v.hash("E1"), &entries, &now).unwrap();
+    assert!(verified.deferred.is_none());
+    verified.membership
+}
+
+/// What `native_put_check` gives a put text on a list.
+fn put_check_verdict(chain: &[&str], call: &str, now: u64) -> Value {
+    use atem_client::host_mail::NativePutCheck;
+    match atem_client::host_mail::native_put_check(&native_list(chain), call.as_bytes(), now) {
+        NativePutCheck::Passed { body, .. } => json!({
+            "verdict": "passed",
+            "device_id": body.fields.device_id,
+            "id": body.fields.id,
+            "recipient": host_json(&body.fields.recipient.host_id, body.fields.recipient.host_trust_gen),
+        }),
+        NativePutCheck::Refused { code, .. } => json!({"verdict": "refused", "code": code.code()}),
+        NativePutCheck::Unread(e) => json!({"verdict": "unread", "code": e.code()}),
+    }
+}
+
+/// The Station's check of a phone's put on its own copy of the device list
+/// (designs/offline-tasks.md §2.2; `native_put_check(list, bytes, now)`):
+/// each forbidden cause, expired, unread, and the puts that pass.
+fn put_checks(objects: &Objects) -> Vec<Value> {
+    const B_LIST: [&str; 3] = ["N7_add_host_b", "N8_enc_b", "N9_add_desk"];
+    let on_b = |more: &[&'static str]| -> Vec<&'static str> {
+        B_LIST.iter().chain(more).copied().collect()
+    };
+    let put = |label: &str| {
+        text(
+            &MailboxPut::new(
+                uuid4(&format!("put check {label}")),
+                objects.get(label).clone(),
+            )
+            .to_json()
+            .unwrap(),
+        )
+    };
+    let passed = |label: &str, device: &str| {
+        let id = s(&objects.get(label).to_json()["body"], "id").to_owned();
+        json!({"verdict": "passed", "device_id": device, "id": id,
+               "recipient": host_json("host-b", 1)})
+    };
+    let refused = |code: &str| json!({"verdict": "refused", "code": code});
+    let at = T0 + MINUTE;
+    // label, note, chain, the put's text, now, what the check gives.
+    type Case<'a> = (&'a str, &'a str, Vec<&'a str>, String, u64, Value);
+    let cases: Vec<Case> = vec![
+        (
+            "passes",
+            "dev-phone (P-256), a native holding control, to host-b, current at generation 1",
+            B_LIST.to_vec(),
+            put("n1"),
+            at,
+            passed("n1", "dev-phone"),
+        ),
+        (
+            "passes_ed25519",
+            "dev-desk (Ed25519), a native holding control",
+            B_LIST.to_vec(),
+            put("d1"),
+            at,
+            passed("d1", "dev-desk"),
+        ),
+        (
+            "not_a_member",
+            "dev-evil: no member entry names it",
+            B_LIST.to_vec(),
+            put("evil1"),
+            at,
+            refused("forbidden"),
+        ),
+        (
+            "a_service",
+            "svc-discord: a member, not a native",
+            B_LIST.to_vec(),
+            put("svc1"),
+            at,
+            refused("forbidden"),
+        ),
+        (
+            "demoted",
+            "dev-phone without control (N10_demote_phone)",
+            on_b(&["N10_demote_phone"]),
+            put("n1"),
+            at,
+            refused("forbidden"),
+        ),
+        (
+            "removed",
+            "dev-phone removed",
+            on_b(&["N10_remove_phone"]),
+            put("n1"),
+            at,
+            refused("forbidden"),
+        ),
+        (
+            "recovery_pending",
+            "dev-newmac's recovery_add still pending: it holds nothing",
+            on_b(&["N10_recovery_newmac"]),
+            put("newmac1"),
+            at,
+            refused("forbidden"),
+        ),
+        (
+            "recovery_approved",
+            "dev-newmac in effect, holding control",
+            on_b(&["N10_recovery_newmac", "N11_approve_newmac"]),
+            put("newmac1"),
+            at,
+            passed("newmac1", "dev-newmac"),
+        ),
+        (
+            "another_devices_signature",
+            "dev-phone's body signed by dev-desk",
+            B_LIST.to_vec(),
+            put("n_forged"),
+            at,
+            refused("forbidden"),
+        ),
+        (
+            "not_intact",
+            "a sealed part its signed sealed_hash doesn't name",
+            B_LIST.to_vec(),
+            put("n_tampered"),
+            at,
+            refused("forbidden"),
+        ),
+        (
+            "recipient_generation",
+            "host-b at generation 2, which the list doesn't hold",
+            B_LIST.to_vec(),
+            put("n_to_b2"),
+            at,
+            refused("forbidden"),
+        ),
+        (
+            "recipient_removed",
+            "host-b removed",
+            on_b(&["N10_remove_host_b"]),
+            put("n1"),
+            at,
+            refused("forbidden"),
+        ),
+        (
+            "recipient_not_yet_added",
+            "log L alone: no host-b",
+            vec![],
+            put("n1"),
+            at,
+            refused("forbidden"),
+        ),
+        (
+            "another_account",
+            "an object naming another account than the list's",
+            B_LIST.to_vec(),
+            put("n_other_account"),
+            at,
+            refused("forbidden"),
+        ),
+        (
+            "a_host_object",
+            "a host sender's envelope on the phone's carrier",
+            B_LIST.to_vec(),
+            put("o1"),
+            at,
+            refused("forbidden"),
+        ),
+        (
+            "expired",
+            "at its expires_at",
+            B_LIST.to_vec(),
+            put("n_short"),
+            T0 + 10 * MINUTE,
+            refused("expired"),
+        ),
+        (
+            "lifetime_too_long",
+            "a lifetime over 24 hours",
+            B_LIST.to_vec(),
+            put("n_long"),
+            at,
+            refused("expired"),
+        ),
+        (
+            "created_at_the_bound_ahead",
+            "created 60 s after the Station's clock: taken",
+            B_LIST.to_vec(),
+            put("n1"),
+            T0 - MAX_CREATED_AHEAD_MS,
+            passed("n1", "dev-phone"),
+        ),
+        (
+            "created_too_far_ahead",
+            "created more than 60 s after the Station's clock: expired, so no far-future object holds a quota (review of row 2, L2)",
+            B_LIST.to_vec(),
+            put("n1"),
+            T0 - MAX_CREATED_AHEAD_MS - 1,
+            refused("expired"),
+        ),
+        (
+            "forbidden_before_expired",
+            "another account, at its expires_at: forbidden first",
+            B_LIST.to_vec(),
+            put("n_other_account"),
+            T0 + HOUR,
+            refused("forbidden"),
+        ),
+        (
+            "unread",
+            "not strict JSON: no frame (the carrier's own refusal)",
+            B_LIST.to_vec(),
+            "{".into(),
+            at,
+            json!({"verdict": "unread", "code": "not_strict"}),
+        ),
+    ];
+    cases
+        .into_iter()
+        .map(|(label, note, chain, call, now, expect)| {
+            assert_eq!(put_check_verdict(&chain, &call, now), expect, "{label}");
+            json!({"label": label, "note": note, "chain": chain, "call": call, "now": now,
+                   "expect": expect})
+        })
+        .collect()
 }
 
 // ----------------------------------------------------------------- file
 
-const NOTE: &str = "The mailbox calls of host-work-v1 §11.5 (rules 1 to 11, agreed with Astation 2026-11-16) as the shared core's builders write them and its readers read them, and scenarios run against the Station's reference mailbox (atem_client::host_mail::reference::ReferenceMailbox). `objects`: the mailbox objects the calls carry ({label, note, object, object_hash, bytes}; `bytes` is the object's compact JSON, what a page carries, and what a put that carries it compact is charged), atem-envelope and atem-result objects sealed and signed by host-a, host-b and host-evil with their r9-vectors-keys host keys (the Station reads the body only and never verifies or opens). `object_hash`: known answers of SHA-256(enc([jcs(body), sig, enc, ct])), sig, enc and ct as decoded bytes, over `object_text` (a copy serialized again is the same object). `calls`: every valid message {name, op, direction, note, fields, wire}: `wire` is the exact text (compact, keys in RFC 8785 order, the builders' order), `direction` the reader that reads it (to_station: a host's call; to_host: a Station's answer; the other refuses it as wrong_message), `fields` what it reads as (a page's object as a value). `invalid`: texts a reader refuses {name, op, reader, code, wire}, one fault each, with the code the reader gives: too_large (over `max_message_bytes`, before any parse), not_strict, wrong_message, unknown_field or malformed. `bounds`: texts at and over the bounds (the message's, and an object's `max_served_object_bytes`) as `wire_fill` recipes ({prefix, fill, count, suffix, bytes}: prefix, count times fill, suffix), `accepts` or a `code`. `heads`: the calling host's mailbox head in heads (rule 6), read with the mailbox (`reader: mailbox`, a host whose welcome lists host.senders) or strictly (`reader: strict`, every other host): `accepts.mailbox` (absent: none announced) or a `code`; heads keeps its 256 KiB bound (`max_heads_bytes`). `scenarios`: event sequences against a fresh reference mailbox of the device list (`link.account_id`, `link.genesis_hash`) with the scenario's `quotas` and current `hosts`, seeded with `seed_hex`: each mailbox_id is the first 16 bytes of SHA-256(enc([\"atem-reference-mailbox-id-v1\", seed, account_id, genesis_hash (32 bytes), host_id, u64(host_trust_gen), u64(n)])) as a lowercase UUID v4 (version 4, variant 10), n counting the mailboxes minted for that receiving host from 0 (a Station mints a random one; the seed makes the vectors reproducible). A Station that mints random ids compares them up to a one-to-one renaming, learned from the heads, the answers and the states: every call names an id announced before it, but one that names an id no mailbox ever had (`only_the_mailboxs_own_host_syncs_and_marks_done`), which stays unknown under any renaming. Events: `call` (the bytes `call`, or the `call_fill` recipe, received at `at` ms on the link of `caller`, of `link`'s account, genesis and connection), `heads` (`heads_base` sent to `caller` at `at`, with `host_senders`), `reset` (of a receiving host's mailbox: `new_mailbox`, or `head_back` to a head under the same id), `hosts` (the Station's copy of the device list moved to these current hosts) and `tick` (the clock at `at`). Each call or heads gives `expect` (the outcome: stored or already_stored at a position, put_refused with a code, dropped with why: the reader's code, page with its through, position and reset, done with removed, refused with the refusal's op, heads with the mailbox announced) and `answer` (the exact text sent back; none when dropped). Every event gives `state` after it: dropped calls, and each mailbox minted (receiving host, mailbox_id, head, stored objects: position, sender, id, object_hash, bytes, expires_at). The model's rules (where §11.5 leaves a choice, its \"reference mailbox's readings\", Atem's, for Astation's agreement): every transition first removes each object whose expires_at is at or before its time; a call the reader refuses is dropped and counted, and the shared put reader refuses (too_large) a put whose object, as received, is over `max_served_object_bytes` (524,013 bytes: 512 KiB less a page's own fields with every number at its largest, so that a page carries the object at every position; a page at position 1 could carry up to 524,073 bytes, but the bound is deliberately position-independent: Atem's reading, for Astation's agreement); a put is forbidden unless the caller is a current host at its link's generation, the body's sender host, of the link's account and genesis, and the recipient a current host at the generation it names; expired at or past its expires_at, with expires_at not after created_at, or more than `max_lifetime_ms` after it; then the key (calling host, body id) in the recipient's mailbox: the same object_hash is already_stored (charged nothing), another id_reused; then the quotas per sending host (its objects in every mailbox), receiving host (its mailbox) and account (every mailbox), in objects and in bytes as received (the object's exact text in the put, not the call's own fields; design II.4.3, \"the encoded wire bytes it received\"); then stored at head + 1, which mints the recipient's mailbox if it has none: a refused put mints none, and a page serves the object compact. A sync or done from a caller that isn't a current host at its link's generation (as for a put), or naming anything but the caller's own mailbox, is refused; a page lists the first stored object after `after` and its through is the position before the next stored object, or the head; with `after` past the head it is the reset page; a done removes what is at its position, if anything. A heads with host_senders mints the caller's mailbox if it has none; heads is the Station's announcement, and checks no current host. A reset to a new mailbox mints the next id and loses everything the old one held; head_back loses what was stored after that head and stores the next object after it.";
+const NOTE: &str = "The mailbox calls of host-work-v1 §11.5 (rules 1 to 11, agreed with Astation 2026-11-16) as the shared core's builders write them and its readers read them, and scenarios run against the Station's reference mailbox (atem_client::host_mail::reference::ReferenceMailbox). `objects`: the mailbox objects the calls carry ({label, note, object, object_hash, bytes}; `bytes` is the object's compact JSON, what a page carries, and what a put that carries it compact is charged), atem-envelope and atem-result objects sealed and signed by host-a, host-b and host-evil with their r9-vectors-keys host keys (the Station reads the body only and never verifies or opens). `object_hash`: known answers of SHA-256(enc([jcs(body), sig, enc, ct])), sig, enc and ct as decoded bytes, over `object_text` (a copy serialized again is the same object). `calls`: every valid message {name, op, direction, note, fields, wire}: `wire` is the exact text (compact, keys in RFC 8785 order, the builders' order), `direction` the reader that reads it (to_station: a host's call; to_host: a Station's answer; the other refuses it as wrong_message), `fields` what it reads as (a page's object as a value). `invalid`: texts a reader refuses {name, op, reader, code, wire}, one fault each, with the code the reader gives: too_large (over `max_message_bytes`, before any parse), not_strict, wrong_message, unknown_field or malformed. `bounds`: texts at and over the bounds (the message's, and an object's `max_served_object_bytes`) as `wire_fill` recipes ({prefix, fill, count, suffix, bytes}: prefix, count times fill, suffix), `accepts` or a `code`. `heads`: the calling host's mailbox head in heads (rule 6), read with the mailbox (`reader: mailbox`, a host whose welcome lists host.senders) or strictly (`reader: strict`, every other host): `accepts.mailbox` (absent: none announced) or a `code`; heads keeps its 256 KiB bound (`max_heads_bytes`). `scenarios`: event sequences against a fresh reference mailbox of the device list (`link.account_id`, `link.genesis_hash`) with the scenario's `quotas` and current `hosts`, seeded with `seed_hex`: each mailbox_id is the first 16 bytes of SHA-256(enc([\"atem-reference-mailbox-id-v1\", seed, account_id, genesis_hash (32 bytes), host_id, u64(host_trust_gen), u64(n)])) as a lowercase UUID v4 (version 4, variant 10), n counting the mailboxes minted for that receiving host from 0 (a Station mints a random one; the seed makes the vectors reproducible). A Station that mints random ids compares them up to a one-to-one renaming, learned from the heads, the answers and the states: every call names an id announced before it, but one that names an id no mailbox ever had (`only_the_mailboxs_own_host_syncs_and_marks_done`), which stays unknown under any renaming. Events: `call` (the bytes `call`, or the `call_fill` recipe, received at `at` ms on the link of `caller`, of `link`'s account, genesis and connection), `heads` (`heads_base` sent to `caller` at `at`, with `host_senders`), `reset` (of a receiving host's mailbox: `new_mailbox`, or `head_back` to a head under the same id), `hosts` (the Station's copy of the device list moved to these current hosts) and `tick` (the clock at `at`). Each call or heads gives `expect` (the outcome: stored or already_stored at a position, put_refused with a code, dropped with why: the reader's code, page with its through, position and reset, done with removed, refused with the refusal's op, heads with the mailbox announced) and `answer` (the exact text sent back; none when dropped). Every event gives `state` after it: dropped calls, and each mailbox minted (receiving host, mailbox_id, head, stored objects: position, sender, id, object_hash, bytes, expires_at). The model's rules (where §11.5 leaves a choice, its \"reference mailbox's readings\", Atem's, for Astation's agreement): every transition first removes each object whose expires_at is at or before its time; a call the reader refuses is dropped and counted, and the shared put reader refuses (too_large) a put whose object, as received, is over `max_served_object_bytes` (524,013 bytes: 512 KiB less a page's own fields with every number at its largest, so that a page carries the object at every position; a page at position 1 could carry up to 524,073 bytes, but the bound is deliberately position-independent: Atem's reading, for Astation's agreement); a put is forbidden unless the caller is a current host at its link's generation, the body's sender host, of the link's account and genesis, and the recipient a current host at the generation it names; expired at or past its expires_at, with expires_at not after created_at, or more than `max_lifetime_ms` after it; then the key (calling host, body id) in the recipient's mailbox: the same object_hash is already_stored (charged nothing), another id_reused; then the quotas per sending host (its objects in every mailbox), receiving host (its mailbox) and account (every mailbox), in objects and in bytes as received (the object's exact text in the put, not the call's own fields; design II.4.3, \"the encoded wire bytes it received\"); then stored at head + 1, which mints the recipient's mailbox if it has none: a refused put mints none, and a page serves the object compact. A sync or done from a caller that isn't a current host at its link's generation (as for a put), or naming anything but the caller's own mailbox, is refused; a page lists the first stored object after `after` and its through is the position before the next stored object, or the head; with `after` past the head it is the reset page; a done removes what is at its position, if anything. A heads with host_senders mints the caller's mailbox if it has none; heads is the Station's announcement, and checks no current host. A reset to a new mailbox mints the next id and loses everything the old one held; head_back loses what was stored after that head and stores the next object after it. Natives' mailboxes (designs/offline-tasks.md §2, agreed with Astation, #120 7689760742, items 1 and 4): `native_objects` are atem-native-envelope objects ({label, note, signed_with, object, object_hash, bytes}) signed by r9-vectors-keys device keys (dev-phone P-256, dev-desk Ed25519, dev-evil, dev-newmac, and svc-discord, a service) and sealed to host-a-enc-1 or host-b-enc-1; small ones are stops (a complete) of at most 4 KiB as received, the big ones tasks as the builder seals them, padded with the fewest spaces that put the object over 4 KiB (review of row 2: the Station tells a task from a stop by size only, so every task's object is over 4 KiB and the reserve stays free for a cancel or an interrupt, and a complete whose result is small (a complete with a large result is over 4 KiB and gets no reserve); Atem's proposal, for Astation's agreement), and stop_4096 and stop_4097 stops of exactly 4,096 and 4,097 bytes as received, either side of the line. Each receiving host has a second mailbox, its native mailbox, with its own ids (`native_mailbox_id_label` in place of the host mailbox's label), positions, quotas and announcement: objects are routed by type, a phone's put of a native's object (`native_put` events: the mailbox_put frame `call` its HTTPS carrier received at `at`, from a caller the Station admitted for this account) to its recipient's native mailbox, a host link's put of one forbidden, a phone's put of anything else forbidden; a put the reader refuses is dropped, no frame (too_large is HTTP 413 there). A phone's put is forbidden unless its object names this account and genesis, its sender is one of the Station's natives (`natives`: current native members holding control, each with its r9-vectors-keys auth key; `natives` events move them) and its signature verifies with that key over enc([\"atem-native-envelope-v1\", jcs(body)]) with its sealed_hash naming enc and ct, and its recipient is a current host at the generation it names; then expired as a host's, or when its created_at is more than 60 s after the Station's clock (no far-future object holds a quota; review of row 2, L2); then the key (device_id, id) in the native mailbox (the same object_hash already_stored, another id_reused); then natives' quotas (a scenario's `native_quotas`, else `native_quotas`: per sending native in every native mailbox, per native mailbox, per account's native mailboxes, apart from host senders'), each keeping a reserve within the limit (`native_reserve`): objects // 16 objects and that many x 4 KiB of bytes that only an object of at most 4 KiB as received may take, so a larger object may use the limit less the reserve and a small one the whole limit (Astation's reserve as its Station computes it, offline-tasks.md §2.3; the arithmetic is Atem's reading, for Astation's confirmation); then stored at head + 1, minting the native mailbox. `heads` events with `native_mail` add the caller's own native mailbox head (`native_mailbox`), minted then, as `host_senders` adds `mailbox`; sync and done name either of the caller's own two mailboxes; `reset` events with `kind: native` reset a native mailbox alone. A state lists `native_mailboxes` once there is one. `heads` cases read with `native_mail` (a host that announced host.native_mail) or `both` take `native_mailbox`; every other reader refuses it. `put_checks`: native_put_check(list, put text, now), the Station's own check on its copy of the device list (log L followed by `chain`, labels of r9-vectors-native-envelope's entries, verified at T0): `expect` passed (device_id, id, recipient), refused with its code, or unread with the reader's code.";
 
 fn mailbox_call_vectors() -> Value {
     let objects = Objects::make();
@@ -2707,12 +3978,20 @@ fn mailbox_call_vectors() -> Value {
         "seed_hex": hex(&seed()),
         "heads_base": text(&heads_base().to_json().unwrap()),
         "objects": objects.file(),
+        "native_objects": objects.native_file(),
+        "native_quotas": quotas_json(&Quotas::native()),
+        "native_reserve": {
+            "reserved_object_bytes": RESERVED_OBJECT_BYTES,
+            "divisor": atem_client::host_mail::reference::RESERVE_DIVISOR,
+        },
+        "native_mailbox_id_label": "atem-reference-native-mailbox-id-v1",
         "object_hash": object_hash_cases(&objects),
         "calls": calls,
         "invalid": invalid,
         "bounds": bounds(&objects),
         "heads": heads_cases(),
         "scenarios": scenarios(&objects),
+        "put_checks": put_checks(&objects),
     });
     // Every invalid text is refused as the case says, while it is written.
     for case in file["invalid"].as_array().unwrap() {
@@ -2773,12 +4052,17 @@ fn mailbox_calls_file_is_what_the_shared_core_makes() {
             "seed_hex",
             "heads_base",
             "objects",
+            "native_objects",
+            "native_quotas",
+            "native_reserve",
+            "native_mailbox_id_label",
             "object_hash",
             "calls",
             "invalid",
             "bounds",
             "heads",
             "scenarios",
+            "put_checks",
         ])
     );
     assert_eq!(
@@ -2877,14 +4161,7 @@ fn mailbox_heads_forms() {
         let got = read_heads(s(case, "reader"), wire.as_bytes());
         match case.get("code") {
             Some(code) => assert!(same_code(got.map(drop), code.as_str().unwrap()), "{name}"),
-            None => assert_eq!(
-                got.unwrap(),
-                case["accepts"]
-                    .get("mailbox")
-                    .cloned()
-                    .unwrap_or(Value::Null),
-                "{name}"
-            ),
+            None => assert_eq!(got.unwrap(), case["accepts"], "{name}"),
         }
     }
 }
@@ -2905,6 +4182,16 @@ fn mailbox_object_hash_known_answers() {
         let object = SignedObject::parse(text(&v["object"]).as_bytes()).unwrap();
         assert_eq!(object_hash(&object).to_hex(), s(v, "object_hash"));
         assert_eq!(object.to_json().to_string().len() as u64, u(v, "bytes"));
+    }
+    // Natives' objects: each reads as one, signed by the key it names.
+    let keys = Keys::load();
+    for v in file["native_objects"].as_array().unwrap() {
+        let object = SignedObject::parse(text(&v["object"]).as_bytes()).unwrap();
+        assert!(atem_client::host_mail::NativeBody::from_object(&object).is_ok());
+        assert_eq!(object_hash(&object).to_hex(), s(v, "object_hash"));
+        assert_eq!(object.to_json().to_string().len() as u64, u(v, "bytes"));
+        let signer = s(v, "signed_with").trim_end_matches("/auth");
+        object.verify(&keys.public(signer)).unwrap();
     }
     // The served bound: a page with every field at its largest and an
     // object of exactly that many bytes is 512 KiB.
@@ -2939,6 +4226,14 @@ fn mailbox_scenarios_against_the_reference_mailbox() {
         )
         .unwrap()
         .list_moved(hosts_of(&sc["hosts"]));
+        // Natives' quotas and the Station's natives, where the scenario
+        // names them.
+        if let Some(q) = sc.get("native_quotas") {
+            m = m.with_native_quotas(quotas_of(q));
+        }
+        if let Some(natives) = sc.get("natives") {
+            m = m.natives_moved(natives_of(&KEYS, &strs(natives)));
+        }
         for (n, e) in sc["events"].as_array().unwrap().iter().enumerate() {
             let what = format!("{name} event {n}");
             match s(e, "event") {
@@ -2956,12 +4251,24 @@ fn mailbox_scenarios_against_the_reference_mailbox() {
                     );
                     m = t.next;
                 }
+                "native_put" => {
+                    let t = m.native_put(s(e, "call").as_bytes(), u(e, "at"));
+                    assert_eq!(outcome_json(&t.outcome), e["expect"], "{what}");
+                    assert_eq!(
+                        t.answer.as_ref().map(text),
+                        e.get("answer").map(|a| a.as_str().unwrap().to_owned()),
+                        "{what}"
+                    );
+                    m = t.next;
+                }
+                "natives" => m = m.natives_moved(natives_of(&KEYS, &strs(&e["natives"]))),
                 "heads" => {
                     let t = m
-                        .heads(
+                        .heads_with(
                             &link_of(&e["caller"]),
                             &base,
                             e["host_senders"].as_bool().unwrap(),
+                            e.get("native_mail") == Some(&json!(true)),
                             u(e, "at"),
                         )
                         .unwrap();
@@ -2976,8 +4283,12 @@ fn mailbox_scenarios_against_the_reference_mailbox() {
                             head: u(other, "head_back"),
                         },
                     };
+                    let kind = match e.get("kind").and_then(Value::as_str) {
+                        Some("native") => MailboxKind::Native,
+                        _ => MailboxKind::Host,
+                    };
                     m = m
-                        .reset(s(e, "host_id"), u(e, "host_trust_gen"), reset)
+                        .reset_of(kind, s(e, "host_id"), u(e, "host_trust_gen"), reset)
                         .unwrap();
                 }
                 "hosts" => m = m.list_moved(hosts_of(&e["hosts"])),
@@ -3037,6 +4348,73 @@ fn mailbox_scenarios_cover_every_outcome() {
     }
     assert_eq!(
         kinds,
-        BTreeSet::from(["call", "heads", "reset", "hosts", "tick"].map(String::from))
+        BTreeSet::from(
+            [
+                "call",
+                "heads",
+                "reset",
+                "hosts",
+                "tick",
+                "native_put",
+                "natives"
+            ]
+            .map(String::from)
+        )
     );
+}
+
+/// The Station's check of a phone's put on its own copy of the device
+/// list, every case as the file says.
+#[test]
+fn native_put_checks_on_the_stations_list() {
+    let file = file();
+    let mut verdicts = BTreeSet::new();
+    for case in file["put_checks"].as_array().unwrap() {
+        let chain = strs(&case["chain"]);
+        let got = put_check_verdict(&chain, s(case, "call"), u(case, "now"));
+        assert_eq!(got, case["expect"], "{}", case["label"]);
+        verdicts.insert(format!(
+            "{} {}",
+            s(&got, "verdict"),
+            got.get("code").and_then(Value::as_str).unwrap_or("")
+        ));
+    }
+    for want in [
+        "passed ",
+        "refused forbidden",
+        "refused expired",
+        "unread not_strict",
+    ] {
+        assert!(verdicts.contains(want), "no put check gives {want}");
+    }
+    // The natives' starting figures and the reserve, as the model has them.
+    assert_eq!(quotas_of(&file["native_quotas"]), Quotas::native());
+    assert_eq!(
+        u(&file["native_reserve"], "reserved_object_bytes"),
+        RESERVED_OBJECT_BYTES
+    );
+    assert_eq!(
+        file["native_mailbox_id_label"],
+        "atem-reference-native-mailbox-id-v1"
+    );
+    // A native mailbox id, from its own label.
+    assert_ne!(
+        native_mailbox_id(&seed(), ACCOUNT, &genesis_hash(), "host-b", 1, 0),
+        atem_client::host_mail::reference::mailbox_id(
+            &seed(),
+            ACCOUNT,
+            &genesis_hash(),
+            "host-b",
+            1,
+            0
+        )
+    );
+}
+
+fn strs(v: &Value) -> Vec<&str> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect()
 }

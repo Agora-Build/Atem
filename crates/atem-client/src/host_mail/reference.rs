@@ -80,8 +80,38 @@
 //!   under the same id (what it stored after that head is lost), the fault
 //!   a host reads as a reset when a head comes below its cursor.
 //!
-//! **Not modelled:** reserved capacity for small control objects (rule 3:
-//! the Station's own, from the body's `type` and the object's size),
+//! **Natives' mailboxes** (designs/offline-tasks.md §2, agreed with
+//! Astation, #120 7689760742, items 1 and 4): a second mailbox per receiving
+//! host, its **native mailbox** ([`MailboxKind::Native`]), with its own
+//! `mailbox_id` ([`native_mailbox_id`]), positions, quotas and
+//! announcement (`heads.native_mailbox`, only on a connection whose host
+//! announced `host.native_mail`: [`ReferenceMailbox::heads_with`]). Objects
+//! are routed by their `type` only: a phone's put
+//! ([`ReferenceMailbox::native_put`], the `mailbox_put` frame on its HTTPS
+//! carrier) of an `atem-native-envelope` goes to its recipient's native
+//! mailbox, and a host link's put of one is `forbidden`, as is a phone's put
+//! of anything else. A phone's put is checked by [`check_native_put`] (the
+//! Station's [`super::native_put_check`]) on the Station's copy of the
+//! device list as last given ([`ReferenceMailbox::list_moved`],
+//! [`ReferenceMailbox::natives_moved`]): `forbidden` unless its sender is a
+//! current native holding `control` whose key signed it, intact, of this
+//! account, to a current host at the generation it names; `expired` as rule
+//! 3; then the key `(device_id, id)` within the native mailbox (the same
+//! object stored already, `id_reused` otherwise); then natives' quotas
+//! ([`Quotas::native`]: per sending native in every native mailbox, per
+//! native mailbox and per account's native mailboxes, apart from host
+//! senders'), each keeping a **reserve within the limit**
+//! ([`native_room`]): 1/16 of its objects and that many × 4 KiB of its
+//! bytes, which only an object of at most 4 KiB as received may take (a
+//! `cancel` or `interrupt`, or a `complete` whose result is small: the
+//! builder pads every task over 4 KiB, so a full queue of tasks never
+//! blocks them; Astation's reserve as its Station computes it, §2.3). Sync and done come
+//! only from the receiving host's own link and name one of its two
+//! mailboxes. A put the reader refuses is dropped (on the phone's carrier:
+//! no frame, `too_large` HTTP 413).
+//!
+//! **Not modelled:** reserved capacity for host senders' small control
+//! objects (rule 3: the Station's own, from the object's size),
 //! answering within 30 seconds (rule 8), when `heads` goes (rule 6: on each
 //! connection, every 30 seconds and at once when an object is stored; here
 //! [`ReferenceMailbox::heads`] is asked for), and persistence.
@@ -94,10 +124,11 @@ use super::mailbox::{
     MailboxPutRefused, MailboxRefusedCall, MailboxStored, MailboxSync, MailboxSyncResult,
     MailboxToStation, PutRefusal,
 };
+use super::native::{NativeSenders, check_native_put};
 use super::{MailBody, object_hash};
 use crate::control::ledger::LinkAssociation;
 use crate::control::relay::{Heads, HeadsWithMailbox, MailboxHead, RefusalCode, RelayError};
-use crate::domain::REFERENCE_MAILBOX_ID;
+use crate::domain::{REFERENCE_MAILBOX_ID, REFERENCE_NATIVE_MAILBOX_ID};
 use crate::encoding::{Hash32, enc, u64_field};
 use crate::membership::Membership;
 use crate::signed::SignedObject;
@@ -144,6 +175,65 @@ impl Default for Quotas {
             },
         }
     }
+}
+
+impl Quotas {
+    /// Natives' starting figures (designs/offline-tasks.md §2.3, agreed
+    /// with Astation, #120 7689760742, item 4), apart from host senders':
+    /// 64 objects or 16 MiB per sending native in every native mailbox, 256
+    /// or 64 MiB per native mailbox, 512 or 128 MiB per account's native
+    /// mailboxes; each with its reserve ([`native_room`]).
+    pub fn native() -> Self {
+        const MIB: u64 = 1024 * 1024;
+        Quotas {
+            sender: Quota {
+                objects: 64,
+                bytes: 16 * MIB,
+            },
+            receiver: Quota {
+                objects: 256,
+                bytes: 64 * MIB,
+            },
+            account: Quota {
+                objects: 512,
+                bytes: 128 * MIB,
+            },
+        }
+    }
+}
+
+/// An object of at most this many bytes as received may take a native
+/// limit's reserve (designs/offline-tasks.md §2.3): a stop's size.
+pub const RESERVED_OBJECT_BYTES: u64 = 4 * 1024;
+
+/// A native limit keeps 1/this of its objects in reserve.
+pub const RESERVE_DIVISOR: u64 = 16;
+
+/// The part of a native limit an object of `bytes` (as received) may use
+/// (designs/offline-tasks.md §2.3): all of it for an object of at most
+/// [`RESERVED_OBJECT_BYTES`]; for a larger one, the limit less its reserve,
+/// `objects / 16` objects (rounded down) and that many × 4 KiB of bytes.
+pub fn native_room(quota: Quota, bytes: u64) -> Quota {
+    if bytes <= RESERVED_OBJECT_BYTES {
+        return quota;
+    }
+    let reserve = quota.objects / RESERVE_DIVISOR;
+    Quota {
+        objects: quota.objects - reserve,
+        bytes: quota
+            .bytes
+            .saturating_sub(reserve.saturating_mul(RESERVED_OBJECT_BYTES)),
+    }
+}
+
+/// Which of a receiving host's two mailboxes (designs/offline-tasks.md
+/// §2.1): host senders' (`atem-envelope`, `atem-result`) or natives'
+/// (`atem-native-envelope`). Neither kind's objects are ever stored in the
+/// other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MailboxKind {
+    Host,
+    Native,
 }
 
 /// What is stored against a limit: objects and their encoded bytes.
@@ -252,8 +342,12 @@ pub enum Outcome {
     /// `mailbox_sync_refused` or `mailbox_done_refused`, `forbidden`.
     Refused(MailboxRefusedCall),
     /// A `heads`, with the caller's mailbox head when it lists
-    /// `host.senders`.
-    Heads { mailbox: Option<MailboxHead> },
+    /// `host.senders`, and its native mailbox head when it lists
+    /// `host.native_mail`.
+    Heads {
+        mailbox: Option<MailboxHead>,
+        native_mailbox: Option<MailboxHead>,
+    },
 }
 
 /// The next state, what to send (built by the shared core's builders; none
@@ -286,8 +380,9 @@ pub enum ModelError {
 /// A stored object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stored {
-    /// The calling host that put it: the first half of its key and the
-    /// sending host its quota counts.
+    /// The calling host that put it (a native mailbox's: the native device
+    /// that signed it): the first half of its key and the sender its quota
+    /// counts.
     sender: String,
     /// Its body's `id`: the second half of its key.
     id: String,
@@ -324,15 +419,21 @@ pub struct ReferenceMailbox {
     account_id: String,
     genesis_hash: Hash32,
     quotas: Quotas,
+    native_quotas: Quotas,
     seed: [u8; 32],
     hosts: CurrentHosts,
-    /// By receiving `(host_id, host_trust_gen)`.
-    mailboxes: BTreeMap<(String, u64), Mailbox>,
-    /// How many `mailbox_id`s each receiving host has had.
-    minted: BTreeMap<(String, u64), u64>,
+    natives: NativeSenders,
+    /// By kind and receiving `(host_id, host_trust_gen)`.
+    mailboxes: BTreeMap<MailboxKey, Mailbox>,
+    /// How many `mailbox_id`s each receiving host's mailbox of each kind
+    /// has had.
+    minted: BTreeMap<MailboxKey, u64>,
     /// Calls dropped unanswered.
     dropped: u64,
 }
+
+/// A mailbox's kind and its receiving `(host_id, host_trust_gen)`.
+type MailboxKey = (MailboxKind, String, u64);
 
 /// The `mailbox_id` a reference mailbox seeded with `seed` mints for the
 /// `n`th mailbox (from 0) of a receiving host: the first 16 bytes of
@@ -349,8 +450,50 @@ pub fn mailbox_id(
     host_trust_gen: u64,
     n: u64,
 ) -> String {
+    minted_id(
+        REFERENCE_MAILBOX_ID,
+        seed,
+        account_id,
+        genesis_hash,
+        host_id,
+        host_trust_gen,
+        n,
+    )
+}
+
+/// The `mailbox_id` of a receiving host's `n`th native mailbox: as
+/// [`mailbox_id`] under its own label, `atem-reference-native-mailbox-id-v1`,
+/// so the two kinds' ids never meet.
+pub fn native_mailbox_id(
+    seed: &[u8; 32],
+    account_id: &str,
+    genesis_hash: &Hash32,
+    host_id: &str,
+    host_trust_gen: u64,
+    n: u64,
+) -> String {
+    minted_id(
+        REFERENCE_NATIVE_MAILBOX_ID,
+        seed,
+        account_id,
+        genesis_hash,
+        host_id,
+        host_trust_gen,
+        n,
+    )
+}
+
+fn minted_id(
+    label: &str,
+    seed: &[u8; 32],
+    account_id: &str,
+    genesis_hash: &Hash32,
+    host_id: &str,
+    host_trust_gen: u64,
+    n: u64,
+) -> String {
     let digest = Hash32::of(&enc(&[
-        REFERENCE_MAILBOX_ID.as_bytes(),
+        label.as_bytes(),
         seed,
         account_id.as_bytes(),
         &genesis_hash.0,
@@ -382,8 +525,10 @@ impl ReferenceMailbox {
             account_id: account_id.to_owned(),
             genesis_hash,
             quotas,
+            native_quotas: Quotas::native(),
             seed,
             hosts: CurrentHosts::default(),
+            natives: NativeSenders::default(),
             mailboxes: BTreeMap::new(),
             minted: BTreeMap::new(),
             dropped: 0,
@@ -402,6 +547,33 @@ impl ReferenceMailbox {
         self.quotas
     }
 
+    /// Natives' quotas ([`Quotas::native`] unless given).
+    pub fn native_quotas(&self) -> Quotas {
+        self.native_quotas
+    }
+
+    /// The same model with natives' `quotas`.
+    pub fn with_native_quotas(&self, quotas: Quotas) -> Self {
+        let mut next = self.clone();
+        next.native_quotas = quotas;
+        next
+    }
+
+    /// The Station's natives holding `control`, as last given.
+    pub fn natives(&self) -> &NativeSenders {
+        &self.natives
+    }
+
+    /// The Station's copy of the device list moved for natives' puts:
+    /// checked against `natives` from now on (with
+    /// [`ReferenceMailbox::list_moved`]'s hosts). Mailboxes stay as they
+    /// are.
+    pub fn natives_moved(&self, natives: NativeSenders) -> Self {
+        let mut next = self.clone();
+        next.natives = natives;
+        next
+    }
+
     /// The Station's copy of the device list, as last given.
     pub fn hosts(&self) -> &CurrentHosts {
         &self.hosts
@@ -417,15 +589,41 @@ impl ReferenceMailbox {
 
     /// Every receiving host with a mailbox, by host id and generation.
     pub fn receivers(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.receivers_of(MailboxKind::Host)
+    }
+
+    /// Every receiving host with a native mailbox.
+    pub fn native_receivers(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.receivers_of(MailboxKind::Native)
+    }
+
+    /// Every receiving host with a mailbox of `kind`.
+    pub fn receivers_of(&self, kind: MailboxKind) -> impl Iterator<Item = (&str, u64)> {
         self.mailboxes
             .keys()
-            .map(|(host_id, host_trust_gen)| (host_id.as_str(), *host_trust_gen))
+            .filter(move |key| key.0 == kind)
+            .map(|(_, host_id, host_trust_gen)| (host_id.as_str(), *host_trust_gen))
     }
 
     /// The mailbox of a receiving host, if one was minted: its id and head.
     pub fn mailbox(&self, host_id: &str, host_trust_gen: u64) -> Option<MailboxHead> {
+        self.mailbox_of(MailboxKind::Host, host_id, host_trust_gen)
+    }
+
+    /// The native mailbox of a receiving host, if one was minted.
+    pub fn native_mailbox(&self, host_id: &str, host_trust_gen: u64) -> Option<MailboxHead> {
+        self.mailbox_of(MailboxKind::Native, host_id, host_trust_gen)
+    }
+
+    /// The mailbox of `kind` of a receiving host, if one was minted.
+    pub fn mailbox_of(
+        &self,
+        kind: MailboxKind,
+        host_id: &str,
+        host_trust_gen: u64,
+    ) -> Option<MailboxHead> {
         self.mailboxes
-            .get(&(host_id.to_owned(), host_trust_gen))
+            .get(&(kind, host_id.to_owned(), host_trust_gen))
             .map(|m| MailboxHead {
                 mailbox_id: m.mailbox_id.clone(),
                 head: m.head,
@@ -434,8 +632,23 @@ impl ReferenceMailbox {
 
     /// The objects stored in a receiving host's mailbox, by position.
     pub fn stored(&self, host_id: &str, host_trust_gen: u64) -> Vec<StoredView> {
+        self.stored_of(MailboxKind::Host, host_id, host_trust_gen)
+    }
+
+    /// The objects stored in a receiving host's native mailbox.
+    pub fn native_stored(&self, host_id: &str, host_trust_gen: u64) -> Vec<StoredView> {
+        self.stored_of(MailboxKind::Native, host_id, host_trust_gen)
+    }
+
+    /// The objects stored in a receiving host's mailbox of `kind`.
+    pub fn stored_of(
+        &self,
+        kind: MailboxKind,
+        host_id: &str,
+        host_trust_gen: u64,
+    ) -> Vec<StoredView> {
         self.mailboxes
-            .get(&(host_id.to_owned(), host_trust_gen))
+            .get(&(kind, host_id.to_owned(), host_trust_gen))
             .map(|m| {
                 m.objects
                     .iter()
@@ -454,22 +667,42 @@ impl ReferenceMailbox {
 
     /// What a sending host has stored, in every mailbox.
     pub fn sender_usage(&self, host_id: &str) -> Usage {
-        self.usage(|_, stored| stored.sender == host_id)
+        self.usage(MailboxKind::Host, |_, stored| stored.sender == host_id)
     }
 
     /// What a receiving host's mailbox holds.
     pub fn receiver_usage(&self, host_id: &str, host_trust_gen: u64) -> Usage {
-        self.usage(|key, _| key.0 == host_id && key.1 == host_trust_gen)
+        self.usage(MailboxKind::Host, |key, _| {
+            key.1 == host_id && key.2 == host_trust_gen
+        })
     }
 
     /// What this device list's mailboxes hold.
     pub fn account_usage(&self) -> Usage {
-        self.usage(|_, _| true)
+        self.usage(MailboxKind::Host, |_, _| true)
     }
 
-    fn usage(&self, counts: impl Fn(&(String, u64), &Stored) -> bool) -> Usage {
+    /// What a native device has stored, in every native mailbox.
+    pub fn native_sender_usage(&self, device_id: &str) -> Usage {
+        self.usage(MailboxKind::Native, |_, stored| stored.sender == device_id)
+    }
+
+    /// What a receiving host's native mailbox holds.
+    pub fn native_receiver_usage(&self, host_id: &str, host_trust_gen: u64) -> Usage {
+        self.usage(MailboxKind::Native, |key, _| {
+            key.1 == host_id && key.2 == host_trust_gen
+        })
+    }
+
+    /// What this device list's native mailboxes hold.
+    pub fn native_account_usage(&self) -> Usage {
+        self.usage(MailboxKind::Native, |_, _| true)
+    }
+
+    /// What the mailboxes of `kind` hold, of the objects `counts` takes.
+    fn usage(&self, kind: MailboxKind, counts: impl Fn(&MailboxKey, &Stored) -> bool) -> Usage {
         let mut usage = Usage::default();
-        for (key, mailbox) in &self.mailboxes {
+        for (key, mailbox) in self.mailboxes.iter().filter(|(key, _)| key.0 == kind) {
             for stored in mailbox.objects.values() {
                 if counts(key, stored) {
                     usage.add(stored.bytes);
@@ -517,26 +750,63 @@ impl ReferenceMailbox {
         host_senders: bool,
         now_ms: u64,
     ) -> Result<MailboxTransition, ModelError> {
+        self.heads_with(caller, heads, host_senders, false, now_ms)
+    }
+
+    /// [`ReferenceMailbox::heads`] on a connection whose host announced
+    /// `host.senders` (`host_senders`) and `host.native_mail`
+    /// (`native_mail`): each announcement adds the caller's own mailbox of
+    /// its kind (minted then if it had none; designs/offline-tasks.md §2.4).
+    pub fn heads_with(
+        &self,
+        caller: &LinkAssociation,
+        heads: &Heads,
+        host_senders: bool,
+        native_mail: bool,
+        now_ms: u64,
+    ) -> Result<MailboxTransition, ModelError> {
         self.check_caller(caller)?;
         let mut next = self.tick(now_ms);
-        let mailbox = host_senders.then(|| {
-            let m = next.mailbox_or_mint(&caller.host_id, caller.host_trust_gen);
-            MailboxHead {
-                mailbox_id: m.mailbox_id.clone(),
-                head: m.head,
-            }
-        });
+        let mut head_of = |kind, announced: bool| {
+            announced.then(|| {
+                let m = next.mailbox_or_mint(kind, &caller.host_id, caller.host_trust_gen);
+                MailboxHead {
+                    mailbox_id: m.mailbox_id.clone(),
+                    head: m.head,
+                }
+            })
+        };
+        let mailbox = head_of(MailboxKind::Host, host_senders);
+        let native_mailbox = head_of(MailboxKind::Native, native_mail);
         let answer = HeadsWithMailbox {
             heads: heads.clone(),
             mailbox: mailbox.clone(),
+            native_mailbox: native_mailbox.clone(),
         }
         .to_json()
         .map_err(ModelError::Heads)?;
         Ok(MailboxTransition {
             next,
             answer: Some(answer),
-            outcome: Outcome::Heads { mailbox },
+            outcome: Outcome::Heads {
+                mailbox,
+                native_mailbox,
+            },
         })
+    }
+
+    /// A phone's put (designs/offline-tasks.md §2.2): the `mailbox_put`
+    /// frame `bytes` its HTTPS carrier received at `now_ms`, from a caller
+    /// the Station admitted for this device list (check 1, the carrier's own;
+    /// the Station hands each account's puts to its own model). The answer
+    /// is the same frames as a host's put; a put the reader refuses has none
+    /// (`too_large` is HTTP 413 on that carrier).
+    pub fn native_put(&self, bytes: &[u8], now_ms: u64) -> MailboxTransition {
+        let next = self.tick(now_ms);
+        match MailboxPut::decode(bytes) {
+            Ok(put) => next.put_native(put, now_ms),
+            Err(error) => next.drop_call(Dropped::Unread(error)),
+        }
     }
 
     /// A reset of a receiving host's mailbox (rule 7).
@@ -546,7 +816,19 @@ impl ReferenceMailbox {
         host_trust_gen: u64,
         reset: Reset,
     ) -> Result<Self, ModelError> {
-        let key = (host_id.to_owned(), host_trust_gen);
+        self.reset_of(MailboxKind::Host, host_id, host_trust_gen, reset)
+    }
+
+    /// A reset of a receiving host's mailbox of `kind` (rule 7; a native
+    /// mailbox's on its own, designs/offline-tasks.md §2.1).
+    pub fn reset_of(
+        &self,
+        kind: MailboxKind,
+        host_id: &str,
+        host_trust_gen: u64,
+        reset: Reset,
+    ) -> Result<Self, ModelError> {
+        let key = (kind, host_id.to_owned(), host_trust_gen);
         let mut next = self.clone();
         let head = next
             .mailboxes
@@ -612,22 +894,31 @@ impl ReferenceMailbox {
         }
     }
 
-    fn mint(&mut self, key: &(String, u64)) -> String {
+    fn mint(&mut self, key: &MailboxKey) -> String {
         let n = self.minted.entry(key.clone()).or_default();
-        let id = mailbox_id(
+        let mint = match key.0 {
+            MailboxKind::Host => mailbox_id,
+            MailboxKind::Native => native_mailbox_id,
+        };
+        let id = mint(
             &self.seed,
             &self.account_id,
             &self.genesis_hash,
-            &key.0,
-            key.1,
+            &key.1,
+            key.2,
             *n,
         );
         *n += 1;
         id
     }
 
-    fn mailbox_or_mint(&mut self, host_id: &str, host_trust_gen: u64) -> &mut Mailbox {
-        let key = (host_id.to_owned(), host_trust_gen);
+    fn mailbox_or_mint(
+        &mut self,
+        kind: MailboxKind,
+        host_id: &str,
+        host_trust_gen: u64,
+    ) -> &mut Mailbox {
+        let key = (kind, host_id.to_owned(), host_trust_gen);
         if !self.mailboxes.contains_key(&key) {
             let mailbox_id = self.mint(&key);
             self.mailboxes.insert(
@@ -642,21 +933,34 @@ impl ReferenceMailbox {
         self.mailboxes.get_mut(&key).expect("inserted above")
     }
 
-    /// The caller's own mailbox, when `mailbox_id` names it and the caller
-    /// is a current host of the list at its link's generation (rule 1, as
-    /// for a put).
-    fn own(&self, caller: &LinkAssociation, mailbox_id: &str) -> Option<(String, u64)> {
-        let key = (caller.host_id.clone(), caller.host_trust_gen);
-        let named = self
-            .mailboxes
-            .get(&key)
-            .is_some_and(|m| m.mailbox_id == mailbox_id);
-        (named && self.hosts.is_current(&key.0, key.1)).then_some(key)
+    /// The caller's own mailbox of either kind, when `mailbox_id` names it
+    /// and the caller is a current host of the list at its link's
+    /// generation (rule 1, as for a put; designs/offline-tasks.md §2.4: its
+    /// own two mailboxes).
+    fn own(&self, caller: &LinkAssociation, mailbox_id: &str) -> Option<MailboxKey> {
+        if !self
+            .hosts
+            .is_current(&caller.host_id, caller.host_trust_gen)
+        {
+            return None;
+        }
+        [MailboxKind::Host, MailboxKind::Native]
+            .into_iter()
+            .map(|kind| (kind, caller.host_id.clone(), caller.host_trust_gen))
+            .find(|key| {
+                self.mailboxes
+                    .get(key)
+                    .is_some_and(|m| m.mailbox_id == mailbox_id)
+            })
     }
 
     /// Rules 1 and 3.
     fn put(mut self, caller: &LinkAssociation, put: MailboxPut, now_ms: u64) -> MailboxTransition {
-        let (_, body) = put.mail().expect("the reader read the body");
+        // A native's object on a host link: never stored by a host
+        // (designs/offline-tasks.md §2.1).
+        let Ok((_, body)) = put.mail() else {
+            return refuse_put(self, &put, PutRefusal::Forbidden);
+        };
         // Charged as received (design II.4.3); the reader bounded it.
         let bytes = put.object_bytes().len() as u64;
         let refuse = |next: ReferenceMailbox, code: PutRefusal| MailboxTransition {
@@ -688,14 +992,12 @@ impl ReferenceMailbox {
             return refuse(self, PutRefusal::Forbidden);
         }
         // Passed, or times no receiver takes (Atem's reading, agreed).
-        if now_ms >= body.expires_at
-            || body.expires_at <= body.created_at
-            || body.expires_at - body.created_at > MAX_LIFETIME_MS
-        {
+        if put_times_refused(body.created_at, body.expires_at, now_ms) {
             return refuse(self, PutRefusal::Expired);
         }
         let hash = object_hash(put.object());
         let recipient = (
+            MailboxKind::Host,
             body.recipient.host_id.clone(),
             body.recipient.host_trust_gen,
         );
@@ -724,14 +1026,14 @@ impl ReferenceMailbox {
             .sender_usage(&caller.host_id)
             .over(self.quotas.sender, bytes)
             || self
-                .receiver_usage(&recipient.0, recipient.1)
+                .receiver_usage(&recipient.1, recipient.2)
                 .over(self.quotas.receiver, bytes)
             || self.account_usage().over(self.quotas.account, bytes)
         {
             return refuse(self, PutRefusal::Quota);
         }
         let answer = stored_answer(&put, &body);
-        let mailbox = self.mailbox_or_mint(&recipient.0, recipient.1);
+        let mailbox = self.mailbox_or_mint(MailboxKind::Host, &recipient.1, recipient.2);
         let position = mailbox.head + 1;
         mailbox.head = position;
         mailbox.objects.insert(
@@ -745,6 +1047,85 @@ impl ReferenceMailbox {
                 expires_at: body.expires_at,
             },
         );
+        MailboxTransition {
+            next: self,
+            answer: Some(answer),
+            outcome: Outcome::Stored { position },
+        }
+    }
+
+    /// A phone's put after the reader (designs/offline-tasks.md §2.2, §2.3):
+    /// [`check_native_put`], the key `(device_id, id)` in the recipient's
+    /// native mailbox, natives' quotas with their reserve, then stored.
+    fn put_native(mut self, put: MailboxPut, now_ms: u64) -> MailboxTransition {
+        let account = (self.account_id.clone(), self.genesis_hash);
+        let body = match check_native_put(
+            (&account.0, &account.1),
+            &self.hosts,
+            &self.natives,
+            &put,
+            now_ms,
+        ) {
+            Ok(body) => body,
+            Err(code) => return refuse_put(self, &put, code),
+        };
+        let f = &body.fields;
+        let bytes = put.object_bytes().len() as u64;
+        let hash = object_hash(put.object());
+        let recipient = (
+            MailboxKind::Native,
+            f.recipient.host_id.clone(),
+            f.recipient.host_trust_gen,
+        );
+        let held = self.mailboxes.get(&recipient).and_then(|mailbox| {
+            mailbox
+                .objects
+                .iter()
+                .find(|(_, s)| s.sender == f.device_id && s.id == f.id)
+                .map(|(position, s)| (*position, s.object_hash))
+        });
+        let answer = MailboxStored {
+            request_id: put.request_id.clone(),
+            id: f.id.clone(),
+        }
+        .to_json()
+        .expect("the reader's own fields");
+        match held {
+            Some((position, held)) if held == hash => {
+                return MailboxTransition {
+                    next: self,
+                    answer: Some(answer),
+                    outcome: Outcome::AlreadyStored { position },
+                };
+            }
+            Some(_) => return refuse_put(self, &put, PutRefusal::IdReused),
+            None => {}
+        }
+        let q = self.native_quotas;
+        if self
+            .native_sender_usage(&f.device_id)
+            .over(native_room(q.sender, bytes), bytes)
+            || self
+                .native_receiver_usage(&recipient.1, recipient.2)
+                .over(native_room(q.receiver, bytes), bytes)
+            || self
+                .native_account_usage()
+                .over(native_room(q.account, bytes), bytes)
+        {
+            return refuse_put(self, &put, PutRefusal::Quota);
+        }
+        let stored = Stored {
+            sender: f.device_id.clone(),
+            id: f.id.clone(),
+            object_hash: hash,
+            object: put.object().clone(),
+            bytes,
+            expires_at: f.expires_at,
+        };
+        let mailbox = self.mailbox_or_mint(MailboxKind::Native, &recipient.1, recipient.2);
+        let position = mailbox.head + 1;
+        mailbox.head = position;
+        mailbox.objects.insert(position, stored);
         MailboxTransition {
             next: self,
             answer: Some(answer),
@@ -819,6 +1200,31 @@ impl ReferenceMailbox {
 
 /// `account_id`: 1 to this many bytes, as the device list's (§R9.2).
 const MAX_ACCOUNT_ID_BYTES: usize = 128;
+
+/// Rule 3's `expired`: at or past `expires_at`, or times no receiver takes
+/// (`expires_at` not after `created_at`, or more than 24 h after it: Atem's
+/// reading, agreed with Astation 2026-11-16).
+pub(super) fn put_times_refused(created_at: u64, expires_at: u64, now_ms: u64) -> bool {
+    now_ms >= expires_at || expires_at <= created_at || expires_at - created_at > MAX_LIFETIME_MS
+}
+
+/// `mailbox_put_refused` with `code`, naming the put's object (its id read
+/// by the shared reader).
+fn refuse_put(next: ReferenceMailbox, put: &MailboxPut, code: PutRefusal) -> MailboxTransition {
+    MailboxTransition {
+        answer: Some(
+            MailboxPutRefused {
+                request_id: put.request_id.clone(),
+                id: put.object_id().expect("the reader read the body"),
+                code,
+            }
+            .to_json()
+            .expect("the reader's own fields"),
+        ),
+        next,
+        outcome: Outcome::PutRefused(code),
+    }
+}
 
 fn stored_answer(put: &MailboxPut, body: &MailBody) -> Value {
     MailboxStored {

@@ -9,10 +9,12 @@
 //! the sender's `host_key` (Ed25519).
 use zeroize::Zeroizing;
 
+use serde_json::Value;
+
 use super::MAX_MAIL_OBJECT_BYTES;
-use super::body::{EnvelopePlain, MailBody, MailFields, MailKind, ResultPlain};
+use super::body::{EnvelopePlain, MailBody, MailFields, MailKind, ResultPlain, names};
 use super::verified::VerifiedMail;
-use crate::encoding::{ct_eq, enc, u64_field};
+use crate::encoding::{Hash32, ct_eq, enc, u64_field};
 use crate::error::{Error, Result};
 use crate::hpke;
 use crate::keys::{Alg, PublicKey, enc_kid};
@@ -42,10 +44,68 @@ pub fn seal_info(kind: MailKind, fields: &MailFields) -> Vec<u8> {
     ])
 }
 
-/// Seals `plaintext` to `recipient_enc` with `seal` (`recipient, info,
+/// What a mailbox object's seal and signature take (II.4.2): every object,
+/// a host's or a native's, is sealed and signed this one way, under its own
+/// labels.
+pub(super) struct Sealing<'a> {
+    /// The signer's key behind the provider, and the algorithms a verifier
+    /// takes for it: a host's `host_key` is Ed25519 (R9.2, R9.6); a native
+    /// member's `auth_key` is P-256 or Ed25519, as its list pins it.
+    pub signer: &'a KeyId,
+    pub signer_algs: &'a [Alg],
+    /// The body's `enc_kid`: it must name `recipient_enc`.
+    pub enc_kid: &'a str,
+    /// The seal's HPKE `info`, of the object's seal label.
+    pub info: &'a [u8],
+    pub recipient_enc: &'a PublicKey,
+}
+
+/// Seals `plaintext` to the recipient's key with `seal` (`recipient, info,
 /// plaintext`: a fresh ephemeral, or a given one for the known-answer
-/// vectors), names it in the body and signs the body with `host_key` behind
-/// `provider`.
+/// vectors), names it in the body `body(sealed_hash)` and signs that body
+/// with the signer's key behind `provider`. The caller checked the body's
+/// fields.
+pub(super) fn seal_object(
+    provider: &dyn KeyProvider,
+    how: &Sealing,
+    plaintext: &[u8],
+    body: impl FnOnce(Hash32) -> Value,
+    seal: impl FnOnce(&[u8; 32], &[u8], &[u8]) -> Result<hpke::Sealed>,
+) -> Result<SignedObject> {
+    // The object is bounded on the wire: a plaintext that can't fit is
+    // refused before any work (the exact size is checked once it is built).
+    if plaintext.len() > MAX_MAIL_OBJECT_BYTES {
+        return Err(Error::TooLarge);
+    }
+    // No verifier takes any other key for this signer.
+    if !how
+        .signer_algs
+        .contains(&provider.public_key(how.signer)?.alg())
+    {
+        return Err(Error::WrongAlg);
+    }
+    // `enc_kid` names the key sealed to, or the object could never open.
+    if !ct_eq(
+        enc_kid(how.recipient_enc)?.as_bytes(),
+        how.enc_kid.as_bytes(),
+    ) {
+        return Err(Error::Malformed("enc_kid is not the recipient key's"));
+    }
+    let recipient = how.recipient_enc.as_32().ok_or(Error::BadKey)?;
+    let sealed = seal(recipient, how.info, plaintext)?;
+    let object =
+        SignedObject::sign(provider, how.signer, body(sealed.hash()))?.with_sealed(SealedPart {
+            enc: sealed.enc.to_vec(),
+            ct: sealed.ct,
+        });
+    if serde_json::to_vec(&object.to_json()).map_or(true, |b| b.len() > MAX_MAIL_OBJECT_BYTES) {
+        return Err(Error::TooLarge);
+    }
+    Ok(object)
+}
+
+/// Seals `plaintext` to `recipient_enc` with `seal`, names it in the body
+/// and signs the body with `host_key` behind `provider`.
 fn seal_bytes(
     kind: MailKind,
     provider: &dyn KeyProvider,
@@ -56,33 +116,43 @@ fn seal_bytes(
     seal: impl FnOnce(&[u8; 32], &[u8], &[u8]) -> Result<hpke::Sealed>,
 ) -> Result<SignedObject> {
     fields.check()?;
-    // The object is bounded on the wire: a plaintext that can't fit is
-    // refused before any work (the exact size is checked once it is built).
-    if plaintext.len() > MAX_MAIL_OBJECT_BYTES {
-        return Err(Error::TooLarge);
+    let how = Sealing {
+        signer: host_key,
+        signer_algs: &[Alg::Ed25519],
+        enc_kid: &fields.enc_kid,
+        info: &seal_info(kind, fields),
+        recipient_enc,
+    };
+    seal_object(
+        provider,
+        &how,
+        plaintext,
+        |sealed_hash| MailBody::from_fields(fields.clone(), sealed_hash).to_value(kind),
+        seal,
+    )
+}
+
+/// The one open of a verified mailbox object (II.4.2 step 6): the object's
+/// `enc_kid` must name the key behind `enc_key_id` (else it is refused
+/// before opening), its sealed part the one `sealed_hash` names, and `info`
+/// (rebuilt from the body) must open it.
+pub(super) fn open_object(
+    provider: &dyn KeyProvider,
+    enc_key_id: &KeyId,
+    object: &SignedObject,
+    enc_kid_of_body: &str,
+    sealed_hash: &Hash32,
+    info: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let ours = enc_kid(&provider.public_key(enc_key_id)?)?;
+    if !ct_eq(ours.as_bytes(), enc_kid_of_body.as_bytes()) {
+        return Err(Error::Malformed("not this enc_key's object"));
     }
-    // No verifier takes any other key for a host's signature (R9.2, R9.6).
-    if provider.public_key(host_key)?.alg() != Alg::Ed25519 {
-        return Err(Error::WrongAlg);
+    let sealed = object.sealed().ok_or(Error::OpenFailed)?;
+    if !names(sealed_hash, sealed) {
+        return Err(Error::OpenFailed);
     }
-    // `enc_kid` names the key sealed to, or the object could never open.
-    if !ct_eq(
-        enc_kid(recipient_enc)?.as_bytes(),
-        fields.enc_kid.as_bytes(),
-    ) {
-        return Err(Error::Malformed("enc_kid is not the recipient key's"));
-    }
-    let recipient = recipient_enc.as_32().ok_or(Error::BadKey)?;
-    let sealed = seal(recipient, &seal_info(kind, fields), plaintext)?;
-    let body = MailBody::from_fields(fields.clone(), sealed.hash()).to_value(kind);
-    let object = SignedObject::sign(provider, host_key, body)?.with_sealed(SealedPart {
-        enc: sealed.enc.to_vec(),
-        ct: sealed.ct,
-    });
-    if serde_json::to_vec(&object.to_json()).map_or(true, |b| b.len() > MAX_MAIL_OBJECT_BYTES) {
-        return Err(Error::TooLarge);
-    }
-    Ok(object)
+    provider.hpke_open(enc_key_id, &sealed.enc, &sealed.ct, info, b"")
 }
 
 /// The one open behind [`unseal_envelope`] and [`unseal_result`] (whose docs
@@ -98,20 +168,13 @@ fn unseal_bytes(
         return Err(Error::Malformed("not this kind of object"));
     }
     let body = mail.body();
-    let ours = enc_kid(&provider.public_key(enc_key_id)?)?;
-    if !ct_eq(ours.as_bytes(), body.enc_kid.as_bytes()) {
-        return Err(Error::Malformed("not this enc_key's object"));
-    }
-    let sealed = mail.object().sealed().ok_or(Error::OpenFailed)?;
-    if !body.names(sealed) {
-        return Err(Error::OpenFailed);
-    }
-    provider.hpke_open(
+    open_object(
+        provider,
         enc_key_id,
-        &sealed.enc,
-        &sealed.ct,
+        mail.object(),
+        &body.enc_kid,
+        &body.sealed_hash,
         &seal_info(kind, &body.fields()),
-        b"",
     )
 }
 

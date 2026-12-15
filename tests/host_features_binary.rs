@@ -137,10 +137,16 @@ impl RawHost {
     /// The Station's next message, `heads`: the mailbox it names.
     fn heads(&mut self) -> Option<String> {
         let text = self.text();
-        Heads::decode_with(text.as_bytes(), Accept { mailbox: true })
-            .unwrap_or_else(|e| panic!("not heads: {text}: {e}"))
-            .mailbox
-            .map(|m| m.mailbox_id)
+        Heads::decode_with(
+            text.as_bytes(),
+            Accept {
+                mailbox: true,
+                native_mailbox: false,
+            },
+        )
+        .unwrap_or_else(|e| panic!("not heads: {text}: {e}"))
+        .mailbox
+        .map(|m| m.mailbox_id)
     }
 
     /// The host's proof of the proxy kind for `challenge`, at `log`'s head,

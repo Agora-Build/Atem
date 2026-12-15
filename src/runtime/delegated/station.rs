@@ -336,6 +336,7 @@ impl Station {
         // host reads `heads` exactly as §11.4 has it.
         let accept = Accept {
             mailbox: self.senders,
+            native_mailbox: false,
         };
         match ToHost::decode_with(bytes.as_bytes(), accept) {
             Ok((ToHost::Heads(heads), mailbox)) => {
@@ -729,6 +730,7 @@ mod tests {
                 mailbox_id: id.into(),
                 head,
             }),
+            native_mailbox: None,
         }
         .to_json()
         .unwrap()

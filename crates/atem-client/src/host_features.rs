@@ -12,9 +12,13 @@
 //! [`MAX_HOST_FEATURES_BYTES`] as received; `features` holds at most
 //! [`MAX_FEATURES`] distinct names, each 1 to [`MAX_NAME_BYTES`] bytes of
 //! `[a-z0-9._-]`. The reader keeps every well-formed name, a name it doesn't
-//! know included (a newer host may list more), and [`HostFeatures::known`]
-//! and [`HostFeatures::lists_senders`] look only at the names this build
-//! defines: today `host.senders`. Anything else is not a `host_features`.
+//! know included (a newer host may list more), and [`HostFeatures::known`],
+//! [`HostFeatures::lists_senders`] and [`HostFeatures::lists_native_mail`]
+//! look only at the names this build defines: `host.senders` and
+//! `host.native_mail` (designs/offline-tasks.md §2.4, agreed with Astation,
+//! #120 7689760742: the Station's second announcement per link, which adds
+//! `heads.native_mailbox` on that connection). Anything else is not a
+//! `host_features`.
 use std::collections::BTreeSet;
 
 use serde::Deserialize;
@@ -27,9 +31,13 @@ use crate::error::{Error, Result};
 pub const OP_HOST_FEATURES: &str = "host_features";
 /// A `host_features` message is at most this many bytes as received.
 pub const MAX_HOST_FEATURES_BYTES: usize = 1024;
-/// The one feature defined: this connection's host takes work from other
-/// hosts (delegated host work, Part II).
+/// This connection's host takes work from other hosts (delegated host
+/// work, Part II): the Station adds `heads.mailbox`.
 pub const HOST_SENDERS: &str = "host.senders";
+/// This connection's host reads natives' sealed objects from its native
+/// mailbox (designs/offline-tasks.md §2.4): the Station adds
+/// `heads.native_mailbox`.
+pub const HOST_NATIVE_MAIL: &str = "host.native_mail";
 /// At most this many names.
 pub const MAX_FEATURES: usize = 8;
 /// A name is at most this many bytes.
@@ -37,7 +45,7 @@ pub const MAX_NAME_BYTES: usize = 64;
 
 /// The features this build defines, in the order [`HostFeatures::known`]
 /// lists them.
-const DEFINED: [&str; 1] = [HOST_SENDERS];
+const DEFINED: [&str; 2] = [HOST_SENDERS, HOST_NATIVE_MAIL];
 
 /// `{"type":"relay","op":"host_features","v":1,"features"}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +100,11 @@ impl HostFeatures {
     /// Whether `host.senders` is listed.
     pub fn lists_senders(&self) -> bool {
         self.features.iter().any(|f| f == HOST_SENDERS)
+    }
+
+    /// Whether `host.native_mail` is listed.
+    pub fn lists_native_mail(&self) -> bool {
+        self.features.iter().any(|f| f == HOST_NATIVE_MAIL)
     }
 
     pub fn to_json(&self) -> String {
@@ -194,6 +207,25 @@ mod tests {
         let at_bound = format!("{WIRE}{}", " ".repeat(MAX_HOST_FEATURES_BYTES - WIRE.len()));
         assert!(is_host_features(&at_bound));
         assert!(!is_host_features(&format!("{at_bound} ")));
+    }
+
+    #[test]
+    fn native_mail_is_defined_beside_senders() {
+        // designs/offline-tasks.md §2.4: both announcements in one message.
+        let both = HostFeatures::new(&[HOST_NATIVE_MAIL, HOST_SENDERS]).unwrap();
+        assert!(both.lists_senders() && both.lists_native_mail());
+        assert_eq!(both.known(), vec![HOST_SENDERS, HOST_NATIVE_MAIL]);
+        assert_eq!(HostFeatures::parse(both.to_json().as_bytes()), Ok(both));
+        let native = HostFeatures::new(&[HOST_NATIVE_MAIL]).unwrap();
+        assert!(!native.lists_senders() && native.lists_native_mail());
+        assert_eq!(native.known(), vec![HOST_NATIVE_MAIL]);
+        assert!(!HostFeatures::senders().lists_native_mail());
+        assert_eq!(HOST_NATIVE_MAIL, "host.native_mail");
+        // The welcome's feature is the same name (offline-tasks.md §7.1).
+        assert_eq!(
+            crate::session::host_work::NATIVE_MAIL_FEATURE,
+            HOST_NATIVE_MAIL
+        );
     }
 
     #[test]

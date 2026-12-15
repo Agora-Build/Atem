@@ -149,7 +149,10 @@ impl Station {
     fn put(&mut self, caller: &LinkAssociation, object: &SignedObject) -> Outcome {
         let (request_id, bytes) = self.put_bytes(object);
         let (answer, outcome) = self.send(caller, &bytes);
-        let id = MailBody::from_object(object).unwrap().1.id;
+        let id = MailBody::from_object(object)
+            .map(|(_, body)| body.id)
+            .or_else(|_| crate::host_mail::NativeBody::from_object(object).map(|b| b.fields.id))
+            .unwrap();
         let want = match &outcome {
             Outcome::Stored { .. } | Outcome::AlreadyStored { .. } => {
                 Some(MailboxStored { request_id, id }.to_json().unwrap())
@@ -243,6 +246,7 @@ impl Station {
         self.m = t.next;
         let Outcome::Heads {
             mailbox: Some(head),
+            ..
         } = t.outcome
         else {
             panic!("{:?}", t.outcome);
@@ -1215,7 +1219,13 @@ fn heads_announce_the_callers_own_mailbox_only_with_host_senders() {
     // Without `host.senders`: §11.4's heads, nothing minted.
     let t = st.m.heads(&b(), &base_heads(), false, NOW).unwrap();
     assert_eq!(t.answer, Some(base_heads().to_json().unwrap()));
-    assert_eq!(t.outcome, Outcome::Heads { mailbox: None });
+    assert_eq!(
+        t.outcome,
+        Outcome::Heads {
+            mailbox: None,
+            native_mailbox: None
+        }
+    );
     assert_eq!(t.next.mailbox("host-b", 3), None);
     // With it: the caller's own mailbox, minted now.
     let t = st.m.heads(&b(), &base_heads(), true, NOW).unwrap();
@@ -1224,13 +1234,17 @@ fn heads_announce_the_callers_own_mailbox_only_with_host_senders() {
     let want = HeadsWithMailbox {
         heads: base_heads(),
         mailbox: Some(head.clone()),
+        native_mailbox: None,
     }
     .to_json()
     .unwrap();
     assert_eq!(t.answer, Some(want.clone()));
     let read = crate::control::relay::Heads::decode_with(
         want.to_string().as_bytes(),
-        crate::control::relay::Accept { mailbox: true },
+        crate::control::relay::Accept {
+            mailbox: true,
+            native_mailbox: false,
+        },
     )
     .unwrap();
     assert_eq!(read.mailbox, Some(head.clone()));
@@ -1238,6 +1252,7 @@ fn heads_announce_the_callers_own_mailbox_only_with_host_senders() {
     let t2 = t.next.heads(&c(), &base_heads(), true, NOW).unwrap();
     let Outcome::Heads {
         mailbox: Some(other),
+        ..
     } = t2.outcome
     else {
         panic!()
@@ -1342,4 +1357,650 @@ fn the_caller_is_a_complete_association_of_this_device_list() {
     assert_eq!(new.genesis_hash(), GENESIS);
     assert_eq!(new.quotas(), Quotas::default());
     assert_eq!(new.hosts(), &CurrentHosts::default());
+}
+
+// ------------------------------------------- natives (offline-tasks.md §2)
+
+/// A native's signing key in these tests: `dev-phone` P-256, `dev-desk`
+/// Ed25519, each from a fixed secret.
+fn native_keys() -> crate::software::SoftwareKeys {
+    let mut keys = crate::software::SoftwareKeys::new();
+    keys.insert_p256(crate::provider::KeyId::new("dev-phone"), &[5u8; 32])
+        .unwrap();
+    keys.insert_ed25519(crate::provider::KeyId::new("dev-desk"), &[6u8; 32]);
+    keys
+}
+
+/// The Station's natives holding `control`: dev-phone and dev-desk.
+fn natives() -> crate::host_mail::NativeSenders {
+    use crate::provider::KeyProvider;
+    let keys = native_keys();
+    crate::host_mail::NativeSenders::new(["dev-phone", "dev-desk"].map(|d| {
+        (
+            d.to_owned(),
+            keys.public_key(&crate::provider::KeyId::new(d)).unwrap(),
+        )
+    }))
+}
+
+/// `device`'s native object to host B at 3, body id `uuid(id)`: a complete
+/// whose snapshot text is `text_len` bytes (`variant` makes other bytes
+/// under the same key), `edit` applied to its fields.
+fn native_with(
+    device: &str,
+    id: u64,
+    text_len: usize,
+    variant: u8,
+    edit: impl FnOnce(&mut crate::host_mail::NativeFields),
+) -> SignedObject {
+    use crate::host_mail::{NativeFields, NativePlain, seal_native_envelope_with_ikm};
+    let rig = Rig::new();
+    let f = rig.fields();
+    let mut fields = NativeFields {
+        account_id: f.account_id,
+        genesis_hash: f.genesis_hash,
+        device_id: device.into(),
+        recipient: f.recipient,
+        enc_kid: f.enc_kid,
+        id: uuid(id),
+        created_at: f.created_at,
+        expires_at: f.expires_at,
+        signed_at_head: f.signed_at_head,
+    };
+    edit(&mut fields);
+    let text = "a".repeat(text_len);
+    let plain = NativePlain::Complete {
+        task_id: uuid(2000 + id),
+        result: crate::session::host_work::ContextSnapshot {
+            kind: crate::session::host_work::ContextKind::Memory,
+            id: "ctx".into(),
+            version: 1,
+            digest: crate::session::host_work::digest(text.as_bytes()),
+            text,
+        },
+    };
+    seal_native_envelope_with_ikm(
+        &native_keys(),
+        &crate::provider::KeyId::new(device),
+        &fields,
+        &plain,
+        &rig.enc_pub,
+        &[variant; 32],
+    )
+    .unwrap()
+}
+
+/// A small native object: a stop (a complete), at most 4 KiB.
+fn small(id: u64) -> SignedObject {
+    native_with("dev-phone", id, 10, 5, |_| {})
+}
+
+/// A large one: a task (body id `uuid(id)`), as the builder seals it,
+/// padded so its object is over 4 KiB (review of row 2: the Station tells
+/// a task from a stop by size only).
+fn large(id: u64) -> SignedObject {
+    use crate::host_mail::{NativeFields, NativePlain, seal_native_envelope_with_ikm};
+    use crate::session::host_work::WorkTask;
+    use crate::session::wire::Target;
+    let rig = Rig::new();
+    let f = rig.fields();
+    let fields = NativeFields {
+        account_id: f.account_id,
+        genesis_hash: f.genesis_hash,
+        device_id: "dev-phone".into(),
+        recipient: f.recipient,
+        enc_kid: f.enc_kid,
+        id: uuid(id),
+        created_at: f.created_at,
+        expires_at: f.expires_at,
+        signed_at_head: f.signed_at_head,
+    };
+    let host = fields.host_target();
+    let plain = NativePlain::Task {
+        task: WorkTask {
+            task_id: uuid(2000 + id),
+            workflow_id: uuid(3000 + id),
+            target: Target {
+                account_id: host.account_id.clone(),
+                atem_device_id: host.atem_device_id.clone(),
+                host_trust_gen: host.host_trust_gen,
+                session_id: "ses-ab23cd45ef67".into(),
+                process_gen: uuid(4000),
+            },
+            expires_at: fields.expires_at,
+            prompt: "Fix the failing test".into(),
+            context: vec![],
+            attachments: vec![],
+        },
+        host,
+        route_id: "direct".into(),
+        route_revision: 1,
+    };
+    seal_native_envelope_with_ikm(
+        &native_keys(),
+        &crate::provider::KeyId::new("dev-phone"),
+        &fields,
+        &plain,
+        &rig.enc_pub,
+        &[5; 32],
+    )
+    .unwrap()
+}
+
+/// A stop (a complete, body id `uuid(id)`) of exactly `bytes` as a put
+/// carries it: its snapshot's length and the head it names (the Station
+/// reads neither) chosen by the size's arithmetic, then sealed once.
+fn stop_of(id: u64, bytes: u64) -> SignedObject {
+    // Unpadded base64url: 4 characters per 3 bytes.
+    let b64 = |n: u64| (4 * n).div_ceil(3);
+    for seq in [31, 310, 3100, 31_000] {
+        let at = |len: usize| native_with("dev-phone", id, len, 5, |f| f.signed_at_head.seq = seq);
+        let base = at(2000);
+        let ct = |len: u64| b64(base.sealed().unwrap().ct.len() as u64 - 2000 + len);
+        let found = (2000..3200u64)
+            .find(|len| size(&base) - ct(2000) + ct(*len) == bytes)
+            .map(|len| at(len as usize));
+        if let Some(object) = found {
+            assert_eq!(size(&object), bytes);
+            return object;
+        }
+    }
+    panic!("no stop of {bytes} bytes")
+}
+
+impl Station {
+    fn natives(quotas: Quotas) -> Self {
+        let mut st = Station::new();
+        st.m = st.m.with_native_quotas(quotas).natives_moved(natives());
+        st
+    }
+
+    /// A phone's put of `object` over its carrier; the answer checked
+    /// against the builder's.
+    fn native_put(&mut self, object: &SignedObject) -> Outcome {
+        let (request_id, bytes) = self.put_bytes(object);
+        let before = self.m.clone();
+        let t = self.m.native_put(&bytes, self.now);
+        assert_eq!(self.m, before, "a transition changes nothing in place");
+        self.m = t.next;
+        let id = crate::host_mail::NativeBody::from_object(object)
+            .map(|b| b.fields.id)
+            .or_else(|_| MailBody::from_object(object).map(|(_, b)| b.id))
+            .unwrap();
+        let want = match &t.outcome {
+            Outcome::Stored { .. } | Outcome::AlreadyStored { .. } => {
+                Some(MailboxStored { request_id, id }.to_json().unwrap())
+            }
+            Outcome::PutRefused(code) => Some(
+                MailboxPutRefused {
+                    request_id,
+                    id,
+                    code: *code,
+                }
+                .to_json()
+                .unwrap(),
+            ),
+            Outcome::Dropped(_) => None,
+            other => panic!("a put's outcome: {other:?}"),
+        };
+        assert_eq!(t.answer, want);
+        t.outcome
+    }
+
+    /// The caller's native mailbox head, as its `heads` announces it.
+    fn native_heads(&mut self, caller: &LinkAssociation) -> MailboxHead {
+        let t = self
+            .m
+            .heads_with(caller, &base_heads(), false, true, self.now)
+            .unwrap();
+        self.m = t.next;
+        let Outcome::Heads {
+            mailbox: None,
+            native_mailbox: Some(head),
+        } = t.outcome
+        else {
+            panic!("{:?}", t.outcome);
+        };
+        head
+    }
+}
+
+fn small_bytes() -> u64 {
+    size(&small(1))
+}
+
+fn large_bytes() -> u64 {
+    size(&large(1))
+}
+
+#[test]
+fn the_test_objects_are_on_either_side_of_4_kib() {
+    assert!(small_bytes() <= RESERVED_OBJECT_BYTES, "{}", small_bytes());
+    assert!(large_bytes() > RESERVED_OBJECT_BYTES, "{}", large_bytes());
+    // Every small object is the same size, every large one too.
+    assert_eq!(size(&small(77)), small_bytes());
+    assert_eq!(size(&large(77)), large_bytes());
+}
+
+/// The Station's line is an object's size as received, at the 4096/4097
+/// boundary: a stop of exactly 4 KiB takes the reserve, an object of one
+/// byte more doesn't; a task, which the builder pads over 4 KiB, never
+/// does, however short its prompt. So a full queue of tasks never blocks a
+/// cancel or an interrupt of them, nor a complete whose result is small (a
+/// complete with a large result is over 4 KiB and gets no reserve; review
+/// of row 2; designs/offline-tasks.md §2.3).
+#[test]
+fn a_padded_task_is_large_and_a_stop_small_at_the_4_kib_line() {
+    let roomy = Quota {
+        objects: 1 << 20,
+        bytes: 1 << 40,
+    };
+    let at_line = stop_of(100, RESERVED_OBJECT_BYTES);
+    let over_line = stop_of(101, RESERVED_OBJECT_BYTES + 1);
+    // The sender's limit of 16 objects: 15 tasks, then the reserve's one.
+    let mut st = Station::natives(Quotas {
+        sender: Quota {
+            objects: 16,
+            bytes: 1 << 40,
+        },
+        receiver: roomy,
+        account: roomy,
+    });
+    for id in 1..=15 {
+        assert_eq!(st.native_put(&large(id)), Outcome::Stored { position: id });
+    }
+    assert_eq!(
+        st.native_put(&large(16)),
+        Outcome::PutRefused(PutRefusal::Quota)
+    );
+    assert_eq!(
+        st.native_put(&over_line),
+        Outcome::PutRefused(PutRefusal::Quota)
+    );
+    assert_eq!(st.native_put(&at_line), Outcome::Stored { position: 16 });
+}
+
+#[test]
+fn a_natives_put_goes_to_the_recipients_native_mailbox() {
+    let mut st = Station::natives(Quotas::native());
+    let object = small(1);
+    assert_eq!(st.native_put(&object), Outcome::Stored { position: 1 });
+    // Its own mailbox: none of host senders' minted.
+    assert_eq!(st.m.mailbox("host-b", 3), None);
+    let native = st.m.native_mailbox("host-b", 3).unwrap();
+    assert_eq!(native.head, 1);
+    assert_eq!(
+        native.mailbox_id,
+        native_mailbox_id(&SEED, ACCOUNT, &GENESIS, "host-b", 3, 0)
+    );
+    let stored = st.m.native_stored("host-b", 3);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].sender, "dev-phone");
+    assert_eq!(stored[0].id, uuid(1));
+    assert_eq!(stored[0].object_hash, object_hash(&object));
+    assert_eq!(st.m.native_sender_usage("dev-phone").objects, 1);
+    assert_eq!(st.m.account_usage(), Usage::default());
+    // The host reads it with heads.native_mailbox, a page, then done.
+    assert_eq!(st.native_heads(&b()), native);
+    let (answer, outcome) = st.sync(&b(), &native.mailbox_id, 0);
+    assert_eq!(
+        outcome,
+        Outcome::Page {
+            through: 1,
+            position: Some(1),
+            reset: false
+        }
+    );
+    let page = MailboxSyncResult::decode(answer.unwrap().to_string().as_bytes()).unwrap();
+    assert_eq!(page.objects[0].parse_native_object().unwrap(), object);
+    let (_, outcome) = st.done(&b(), &native.mailbox_id, 1);
+    assert_eq!(outcome, Outcome::Done { removed: true });
+    assert!(st.m.native_stored("host-b", 3).is_empty());
+    // Another host never reads it, nor marks it done.
+    let (answer, _) = st.sync(&c(), &native.mailbox_id, 0);
+    assert_eq!(answer, Some(forbidden_sync()));
+    let (answer, _) = st.done(&a(), &native.mailbox_id, 1);
+    assert_eq!(answer, Some(forbidden_done()));
+}
+
+#[test]
+fn heads_announce_each_mailbox_only_where_announced() {
+    let st = Station::natives(Quotas::native());
+    let both =
+        st.m.heads_with(&b(), &base_heads(), true, true, NOW)
+            .unwrap();
+    let host = both.next.mailbox("host-b", 3).unwrap();
+    let native = both.next.native_mailbox("host-b", 3).unwrap();
+    assert_ne!(host.mailbox_id, native.mailbox_id);
+    assert_eq!(
+        both.outcome,
+        Outcome::Heads {
+            mailbox: Some(host.clone()),
+            native_mailbox: Some(native.clone()),
+        }
+    );
+    let want = HeadsWithMailbox {
+        heads: base_heads(),
+        mailbox: Some(host),
+        native_mailbox: Some(native),
+    }
+    .to_json()
+    .unwrap();
+    assert_eq!(both.answer, Some(want));
+    // Without host.native_mail: no native mailbox minted or named.
+    let t = st.m.heads(&b(), &base_heads(), true, NOW).unwrap();
+    assert_eq!(t.next.native_mailbox("host-b", 3), None);
+    assert!(matches!(
+        t.outcome,
+        Outcome::Heads {
+            native_mailbox: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn each_carrier_takes_only_its_own_kind() {
+    let mut st = Station::natives(Quotas::native());
+    // A host link putting a native's object: forbidden, nothing minted.
+    assert_eq!(
+        st.put(&a(), &small(1)),
+        Outcome::PutRefused(PutRefusal::Forbidden)
+    );
+    // A phone putting a host's object: forbidden.
+    assert_eq!(
+        st.native_put(&object(2)),
+        Outcome::PutRefused(PutRefusal::Forbidden)
+    );
+    assert_eq!(st.m.native_mailbox("host-b", 3), None);
+    assert_eq!(st.m.mailbox("host-b", 3), None);
+    // A put the reader refuses: dropped, no frame.
+    let t = st.m.native_put(b"{", NOW);
+    assert_eq!(t.answer, None);
+    assert_eq!(
+        t.outcome,
+        Outcome::Dropped(Dropped::Unread(RelayError::NotStrict))
+    );
+    assert_eq!(t.next.dropped(), 1);
+}
+
+#[test]
+fn a_natives_put_is_forbidden_unless_its_sender_may_put() {
+    let mut st = Station::natives(Quotas::native());
+    // A device no native of the list holding control.
+    let mut keys = native_keys();
+    keys.insert_p256(crate::provider::KeyId::new("dev-evil"), &[7u8; 32])
+        .unwrap();
+    let evil = {
+        let o = native_with("dev-phone", 1, 10, 5, |f| f.device_id = "dev-evil".into());
+        // Re-signed by dev-evil's own key: a well-signed object of a device
+        // that may not put.
+        let mut body = crate::host_mail::NativeBody::from_object(&o).unwrap();
+        body.fields.device_id = "dev-evil".into();
+        SignedObject::sign(
+            &keys,
+            &crate::provider::KeyId::new("dev-evil"),
+            body.to_value(),
+        )
+        .unwrap()
+        .with_sealed(o.sealed().unwrap().clone())
+    };
+    assert_eq!(
+        st.native_put(&evil),
+        Outcome::PutRefused(PutRefusal::Forbidden)
+    );
+    // The phone's body signed by another native: not its signature.
+    let phone = small(2);
+    let body = crate::host_mail::NativeBody::from_object(&phone).unwrap();
+    let forged = SignedObject::sign(
+        &keys,
+        &crate::provider::KeyId::new("dev-desk"),
+        body.to_value(),
+    )
+    .unwrap()
+    .with_sealed(phone.sealed().unwrap().clone());
+    assert_eq!(
+        st.native_put(&forged),
+        Outcome::PutRefused(PutRefusal::Forbidden)
+    );
+    // Another account; a recipient that isn't current at that generation.
+    for edit in [
+        (|f: &mut crate::host_mail::NativeFields| f.account_id = "acct-test-2".into())
+            as fn(&mut crate::host_mail::NativeFields),
+        |f| f.genesis_hash = Hash32([0x12; 32]),
+        |f| f.recipient.host_trust_gen = 4,
+        |f| f.recipient.host_id = "host-z".into(),
+    ] {
+        assert_eq!(
+            st.native_put(&native_with("dev-phone", 3, 10, 5, edit)),
+            Outcome::PutRefused(PutRefusal::Forbidden)
+        );
+    }
+    // The Station's natives moved: dev-phone no longer may put.
+    st.m =
+        st.m.natives_moved(crate::host_mail::NativeSenders::default());
+    assert_eq!(
+        st.native_put(&small(4)),
+        Outcome::PutRefused(PutRefusal::Forbidden)
+    );
+    // Times no receiver takes: expired, after forbidden.
+    let mut st = Station::natives(Quotas::native());
+    st.now = EXPIRES_AT;
+    assert_eq!(
+        st.native_put(&small(5)),
+        Outcome::PutRefused(PutRefusal::Expired)
+    );
+    assert!(st.m.native_receivers().next().is_none());
+}
+
+#[test]
+fn a_natives_key_is_its_device_and_id_in_the_native_mailbox() {
+    let mut st = Station::natives(Quotas::native());
+    assert_eq!(st.native_put(&small(1)), Outcome::Stored { position: 1 });
+    // The same bytes again: stored already, charged once.
+    assert_eq!(
+        st.native_put(&small(1)),
+        Outcome::AlreadyStored { position: 1 }
+    );
+    assert_eq!(st.m.native_sender_usage("dev-phone").objects, 1);
+    // Other bytes under the key: id_reused, the first stays.
+    let other = native_with("dev-phone", 1, 10, 9, |_| {});
+    assert_eq!(
+        st.native_put(&other),
+        Outcome::PutRefused(PutRefusal::IdReused)
+    );
+    // Another device, the same id: another key.
+    let desk = native_with("dev-desk", 1, 10, 5, |_| {});
+    assert_eq!(st.native_put(&desk), Outcome::Stored { position: 2 });
+    // After done the key is free, and a resend is charged again.
+    let native = st.native_heads(&b());
+    st.done(&b(), &native.mailbox_id, 1);
+    assert_eq!(st.native_put(&small(1)), Outcome::Stored { position: 3 });
+    // A host sender's id is in another mailbox: never the same key.
+    assert_eq!(st.put(&a(), &object(1)), Outcome::Stored { position: 1 });
+}
+
+#[test]
+fn natives_quotas_keep_a_reserve_for_small_objects_within_each_limit() {
+    let roomy = Quota {
+        objects: 1 << 20,
+        bytes: 1 << 40,
+    };
+    let (small_b, large_b) = (small_bytes(), large_bytes());
+    // Each limit in turn: 16 objects (a reserve of 1 object and 4 KiB), and
+    // bytes for every object of them, so the objects decide.
+    let by_objects = Quota {
+        objects: 16,
+        bytes: 1 << 40,
+    };
+    for limit in 0..3 {
+        let mut q = Quotas {
+            sender: roomy,
+            receiver: roomy,
+            account: roomy,
+        };
+        *[&mut q.sender, &mut q.receiver, &mut q.account][limit] = by_objects;
+        let mut st = Station::natives(q);
+        for id in 1..=15 {
+            assert_eq!(
+                st.native_put(&large(id)),
+                Outcome::Stored { position: id },
+                "limit {limit}"
+            );
+        }
+        // The 16th object is the reserve's: a large one is refused, a small
+        // one taken.
+        assert_eq!(
+            st.native_put(&large(16)),
+            Outcome::PutRefused(PutRefusal::Quota),
+            "limit {limit}"
+        );
+        assert_eq!(st.native_put(&small(17)), Outcome::Stored { position: 16 });
+        // Then the limit itself.
+        assert_eq!(
+            st.native_put(&small(18)),
+            Outcome::PutRefused(PutRefusal::Quota),
+            "limit {limit}"
+        );
+    }
+    // In bytes: the reserve's 1 × 4 KiB is kept from a large object.
+    for limit in 0..3 {
+        let mut q = Quotas {
+            sender: roomy,
+            receiver: roomy,
+            account: roomy,
+        };
+        let by_bytes = Quota {
+            objects: 16,
+            bytes: 2 * large_b + RESERVED_OBJECT_BYTES,
+        };
+        *[&mut q.sender, &mut q.receiver, &mut q.account][limit] = by_bytes;
+        let mut st = Station::natives(q);
+        assert_eq!(st.native_put(&large(1)), Outcome::Stored { position: 1 });
+        assert_eq!(st.native_put(&large(2)), Outcome::Stored { position: 2 });
+        // One more large object would eat into the reserved bytes.
+        assert_eq!(
+            st.native_put(&large(3)),
+            Outcome::PutRefused(PutRefusal::Quota)
+        );
+        // A small one takes them.
+        assert_eq!(st.native_put(&small(4)), Outcome::Stored { position: 3 });
+        assert!(st.m.native_account_usage().bytes <= by_bytes.bytes);
+    }
+    // The reserve is 1/16 of the objects, rounded down.
+    assert_eq!(
+        native_room(
+            Quota {
+                objects: 64,
+                bytes: 16 << 20
+            },
+            large_b
+        ),
+        Quota {
+            objects: 60,
+            bytes: (16 << 20) - 4 * RESERVED_OBJECT_BYTES
+        }
+    );
+    assert_eq!(
+        native_room(
+            Quota {
+                objects: 64,
+                bytes: 16 << 20
+            },
+            small_b
+        ),
+        Quota {
+            objects: 64,
+            bytes: 16 << 20
+        }
+    );
+}
+
+#[test]
+fn the_two_kinds_count_their_own_quotas() {
+    let one = Quota {
+        objects: 1,
+        bytes: 1 << 30,
+    };
+    let quotas = Quotas {
+        sender: one,
+        receiver: one,
+        account: one,
+    };
+    // One object at each kind's every limit: the other kind still stores.
+    let mut st = Station::with(quotas);
+    st.m = st.m.with_native_quotas(quotas).natives_moved(natives());
+    assert_eq!(st.put(&a(), &object(1)), Outcome::Stored { position: 1 });
+    assert_eq!(st.native_put(&small(1)), Outcome::Stored { position: 1 });
+    assert_eq!(
+        st.put(&a(), &object(2)),
+        Outcome::PutRefused(PutRefusal::Quota)
+    );
+    assert_eq!(
+        st.native_put(&small(2)),
+        Outcome::PutRefused(PutRefusal::Quota)
+    );
+    assert_eq!(st.m.account_usage().objects, 1);
+    assert_eq!(st.m.native_account_usage().objects, 1);
+}
+
+#[test]
+fn natives_starting_figures() {
+    const MIB: u64 = 1024 * 1024;
+    let q = Quotas::native();
+    assert_eq!(
+        q.sender,
+        Quota {
+            objects: 64,
+            bytes: 16 * MIB
+        }
+    );
+    assert_eq!(
+        q.receiver,
+        Quota {
+            objects: 256,
+            bytes: 64 * MIB
+        }
+    );
+    assert_eq!(
+        q.account,
+        Quota {
+            objects: 512,
+            bytes: 128 * MIB
+        }
+    );
+    let m = ReferenceMailbox::new(ACCOUNT, GENESIS, Quotas::default(), SEED).unwrap();
+    assert_eq!(m.native_quotas(), Quotas::native());
+}
+
+#[test]
+fn a_native_mailbox_resets_on_its_own() {
+    let mut st = Station::natives(Quotas::native());
+    st.native_put(&small(1));
+    st.put(&a(), &object(1));
+    let host = st.m.mailbox("host-b", 3).unwrap();
+    let old = st.m.native_mailbox("host-b", 3).unwrap();
+    st.m =
+        st.m.reset_of(MailboxKind::Native, "host-b", 3, Reset::NewMailbox)
+            .unwrap();
+    let new = st.m.native_mailbox("host-b", 3).unwrap();
+    assert_ne!(new.mailbox_id, old.mailbox_id);
+    assert_eq!(
+        new.mailbox_id,
+        native_mailbox_id(&SEED, ACCOUNT, &GENESIS, "host-b", 3, 1)
+    );
+    assert_eq!(new.head, 0);
+    assert_eq!(st.m.mailbox("host-b", 3), Some(host));
+    // The old id is no mailbox now.
+    let (answer, _) = st.sync(&b(), &old.mailbox_id, 0);
+    assert_eq!(answer, Some(forbidden_sync()));
+    assert_eq!(
+        st.m.reset_of(MailboxKind::Native, "host-c", 1, Reset::NewMailbox),
+        Err(ModelError::NoSuchReset)
+    );
+    // The two kinds' ids never collide.
+    assert_ne!(
+        native_mailbox_id(&SEED, ACCOUNT, &GENESIS, "host-b", 3, 0),
+        mailbox_id(&SEED, ACCOUNT, &GENESIS, "host-b", 3, 0)
+    );
 }

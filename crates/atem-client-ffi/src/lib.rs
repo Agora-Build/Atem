@@ -41,6 +41,11 @@
 //!   [`station::relay_decode_to_host_with`]'s);
 //! - `host_mail` (feature `host`; planned, host role only): envelopes and
 //!   results between hosts, sealed and judged by the receiver's checks;
+//! - [`native_mail`]: a phone's native mail (designs/offline-tasks.md
+//!   §7.3): a task or a stop sealed to a host for its native mailbox, the
+//!   recipient and the pin from the phone's own verified list (purpose
+//!   `NativeMail`), and whether a host can take it; the receiver's checks
+//!   only with `host`;
 //! - [`member_report`]: a member's signed verifier report (session-v1 R9.2,
 //!   Astation #101): the minter's challenge and verifier, the reporter's
 //!   synchronous signer and its immutable `VerifierReportRequest`; and its
@@ -95,6 +100,7 @@ pub mod kit;
 pub mod log;
 pub mod mailbox;
 pub mod member_report;
+pub mod native_mail;
 pub mod provider;
 pub mod publish;
 pub mod push;

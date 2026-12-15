@@ -239,6 +239,10 @@ FILES+=("$WIRE_VECTOR")
 MAIL_VECTOR="atem-client-${VERSION}-r9-vectors-host-envelope.json"
 cp designs/protocol/fixtures/r9-vectors-host-envelope.json "$OUT/$MAIL_VECTOR"
 FILES+=("$MAIL_VECTOR")
+# A phone's native envelope for a host's native mailbox (offline-tasks.md §1).
+NATIVE_VECTOR="atem-client-${VERSION}-r9-vectors-native-envelope.json"
+cp designs/protocol/fixtures/r9-vectors-native-envelope.json "$OUT/$NATIVE_VECTOR"
+FILES+=("$NATIVE_VECTOR")
 # The Station calls and their refusals, byte for byte (host-work-v1 §11.4).
 STATION_VECTOR="atem-client-${VERSION}-r9-vectors-station-calls.json"
 cp designs/protocol/fixtures/r9-vectors-station-calls.json "$OUT/$STATION_VECTOR"

@@ -25,16 +25,26 @@
 //!   the Station (a put's idempotency under the calling host and the body's
 //!   `id`) and the hosts (evidence, duplicates) use; a put read here carries
 //!   it.
+//! - **A native's put** (designs/offline-tasks.md §2.2): a phone puts its
+//!   `atem-native-envelope` (`native_mail`) into a host's native mailbox
+//!   with the same `mailbox_put`, over HTTPS: `relay_mailbox_put` makes the
+//!   frame, the answers are read and matched as a host's. The Station's
+//!   checks of such a put (`native_put_check`) are the shared core's, in
+//!   the `atem-client` crate the Station links, not here.
 //!
 //! Errors: a text a reader refuses is `Invalid{code}`: `too_large`,
 //! `not_strict`, `wrong_message`, `unknown_field` or `malformed` (`detail`
 //! names the field), as the Part I relay calls (`station`).
+use atem_client::SignedObject;
+use atem_client::canonical::StrictValue;
 use atem_client::control::{RefusalCode, RelayError};
 use atem_client::host_mail::mailbox::{
-    MailboxMismatch, MailboxToHost, MailboxToStation, PutRefusal,
+    MailboxMismatch, MailboxPut, MailboxToHost, MailboxToStation, PutRefusal,
 };
-use atem_client::host_mail::{self, HostRef, MailBody, MailKind};
+use atem_client::host_mail::native::{NativeBody, parse_native_object};
+use atem_client::host_mail::{self, HostRef, MAX_MAIL_OBJECT_BYTES, MailBody, MailKind};
 
+use crate::encoding::canonical_lossy;
 use crate::error::{AtemError, Result};
 use crate::types::{LogHead, RelayRefusalCode};
 
@@ -96,6 +106,35 @@ record! {
 }
 
 record! {
+    /// A native member's object's body as a put carries it
+    /// (`atem-native-envelope`, designs/offline-tasks.md §1.2): what the
+    /// Station routes (`recipient`), checks against its own copy of the
+    /// device list (`device_id`: a current native holding `control`, whose
+    /// `auth_key` must verify the object) and keys its idempotency on
+    /// (`device_id`, `id`); never authority. The sealed part is never
+    /// opened.
+    pub struct NativeBodyData {
+        pub account_id: String,
+        /// Lowercase hex.
+        pub genesis_hash: String,
+        /// The sender, `sender.device_id`.
+        pub device_id: String,
+        /// The host it is sealed to, whose native mailbox holds it.
+        pub recipient: MailHostData,
+        /// The short id of the recipient's host encryption key (16 hex).
+        pub enc_kid: String,
+        /// The object's id (UUID v4).
+        pub id: String,
+        pub created_at: u64,
+        pub expires_at: u64,
+        /// The head of the sender's own device list when it signed.
+        pub signed_at_head: LogHead,
+        /// Lowercase hex: names the sealed part beside the body.
+        pub sealed_hash: String,
+    }
+}
+
+record! {
     /// One object of a page at its position. `object_json` is the object's
     /// exact text as the page carried it, of any JSON type: the receiving
     /// host judges each on its own (one that doesn't parse costs only
@@ -141,6 +180,17 @@ data_enum! {
             object_json: String,
             object_hash: String,
             body: MailBodyData,
+        },
+        /// `mailbox_put` of a native member's object
+        /// (`atem-native-envelope`, designs/offline-tasks.md §2.2): store
+        /// it in the native mailbox of `body.recipient`, once the Station's
+        /// checks of it pass on its own copy of the device list. As
+        /// `MailboxPut`, its answers naming `request_id` and `body.id`.
+        NativeMailboxPut {
+            request_id: String,
+            object_json: String,
+            object_hash: String,
+            body: NativeBodyData,
         },
         /// `mailbox_sync`: read the calling host's own mailbox `mailbox_id`
         /// after `after`, its cursor (0: none read). Answered by a
@@ -264,6 +314,22 @@ fn body_data(kind: MailKind, body: MailBody) -> MailBodyData {
     }
 }
 
+fn native_body_data(body: NativeBody) -> NativeBodyData {
+    let f = body.fields;
+    NativeBodyData {
+        account_id: f.account_id,
+        genesis_hash: f.genesis_hash.to_hex(),
+        device_id: f.device_id,
+        recipient: f.recipient.into(),
+        enc_kid: f.enc_kid,
+        id: f.id,
+        created_at: f.created_at,
+        expires_at: f.expires_at,
+        signed_at_head: f.signed_at_head.into(),
+        sealed_hash: body.sealed_hash.to_hex(),
+    }
+}
+
 /// An object's exact text: a slice of the received message between JSON
 /// tokens, so UTF-8.
 fn text(bytes: &[u8]) -> Result<String> {
@@ -291,22 +357,35 @@ fn verdict(answer: std::result::Result<(), MailboxMismatch>) -> RelayMailboxVerd
 /// `Invalid{wrong_message}` (Part I's calls: `relay_decode_to_station`).
 ///
 /// A put's object is read as the Station reads it (rule 3): an
-/// `atem-envelope` or `atem-result` whose body reads, with a sealed part of
-/// the right shape (otherwise `malformed`, a put the Station drops
-/// unanswered), at most 524,013 bytes as received (`too_large`: the most a
-/// page carries at every position). Its signature isn't verified and its
-/// sealed part never opened. The calling host is the link's verified
-/// association, never a field: rule 1 compares `body.sender` with it.
+/// `atem-envelope` or `atem-result` (`MailboxPut`), or a native member's
+/// `atem-native-envelope` (`NativeMailboxPut`), whose body reads, with a
+/// sealed part of the right shape (otherwise `malformed`, a put the Station
+/// drops unanswered), at most 524,013 bytes as received (`too_large`: the
+/// most a page carries at every position). Its signature isn't verified and
+/// its sealed part never opened. The calling host is the link's verified
+/// association, never a field: rule 1 compares `body.sender` with it. A
+/// native's put comes over HTTPS from a phone: the Station checks it on its
+/// own copy of the device list (`native_put_check`, in the crate).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn relay_mailbox_decode_to_station(message: String) -> Result<RelayMailboxToStation> {
     Ok(match MailboxToStation::decode(message.as_bytes())? {
         MailboxToStation::Put(put) => {
-            let (kind, body) = put.mail()?;
-            RelayMailboxToStation::MailboxPut {
-                object_json: text(put.object_bytes())?,
-                object_hash: host_mail::object_hash(put.object()).to_hex(),
-                body: body_data(kind, body),
-                request_id: put.request_id,
+            let object_json = text(put.object_bytes())?;
+            let object_hash = host_mail::object_hash(put.object()).to_hex();
+            match put.mail() {
+                Ok((kind, body)) => RelayMailboxToStation::MailboxPut {
+                    object_json,
+                    object_hash,
+                    body: body_data(kind, body),
+                    request_id: put.request_id,
+                },
+                // The reader took it, so it is one or the other.
+                Err(_) => RelayMailboxToStation::NativeMailboxPut {
+                    object_json,
+                    object_hash,
+                    body: native_body_data(put.native()?),
+                    request_id: put.request_id,
+                },
             }
         }
         MailboxToStation::Sync(sync) => RelayMailboxToStation::MailboxSync {
@@ -415,11 +494,36 @@ pub fn relay_mailbox_answers(call: String, answer: String) -> Result<RelayMailbo
 /// `SHA-256(enc([jcs(body), sig, enc, ct]))`, from the parsed object, so a
 /// copy serialized again (spaces, key order, escapes) is the same object.
 /// `object_json` is read as a mailbox object (at most 512 KiB, strict
-/// I-JSON, an `atem-envelope` or `atem-result` whose body reads and whose
-/// sealed part has the right shape; `Invalid{code}` otherwise). Nothing is
-/// verified or opened.
+/// I-JSON, an `atem-envelope`, `atem-result` or `atem-native-envelope`
+/// whose body reads and whose sealed part has the right shape;
+/// `Invalid{code}` otherwise, the code a host's object's reader gives).
+/// Nothing is verified or opened.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn mailbox_object_hash(object_json: String) -> Result<String> {
-    let object = host_mail::parse_object(object_json.as_bytes())?;
-    Ok(host_mail::object_hash(&object).to_hex())
+    Ok(host_mail::object_hash(&mailbox_object(&object_json)?).to_hex())
+}
+
+/// A mailbox object of any kind, a host's or a native's.
+fn mailbox_object(object_json: &str) -> Result<SignedObject> {
+    let bytes = object_json.as_bytes();
+    Ok(host_mail::parse_object(bytes).or_else(|e| parse_native_object(bytes).map_err(|_| e))?)
+}
+
+/// `mailbox_put{request_id, object}` (rule 3): `object_json`, a mailbox
+/// object (a host's, or a native's for a host's native mailbox, the body of
+/// a phone's HTTPS put, designs/offline-tasks.md §2.2), read as
+/// `mailbox_object_hash` reads it and carried as its canonical JSON (the
+/// same object, the same `object_hash`). `request_id` is the caller's, a
+/// lowercase UUID v4, fresh for every put: a resend of the same object is a
+/// new put of the same bytes. At most 524,013 bytes of object
+/// (`too_large`). The answer is `mailbox_stored` or `mailbox_put_refused`
+/// naming `request_id` and the object's `id` (`relay_mailbox_answers`).
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn relay_mailbox_put(request_id: String, object_json: String) -> Result<String> {
+    // Within the mailbox bound before any parse (`too_large`).
+    StrictValue::parse(object_json.as_bytes(), MAX_MAIL_OBJECT_BYTES)
+        .map_err(atem_client::Error::from)?;
+    let object = mailbox_object(&object_json)?;
+    let put = MailboxPut::new(request_id, object);
+    Ok(canonical_lossy(&put.to_json()?))
 }

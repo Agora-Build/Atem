@@ -18,10 +18,12 @@
 //! | `control_sync_refused`, `membership_fetch_refused`, `control_ack_refused` | Station → host | `code` (`forbidden`) |
 //!
 //! A `mailbox` field joins `heads` for host senders (II.5; host-work-v1
-//! §11.5 rule 6): only a reader asked to accept it ([`Accept`]) reads it
-//! ([`Heads::decode_with`], [`ToHost::decode_with`]); every other reader,
-//! [`Heads::decode`] and [`ToHost::decode`] included, refuses it as an
-//! unknown field. The mailbox calls themselves are
+//! §11.5 rule 6), and a `native_mailbox` field for a host reading natives'
+//! sealed objects (designs/offline-tasks.md §2.4, `host.native_mail`): only
+//! a reader asked to accept each ([`Accept`]) reads it
+//! ([`Heads::decode_with`], [`ToHost::decode_mailboxes`]); every other
+//! reader, [`Heads::decode`] and [`ToHost::decode`] included, refuses it as
+//! an unknown field. The mailbox calls themselves are
 //! [`crate::host_mail::mailbox`]'s.
 //!
 //! **Strict.** A reader takes the received bytes: at most
@@ -748,19 +750,21 @@ impl Heads {
     /// Reads received bytes, strictly, with the fields `accept` turns on: a
     /// host that announced `host.senders` on the connection
     /// (`host_features`) reads the optional `mailbox` with
-    /// `Accept { mailbox: true }`; with `Accept::default()` this is
+    /// `Accept { mailbox: true, native_mailbox: false }`; with `Accept::default()` this is
     /// [`Heads::decode`].
     pub fn decode_with(bytes: &[u8], accept: Accept) -> Result<HeadsWithMailbox> {
         Self::read_with(parse(bytes)?.value(), accept)
     }
 
     fn read_with(root: &Value, accept: Accept) -> Result<HeadsWithMailbox> {
-        let fields: &[&str] = if accept.mailbox {
-            &["type", "op", "feeds", "membership", "mailbox"]
-        } else {
-            &["type", "op", "feeds", "membership"]
-        };
-        let f = Fields::message(root, op::HEADS, fields)?;
+        let mut fields = vec!["type", "op", "feeds", "membership"];
+        if accept.mailbox {
+            fields.push("mailbox");
+        }
+        if accept.native_mailbox {
+            fields.push("native_mailbox");
+        }
+        let f = Fields::message(root, op::HEADS, &fields)?;
         let feeds = f
             .array("feeds", MAX_HEAD_FEEDS)?
             .iter()
@@ -771,11 +775,14 @@ impl Heads {
             membership: read_head(f.get("membership")?, "membership")?,
         };
         heads.check()?;
-        let mailbox = match f.0.get("mailbox") {
-            None => None,
-            Some(value) => Some(MailboxHead::read(value)?),
+        let read = |key: &'static str| f.0.get(key).map(|value| MailboxHead::read(value, key));
+        let read = HeadsWithMailbox {
+            heads,
+            mailbox: read("mailbox").transpose()?,
+            native_mailbox: read("native_mailbox").transpose()?,
         };
-        Ok(HeadsWithMailbox { heads, mailbox })
+        read.check_distinct()?;
+        Ok(read)
     }
 }
 
@@ -788,6 +795,10 @@ pub struct Accept {
     /// Station sends it on no other connection, and any other reader
     /// refuses it.
     pub mailbox: bool,
+    /// `heads.native_mailbox` (designs/offline-tasks.md §2.4): the same for
+    /// the host's native mailbox, on a connection whose host announced
+    /// `host.native_mail`.
+    pub native_mailbox: bool,
 }
 
 /// The calling host's own mailbox, as `heads` announces it
@@ -800,59 +811,92 @@ pub struct MailboxHead {
 }
 
 impl MailboxHead {
-    fn check(&self) -> Result<()> {
+    fn check(&self, key: &'static str) -> Result<()> {
         if !is_uuid_v4(&self.mailbox_id) {
-            return Err(RelayError::Malformed("mailbox"));
+            return Err(RelayError::Malformed(key));
         }
-        check_safe(self.head, "mailbox")
+        check_safe(self.head, key)
     }
 
-    fn read(value: &Value) -> Result<Self> {
-        let f = Fields::of(value, &["mailbox_id", "head"], "mailbox")?;
+    /// The head under `key` (`mailbox` or `native_mailbox`).
+    fn read(value: &Value, key: &'static str) -> Result<Self> {
+        let f = Fields::of(value, &["mailbox_id", "head"], key)?;
         let mailbox = MailboxHead {
             mailbox_id: f
                 .text("mailbox_id")
-                .map_err(|_| RelayError::Malformed("mailbox"))?
+                .map_err(|_| RelayError::Malformed(key))?
                 .to_owned(),
-            head: f
-                .uint("head")
-                .map_err(|_| RelayError::Malformed("mailbox"))?,
+            head: f.uint("head").map_err(|_| RelayError::Malformed(key))?,
         };
-        mailbox.check()?;
+        mailbox.check(key)?;
         Ok(mailbox)
+    }
+
+    fn to_json(&self) -> Value {
+        json!({"mailbox_id": self.mailbox_id, "head": self.head})
     }
 }
 
-/// `heads` with the mailbox head a host with `host.senders` reads
-/// (host-work-v1 §11.5 rule 6): §11.4's [`Heads`] and, when the Station
-/// announces one, the calling host's own mailbox. A `heads` without it
-/// announces no mailbox (host senders' gate stays closed, design II.5).
+/// The mailbox heads a `heads` announces: the host's own host senders'
+/// mailbox and its own native mailbox, each only where accepted and
+/// announced ([`ToHost::decode_mailboxes`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MailboxHeads {
+    pub mailbox: Option<MailboxHead>,
+    pub native_mailbox: Option<MailboxHead>,
+}
+
+/// `heads` with the mailbox heads a host reads where it turned them on:
+/// §11.4's [`Heads`] and, when the Station announces each, the calling
+/// host's own mailbox (host-work-v1 §11.5 rule 6, a host with
+/// `host.senders`) and its own native mailbox (designs/offline-tasks.md
+/// §2.4, a host with `host.native_mail`). A `heads` without one announces
+/// none (that mailbox's gate part stays closed, design II.5, offline-tasks
+/// §3.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadsWithMailbox {
     pub heads: Heads,
     pub mailbox: Option<MailboxHead>,
+    pub native_mailbox: Option<MailboxHead>,
 }
 
 impl HeadsWithMailbox {
-    /// The wire message: [`Heads::to_json`]'s, with `mailbox` when there is
-    /// one (a Station writes it only on a connection whose host announced
-    /// `host.senders`).
+    /// A host's two mailboxes are two (review of row 2, L4): one id named
+    /// for both is `malformed`.
+    fn check_distinct(&self) -> Result<()> {
+        match (&self.mailbox, &self.native_mailbox) {
+            (Some(a), Some(b)) if a.mailbox_id == b.mailbox_id => {
+                Err(RelayError::Malformed("native_mailbox"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The wire message: [`Heads::to_json`]'s, with `mailbox` and
+    /// `native_mailbox` when there is one (a Station writes each only on a
+    /// connection whose host announced `host.senders`, `host.native_mail`).
     /// Checked as the reader checks it, within the 256 KiB bound every relay
     /// message but the mailbox calls keeps.
     pub fn to_json(&self) -> Result<Value> {
         let mut value = self.heads.to_json()?;
-        if let Some(mailbox) = &self.mailbox {
-            mailbox.check()?;
-            let Value::Object(m) = &mut value else {
-                unreachable!("a message is an object")
-            };
-            m.insert(
-                "mailbox".into(),
-                json!({"mailbox_id": mailbox.mailbox_id, "head": mailbox.head}),
-            );
-            return finish(std::mem::take(m));
+        let heads = [
+            ("mailbox", &self.mailbox),
+            ("native_mailbox", &self.native_mailbox),
+        ];
+        if heads.iter().all(|(_, head)| head.is_none()) {
+            return Ok(value);
         }
-        Ok(value)
+        let Value::Object(m) = &mut value else {
+            unreachable!("a message is an object")
+        };
+        for (key, head) in heads {
+            if let Some(head) = head {
+                head.check(key)?;
+                m.insert(key.into(), head.to_json());
+            }
+        }
+        self.check_distinct()?;
+        finish(std::mem::take(m))
     }
 }
 
@@ -1453,18 +1497,38 @@ impl ToHost {
         }
     }
 
-    /// [`ToHost::decode`] with the fields `accept` turns on: a `heads` gives
-    /// its mailbox head beside it (`None` when it announces none, and for
-    /// every other message). With `Accept::default()` this reads exactly as
-    /// `decode`.
+    /// [`ToHost::decode`] with host senders' mailbox where `accept` turns it
+    /// on: a `heads` gives that mailbox's head beside it (`None` when it
+    /// announces none, and for every other message). It never reads a
+    /// native mailbox head, whatever `accept` says: a `heads` carrying one
+    /// is refused (`unknown_field`), never read and dropped (review of row
+    /// 2, a nit); a host that reads it uses [`ToHost::decode_mailboxes`].
+    /// With `Accept::default()` this reads exactly as `decode`.
     pub fn decode_with(bytes: &[u8], accept: Accept) -> Result<(Self, Option<MailboxHead>)> {
+        let accept = Accept {
+            native_mailbox: false,
+            ..accept
+        };
+        Self::decode_mailboxes(bytes, accept).map(|(message, heads)| (message, heads.mailbox))
+    }
+
+    /// [`ToHost::decode`] with the fields `accept` turns on: a `heads` gives
+    /// both mailbox heads it announces beside it (none for every other
+    /// message).
+    pub fn decode_mailboxes(bytes: &[u8], accept: Accept) -> Result<(Self, MailboxHeads)> {
         let root = parse(bytes)?;
         let root = root.value();
         if op_of(root) == Some(op::HEADS) {
             let read = Heads::read_with(root, accept)?;
-            return Ok((ToHost::Heads(read.heads), read.mailbox));
+            return Ok((
+                ToHost::Heads(read.heads),
+                MailboxHeads {
+                    mailbox: read.mailbox,
+                    native_mailbox: read.native_mailbox,
+                },
+            ));
         }
-        Self::read(root).map(|message| (message, None))
+        Self::read(root).map(|message| (message, MailboxHeads::default()))
     }
 }
 
@@ -2614,7 +2678,10 @@ mod tests {
         // head}` only on a connection whose host announced `host.senders`,
         // and only a reader asked to accept it reads it; it is optional
         // there.
-        let accept = Accept { mailbox: true };
+        let accept = Accept {
+            mailbox: true,
+            native_mailbox: false,
+        };
         let mailbox = MailboxHead {
             mailbox_id: FEED_2.into(),
             head: 12,
@@ -2622,6 +2689,7 @@ mod tests {
         let sent = HeadsWithMailbox {
             heads: heads(),
             mailbox: Some(mailbox.clone()),
+            native_mailbox: None,
         };
         let wire = sent.to_json().unwrap();
         assert_eq!(wire["mailbox"], json!({"mailbox_id": FEED_2, "head": 12}));
@@ -2641,6 +2709,7 @@ mod tests {
         let none = HeadsWithMailbox {
             heads: heads(),
             mailbox: None,
+            native_mailbox: None,
         };
         assert_eq!(none.to_json().unwrap(), plain);
         for reading in [accept, Accept::default()] {
@@ -2684,6 +2753,7 @@ mod tests {
                 mailbox_id: FEED_2.into(),
                 head: 0,
             }),
+            native_mailbox: None,
         };
         let wire = zero.to_json().unwrap();
         assert_eq!(Heads::decode_with(&bytes(&wire), accept).unwrap(), zero);
@@ -2701,6 +2771,7 @@ mod tests {
             let heads = HeadsWithMailbox {
                 heads: heads(),
                 mailbox: Some(bad),
+                native_mailbox: None,
             };
             assert!(is_malformed(heads.to_json()));
         }
@@ -2708,6 +2779,153 @@ mod tests {
         let mut big = br#"{"type":"relay","op":"heads","pad":""#.to_vec();
         big.resize(MAX_RELAY_MESSAGE_BYTES + 1, b'a');
         assert_eq!(Heads::decode_with(&big, accept), Err(RelayError::TooLarge));
+    }
+
+    #[test]
+    fn heads_carry_the_native_mailbox_head_only_to_a_reader_that_accepts_it() {
+        // designs/offline-tasks.md §2.4: `native_mailbox:{mailbox_id, head}`,
+        // the calling host's own native mailbox, only on a connection whose
+        // host announced `host.native_mail`; optional where accepted, refused
+        // by every other reader, as `mailbox` is.
+        let native = MailboxHead {
+            mailbox_id: FEED.into(),
+            head: 3,
+        };
+        let mailbox = MailboxHead {
+            mailbox_id: FEED_2.into(),
+            head: 12,
+        };
+        let both = HeadsWithMailbox {
+            heads: heads(),
+            mailbox: Some(mailbox.clone()),
+            native_mailbox: Some(native.clone()),
+        };
+        let wire = both.to_json().unwrap();
+        assert_eq!(
+            wire["native_mailbox"],
+            json!({"mailbox_id": FEED, "head": 3})
+        );
+        let accept_both = Accept {
+            mailbox: true,
+            native_mailbox: true,
+        };
+        assert_eq!(
+            Heads::decode_with(&bytes(&wire), accept_both).unwrap(),
+            both
+        );
+        assert_eq!(
+            ToHost::decode_mailboxes(&bytes(&wire), accept_both).unwrap(),
+            (
+                ToHost::Heads(heads()),
+                MailboxHeads {
+                    mailbox: Some(mailbox.clone()),
+                    native_mailbox: Some(native.clone()),
+                }
+            )
+        );
+        // A reader that takes only one refuses the other.
+        let only_mailbox = Accept {
+            mailbox: true,
+            native_mailbox: false,
+        };
+        let only_native = Accept {
+            mailbox: false,
+            native_mailbox: true,
+        };
+        for reading in [only_mailbox, only_native, Accept::default()] {
+            assert_eq!(
+                Heads::decode_with(&bytes(&wire), reading),
+                Err(RelayError::UnknownField)
+            );
+        }
+        // The native mailbox alone, read by the native reader (a host with
+        // `host.native_mail` and no `host.senders`).
+        let alone = HeadsWithMailbox {
+            heads: heads(),
+            mailbox: None,
+            native_mailbox: Some(native.clone()),
+        };
+        let wire = alone.to_json().unwrap();
+        assert!(wire.get("mailbox").is_none());
+        assert_eq!(
+            Heads::decode_with(&bytes(&wire), only_native).unwrap(),
+            alone
+        );
+        assert_eq!(
+            ToHost::decode_mailboxes(&bytes(&wire), only_native)
+                .unwrap()
+                .1,
+            MailboxHeads {
+                mailbox: None,
+                native_mailbox: Some(native.clone()),
+            }
+        );
+        // `decode_with`, host senders' reader, reads the host mailbox only:
+        // a native head is refused, never read and dropped.
+        assert_eq!(
+            ToHost::decode_with(&bytes(&wire), only_native),
+            Err(RelayError::UnknownField)
+        );
+        assert_eq!(Heads::decode(&bytes(&wire)), Err(RelayError::UnknownField));
+        // Absent: none announced.
+        let plain = heads().to_json().unwrap();
+        assert_eq!(
+            Heads::decode_with(&bytes(&plain), accept_both).unwrap(),
+            HeadsWithMailbox {
+                heads: heads(),
+                mailbox: None,
+                native_mailbox: None,
+            }
+        );
+        // Read strictly: exactly `{mailbox_id, head}`.
+        for (bad, code) in [
+            (json!({"mailbox_id": FEED}), "malformed"),
+            (
+                json!({"mailbox_id": FEED, "head": 1, "x": 1}),
+                "unknown_field",
+            ),
+            (json!({"mailbox_id": "not-a-uuid", "head": 1}), "malformed"),
+            (json!({"mailbox_id": FEED, "head": -1}), "malformed"),
+            (json!(null), "malformed"),
+        ] {
+            let mut message = plain.clone();
+            message["native_mailbox"] = bad.clone();
+            assert_eq!(
+                Heads::decode_with(&bytes(&message), only_native)
+                    .unwrap_err()
+                    .code(),
+                code,
+                "{bad}"
+            );
+        }
+        // The builder checks what the reader checks.
+        let bad = HeadsWithMailbox {
+            heads: heads(),
+            mailbox: None,
+            native_mailbox: Some(MailboxHead {
+                mailbox_id: "not-a-uuid".into(),
+                head: 0,
+            }),
+        };
+        assert!(is_malformed(bad.to_json()));
+        // One id for both mailboxes (review of row 2, L4): malformed, both
+        // ways.
+        let same = HeadsWithMailbox {
+            heads: heads(),
+            mailbox: Some(native.clone()),
+            native_mailbox: Some(MailboxHead {
+                mailbox_id: native.mailbox_id.clone(),
+                head: 7,
+            }),
+        };
+        assert!(is_malformed(same.to_json()));
+        let mut wire = plain.clone();
+        wire["mailbox"] = json!({"mailbox_id": FEED, "head": 3});
+        wire["native_mailbox"] = json!({"mailbox_id": FEED, "head": 7});
+        assert_eq!(
+            Heads::decode_with(&bytes(&wire), accept_both),
+            Err(RelayError::Malformed("native_mailbox"))
+        );
     }
 
     #[test]
@@ -2752,7 +2970,13 @@ mod tests {
             Err(RelayError::UnknownField)
         );
         assert_eq!(
-            ToHost::decode_with(&bytes(&with_mailbox), Accept { mailbox: false }),
+            ToHost::decode_with(
+                &bytes(&with_mailbox),
+                Accept {
+                    mailbox: false,
+                    native_mailbox: false
+                }
+            ),
             Err(RelayError::UnknownField)
         );
         // The device-list head is required, and exactly `{seq, hash}`.

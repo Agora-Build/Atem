@@ -2,7 +2,7 @@
 //! whose `sign` waits (as an owner-auth prompt does) until another thread
 //! has read the same objects must complete. Covers the channel signature
 //! (`ClientConnection::on_accept`), a browser grant, an entry, a K-backup
-//! entry and a manager's credential statement. Before the fix, the grant and the handshake held the log's lock
+//! entry, a manager's credential statement and a phone's native mail. Before the fix, the grant and the handshake held the log's lock
 //! through the prompt and a UI thread reading the log blocked. The same
 //! native handshake also checks `WelcomeInfo.verifier` and
 //! `send_host_enc_key_new`.
@@ -108,6 +108,7 @@ impl AppKeyProvider for Prompting {
             atem_client::SignLabel::SignerReport,
             atem_client::SignLabel::StationBinding,
             atem_client::SignLabel::ScopeDirectory,
+            atem_client::SignLabel::NativeEnvelope,
         ]
         .into_iter()
         .find(|l| l.as_str().as_bytes() == fields[0])
@@ -314,6 +315,74 @@ fn a_verifier_report_holds_no_lock() {
     atem_client_ffi::member_report::verify_verifier_report(log, report, challenge, WALL).unwrap();
     let prompts = provider.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 1);
+    assert!(!prompts[0].fresh_confirmation);
+}
+
+/// A phone's native mail (designs/offline-tasks.md §7.3): the recipient and
+/// the head are read from a copy of the log, whose lock is released before
+/// the provider asks the owner (`NativeMail`, the routine confirmation).
+#[test]
+fn a_native_mail_holds_no_lock() {
+    let native = load("r9-vectors-native-envelope");
+    let now = native["now"].as_u64().unwrap();
+    let log = MembershipLog::verify(
+        ACCOUNT.into(),
+        genesis_hash().to_hex(),
+        entries(&Vectors::load()),
+        HostClock {
+            wall_ms: now,
+            mono_ms: 1_000,
+            boot_id: "boot-1".into(),
+        },
+    )
+    .unwrap();
+    let b: Vec<String> = native["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            ["N7_add_host_b", "N8_enc_b", "N9_add_desk"].contains(&e["label"].as_str().unwrap())
+        })
+        .map(|e| e["entry"].to_string())
+        .collect();
+    let carried = log
+        .extend(
+            b,
+            HostClock {
+                wall_ms: now,
+                mono_ms: 1_000,
+                boot_id: "boot-1".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(carried.stop, None);
+    let provider = Prompting::new();
+    let l = log.clone();
+    provider.set_probe(Box::new(move || {
+        let _ = l.head();
+        let _ = l.members();
+    }));
+    atem_client_ffi::native_mail::native_mail_seal_stop(
+        provider.clone(),
+        "dev-phone/auth".into(),
+        log,
+        atem_client_ffi::native_mail::NativeMailData {
+            device_id: "dev-phone".into(),
+            host_id: "host-b".into(),
+            created_at: now,
+            expires_at: now + 3_600_000,
+        },
+        atem_client_ffi::native_mail::NativeStopData::Cancel {
+            task_id: "34796763-3c02-4118-ab6a-370cbb88ebae".into(),
+        },
+    )
+    .unwrap();
+    let prompts = provider.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(
+        prompts[0].purpose,
+        atem_client_ffi::types::SigningPurpose::NativeMail
+    );
     assert!(!prompts[0].fresh_confirmation);
 }
 

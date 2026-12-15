@@ -100,6 +100,11 @@ pub const ALERTS_FEATURE: &str = "host.alerts";
 /// only for them). Planned: no host advertises it yet, so a client never
 /// sends them and a host refuses them ([`crate::session::r9::control_records_op`]).
 pub const SENDERS_FEATURE: &str = "host.senders";
+/// The host reads natives' sealed objects from its native mailbox
+/// (designs/offline-tasks.md §3.1, §7.1): listed in the welcome beside
+/// `host.delegated`, so a phone may seal to it while it is offline. No host
+/// lists it yet (§8 row 4).
+pub const NATIVE_MAIL_FEATURE: &str = crate::host_features::HOST_NATIVE_MAIL;
 pub const MAX_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_CONTEXT_BYTES: usize = 128 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
@@ -565,6 +570,15 @@ pub struct Rollback {
     pub task_id: String,
 }
 
+impl Rollback {
+    /// Whether it may roll back `interrupted`: its id a UUID v4 that isn't
+    /// the interrupted task's. The channel's reader and the native
+    /// envelope's both ask this.
+    pub fn valid_for(&self, interrupted: &str) -> bool {
+        is_uuid_v4(&self.task_id) && self.task_id != interrupted
+    }
+}
+
 /// How `work_resolve` settles an `outcome_unknown` task: `failed`, with the
 /// detail the task then shows, or `done`, which makes it `completed` with
 /// the result snapshot (`host.delegated`, I.4.6).
@@ -866,9 +880,7 @@ impl Request {
                     task_id, rollback, ..
                 } => {
                     is_owner_task_id(task_id)
-                        && rollback
-                            .as_ref()
-                            .is_none_or(|r| is_uuid_v4(&r.task_id) && r.task_id != *task_id)
+                        && rollback.as_ref().is_none_or(|r| r.valid_for(task_id))
                 }
                 Self::Cancel { task_id, .. } => is_uuid_v4(task_id),
                 Self::WorkResolve {

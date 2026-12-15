@@ -333,10 +333,12 @@ pub fn relay_decode_to_host(message: String) -> Result<RelayToHost> {
 /// connection whose host announced `host.senders` (with
 /// `host_features`), read `heads` with `RelayAccept{mailbox: true}` to get
 /// the host's own mailbox (`mailbox_id`, `head`) beside it when the Station
-/// announces one (host-work-v1 §11.5 rule 6; the shared core's
-/// `Heads::decode_with`). Every other message
-/// reads as `relay_decode_to_host` reads it, with no mailbox; with
-/// `mailbox: false` a `heads` that carries one is
+/// announces one (host-work-v1 §11.5 rule 6), and on one whose host
+/// announced `host.native_mail`, with `native_mailbox: true`, its native
+/// mailbox (designs/offline-tasks.md §2.4; the shared core's
+/// `ToHost::decode_mailboxes`). Every other message
+/// reads as `relay_decode_to_host` reads it, with no mailbox; a `heads`
+/// that carries a mailbox `accept` didn't turn on is
 /// `Invalid{unknown_field}`. `heads` keeps §11.4's 256 KiB bound; the
 /// mailbox calls themselves are `relay_mailbox_decode_to_host`'s.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
@@ -346,14 +348,17 @@ pub fn relay_decode_to_host_with(
 ) -> Result<RelayToHostWithMailbox> {
     let accept = Accept {
         mailbox: accept.mailbox,
+        native_mailbox: accept.native_mailbox,
     };
-    let (message, mailbox) = ToHost::decode_with(message.as_bytes(), accept)?;
+    let (message, heads) = ToHost::decode_mailboxes(message.as_bytes(), accept)?;
+    let head = |m: atem_client::control::MailboxHead| RelayMailboxHead {
+        mailbox_id: m.mailbox_id,
+        head: m.head,
+    };
     Ok(RelayToHostWithMailbox {
         message: to_host(message),
-        mailbox: mailbox.map(|m| RelayMailboxHead {
-            mailbox_id: m.mailbox_id,
-            head: m.head,
-        }),
+        mailbox: heads.mailbox.map(head),
+        native_mailbox: heads.native_mailbox.map(head),
     })
 }
 

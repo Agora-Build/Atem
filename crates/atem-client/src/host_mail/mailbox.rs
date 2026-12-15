@@ -35,7 +35,11 @@
 //!
 //! **Objects.** A put carries one `atem-envelope` or `atem-result`
 //! ([`MailboxPut::mail`]: the body the Station routes, checks and charges,
-//! never trusts; the sealed part it never opens). A page keeps each object
+//! never trusts; the sealed part it never opens), or a native member's
+//! `atem-native-envelope` ([`MailboxPut::native`]; designs/offline-tasks.md
+//! §2: the same frame on the phone's HTTPS carrier, routed by its `type` to
+//! the recipient's native mailbox; a host link's is `forbidden`, the
+//! Station's rule, never the reader's). A page keeps each object
 //! as the Station sent it, of any JSON type ([`MailboxEntry::raw`]) and as
 //! its exact bytes ([`MailboxEntry::bytes`]), judged on its own by the
 //! receiving host ([`MailboxEntry::parse_object`], then
@@ -65,6 +69,7 @@
 //! names its caller.
 use serde_json::{Map, Value, json};
 
+use super::native::{NativeBody, parse_native_object};
 use super::{MailBody, MailKind, evidence_hash};
 use crate::canonical::{MAX_SAFE_INTEGER, StrictError, StrictValue};
 use crate::control::relay::{
@@ -276,12 +281,20 @@ impl MailboxPut {
         MailBody::from_object(&self.object).map_err(|_| RelayError::Malformed("object"))
     }
 
+    /// A native member's object's body (designs/offline-tasks.md §2.2): the
+    /// recipient it routes to, the device whose standing and signature the
+    /// Station checks (`native_put_check`), the `id` of its key, the times.
+    /// Never authority: the receiving host judges the object (§1.8).
+    pub fn native(&self) -> Result<NativeBody> {
+        NativeBody::from_object(&self.object).map_err(|_| RelayError::Malformed("object"))
+    }
+
     fn check(&self) -> Result<()> {
         if self.object_bytes.len() > MAX_SERVED_OBJECT_BYTES {
             return Err(RelayError::TooLarge);
         }
         check_request_id(&self.request_id)?;
-        self.mail().map(drop)
+        self.mail().map(drop).or_else(|_| self.native().map(drop))
     }
 
     /// The wire message, checked as the reader checks it.
@@ -323,8 +336,15 @@ impl MailboxPut {
         Ok(put)
     }
 
-    /// The object's `id`, when its body reads.
+    /// The object's `id`, when its body reads (a host's or a native's).
+    pub fn object_id(&self) -> Option<String> {
+        self.id()
+    }
+
     fn id(&self) -> Option<String> {
+        if let Ok(body) = self.native() {
+            return Some(body.fields.id);
+        }
         self.mail().ok().map(|(_, body)| body.id)
     }
 }
@@ -600,6 +620,14 @@ impl MailboxEntry {
         let object = SignedObject::from_value(&self.object)?;
         MailBody::from_object(&object)?;
         Ok(object)
+    }
+
+    /// The object as a native envelope, as a host reading its native
+    /// mailbox reads it (designs/offline-tasks.md §1.8, check 1:
+    /// [`parse_native_object`] on its exact bytes as received), or why not.
+    /// Nothing is verified.
+    pub fn parse_native_object(&self) -> crate::Result<SignedObject> {
+        parse_native_object(&self.bytes)
     }
 }
 
@@ -1175,6 +1203,54 @@ mod tests {
     }
 
     // ------------------------------------------------------- round trips
+
+    /// A put carries a native member's object too (designs/offline-tasks.md
+    /// §2.2): the same frame on the phone's HTTPS carrier and on a host's
+    /// link, the Station routing by the object's `type` (a host link's
+    /// native object is refused there, `forbidden`, never by the reader).
+    #[test]
+    fn a_put_carries_a_natives_object() {
+        let rig = Rig::new();
+        let native = rig.native_object();
+        crate::host_mail::VerifiedNative::verify(&native, &rig.native_key()).unwrap();
+        let put = MailboxPut::new(REQUEST, native.clone());
+        let wire = put.to_json().unwrap();
+        let read = MailboxPut::decode(&bytes(&wire)).unwrap();
+        assert_eq!(read, put);
+        assert_eq!(read.object(), &native);
+        let body = read.native().unwrap();
+        assert_eq!(body.fields.device_id, "dev-phone");
+        assert_eq!(body.fields.id, crate::host_mail::test_support::ID2);
+        // Not a host's object; a host's put is no native's.
+        assert!(read.mail().is_err());
+        assert!(put_of_host().native().is_err());
+        // Answers name its id.
+        let stored = MailboxStored {
+            request_id: REQUEST.into(),
+            id: body.fields.id.clone(),
+        };
+        assert_eq!(stored.answers(&read), Ok(()));
+        // A body that isn't one of the two kinds' is refused, as before.
+        let mut broken = wire.clone();
+        broken["object"]["body"]["sender"] = json!({"device_id": "dev phone"});
+        assert_eq!(
+            MailboxPut::decode(&bytes(&broken)),
+            Err(RelayError::Malformed("object"))
+        );
+        // A page serves it, and the host reads it as a native's.
+        let entry = MailboxEntry::new(1, &native);
+        assert_eq!(entry.parse_native_object().unwrap(), native);
+        assert!(entry.parse_object().is_err());
+        assert!(
+            MailboxEntry::new(1, &object())
+                .parse_native_object()
+                .is_err()
+        );
+    }
+
+    fn put_of_host() -> MailboxPut {
+        put()
+    }
 
     #[test]
     fn every_call_and_answer_round_trips_through_its_reader() {
@@ -2037,8 +2113,14 @@ mod tests {
         let wire = json!({"type": "relay", "op": "heads", "feeds": [],
             "membership": {"seq": 10, "hash": "00".repeat(32)},
             "mailbox": {"mailbox_id": MAILBOX, "head": 12}});
-        let (heads, mailbox) =
-            ToHost::decode_with(&bytes(&wire), Accept { mailbox: true }).unwrap();
+        let (heads, mailbox) = ToHost::decode_with(
+            &bytes(&wire),
+            Accept {
+                mailbox: true,
+                native_mailbox: false,
+            },
+        )
+        .unwrap();
         assert!(matches!(heads, ToHost::Heads(_)));
         assert_eq!(
             mailbox,

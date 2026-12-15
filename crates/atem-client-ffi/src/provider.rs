@@ -197,6 +197,10 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
         | SignLabel::Envelope
         | SignLabel::Result => (SigningPurpose::HostSigning, body()),
         SignLabel::BrowserGrant => (SigningPurpose::BrowserGrant, body()),
+        // A native member's sealed object for a host's native mailbox
+        // (designs/offline-tasks.md §1.3): R9.6 rule 3's routine class, its
+        // body shown (agreed with Astation, #120 7689760742 item 3).
+        SignLabel::NativeEnvelope => (SigningPurpose::NativeMail, body()),
         // A member's verifier report: no confirmation, the body shown.
         SignLabel::VerifierReport => (SigningPurpose::VerifierReport, body()),
         // A manager's signer report: a fresh confirmation of the body.
@@ -488,6 +492,10 @@ impl AppKeyProvider for SoftwareKeyStore {
             // planned): the conformance suites seal through this store.
             SignLabel::Envelope,
             SignLabel::Result,
+            // A native's mail (designs/offline-tasks.md §1.3): the
+            // conformance suites seal it here (a native's key is never a
+            // software key, R9.6 rule 1).
+            SignLabel::NativeEnvelope,
             // A service's verifier report (a bot's own key).
             SignLabel::VerifierReport,
             // A manager's signer report and Station binding proof: the
@@ -562,6 +570,27 @@ mod tests {
     fn entry_input(action: &str) -> SigningInput {
         let body = format!(r#"{{"action":"{action}","type":"atem-membership-entry"}}"#);
         SigningInput::new(SignLabel::MembershipEntry, body.as_bytes())
+    }
+
+    /// A native envelope (designs/offline-tasks.md §1.3, agreed with
+    /// Astation, #120 7689760742 item 3) is `NativeMail`: R9.6 rule 3's
+    /// routine class, as the channel signature that carries a
+    /// `work_enqueue` today (no fresh confirmation), with its body shown.
+    #[test]
+    fn a_native_envelope_is_routine_native_mail() {
+        let body = br#"{"type":"atem-native-envelope","v":1}"#;
+        let request = sign_request(
+            &KeyId::new("k"),
+            &SigningInput::new(SignLabel::NativeEnvelope, body),
+        );
+        assert_eq!(request.purpose, SigningPurpose::NativeMail);
+        assert!(!request.fresh_confirmation);
+        assert!(!SigningPurpose::NativeMail.needs_fresh_confirmation());
+        assert_eq!(request.label, "atem-native-envelope-v1");
+        assert_eq!(
+            request.body_json.as_deref(),
+            Some(std::str::from_utf8(body).unwrap())
+        );
     }
 
     /// R9.6 rules 3–4: only the channel signature may reuse a confirmation;
@@ -846,6 +875,14 @@ mod tests {
             assert_eq!(request.purpose, SigningPurpose::HostSigning);
             assert_eq!(AppKeyProvider::sign(&*store, request).unwrap().len(), 64);
         }
+        // So is a native's envelope (the conformance suites; a native's key
+        // is never a software key, R9.6 rule 1).
+        let request = sign_request(
+            &KeyId::new("k"),
+            &SigningInput::new(SignLabel::NativeEnvelope, b"{}"),
+        );
+        assert_eq!(request.purpose, SigningPurpose::NativeMail);
+        assert_eq!(AppKeyProvider::sign(&*store, request).unwrap().len(), 64);
     }
 
     /// A seal that doesn't open under the key is `ProviderError::OpenFailed`

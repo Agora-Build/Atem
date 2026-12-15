@@ -32,6 +32,19 @@ unit_enum! {
     pub enum SigningPurpose {
         /// `sig_c`: the routine channel signature (every connection).
         Channel,
+        /// A native member's sealed object for a host's native mailbox
+        /// (`atem-native-envelope`, designs/offline-tasks.md §1.3): a task,
+        /// or a cancel, an interrupt or a complete of one, sent while the
+        /// host may be offline. **R9.6 rule 3's routine class**, as the
+        /// channel signature that carries a `work_enqueue` today: one owner
+        /// confirmation reused for at most 5 minutes (cleared on lock and
+        /// background), signed in the foreground only, never in a
+        /// notification extension; not rule 4's fresh confirmation (agreed
+        /// with Astation, #120 7689760742 item 3). The app shows the task
+        /// before it is sent; a resend is the same bytes and never signs
+        /// again. `body_json` is the envelope's body (its plaintext is
+        /// sealed: show what the app composed).
+        NativeMail,
         /// The account's first entry (account setup).
         Genesis,
         /// `add` (a device or service joins).
@@ -146,12 +159,14 @@ unit_enum! {
 
 impl SigningPurpose {
     /// Whether R9.6 rule 4 asks for a fresh confirmation (everything but the
-    /// channel signature, host signing, a service key's own control records
-    /// and a verifier report, which never prompts).
+    /// channel signature and a native's mail, rule 3's routine class, host
+    /// signing, a service key's own control records and a verifier report,
+    /// which never prompts).
     pub fn needs_fresh_confirmation(self) -> bool {
         !matches!(
             self,
             SigningPurpose::Channel
+                | SigningPurpose::NativeMail
                 | SigningPurpose::HostSigning
                 | SigningPurpose::ServiceControl
                 | SigningPurpose::VerifierReport
@@ -1866,6 +1881,11 @@ record! {
         /// reads it (a Station sends it on no other connection); any other
         /// host refuses it.
         pub mailbox: bool,
+        /// `heads.native_mailbox` (designs/offline-tasks.md §2.4): only a
+        /// host that announced `host.native_mail` on the connection reads
+        /// it; any other host refuses it. Defaults to off.
+        #[cfg_attr(feature = "uniffi", uniffi(default = false))]
+        pub native_mailbox: bool,
     }
 }
 
@@ -1880,12 +1900,15 @@ record! {
 
 record! {
     /// A Station's message to a host as `relay_decode_to_host_with` reads it:
-    /// the message, and beside a `heads` the calling host's mailbox when
-    /// the Station announces one (`None` for every other message, and for a
-    /// `heads` that announces none).
+    /// the message, and beside a `heads` the calling host's mailbox and its
+    /// native mailbox, each when the Station announces it (`None` for every
+    /// other message, and for a `heads` that announces none).
     pub struct RelayToHostWithMailbox {
         pub message: RelayToHost,
         pub mailbox: Option<RelayMailboxHead>,
+        /// The host's native mailbox (designs/offline-tasks.md §2.4), read
+        /// only with `RelayAccept.native_mailbox`.
+        pub native_mailbox: Option<RelayMailboxHead>,
     }
 }
 
