@@ -554,6 +554,8 @@ whichever transport enqueued it.
 - **`interrupt`:** `work_interrupt`'s (host-work-v1 §11.2): a running turn
   is interrupted once; a task not running is answered as there; nothing is
   rolled back by the host.
+  An `interrupt` for a task that has ended does nothing (a stop applies only
+  to a running task).
 - **`complete`:** `work_complete`'s (host-work-v1:1100-1102).
 
 No answer goes anywhere: the task's own state says what the stop did (its

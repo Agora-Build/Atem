@@ -25,6 +25,11 @@ A client's (Astation's) Delete is composed from ops the host already has:
 
 ## 2. Notes
 
+- **A done task can't be stopped.** Delete of a done task (completed, or any
+  ended state) sends only a new rollback task, never `work_interrupt`. A stop
+  applies only to a running task. A `work_interrupt` for a task that isn't
+  running is answered `not running` and changes nothing, as today.
+
 - **Order.** The rollback task queues behind the stopped turn (FIFO per
   session), so it runs only once that turn has ended.
 - **The stopped task's end state.** With the turn-end rule of task-results.md,
