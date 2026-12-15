@@ -4184,7 +4184,10 @@ proof, only the first one.
 §11.5, "The mailbox calls", rule 6). After a verdict its route counts for
 the link's latest proof (`host_route_ok`, in either order relative to
 `auth_required`), the host sends once, on that same socket,
-`{"type":"relay","op":"host_features","v":1,"features":["host.senders"]}`:
+`{"type":"relay","op":"host_features","v":1,"features":["host.senders"]}`,
+or with `host.native_mail` (designs/offline-tasks.md §2.4, §3.1) listing
+it, both names in one message when both run (`["host.senders",
+"host.native_mail"]`), `host.native_mail` alone with `[delegated]` alone:
 on a relay link, a routed relay link and, through Astation's proxy, the
 local link (its verdict counting as on the local-link rules below). It is
 strict (exactly `type`, `op`, `v` and `features`; at most 8 distinct names
@@ -4194,11 +4197,15 @@ authenticated the connection. A new proof, a refusal (`service_suspended`
 included), a suspension or a disconnect retires the announcement, and the
 host announces again after the next verdict that counts; it never sends
 one on a socket whose host identity changed. The Station's `mailbox` in
-`heads` follows the announcement, not the `welcome`; mailbox calls are
-still authorized against the current route and device list on their own
-claim, including at reply delivery. Only with `host.senders` on (the
-release opt-in `[host_senders] enabled = true`, or the debug hook): a host
-that isn't opted in sends none.
+`heads` follows the announcement of `host.senders`, and its
+`native_mailbox` the announcement of `host.native_mail`, not the
+`welcome`; mailbox calls are still authorized against the current route
+and device list on their own claim, including at reply delivery. Only with
+`host.senders` or `host.native_mail` on (the release opt-ins: `[host_senders]
+enabled = true` brings both, `[delegated] enabled = true` alone
+`host.native_mail`; or the debug hook, whose `-host.native_mail` turns
+`host.native_mail` off): a host that isn't opted in, or runs neither,
+sends none.
 
 **The held link.** The verdict sustains the r9 carrier only. On
 `host_route_ok` (strictly parsed; its `host_id` this host's and its `head`
@@ -4698,15 +4705,20 @@ and key). The relay replies and the notices are checked by
   `session.last_message`, `chat.force_send` and `chat.task_turns`, plus
   `membership.carry`, `push.sealed`, `approval.seen`, `grant.revoke`,
   `recovery.wait`, `host.policy`, and `host.senders.status` (every r9
-  welcome, hosting on or off; host-work-v1 §11.5 "Host sender status").
+  welcome, hosting on or off; host-work-v1 §11.5 "Host sender status");
+  with hosting on, host-work-v1's features too, `host.native_mail` beside
+  `host.delegated` on a host that runs it (designs/offline-tasks.md §3.1,
+  §7.1; host-work-v1 §11).
 - An r9 session op of a feature the host doesn't advertise is refused
   `unsupported_version` with no effect (as §A refuses an op of a feature
   it doesn't list; **Atem's choice of code, agreed with Astation (2026-11-11,
   #120 comment 6810116314)**):
-  `control_records` and `host_enc_key_get` on a host that doesn't list
-  `host.senders` (a host lists it only when opted in, `[host_senders]
-  enabled = true`, or with the debug hook's `host.senders`, and with
-  hosting on, and serves both there)
+  `control_records` on a host that doesn't list `host.senders` (a host
+  lists it only when opted in, `[host_senders] enabled = true`, or with the
+  debug hook's `host.senders`, and with hosting on, and serves it there),
+  and `host_enc_key_get` and `host_enc_key_new` on one that lists neither
+  `host.senders` nor `host.native_mail` (which `[delegated] enabled = true`
+  brings too, designs/offline-tasks.md §3.1)
   (detail `host.senders is not advertised`). The host-work ops of a feature it doesn't list are
   host-work-v1's (`busy`, detail naming the feature, host-work-v1 §11.2
   and §11.3; `busy` also while hosting is off, §1).
@@ -5565,11 +5577,15 @@ lists `host.delegated` (and, with the hook, `host.alerts`) in its
 in has no `host-work` principal and admits nothing delegated (one in
 §11's controls-only mode keeps only the control feeds' enforcement for
 services and lets delegated tasks admitted earlier finish or expire).
-Item 8 is refused by a host that doesn't list `host.senders` (below).
+Item 8 is refused by a host that doesn't list `host.senders` (below),
+its two key ops by one that lists neither it nor `host.native_mail`.
 `host.senders` comes with the opt-in (or the same hook, only with
 `host.delegated`): such a host lists it with hosting on and answers
 `host_enc_key_get` and `control_records` (host-work-v1 §11.1 "Carriage",
-as built). The shared core has the
+as built). `host.native_mail` comes with `host.delegated` in the on mode,
+`[delegated]` alone included (designs/offline-tasks.md §3.1; the debug
+hook's `-host.native_mail` turns it off): such a host lists it with
+hosting on and answers `host_enc_key_get` and `host_enc_key_new`. The shared core has the
 wire: the principal's name, the receipt fields and their reader, and the op
 and its answer. Each choice that fills in the design is marked. Astation
 agreed R9.14 (2026-11-11, #120
@@ -5902,10 +5918,14 @@ below. Item 8's request stays open.
 8. **The session ops of `host.senders`.** Both exist only for host
    senders, and both are refused `unsupported_version` (detail
    `host.senders is not advertised`) by a host that doesn't list the
-   feature. The refusal comes after the channel's authority check (a
-   service or a browser gets `forbidden`) and before anything is read or
-   recorded (R9.8). The client core refuses to send either to such a host
-   (`host feature not available`).
+   feature; `host_enc_key_get` (and `host_enc_key_new`) is served by a
+   host that lists `host.native_mail` too, which brings the host
+   encryption key (designs/offline-tasks.md §3.1), and refused only by one
+   that lists neither. The refusal comes after the channel's authority
+   check (a service or a browser gets `forbidden`) and before anything is
+   read or recorded (R9.8). The client core refuses to send either to such
+   a host (`host feature not available`; the key ops by
+   `session::r9::host_enc_key_allowed`).
    - **`control_records`** carries a native manager's `interrupt_running`
      records about host principals to the host, and gets a result per
      record (R9.3, R9.8; host-work-v1 §11.1). A host sender's revoke and
@@ -6075,7 +6095,8 @@ reconciled `host-work` prompt (item 6). `request_id_reused` (item 7).
 `busy`, detail `refusal list full`, which only a submitter of an id
 withdrawn while the refusal list was full hears (item 4). `busy`, details `host encryption key unavailable` and `device
 list not reconciled` (item 8). `unsupported_version`, detail `host.senders
-is not advertised` (item 8, on a host that doesn't list it).
+is not advertised` (item 8, on a host that doesn't list it; for the key
+ops, one that lists neither it nor `host.native_mail`).
 
 **Tests and fixtures.**
 - **The shapes:** `fixtures/r9-vectors-delegated-wire.json`, valid and

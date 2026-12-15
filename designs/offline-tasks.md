@@ -22,7 +22,16 @@ run by the Swift, Kotlin and JS conformance suites
 the merge); the security review's fixes of 2026-12-15 and the review of
 rows 1 and 2 (a task's `pad`, §1.5 and §2.3, Atem's proposal for
 Astation's agreement; the Station's far-ahead `expired`, §2.2; a refusal's
-`NativeClosed`, §3.4); nothing else. Read on main `d5593d0c`; every
+`NativeClosed`, §3.4); and §8 row 4, the host's feature (§3.1):
+`HostFeatures::native_mail` with `host.delegated` in the on mode (the
+debug hook's `-host.native_mail` turns it off for tests of the behaviour
+before it), `host.native_mail` in the welcome beside `host.delegated`,
+one `host_features` listing it with `host.senders` when that runs (§2.4),
+a `heads.native_mailbox` read on such a link and not acted on yet (row
+5's), and the host encryption key's machinery under `host.senders` or
+`host.native_mail` (the client core sends `host_enc_key_get` and
+`host_enc_key_new` to a host listing either, `host_enc_key_allowed`);
+nothing else. Read on main `d5593d0c`; every
 `file:line` cites that tree, except `task-results.md` (PR #242,
 `origin/docs/task-results`, `9e712ebd`), the
 withdrawn `work_delete` design (PR #246, `origin/docs/task-delete`,

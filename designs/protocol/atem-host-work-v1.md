@@ -1822,21 +1822,27 @@ The delegated host-work design ([../delegated-host-work.md](../delegated-host-wo
 agreed revision 6b) gives tasks a lifecycle Atem owns, stops that reach
 hosts while the sender is offline, and host-to-host senders. Its wire adds
 three features, defined in `atem_client::session::host_work`
-(`DELEGATED_FEATURE`, `ALERTS_FEATURE`, `SENDERS_FEATURE`), and a fourth
-listed wherever `host.delegated` is (`INTERRUPT_ROLLBACK_FEATURE`):
+(`DELEGATED_FEATURE`, `ALERTS_FEATURE`, `SENDERS_FEATURE`), and two more
+listed beside `host.delegated` (`INTERRUPT_ROLLBACK_FEATURE`, and
+`NATIVE_MAIL_FEATURE` in the on mode, designs/offline-tasks.md §3.1):
 
 | Feature | Ops |
 |---|---|
 | `host.delegated` | `work_interrupt`, `work_resolve` (§11.2) |
 | `host.interrupt_rollback` | `work_interrupt`'s optional `rollback` (§11.2, "`rollback`"; **owner decision 2026-12-15, for Astation's agreement**): listed wherever `host.delegated` is |
 | `host.alerts` | `alert_list` (§11.3), and the push hint of kind `outcome_unknown` (session-v1 R9.9) |
-| `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` and `host_enc_key_new` (session-v1 R9.8, R9.14; §11.5, "The routine rotation of a host's key"); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (agreed with Astation 2026-11-16) |
+| `host.senders` | `control_records` (session-v1 R9.3, R9.8; §11.1), `host_enc_key_get` and `host_enc_key_new` (session-v1 R9.8, R9.14; §11.5, "The routine rotation of a host's key"; served with `host.native_mail` too); and host senders' objects through the mailbox (§11.5), with `select` inside their envelopes (agreed with Astation 2026-11-16) |
+| `host.native_mail` | No op of its own: the host reads natives' sealed objects from its native mailbox (§11.5, "Native envelopes"; designs/offline-tasks.md §3.1, §7.1), so a phone may seal to it while it is offline. It brings the host encryption key: `host_enc_key_get` and `host_enc_key_new` are served with it as with `host.senders` (the key made at a start that finds none, the commit watch's stamp, the key file following the list, `atem status`'s `Host key:`). Listed wherever `host.delegated` is in the on mode (`[delegated]`, `[host_senders]` or the debug hook), with hosting on; never in controls-only mode or off. **Built (§8 row 4):** the welcome, the announcement and the key; the native mailbox's client and admission are rows 5 to 7 |
 
 In an ordinary build, `[host_senders].enabled = true` activates
 `host.senders` and `host.delegated` at startup, and `[delegated].enabled =
-true` activates `host.delegated` alone (the owner's decision of
-2026-12-13): no `host.senders`, no `host_features` announcement and no
-mailbox (§11.5), `host_senders_status` `disabled`. `[host_senders]`
+true` activates `host.delegated` without host senders (the owner's
+decision of 2026-12-13): no `host.senders`, no host senders' mailbox
+(§11.5), `host_senders_status` `disabled`. Either brings `host.native_mail`
+(designs/offline-tasks.md §3.1; no setting of its own): the
+`host_features` announcement then lists `host.native_mail` (with
+`host.senders` when that runs), and the host encryption key's machinery
+runs. `[host_senders]`
 implies `[delegated]`: an explicit `[delegated].enabled = false` beside it
 doesn't load. A runtime decides at each start which of three modes it
 runs, and `runtime.log` names it and why (`delegated host work: on`,
@@ -1945,19 +1951,28 @@ test hook can also enable delegated features: an `atem runtime` started with
 `ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]` in its own
 environment (no client passes `ATEM_TEST_*` to a runtime it starts) lists
 them in its `welcome` and serves their ops. The hook also accepts
-`host.senders` with `host.delegated`. With host senders enabled, the host
-lists it with hosting on, holds its host encryption key
+`host.senders` with `host.delegated`. Its `host.delegated` brings
+`host.native_mail`, as every opt-in does, and `-host.native_mail` beside it
+turns `host.native_mail` off, for tests of the behaviour before it (a
+debug-only form: a release build never reads the hook). With host senders
+enabled, the host lists it with hosting on, holds its host encryption key
 (design II.4.1) and answers `host_enc_key_get` and `host_enc_key_new`
 (session-v1 R9.14 item 8; the routine rotation, §11.5) and
-`control_records` (§11.1 "Carriage", as built). A host refuses
+`control_records` (§11.1 "Carriage", as built); with `host.native_mail`
+alone it holds the key and answers the two key ops, never
+`control_records`. A host refuses
 each op of a feature it doesn't list as it refuses any such op: a session op
 (`control_records`, `host_enc_key_get`, `host_enc_key_new`) is `unsupported_version` with no
 effect (session-v1 R9.8; **Atem's choice of code, agreed with Astation (2026-11-11, #120
-comment 6810116314)**), and a host-work request (`work_interrupt`, `work_resolve`,
+comment 6810116314)**; the two key ops on a host that lists neither
+`host.senders` nor `host.native_mail`, the detail naming `host.senders` as
+before), and a host-work request (`work_interrupt`, `work_resolve`,
 `alert_list`) is `busy` (§7, §11.2, §11.3). Clients check
 `welcome.features` first; the client core
-refuses to send `control_records`, `host_enc_key_get` or `host_enc_key_new`
-to a host that doesn't list `host.senders` (`host feature not available`). The lifecycle
+refuses to send `control_records` to a host that doesn't list
+`host.senders`, and `host_enc_key_get` or `host_enc_key_new` to one that
+lists neither `host.senders` nor `host.native_mail`
+(`session::r9::host_enc_key_allowed`; `host feature not available`). The lifecycle
 these ops serve (§11.6) and session-v1's side of it (R9.14) also govern the
 receiving host's authority and the device list's effects on their tasks
 (§11.6 "Host senders on the receiving host"), and the envelopes, the
@@ -5736,7 +5751,9 @@ record's `retired`, below): a retired key never waits.
 
 **The routine rotation of a host's key** (agreed with Astation on
 2026-11-23, #120 comment 7089435308, on Atem's proposal in #120 comment
-7086542274; **built behind the debug-only hook's `host.senders`**:
+7086542274; **built behind the debug-only hook's `host.senders`**, and
+run by every host running `host.senders` or `host.native_mail`
+(designs/offline-tasks.md §3.1, §8 row 4: `[delegated]` alone included):
 `session_protocol/r9/host_enc.rs`, `runtime/delegated/host_key_pass.rs`;
 session-v1 R9.14 item 8). Readings of Atem's where the agreement is silent
 are marked **Atem's reading**, with Astation's answer where it gave one.
@@ -6730,7 +6747,7 @@ bound of rule 9.
 | `mailbox_done` | host → Station | `request_id`, `mailbox_id`, `position`: the host is through with the object at that position |
 | `mailbox_done_result` | Station → host | `request_id`, `mailbox_id` and `position` (the call's, echoed) |
 | `mailbox_sync_refused`, `mailbox_done_refused` | Station → host | `code`, exactly `forbidden`, as §11.4's refusals |
-| `host_features` | host → Station | `features`: the names this connection supports (rule 6; only `host.senders` is defined), unsigned, on a connection whose latest route proof verified |
+| `host_features` | host → Station | `features`: the names this connection supports (rule 6; `host.senders` and `host.native_mail` are defined, both in one message when both run), unsigned, on a connection whose latest route proof verified |
 | `heads` (§11.4) | Station → host | gains `mailbox: {mailbox_id, head}`: the calling host's own mailbox, on a connection that announced `host.senders` (rule 6) |
 
 ```json
@@ -6905,7 +6922,8 @@ moves to 11, and position 12 comes with the next call, `after: 11`.
    `features` (in any order; the shared builder emits them sorted), `v` 1,
    at most 1,024 bytes as received, `features` at most 8 distinct names,
    each 1 to 64 bytes of `[a-z0-9._-]`; names the reader doesn't define are
-   ignored (a newer host may list more), and only `host.senders` is defined.
+   ignored (a newer host may list more), and `host.senders` and
+   `host.native_mail` (§11.5, "Native envelopes") are defined.
    It is unsigned and grants nothing: the route proof already authenticated
    the connection. **A verified proof on the same socket is required**: the
    host sends it once after each `host_route_ok` its route counts for its
@@ -6918,7 +6936,11 @@ moves to 11, and position 12 comes with the next call, `after: 11`.
    counts. The announcement is not authorization: mailbox calls still need
    independent authorization against the current route and device list, at
    every call and at reply delivery. The host sends the announcement when
-   `host.senders` is enabled in the runtime's startup settings.
+   `host.senders` or `host.native_mail` runs, as the runtime's start
+   decided them: one message listing each that runs (`HostFeatures::
+   announced`; `host.native_mail` alone with `[delegated]` alone, both
+   with `[host_senders]`), on the same rules (designs/offline-tasks.md
+   §2.4, §8 row 4).
 7. **Resets** (design II.4.3; as §11.4's "Resets"). An announced
    `mailbox_id` other than the one the host read, or a head below the
    host's cursor (in a `heads` or a page), is a reset: the host marks it
@@ -7294,7 +7316,7 @@ Astation requires, so a build without it couldn't pair.
   reason. A ceremony over a device list still pinned (only when the
   verification state was lost while the list stayed, as a re-verify on the
   live link) replaces the live generation's record too; with `host.senders`
-  on, a reconcile at the old generation can rebuild it until the pin adds the
+  or `host.native_mail` on, a reconcile at the old generation can rebuild it until the pin adds the
   revealed id again, within the accepted residual for a record of another
   generation. The private key stays in memory until the pin.
 - **At the pin** the key is kept as the `current` key of
@@ -7523,7 +7545,10 @@ mail"). Not built yet: the host's native mailbox, admission and gate
   same message); read where accepted (`Accept::native_mailbox`), refused
   by every other reader as `mailbox` is (host senders' `decode_with`
   never reads it: a `heads` carrying one is `unknown_field` there, never
-  read and dropped). One `mailbox_id` named for both mailboxes is
+  read and dropped). A host running `host.native_mail` announces it
+  (§8 row 4) and its Station link reads such a `heads` as `heads`
+  (`ToHost::decode_mailboxes`); the native head itself is not acted on
+  until the native mailbox's client (§8 row 5). One `mailbox_id` named for both mailboxes is
   `malformed`. `mailbox_sync` and `mailbox_done` name either of the
   receiving host's own two mailboxes by `mailbox_id`, from its own link
   only.

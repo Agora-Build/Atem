@@ -927,7 +927,8 @@ impl ClientConnection {
         }
     }
 
-    /// `host_enc_key_new` (feature `host.senders`; the routine rotation of
+    /// `host_enc_key_new` (feature `host.senders` or `host.native_mail`,
+    /// designs/offline-tasks.md §3.1; the routine rotation of
     /// a host's encryption key, agreed with Astation on 2026-11-23): a
     /// native manager asks the host for a new, pending key. Keep
     /// `request_id` (a UUID v4) for a retry after a lost answer, which gets
