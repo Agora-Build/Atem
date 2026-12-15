@@ -263,6 +263,14 @@ FILES+=("$BINDING_VECTOR")
 COPY_VECTOR="atem-client-${VERSION}-r9-vectors-resigned-copy.json"
 cp designs/protocol/fixtures/r9-vectors-resigned-copy.json "$OUT/$COPY_VECTOR"
 FILES+=("$COPY_VECTOR")
+# Account Credentials' formats (e2e-encryption.md "Credentials formats (build
+# step 5)") and the device list their signer classes are judged against.
+CRED_VECTOR="atem-client-${VERSION}-credentials-v1.json"
+cp designs/protocol/fixtures/credentials/credentials-v1.json "$OUT/$CRED_VECTOR"
+FILES+=("$CRED_VECTOR")
+CRED_LIST_VECTOR="atem-client-${VERSION}-credentials-device-list-v1.json"
+cp designs/protocol/fixtures/credentials/device-list-v1.json "$OUT/$CRED_LIST_VECTOR"
+FILES+=("$CRED_LIST_VECTOR")
 # The Station's acknowledgment fixtures (test 48), for Station builders.
 for fixture in designs/protocol/fixtures/r9-control-ack-*.json; do
   ACK_FIXTURE="atem-client-${VERSION}-$(basename "$fixture")"

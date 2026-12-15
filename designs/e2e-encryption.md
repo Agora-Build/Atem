@@ -171,8 +171,10 @@ holding `K` never opens a credential.
 | Storage key | 256-bit random, one per device, replaced at every unlock | Seals `device_keys.sealed` on disk | Astation Keychain only; agent memory while unlocked |
 | Recovery secret `R` | 256-bit random | Root of recovery. See "Recovery kit" | The recovery kit only |
 
-**Not implemented:** scope keys and the index key (credentials, build step 5).
-The device signing key exists but signs storage-key rotations, migration
+**Not implemented:** scope keys and the index key on Atem's side (credentials,
+build step 5): their derivations, the grants that carry them and the
+statements are built in the shared core (`atem_client::credentials`), and
+atem doesn't hold or use them yet. The device signing key exists but signs storage-key rotations, migration
 completions and credential-project reports only, not memory, skill or vault
 writes (build step 3).
 
@@ -185,7 +187,7 @@ h1. hash  = HMAC-SHA256 under K itself                   # memory/skill project 
                                                          #   service `projects` scopes (§R9.6)
 migration proof key = HKDF-SHA256(K, info = "atem-migration-proof-v1")
 I_name    = HKDF-SHA256(index_key, info = "atem-idx-name-v1")    # empty salt, 32 bytes
-I_scope   = HKDF-SHA256(index_key, info = "atem-idx-scope-v1")   # (not implemented: build step 5)
+I_scope   = HKDF-SHA256(index_key, info = "atem-idx-scope-v1")   # (built in the shared core: build step 5)
 ```
 
 `K` thus keys both an AEAD and an HMAC (different primitives, no known
@@ -301,8 +303,10 @@ exact fields are in "Credentials formats (build step 5)".
 | `atem-sign-veto-v1` | current signing key | account, sign_gen, vetoed new_gen | Cancels a pending replacement from the current Mac. |
 
 **Not implemented:** `atem-cred-grant-v1`, `atem-scope-directory-v1`,
-`atem-cred-row-v1`, `atem-cred-manifest-v1` (formats pinned for #236, for
-Astation's agreement), `atem-revoked-v1`, `atem-mem-write-v1` and
+`atem-cred-row-v1`, `atem-cred-manifest-v1` on Atem's read path (their
+formats, signing and verification are built in the shared core,
+`atem_client::credentials`, agreed for #236), `atem-revoked-v1`,
+`atem-mem-write-v1` and
 `atem-sign-veto-v1` (build steps 3–5; the veto went with the withdrawn
 signing-key rotation, r9 vetoes are device-list entries). atem signs or
 verifies every other statement above.
@@ -1734,9 +1738,11 @@ named after it was sealed is sealed again, never sent under that hash.
 ## Credentials (`atem cred`)
 
 **Not implemented:** this section, except the credential-project reports in
-"Projects and isolation" and `atem cred unlock|lock|projects`: atem has no
-scope or index keys, credential rows, manifests or `atem cred get|list|add`
-yet (build steps 5 and 8). The formats, the read rules and the `credentials`
+"Projects and isolation", `atem cred unlock|lock|projects` and the formats:
+the formats of "Credentials formats (build step 5)" are built in the shared
+core (`atem_client::credentials`, with UniFFI and WASM exports), but atem has
+no scope or index keys, no read path and no `atem cred get|list|add` yet
+(build steps 5 and 8). The formats, the read rules and the `credentials`
 launch mode below were updated for Atem #236 (2026-12-13), and again after
 an independent review of that draft (the "review" findings cited below),
 and are agreed with Astation (#236 7671136081); the owner decided questions 2
@@ -2568,15 +2574,15 @@ project `…/a/bc` + name `d`).
 |---|---|---|
 | Memory / skill / vault field | `e1.<kid>.<base64(nonce ‖ ciphertext)>`, XChaCha20-Poly1305 under `K` | as built: `"<record id>\n<field>"`; designed (not implemented): `enc("atem-mem-field-v1", record id, field, scope, project_hmac, version or entry number)` |
 | Memory write signature (not implemented) | Ed25519, device signing key | `atem-mem-write-v1` |
-| Credential value (not implemented) | `c1.<kid>.<base64(nonce ‖ ciphertext)>`, XChaCha20-Poly1305 under the scope key | `enc("atem-cred-v1", account, scope_hmac, kid, name_hmac, u64(version))` |
-| Credential display name (not implemented) | same, under the scope key | `enc("atem-cred-name-v1", account, scope_hmac, kid, name_hmac, u64(version))` (#236: replaces the two texts that disagreed) |
+| Credential value (built in the shared core) | `c1.<kid>.<base64(nonce ‖ ciphertext)>`, XChaCha20-Poly1305 under the scope key | `enc("atem-cred-v1", account, scope_hmac, kid, name_hmac, u64(version))` |
+| Credential display name (built in the shared core) | same, under the scope key | `enc("atem-cred-name-v1", account, scope_hmac, kid, name_hmac, u64(version))` (#236: replaces the two texts that disagreed) |
 | `K` grants | HPKE RFC 9180 base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, empty AAD | `info = enc("atem-grant-info-v1", account, "K", device_id, device_pub, kid, "")`; the signed `atem-grant-v1` carries SHA-256(enc(encapped_key, ciphertext)) |
-| Index and scope grants (not implemented) | same HPKE to the device key | `info = enc("atem-cred-grant-info-v1", account, type, device_id, device_pub, kid, scope_hmac)`; the signed `atem-cred-grant-v1` carries SHA-256(enc(encapped_key, ciphertext)) |
+| Index and scope grants (built in the shared core) | same HPKE to the device key | `info = enc("atem-cred-grant-info-v1", account, type, device_id, device_pub, kid, scope_hmac)`; the signed `atem-cred-grant-v1` carries SHA-256(enc(encapped_key, ciphertext)) |
 | Unlock reply (storage key) | same HPKE to the request's `e_pub`, empty AAD | `info = enc("atem-unlock-info-v1", account, device_id, storage_kid, SHA-256(request statement bytes))`; the signed `atem-unlock-grant-v1` carries SHA-256(enc(encapped_key, ciphertext)) |
 | Storage key to Astation (rotation) | same HPKE to the pinned `astation_enc_pub`, empty AAD | `info = enc("atem-storage-key-info-v1", account, device_id, new_storage_kid)`; the signed `atem-storage-rotate-v1` carries SHA-256(enc(encapped_key, ciphertext)) |
 | `device_keys.sealed` | JSON `{version: 1, device_id, storage_kid, nonce, ciphertext}`; XChaCha20-Poly1305 under the 32-byte storage key; plaintext is the device key, the device signing key and (step 2b) `account_keys`, per account the current kid and key and the previous keys; the payload `version` is 2 when `account_keys` is present, else 1 (the unlock-auth key lives in its own 0600 file `unlock_auth_key`) | AAD `enc("atem-device-keys-v1", device_id, storage_kid)` |
-| Credential names (not implemented) | `HMAC-SHA256(I_name, enc(scope_hmac, ascii_lowercase(name)))`, 32 raw bytes | — |
-| Credential scopes (not implemented) | `HMAC-SHA256(I_scope, enc("project", project_key))`; global `HMAC-SHA256(I_scope, enc("global"))`; 32 raw bytes | — |
+| Credential names (built in the shared core) | `HMAC-SHA256(I_name, enc(scope_hmac, ascii_lowercase(name)))`, 32 raw bytes | — |
+| Credential scopes (built in the shared core) | `HMAC-SHA256(I_scope, enc("project", project_key))`; global `HMAC-SHA256(I_scope, enc("global"))`; 32 raw bytes | — |
 | Memory projects (and service `projects` scopes) | `h1.<kid>.<hex HMAC-SHA256(K, project_key)>` | — |
 | Astation signatures | P-256 ECDSA (Secure Enclave), SHA-256, carried as fixed 64-byte `r ‖ s`; Astation converts from the Enclave's DER and normalizes to low-S; atem rejects high-S | the statement's encoding |
 | Device, unlock-auth and recovery signatures | Ed25519, 64 bytes | the statement's encoding |
@@ -2591,9 +2597,10 @@ New atem crates: `p256` (verify), `ed25519-dalek`, `hpke`, `zeroize`.
 ### Credentials formats (build step 5)
 
 **Agreed (2026-12-13, Atem #236; agreed with Astation, #236 7671136081);
-not implemented.** These formats have one definition, in the shared core
-`atem_client::credentials` (to be written, with UniFFI exports, as
-`atem_client::project` is the one definition of the `h1.` project hash):
+built in the shared core.** These formats have one definition, in the shared
+core `atem_client::credentials` (with UniFFI and WASM exports,
+`atem_client_ffi::credentials`, as `atem_client::project` is the one
+definition of the `h1.` project hash):
 the host's read path, the managers' write path (Mac and phones, through the
 AtemClient pin) and the Station's structural checks all use it, so Swift and
 Rust can't drift. Each of #236 item 1's proposals is taken as Astation
@@ -2833,6 +2840,26 @@ by an absent signer is exit 6); the vectors' combined refusals follow it.
 
 A grant refused at any step is ignored rather than failing the read.
 
+**The shared core's readings** (Atem's, where this text leaves a case open;
+for Astation's confirmation, #236):
+- A signer that is in the list but not in effect (the subject of a
+  `recovery_add` still pending or cancelled) is `signer_not_manager`, exit
+  6, as a removed one: the list isn't behind, so it isn't `signer_unknown`.
+- A display name's `c1.` text must name the row's kid too ("Reading" step
+  6: "both `c1.` texts name that kid"), checked just before
+  `name_ct_hash`; the generator's read model checks the value's only. No
+  vector separates them.
+- A project key that isn't its own lowercase (a label, or a remote as
+  typed), an empty one and a `local:` one get no `scope_hmac`
+  (`malformed`): a manager can't make one and a reader computes none.
+- A manifest above the pin with no directory fetched again is the
+  manifest that isn't its pin (`mismatch`, exit 6), as one still above the
+  re-fetched directory's pin.
+- A `c1.` text is read strictly: the prefix, a kid of 8 lowercase hex
+  characters and standard base64 with padding of 41 to 65,576 bytes;
+  anything else is `malformed`. A text that doesn't open, or opens outside
+  its plaintext's rule, is `mismatch`.
+
 **On the wire** (the Station's API is Astation's): a statement as
 `SignedWire` (`statement`, base64 of its exact bytes; `signature`, base64 of
 `r ‖ s`), a grant as `GrantWire` (`{signed, encapped_key, ciphertext}`),
@@ -2871,8 +2898,13 @@ and `hpke`, at Cargo.lock's versions): every hmac, associated data, `c1.`
 value, `ct_hash` and signature, the directory rebuilt from its four-part
 entries, each seal from an RNG that yields its `ikm_e`, and every refusal
 and read signature verified (the deliberately bad ones failing). That throwaway check isn't in the repository; the shared core's
-tests (to be written) replace it and must reproduce every value, and Swift
-reaches them through the bindings. The statements carry `signer`, as the
+tests replace it and reproduce every value, byte for byte, with every
+refusal's class and reason (`crates/atem-client/tests/credentials.rs`, the
+FFI's `tests/credentials.rs`, and the Swift, Kotlin and JS conformance
+suites through the bindings). The signer classes are judged there against a
+real committed device list: `credentials/device-list-v1.json` is
+`inputs.device_list` signed (its genesis by `mgr-1`; written and checked by
+the core's test). The statements carry `signer`, as the
 owner decided on 2026-12-13 (question 2).
 
 Inputs (the device key and the signer's P-256 scalar are the step 0–1
@@ -3499,11 +3531,12 @@ Suggested build order:
    rotation with delay and veto. Built as r9's Recovery Kit (Atem v0.8.0):
    `atem-k-backup-v2`, `recovery_add` with the 24-hour wait and approve/veto,
    `set_recovery_key`; the signing-key rotation was withdrawn.
-5. **Not implemented:** Credentials read path (`atem cred get/list`), scope
-   directory, manifests, relay tables. Formats and vectors proposed for
-   #236 ("Credentials formats (build step 5)"); then the shared core
-   `atem_client::credentials`, the read path and `resolve_anthropic`, and,
-   after Astation's sign-in PR, the `credentials` launch mode.
+5. Built: the formats and vectors of #236 ("Credentials formats (build
+   step 5)") in the shared core `atem_client::credentials`, with UniFFI and
+   WASM exports. **Not implemented:** the Credentials read path (`atem cred
+   get/list`, the Station fetches, the cred agent's ops) and
+   `resolve_anthropic`, relay tables, and, after Astation's sign-in PR, the
+   `credentials` launch mode.
 6. Astation Credentials and Devices tabs (Astation's; its Credentials editor
    today is a local Keychain store, see `docs/credentials.md`).
 7. **Not implemented:** Auto-unlock, its checks and ticket rolling.

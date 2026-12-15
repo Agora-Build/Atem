@@ -118,9 +118,13 @@ BINDING_VECTOR="atem-client-${VERSION}-r9-vectors-station-binding.json"
 cp designs/protocol/fixtures/r9-vectors-station-binding.json "$OUT/$BINDING_VECTOR"
 COPY_VECTOR="atem-client-${VERSION}-r9-vectors-resigned-copy.json"
 cp designs/protocol/fixtures/r9-vectors-resigned-copy.json "$OUT/$COPY_VECTOR"
+CRED_VECTOR="atem-client-${VERSION}-credentials-v1.json"
+cp designs/protocol/fixtures/credentials/credentials-v1.json "$OUT/$CRED_VECTOR"
+CRED_LIST_VECTOR="atem-client-${VERSION}-credentials-device-list-v1.json"
+cp designs/protocol/fixtures/credentials/device-list-v1.json "$OUT/$CRED_LIST_VECTOR"
 ./scripts/atem-client-source-pin.sh "$OUT/$PIN" apple-swiftpm "default (uniffi)" \
   "xcodebuild=$(xcodebuild -version | tr '\n' ' ' | sed 's/ *$//')" \
   "swift=$(swift --version 2>&1 | sed -n 1p)"
-(cd "$OUT" && shasum -a 256 "$ZIP" "atem-client-${VERSION}-atem_client_ffiFFI.h" "$PIN" "$VECTOR" "$WORK_VECTOR" "$DESCRIPTOR_VECTOR" "$SUBMIT_VECTOR" "$FRAMING_VECTOR" "$FRAMING_SIZE_VECTOR" "$FRAMING_HOST_VECTOR" "$CONTROL_VECTOR" "$PUSH_VECTOR" "$WIRE_VECTOR" "$MAIL_VECTOR" "$STATION_VECTOR" "$REQUIRED_VECTOR" "$REPORT_VECTOR" "$SIGNER_VECTOR" "$BINDING_VECTOR" "$COPY_VECTOR" "${ACK_FIXTURES[@]}" > "atem-client-${VERSION}-SHA256SUMS.txt")
+(cd "$OUT" && shasum -a 256 "$ZIP" "atem-client-${VERSION}-atem_client_ffiFFI.h" "$PIN" "$VECTOR" "$WORK_VECTOR" "$DESCRIPTOR_VECTOR" "$SUBMIT_VECTOR" "$FRAMING_VECTOR" "$FRAMING_SIZE_VECTOR" "$FRAMING_HOST_VECTOR" "$CONTROL_VECTOR" "$PUSH_VECTOR" "$WIRE_VECTOR" "$MAIL_VECTOR" "$STATION_VECTOR" "$REQUIRED_VECTOR" "$REPORT_VECTOR" "$SIGNER_VECTOR" "$BINDING_VECTOR" "$COPY_VECTOR" "$CRED_VECTOR" "$CRED_LIST_VECTOR" "${ACK_FIXTURES[@]}" > "atem-client-${VERSION}-SHA256SUMS.txt")
 echo "Packaged into $OUT:"
 ls -l "$OUT"
