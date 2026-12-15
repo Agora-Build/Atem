@@ -1,20 +1,23 @@
 //! The Station's credentials API as the host's read path calls it
 //! (e2e-encryption.md "Reading" steps 2, 5 and 6, and "The Station's
-//! credentials read API", Atem's proposal for Astation's agreement, #236):
+//! credentials read API", agreed with Astation, #236 7727695169):
 //! `GET /api/cred/v1/device` (the directory and this device's credential
-//! grants) and `POST /api/cred/v1/read` in its three forms (manifests only,
-//! one row with its value, display names only), with the host's pairing
-//! session as its other relay calls (`Authorization: session <id>`,
-//! `?id=<instance_id>`).
+//! grants at current kids) and `POST /api/cred/v1/read` in its three forms
+//! (manifests only, one row with its value, display names only), with the
+//! host's pairing session (`Authorization: session <id>`) and, as `?id=`,
+//! the host's `atem_device_id`, percent-encoded (the Station compares it
+//! with the session's bound host).
 //!
-//! [`wire`] is the proposal's wire: its request and response bodies, its
-//! bounds, and the reader of an answer ([`wire::device_answer`],
-//! [`wire::read_answer`]: the status, the size, the version, the fields).
-//! **No HTTP binding yet:** the proposal isn't agreed, so a release build
-//! calls nothing and a read stops at the fetch with exit 1 ([`API_PENDING`]).
-//! Debug builds and the tests answer through [`FileStation`], which serves
-//! every request in the proposal's exact bodies and reads every answer with
-//! the same reader an HTTP binding will use: the reference for the shapes.
+//! [`wire`] is the agreed wire: its request and response bodies, its
+//! bounds, its URL and header, and the reader of an answer
+//! ([`wire::device_answer`], [`wire::read_answer`]: the status, the size,
+//! the version, the fields, strictly). **No HTTP binding yet:** the Station
+//! doesn't serve the API yet, so a release build calls nothing and a read
+//! stops at the fetch with exit 1 ([`API_PENDING`]). Debug builds and the
+//! tests answer through [`FileStation`], which serves every request in the
+//! wire's exact bodies, refuses one as the Station does, and reads every
+//! answer with the same reader an HTTP binding will use: the reference for
+//! the shapes, which Astation's tests take as golden answers.
 //!
 //! A Station labels each answer with what it was asked for (a manifest by
 //! its scope, a row by its name), and the reader checks the statement's own
@@ -118,11 +121,11 @@ pub trait CredStation {
     ) -> Result<BTreeMap<[u8; 32], NameView>, StationError>;
 }
 
-/// Why a host can't fetch credentials until the Station's credentials API
-/// is agreed and built (this module's docs).
-pub const API_PENDING: &str = "the Station's credentials API (/api/cred/v1: GET device, POST read) isn't agreed yet (Atem's proposal in e2e-encryption.md, #236), so atem can't fetch credentials from it";
+/// Why a host can't fetch credentials until the Station serves its
+/// credentials API (this module's docs).
+pub const API_PENDING: &str = "the Station's credentials API (/api/cred/v1: GET device, POST read) isn't served yet (agreed with Astation, #236 7727695169), so atem can't fetch credentials from it";
 
-/// The Station's credentials read API as Atem proposes it (e2e-encryption.md
+/// The Station's credentials read API as agreed (e2e-encryption.md
 /// "The Station's credentials read API"): bodies, bounds and the reader of
 /// an answer. Statements travel as `SignedWire` and grants as `GrantWire`
 /// (the shared core's `Signed` and `SealedGrant`, RFC 4648 standard base64
@@ -152,6 +155,46 @@ pub mod wire {
     /// `POST`, manifests, a value or display names.
     #[allow(dead_code, reason = "the HTTP binding calls it once the API is agreed")]
     pub const READ_PATH: &str = "/api/cred/v1/read";
+    /// Every request's body type (a Station refuses any other with 400
+    /// `invalid_request`).
+    pub const CONTENT_TYPE: &str = "application/json";
+
+    /// Whether a request's `Content-Type` is [`CONTENT_TYPE`] (its media
+    /// type, any case; parameters such as `charset=utf-8` allowed).
+    pub fn content_type_ok(content_type: &str) -> bool {
+        content_type
+            .split(';')
+            .next()
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case(CONTENT_TYPE))
+    }
+
+    /// The URL of `path` (`DEVICE_PATH`, `READ_PATH`) on the relay `base`
+    /// for the host `atem_device_id` (its `?id=`, percent-encoded: the
+    /// Station compares it byte for byte with the session's bound host,
+    /// 403 otherwise). Not the `instance_id` `/api/vault` and `/api/memory`
+    /// take.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the HTTP binding calls it once the API is built")
+    )]
+    pub fn url(base: &str, path: &str, atem_device_id: &str) -> String {
+        format!(
+            "{}{path}?id={}",
+            base.trim_end_matches('/'),
+            urlencoding::encode(atem_device_id)
+        )
+    }
+
+    /// The session header every request carries, as the relay's other
+    /// APIs: `Authorization: session <session_id>`.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the HTTP binding calls it once the API is built")
+    )]
+    pub fn authorization(session_id: &str) -> (&'static str, String) {
+        ("Authorization", format!("session {session_id}"))
+    }
+
     /// The most scopes one manifest-only read names.
     pub const MAX_SCOPES: usize = 64;
     /// The most names one display-name-only read names (a manifest's most).
@@ -268,13 +311,17 @@ pub mod wire {
         }
     }
 
-    /// A `POST read` body as a Station reads it: a JSON object of exactly
-    /// its form's fields (`v`, `form`, then `scopes`, `scope` and `names`,
-    /// or `scope` and `name`), then [`ReadRequest::check`]; the reason for
-    /// a 400 `invalid_request` otherwise.
+    /// A `POST read` body as a Station reads it: strict JSON (the core's
+    /// reader: a duplicate key refused), an object of exactly its form's
+    /// fields (`v`, `form`, then `scopes`, `scope` and `names`, or `scope`
+    /// and `name`), then [`ReadRequest::check`]; the reason for a 400
+    /// `invalid_request` otherwise.
     pub fn parse_request(body: &[u8]) -> Result<ReadRequest, String> {
-        let value: serde_json::Value =
-            serde_json::from_slice(body).map_err(|_| "not JSON".to_string())?;
+        // The core's strict reader, as the Station's: no duplicate key, no
+        // lone surrogate, integers only.
+        let value = atem_client::canonical::StrictValue::parse(body, MAX_REQUEST_BYTES)
+            .map_err(|e| format!("not strict JSON ({e:?})"))?
+            .into_value();
         let object = value.as_object().ok_or("not a JSON object")?;
         let fields: &[&str] = match object.get("form").and_then(|f| f.as_str()) {
             Some("manifests") => &["v", "form", "scopes"],
@@ -309,24 +356,42 @@ pub mod wire {
             )));
         }
         if status != 200 {
-            // The code and the words are the Station's: plain, bounded.
-            let refused = serde_json::from_slice::<ErrorBody>(body)
-                .map(|e| {
+            // The code and the words are the Station's: plain, bounded. A
+            // refusal may come as plain text too (the Station's per-IP rate
+            // limit answers 429 before any route, with `x-ratelimit-after`
+            // and no JSON body): its words as they are.
+            let refused = match serde_json::from_slice::<ErrorBody>(body) {
+                Ok(e) => {
                     let error = plain(&e.error, 64);
                     match e.detail {
-                        Some(detail) => {
-                            format!("{error} ({})", plain(&detail, MAX_STATION_TEXT))
-                        }
+                        Some(detail) => format!("{error} ({})", plain(&detail, MAX_STATION_TEXT)),
                         None => error,
                     }
-                })
-                .unwrap_or_else(|_| "no error body".into());
+                }
+                Err(_) => {
+                    let words = plain(String::from_utf8_lossy(body).trim(), MAX_STATION_TEXT);
+                    let what = match status {
+                        429 => "rate limited",
+                        _ => "no error body",
+                    };
+                    if words.is_empty() {
+                        what.to_string()
+                    } else {
+                        format!("{what} ({words})")
+                    }
+                }
+            };
             return Err(StationError::new(format!(
                 "{what} refused: {status} {refused}"
             )));
         }
-        let value: serde_json::Value = serde_json::from_slice(body)
-            .map_err(|_| StationError::new(format!("{what}: an answer that isn't JSON")))?;
+        // Strict, as the Station reads a request: a duplicate key refused.
+        let value = atem_client::canonical::parse_strict(
+            body,
+            MAX_RESPONSE_BYTES,
+            atem_client::canonical::Numbers::AllowFractions,
+        )
+        .map_err(|_| StationError::new(format!("{what}: an answer that isn't strict JSON")))?;
         if value.get("v").and_then(serde_json::Value::as_u64) != Some(VERSION) {
             return Err(StationError::new(format!(
                 "{what}: an answer of another version than {VERSION}"
@@ -451,11 +516,19 @@ pub mod wire {
 /// `refuse` answers every one with its status and error body. Each request
 /// is recorded as a line: `device`, `manifests <hex>,…`, `row <scope hex>
 /// <name hex>` (a value fetched), `names <scope hex> <n>`.
+///
+/// A Station whose state moves on while a read runs (a manager's write, a
+/// delete, a kid rotation between two of its requests) is a document with
+/// `"states": [{"device": <GET device's 200 body>, "manifests", "rows"},
+/// …]` and `"moves": [n, …]`: it serves `states[k]`, `k` the number of
+/// `moves` at or below the request's number (the first request is 1).
 #[cfg(any(test, debug_assertions))]
 pub struct FileStation {
     doc: serde_json::Value,
     log: Option<std::path::PathBuf>,
     devices: std::sync::atomic::AtomicUsize,
+    /// The requests so far (the number of the one being served).
+    requests: std::sync::atomic::AtomicUsize,
     fetches: std::sync::Mutex<Vec<String>>,
 }
 
@@ -466,6 +539,7 @@ impl FileStation {
             doc,
             log: None,
             devices: std::sync::atomic::AtomicUsize::new(0),
+            requests: std::sync::atomic::AtomicUsize::new(0),
             fetches: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -506,10 +580,31 @@ impl FileStation {
         if let Ok(mut fetches) = self.fetches.lock() {
             fetches.push(line);
         }
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(why) = self.doc.get("unreachable").and_then(|w| w.as_str()) {
             return Err(StationError::new(why));
         }
         Ok(())
+    }
+
+    /// What the Station holds while it serves the current request: the
+    /// document itself, or its `states[k]` (`moves`).
+    fn state(&self) -> &serde_json::Value {
+        let Some(states) = self.doc.get("states").and_then(|s| s.as_array()) else {
+            return &self.doc;
+        };
+        let n = self.requests.load(std::sync::atomic::Ordering::SeqCst) as u64;
+        let k = self.doc["moves"]
+            .as_array()
+            .map(|moves| {
+                moves
+                    .iter()
+                    .filter(|m| m.as_u64().is_some_and(|m| m <= n))
+                    .count()
+            })
+            .unwrap_or(0);
+        states.get(k).or(states.last()).unwrap_or(&self.doc)
     }
 
     /// The document's refusal, as its status and body.
@@ -528,6 +623,12 @@ impl FileStation {
         if let Some(refused) = self.refusal() {
             return refused;
         }
+        if self.doc.get("states").is_some() {
+            return match self.state().get("device") {
+                Some(answer) => (200, answer.to_string().into_bytes()),
+                None => error(503, "unavailable"),
+            };
+        }
         let n = self
             .devices
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -538,13 +639,21 @@ impl FileStation {
         }
     }
 
-    /// `POST read` served from its exact body: its status and body.
-    fn serve_read(&self, request: &[u8]) -> (u16, Vec<u8>) {
+    /// `POST read` served from its `Content-Type` and exact body: its
+    /// status and body.
+    fn serve_read(&self, content_type: &str, request: &[u8]) -> (u16, Vec<u8>) {
         if let Some(refused) = self.refusal() {
             return refused;
         }
         if request.len() > wire::MAX_REQUEST_BYTES {
             return error(413, "too_large");
+        }
+        if !wire::content_type_ok(content_type) {
+            return error_with(
+                400,
+                "invalid_request",
+                Some(format!("a body of type {content_type:?}")),
+            );
         }
         let request = match wire::parse_request(request) {
             Ok(request) => request,
@@ -555,12 +664,12 @@ impl FileStation {
             ..Default::default()
         };
         let row = |scope: &str, name: &str| -> Option<wire::RowWire> {
-            serde_json::from_value(self.doc["rows"].get(scope)?.get(name)?.clone()).ok()
+            serde_json::from_value(self.state()["rows"].get(scope)?.get(name)?.clone()).ok()
         };
         match request.form {
             wire::ReadForm::Manifests { scopes } => {
                 for scope in scopes {
-                    if let Some(Ok(m)) = self.doc["manifests"]
+                    if let Some(Ok(m)) = self.state()["manifests"]
                         .get(&scope)
                         .map(|m| serde_json::from_value(m.clone()))
                     {
@@ -596,7 +705,7 @@ impl FileStation {
         };
         let body = serde_json::to_vec(&request)
             .map_err(|e| StationError::new(format!("POST read: {e}")))?;
-        let (status, answer) = self.serve_read(&body);
+        let (status, answer) = self.serve_read(wire::CONTENT_TYPE, &body);
         wire::read_answer(status, &wire::read_capped(&answer[..])?)
     }
 }
@@ -620,8 +729,8 @@ fn error_with(status: u16, code: &str, detail: Option<String>) -> (u16, Vec<u8>)
 /// answers `request` (its exact bytes) with.
 #[cfg(test)]
 impl FileStation {
-    pub fn serve(&self, request: &[u8]) -> (u16, Vec<u8>) {
-        self.serve_read(request)
+    pub fn serve(&self, content_type: &str, request: &[u8]) -> (u16, Vec<u8>) {
+        self.serve_read(content_type, request)
     }
 }
 

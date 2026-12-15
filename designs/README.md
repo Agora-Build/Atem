@@ -26,7 +26,7 @@ implemented)", and a design with nothing built says so in its status line.
 | [agent-collaboration.md](agent-collaboration.md) | Stage 1: local selectors and tags, durable messages, verified context, correlated results and optional launch on message (released in v0.8.5) |
 | [astation-connection.md](astation-connection.md) | How Atem reaches Astation: local then relay, authentication, pairing, relay only, Stations |
 | [account-trust.md](account-trust.md) | Account trust for r9: the signed device list, recovery, the Recovery Kit |
-| [e2e-encryption.md](e2e-encryption.md) | End-to-end encryption of memory, skills and vault; credentials (the formats in the shared core; the host's read path built: the cred agent's credential ops, the floor, `atem cred get|list`, `resolve_anthropic`; its Station calls wait for the API's wire; `atem cred add` and the `credentials` launch mode planned) |
+| [e2e-encryption.md](e2e-encryption.md) | End-to-end encryption of memory, skills and vault; credentials (the formats in the shared core; the host's read path built: the cred agent's credential ops, the floor, `atem cred get|list`, `resolve_anthropic`; the Station read API agreed with Astation, its HTTP binding waiting for the Station to serve it; `atem cred add` and the `credentials` launch mode planned) |
 | [atem-memory.md](atem-memory.md) | Atem Memory: facts and skills shared across agents and machines |
 | [vault.md](vault.md) | The shared, versioned context store for handing work between agents |
 | [atem-identity.md](atem-identity.md) | `instance_id` and the relay `atem_id` |

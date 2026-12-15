@@ -433,16 +433,29 @@ impl Account {
         counter: u64,
         entries: &[(&str, &str)],
     ) -> (Vec<u8>, serde_json::Map<String, Value>) {
+        let versioned: Vec<(&str, &str, u64)> = entries.iter().map(|(n, v)| (*n, *v, 1)).collect();
+        self.manifest_at(index, scope_hmac, (kid, key), counter, &versioned)
+    }
+
+    /// [`Account::manifest_of`] with each entry's version.
+    pub fn manifest_at(
+        &self,
+        index: &IndexKeys,
+        scope_hmac: Hash32,
+        (kid, key): (&str, &[u8; 32]),
+        counter: u64,
+        entries: &[(&str, &str, u64)],
+    ) -> (Vec<u8>, serde_json::Map<String, Value>) {
         let mut listed = Vec::new();
         let mut rows = serde_json::Map::new();
-        for (name, value) in entries {
+        for &(name, value, version) in entries {
             let name_hmac = index.name_hmac(&scope_hmac, name).unwrap();
             let binding = TextBinding {
                 account: self.account.clone(),
                 scope_hmac,
                 kid: kid.into(),
                 name_hmac,
-                version: 1,
+                version,
             };
             let value_c1 = seal(CredText::Value, key, &binding, value).unwrap();
             let name_c1 = seal(CredText::DisplayName, key, &binding, name).unwrap();
@@ -452,7 +465,7 @@ impl Account {
                 scope_hmac,
                 kid: kid.into(),
                 name_hmac,
-                version: 1,
+                version,
                 ct_hash: ct_hash(&value_c1),
                 name_ct_hash: ct_hash(&name_c1),
             })
@@ -460,7 +473,7 @@ impl Account {
             .encode();
             listed.push(ManifestEntry {
                 name_hmac,
-                version: 1,
+                version,
                 ct_hash: ct_hash(&value_c1),
             });
             rows.insert(
@@ -571,4 +584,128 @@ pub fn case_doc(account: &Account, v: &Value, case: &Value) -> Value {
             .and_then(Value::as_bool)
             .unwrap_or(true),
     )
+}
+
+/// A Station whose state moves while a read runs (`race_doc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Race {
+    /// A manager writes `OPENAI_API_KEY` again (`sk-old` v1 to `sk-new` v2)
+    /// between the manifests request and the value request.
+    Write,
+    /// The project's `OPENAI_API_KEY` is deleted between them (the global
+    /// one, `sk-global`, stays).
+    Delete,
+    /// The project's scope key rotates between them (kid `3c4d5e6f` to
+    /// `4d5e6f70`): the row re-encrypted at its version, the grant reissued
+    /// at the new kid and served alone (current kids only).
+    KidRotation,
+    /// No move: the Station serves the newer row (`sk-new` v2) against the
+    /// older manifest every time, so the GET device again changes nothing.
+    StaleRow,
+}
+
+/// The Station of a race (`Race`): the project's `name` (`sk-old`,
+/// version 1) and the global one (`sk-global`), the directory at
+/// 7; the state moving to the race's second (the directory at 8) just
+/// before the read's third request (`moves: [3]`: a `get` asks `GET
+/// device`, then the manifests, then the row; a `list` asks the project's
+/// display names third).
+pub fn race_doc(account: &Account, race: Race, name: &str) -> Value {
+    let project = Scope::project(&account.project_key).unwrap();
+    let p = account.index.scope_hmac(&project);
+    let g = account.index.scope_hmac(&Scope::Global);
+    let (kid_a, key_a) = ("3c4d5e6f", [0x14u8; 32]);
+    let (kid_b, key_b) = ("4d5e6f70", [0x15u8; 32]);
+    let (kid_g, key_g) = ("2a3b4c5d", [0x13u8; 32]);
+    let index = &account.index;
+    let (m3, rows_g) = account.manifest_of(index, g, (kid_g, &key_g), 3, &[(name, "sk-global")]);
+    let (m5, rows_p5) = account.manifest_at(index, p, (kid_a, &key_a), 5, &[(name, "sk-old", 1)]);
+    let index_grant = |dir| account.grant(None, &account.index_kid, &account.index_key, dir);
+    let grant_g = account.grant(Some(g), kid_g, &key_g, 7);
+    let state = |d: &[u8], grants: Vec<Value>, manifests: Value, rows: Value| {
+        json!({
+            "device": {"v": 1, "directory": account.sign(StatementKind::Directory, d), "grants": grants},
+            "manifests": manifests,
+            "rows": rows,
+        })
+    };
+    let d7 = account.directory_of(7, &account.index_kid, &[(p, &m5, kid_a), (g, &m3, kid_g)]);
+    let grants7 = vec![
+        index_grant(7),
+        account.grant(Some(p), kid_a, &key_a, 7),
+        grant_g.clone(),
+    ];
+    let sign = |m: &[u8]| account.sign(StatementKind::Manifest, m);
+    let s0 = |rows_p: serde_json::Map<String, Value>| {
+        state(
+            &d7,
+            grants7.clone(),
+            json!({p.to_hex(): sign(&m5), g.to_hex(): sign(&m3)}),
+            json!({p.to_hex(): rows_p, g.to_hex(): rows_g.clone()}),
+        )
+    };
+    let (m6, rows_p6) = match race {
+        Race::Write | Race::StaleRow => {
+            account.manifest_at(index, p, (kid_a, &key_a), 6, &[(name, "sk-new", 2)])
+        }
+        Race::Delete => account.manifest_at(index, p, (kid_a, &key_a), 6, &[]),
+        Race::KidRotation => {
+            account.manifest_at(index, p, (kid_b, &key_b), 6, &[(name, "sk-old", 1)])
+        }
+    };
+    if race == Race::StaleRow {
+        return json!({"states": [s0(rows_p6)], "moves": []});
+    }
+    let kid_p = if race == Race::KidRotation {
+        kid_b
+    } else {
+        kid_a
+    };
+    let key_p = if race == Race::KidRotation {
+        key_b
+    } else {
+        key_a
+    };
+    let d8 = account.directory_of(8, &account.index_kid, &[(p, &m6, kid_p), (g, &m3, kid_g)]);
+    let grants8 = vec![
+        index_grant(8),
+        account.grant(Some(p), kid_p, &key_p, 8),
+        grant_g,
+    ];
+    let s1 = state(
+        &d8,
+        grants8,
+        json!({p.to_hex(): sign(&m6), g.to_hex(): sign(&m3)}),
+        json!({p.to_hex(): rows_p6, g.to_hex(): rows_g.clone()}),
+    );
+    json!({"states": [s0(rows_p5), s1], "moves": [3]})
+}
+
+/// An index-key rotation committed with its grants (Astation's question
+/// 2, #236 7727695169): the directory at 8 pins the project under the
+/// rotated index key, and the new grants ride in the same commit with
+/// `dir_counter` 8, that directory's own counter. The host read the
+/// directory at 7 before: its hash, the floor the host keeps, comes back
+/// with the document.
+pub fn rotation_commit_doc(account: &Account) -> (Value, Hash32) {
+    let project = Scope::project(&account.project_key).unwrap();
+    let scope_key = ("3c4d5e6f", &[0x14u8; 32]);
+    let entries = [("OPENAI_API_KEY", "sk-rotated")];
+    let old_scope = account.index.scope_hmac(&project);
+    let (m5, _) = account.manifest_of(&account.index, old_scope, scope_key, 5, &entries);
+    let d7 = account.directory_of(7, &account.index_kid, &[(old_scope, &m5, scope_key.0)]);
+    let rotated = IndexKeys::derive(&ROTATED_INDEX_KEY);
+    let new_scope = rotated.scope_hmac(&project);
+    let (m8, rows8) = account.manifest_of(&rotated, new_scope, scope_key, 8, &entries);
+    let d8 = account.directory_of(8, ROTATED_INDEX_KID, &[(new_scope, &m8, scope_key.0)]);
+    let grants = vec![
+        account.grant(None, ROTATED_INDEX_KID, &ROTATED_INDEX_KEY, 8),
+        account.grant(Some(new_scope), scope_key.0, scope_key.1, 8),
+    ];
+    let doc = json!({
+        "device": [{"v": 1, "directory": account.sign(StatementKind::Directory, &d8), "grants": grants}],
+        "manifests": {new_scope.to_hex(): account.sign(StatementKind::Manifest, &m8)},
+        "rows": {new_scope.to_hex(): rows8},
+    });
+    (doc, Hash32::of(&d7))
 }

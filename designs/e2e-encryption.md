@@ -2839,12 +2839,14 @@ named after it was sealed is sealed again, never sent under that hash.
 step 5)" in the shared core (`atem_client::credentials`, with UniFFI and WASM
 exports), and the host's read path ("Reading", "Commands": `src/creds/`, the
 cred agent's credential ops in `src/memory/cred_keys.rs`, the floor in
-`cred/state.json`, `atem cred get|list`, `resolve_anthropic`). **Not
-implemented:** the read path's Station calls: #236 names the host's two
-endpoints of the Station's `/api/cred/v1` (`GET device`, `POST read`) but
-not their wire, so atem doesn't call them (`creds::station::API_PENDING`,
-exit 1; debug builds read a stand-in, `ATEM_TEST_CRED_STATION`); `atem cred
-add` (build step 8); the `credentials` launch mode. The formats, the read rules and the `credentials`
+`cred/cred_floors.json`, `atem cred get|list`, `resolve_anthropic`) and the
+wire of its Station calls ("The Station's credentials read API", agreed
+with Astation, #236 7727695169). **Not implemented:** the HTTP binding of
+those calls: Astation builds the Station's side first (its step 4, posted
+when it is on station-dev), and until then atem calls nothing
+(`creds::station::API_PENDING`, exit 1; debug builds read a stand-in,
+`ATEM_TEST_CRED_STATION`); `atem cred add` (build step 8); the
+`credentials` launch mode. The formats, the read rules and the `credentials`
 launch mode below were updated for Atem #236 (2026-12-13), and again after
 an independent review of that draft (the "review" findings cited below),
 and are agreed with Astation (#236 7671136081); the owner decided questions 2
@@ -3170,14 +3172,10 @@ text above leaves a case open, for Astation's confirmation):
   this device's grants), then one `POST read` for the manifests its order
   may need (each scope in the directory up to the first this read isn't
   granted: no fetch logged), then the one row it returns; a list asks
-  display names only. #236 names the endpoints (`/api/cred/v1`, session
-  auth with `?id=`), not their wire: the paths under it, the request bodies
-  (how `POST read` names its scopes and names and asks for its
-  manifest-only and display-name-only forms), the response fields, the
-  answer for an account with no directory yet, and the statuses of a
-  refusal; Atem proposes them in "The Station's credentials read API"
-  below. Until they are agreed atem calls nothing and a read stops there
-  with exit 1 (`cred_unavailable`, naming the API). The read
+  display names only, in the wire of "The Station's credentials read API"
+  below (agreed with Astation, #236 7727695169). Until the Station serves
+  it atem calls nothing and a read stops there with exit 1
+  (`cred_unavailable`, naming the API). The read
   takes each answer as labelled with what it asked (a manifest by its
   scope, a row by its scope and name) and checks the statement's own fields
   against it, so a manifest of another scope served for this one is the
@@ -3188,17 +3186,28 @@ text above leaves a case open, for Astation's confirmation):
   raising the floor; but when a verified grant of the read (its
   `dir_counter` is at least 1) or this host's floor shows a directory
   existed, the Station is withholding it: exit 1.
-- **The directory fetched again** (a manifest above its pin) is checked
-  against the floor and recorded as the first one, and the read goes on
-  with it under this read's original grants, as the core's `check_read`
-  does: the scope's grant at the new pin (exit 3), the manifests asked
-  before dropped and asked again for the scopes that follow. When it names
-  another `index_kid` (an index-key rotation landed between the two
-  requests), this read's index grant at the new kid computes every
-  `scope_hmac` and `name_hmac` again and every scope of the order is
-  decided again under the new directory; a read whose grants hold no index
-  grant at the new kid stops with exit 1 (a read again clears it), never a
-  fallback. A directory that doesn't come the second time is exit 1.
+- **A write between a read's requests** (Astation's change 3, #236
+  7727695169, ruled by Atem: the Station keeps only the current manifest
+  and row, and each request reads its own snapshot): a manifest above its
+  pin, a granted scope's manifest or a listed name's row that doesn't come
+  (a delete, a kid rotation), and a row, or a name's row, that isn't its
+  manifest entry while validly signed (a write: a row above its entry; a
+  scope-key rotation: the row re-encrypted under the new kid) each first
+  make the read take `GET device` once more, at most once a read (in
+  `get`, `list`'s `names` form and `resolve_anthropic` alike). That answer
+  is one snapshot: its directory, checked against the floor and recorded,
+  and its grants, verified and raising the floor, replace the read's (the
+  core's `check_read` keeps the first response's grants for the directory
+  fetched again: the host takes the newer snapshot whole, since grants
+  come at current kids only); the manifests are asked again and every
+  scope of the order is decided again under the new directory. When the
+  new directory names another `index_kid` (an index-key rotation), its
+  index grant at the new kid computes every `scope_hmac` and `name_hmac`
+  again; none is exit 1 (a read again clears it). Only what still doesn't
+  match after that fails: exit 6 (a row not its entry, a manifest not its
+  pin), or exit 1 (what doesn't come). A manifest below its pin, of
+  another hash or kid, or a statement that doesn't verify fails at once. A
+  directory that doesn't come the second time is exit 1.
 - **The cred agent judges every grant itself**, against the committed
   device list for its own device (the shared core opens a key only from a
   `VerifiedGrant`), besides the caller's check; a key it opened is kept by
@@ -3244,28 +3253,45 @@ text above leaves a case open, for Astation's confirmation):
   used with the warning when it says `"creds": 1`, else exit 1 with
   `OLDER_BUILD`).
 
-### The Station's credentials read API (Atem's proposal, for Astation's agreement (#236))
+### The Station's credentials read API (agreed with Astation, #236 7727695169)
 
-#236 names the host's two endpoints of the Station's `/api/cred/v1` (`GET
-device` and `POST read`) and Astation builds them; this is their wire as
-the host's read path needs it (`src/creds/station.rs`, `wire`), for
-Astation to build or correct. Until it is agreed atem calls nothing (a read
-stops at the fetch with exit 1). The debug builds' stand-in
+The host's two endpoints of the Station's `/api/cred/v1` (`GET device` and
+`POST read`), which Astation builds: Atem's proposal, agreed by Astation
+with five changes (#236 7727695169), each taken below as Atem ruled it.
+The wire is `src/creds/station.rs`'s `wire`. Until the Station serves it
+atem calls nothing (a read stops at the fetch with exit 1). The debug builds' stand-in
 (`creds::station::FileStation`, `ATEM_TEST_CRED_STATION`) serves every
 request in exactly these bodies and reads every answer with the reader an
 HTTP binding will use, so it is the reference: the examples below are
 checked by its tests.
 
-**Paths and auth.** On the host's relay base, as `/api/vault` and
-`/api/memory`: `GET /api/cred/v1/device?id=<instance_id>` and `POST
-/api/cred/v1/read?id=<instance_id>`, each with `Authorization: session
-<session_id>` (the pairing's session). The session is bound to the host's
-`atem_device_id` (the grants' `device_id`) and its account when it is
-granted; the Station serves only that device's grants and attributes
-every value fetch in its log to it, and `?id=` must name the same host as
-that binding (otherwise 403 `forbidden`: the fetch log's attribution
-depends on it). A body names no device or account. JSON bodies
-(`Content-Type: application/json`), UTF-8, each with `"v": 1`.
+**Paths and auth.** On the host's relay base: `GET
+/api/cred/v1/device?id=<atem_device_id>` and `POST
+/api/cred/v1/read?id=<atem_device_id>`, each with `Authorization: session
+<session_id>` (the pairing's session, as `/api/vault` and `/api/memory`).
+`?id=` is the host's `atem_device_id` (its device-list `host_id`, the
+grants' `device_id`), percent-encoded (`wire::url`): not the `instance_id`
+those other routes take (Astation's change 2). A missing `?id=` is 400.
+- **The session's host.** The Station binds a session to its host through
+  the managers: Mac, iPhone and Android add `host` (the `atem_device_id`)
+  and `genesis` to `relayBind` and `relaySessions`, and bind existing
+  sessions again on their next connection; the Station then requires that
+  host to be current in that genesis (a current `add_host` at the
+  Station's device-list head), whose account must be the session's data
+  account (Astation's change 1). It compares `?id=`, after percent-decoding
+  it, byte for byte with the bound host: a mismatch is 403 `forbidden`, and so is a session not yet
+  bound again (detail "this session names no host yet"), a host that
+  isn't current, a service (`svc-`) or a manager (managers use their own
+  routes). It serves only that host's grants and attributes every value
+  fetch in its log to it.
+- **No proof from the host, for now** (Atem's answer to Astation's
+  question 1): the binding is the managers' claim. Nothing depends on that
+  gate but the fetch log's attribution; a binding the host proves (its
+  session presented on its proved relay route) can follow.
+
+A body names no device or account. JSON bodies, UTF-8, each with `"v": 1`;
+a request's `Content-Type` is `application/json` (parameters such as
+`charset=utf-8` allowed), anything else 400 `invalid_request`.
 
 **Encodings.** A statement is the core's `Signed` as `SignedWire`
 (`{"statement", "signature"}`: base64 of its exact bytes and of `r ‖ s`); a
@@ -3279,8 +3305,10 @@ receives).
 **`GET device`.** 200 with the account's newest directory the Station holds
 and this device's credential grants at the current kids only: the index
 grant at the directory's `index_kid` and each scope grant at the kid the
-directory pins for its scope (a grant at an older kid is never served; at
-most 2,048):
+directory pins for its scope (a grant at an older kid, or at a kid no
+directory pins yet, is never served). The Station keeps one grant per
+(device, type, scope, kid), the one of the highest `dir_counter`, so at
+most 1,025; the bound stays 2,048:
 
 ```json
 {
@@ -3296,9 +3324,10 @@ most 2,048):
 }
 ```
 
-Before the account's first directory: 200 with `"directory": null` (and the
-grants it holds, normally none); the host reads that as exit 3, "no
-credentials grant yet". Never a 404 for it.
+Before the account's first directory: 200 with `"directory": null` and
+`"grants": []`; the host reads that as exit 3, "no credentials grant yet"
+(exit 1 when a verified grant or its floor shows a directory existed: a
+withheld one). Never a 404 for it.
 
 **`POST read`.** One of three forms a request:
 
@@ -3363,10 +3392,14 @@ credentials grant yet". Never a 404 for it.
 The Station serves a manifest, and a scope's rows, only for a scope this
 device is granted at the kid the current directory pins (#236, taken by
 Astation), and a row only for a name the scope's current manifest lists,
-at that manifest's version. **It never serves a manifest older than the
-one the directory it last served this session pins** (a lagging replica
-answers neither: a `POST read` reads the state of that directory or a
-newer one). **What it doesn't serve it leaves out of a
+at that manifest's version. **Consistency** (Astation's): both replicas
+use one Postgres database; a commit replaces the directory, the manifests
+and the rows in one transaction, and counters only rise; each request
+reads one snapshot, with no cache. So no per-session cursor is needed,
+and a database restore is the floor jam "Floors" names. What remains is
+the race of a write between two of a read's requests, which the host
+takes care of ("Reading", "A write between a read's requests").
+**What it doesn't serve it leaves out of a
 200** (`{"v": 1}` when nothing): a scope not in the directory, not granted
 at its current kid, or unknown; a name not listed. Never an error for one
 missing item, so one scope can't fail a batch, and the host's own rules
@@ -3385,19 +3418,31 @@ cuts each at its bound before it reaches a terminal.
 {"error": "invalid_request", "detail": "1 to 64 hmacs a request"}
 ```
 
-- 400 `invalid_request`: not JSON, another `v`, an unknown `form` or field,
-  an hmac that isn't 64 lowercase hex characters, none or too many asked
-  (more than 64 scopes or 1,024 names), one asked twice;
+- 400 `invalid_request`: not strict JSON (the core's strict reader: a
+  duplicate key at any depth refused, Astation's change 5), another `v`,
+  an unknown `form` or field, an hmac that isn't 64 lowercase hex
+  characters, none or too many asked (more than 64 scopes or 1,024
+  names), one asked twice, a missing `?id=`, a `Content-Type` other than
+  `application/json` (400, not 415);
 - 401 `unauthorized`: no session, or one that expired or was refused, as
   the relay's other APIs;
-- 403 `forbidden`: the session's device isn't a current host of the
-  account (removed, revoked, never added);
+- 403 `forbidden`, judged at the Station's device-list head: the
+  session's host isn't current (removed, never added; there is no
+  revocation list yet), the session is bound to no host yet ("this
+  session names no host yet"), `?id=` isn't the bound host, or the
+  session is a service's or a manager's;
 - 413 `too_large`: a request body over 256 KiB;
-- 429 `rate_limited` with `Retry-After`; 5xx: the Station's own fault.
+- 429, in two forms (Astation's change 4): the cred routes' per-device
+  limit sends the JSON body (`rate_limited`) with `Retry-After`; the
+  Station's per-IP limit runs before any route and answers in plain text
+  with `x-ratelimit-after` and no JSON body. Both are exit 1, and the
+  reader shows either plainly (`429 rate_limited`, or `429 rate limited
+  (<its plain words>)`), never a parse error;
+- 5xx: the Station's own fault.
 
 A host takes any answer but 200 as the Station refusing: exit 1
-(`cred_unavailable`), its status and error code in the detail, and it
-retries nothing on its own.
+(`cred_unavailable`), its status and error code (or its plain words) in
+the detail, and it retries nothing on its own.
 
 **Bounds.** A request body at most 256 KiB; a response body at most 16
 MiB: a host caps it while it reads it, never after (a `Content-Length`
@@ -3411,14 +3456,19 @@ display-name-only read (a manifest's most), one name a value read, 2,048
 grants a `GET device`.
 
 **Fetch log** ("What each side stores", `cred_fetch_log`): one entry per
-row a `value` read serves (device, `name_hmac`, version, time); none for a
-`manifests` or a `names` read, nor for `GET device`. The Station never
-serves a value outside the `value` form.
+row a `value` read serves (device, `name_hmac`, version, time), written in
+the read's own transaction: no log row, no value. None for a `manifests`
+or a `names` read, nor for `GET device`. The Station never serves a value
+outside the `value` form. Statements go out as the exact bytes the
+Station checked at upload.
 
-**Readers.** The host ignores a response field it doesn't know (only
-signed data decides), and refuses a body without `"v": 1`. The Station
-refuses a request field it doesn't know (400), so a host never sends one
-it would ignore. **The host follows no redirect:** its client is built
+**Readers.** The host reads an answer strictly too (a duplicate key
+refused), ignores a response field it doesn't know (only signed data
+decides), and refuses a body without `"v": 1`. The Station refuses a
+request field it doesn't know (400), so a host never sends one it would
+ignore. The stand-in (`FileStation`) refuses a request as the Station
+does: another `Content-Type`, a duplicate key, an unknown field, all 400
+`invalid_request`. **The host follows no redirect:** its client is built
 with redirects off (`wire::http_client`) and its reader takes any 3xx as
 the Station refusing (exit 1), so a session token is never sent to
 another origin.
@@ -4203,7 +4253,17 @@ sealed_hash = SHA-256(enc(encapped_key, ciphertext))
 
 `dir_counter` is the counter of the newest directory the signer has
 committed to the Station when it signs the grant: the device's first floor
-(#236 question 1). Why a statement of its own instead of more types of
+(#236 question 1). A grant committed in the same transaction as the
+directory that pins its kid (a key rotation's new grants, so no host sees
+that directory before its grant: Astation's question 2, #236 7727695169)
+may carry that directory's own counter. Atem's answer: yes, as the core's
+`Floor` is built: the grant raises the host's floor to that counter with
+no hash, and the directory at that counter is then accepted (no hash
+recorded yet) and its hash recorded (`a_grant_at_its_own_directorys_counter`
+reads one through the host). The Station serves such a grant only once its
+directory is committed, never with an older one: a grant whose
+`dir_counter` is above the directory served with it makes that directory
+fall below the floor (exit 6). Why a statement of its own instead of more types of
 `atem-grant-v1` (as this design first planned, and #236 item 3 assumes for
 `open_grant`): `atem-grant-v1` names a pinned `sign_gen`, not a signer
 (question 2), and has no room for the floor. `K` grants keep
