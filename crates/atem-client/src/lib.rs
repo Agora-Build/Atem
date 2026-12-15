@@ -81,6 +81,16 @@
 //!   manager's builder that checks every field before it asks, and the
 //!   Station's verifier against its log.
 //!
+//! Account Credentials (e2e-encryption.md "Credentials formats (build
+//! step 5)", Atem #236):
+//!
+//! - [`credentials`]: the one definition of the credential statements
+//!   (row, manifest, scope directory, grant), the index subkeys and the
+//!   `scope_hmac`/`name_hmac`, the `c1.` value seal, a host's floor, the
+//!   checks across statements of a read, the grant's seal, the base-URL and
+//!   key rules, and the signer rule (any current P-256 manager by the
+//!   device list); a manager's builder and signer.
+//!
 //! Delegated host work (`designs/delegated-host-work.md`):
 //!
 //! - [`control`]: control records (`atem-host-work-control`, I.5.3), the
@@ -103,12 +113,13 @@ pub mod ceremony;
 pub mod channel;
 pub mod connect;
 pub mod control;
+pub mod credentials;
 pub mod domain;
 pub mod encoding;
 pub mod error;
+pub mod host_features;
 pub mod host_mail;
 pub mod host_principal;
-pub mod host_features;
 pub mod host_route;
 pub mod hpke;
 pub mod keys;

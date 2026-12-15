@@ -165,6 +165,10 @@ impl From<SignLabelKind> for SignLabel {
             SignLabelKind::VerifierReport => SignLabel::VerifierReport,
             SignLabelKind::SignerReport => SignLabel::SignerReport,
             SignLabelKind::StationBinding => SignLabel::StationBinding,
+            SignLabelKind::CredRow => SignLabel::CredRow,
+            SignLabelKind::CredManifest => SignLabel::CredManifest,
+            SignLabelKind::ScopeDirectory => SignLabel::ScopeDirectory,
+            SignLabelKind::CredGrant => SignLabel::CredGrant,
         }
     }
 }
@@ -200,6 +204,13 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
         // A manager's Station binding proof: a fresh confirmation of the
         // body, every time.
         SignLabel::StationBinding => (SigningPurpose::StationBinding, body()),
+        // A manager's credential statement: a fresh confirmation every
+        // time. Signed over fields, so no body (`statement()` on the
+        // request shows them).
+        SignLabel::CredRow
+        | SignLabel::CredManifest
+        | SignLabel::ScopeDirectory
+        | SignLabel::CredGrant => (SigningPurpose::Credentials, None),
         // A control record (delegated host-work I.5.3), by its signer.
         SignLabel::HostWorkControl => {
             let body = body();
@@ -694,6 +705,46 @@ mod tests {
             SignLabel::from(SignLabelKind::StationBinding),
             SignLabel::StationBinding
         );
+    }
+
+    /// A manager's account Credentials statement (e2e-encryption.md
+    /// "Labels and signing", #236 review M4): its own purpose for all four
+    /// labels, a fresh confirmation every time, and no body (the statement
+    /// is signed over its fields).
+    #[test]
+    fn a_credential_statement_asks_a_fresh_confirmation() {
+        for (kind, label, text) in [
+            (
+                SignLabelKind::CredRow,
+                SignLabel::CredRow,
+                "atem-cred-row-v1",
+            ),
+            (
+                SignLabelKind::CredManifest,
+                SignLabel::CredManifest,
+                "atem-cred-manifest-v1",
+            ),
+            (
+                SignLabelKind::ScopeDirectory,
+                SignLabel::ScopeDirectory,
+                "atem-scope-directory-v1",
+            ),
+            (
+                SignLabelKind::CredGrant,
+                SignLabel::CredGrant,
+                "atem-cred-grant-v1",
+            ),
+        ] {
+            assert_eq!(SignLabel::from(kind), label);
+            let input = SigningInput::fields(label, &[b"acct-1", b"mgr-1"]);
+            let request = sign_request(&KeyId::new("k"), &input);
+            assert_eq!(request.purpose, SigningPurpose::Credentials, "{text}");
+            assert!(request.fresh_confirmation);
+            assert_eq!(request.label, text);
+            assert_eq!(request.input, input.as_bytes());
+            assert_eq!(request.body_json, None);
+        }
+        assert!(SigningPurpose::Credentials.needs_fresh_confirmation());
     }
 
     /// A control record's purpose follows its signer (I.5.4): a native

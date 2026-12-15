@@ -187,7 +187,10 @@ native manager's Station binding proof, Atem's answer on #120 comment
 `atem-client-<version>-r9-vectors-resigned-copy.json` (amended for the
 shared copy check, `check_resigned_copy`, **agreed with Astation,
 Astation #114 comments 7208700195 and 7209301522**: a new file in the
-manifest) and the six
+manifest), `atem-client-<version>-credentials-v1.json` and
+`atem-client-<version>-credentials-device-list-v1.json` (account
+Credentials' formats and the device list their signer classes are judged
+against, §2 "Account Credentials": two new files in the manifest) and the six
 `atem-client-<version>-r9-control-ack-*.json` (amended for step 4: the
 sixth, `r9-control-ack-reasons`, is O5's, **for Astation's sign-off**) in its SHA-256
 manifest. These are the shared positive/negative request vectors from
@@ -1107,6 +1110,83 @@ the FFI's `tests/station_binding.rs`, all three suites and
 `scripts/check-r9-vectors.py`; the FFI's `no_lock_during_signing.rs`
 checks the synchronous signer.
 
+### Account Credentials (e2e-encryption step 5)
+
+Built (`atem_client_ffi::credentials` over the core's
+`atem_client::credentials`; e2e-encryption.md "Credentials formats (build
+step 5)", agreed with Astation, #236 7671136081; owner decisions 2026-12-13
+and 2026-12-14). The one definition of the formats a manager writes with
+(the Mac and phones: any current manager whose `auth_key` is P-256) and a
+host reads with; Astation calls these, with no format, hmac, seal or
+base-URL rule of its own. Hashes and hmacs are 64 lowercase hex characters;
+keys, statements, `c1.` payloads and signatures are bytes. In JS every
+counter, `version` and `dirCounter` comes back a `bigint` (a counter goes
+to 2^62) and is taken as a number or a `bigint`; the enums are strings
+(`"row"`, `"manifest"`, `"directory"`, `"grant"`; `"value"`,
+`"display_name"`; `"index"`, `"scope"`). Every refusal is
+`Credential{code, detail}`: `code` the class, `detail` the reason in the
+vectors' words.
+
+| call | what it does |
+|---|---|
+| `cred_name_valid(name)` | the name rule, `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (names match case-insensitively: `name_hmac` lowercases ASCII) |
+| `cred_scope_hmac(index_key, project_key?)` | `scope_hmac` under the 32-byte index key: global with no `project_key`, else the project's. The key is the lowercase canonical key `project_key_of_remote` makes; an empty key, a `local:` key or one that isn't its own lowercase (a label, a remote as typed) is `malformed`: no scope is made for it |
+| `cred_name_hmac(index_key, scope_hmac, name)` | `name_hmac` of `name` in that scope (`malformed` outside the name rule) |
+| `cred_associated_data(kind, binding)` | a `c1.` text's associated data; `kind` `Value` (`atem-cred-v1`) or `DisplayName` (`atem-cred-name-v1`), `binding: CredTextBinding{account, scope_hmac, kid, name_hmac, version}` |
+| `cred_seal(kind, scope_key, binding, plaintext)` / `cred_open(kind, scope_key, binding, text)` | the `c1.<kid>.<base64>` text under the 32-byte scope key `binding.kid` names (XChaCha20-Poly1305, a fresh random nonce): a value (1 to 65,536 bytes of UTF-8, no NUL) or a display name (the name in its own spelling); open refuses a text that doesn't read (`malformed`), names another kid, doesn't open under the binding or opens outside its rule (`mismatch`). The key arguments (here and in `cred_scope_hmac`, `cred_name_hmac`, `cred_seal_grant`) are wiped once used; **`cred_open`'s plaintext crosses the boundary as a plain `String`**, which no one can wipe: open a value only where it is shown or used, and hold it no longer. `cred_seal_with_nonce` (feature `test-vectors` only) reproduces the vectors |
+| `cred_ct_hash(text)`, `cred_statement_hash(statement)` | SHA-256 of a `c1.` text's exact bytes (`ct_hash`, `name_ct_hash`), of a statement's (`manifest_hash`, a directory's floor hash) |
+| `cred_statement_encode(statement)` | a `CredStatement` (`Row{row}`, `Manifest{manifest}`, `Directory{directory}`, `Grant{grant}`; records `CredRow`, `CredManifest` with `CredManifestEntry`s, `CredDirectory` with `CredDirectoryPin`s, `CredGrant`) as its exact bytes, each its own signing input: a manifest's entries and a directory's scopes sorted, then the reader's own parse (a name twice, a counter of 0 or above 2^62, more than 1,024 entries, an index grant naming a scope: `malformed`) |
+| `cred_statement_parse(kind, statement)` | the strict parse, in the generator's order (`malformed`, the reason naming the field) |
+| `verify_cred_statement(log, kind, statement, signature, device?, value_c1?)` | a statement against the app's log at its head, in the design's order: the parse (a statement over 256 KiB refused before its fields are decoded); the signer's class (a frozen log `list_frozen`, exit 5, before any signer is judged; absent `signer_unknown`, exit 1; removed, a service, a host current or removed, the recovery key or no `manage` `signer_not_manager`, and, **Atem's reading, for Astation's confirmation**, the subject of a `recovery_add` still pending or cancelled; a manager whose key isn't P-256 `signer_not_p256`); the signature (64 bytes, low S, `bad_signature`); the account (the log's) and a grant's host (`device: CredDevice{device_id, device_pub}`, **required for a grant**: without it `mismatch`) and, given it, a row's value text (its kid the row's, `ct_hash` its SHA-256): `mismatch` |
+| `verify_cred_grant_any_device(log, statement, signature)` | a grant's parse, signer, signature and account for any device: the Station's check of the grants it stores for every host. Never a host's read; nothing opens from it |
+| `cred_refusal_exit(code)` | `atem cred get`'s exit code for a refusal class (none for an unknown code) |
+| `cred_grant_info(account, grant_type, device, kid, scope_hmac?)` / `cred_seal_grant(…, key)` | a grant's HPKE `info`, and the 32-byte key sealed to the host's device key (a fresh ephemeral): `CredSealedGrant{encapped_key, ciphertext, sealed_hash}` for the grant statement. **Authenticate the host's device key first** ("Before a manager seals a grant to a host": the certificate bound to the host's newest current `add_host`); never take it from the Station's row. `cred_seal_grant_with_ikm` (feature `test-vectors` only) reproduces the vectors |
+| `cred_floor_after_grant(floor, dir_counter)` / `cred_floor_accept_directory(floor, counter, hash)` | a floor `CredFloor{counter, hash?}` (`(0, none)` at the start) raised by a grant, or after a directory (`mismatch` below the floor or with other bytes at it, the reason naming the floor). A counter above 2^62, in the floor given or the one asked, is `malformed`: nothing jams a floor past what a directory can follow. A manager keeps its own, durably, and never builds on a Station state below it |
+| `cred_check_directory(log, floor, directory)` | a directory `CredSigned{statement, signature}` verified, then against the floor: `CredCheckedDirectory{directory, floor}` (record the floor before using the directory) |
+| `cred_check_manifest(log, floor, directory, scope_hmac, manifest)` | the directory (`CredSigned`) verified again inside, against `log` and `floor` (the floor recorded when `cred_check_directory` accepted it: the same bytes at its counter pass), then the manifest verified and checked against its pin: `CredManifestPin.Pinned{manifest}` (counter, hash, kid exactly), or `AbovePin{manifest}` (fetch the directory once more; still not its pin, `mismatch`). Nothing is read from unverified bytes |
+| `cred_check_row(log, floor, directory, scope_hmac, manifest, name_hmac, row, value_c1, name_c1)` | the directory and the manifest verified again inside (the manifest exactly the directory's pin; above it, `mismatch`), then the row verified with its value's text and exactly the manifest's entry and kid, both texts naming that kid, `name_ct_hash` the display name's |
+| `cred_check_read(log, input)` | every check of "Reading" over one read's statements (`CredReadInput{device, floor, grants, directory, refetch?, scope_hmac, name_hmac, manifest, row, value_c1, name_c1}`): `CredReadOutcome{exit, code?, reason?, row?, floor}`, the floor after the read whatever its outcome |
+| `cred_key_valid(value)` / `cred_base_url_valid(value)` / `cred_default_upstream()` | the `credentials` launch mode's rules: a key of 1 to 4,096 bytes of visible ASCII; `ANTHROPIC_BASE_URL` an `https://` DNS name (WHATWG's "ends in a number" on the last label, so never an IP literal in any WHATWG form; the host also run through the WHATWG host parser, so an `xn--` label must be what UTS 46 `domain_to_ascii` takes: `xn--a.com` is refused), an optional port of 1 to 65535 with no leading zero and an optional path of RFC 3986 `pchar` and `/` (no `\`; `%` only before two hex digits), visible ASCII, no `?` or `#`, at most 2,048 bytes; `https://api.anthropic.com` without one. A single-label name, `localhost` included, is a DNS name: TLS to that name is the guard |
+| `cred_check_counter(highest_verified, counter)` / `cred_takeover_counter(highest_read)` | the counter rules a writer keeps: above the highest it can verify, at most 2^33 above, at most 2^62 (`counter_refused`); a takeover's first counter exactly 2^32 above the highest it read |
+| `CredStatementRequest(log, kind, statement, signer, key_id)` | an immutable handle (UniFFI Object, a WASM class) holding the statement once the core checked it against `log` as `signer` (this app's `device_id`). Refused, in this order: `malformed`; `signer_mismatch` (the statement names another signer); `list_frozen`, `signer_unknown`, `signer_not_manager`, `signer_not_p256`; `mismatch` (another account). For a grant it doesn't check that the grant's device is a current host: binding the host's device key to its newest current `add_host` before sealing is the manager's (Astation's) part, "Before a manager seals a grant to a host" |
+| `request.sign_request()` / `request.statement()` / `request.statement_bytes()` / `request.finish(signature)` | the `SignRequest` for `key_id` (purpose `Credentials`, `fresh_confirmation: true`, `label` the statement's, `input` the statement itself, no `body_json`); the held statement's fields, for the confirmation; its bytes; the signature normalized to low S once it verifies under the signer's key over the held statement (`bad_signature` otherwise) |
+| `sign_cred_statement(provider, log, kind, statement, signer, key_id)` (Swift, Kotlin; JS `signCredStatement(store, …)` with a `SoftwareKeyStore`, tests and tools only) | the request's checks, then the provider signs at once after the owner's fresh confirmation (no log lock held meanwhile): the signature, or `signing_failed`, `bad_signature` |
+
+The purpose `Credentials` asks a **fresh confirmation every time**, never a
+cached approval. One confirmation may cover the statements of one write
+(the row, the manifest, the directory: show the scope, the names and what
+changes) or of one grant (the host and the scope); how is the app's. The
+statement isn't JSON, so `body_json` is absent: show `statement()`'s
+fields and what the app itself knows (the names, the scope's label).
+
+Atem's readings in the core, for Astation's confirmation (e2e-encryption.md
+"The shared core's readings"): a signer in the list but not in effect (a
+`recovery_add` still pending or cancelled) is `signer_not_manager`; a host
+(current or removed) or the recovery key named as the signer is
+`signer_not_manager` too, never `signer_unknown`; a display name's text must
+name the row's kid too; a project key that isn't its own lowercase gets no
+scope; a manifest above the pin with no directory fetched again is
+`mismatch`; a frozen log is `list_frozen` (exit 5, as the design fails a
+frozen list closed).
+
+Adding `SigningPurpose.Credentials`, the `SignLabelKind`s `CredRow`,
+`CredManifest`, `ScopeDirectory` and `CredGrant`, and
+`AtemError.Credential` is a source change for an app that switches over
+them exhaustively.
+
+Tests: `credentials/credentials-v1.json` (every derived value, `c1.` text,
+statement and RFC 6979 signature byte for byte, the 44 refusals with their
+class and reason, the 3 statements at the cap, the 13 whole reads, the floor
+sequence, and the base-URL and key rules of the `resolve_anthropic` cases),
+with `credentials/device-list-v1.json` as the committed device list (its
+`inputs.device_list` signed, with the reading host `dev-1`, a removed host
+and a `fork` entry that freezes it), runs in the core's `tests/credentials.rs`,
+the FFI's `tests/credentials.rs` (the vectors' fixed seals with
+`test-vectors`), and all three suites (CryptoKit's and the JDK's signatures
+checked to verify); `python3 -I scripts/gen-cred-vectors.py --check`
+checks the file independently; the FFI's `no_lock_during_signing.rs`
+checks the synchronous signer.
+
 ### Control records (delegated host work)
 
 `build_control_record`, `control_record_signing_input`,
@@ -1337,6 +1417,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   | `VerifierReport` | a member's signed verifier report (`atem-verifier-report`, §2 "A member's signed verifier report"): read-only reporting of this core's verifier, the body built by the core | none, and never a prompt: first check that `label` is `atem-verifier-report-v1`, then sign only with a key that needs no interaction, else `Cancelled` (the slot stays unconfirmed); never sign another label without its prompt |
   | `SignerReport` | a native manager's signed report of its control-record signing journal (`atem-signer-report`, §2 "A manager's signed signer report"), for a Station recovering from a rollback; the body built by the core from your journal's bodies (show the plan, the origin, the counts, and that the barrier holds this device's stops of the plan until it ends) | fresh |
   | `StationBinding` | a native manager's Station binding proof (`atem-station-binding`, §2 "A manager's Station binding proof"): it decides which Agora.Build account's state controls whether a Station serves this account's hosts; the body is the Station's challenge, checked by the core (show the Station, the action, the R9 account, the Agora.Build account in `subject`, for a transfer the old owner too, and that line) | fresh, every time: never the 5-minute reuse |
+  | `Credentials` | a manager's account Credentials statement (`atem-cred-row-v1`, `atem-cred-manifest-v1`, `atem-scope-directory-v1`, `atem-cred-grant-v1`, §2 "Account Credentials"), signed over its fields by a current manager's P-256 key; no `body_json` (show the request's `statement()` and what the app knows: the scope, the names, what changes; for a grant, the host and the scope); one confirmation may cover one write's statements | fresh, every time: never a cached approval |
 
   `fresh_confirmation` is true for every purpose but `Channel`,
   `HostSigning`, `ServiceControl` and `VerifierReport`. A control record's purpose comes from
@@ -1390,6 +1471,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
 | `Push{code, detail}` | `malformed`, `binding`, `bad_signature`, `invalid_times`, `skew`, `stale`, `bad_sealed`, `duplicate` |
 | `Stored{code, detail}` | a stored snapshot didn't load. `MembershipLog::from_stored`: `too_large` (over 16 MiB), `malformed` (not strict JSON, not an object, no `v`, no `account_id`/`genesis_hash`), `unsupported_version` (a `v` other than 1), `account_mismatch`, `genesis_mismatch` (the snapshot's are not the caller's anchors), `stored_invalid` (the shared verifier refused it, or it isn't exactly `stored_json()`'s form); a malformed anchor argument is `Invalid`. `ControlStateHandle::from_json` (§9): `too_large` (over 64 MiB), `malformed` (not strict JSON, not an object, no `v`, an `account_id` or `genesis_hash` missing or not readable: such a header names no list; amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**), `unsupported_version` (a `v` other than 2: amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**), `account_mismatch`, `genesis_mismatch` (a well-formed header naming another device list: delete the state and start with `new`), `stored_invalid` (the state's own rules refuse it, or it isn't exactly `to_json()`'s form). `control_state_from_parts` (§9; amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**: new): `too_large` (over 64 MiB in all), `malformed` (a part that isn't strict JSON), `stored_invalid` (a principal given twice; a part of this list its rules refuse, that isn't exactly `part()`'s form, or whose principal is no principal; a part whose device list can't be read); never `account_mismatch` or `genesis_mismatch` (another list's parts are reported in `foreign`) |
 | `Report{code, detail}` | a member's verifier report, its challenge or its build refused: `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `signer_expired`, `bad_signature`, `stale_log`, `fork`, `signer_mismatch`, `slot_mismatch`, `challenge_mismatch`, `expired` (the verifier's order); the reporter's `origin_mismatch` and `signing_failed` (JS `kind: "report"`; a new variant: a source change for an exhaustive switch). A manager's signer report (§2 "A manager's signed signer report") adds `not_a_manager`, `recovery_mismatch`, `records_mismatch` and `processes_mismatch` (v2, its roster), in its own order. A manager's Station binding proof (§2 "A manager's Station binding proof") uses `malformed`, `frozen`, `wrong_account`, `unknown_signer`, `not_a_manager`, `bad_signature`, `stale_log`, `fork`, `challenge_mismatch`, `expired` in its verifier's order, and its builder adds `origin_mismatch`, `signer_mismatch` and `binding_mismatch` |
+| `Credential{code, detail}` | an account Credentials statement, value, grant, floor or read refused (§2 "Account Credentials"): the reader's classes in its order, `malformed`, `list_frozen` (exit 5), `signer_unknown`, `signer_not_manager`, `signer_not_p256`, `bad_signature`, `mismatch`; a read's `no_grant` and `not_listed`; a manager's `signer_mismatch`, `counter_refused`, `signing_failed`; `detail` the reason in the vectors' words; `cred_refusal_exit(code)` its `atem cred get` exit code (JS `kind: "credential"`; a new variant: a source change for an exhaustive switch) |
 | `State{detail}` | `state` (a call out of order: `already started`, `not waiting for accept`, `no signature pending`, …; or the object changed while the provider was signing) |
 
 `detail` is for logs and may change; branch on the variant and `code`.
@@ -1547,7 +1629,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (155 checks in JS, 157 in Kotlin and in Swift: the same 155
+- **Conformance** (170 checks in JS, 172 in Kotlin and in Swift: the same 170
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the five device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -1568,6 +1650,20 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   (with a Kotlin `AppKeyProvider` on the JDK's crypto: P-256 signing, HPKE
   open), `bindings/js/conformance.mjs`, `bindings/swift/Tests/AtemClientTests/ConformanceTests.swift`
   (with a CryptoKit `AppKeyProvider`).
+- **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
+  seven conformance checks per language, of the 170 and 172 above):
+  `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
+  as the device list: the derivations, remotes and names; the rows' `c1.`
+  texts, associated data and statements; the manifests, the directory and
+  the grants' seals; the 44 refusals with their class and reason and the 3
+  statements at the cap; the 13 whole reads and the floor; the base-URL and
+  key rules over the `resolve_anthropic` cases; and a manager's
+  `CredStatementRequest` and synchronous signer (§2 "Account Credentials").
+  The refusals check also freezes the list with the fixture's `fork`
+  (`list_frozen` for a statement and the builder), names a host, a removed
+  host and the recovery key as signers (`signer_not_manager`) and verifies a
+  grant without its device (`mismatch`) and through
+  `verify_cred_grant_any_device`.
 - **Host mail** (planned, host role; four conformance checks per language,
   of the 70 and 72 above): every entry of `r9-vectors-host-envelope`
   extends log L to its hash, the builders reproduce every `built` object

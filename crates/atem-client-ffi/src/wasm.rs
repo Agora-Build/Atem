@@ -48,6 +48,7 @@ fn js_error(e: AtemError) -> JsValue {
         AtemError::Stored { .. } => "stored",
         AtemError::State { .. } => "state",
         AtemError::Report { .. } => "report",
+        AtemError::Credential { .. } => "credential",
     };
     set("kind", kind.into());
     set("code", e.code().into());
@@ -82,6 +83,7 @@ fn js_error(e: AtemError) -> JsValue {
         | AtemError::Push { detail, .. }
         | AtemError::Stored { detail, .. }
         | AtemError::Report { detail, .. }
+        | AtemError::Credential { detail, .. }
         | AtemError::State { detail } => set("detail", detail.as_str().into()),
     }
     error.into()
@@ -162,6 +164,10 @@ fn label(name: &str) -> JsResult<SignLabelKind> {
         "verifier_report" => SignLabelKind::VerifierReport,
         "signer_report" => SignLabelKind::SignerReport,
         "station_binding" => SignLabelKind::StationBinding,
+        "cred_row" => SignLabelKind::CredRow,
+        "cred_manifest" => SignLabelKind::CredManifest,
+        "scope_directory" => SignLabelKind::ScopeDirectory,
+        "cred_grant" => SignLabelKind::CredGrant,
         _ => return Err(bad("unknown label")),
     })
 }
@@ -963,6 +969,503 @@ pub fn sign_station_binding(
         &auth_claims(expected)?,
         key_id,
         ms(now_ms)?,
+    ))
+}
+
+// ------------------------------------------------- account Credentials
+
+/// Credentials' records with every counter, version and `dirCounter` a
+/// `bigint` (a counter goes to 2^62, beyond a JS number's safe integers).
+fn to_js_big<T: serde::Serialize>(value: &T) -> JsResult<JsValue> {
+    value
+        .serialize(
+            &serde_wasm_bindgen::Serializer::json_compatible()
+                .serialize_bytes_as_arrays(false)
+                .serialize_large_number_types_as_bigints(true),
+        )
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+fn ok_big<T: serde::Serialize>(r: Result<T, AtemError>) -> JsResult<JsValue> {
+    to_js_big(&r.map_err(js_error)?)
+}
+
+fn from_js<T: serde::de::DeserializeOwned>(v: JsValue, what: &str) -> JsResult<T> {
+    serde_wasm_bindgen::from_value(v).map_err(|e| {
+        js_error(AtemError::Credential {
+            code: "malformed".into(),
+            detail: format!("{what}: {e}"),
+        })
+    })
+}
+
+fn cred_kind(name: &str) -> JsResult<crate::credentials::CredStatementKind> {
+    use crate::credentials::CredStatementKind as K;
+    Ok(match name {
+        "row" => K::Row,
+        "manifest" => K::Manifest,
+        "directory" => K::Directory,
+        "grant" => K::Grant,
+        _ => return Err(bad("kind is row, manifest, directory or grant")),
+    })
+}
+
+fn cred_text(name: &str) -> JsResult<crate::credentials::CredTextKind> {
+    use crate::credentials::CredTextKind as K;
+    Ok(match name {
+        "value" => K::Value,
+        "display_name" => K::DisplayName,
+        _ => return Err(bad("kind is value or display_name")),
+    })
+}
+
+fn cred_grant_type(name: &str) -> JsResult<crate::credentials::CredGrantType> {
+    use crate::credentials::CredGrantType as T;
+    Ok(match name {
+        "index" => T::Index,
+        "scope" => T::Scope,
+        _ => return Err(bad("grantType is index or scope")),
+    })
+}
+
+/// The name rule (`credentials::cred_name_valid`).
+#[wasm_bindgen(js_name = credNameValid)]
+pub fn cred_name_valid(name: String) -> bool {
+    crate::credentials::cred_name_valid(name)
+}
+
+/// `scope_hmac` (hex) under the 32-byte index key: global when
+/// `projectKey` is null or undefined, else the project's lowercase
+/// canonical key (`kind: "credential"`, `code: "malformed"` for a `local:`
+/// key, an empty one or a label).
+#[wasm_bindgen(js_name = credScopeHmac)]
+pub fn cred_scope_hmac(index_key: Vec<u8>, project_key: Option<String>) -> JsResult<String> {
+    err(crate::credentials::cred_scope_hmac(index_key, project_key))
+}
+
+/// `name_hmac` (hex) of a name in a scope, under the 32-byte index key.
+#[wasm_bindgen(js_name = credNameHmac)]
+pub fn cred_name_hmac(index_key: Vec<u8>, scope_hmac: String, name: String) -> JsResult<String> {
+    err(crate::credentials::cred_name_hmac(
+        index_key, scope_hmac, name,
+    ))
+}
+
+/// A `c1.` text's associated data; `kind` `"value"` or `"display_name"`,
+/// `binding` `{account, scopeHmac, kid, nameHmac, version}`.
+#[wasm_bindgen(js_name = credAssociatedData)]
+pub fn cred_associated_data(kind: String, binding: JsValue) -> JsResult<Vec<u8>> {
+    err(crate::credentials::cred_associated_data(
+        cred_text(&kind)?,
+        from_js(binding, "binding")?,
+    ))
+}
+
+/// Seals a value or a display name under the scope key: the `c1.` text.
+#[wasm_bindgen(js_name = credSeal)]
+pub fn cred_seal(
+    kind: String,
+    scope_key: Vec<u8>,
+    binding: JsValue,
+    plaintext: String,
+) -> JsResult<String> {
+    err(crate::credentials::cred_seal(
+        cred_text(&kind)?,
+        scope_key,
+        from_js(binding, "binding")?,
+        plaintext,
+    ))
+}
+
+/// `credSeal` with a given nonce (known-answer vectors only).
+#[cfg(feature = "test-vectors")]
+#[wasm_bindgen(js_name = credSealWithNonce)]
+pub fn cred_seal_with_nonce(
+    kind: String,
+    scope_key: Vec<u8>,
+    binding: JsValue,
+    plaintext: String,
+    nonce: Vec<u8>,
+) -> JsResult<String> {
+    err(crate::credentials::cred_seal_with_nonce(
+        cred_text(&kind)?,
+        scope_key,
+        from_js(binding, "binding")?,
+        plaintext,
+        nonce,
+    ))
+}
+
+/// Opens a `c1.` text under the scope key.
+#[wasm_bindgen(js_name = credOpen)]
+pub fn cred_open(
+    kind: String,
+    scope_key: Vec<u8>,
+    binding: JsValue,
+    text: String,
+) -> JsResult<String> {
+    err(crate::credentials::cred_open(
+        cred_text(&kind)?,
+        scope_key,
+        from_js(binding, "binding")?,
+        text,
+    ))
+}
+
+/// SHA-256 (hex) of a `c1.` text.
+#[wasm_bindgen(js_name = credCtHash)]
+pub fn cred_ct_hash(text: String) -> String {
+    crate::credentials::cred_ct_hash(text)
+}
+
+/// SHA-256 (hex) of a statement's bytes.
+#[wasm_bindgen(js_name = credStatementHash)]
+pub fn cred_statement_hash(statement: Vec<u8>) -> String {
+    crate::credentials::cred_statement_hash(statement)
+}
+
+/// A statement's exact bytes from `{type: "row", row: {…}}`, `{type:
+/// "manifest", manifest}`, `{type: "directory", directory}` or `{type:
+/// "grant", grant}` (counters and versions numbers or bigints).
+#[wasm_bindgen(js_name = credStatementEncode)]
+pub fn cred_statement_encode(statement: JsValue) -> JsResult<Vec<u8>> {
+    err(crate::credentials::cred_statement_encode(from_js(
+        statement,
+        "statement",
+    )?))
+}
+
+/// A statement's strict parse: the same shape `credStatementEncode` takes,
+/// counters and versions as bigints.
+#[wasm_bindgen(js_name = credStatementParse)]
+pub fn cred_statement_parse(kind: String, statement: Vec<u8>) -> JsResult<JsValue> {
+    ok_big(crate::credentials::cred_statement_parse(
+        cred_kind(&kind)?,
+        statement,
+    ))
+}
+
+/// A statement verified against `log` in the design's order; `device`
+/// `{deviceId, devicePub}` (required for a grant) or null, `valueC1` the
+/// row's value text or null.
+/// Throws `kind: "credential"` with the class as `code` and the reason as
+/// `detail`.
+#[wasm_bindgen(js_name = verifyCredStatement)]
+pub fn verify_cred_statement(
+    log: &MembershipLog,
+    kind: String,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+    device: JsValue,
+    value_c1: Option<String>,
+) -> JsResult<JsValue> {
+    let device = if device.is_null() || device.is_undefined() {
+        None
+    } else {
+        Some(from_js(device, "device")?)
+    };
+    ok_big(crate::credentials::verify_cred_statement(
+        log.0.clone(),
+        cred_kind(&kind)?,
+        statement,
+        signature,
+        device,
+        value_c1,
+    ))
+}
+
+/// A grant's parse, signer, signature and account for any device: the
+/// Station's check of the grants it stores (never a host's read).
+#[wasm_bindgen(js_name = verifyCredGrantAnyDevice)]
+pub fn verify_cred_grant_any_device(
+    log: &MembershipLog,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+) -> JsResult<JsValue> {
+    ok_big(crate::credentials::verify_cred_grant_any_device(
+        log.0.clone(),
+        statement,
+        signature,
+    ))
+}
+
+/// `atem cred get`'s exit code for a refusal code (undefined if unknown).
+#[wasm_bindgen(js_name = credRefusalExit)]
+pub fn cred_refusal_exit(code: String) -> Option<u8> {
+    crate::credentials::cred_refusal_exit(code)
+}
+
+/// A grant's HPKE `info`; `grantType` `"index"` or `"scope"`, `device`
+/// `{deviceId, devicePub}`.
+#[wasm_bindgen(js_name = credGrantInfo)]
+pub fn cred_grant_info(
+    account: String,
+    grant_type: String,
+    device: JsValue,
+    kid: String,
+    scope_hmac: Option<String>,
+) -> JsResult<Vec<u8>> {
+    err(crate::credentials::cred_grant_info(
+        account,
+        cred_grant_type(&grant_type)?,
+        from_js(device, "device")?,
+        kid,
+        scope_hmac,
+    ))
+}
+
+/// Seals a 32-byte key to the host's (authenticated) device key:
+/// `{encappedKey, ciphertext, sealedHash}`.
+#[wasm_bindgen(js_name = credSealGrant)]
+pub fn cred_seal_grant(
+    account: String,
+    grant_type: String,
+    device: JsValue,
+    kid: String,
+    scope_hmac: Option<String>,
+    key: Vec<u8>,
+) -> JsResult<JsValue> {
+    ok_big(crate::credentials::cred_seal_grant(
+        account,
+        cred_grant_type(&grant_type)?,
+        from_js(device, "device")?,
+        kid,
+        scope_hmac,
+        key,
+    ))
+}
+
+/// `credSealGrant` with the ephemeral `DeriveKeyPair(ikmE)` (vectors only).
+#[cfg(feature = "test-vectors")]
+#[wasm_bindgen(js_name = credSealGrantWithIkm)]
+pub fn cred_seal_grant_with_ikm(
+    account: String,
+    grant_type: String,
+    device: JsValue,
+    kid: String,
+    scope_hmac: Option<String>,
+    key: Vec<u8>,
+    ikm_e: Vec<u8>,
+) -> JsResult<JsValue> {
+    ok_big(crate::credentials::cred_seal_grant_with_ikm(
+        account,
+        cred_grant_type(&grant_type)?,
+        from_js(device, "device")?,
+        kid,
+        scope_hmac,
+        key,
+        ikm_e,
+    ))
+}
+
+/// The floor `{counter, hash}` after a grant's `dirCounter` (a bigint).
+#[wasm_bindgen(js_name = credFloorAfterGrant)]
+pub fn cred_floor_after_grant(floor: JsValue, dir_counter: u64) -> JsResult<JsValue> {
+    ok_big(crate::credentials::cred_floor_after_grant(
+        from_js(floor, "floor")?,
+        dir_counter,
+    ))
+}
+
+/// The floor after a directory at `counter` (a bigint) with SHA-256
+/// `hash`, or throws `code: "mismatch"`.
+#[wasm_bindgen(js_name = credFloorAcceptDirectory)]
+pub fn cred_floor_accept_directory(
+    floor: JsValue,
+    counter: u64,
+    hash: String,
+) -> JsResult<JsValue> {
+    ok_big(crate::credentials::cred_floor_accept_directory(
+        from_js(floor, "floor")?,
+        counter,
+        hash,
+    ))
+}
+
+/// A directory `{statement, signature}` verified, then against `floor`:
+/// `{directory, floor}`.
+#[wasm_bindgen(js_name = credCheckDirectory)]
+pub fn cred_check_directory(
+    log: &MembershipLog,
+    floor: JsValue,
+    directory: JsValue,
+) -> JsResult<JsValue> {
+    ok_big(crate::credentials::cred_check_directory(
+        log.0.clone(),
+        from_js(floor, "floor")?,
+        from_js(directory, "directory")?,
+    ))
+}
+
+/// A manifest `{statement, signature}` verified, then against the pin of
+/// the directory `{statement, signature}`, itself verified again against
+/// the log and `floor` (the floor recorded when `credCheckDirectory`
+/// accepted it): `{type: "pinned" | "above_pin", manifest}`.
+#[wasm_bindgen(js_name = credCheckManifest)]
+pub fn cred_check_manifest(
+    log: &MembershipLog,
+    floor: JsValue,
+    directory: JsValue,
+    scope_hmac: String,
+    manifest: JsValue,
+) -> JsResult<JsValue> {
+    ok_big(crate::credentials::cred_check_manifest(
+        log.0.clone(),
+        from_js(floor, "floor")?,
+        from_js(directory, "directory")?,
+        scope_hmac,
+        from_js(manifest, "manifest")?,
+    ))
+}
+
+/// A row `{statement, signature}` verified with its value's text, then
+/// against its manifest pinned by its directory (both `{statement,
+/// signature}`, verified again here against the log and `floor`) and the
+/// display name's text.
+#[wasm_bindgen(js_name = credCheckRow)]
+#[allow(clippy::too_many_arguments)]
+pub fn cred_check_row(
+    log: &MembershipLog,
+    floor: JsValue,
+    directory: JsValue,
+    scope_hmac: String,
+    manifest: JsValue,
+    name_hmac: String,
+    row: JsValue,
+    value_c1: String,
+    name_c1: String,
+) -> JsResult<JsValue> {
+    ok_big(crate::credentials::cred_check_row(
+        log.0.clone(),
+        from_js(floor, "floor")?,
+        from_js(directory, "directory")?,
+        scope_hmac,
+        from_js(manifest, "manifest")?,
+        name_hmac,
+        from_js(row, "row")?,
+        value_c1,
+        name_c1,
+    ))
+}
+
+/// Every check of "Reading" over one read's statements (`{device, floor,
+/// grants, directory, refetch, scopeHmac, nameHmac, manifest, row, valueC1,
+/// nameC1}`): `{exit, code, reason, row, floor}`.
+#[wasm_bindgen(js_name = credCheckRead)]
+pub fn cred_check_read(log: &MembershipLog, input: JsValue) -> JsResult<JsValue> {
+    ok_big(crate::credentials::cred_check_read(
+        log.0.clone(),
+        from_js(input, "input")?,
+    ))
+}
+
+/// An Anthropic key's rule.
+#[wasm_bindgen(js_name = credKeyValid)]
+pub fn cred_key_valid(value: String) -> bool {
+    crate::credentials::cred_key_valid(value)
+}
+
+/// `ANTHROPIC_BASE_URL`'s rule.
+#[wasm_bindgen(js_name = credBaseUrlValid)]
+pub fn cred_base_url_valid(value: String) -> bool {
+    crate::credentials::cred_base_url_valid(value)
+}
+
+/// The upstream without `ANTHROPIC_BASE_URL`.
+#[wasm_bindgen(js_name = credDefaultUpstream)]
+pub fn cred_default_upstream() -> String {
+    crate::credentials::cred_default_upstream()
+}
+
+/// Throws `code: "counter_refused"` unless a manager may sign `counter`
+/// (bigints) above the highest it can verify.
+#[wasm_bindgen(js_name = credCheckCounter)]
+pub fn cred_check_counter(highest_verified: u64, counter: u64) -> JsResult<()> {
+    err(crate::credentials::cred_check_counter(
+        highest_verified,
+        counter,
+    ))
+}
+
+/// A takeover's first counter (a bigint).
+#[wasm_bindgen(js_name = credTakeoverCounter)]
+pub fn cred_takeover_counter(highest_read: u64) -> JsResult<u64> {
+    err(crate::credentials::cred_takeover_counter(highest_read))
+}
+
+/// A credential statement waiting for its signature
+/// (`credentials::CredStatementRequest`): an immutable handle on the
+/// statement the core checked against the log as its signer. A key that
+/// answers later signs `signRequest().input` after the owner's fresh
+/// confirmation and hands the signature to `finish`.
+#[wasm_bindgen]
+pub struct CredStatementRequest(crate::credentials::CredStatementRequest);
+
+#[wasm_bindgen]
+impl CredStatementRequest {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        log: &MembershipLog,
+        kind: String,
+        statement: Vec<u8>,
+        signer: String,
+        key_id: String,
+    ) -> JsResult<CredStatementRequest> {
+        Ok(CredStatementRequest(err(
+            crate::credentials::CredStatementRequest::build(
+                &log.0,
+                cred_kind(&kind)?,
+                &statement,
+                &signer,
+                key_id,
+            ),
+        )?))
+    }
+
+    /// `{keyId, purpose: "credentials", freshConfirmation: true, label,
+    /// input, bodyJson: null}`.
+    #[wasm_bindgen(js_name = signRequest)]
+    pub fn sign_request(&self) -> JsResult<JsValue> {
+        to_js(&self.0.sign_request())
+    }
+
+    /// The held statement's fields.
+    pub fn statement(&self) -> JsResult<JsValue> {
+        to_js_big(&self.0.statement())
+    }
+
+    /// The held statement's exact bytes.
+    #[wasm_bindgen(js_name = statementBytes)]
+    pub fn statement_bytes(&self) -> Vec<u8> {
+        self.0.statement_bytes()
+    }
+
+    /// The signature, normalized to low S, once it verifies over the held
+    /// statement under the signer's key.
+    pub fn finish(&self, signature: Vec<u8>) -> JsResult<Vec<u8>> {
+        err(self.0.finish(signature))
+    }
+}
+
+/// A credential statement signed at once with a key of a software store
+/// (tests and tools: a manager's key is never a software key).
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = signCredStatement)]
+pub fn sign_cred_statement(
+    store: &SoftwareKeyStore,
+    log: &MembershipLog,
+    kind: String,
+    statement: Vec<u8>,
+    signer: String,
+    key_id: String,
+) -> JsResult<Vec<u8>> {
+    err(crate::credentials::sign_cred_statement_with(
+        &*store.0,
+        &log.0,
+        cred_kind(&kind)?,
+        &statement,
+        &signer,
+        key_id,
     ))
 }
 

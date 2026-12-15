@@ -51,6 +51,13 @@
 //!   (delegated host-work III.5 (b)): the Station's challenge and verifier,
 //!   the manager's synchronous signer (a fresh confirmation every time) and
 //!   its immutable `StationBindingRequest`;
+//! - [`credentials`]: account Credentials (e2e-encryption.md
+//!   "Credentials formats (build step 5)"): the scope and name hmacs, the
+//!   `c1.` seal, the four statements (build, parse, verify against the
+//!   log), grants' seals, a manager's floor and the checks across a read,
+//!   the base-URL and key rules, and the immutable `CredStatementRequest`
+//!   with its synchronous signer (purpose `Credentials`, a fresh
+//!   confirmation every time);
 //! - [`host_work`]: a task's `result_id` (host-work-v1 §11.5), the
 //!   derivation the connection checks a `reply_query`'s reply against, and
 //!   the request reader and result correlation the connection applies;
@@ -76,6 +83,7 @@ mod macros;
 
 pub mod connection;
 pub mod control;
+pub mod credentials;
 pub mod encoding;
 pub mod error;
 pub mod framing;

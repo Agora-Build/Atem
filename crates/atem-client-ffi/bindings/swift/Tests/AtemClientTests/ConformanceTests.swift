@@ -2,8 +2,9 @@
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
 // framing-size-v1.json), the host-work request, result_id, answers, reply
 // result, routes result and workspace result vectors
-// (fixtures/host-work/requests-v1.json) and the session descriptor vectors
-// (fixtures/session/descriptors-v1.json) run through the Swift binding, the
+// (fixtures/host-work/requests-v1.json), the session descriptor vectors
+// (fixtures/session/descriptors-v1.json) and the account Credentials vectors
+// (fixtures/credentials/credentials-v1.json) run through the Swift binding, the
 // same checks as the Kotlin
 // (bindings/kotlin/Conformance.kt) and WASM (bindings/js/conformance.mjs)
 // runs. ATEM_FIXTURES names the fixtures directory.
@@ -217,6 +218,7 @@ func codeOf(_ e: AtemError) -> (String, String?) {
     case let .Push(code, detail): return (code, detail)
     case let .Stored(code, detail): return (code, detail)
     case let .Report(code, detail): return (code, detail)
+    case let .Credential(code, detail): return (code, detail)
     case let .State(detail): return ("state", detail)
     }
 }
@@ -3474,9 +3476,302 @@ final class ConformanceTests: XCTestCase {
             }
         }
 
+        // Account Credentials over designs/protocol/fixtures/credentials/
+        // credentials-v1.json (e2e-encryption "Test vectors (build step 5)"),
+        // with credentials/device-list-v1.json, its inputs.device_list
+        // signed: the derivations, the c1. seals, the four statements built
+        // and verified against that log, the grants' seals, every refusal
+        // (class and reason), the cap, the whole reads, the floor, the
+        // base-URL and key rules, and a manager's CredStatementRequest and
+        // synchronous signer. CryptoKit's signatures are randomized, so
+        // they are checked to verify (the RFC 6979 ones are the vectors').
+        let credDir = dir.appendingPathComponent("credentials")
+        let cred = o(try decodeVectors(Data(contentsOf: credDir.appendingPathComponent("credentials-v1.json"))))
+        let credList = o(try decodeVectors(Data(contentsOf: credDir.appendingPathComponent("device-list-v1.json"))))
+        let credInputs = o(cred["inputs"])
+        let credDerived = o(cred["derived"])
+        func credLog() throws -> MembershipLog {
+            let n = o(credList["now"])
+            return try MembershipLog.verify(accountId: s(credList["account_id"]), genesisHash: s(credList["genesis_hash"]),
+                entries: a(credList["entries"]).map { js($0) }, now: HostClock(wallMs: u(n["wall_ms"]), monoMs: u(n["mono_ms"]), bootId: s(n["boot_id"])))
+        }
+        let credIndex = unhex(s(credInputs["index_key"]))
+        let credAccount = s(credInputs["account"])
+        let credSigner = s(credInputs["signer"])
+        let credDevice = CredDevice(deviceId: s(credInputs["device_id"]), devicePub: unhex(s(credDerived["device_pub"])))
+        func credScope(_ scope: String) -> String { s(credDerived["scope_hmac_\(scope)"]) }
+        func credKind(_ k: String) -> CredStatementKind {
+            switch k {
+            case "row": return .row
+            case "manifest": return .manifest
+            case "directory": return .directory
+            default: return .grant
+            }
+        }
+        func credSigned(_ v: Any?) -> CredSigned { CredSigned(statement: unhex(s(o(v)["statement"])), signature: unhex(s(o(v)["signature"]))) }
+        func credFloor(_ v: Any?) -> CredFloor { CredFloor(counter: u(o(v)["counter"]), hash: o(v)["hash"] as? String) }
+        func credRefusal(_ f: () throws -> Void) throws -> (String, String) {
+            do {
+                try f()
+            } catch let e as AtemError {
+                if case let .Credential(code, detail) = e { return (code, detail) }
+                throw Failure(description: "not a credential refusal: \(e)")
+            }
+            throw Failure(description: "expected a credential refusal")
+        }
+        check("credentials: derivations, remotes and names") {
+            try eq(try credScopeHmac(indexKey: credIndex, projectKey: nil), credScope("global"))
+            try eq(try credScopeHmac(indexKey: credIndex, projectKey: s(credInputs["project_key"])), credScope("project"))
+            let remotes = o(cred["remotes"])
+            for c in a(remotes["same_scope"]).map(o) {
+                try eq(try credScopeHmac(indexKey: credIndex, projectKey: projectKeyOfRemote(url: s(c["remote"]))), s(c["scope_hmac"]), s(c["remote"]))
+            }
+            try eq(try credRefusal { _ = try credScopeHmac(indexKey: credIndex, projectKey: s(o(remotes["label_is_never_hashed"])["label"])) }.0, "malformed")
+            for k in a(remotes["no_scope"]) {
+                try eq(try credRefusal { _ = try credScopeHmac(indexKey: credIndex, projectKey: s(k)) }.0, "malformed", s(k))
+            }
+            let names = o(cred["names"])
+            for n in a(names["valid"]) { try eq(credNameValid(name: s(n)), true, s(n)) }
+            for n in a(names["invalid"]) { try eq(credNameValid(name: s(n)), false, s(n)) }
+            let same = o(names["same_hmac"])
+            for sp in a(same["spellings"]) {
+                try eq(try credNameHmac(indexKey: credIndex, scopeHmac: credScope("project"), name: s(sp)), s(same["name_hmac"]))
+            }
+            let per = o(names["per_scope"])
+            try eq(try credNameHmac(indexKey: credIndex, scopeHmac: credScope("global"), name: s(per["name"])), s(per["global"]))
+            try eq(try credNameHmac(indexKey: credIndex, scopeHmac: credScope("project"), name: s(per["name"])), s(per["project"]))
+        }
+        check("credentials: rows, c1. texts and their statements") {
+            let log = try credLog()
+            for r in a(cred["rows"]).map(o) {
+                let scope = s(r["scope"])
+                let sk = o(o(credInputs["scope_keys"])[scope])
+                let binding = CredTextBinding(account: credAccount, scopeHmac: credScope(scope), kid: s(sk["kid"]),
+                    nameHmac: s(r["name_hmac"]), version: u(r["version"]))
+                let key = unhex(s(sk["key"]))
+                try eq(hex(try credAssociatedData(kind: .value, binding: binding)), s(r["value_aad"]))
+                try eq(hex(try credAssociatedData(kind: .displayName, binding: binding)), s(r["name_aad"]))
+                try eq(try credSealWithNonce(kind: .value, scopeKey: key, binding: binding, plaintext: s(r["value"]), nonce: unhex(s(r["value_nonce"]))), s(r["value_c1"]))
+                try eq(try credSealWithNonce(kind: .displayName, scopeKey: key, binding: binding, plaintext: s(r["name"]), nonce: unhex(s(r["name_nonce"]))), s(r["name_c1"]))
+                try eq(credCtHash(text: s(r["value_c1"])), s(r["ct_hash"]))
+                try eq(credCtHash(text: s(r["name_c1"])), s(r["name_ct_hash"]))
+                try eq(try credOpen(kind: .value, scopeKey: key, binding: binding, text: s(r["value_c1"])), s(r["value"]))
+                try eq(try credOpen(kind: .displayName, scopeKey: key, binding: binding, text: s(r["name_c1"])), s(r["name"]))
+                try eq(try credRefusal { _ = try credOpen(kind: .displayName, scopeKey: key, binding: binding, text: s(r["value_c1"])) }.0, "mismatch")
+                let fresh = try credSeal(kind: .value, scopeKey: key, binding: binding, plaintext: s(r["value"]))
+                try eq(try credOpen(kind: .value, scopeKey: key, binding: binding, text: fresh), s(r["value"]))
+                let row = CredStatement.row(row: CredRow(account: credAccount, signer: credSigner, scopeHmac: credScope(scope), kid: s(sk["kid"]),
+                    nameHmac: s(r["name_hmac"]), version: u(r["version"]), ctHash: s(r["ct_hash"]), nameCtHash: s(r["name_ct_hash"])))
+                let bytes = try credStatementEncode(statement: row)
+                try eq(hex(bytes), s(r["statement"]))
+                try eq(try credStatementParse(kind: .row, statement: bytes), row)
+                try eq(try verifyCredStatement(log: log, kind: .row, statement: bytes, signature: unhex(s(r["signature"])), device: nil,
+                    valueC1: s(r["value_c1"])), row)
+            }
+        }
+        check("credentials: manifests, the directory and grants") {
+            let log = try credLog()
+            for mf in a(cred["manifests"]).map(o) {
+                let entries = a(mf["entries"]).map(o).reversed().map {
+                    CredManifestEntry(nameHmac: s($0["name_hmac"]), version: u($0["version"]), ctHash: s($0["ct_hash"]))
+                }
+                let bytes = try credStatementEncode(statement: .manifest(manifest: CredManifest(account: credAccount, signer: credSigner,
+                    scopeHmac: credScope(s(mf["scope"])), kid: s(mf["kid"]), counter: u(mf["counter"]), entries: entries)))
+                try eq(hex(bytes), s(mf["statement"]))
+                try eq(credStatementHash(statement: bytes), s(mf["manifest_hash"]))
+                _ = try verifyCredStatement(log: log, kind: .manifest, statement: bytes, signature: unhex(s(mf["signature"])), device: nil, valueC1: nil)
+            }
+            let d = o(cred["directory"])
+            let pins = a(d["entries"]).map(o).reversed().map {
+                CredDirectoryPin(scopeHmac: s($0["scope_hmac"]), manifestCounter: u($0["manifest_counter"]), manifestHash: s($0["manifest_hash"]), kid: s($0["kid"]))
+            }
+            let dbytes = try credStatementEncode(statement: .directory(directory: CredDirectory(account: credAccount, signer: credSigner,
+                counter: u(d["counter"]), indexKid: s(d["index_kid"]), entries: pins)))
+            try eq(hex(dbytes), s(d["statement"]))
+            _ = try verifyCredStatement(log: log, kind: .directory, statement: dbytes, signature: unhex(s(d["signature"])), device: nil, valueC1: nil)
+            for g in a(cred["grants"]).map(o) {
+                let grantType: CredGrantType = s(g["type"]) == "index" ? .index : .scope
+                let scope: String? = s(g["scope_hmac"]).isEmpty ? nil : s(g["scope_hmac"])
+                try eq(hex(try credGrantInfo(account: credAccount, grantType: grantType, device: credDevice, kid: s(g["kid"]), scopeHmac: scope)), s(g["info"]))
+                let sealed = try credSealGrantWithIkm(account: credAccount, grantType: grantType, device: credDevice, kid: s(g["kid"]), scopeHmac: scope,
+                    key: unhex(s(g["key"])), ikmE: unhex(s(g["ikm_e"])))
+                try eq(hex(sealed.encappedKey), s(g["encapped_key"]))
+                try eq(hex(sealed.ciphertext), s(g["ciphertext"]))
+                try eq(sealed.sealedHash, s(g["sealed_hash"]))
+                let grant = CredStatement.grant(grant: CredGrant(account: credAccount, signer: credSigner, grantType: grantType, deviceId: credDevice.deviceId,
+                    devicePub: credDevice.devicePub, kid: s(g["kid"]), scopeHmac: scope, dirCounter: u(g["dir_counter"]), sealedHash: sealed.sealedHash))
+                let bytes = try credStatementEncode(statement: grant)
+                try eq(hex(bytes), s(g["statement"]))
+                try eq(try verifyCredStatement(log: log, kind: .grant, statement: bytes, signature: unhex(s(g["signature"])), device: credDevice, valueC1: nil), grant)
+            }
+        }
+        check("credentials: every refusal, its class and reason in the order, and the cap") {
+            let log = try credLog()
+            let refusals = a(cred["refusals"]).map(o)
+            try eq(refusals.count, 44)
+            for c in refusals {
+                let value = (c["context"] as? [String: Any]).map { s($0["value_c1"]) }
+                let (code, detail) = try credRefusal {
+                    _ = try verifyCredStatement(log: log, kind: credKind(s(c["kind"])), statement: unhex(s(c["statement"])),
+                        signature: unhex(s(c["signature"])), device: credDevice, valueC1: value)
+                }
+                let e = o(c["expect"])
+                try eq(code, s(e["class"]), s(c["name"]))
+                try eq(detail, s(e["reason"]), s(c["name"]))
+                if let exit = e["exit"] { try eq(credRefusalExit(code: code).map { UInt64($0) }, u(exit), s(c["name"])) }
+            }
+            for c in a(cred["at_cap"]).map(o) {
+                _ = try verifyCredStatement(log: log, kind: credKind(s(c["kind"])), statement: unhex(s(c["statement"])),
+                    signature: unhex(s(c["signature"])), device: credDevice, valueC1: nil)
+            }
+            // A frozen (forked) list verifies and signs nothing (list_frozen, exit 5).
+            let row = o(a(cred["rows"])[2])
+            let frozen = try credLog()
+            let n = o(credList["now"])
+            _ = try frozen.extend(entries: [js(credList["fork"]!)], now: HostClock(wallMs: u(n["wall_ms"]), monoMs: u(n["mono_ms"]), bootId: s(n["boot_id"])))
+            try eq(frozen.frozen() != nil, true, "the fork freezes the list")
+            try eq(try credRefusal {
+                _ = try verifyCredStatement(log: frozen, kind: .row, statement: unhex(s(row["statement"])), signature: unhex(s(row["signature"])),
+                    device: nil, valueC1: nil)
+            }.0, "list_frozen")
+            try eq(credRefusalExit(code: "list_frozen"), UInt8(5))
+            try eq(try credRefusal {
+                _ = try CredStatementRequest(log: frozen, kind: .row, statement: unhex(s(row["statement"])), signer: "mgr-1", keyId: "mgr-1")
+            }.0, "list_frozen")
+            // A host, a removed host and the recovery key are never signers.
+            guard case let .row(fields) = try credStatementParse(kind: .row, statement: unhex(s(row["statement"]))) else {
+                throw Failure(description: "a row")
+            }
+            for signer in ["dev-1", "host-old", "recovery"] {
+                var changed = fields
+                changed.signer = signer
+                let bytes = try credStatementEncode(statement: .row(row: changed))
+                try eq(try credRefusal {
+                    _ = try verifyCredStatement(log: log, kind: .row, statement: bytes, signature: Data(count: 64), device: nil, valueC1: nil)
+                }.0, "signer_not_manager", signer)
+            }
+            // A grant is verified for this host's device; the Station's any-device check apart.
+            let g = o(a(cred["grants"])[1])
+            try eq(try credRefusal {
+                _ = try verifyCredStatement(log: log, kind: .grant, statement: unhex(s(g["statement"])), signature: unhex(s(g["signature"])),
+                    device: nil, valueC1: nil)
+            }.0, "mismatch")
+            try eq(try verifyCredGrantAnyDevice(log: log, statement: unhex(s(g["statement"])), signature: unhex(s(g["signature"]))).kid, s(g["kid"]))
+        }
+        check("credentials: whole reads and the floor") {
+            let log = try credLog()
+            let grants = a(cred["grants"]).map { credSigned($0) }
+            let reads = a(cred["reads"]).map(o)
+            try eq(reads.count, 13)
+            for c in reads {
+                let outcome = try credCheckRead(log: log, input: CredReadInput(device: credDevice, floor: credFloor(c["floor"]),
+                    grants: a(c["grant_refs"]).map { grants[Int(u($0))] }, directory: credSigned(c["directory"]),
+                    refetch: c["refetch"].map { credSigned($0) }, scopeHmac: s(c["scope_hmac"]), nameHmac: s(c["name_hmac"]),
+                    manifest: credSigned(c["manifest"]), row: credSigned(c["row"]), valueC1: s(c["value_c1"]), nameC1: s(c["name_c1"])))
+                let e = o(c["expect"])
+                try eq(UInt64(outcome.exit), u(e["exit"]), s(c["case"]))
+                try eq(outcome.code, e["class"] as? String, s(c["case"]))
+                try eq(outcome.reason, e["reason"] as? String, s(c["case"]))
+                try eq(outcome.floor, credFloor(e["floor_after"]), s(c["case"]))
+            }
+            let f = o(cred["floor"])
+            var floor = credFloor(f["start"])
+            for step in a(f["steps"]).map(o) {
+                if let dc = step["grant_dir_counter"] {
+                    floor = try credFloorAfterGrant(floor: floor, dirCounter: u(dc))
+                } else if step["accepted"] as? Bool == true {
+                    floor = try credFloorAcceptDirectory(floor: floor, counter: u(step["directory_counter"]), hashHex: s(step["directory_hash"]))
+                } else {
+                    let refused = try credRefusal {
+                        _ = try credFloorAcceptDirectory(floor: floor, counter: u(step["directory_counter"]), hashHex: s(step["directory_hash"]))
+                    }
+                    try eq(refused.0, "mismatch")
+                    try eq(refused.1, s(step["refused"]))
+                }
+                try eq(floor, credFloor(step["floor_after"]))
+            }
+        }
+        check("credentials: the base-URL and key rules") {
+            var checked = 0
+            for c in a(cred["resolve_anthropic"]).map(o) {
+                let e = o(c["expect"])
+                guard let scope = e["scope"] as? String else { continue }
+                let entries = o(o(o(c["scopes"])[scope])["entries"])
+                func get(_ n: String) -> String? { entries.first { $0.key.lowercased() == n.lowercased() }.map { s($0.value) } }
+                let key = get("ANTHROPIC_API_KEY") ?? get("ANTHROPIC_AUTH_TOKEN")
+                switch e["detail"] as? String {
+                case "base_url_invalid"?:
+                    try eq(credBaseUrlValid(value: get("ANTHROPIC_BASE_URL")!), false, s(c["case"]))
+                    checked += 1
+                case "key_invalid"?:
+                    try eq(credKeyValid(value: key!), false, s(c["case"]))
+                    checked += 1
+                case nil where e["upstream"] != nil:
+                    try eq(credKeyValid(value: key!), true, s(c["case"]))
+                    if let url = get("ANTHROPIC_BASE_URL") {
+                        try eq(credBaseUrlValid(value: url), true, s(c["case"]))
+                    } else {
+                        try eq(s(e["upstream"]), credDefaultUpstream(), s(c["case"]))
+                    }
+                    checked += 1
+                default:
+                    break
+                }
+            }
+            try eq(checked, 29)
+        }
+        check("credentials: a manager's request and synchronous signer (a fresh confirmation)") {
+            #if canImport(CryptoKit)
+            let log = try credLog()
+            let managers = CryptoKitKeys()
+            for mem in a(credInputs["device_list"]).map(o) {
+                if s(mem["alg"]) == "p256" { try managers.addP256(s(mem["device_id"]), secret: unhex(s(mem["secret"]))) }
+                else { try managers.addEd25519(s(mem["device_id"]), seed: unhex(s(mem["secret"]))) }
+            }
+            let rows = a(cred["rows"]).map(o)
+            let cases: [(CredStatementKind, [String: Any])] = [
+                (.row, rows[2]), (.manifest, o(a(cred["manifests"])[1])), (.directory, o(cred["directory"])), (.grant, o(a(cred["grants"])[0])),
+            ]
+            for (kind, v) in cases {
+                let statement = unhex(s(v["statement"]))
+                let request = try CredStatementRequest(log: log, kind: kind, statement: statement, signer: "mgr-1", keyId: "mgr-1")
+                let sr = request.signRequest()
+                try eq(sr.purpose, .credentials, "purpose")
+                try eq(sr.freshConfirmation, true, "a fresh confirmation")
+                try eq(sr.bodyJson, nil as String?, "no body")
+                try eq(hex(sr.input), s(v["statement"]), "the statement is the input")
+                try eq(hex(request.statementBytes()), s(v["statement"]))
+                try eq(hex(try request.finish(signature: unhex(s(v["signature"])))), s(v["signature"]), "the vector's signature")
+                let value: String? = kind == .row ? s(rows[2]["value_c1"]) : nil
+                let raw = try managers.sign(request: sr)
+                _ = try verifyCredStatement(log: log, kind: kind, statement: statement, signature: try request.finish(signature: raw),
+                    device: credDevice, valueC1: value)
+                let synced = try signCredStatement(provider: managers, log: log, kind: kind, statement: statement, signer: "mgr-1", keyId: "mgr-1")
+                _ = try verifyCredStatement(log: log, kind: kind, statement: statement, signature: synced, device: credDevice, valueC1: value)
+                try eq(try credRefusal {
+                    _ = try signCredStatement(provider: managers, log: log, kind: kind, statement: statement, signer: "mgr-1", keyId: "viewer-1")
+                }.0, "bad_signature")
+            }
+            try eq(try credRefusal {
+                _ = try CredStatementRequest(log: log, kind: .row, statement: unhex(s(rows[2]["statement"])), signer: "mgr-ed", keyId: "mgr-ed")
+            }.0, "signer_mismatch")
+            for c in a(cred["refusals"]).map(o) {
+                let name = s(c["name"])
+                let cls = s(o(c["expect"])["class"])
+                guard name.hasPrefix("row signed by "), cls.hasPrefix("signer_") else { continue }
+                let signer = String(name.dropFirst("row signed by ".count).split(separator: ",")[0])
+                try eq(try credRefusal {
+                    _ = try CredStatementRequest(log: log, kind: .row, statement: unhex(s(c["statement"])), signer: signer, keyId: signer)
+                }.0, cls, name)
+            }
+            try eq(try credTakeoverCounter(highestRead: 7), UInt64(7) + (UInt64(1) << 32))
+            try eq(try credRefusal { try credCheckCounter(highestVerified: 7, counter: 7) }.0, "counter_refused")
+            #endif
+        }
+
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 165)
+        XCTAssertEqual(passed, 172)
     }
 }

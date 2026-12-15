@@ -89,6 +89,17 @@ pub enum AtemError {
     /// the app was told). A new variant: an app that switches over
     /// `AtemError` exhaustively needs a source change.
     Report { code: String, detail: String },
+    /// An account Credentials statement, value, grant, floor or read
+    /// refused (`atem_client::credentials`; e2e-encryption.md "Credentials
+    /// formats (build step 5)"): `code` its class, in the reader's order
+    /// (`malformed`, `signer_unknown`, `signer_not_manager`,
+    /// `signer_not_p256`, `bad_signature`, `mismatch`), a read's
+    /// `no_grant` and `not_listed`, and a manager's `signer_mismatch`,
+    /// `counter_refused` and `signing_failed`; `detail` the reason, in the
+    /// vectors' words. `cred_refusal_exit(code)` is `atem cred get`'s exit
+    /// code for it. A new variant: an app that switches over `AtemError`
+    /// exhaustively needs a source change.
+    Credential { code: String, detail: String },
 }
 
 impl AtemError {
@@ -103,7 +114,8 @@ impl AtemError {
             | AtemError::Publish { code, .. }
             | AtemError::Push { code, .. }
             | AtemError::Stored { code, .. }
-            | AtemError::Report { code, .. } => code.clone(),
+            | AtemError::Report { code, .. }
+            | AtemError::Credential { code, .. } => code.clone(),
             AtemError::BadWelcome { .. } => "bad_welcome".into(),
             AtemError::Request { .. } => "request".into(),
             AtemError::State { .. } => "state".into(),
@@ -154,7 +166,8 @@ impl std::fmt::Display for AtemError {
             | AtemError::Publish { code, detail }
             | AtemError::Push { code, detail }
             | AtemError::Stored { code, detail }
-            | AtemError::Report { code, detail } => write!(f, "{code}: {detail}"),
+            | AtemError::Report { code, detail }
+            | AtemError::Credential { code, detail } => write!(f, "{code}: {detail}"),
             AtemError::Membership { detail, index, .. } => match index {
                 Some(i) => write!(f, "membership_invalid at {i}: {detail}"),
                 None => write!(f, "membership_invalid: {detail}"),

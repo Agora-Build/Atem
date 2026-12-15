@@ -7,7 +7,8 @@
 # and unchanged (host-work requests, session descriptors and submits, prompt framing,
 # framing size, the host-result header's framing; r9 control, push-hint, delegated-wire,
 # host-envelope, Station-call, required-verifier, verifier-report,
-# signer-report and Station-binding vectors; the acknowledgment fixtures),
+# signer-report and Station-binding vectors; the account Credentials vectors and
+# their device list; the acknowledgment fixtures),
 # no test-only or
 # host-role export in the shipped bindings (the framing's vectors-only
 # rendering and host mail included), and each package used once: the Node
@@ -52,6 +53,8 @@ SHIPPED_VECTORS=(
   r9-vectors-signer-report.json:r9-vectors-signer-report.json
   r9-vectors-station-binding.json:r9-vectors-station-binding.json
   r9-vectors-resigned-copy.json:r9-vectors-resigned-copy.json
+  credentials/credentials-v1.json:credentials-v1.json
+  credentials/device-list-v1.json:credentials-device-list-v1.json
 )
 for fixture in "$ROOT"/designs/protocol/fixtures/r9-control-ack-*.json; do
   SHIPPED_VECTORS+=("$(basename "$fixture"):$(basename "$fixture")")
@@ -83,7 +86,7 @@ assert pin["toolchain"].get("rustc"), pin
 print("source pin:", pin["commit"], "dirty" if pin["tree_dirty"] else "clean")
 EOF
 # No test-only or host-role export ships.
-FORBIDDEN='SoftwareKeyStore|signSeen|sign_seen|admitCarrier|admit_carrier|AdmissionInfo|framingRenderForVectors|framing_render_for_vectors|sealEnvelope|seal_envelope|openEnvelope|open_envelope|sealResult|seal_result|acceptResult|accept_result|MailFieldsData'
+FORBIDDEN='SoftwareKeyStore|signSeen|sign_seen|admitCarrier|admit_carrier|AdmissionInfo|framingRenderForVectors|framing_render_for_vectors|sealEnvelope|seal_envelope|openEnvelope|open_envelope|sealResult|seal_result|acceptResult|accept_result|MailFieldsData|credSealWithNonce|cred_seal_with_nonce|credSealGrantWithIkm|cred_seal_grant_with_ikm'
 
 WASM="$DIR/atem-client-${VERSION}-wasm.tar.gz"
 if [ -f "$WASM" ]; then
@@ -228,7 +231,7 @@ if [ -f "$ANDROID" ]; then
     [ "$ALIGNS" = 0x4000 ] || { echo "android $ABI: LOAD alignment '$ALIGNS', need 0x4000" >&2; exit 1; }
     SYMS=$("$READELF" --dyn-syms -W "$SO")
     [ -n "$SYMS" ] || { echo "android $ABI: no dynamic symbols read" >&2; exit 1; }
-    if grep -qiE 'sign_seen|admit_carrier|software_?key|framing_render_for_vectors|seal_envelope|open_envelope|seal_result|accept_result|mail_?fields_?data' <<<"$SYMS"; then
+    if grep -qiE 'sign_seen|admit_carrier|software_?key|framing_render_for_vectors|seal_envelope|open_envelope|seal_result|accept_result|mail_?fields_?data|cred_seal_with_nonce|cred_seal_grant_with_ikm' <<<"$SYMS"; then
       echo "android $ABI: a test-only or host-role symbol is exported" >&2
       exit 1
     fi

@@ -1,0 +1,1398 @@
+//! `designs/protocol/fixtures/credentials/credentials-v1.json` (account
+//! Credentials, e2e-encryption.md "Test vectors (build step 5)", written
+//! and checked by `scripts/gen-cred-vectors.py`, which reproduces the Rust
+//! code's own known answers first): every value, statement and signature
+//! reproduced by `atem_client::credentials`, byte for byte, and every
+//! expectation (refusal classes and reasons, reads, the floor, the
+//! base-URL and key rules) the shared core's own.
+//!
+//! The vectors' signer classes are judged against `inputs.device_list`, a
+//! committed device list the generator models. The shared core judges a
+//! real one: `credentials/device-list-v1.json` is that list, signed (its
+//! genesis by `mgr-1`, then `mgr-ed`, `viewer-1`, `mgr-old` and the service
+//! `svc-1` added, then `mgr-old` removed), written by
+//! `write_credentials_device_list` (ignored) from `device_list_fixture`;
+//! `the_device_list_fixture_is_what_the_generator_makes` keeps them equal.
+//! The FFI's `tests/credentials.rs` and the Swift, Kotlin and WASM suites
+//! read it through `MembershipLog`.
+mod support;
+
+use std::collections::BTreeSet;
+
+use atem_client::credentials::floor::Floor;
+use atem_client::credentials::grant::{GrantFor, open_grant_with_secret, seal_grant_with_ikm};
+use atem_client::credentials::read::{ReadInput, Signed, check_read};
+use atem_client::credentials::statements::{
+    Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, StatementKind,
+};
+use atem_client::credentials::value::{CredText, TextBinding, open, seal_with_nonce};
+use atem_client::credentials::verify::{
+    Context, Device, verify_grant, verify_grant_any_device, verify_statement,
+};
+use atem_client::credentials::{
+    IndexKeys, RefusalClass, Scope, base_url, cred_statement_request, ct_hash, grant_info, names,
+    sign_cred_statement,
+};
+use atem_client::encoding::{Hash32, hex};
+use atem_client::hpke;
+use atem_client::membership::{
+    Action, Entry, HostNow, HostRecord, Member, MemberKind, Membership, Role, ServiceScope,
+    draft_on, service_add, sign_entry,
+};
+use atem_client::project::{project_key_of_remote, remote_label};
+use atem_client::{KeyId, KeyProvider, SoftwareKeys};
+use hmac::{Hmac, Mac};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use support::{fixtures_dir, load, unhex32};
+
+const FILE: &str = "credentials/credentials-v1";
+const DEVICE_LIST: &str = "credentials/device-list-v1";
+
+fn vectors() -> Value {
+    load(FILE)
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    assert!(text.len().is_multiple_of(2), "{text}");
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn s(v: &Value) -> &str {
+    v.as_str().unwrap_or_else(|| panic!("not a string: {v}"))
+}
+
+fn u(v: &Value) -> u64 {
+    v.as_u64().unwrap_or_else(|| panic!("not a u64: {v}"))
+}
+
+fn h(v: &Value) -> Hash32 {
+    Hash32::from_hex(s(v)).unwrap()
+}
+
+fn signed(v: &Value) -> Signed {
+    Signed {
+        statement: unhex(s(&v["statement"])),
+        signature: unhex(s(&v["signature"])),
+    }
+}
+
+// ------------------------------------------------------ the device list
+
+/// When the device list's entries are signed (ms): one apart from here.
+const T0: u64 = 1_800_000_000_000;
+
+/// The verifier's clock for the device list.
+fn list_now() -> HostNow {
+    HostNow {
+        wall_ms: T0 + 60_000,
+        mono_ms: 1_000,
+        boot_id: "boot-1".into(),
+    }
+}
+
+/// The keys `inputs.device_list` names, the natives' `enc` keys (32 × 61
+/// to 64, X25519) and the recovery key (32 × 5b, Ed25519).
+fn list_keys(v: &Value) -> SoftwareKeys {
+    let mut keys = SoftwareKeys::new();
+    for m in v["inputs"]["device_list"].as_array().unwrap() {
+        let id = KeyId::new(s(&m["device_id"]));
+        let secret = unhex32(s(&m["secret"]));
+        match s(&m["alg"]) {
+            "p256" => keys.insert_p256(id, &secret).unwrap(),
+            _ => keys.insert_ed25519(id, &secret),
+        }
+    }
+    for (i, id) in ["mgr-1", "mgr-ed", "viewer-1", "mgr-old"]
+        .iter()
+        .enumerate()
+    {
+        keys.insert_x25519(KeyId::new(format!("{id}/enc")), &[0x61 + i as u8; 32]);
+    }
+    keys.insert_ed25519(KeyId::new("recovery"), &[0x5b; 32]);
+    keys.insert_ed25519(KeyId::new("dev-1/host"), &[0x5c; 32]);
+    keys.insert_ed25519(KeyId::new("host-old/host"), &[0x5d; 32]);
+    keys.insert_p256(KeyId::new("mgr-fork"), &[0x5e; 32])
+        .unwrap();
+    keys.insert_x25519(KeyId::new("mgr-fork/enc"), &[0x65; 32]);
+    keys.insert_p256(
+        KeyId::new(s(&v["inputs"]["absent_signer"]["device_id"])),
+        &unhex32(s(&v["inputs"]["absent_signer"]["p256_secret"])),
+    )
+    .unwrap();
+    keys
+}
+
+fn native(keys: &SoftwareKeys, id: &str, roles: &[&str]) -> Member {
+    Member {
+        device_id: id.into(),
+        auth_key: keys.public_key(&KeyId::new(id)).unwrap(),
+        kind: MemberKind::Native {
+            enc_key: keys.public_key(&KeyId::new(format!("{id}/enc"))).unwrap(),
+            roles: roles.iter().map(|r| Role::parse(r).unwrap()).collect(),
+        },
+    }
+}
+
+/// `inputs.device_list` as a signed log, with the reading host `dev-1` and
+/// a removed host `host-old`: `(genesis_hash, entries as JSON, a fork)`.
+fn device_list_entries(v: &Value) -> (Hash32, Vec<Value>, Value) {
+    let keys = list_keys(v);
+    let account = s(&v["inputs"]["account"]);
+    let roles = |id: &str| -> Vec<&str> {
+        let m = v["inputs"]["device_list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["device_id"] == id)
+            .unwrap();
+        m["roles"].as_array().unwrap().iter().map(s).collect()
+    };
+    let genesis = sign_entry(
+        &keys,
+        &KeyId::new("mgr-1"),
+        draft_on(
+            account,
+            &Hash32([0; 32]),
+            1,
+            &Hash32([0; 32]),
+            "mgr-1",
+            T0 + 1,
+            &Action::Genesis {
+                member: native(&keys, "mgr-1", &roles("mgr-1")),
+                recovery_key: keys.public_key(&KeyId::new("recovery")).unwrap(),
+            },
+        ),
+    )
+    .unwrap();
+    let mut list = Membership::from_genesis(account, &genesis.hash(), genesis.clone()).unwrap();
+    let mut entries = vec![genesis.object().to_json()];
+    let mut append = |list: &mut Membership, action: Action| {
+        let at = T0 + list.head().seq + 1;
+        let entry = sign_entry(
+            &keys,
+            &KeyId::new("mgr-1"),
+            list.draft("mgr-1", at, &action),
+        )
+        .unwrap();
+        let eval = list.evaluate_objects(&[entry.object().clone()], &list_now());
+        assert_eq!(eval.stop, None, "{action:?}");
+        *list = eval.next;
+        entries.push(entry.object().to_json());
+    };
+    for id in ["mgr-ed", "viewer-1", "mgr-old"] {
+        let member = native(&keys, id, &roles(id));
+        append(&mut list, Action::Add { member });
+    }
+    let at = T0 + list.head().seq + 1;
+    let service = service_add(
+        "svc-1",
+        keys.public_key(&KeyId::new("svc-1")).unwrap(),
+        &ServiceScope::new(["dev-1"]),
+        at + 3_600_000,
+        at,
+    )
+    .unwrap();
+    append(&mut list, service);
+    append(
+        &mut list,
+        Action::Remove {
+            device_id: "mgr-old".into(),
+        },
+    );
+    // The reading host itself, and a host added then removed: neither ever
+    // signs a credential statement.
+    for (id, key) in [("dev-1", "dev-1/host"), ("host-old", "host-old/host")] {
+        let host = HostRecord {
+            host_id: id.into(),
+            host_trust_gen: 1,
+            host_key: keys.public_key(&KeyId::new(key)).unwrap(),
+        };
+        append(&mut list, Action::AddHost { host });
+    }
+    append(
+        &mut list,
+        Action::RemoveHost {
+            host_id: "host-old".into(),
+        },
+    );
+    // A fork: another entry at the head's seq, signed by mgr-1 on the same
+    // parent. Not one of `entries`: carried to the list, it freezes it.
+    let parent = list.entry(list.head().seq - 1).unwrap();
+    let fork_body = draft_on(
+        account,
+        &list.genesis_hash(),
+        parent.seq + 1,
+        &parent.hash(),
+        "mgr-1",
+        T0 + 100,
+        &Action::Add {
+            member: native(&keys, "mgr-fork", &["control", "view"]),
+        },
+    );
+    let fork = sign_entry(&keys, &KeyId::new("mgr-1"), fork_body).unwrap();
+    (list.genesis_hash(), entries, fork.object().to_json())
+}
+
+const LIST_ABOUT: &str = "The committed device list of credentials-v1.json's inputs.device_list, signed, for the bindings' MembershipLog.verify(account_id, genesis_hash, entries, now): account acct-1; seq 1 genesis by mgr-1 (P-256, control/manage/view; recovery key Ed25519 of 32 x 5b), then signed by mgr-1: 2 add mgr-ed (an Ed25519 manager), 3 add viewer-1 (control/view), 4 add mgr-old (a P-256 manager), 5 add svc-1 (a P-256 service, hosts [dev-1], view, expiring an hour after it), 6 remove mgr-old, 7 add_host dev-1 (the reading host, host_key Ed25519 of 32 x 5c), 8 add_host host-old (32 x 5d), 9 remove_host host-old. The natives' enc keys are X25519 of 32 x 61, 62, 63, 64 (mgr-1, mgr-ed, viewer-1, mgr-old). mgr-new is absent. Entry i is signed at 1800000000000 + i ms; verify at `now`. `fork` is not one of the entries: another seq 9 (an add of mgr-fork) signed by mgr-1 on seq 8 (mgr-fork: P-256 of 32 x 5e, enc X25519 of 32 x 65), which, carried to the list (MembershipLog.extend), freezes it: a frozen list verifies and signs no credential statement (list_frozen, exit 5). Written by atem-client's tests/credentials.rs (write_credentials_device_list, ignored), which checks this file is what it makes; the signer classes it gives are those of credentials-v1.json.";
+
+fn device_list_fixture(v: &Value) -> Value {
+    let (genesis_hash, entries, fork) = device_list_entries(v);
+    let now = list_now();
+    json!({
+        "schema": "atem-cred-device-list-v1",
+        "about": LIST_ABOUT,
+        "account_id": v["inputs"]["account"],
+        "genesis_hash": genesis_hash.to_hex(),
+        "now": {"wall_ms": now.wall_ms, "mono_ms": now.mono_ms, "boot_id": now.boot_id},
+        "entries": entries,
+        "fork": fork,
+    })
+}
+
+/// The committed list, verified from the fixture as a host would.
+fn device_list() -> Membership {
+    let f = load(DEVICE_LIST);
+    let entries: Vec<_> = f["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| Entry::parse_bytes(e.to_string().as_bytes()).unwrap())
+        .collect();
+    let now = HostNow {
+        wall_ms: u(&f["now"]["wall_ms"]),
+        mono_ms: u(&f["now"]["mono_ms"]),
+        boot_id: s(&f["now"]["boot_id"]).into(),
+    };
+    let verified =
+        Membership::verify_chain(s(&f["account_id"]), &h(&f["genesis_hash"]), &entries, &now)
+            .unwrap();
+    assert_eq!(verified.deferred, None);
+    verified.membership
+}
+
+fn device(v: &Value) -> Device {
+    Device {
+        device_id: s(&v["inputs"]["device_id"]).into(),
+        device_pub: unhex32(s(&v["derived"]["device_pub"])),
+    }
+}
+
+#[test]
+#[ignore = "writes credentials/device-list-v1.json"]
+fn write_credentials_device_list() {
+    let text = serde_json::to_string_pretty(&device_list_fixture(&vectors())).unwrap() + "\n";
+    std::fs::write(fixtures_dir().join(format!("{DEVICE_LIST}.json")), text).unwrap();
+}
+
+#[test]
+fn the_device_list_fixture_is_what_the_generator_makes() {
+    let v = vectors();
+    assert_eq!(load(DEVICE_LIST), device_list_fixture(&v));
+    // Its members are the vectors' device list, key for key and class for
+    // class.
+    let list = device_list();
+    assert_eq!(list.account_id(), s(&v["inputs"]["account"]));
+    for m in v["inputs"]["device_list"].as_array().unwrap() {
+        let state = list.member(s(&m["device_id"])).unwrap();
+        assert_eq!(hex(state.member.auth_key.as_bytes()), s(&m["pub"]));
+        assert_eq!(state.member.auth_key.alg().as_str(), s(&m["alg"]));
+        let removed = state.status == atem_client::membership::MemberStatus::Removed;
+        assert_eq!(removed, s(&m["state"]) == "removed", "{m}");
+        assert_eq!(state.member.is_native(), s(&m["kind"]) == "native");
+        let roles: BTreeSet<&str> = m["roles"].as_array().unwrap().iter().map(s).collect();
+        assert_eq!(state.member.is_manager(), roles.contains("manage"), "{m}");
+    }
+    assert!(
+        list.member(s(&v["inputs"]["absent_signer"]["device_id"]))
+            .is_none()
+    );
+}
+
+// ------------------------------------------------------ derived values
+
+fn index_keys(v: &Value) -> IndexKeys {
+    IndexKeys::derive(&unhex32(s(&v["inputs"]["index_key"])))
+}
+
+fn scope_hmacs(v: &Value) -> (Hash32, Hash32) {
+    (
+        h(&v["derived"]["scope_hmac_global"]),
+        h(&v["derived"]["scope_hmac_project"]),
+    )
+}
+
+#[test]
+fn derived_values() {
+    let v = vectors();
+    let d = &v["derived"];
+    let keys = list_keys(&v);
+    assert_eq!(
+        hex(keys.public_key(&KeyId::new("mgr-1")).unwrap().as_bytes()),
+        s(&d["signer_pub"])
+    );
+    assert_eq!(
+        hex(&hpke::public_of(&unhex32(s(&v["inputs"]["device_x25519_secret"]))).unwrap()),
+        s(&d["device_pub"])
+    );
+    let idx = index_keys(&v);
+    assert_eq!(hex(idx.i_name()), s(&d["i_name"]));
+    assert_eq!(hex(idx.i_scope()), s(&d["i_scope"]));
+    let project = Scope::project(s(&v["inputs"]["project_key"])).unwrap();
+    assert_eq!(hex(&Scope::Global.input()), s(&d["scope_input_global"]));
+    assert_eq!(hex(&project.input()), s(&d["scope_input_project"]));
+    assert_eq!(
+        idx.scope_hmac(&Scope::Global).to_hex(),
+        s(&d["scope_hmac_global"])
+    );
+    assert_eq!(
+        idx.scope_hmac(&project).to_hex(),
+        s(&d["scope_hmac_project"])
+    );
+    assert_eq!(
+        u(&json!(
+            s(&v["inputs"]["counter_max"]).parse::<u64>().unwrap()
+        )),
+        atem_client::credentials::COUNTER_MAX
+    );
+}
+
+#[test]
+fn remotes_normalize_to_one_scope_and_a_label_is_never_the_key() {
+    let v = vectors();
+    let idx = index_keys(&v);
+    let r = &v["remotes"];
+    for c in r["same_scope"].as_array().unwrap() {
+        let remote = s(&c["remote"]);
+        assert_eq!(
+            remote_label(remote).as_deref(),
+            Some(s(&c["label"])),
+            "{remote}"
+        );
+        let key = project_key_of_remote(remote).unwrap();
+        assert_eq!(key, s(&c["project_key"]));
+        assert_eq!(
+            idx.scope_hmac(&Scope::project(&key).unwrap()).to_hex(),
+            s(&c["scope_hmac"])
+        );
+    }
+    // The label isn't a project key: no scope is made over it, and its hmac
+    // (computed here by hand) is another one.
+    let label = s(&r["label_is_never_hashed"]["label"]);
+    assert_eq!(Scope::project(label).unwrap_err().code(), "malformed");
+    let mut mac = Hmac::<Sha256>::new_from_slice(idx.i_scope()).unwrap();
+    mac.update(&atem_client::encoding::enc(&[b"project", label.as_bytes()]));
+    let by_hand = hex(&mac.finalize().into_bytes());
+    assert_eq!(
+        by_hand,
+        s(&r["label_is_never_hashed"]["scope_hmac_if_hashed"])
+    );
+    assert_ne!(by_hand, s(&v["derived"]["scope_hmac_project"]));
+    for key in r["no_scope"].as_array().unwrap() {
+        assert_eq!(Scope::project(s(key)).unwrap_err().code(), "malformed");
+        assert_eq!(Scope::read_order(Some(s(key))).unwrap(), [Scope::Global]);
+    }
+}
+
+#[test]
+fn names() {
+    let v = vectors();
+    let n = &v["names"];
+    for name in n["valid"].as_array().unwrap() {
+        assert!(names::name_ok(s(name)), "{name}");
+    }
+    for name in n["invalid"].as_array().unwrap() {
+        assert!(!names::name_ok(s(name)), "{name}");
+    }
+    let idx = index_keys(&v);
+    let (global, project) = scope_hmacs(&v);
+    assert_eq!(s(&n["same_hmac"]["scope"]), "project");
+    for spelling in n["same_hmac"]["spellings"].as_array().unwrap() {
+        assert_eq!(
+            idx.name_hmac(&project, s(spelling)).unwrap().to_hex(),
+            s(&n["same_hmac"]["name_hmac"])
+        );
+    }
+    let name = s(&n["per_scope"]["name"]);
+    assert_eq!(
+        idx.name_hmac(&global, name).unwrap().to_hex(),
+        s(&n["per_scope"]["global"])
+    );
+    assert_eq!(
+        idx.name_hmac(&project, name).unwrap().to_hex(),
+        s(&n["per_scope"]["project"])
+    );
+}
+
+// ------------------------------------------- rows, manifests, directory
+
+fn scope_key(v: &Value, scope: &str) -> ([u8; 32], String) {
+    let k = &v["inputs"]["scope_keys"][scope];
+    (unhex32(s(&k["key"])), s(&k["kid"]).into())
+}
+
+fn signer_keys(v: &Value) -> SoftwareKeys {
+    list_keys(v)
+}
+
+/// What the signer's key signs for `statement` (RFC 6979: byte for byte).
+fn sign_as_mgr1(v: &Value, list: &Membership, kind: StatementKind, statement: &[u8]) -> Vec<u8> {
+    let request = cred_statement_request(list, kind, statement, "mgr-1").unwrap();
+    sign_cred_statement(&signer_keys(v), &KeyId::new("mgr-1"), &request).unwrap()
+}
+
+#[test]
+fn rows_reproduce_byte_for_byte() {
+    let v = vectors();
+    let list = device_list();
+    let idx = index_keys(&v);
+    let (global, project) = scope_hmacs(&v);
+    let account = s(&v["inputs"]["account"]);
+    let rows = v["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for r in rows {
+        let scope = s(&r["scope"]);
+        let scope_hmac = if scope == "global" { global } else { project };
+        let (key, kid) = scope_key(&v, scope);
+        let name_hmac = idx.name_hmac(&scope_hmac, s(&r["name"])).unwrap();
+        assert_eq!(name_hmac.to_hex(), s(&r["name_hmac"]));
+        let binding = TextBinding {
+            account: account.into(),
+            scope_hmac,
+            kid: kid.clone(),
+            name_hmac,
+            version: u(&r["version"]),
+        };
+        assert_eq!(
+            hex(&binding.associated_data(CredText::Value)),
+            s(&r["value_aad"])
+        );
+        assert_eq!(
+            hex(&binding.associated_data(CredText::DisplayName)),
+            s(&r["name_aad"])
+        );
+        let value_c1 = seal_with_nonce(
+            CredText::Value,
+            &key,
+            &binding,
+            s(&r["value"]),
+            &unhex(s(&r["value_nonce"])).try_into().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value_c1, s(&r["value_c1"]));
+        let name_c1 = seal_with_nonce(
+            CredText::DisplayName,
+            &key,
+            &binding,
+            s(&r["name"]),
+            &unhex(s(&r["name_nonce"])).try_into().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(name_c1, s(&r["name_c1"]));
+        assert_eq!(ct_hash(&value_c1).to_hex(), s(&r["ct_hash"]));
+        assert_eq!(ct_hash(&name_c1).to_hex(), s(&r["name_ct_hash"]));
+        assert_eq!(
+            &*open(CredText::Value, &key, &binding, &value_c1).unwrap(),
+            s(&r["value"])
+        );
+        assert_eq!(
+            &*open(CredText::DisplayName, &key, &binding, &name_c1).unwrap(),
+            s(&r["name"])
+        );
+        let row = Row::new(Row {
+            account: account.into(),
+            signer: s(&v["inputs"]["signer"]).into(),
+            scope_hmac,
+            kid,
+            name_hmac,
+            version: u(&r["version"]),
+            ct_hash: ct_hash(&value_c1),
+            name_ct_hash: ct_hash(&name_c1),
+        })
+        .unwrap();
+        assert_eq!(hex(&row.encode()), s(&r["statement"]));
+        assert_eq!(
+            hex(&sign_as_mgr1(&v, &list, StatementKind::Row, &row.encode())),
+            s(&r["signature"])
+        );
+        let verified = verify_statement(
+            &list,
+            StatementKind::Row,
+            &row.encode(),
+            &unhex(s(&r["signature"])),
+            &Context {
+                device: None,
+                value_c1: Some(&value_c1),
+            },
+        )
+        .unwrap();
+        assert_eq!(verified, atem_client::credentials::Statement::Row(row));
+    }
+}
+
+fn manifest_of(v: &Value, m: &Value, scope_hmac: Hash32) -> Manifest {
+    Manifest::new(Manifest {
+        account: s(&v["inputs"]["account"]).into(),
+        signer: s(&v["inputs"]["signer"]).into(),
+        scope_hmac,
+        kid: s(&m["kid"]).into(),
+        counter: u(&m["counter"]),
+        // Reversed: the builder sorts.
+        entries: m["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .map(|e| ManifestEntry {
+                name_hmac: h(&e["name_hmac"]),
+                version: u(&e["version"]),
+                ct_hash: h(&e["ct_hash"]),
+            })
+            .collect(),
+    })
+    .unwrap()
+}
+
+#[test]
+fn manifests_and_the_directory_reproduce_byte_for_byte() {
+    let v = vectors();
+    let list = device_list();
+    let (global, project) = scope_hmacs(&v);
+    for m in v["manifests"].as_array().unwrap() {
+        let scope_hmac = if s(&m["scope"]) == "global" {
+            global
+        } else {
+            project
+        };
+        let manifest = manifest_of(&v, m, scope_hmac);
+        assert_eq!(hex(&manifest.encode()), s(&m["statement"]));
+        assert_eq!(manifest.hash().to_hex(), s(&m["manifest_hash"]));
+        assert_eq!(
+            hex(&sign_as_mgr1(
+                &v,
+                &list,
+                StatementKind::Manifest,
+                &manifest.encode()
+            )),
+            s(&m["signature"])
+        );
+        verify_statement(
+            &list,
+            StatementKind::Manifest,
+            &manifest.encode(),
+            &unhex(s(&m["signature"])),
+            &Context::default(),
+        )
+        .unwrap();
+    }
+    let d = &v["directory"];
+    let directory = Directory::new(Directory {
+        account: s(&v["inputs"]["account"]).into(),
+        signer: s(&v["inputs"]["signer"]).into(),
+        counter: u(&d["counter"]),
+        index_kid: s(&d["index_kid"]).into(),
+        entries: d["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .map(|e| DirectoryPin {
+                scope_hmac: h(&e["scope_hmac"]),
+                manifest_counter: u(&e["manifest_counter"]),
+                manifest_hash: h(&e["manifest_hash"]),
+                kid: s(&e["kid"]).into(),
+            })
+            .collect(),
+    })
+    .unwrap();
+    assert_eq!(hex(&directory.encode()), s(&d["statement"]));
+    assert_eq!(
+        hex(&sign_as_mgr1(
+            &v,
+            &list,
+            StatementKind::Directory,
+            &directory.encode()
+        )),
+        s(&d["signature"])
+    );
+    verify_statement(
+        &list,
+        StatementKind::Directory,
+        &directory.encode(),
+        &unhex(s(&d["signature"])),
+        &Context::default(),
+    )
+    .unwrap();
+    // Each pin is its manifest's counter, hash and kid.
+    for m in v["manifests"].as_array().unwrap() {
+        let scope_hmac = if s(&m["scope"]) == "global" {
+            global
+        } else {
+            project
+        };
+        let pin = directory.pin(&scope_hmac).unwrap();
+        assert_eq!(pin.manifest_counter, u(&m["counter"]));
+        assert_eq!(pin.manifest_hash.to_hex(), s(&m["manifest_hash"]));
+        assert_eq!(pin.kid, s(&m["kid"]));
+    }
+}
+
+#[test]
+fn grants_reproduce_and_open() {
+    let v = vectors();
+    let list = device_list();
+    let dev = device(&v);
+    let account = s(&v["inputs"]["account"]);
+    let device_secret = unhex32(s(&v["inputs"]["device_x25519_secret"]));
+    let grants = v["grants"].as_array().unwrap();
+    assert_eq!(grants.len(), 4);
+    for g in grants {
+        let grant_type = GrantType::parse(s(&g["type"])).unwrap();
+        let scope_hmac = (!s(&g["scope_hmac"]).is_empty()).then(|| h(&g["scope_hmac"]));
+        let kid = s(&g["kid"]);
+        assert_eq!(
+            hex(&grant_info(
+                account,
+                grant_type,
+                &dev.device_id,
+                &dev.device_pub,
+                kid,
+                scope_hmac.as_ref()
+            )),
+            s(&g["info"])
+        );
+        let sealed = seal_grant_with_ikm(
+            &GrantFor {
+                account: account.into(),
+                grant_type,
+                device: dev.clone(),
+                kid: kid.into(),
+                scope_hmac,
+            },
+            &unhex32(s(&g["key"])),
+            &unhex32(s(&g["ikm_e"])),
+        )
+        .unwrap();
+        assert_eq!(hex(&sealed.encapped_key), s(&g["encapped_key"]));
+        assert_eq!(hex(&sealed.ciphertext), s(&g["ciphertext"]));
+        assert_eq!(sealed.sealed_hash().to_hex(), s(&g["sealed_hash"]));
+        let grant = Grant::new(Grant {
+            account: account.into(),
+            signer: s(&v["inputs"]["signer"]).into(),
+            grant_type,
+            device_id: dev.device_id.clone(),
+            device_pub: dev.device_pub,
+            kid: kid.into(),
+            scope_hmac,
+            dir_counter: u(&g["dir_counter"]),
+            sealed_hash: sealed.sealed_hash(),
+        })
+        .unwrap();
+        assert_eq!(hex(&grant.encode()), s(&g["statement"]));
+        assert_eq!(
+            hex(&sign_as_mgr1(
+                &v,
+                &list,
+                StatementKind::Grant,
+                &grant.encode()
+            )),
+            s(&g["signature"])
+        );
+        let verified = verify_statement(
+            &list,
+            StatementKind::Grant,
+            &grant.encode(),
+            &unhex(s(&g["signature"])),
+            &Context {
+                device: Some(&dev),
+                value_c1: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            verified,
+            atem_client::credentials::Statement::Grant(grant.clone())
+        );
+        let verified_grant =
+            verify_grant(&list, &dev, &grant.encode(), &unhex(s(&g["signature"]))).unwrap();
+        assert_eq!(verified_grant.grant(), &grant);
+        let key = open_grant_with_secret(&verified_grant, &sealed, &device_secret).unwrap();
+        assert_eq!(hex(&*key), s(&g["key"]));
+    }
+}
+
+// ------------------------------------------------------------- refusals
+
+fn context_of<'a>(c: &'a Value, dev: &'a Device) -> Context<'a> {
+    Context {
+        device: Some(dev),
+        value_c1: c.get("context").map(|x| s(&x["value_c1"])),
+    }
+}
+
+#[test]
+fn every_refusal_is_its_class_and_reason_in_the_order() {
+    let v = vectors();
+    let list = device_list();
+    let dev = device(&v);
+    let refusals = v["refusals"].as_array().unwrap();
+    assert_eq!(refusals.len(), 44);
+    let mut classes = std::collections::BTreeMap::<String, usize>::new();
+    for c in refusals {
+        let kind = StatementKind::parse(s(&c["kind"])).unwrap();
+        let got = verify_statement(
+            &list,
+            kind,
+            &unhex(s(&c["statement"])),
+            &unhex(s(&c["signature"])),
+            &context_of(c, &dev),
+        )
+        .unwrap_err();
+        let expect = &c["expect"];
+        assert_eq!(got.code(), s(&expect["class"]), "{}", s(&c["name"]));
+        assert_eq!(got.reason, s(&expect["reason"]), "{}", s(&c["name"]));
+        if kind == StatementKind::Grant {
+            assert_eq!(s(&expect["grant"]), "ignored");
+            assert!(got.grant_ignored());
+        } else {
+            assert_eq!(
+                u64::from(got.exit()),
+                u(&expect["exit"]),
+                "{}",
+                s(&c["name"])
+            );
+        }
+        *classes.entry(got.code().into()).or_default() += 1;
+    }
+    // The counts the design gives: 27 malformed, 4 bad signatures, 8 signer
+    // classes, 5 mismatches.
+    assert_eq!(classes["malformed"], 27);
+    assert_eq!(classes["bad_signature"], 4);
+    assert_eq!(
+        classes["signer_not_p256"] + classes["signer_not_manager"] + classes["signer_unknown"],
+        8
+    );
+    assert_eq!(classes["mismatch"], 5);
+    for c in v["at_cap"].as_array().unwrap() {
+        let kind = StatementKind::parse(s(&c["kind"])).unwrap();
+        assert_eq!(c["expect"], json!({"accepted": true}));
+        verify_statement(
+            &list,
+            kind,
+            &unhex(s(&c["statement"])),
+            &unhex(s(&c["signature"])),
+            &context_of(c, &dev),
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", s(&c["name"])));
+    }
+}
+
+/// The builder refuses, before it asks for a signature, what a reader
+/// would refuse of its signer; and `finish` takes only the signer's
+/// signature over the held statement.
+#[test]
+fn the_builder_refuses_a_signer_a_reader_refuses() {
+    let v = vectors();
+    let list = device_list();
+    let keys = signer_keys(&v);
+    let row = unhex(s(&v["rows"][2]["statement"]));
+    let request = cred_statement_request(&list, StatementKind::Row, &row, "mgr-1").unwrap();
+    assert_eq!(request.bytes(), row.as_slice());
+    assert_eq!(request.signing_input().as_bytes(), row.as_slice());
+    let sig = sign_cred_statement(&keys, &KeyId::new("mgr-1"), &request).unwrap();
+    assert_eq!(hex(&sig), s(&v["rows"][2]["signature"]));
+    // Another key: refused; a high S: normalized.
+    assert_eq!(
+        sign_cred_statement(&keys, &KeyId::new("mgr-old"), &request)
+            .unwrap_err()
+            .code(),
+        "bad_signature"
+    );
+    let high = unhex(s(&v["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "row signature with high S")
+        .unwrap()["signature"]));
+    assert_eq!(request.finish(&high).unwrap(), sig);
+    assert_eq!(
+        request.finish(&sig[..63]).unwrap_err().code(),
+        "bad_signature"
+    );
+    assert_eq!(
+        sign_cred_statement(&keys, &KeyId::new("nobody"), &request)
+            .unwrap_err()
+            .code(),
+        "signing_failed"
+    );
+    // The statement names mgr-1: another signer is a mismatch.
+    assert_eq!(
+        cred_statement_request(&list, StatementKind::Row, &row, "mgr-ed")
+            .unwrap_err()
+            .code(),
+        "signer_mismatch"
+    );
+    // Each refused signer of the vectors, by its class.
+    for c in v["refusals"].as_array().unwrap() {
+        let name = s(&c["name"]);
+        let Some(signer) = name.strip_prefix("row signed by ") else {
+            continue;
+        };
+        if !s(&c["expect"]["class"]).starts_with("signer_") {
+            continue;
+        }
+        let signer = signer.split(',').next().unwrap();
+        let got = cred_statement_request(
+            &list,
+            StatementKind::Row,
+            &unhex(s(&c["statement"])),
+            signer,
+        )
+        .unwrap_err();
+        assert_eq!(got.code(), s(&c["expect"]["class"]), "{name}");
+    }
+    // A statement that doesn't parse, and another account.
+    assert_eq!(
+        cred_statement_request(&list, StatementKind::Manifest, &row, "mgr-1")
+            .unwrap_err()
+            .reason,
+        "unexpected label"
+    );
+    let other = v["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "row for another account")
+        .unwrap();
+    assert_eq!(
+        cred_statement_request(
+            &list,
+            StatementKind::Row,
+            &unhex(s(&other["statement"])),
+            "mgr-1"
+        )
+        .unwrap_err()
+        .reason,
+        "another account"
+    );
+}
+
+// ------------------------------------------------------ reads and floors
+
+fn floor_of(f: &Value) -> Floor {
+    Floor::new(
+        u(&f["counter"]),
+        f["hash"].as_str().map(|x| Hash32::from_hex(x).unwrap()),
+    )
+    .unwrap()
+}
+
+fn floor_json(f: &Floor) -> Value {
+    json!({"counter": f.counter(), "hash": f.hash().map(|x| x.to_hex())})
+}
+
+#[test]
+fn whole_reads() {
+    let v = vectors();
+    let list = device_list();
+    let dev = device(&v);
+    let all_grants: Vec<Signed> = v["grants"].as_array().unwrap().iter().map(signed).collect();
+    let reads = v["reads"].as_array().unwrap();
+    assert_eq!(reads.len(), 13);
+    for c in reads {
+        let name = s(&c["case"]);
+        let grants: Vec<Signed> = c["grant_refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| all_grants[u(i) as usize].clone())
+            .collect();
+        let directory = signed(&c["directory"]);
+        let refetch = c.get("refetch").map(signed);
+        let manifest = signed(&c["manifest"]);
+        let row = signed(&c["row"]);
+        let outcome = check_read(
+            &list,
+            &ReadInput {
+                device: &dev,
+                floor: floor_of(&c["floor"]),
+                grants: &grants,
+                directory: &directory,
+                refetch: refetch.as_ref(),
+                scope_hmac: h(&c["scope_hmac"]),
+                name_hmac: h(&c["name_hmac"]),
+                manifest: &manifest,
+                row: &row,
+                value_c1: s(&c["value_c1"]),
+                name_c1: s(&c["name_c1"]),
+            },
+        );
+        let expect = &c["expect"];
+        assert_eq!(
+            u64::from(outcome.exit()),
+            u(&expect["exit"]),
+            "{name}: {outcome:?}"
+        );
+        match &outcome.result {
+            Ok(_) => assert!(expect.get("class").is_none(), "{name}"),
+            Err(r) => {
+                assert_eq!(r.code(), s(&expect["class"]), "{name}");
+                assert_eq!(r.reason, s(&expect["reason"]), "{name}");
+            }
+        }
+        assert_eq!(floor_json(&outcome.floor), expect["floor_after"], "{name}");
+    }
+}
+
+#[test]
+fn the_floor_sequence() {
+    let v = vectors();
+    let f = &v["floor"];
+    let mut floor = floor_of(&f["start"]);
+    assert_eq!(floor, Floor::START);
+    let steps = f["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 9);
+    for step in steps {
+        if let Some(dc) = step.get("grant_dir_counter") {
+            floor = floor.after_grant(u(dc)).unwrap();
+        } else {
+            let got =
+                floor.accept_directory(u(&step["directory_counter"]), h(&step["directory_hash"]));
+            assert_eq!(got.is_ok(), step["accepted"].as_bool().unwrap(), "{step}");
+            match got {
+                Ok(next) => floor = next,
+                Err(r) => {
+                    assert_eq!(r.reason, s(&step["refused"]));
+                    assert_eq!(r.class, RefusalClass::Mismatch);
+                }
+            }
+        }
+        assert_eq!(floor_json(&floor), step["floor_after"], "{step}");
+    }
+}
+
+// ---------------------------------------------- the launch mode's rules
+
+/// The scopes of a resolution case by name.
+fn scope_values<'a>(c: &'a Value, scope: &str) -> std::collections::BTreeMap<String, &'a str> {
+    c["scopes"][scope]["entries"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, x)| (names::ascii_lowercase(k), s(x)))
+        .collect()
+}
+
+/// `resolve_anthropic` is the host's read path (next); here its cases check
+/// the base-URL and key rules on the scope each outcome names: a resolved
+/// credential's key and base URL pass, a `key_invalid` key and a
+/// `base_url_invalid` base URL don't.
+#[test]
+fn the_base_url_and_key_rules_give_the_resolutions() {
+    let v = vectors();
+    let cases = v["resolve_anthropic"].as_array().unwrap();
+    assert_eq!(cases.len(), 39);
+    let (mut urls_ok, mut urls_bad, mut keys_bad) = (0, 0, 0);
+    for c in cases {
+        let name = s(&c["case"]);
+        let e = &c["expect"];
+        let Some(scope) = e.get("scope").map(s) else {
+            continue;
+        };
+        let values = scope_values(c, scope);
+        let key = values
+            .get("anthropic_api_key")
+            .or(values.get("anthropic_auth_token"));
+        let url = values.get("anthropic_base_url");
+        match e.get("detail").map(s) {
+            None if e.get("refused").is_none() => {
+                assert!(base_url::key_ok(key.unwrap()), "{name}");
+                let upstream = s(&e["upstream"]);
+                match url {
+                    Some(url) => {
+                        assert!(base_url::base_url_ok(url), "{name}");
+                        assert_eq!(*url, upstream);
+                        urls_ok += 1;
+                    }
+                    None => assert_eq!(upstream, base_url::DEFAULT_UPSTREAM),
+                }
+                let header = if values.contains_key("anthropic_api_key") {
+                    "x-api-key"
+                } else {
+                    "authorization: Bearer"
+                };
+                assert_eq!(s(&e["header"]), header, "{name}");
+            }
+            Some("key_invalid") => {
+                assert!(!base_url::key_ok(key.unwrap()), "{name}");
+                keys_bad += 1;
+            }
+            Some("base_url_invalid") => {
+                assert!(base_url::key_ok(key.unwrap()), "{name}");
+                assert!(!base_url::base_url_ok(url.unwrap()), "{name}");
+                urls_bad += 1;
+            }
+            _ => {}
+        }
+    }
+    // Every URL case of the design's list, and the three keys.
+    assert_eq!((urls_ok, urls_bad, keys_bad), (4, 17, 3));
+}
+
+/// What the vectors' reads leave to the shared core's reading: a manifest
+/// above the pin with no directory fetched again, a name the manifest
+/// doesn't list, a scope the directory doesn't hold, a display name sealed
+/// under another kid, and the grants a read ignored.
+#[test]
+fn reads_beyond_the_vectors() {
+    let v = vectors();
+    let list = device_list();
+    let dev = device(&v);
+    let all_grants: Vec<Signed> = v["grants"].as_array().unwrap().iter().map(signed).collect();
+    let case = |name: &str| {
+        v["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["case"].as_str().unwrap().starts_with(name))
+            .unwrap()
+            .clone()
+    };
+    let run = |c: &Value,
+               refetch: Option<&Signed>,
+               name_hmac: Hash32,
+               scope_hmac: Hash32,
+               name_c1: &str,
+               grants: &[Signed]| {
+        check_read(
+            &list,
+            &ReadInput {
+                device: &dev,
+                floor: floor_of(&c["floor"]),
+                grants,
+                directory: &signed(&c["directory"]),
+                refetch,
+                scope_hmac,
+                name_hmac,
+                manifest: &signed(&c["manifest"]),
+                row: &signed(&c["row"]),
+                value_c1: s(&c["value_c1"]),
+                name_c1,
+            },
+        )
+    };
+    let grants: Vec<Signed> = all_grants[..3].to_vec();
+    let above = case("a manifest above the pin: the directory fetched again");
+    let out = run(
+        &above,
+        None,
+        h(&above["name_hmac"]),
+        h(&above["scope_hmac"]),
+        s(&above["name_c1"]),
+        &grants,
+    );
+    let r = out.result.unwrap_err();
+    assert_eq!(
+        (r.code(), r.reason.as_str()),
+        ("mismatch", "the manifest counter isn't the directory's pin")
+    );
+    assert_eq!(out.floor.counter(), 7);
+
+    let fresh = case("a fresh host's first read");
+    let other_name = index_keys(&v)
+        .name_hmac(&h(&fresh["scope_hmac"]), "NOT_LISTED")
+        .unwrap();
+    let out = run(
+        &fresh,
+        None,
+        other_name,
+        h(&fresh["scope_hmac"]),
+        s(&fresh["name_c1"]),
+        &grants,
+    );
+    assert_eq!(out.exit(), 2);
+    assert_eq!(
+        out.result.unwrap_err().reason,
+        "the name isn't in its manifest"
+    );
+
+    let other_scope =
+        index_keys(&v).scope_hmac(&Scope::project("github.com/agora-build/other").unwrap());
+    let out = run(
+        &fresh,
+        None,
+        h(&fresh["name_hmac"]),
+        other_scope,
+        s(&fresh["name_c1"]),
+        &grants,
+    );
+    assert_eq!(
+        out.result.unwrap_err().reason,
+        "the scope isn't in the directory"
+    );
+
+    // The project's display name sealed under the global kid: its text
+    // names another kid than the row's.
+    let global_name_c1 = s(&v["rows"][0]["name_c1"]);
+    let out = run(
+        &fresh,
+        None,
+        h(&fresh["name_hmac"]),
+        h(&fresh["scope_hmac"]),
+        global_name_c1,
+        &grants,
+    );
+    assert_eq!(
+        out.result.unwrap_err().reason,
+        "the display name's c1. kid isn't the row's kid"
+    );
+
+    // No index grant: exit 3, before any manifest.
+    let out = run(
+        &fresh,
+        None,
+        h(&fresh["name_hmac"]),
+        h(&fresh["scope_hmac"]),
+        s(&fresh["name_c1"]),
+        &all_grants[1..3],
+    );
+    assert_eq!(out.exit(), 3);
+    assert_eq!(
+        out.result.unwrap_err().reason,
+        "no index grant for the directory's index_kid"
+    );
+
+    // A grant that fails is ignored, with its refusal kept.
+    let refused = v["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "grant for another device_id")
+        .unwrap();
+    let mut with_bad = grants.clone();
+    with_bad.push(signed(refused));
+    let read = atem_client::credentials::ReadGrants::verify(&list, &dev, &with_bad);
+    assert_eq!(read.grants().len(), 3);
+    assert_eq!(read.ignored()[0].reason, "a grant for another device");
+    let out = run(
+        &fresh,
+        None,
+        h(&fresh["name_hmac"]),
+        h(&fresh["scope_hmac"]),
+        s(&fresh["name_c1"]),
+        &with_bad,
+    );
+    assert_eq!(out.exit(), 0);
+}
+
+/// A granted key opens through a `KeyProvider` holding the device key, as
+/// the cred agent's software key does.
+#[test]
+fn a_grant_opens_through_a_key_provider() {
+    let v = vectors();
+    let mut keys = SoftwareKeys::new();
+    keys.insert_x25519(
+        KeyId::new("device"),
+        &unhex32(s(&v["inputs"]["device_x25519_secret"])),
+    );
+    let list = device_list();
+    let dev = device(&v);
+    for g in v["grants"].as_array().unwrap() {
+        let grant = verify_grant(
+            &list,
+            &dev,
+            &unhex(s(&g["statement"])),
+            &unhex(s(&g["signature"])),
+        )
+        .unwrap();
+        let sealed = atem_client::credentials::SealedGrant {
+            encapped_key: unhex32(s(&g["encapped_key"])),
+            ciphertext: unhex(s(&g["ciphertext"])),
+        };
+        let key = atem_client::credentials::grant::open_grant(
+            &keys,
+            &KeyId::new("device"),
+            &grant,
+            &sealed,
+        )
+        .unwrap();
+        assert_eq!(hex(&*key), s(&g["key"]));
+    }
+}
+
+/// A frozen (forked) list verifies and signs nothing: every statement and
+/// the builder are refused `list_frozen` (exit 5) before the signer is
+/// judged, as every other verifier of the core refuses on a frozen list;
+/// only a malformed statement is refused first, by the parse.
+#[test]
+fn a_frozen_list_verifies_and_signs_nothing() {
+    let v = vectors();
+    let list = device_list();
+    let fork = Entry::parse_bytes(load(DEVICE_LIST)["fork"].to_string().as_bytes()).unwrap();
+    let eval = list.evaluate_objects(&[fork.object().clone()], &list_now());
+    let frozen = eval.next;
+    assert!(frozen.frozen().is_some(), "{:?}", eval.stop);
+    let dev = device(&v);
+    let cases = [
+        (StatementKind::Row, &v["rows"][2]),
+        (StatementKind::Manifest, &v["manifests"][1]),
+        (StatementKind::Directory, &v["directory"]),
+        (StatementKind::Grant, &v["grants"][0]),
+    ];
+    for (kind, c) in cases {
+        let statement = unhex(s(&c["statement"]));
+        let signature = unhex(s(&c["signature"]));
+        let context = Context {
+            device: Some(&dev),
+            value_c1: c.get("value_c1").map(s),
+        };
+        // The same statement verifies on the list before the fork.
+        verify_statement(&list, kind, &statement, &signature, &context).unwrap();
+        let r = verify_statement(&frozen, kind, &statement, &signature, &context).unwrap_err();
+        assert_eq!((r.code(), r.exit()), ("list_frozen", 5), "{kind:?}");
+        let r = cred_statement_request(&frozen, kind, &statement, "mgr-1").unwrap_err();
+        assert_eq!(r.code(), "list_frozen");
+    }
+    // The parse still comes first.
+    let malformed = v["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "wrong label")
+        .unwrap();
+    let r = verify_statement(
+        &frozen,
+        StatementKind::Row,
+        &unhex(s(&malformed["statement"])),
+        &unhex(s(&malformed["signature"])),
+        &Context::default(),
+    )
+    .unwrap_err();
+    assert_eq!(r.code(), "malformed");
+    // A whole read on the frozen list: its grants are ignored, its
+    // directory refused, exit 5.
+    let c = &v["reads"][0];
+    let grants: Vec<Signed> = v["grants"].as_array().unwrap()[..3]
+        .iter()
+        .map(signed)
+        .collect();
+    let out = check_read(
+        &frozen,
+        &ReadInput {
+            device: &dev,
+            floor: Floor::START,
+            grants: &grants,
+            directory: &signed(&c["directory"]),
+            refetch: None,
+            scope_hmac: h(&c["scope_hmac"]),
+            name_hmac: h(&c["name_hmac"]),
+            manifest: &signed(&c["manifest"]),
+            row: &signed(&c["row"]),
+            value_c1: s(&c["value_c1"]),
+            name_c1: s(&c["name_c1"]),
+        },
+    );
+    assert_eq!(out.exit(), 5);
+    assert_eq!(out.floor, Floor::START);
+}
+
+/// A host's id, a removed host's and the recovery key are in the list but
+/// never members: a statement naming one as its signer is
+/// `signer_not_manager` (exit 6), never `signer_unknown`.
+#[test]
+fn a_host_or_the_recovery_key_is_never_a_signer() {
+    let v = vectors();
+    let list = device_list();
+    let keys = list_keys(&v);
+    assert!(list.host("dev-1").is_some());
+    assert!(list.removed_host("host-old").is_some());
+    let row = Row::parse(&unhex(s(&v["rows"][2]["statement"]))).unwrap();
+    for signer in ["dev-1", "host-old", "recovery"] {
+        let statement = Row::new(Row {
+            signer: signer.into(),
+            ..row.clone()
+        })
+        .unwrap()
+        .encode();
+        // A signature by the host's own key changes nothing.
+        let key = if signer == "recovery" {
+            "recovery".to_owned()
+        } else {
+            format!("{signer}/host")
+        };
+        let sig = keys
+            .sign(
+                &KeyId::new(key),
+                &atem_client::SigningInput::fields(
+                    atem_client::SignLabel::CredRow,
+                    &atem_client::encoding::dec(&statement).unwrap()[1..],
+                ),
+            )
+            .unwrap();
+        let r = verify_statement(
+            &list,
+            StatementKind::Row,
+            &statement,
+            &sig,
+            &Context::default(),
+        )
+        .unwrap_err();
+        assert_eq!((r.code(), r.exit()), ("signer_not_manager", 6), "{signer}");
+        let r = cred_statement_request(&list, StatementKind::Row, &statement, signer).unwrap_err();
+        assert_eq!(r.code(), "signer_not_manager", "{signer}");
+    }
+}
+
+/// A grant is verified for this host's device only; the Station's check of
+/// the grants it stores for every host is its own, separately named entry,
+/// and nothing opens from it.
+#[test]
+fn a_grant_needs_its_device() {
+    let v = vectors();
+    let list = device_list();
+    let g = &v["grants"][2];
+    let statement = unhex(s(&g["statement"]));
+    let signature = unhex(s(&g["signature"]));
+    let r = verify_statement(
+        &list,
+        StatementKind::Grant,
+        &statement,
+        &signature,
+        &Context::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (r.code(), r.reason.as_str()),
+        (
+            "mismatch",
+            "a grant is verified for this host's own device_id and device_pub"
+        )
+    );
+    let any = verify_grant_any_device(&list, &statement, &signature).unwrap();
+    assert_eq!(any, Grant::parse(&statement).unwrap());
+    // Still the signer, signature and account.
+    let mut bad = signature.clone();
+    bad[10] ^= 1;
+    assert_eq!(
+        verify_grant_any_device(&list, &statement, &bad)
+            .unwrap_err()
+            .code(),
+        "bad_signature"
+    );
+    // Opened only from a grant verified for this device, with its key.
+    let dev = device(&v);
+    let verified = verify_grant(&list, &dev, &statement, &signature).unwrap();
+    assert_eq!(verified.device(), &dev);
+    let sealed = atem_client::credentials::SealedGrant {
+        encapped_key: unhex32(s(&g["encapped_key"])),
+        ciphertext: unhex(s(&g["ciphertext"])),
+    };
+    let other = open_grant_with_secret(&verified, &sealed, &[0x22; 32]).unwrap_err();
+    assert_eq!(
+        other.reason,
+        "the device key isn't the one the grant was verified for"
+    );
+}
