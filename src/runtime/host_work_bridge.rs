@@ -6221,6 +6221,7 @@ principals = ["local"]
                 device_list_seq: seq,
                 projects_matched: vec![],
                 host: None,
+                mailbox: None,
             };
             assert_eq!(record.delegated.as_ref(), Some(&admission));
             let hw::Request::Enqueue { task, .. } = &req else {

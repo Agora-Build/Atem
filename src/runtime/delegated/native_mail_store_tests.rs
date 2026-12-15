@@ -924,3 +924,99 @@ fn the_native_tables_keep_host_senders_shape() {
         assert_eq!(native, expected, "{table}");
     }
 }
+
+/// Admission's side of the native inbox (designs/offline-tasks.md §3.3 to
+/// §3.5), made with the native mailbox's tables (`native_stops`): rows read
+/// back as their objects (a `closed` row as its `ClosedRow`; a row whose
+/// kind and plaintext disagree, or whose bytes don't read, as none), held
+/// and taken; a refusal row of admission's reported to no one, a closed
+/// row's earlier one kept as it is; early stops at most
+/// [`MAX_EARLY_STOPS`] per native, taken by their task (all of them), and
+/// pruned at their expiry.
+#[test]
+fn admissions_rows_and_early_stops() {
+    use rusqlite::params;
+    let b = Box::new();
+    let db = &b.store.db;
+    assert!(stops_made(db).unwrap());
+    let insert = |kind: &str, plain: &[u8]| {
+        db.execute(
+            "INSERT INTO native_mailbox_inbox(device_id, object_id, kind, plain, object_hash,
+                at_ms, expires_at, signed_seq) VALUES('dev-phone', ?1, ?2, ?3, ?4, 0, 100, 7)",
+            params![uuid(), kind, plain, uuid()],
+        )
+        .unwrap();
+    };
+    let cancel = NativePlain::Cancel { task_id: uuid() };
+    let closed = ClosedRow {
+        task_id: uuid(),
+        workflow_id: uuid(),
+        expires_at: 100,
+        reason: reason::INVALID_TASK.into(),
+    };
+    insert(kind::CANCEL, &cancel.to_bytes().unwrap());
+    insert(kind::INTERRUPT, &cancel.to_bytes().unwrap());
+    insert(kind::TASK, b"junk");
+    insert(kind::CLOSED, &serde_json::to_vec(&closed).unwrap());
+    let rows = inbox(db, 10).unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(matches!(&rows[0].object, Some(RowObject::Plain(p)) if *p == cancel));
+    assert!(rows[1].object.is_none(), "its kind and plaintext disagree");
+    assert!(rows[2].object.is_none(), "bytes that don't read");
+    assert!(matches!(&rows[3].object, Some(RowObject::Closed(c)) if *c == closed));
+    assert_eq!(
+        (rows[0].expires_at, rows[0].signed_seq, rows[0].held),
+        (100, 7, false)
+    );
+    let tx = b.store.immediate().unwrap();
+    hold_row(&tx, rows[0].n).unwrap();
+    assert!(take_row(&tx, rows[1].n).unwrap());
+    assert!(!take_row(&tx, rows[1].n).unwrap(), "taken once");
+    refuse_row(&tx, &rows[2], "malformed", 50).unwrap();
+    refuse_row(&tx, &rows[2], "busy", 60).unwrap();
+    tx.commit().unwrap();
+    assert!(inbox(db, 10).unwrap()[0].held);
+    assert_eq!(
+        refusal_of(db, &rows[2].object_hash).unwrap().as_deref(),
+        Some("malformed"),
+        "the first reason kept"
+    );
+    let reported: i64 = db
+        .query_row(
+            "SELECT report FROM native_mailbox_refused WHERE evidence=?1",
+            [&rows[2].object_hash],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reported, 0, "reported to no one");
+    // Early stops.
+    let tx = b.store.immediate().unwrap();
+    let mut row = rows[0].clone();
+    let plain = cancel.to_bytes().unwrap();
+    for i in 0..MAX_EARLY_STOPS {
+        row.object_id = uuid();
+        let task = if i < 2 { "task-a".to_string() } else { uuid() };
+        assert!(keep_stop(&tx, &row, &task, kind::CANCEL, &plain).unwrap());
+    }
+    row.object_id = uuid();
+    assert!(
+        !keep_stop(&tx, &row, "task-b", kind::CANCEL, &plain).unwrap(),
+        "the 33rd"
+    );
+    let mut theirs = row.clone();
+    theirs.device_id = "dev-tablet".into();
+    assert!(keep_stop(&tx, &theirs, "task-a", kind::INTERRUPT, &plain).unwrap());
+    let taken = take_stops(&tx, "dev-phone", "task-a").unwrap();
+    assert_eq!(taken.len(), 2, "all of its sender's for that task");
+    assert!(
+        taken
+            .iter()
+            .all(|s| s.kind == kind::CANCEL && s.signed_seq == 7)
+    );
+    assert!(keep_stop(&tx, &row, "task-b", kind::CANCEL, &plain).unwrap());
+    tx.commit().unwrap();
+    // The phone's 30 and task-b's, the tablet's one.
+    assert_eq!(stops(db).unwrap().len() as u64, MAX_EARLY_STOPS);
+    assert_eq!(prune_stops(db, 99).unwrap(), 0);
+    assert_eq!(prune_stops(db, 100).unwrap() as u64, MAX_EARLY_STOPS);
+}

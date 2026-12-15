@@ -46,6 +46,13 @@
 //!   Station, charged to its sender's quota, unclaimed and not done, and
 //!   read again once room frees. Every such object holds the native
 //!   mailbox's gate part: each would start or stop a native's work.
+//! - **Admission's side** (designs/offline-tasks.md §3.3 to §3.5; the
+//!   bridge's `admit_native.rs`): the inbox rows read back as their objects
+//!   ([`inbox`]), taken with their decision ([`take_row`]) or held
+//!   ([`hold_row`]); a refusal at admission recorded as a refusal row
+//!   ([`refuse_row`]); and natives' early stops (`native_stops`, made with
+//!   these tables: [`keep_stop`], at most [`MAX_EARLY_STOPS`] per native,
+//!   [`take_stops`] by their task, [`prune_stops`] at their expiry).
 use super::mailbox::MailboxKind;
 use super::mailbox_store::{
     Book, Claimed, Decision, Judge, KEEP_MARGIN_MS, Limits, Sender, Tables, claim, claimed,
@@ -63,7 +70,7 @@ use atem_client::host_mail::{
     open_native_envelope, parse_native_object, parse_object,
 };
 use atem_client::membership::Membership;
-use rusqlite::Transaction;
+use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 /// The kinds of an inbox row of the native mailbox: an opened object's,
@@ -138,10 +145,27 @@ const TABLES: &str = "
         mailbox_id TEXT NOT NULL, position INTEGER NOT NULL, expires_at INTEGER NOT NULL,
         bytes BLOB NOT NULL, no_room INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;";
 
-/// The native mailbox's tables in `store`, made if missing.
+/// Admission's table beside the native mailbox's (made by [`prepare`],
+/// outside the `native_mailbox_` prefix as host senders' `mail_stops` is
+/// outside `mailbox_`): natives' early stops (designs/offline-tasks.md
+/// §3.5), each its sender's device, its own object id, the task it names,
+/// its kind and plaintext, its object's expiry and the head it was signed
+/// at.
+const ADMISSION: &str = "
+    CREATE TABLE IF NOT EXISTS native_stops (
+        device_id TEXT NOT NULL, object_id TEXT NOT NULL, task_id TEXT NOT NULL,
+        kind TEXT NOT NULL, plain BLOB NOT NULL, expires_at INTEGER NOT NULL,
+        signed_seq INTEGER NOT NULL,
+        PRIMARY KEY(device_id, object_id)) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS native_stops_task ON native_stops(device_id, task_id);
+    CREATE INDEX IF NOT EXISTS native_stops_expiry ON native_stops(expires_at);";
+
+/// The native mailbox's tables in `store`, and admission's, made if
+/// missing.
 pub fn prepare(store: &Store) -> Result<()> {
     let tx = store.immediate()?;
     tx.execute_batch(TABLES)?;
+    tx.execute_batch(ADMISSION)?;
     tx.commit()?;
     Ok(())
 }
@@ -186,7 +210,6 @@ impl ClosedRow {
     }
 
     /// A `closed` row's plaintext, read back.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn read(plain: &[u8]) -> Result<ClosedRow> {
         Ok(serde_json::from_slice(plain)?)
     }
@@ -450,6 +473,229 @@ impl NativeCx<'_> {
             }
         }))
     }
+}
+
+// ── Admission's side (designs/offline-tasks.md §3.3 to §3.5): what the
+// bridge's admission (`admit_native.rs`) reads and writes, each in the
+// row's own transaction. ──
+
+/// Early stops kept per native, at most (designs/offline-tasks.md §3.5;
+/// host senders' figure, `admit::MAX_EARLY_STOPS`): one more stays in the
+/// inbox, held, holding its sender's starts as every inbox row does.
+pub const MAX_EARLY_STOPS: u64 = super::admit::MAX_EARLY_STOPS;
+
+/// What an inbox row holds, read again from its bytes.
+// A task carries a whole `WorkTask`: a row lives only while it is decided.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum RowObject {
+    /// An opened object (`task`, `cancel`, `interrupt`, `complete`).
+    Plain(NativePlain),
+    /// A refused task a closed record is made of ([`kind::CLOSED`]).
+    Closed(ClosedRow),
+}
+
+/// One inbox row of the native mailbox as admission reads it.
+#[derive(Debug, Clone)]
+pub struct NativeRow {
+    pub n: i64,
+    pub device_id: String,
+    pub object_id: String,
+    /// The object's `object_hash` (hex): its evidence.
+    pub object_hash: String,
+    /// None when its bytes no longer read as its kind (a stricter reader
+    /// than the one that wrote it).
+    pub object: Option<RowObject>,
+    /// Its object's `expires_at` (the body's) and `signed_at_head.seq`.
+    pub expires_at: u64,
+    pub signed_seq: u64,
+    /// Held: a stop waiting for room among its sender's early stops.
+    pub held: bool,
+}
+
+/// The inbox's first `limit` rows, in mailbox order (the Station's
+/// positions: the order the phone's puts were stored, §3.8).
+pub fn inbox(db: &Connection, limit: usize) -> Result<Vec<NativeRow>> {
+    let mut q = db.prepare(
+        "SELECT n, device_id, object_id, kind, plain, coalesce(expires_at, 0),
+            coalesce(signed_seq, 0), held, object_hash
+        FROM native_mailbox_inbox ORDER BY n LIMIT ?1",
+    )?;
+    let rows = q.query_map([limit as i64], |r| {
+        let kind: String = r.get(3)?;
+        let plain: Vec<u8> = r.get(4)?;
+        Ok(NativeRow {
+            n: r.get(0)?,
+            device_id: r.get(1)?,
+            object_id: r.get(2)?,
+            object: read_object(&kind, &plain),
+            expires_at: r.get(5)?,
+            signed_seq: r.get(6)?,
+            held: r.get(7)?,
+            object_hash: r.get(8)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A row's object, its kind and its plaintext agreeing; else none.
+fn read_object(kind: &str, plain: &[u8]) -> Option<RowObject> {
+    if kind == kind::CLOSED {
+        return ClosedRow::read(plain).ok().map(RowObject::Closed);
+    }
+    let plain = NativePlain::parse(plain).ok()?;
+    let agrees = match &plain {
+        NativePlain::Task { .. } => kind == kind::TASK,
+        NativePlain::Cancel { .. } => kind == kind::CANCEL,
+        NativePlain::Interrupt { .. } => kind == kind::INTERRUPT,
+        NativePlain::Complete { .. } => kind == kind::COMPLETE,
+    };
+    agrees.then_some(RowObject::Plain(plain))
+}
+
+/// Inbox row `n` taken: decided. Whether it was still there.
+pub fn take_row(tx: &Transaction, n: i64) -> Result<bool> {
+    Ok(tx.execute("DELETE FROM native_mailbox_inbox WHERE n=?1", [n])? == 1)
+}
+
+/// Inbox row `n` held: a stop waiting for room among its sender's early
+/// stops, holding that sender's starts as every row does.
+pub fn hold_row(tx: &Transaction, n: i64) -> Result<()> {
+    tx.execute("UPDATE native_mailbox_inbox SET held=1 WHERE n=?1", [n])?;
+    Ok(())
+}
+
+/// Inbox row `row` refused at admission for `reason` (a reused task id, the
+/// sender's standing, a stop refused whole, a row whose bytes no longer
+/// read): a refusal row of the native mailbox under the object's
+/// `object_hash`, with its sender and id, reported to no one (§1.9), kept a
+/// margin past its object's expiry (`now_ms` at least), as the mailbox
+/// keeps one. A refused task's `closed` row has its refusal row already
+/// (the mailbox's, its first reason): kept as it is.
+pub fn refuse_row(tx: &Transaction, row: &NativeRow, reason: &str, now_ms: u64) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO native_mailbox_refused(evidence, reason, device_id, object_id,
+            report, bytes, keep_until, at_ms) VALUES(?1, ?2, ?3, ?4, 0, NULL, ?5, ?6)",
+        params![
+            row.object_hash,
+            reason,
+            row.device_id,
+            row.object_id,
+            row.expires_at.max(now_ms).saturating_add(KEEP_MARGIN_MS),
+            now_ms
+        ],
+    )?;
+    Ok(())
+}
+
+/// The refusal reason the native mailbox recorded for `evidence` (tests).
+#[cfg(test)]
+pub fn refusal_of(db: &Connection, evidence: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(db
+        .query_row(
+            "SELECT reason FROM native_mailbox_refused WHERE evidence=?1",
+            [evidence],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// `row`, a stop (`plain`, of kind `kind`) of `task_id` opened before its
+/// task, kept as an early stop until its object's expiry, bound to its
+/// sender; false when its sender has [`MAX_EARLY_STOPS`] already (it stays
+/// in the inbox).
+pub fn keep_stop(
+    tx: &Transaction,
+    row: &NativeRow,
+    task_id: &str,
+    kind: &str,
+    plain: &[u8],
+) -> Result<bool> {
+    let kept: u64 = tx.query_row(
+        "SELECT count(*) FROM native_stops WHERE device_id=?1",
+        [&row.device_id],
+        |r| r.get(0),
+    )?;
+    if kept >= MAX_EARLY_STOPS {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO native_stops(device_id, object_id, task_id, kind, plain,
+            expires_at, signed_seq) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            row.device_id,
+            row.object_id,
+            task_id,
+            kind,
+            plain,
+            row.expires_at,
+            row.signed_seq
+        ],
+    )?;
+    Ok(true)
+}
+
+/// An early stop taken by its task's admission ([`take_stops`]).
+#[derive(Debug, Clone)]
+pub struct NativeStop {
+    /// `cancel`, `interrupt` or `complete`.
+    pub kind: String,
+    /// Its object's expiry and the head it was signed at: whether it still
+    /// applies is the taker's (`native_standing` at that head, `D`).
+    pub expires_at: u64,
+    pub signed_seq: u64,
+}
+
+/// Whether `db` has the native early stops' table (only a host that ran
+/// `host.native_mail` made it).
+pub fn stops_made(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_stops')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The early stops native `device_id` kept for `task_id`, taken (all of
+/// them, in object id order), in `tx`.
+pub fn take_stops(tx: &Transaction, device_id: &str, task_id: &str) -> Result<Vec<NativeStop>> {
+    let stops: Vec<NativeStop> = {
+        let mut q = tx.prepare(
+            "SELECT kind, expires_at, signed_seq FROM native_stops
+            WHERE device_id=?1 AND task_id=?2 ORDER BY object_id",
+        )?;
+        q.query_map([device_id, task_id], |r| {
+            Ok(NativeStop {
+                kind: r.get(0)?,
+                expires_at: r.get(1)?,
+                signed_seq: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    tx.execute(
+        "DELETE FROM native_stops WHERE device_id=?1 AND task_id=?2",
+        [device_id, task_id],
+    )?;
+    Ok(stops)
+}
+
+/// Early stops whose object expired by `now_ms` (the delegated clock's
+/// `D`) dropped: their task can no longer come by mail, and a channel
+/// `work_enqueue` after them is a new request of the phone's. The mailbox's
+/// minute prune, never under a clock anchor.
+pub fn prune_stops(db: &Connection, now_ms: u64) -> Result<usize> {
+    Ok(db.execute("DELETE FROM native_stops WHERE expires_at <= ?1", [now_ms])?)
+}
+
+/// The early stops kept now: `(device id, task id, kind)` (tests).
+#[cfg(test)]
+pub fn stops(db: &Connection) -> Result<Vec<(String, String, String)>> {
+    let mut q = db
+        .prepare("SELECT device_id, task_id, kind FROM native_stops ORDER BY device_id, task_id")?;
+    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 #[cfg(test)]

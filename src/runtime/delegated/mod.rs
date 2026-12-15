@@ -39,7 +39,9 @@
 //! back on both ([`results_back`]). Natives' sealed objects (designs/
 //! offline-tasks.md, behind `host.native_mail`): the native mailbox, a
 //! second client on the same Station link ([`mailbox`]) over its own tables
-//! ([`native_mail_store`]).
+//! ([`native_mail_store`], admission's early stops among them), and the
+//! admission of what it opens (the bridge's `admit_native.rs`: tasks with
+//! [`Admission::for_native`], closed records, stops and early stops).
 pub mod acks;
 pub mod admit;
 pub mod alerts;
@@ -207,6 +209,39 @@ pub struct Admission {
     /// for every other sender (written as before: no field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<HostGrant>,
+    /// A native's task admitted from its native mailbox, or a rollback task
+    /// a native's `interrupt` from there queued (designs/offline-tasks.md
+    /// §3.3 step 7): the object it came in, for logs. None for every other
+    /// task (written as before: no field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox: Option<MailboxProvenance>,
+}
+
+/// The native mailbox object a task came in (designs/offline-tasks.md
+/// §3.3 step 7): its object id and the head its sender signed at
+/// (`signed_at_head.seq`). For logs: nothing decides on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxProvenance {
+    pub object_id: String,
+    pub signed_seq: u64,
+}
+
+/// The authority native member `device_id` holds on `list` now, as its
+/// channel would resolve it (`Authority::of_member`): `view`, and `control`
+/// with every op when it holds that role; no scope, no expiry. None when
+/// `list` has no such native member in effect. What a native's mailbox
+/// objects are admitted under (designs/offline-tasks.md §3.3): the same
+/// checks as its channel's `work_enqueue`, with no channel. Its standing
+/// over time is `native_standing`'s, checked before.
+pub fn native_authority(list: &Membership, device_id: &str) -> Option<Authority> {
+    let member = list
+        .member(device_id)
+        .filter(|m| m.status == MemberStatus::Active)?;
+    let principal = atem_client::channel::Principal::Native {
+        device_id: device_id.to_owned(),
+    };
+    // The host id and the clock matter only to a service's grant.
+    Authority::of_member(&principal, &member.member, "", 0).ok()
 }
 
 /// What admitted a host sender's task (design I.4.1, "Changed for host
@@ -259,6 +294,37 @@ impl Admission {
                 consent: permit.consent.clone(),
                 projects: permit.projects.clone(),
             }),
+            mailbox: None,
+        })
+    }
+
+    /// The record of native member `device_id`'s task admitted from its
+    /// native mailbox (designs/offline-tasks.md §3.3 step 7), through
+    /// `route_id` at `route_revision` on `list`: what its channel's
+    /// `work_enqueue` would freeze ([`Admission::freeze`]: principal
+    /// `member:<id>`, its key's digest, every op for a native holding
+    /// `control`, no scope or expiry, the head's `seq`), and the object it
+    /// came in (`mailbox`). None when `list` names no such native.
+    pub fn for_native(
+        list: &Membership,
+        device_id: &str,
+        route_id: &str,
+        route_revision: u64,
+        mailbox: MailboxProvenance,
+    ) -> Option<Admission> {
+        let authority = native_authority(list, device_id)?;
+        let sender = DelegatedSender::Native {
+            device_id: device_id.to_owned(),
+        };
+        Some(Admission {
+            mailbox: Some(mailbox),
+            ..Admission::freeze(
+                &authority,
+                sender,
+                route_id,
+                route_revision,
+                list.head().seq,
+            )
         })
     }
 
@@ -333,6 +399,7 @@ impl Admission {
             device_list_seq,
             projects_matched: Vec::new(),
             host: None,
+            mailbox: None,
         }
     }
 
@@ -659,6 +726,71 @@ mod tests {
         );
     }
 
+    /// designs/offline-tasks.md §3.3 step 7: a native's task from its
+    /// native mailbox is admitted as its channel's `work_enqueue` would
+    /// freeze it (`Admission::freeze` of the native's authority on the list,
+    /// at its head), with the object it came in; none for a device that
+    /// isn't a native member in effect (a service, a removed native, a
+    /// device no entry names). The
+    /// provenance is kept with the task and read back.
+    #[test]
+    fn a_natives_mailbox_task_is_admitted_as_its_channel_would() {
+        use atem_client::channel::Principal;
+        let log = list();
+        let head = log.log.head().seq;
+        let now = host_now();
+        let phone = Authority::resolve(
+            &log.log,
+            &Principal::Native {
+                device_id: "dev-phone".into(),
+            },
+            None,
+            HOST,
+            1,
+            &now,
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(native_authority(&log.log, "dev-phone"), Some(phone.clone()));
+        let provenance = MailboxProvenance {
+            object_id: "1c0f7d0e-6a59-4a1b-9e8f-3d2c1b0a9f8e".into(),
+            signed_seq: head,
+        };
+        let a =
+            Admission::for_native(&log.log, "dev-phone", "direct", 1, provenance.clone()).unwrap();
+        let sender = DelegatedSender::Native {
+            device_id: "dev-phone".into(),
+        };
+        assert_eq!(
+            a,
+            Admission {
+                mailbox: Some(provenance),
+                ..Admission::freeze(&phone, sender, "direct", 1, head)
+            }
+        );
+        let text = serde_json::to_string(&a).unwrap();
+        assert!(text.contains("\"mailbox\":{\"object_id\""), "{text}");
+        assert_eq!(serde_json::from_str::<Admission>(&text).unwrap(), a);
+        // A channel's admission has none, and writes none.
+        let channel = Admission::freeze(
+            &phone,
+            DelegatedSender::Native {
+                device_id: "dev-phone".into(),
+            },
+            "direct",
+            1,
+            head,
+        );
+        assert!(!serde_json::to_string(&channel).unwrap().contains("mailbox"));
+        for device in ["svc-bot", "dev-old", "dev-unknown"] {
+            assert_eq!(
+                Admission::for_native(&log.log, device, "direct", 1, a.mailbox.clone().unwrap()),
+                None,
+                "{device}"
+            );
+        }
+    }
+
     /// The hook's value with `host.delegated` and `host.senders` on.
     fn senders_on() -> HostFeatures {
         HostFeatures::parse("host.delegated,host.senders").unwrap()
@@ -799,6 +931,7 @@ mod tests {
                 device_list_seq: head,
                 projects_matched: vec![],
                 host: None,
+                mailbox: None,
             }
         );
 

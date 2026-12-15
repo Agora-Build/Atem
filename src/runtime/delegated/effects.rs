@@ -363,6 +363,7 @@ mod tests {
                 device_list_seq: 3,
                 projects_matched: vec![],
                 host: None,
+                mailbox: None,
             }),
         };
         store.enqueue(&r).unwrap();

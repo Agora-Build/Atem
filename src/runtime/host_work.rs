@@ -1226,9 +1226,10 @@ pub struct WorkRecord {
     /// whose record is as before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deadline_passed: bool,
-    /// A host sender's `cancel` that reached the task while its attempt
-    /// waited `accepted` (design II.8; review N1): the cancel's object id,
-    /// written in the admission's transaction. The start check refuses the
+    /// A host sender's or a native's mailbox `cancel` that reached the
+    /// task while its attempt waited `accepted` (design II.8; review N1;
+    /// designs/offline-tasks.md §3.5): the cancel's object id, written in
+    /// the admission's transaction. The start check refuses the
     /// task (`Event::Cancelled`), so the attempt's withdrawal, whoever makes
     /// it (the admission's followup, the dispatch, the start's recovery),
     /// settles it `cancelled`; an attempt found started instead runs, and
@@ -2805,6 +2806,35 @@ impl Store {
             ],
         )?;
         Ok(true)
+    }
+
+    /// A closed record (designs/offline-tasks.md §3.4): a task the host took
+    /// from a native's mailbox and couldn't admit, inserted settled
+    /// (`failed` or `expired`, with why), in the caller's transaction. It
+    /// takes no queue slot, and is stored whatever the open records'
+    /// capacity (`the host is at capacity` is one of its reasons): it is
+    /// what its sender reads of the task, their number is bounded by the
+    /// native mailbox (each one a claimed object of a native holding
+    /// `control`), and it closes as any settled record does, a day past its
+    /// deadline. A record of its id there already is `request_id_reused`
+    /// (the caller deduplicated first).
+    pub fn insert_closed(&self, record: &WorkRecord) -> Result<()> {
+        if !matches!(record.status.state, WorkState::Failed | WorkState::Expired) {
+            bail!("a closed record is failed or expired");
+        }
+        if self.work(&record.task.task_id)?.is_some() {
+            bail!("request_id_reused");
+        }
+        let state = serde_json::to_value(record.status.state)?;
+        self.db.execute(
+            "INSERT INTO work(id,record,state) VALUES(?1,?2,?3)",
+            params![
+                record.task.task_id,
+                serde_json::to_string(record)?,
+                state.as_str().unwrap()
+            ],
+        )?;
+        Ok(())
     }
 
     /// Tasks awaiting their result or whose outcome is unknown expire at
@@ -4845,6 +4875,7 @@ mod tests {
                 device_list_seq: 3,
                 projects_matched: vec![],
                 host: None,
+                mailbox: None,
             });
             store
                 .db
@@ -4893,6 +4924,7 @@ mod tests {
             device_list_seq: 3,
             projects_matched: vec![],
             host: None,
+            mailbox: None,
         }
     }
 

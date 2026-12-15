@@ -1899,6 +1899,7 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
             device_list_seq: 1,
             projects_matched: vec![],
             host: None,
+            mailbox: None,
         };
         record.delegated = Some(admission(serde_json::Value::Null));
         assert_ne!(blocker(&mut rig, &record), unavailable);

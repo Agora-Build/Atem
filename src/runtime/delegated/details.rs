@@ -34,6 +34,43 @@ pub const TOO_MANY_ATTEMPTS: &str = "too many attempts";
 /// `failed`: a launch still waiting at the spawn boundary at its expiry
 /// (`start::launch_check`).
 pub const EXPIRED_BEFORE_THE_SPAWN: &str = "expired before the spawn";
+/// `failed`, a closed record (designs/offline-tasks.md §3.4; agreed with
+/// Astation, #120 7689760742, item 6): a native's task the host took from
+/// its native mailbox and couldn't admit, at §3.3's step 4 (the route at
+/// the revision named, or `direct`, doesn't admit it now).
+pub const NOT_ADMITTED_ROUTE_CHANGED: &str = "not admitted: route changed";
+/// `failed`, a closed record: step 5 (the target session isn't running at
+/// the task's process generation, or the route doesn't reach it).
+pub const NOT_ADMITTED_TARGET_ENDED: &str = "not admitted: target session ended";
+/// `failed`, a closed record: step 6, the 64 (per sender) or 256 (per host)
+/// unresolved outcomes.
+pub const NOT_ADMITTED_UNRESOLVED: &str = "not admitted: too many unresolved outcomes";
+/// `failed`, a closed record: step 6, the other limits (the 256 unfinished
+/// tasks, the store's open records).
+pub const NOT_ADMITTED_AT_CAPACITY: &str = "not admitted: the host is at capacity";
+/// `failed`, a closed record: the native mailbox refused the task, after
+/// its copy proved its sender's, for what it says (`not admitted:
+/// <reason>`, [`not_admitted`]): attachments, which this version carries
+/// none of.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const NOT_ADMITTED_ATTACHMENTS: &str = "not admitted: attachments_not_allowed";
+/// `failed`, a closed record: as [`NOT_ADMITTED_ATTACHMENTS`], a `WorkTask`
+/// `work_enqueue` doesn't take.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const NOT_ADMITTED_INVALID_TASK: &str = "not admitted: invalid_task";
+/// What every closed record's `failed` detail starts with.
+pub const NOT_ADMITTED: &str = "not admitted: ";
+
+/// A closed record's `failed` detail for `reason` (§3.4's `not admitted:
+/// <reason>`).
+pub fn not_admitted(reason: &str) -> String {
+    format!("{NOT_ADMITTED}{reason}")
+}
+
+/// `expired`, a closed record: a native's task from its native mailbox
+/// whose deadline (its envelope's `expires_at`) passed on `D` before the
+/// host took it (§3.3 step 3).
+pub const EXPIRED_BEFORE_TAKEN: &str = "expired before the host took it";
 /// `expired`: a running turn interrupted at the task's deadline: a
 /// `work_enqueue` task expires with it (designs/task-results.md §1.4); a
 /// message's or a host sender's task awaits its result with it, then
@@ -81,7 +118,7 @@ pub use crate::session_protocol::host::DETAIL_WITHDRAWN_BY_HOST as WITHDRAWN_BY_
 
 /// Every text, in the table's order.
 #[cfg(test)]
-pub const ALL: [&str; 21] = [
+pub const ALL: [&str; 28] = [
     PAUSED,
     REVOCATIONS_NOT_YET_CHECKED,
     DEVICE_LIST_UPDATE_PENDING,
@@ -94,7 +131,14 @@ pub const ALL: [&str; 21] = [
     AUTHORITY_CHANGED,
     TOO_MANY_ATTEMPTS,
     EXPIRED_BEFORE_THE_SPAWN,
+    NOT_ADMITTED_ROUTE_CHANGED,
+    NOT_ADMITTED_TARGET_ENDED,
+    NOT_ADMITTED_UNRESOLVED,
+    NOT_ADMITTED_AT_CAPACITY,
+    NOT_ADMITTED_ATTACHMENTS,
+    NOT_ADMITTED_INVALID_TASK,
     INTERRUPTED_AT_DEADLINE,
+    EXPIRED_BEFORE_TAKEN,
     DEADLINE_PASSED_OUTCOME_UNKNOWN,
     AGENT_EXITED,
     OUTCOME_NOT_ESTABLISHED,
@@ -158,7 +202,19 @@ mod tests {
             (failed, vec![AUTHORITY_CHANGED]),
             (failed, vec![TOO_MANY_ATTEMPTS]),
             (failed, vec![EXPIRED_BEFORE_THE_SPAWN]),
+            (
+                failed,
+                vec![
+                    NOT_ADMITTED_ROUTE_CHANGED,
+                    NOT_ADMITTED_TARGET_ENDED,
+                    NOT_ADMITTED_UNRESOLVED,
+                    NOT_ADMITTED_AT_CAPACITY,
+                    NOT_ADMITTED_ATTACHMENTS,
+                    NOT_ADMITTED_INVALID_TASK,
+                ],
+            ),
             ("`expired`", vec![INTERRUPTED_AT_DEADLINE]),
+            ("`expired`", vec![EXPIRED_BEFORE_TAKEN]),
             ("`outcome_unknown`", vec![DEADLINE_PASSED_OUTCOME_UNKNOWN]),
             (
                 "`outcome_unknown`",
@@ -182,6 +238,69 @@ mod tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), ALL.len(), "no text twice");
+    }
+
+    /// designs/offline-tasks.md §3.4's closed records (agreed with Astation,
+    /// #120 7689760742, item 6: the phone shows each `detail` as written):
+    /// every text here is that table's, byte for byte, in its order and
+    /// under its state, its `not admitted: <reason>` row one text per
+    /// reason the native mailbox keeps a closed row for (a refusal of a
+    /// task, after its copy proved its sender's, that carries
+    /// `NativeClosed`: `attachments_not_allowed`, `invalid_task`); and
+    /// each `not admitted: …` text is [`not_admitted`] of its reason, the
+    /// lifecycle's own text where there is one.
+    #[test]
+    fn closed_records_match_the_offline_tasks_table() {
+        use atem_client::host_mail::native::reason::{ATTACHMENTS_NOT_ALLOWED, INVALID_TASK};
+        let design = include_str!("../../../designs/offline-tasks.md");
+        let (_, section) = design
+            .split_once("\n### 3.4 What a refused task becomes\n")
+            .expect("§3.4");
+        let section = section.split("\n### ").next().unwrap();
+        let rows: Vec<(String, String)> = section
+            .lines()
+            .filter(|l| l.starts_with('|'))
+            .skip(2)
+            .map(|line| {
+                let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+                assert_eq!(cells.len(), 5, "three cells: {line}");
+                let text = cells[2].trim_matches('`').to_owned();
+                (cells[1].to_owned(), text)
+            })
+            .collect();
+        let failed = "`failed`";
+        let generic = not_admitted("<reason>");
+        let ours = vec![
+            ("`expired`", EXPIRED_BEFORE_TAKEN),
+            (failed, NOT_ADMITTED_ROUTE_CHANGED),
+            (failed, NOT_ADMITTED_TARGET_ENDED),
+            (failed, NOT_ADMITTED_UNRESOLVED),
+            (failed, NOT_ADMITTED_AT_CAPACITY),
+            (failed, generic.as_str()),
+        ];
+        let theirs: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(state, text)| (state.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(ours, theirs);
+        assert_eq!(NOT_ADMITTED_ROUTE_CHANGED, not_admitted(ROUTE_CHANGED));
+        assert_eq!(
+            NOT_ADMITTED_UNRESOLVED,
+            not_admitted(TOO_MANY_UNRESOLVED_OUTCOMES)
+        );
+        assert_eq!(
+            NOT_ADMITTED_TARGET_ENDED,
+            not_admitted("target session ended")
+        );
+        assert_eq!(
+            NOT_ADMITTED_AT_CAPACITY,
+            not_admitted("the host is at capacity")
+        );
+        assert_eq!(
+            NOT_ADMITTED_ATTACHMENTS,
+            not_admitted(ATTACHMENTS_NOT_ALLOWED)
+        );
+        assert_eq!(NOT_ADMITTED_INVALID_TASK, not_admitted(INVALID_TASK));
     }
 
     /// The alerts' own texts are §11.3's, byte for byte: the unknown
