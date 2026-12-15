@@ -128,10 +128,39 @@ pub enum Inbound {
     /// `control_ack_refused`: the gates closed ([`FeedSync::on_refused`]);
     /// for the acknowledgments' book too (`AckBook::on_refused`).
     AckRefused,
-    /// A mailbox message, with `host.senders` on (host-work-v1 §11.5), or
-    /// a `mailbox_sync_result` the reader refused (a Station fault): for
-    /// the mailbox client.
-    Mailbox(Result<MailboxToHost, RelayError>),
+    /// A mailbox message, while a mailbox of the host's own runs
+    /// (`host.senders`, host-work-v1 §11.5; `host.native_mail`,
+    /// designs/offline-tasks.md §3.2), or a `mailbox_sync_result` the
+    /// reader refused (a Station fault): for the mailbox client it is for
+    /// ([`MailTo`]).
+    Mailbox(MailTo, Result<MailboxToHost, RelayError>),
+}
+
+/// Which of the host's two mailbox clients a Station's mailbox message is
+/// for ([`Station::receive`]), with both running on one link
+/// (designs/offline-tasks.md §3.2). With one alone, every message is its
+/// own (a put's answer is host senders', whose puts it answers).
+///
+/// - A page goes to the client that asked its `request_id` (live, or
+///   retired and still kept); one neither asked goes to the client whose
+///   mailbox its `mailbox_id` names (announced, or read by its store),
+///   where it is a fault; one naming neither, or one the reader refused
+///   whose ids can't be read, to both (each a fault: whose it was can't be
+///   told, so both fail closed).
+/// - A done's answer goes to the client that sent its `request_id`, else
+///   by its `mailbox_id`, else to host senders' (an unsolicited answer,
+///   only counted).
+/// - `mailbox_sync_refused` and `mailbox_done_refused` name a call kind,
+///   never a request or a mailbox (rule 8): both clients take them. A
+///   refusal is the Station's word on the link's association (rule 1),
+///   which both mailboxes share, as §11.4's refusal closes every gate the
+///   link serves. **Atem's reading.**
+/// - A put's answer: host senders' (only they put).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailTo {
+    Host,
+    Native,
+    Both,
 }
 
 /// A call the host sends its Station on the link.
@@ -172,12 +201,15 @@ pub struct Station {
     senders: bool,
     /// `host.native_mail` (designs/offline-tasks.md §2.4, §3.1): the host
     /// announces it, so the Station's `heads` on the link may carry the
-    /// host's native mailbox head, which is read (not refused) and not
-    /// acted on yet: the native mailbox's client is §8 row 5's. Off, a
-    /// `heads` carrying one is refused, as on main.
+    /// host's native mailbox head, which the native mailbox's client reads
+    /// (§3.2). Off, a `heads` carrying one is refused, as on main.
     native_mail: bool,
     /// The host's own mailbox (host senders' mail), only with `senders`.
     pub mailbox: MailboxClient,
+    /// The host's native mailbox (natives' sealed objects,
+    /// designs/offline-tasks.md §3.2), only with `native_mail`: a second
+    /// client on the same link ([`MailboxClient::native`]).
+    pub native: MailboxClient,
     /// The host's puts into other hosts' mailboxes, only with `senders`.
     pub puts: PutClient,
     /// The host's monotonic clock at the last tick (ms).
@@ -230,6 +262,7 @@ impl Station {
         Station {
             senders,
             native_mail,
+            native: MailboxClient::native(),
             ..Station::default()
         }
     }
@@ -251,6 +284,7 @@ impl Station {
                 self.fetch = self.fetch.next_generation();
                 self.feed.on_link_down();
                 self.mailbox.on_link(None);
+                self.native.on_link(None);
                 self.puts.on_link(None);
             }
             return;
@@ -267,6 +301,7 @@ impl Station {
                 self.fetch = self.fetch.next_generation();
                 self.feed.on_link(self.link.as_ref());
                 self.mailbox.on_link(self.link.as_ref());
+                self.native.on_link(self.link.as_ref());
                 self.puts.on_link(self.link.as_ref());
             }
         }
@@ -323,41 +358,46 @@ impl Station {
             self.after_suspension += 1;
             return Inbound::Nothing;
         }
-        // The mailbox's messages only with `host.senders`.
-        if self.senders
+        // The mailbox's messages only while a mailbox of the host's own
+        // runs (`host.senders`, `host.native_mail`), each for its client.
+        if (self.senders || self.native_mail)
             && let Some(op) = top_level_op(
                 bytes,
                 crate::session_protocol::r9::is_mailbox_message_to_host,
             )
         {
-            return match MailboxToHost::decode(bytes.as_bytes()) {
-                Ok(message) => Inbound::Mailbox(Ok(message)),
-                Err(e) if op == mailbox_op::MAILBOX_SYNC_RESULT => Inbound::Mailbox(Err(e)),
+            let message = match MailboxToHost::decode(bytes.as_bytes()) {
+                Ok(message) => Ok(message),
+                Err(e) if op == mailbox_op::MAILBOX_SYNC_RESULT => Err(e),
                 Err(e) => {
                     self.unread(e);
-                    Inbound::Nothing
+                    return Inbound::Nothing;
                 }
             };
+            let to = self.mail_to(bytes, &message);
+            return Inbound::Mailbox(to, message);
         }
         // `heads.mailbox` only with `host.senders` (rule 6), and
         // `heads.native_mailbox` only with `host.native_mail` (the Station
         // sends each only on a connection that announced it): every other
-        // host reads `heads` exactly as §11.4 has it. The native mailbox's
-        // head is read and not acted on yet (its client is §8 row 5's).
+        // host reads `heads` exactly as §11.4 has it.
         let accept = Accept {
             mailbox: self.senders,
             native_mailbox: self.native_mail,
         };
-        match ToHost::decode_mailboxes(bytes.as_bytes(), accept)
-            .map(|(message, heads)| (message, heads.mailbox))
-        {
-            Ok((ToHost::Heads(heads), mailbox)) => {
+        match ToHost::decode_mailboxes(bytes.as_bytes(), accept) {
+            Ok((ToHost::Heads(heads), mailboxes)) => {
                 self.heads += 1;
                 if self.senders {
                     // Puts go once the Station associated the link: a
                     // `heads` with this host's mailbox.
-                    self.puts.on_heads(mailbox.is_some());
-                    self.mailbox.on_heads(mailbox);
+                    self.puts.on_heads(mailboxes.mailbox.is_some());
+                    self.mailbox.on_heads(mailboxes.mailbox);
+                }
+                // The native mailbox's head, for its own client
+                // (designs/offline-tasks.md §3.2).
+                if self.native_mail {
+                    self.native.on_heads(mailboxes.native_mailbox);
                 }
                 // Another identity's association: nothing fetched, no head
                 // announced for the gate.
@@ -395,6 +435,70 @@ impl Station {
         }
     }
 
+    /// Which mailbox client `message` (`bytes` as received) is for
+    /// ([`MailTo`] gives the rules).
+    fn mail_to(&self, bytes: &str, message: &Result<MailboxToHost, RelayError>) -> MailTo {
+        match (self.senders, self.native_mail) {
+            (_, false) => return MailTo::Host,
+            (false, true) => {
+                // Only host senders put: a put's answer is theirs, whose
+                // puts client answers it as unsolicited.
+                return match message {
+                    Ok(MailboxToHost::Stored(_) | MailboxToHost::PutRefused(_)) => MailTo::Host,
+                    _ => MailTo::Native,
+                };
+            }
+            (true, true) => {}
+        }
+        let by_ids = |request_id: Option<&str>, mailbox_id: Option<&str>, page: bool| {
+            let asked = |c: &MailboxClient, id: &str| {
+                if page {
+                    c.asked_sync(id)
+                } else {
+                    c.asked_done(id)
+                }
+            };
+            if let Some(id) = request_id {
+                if asked(&self.native, id) {
+                    return MailTo::Native;
+                }
+                if asked(&self.mailbox, id) {
+                    return MailTo::Host;
+                }
+            }
+            match mailbox_id {
+                Some(id) if self.native.names(id) => MailTo::Native,
+                Some(id) if self.mailbox.names(id) => MailTo::Host,
+                // A page whose mailbox neither reads: a fault for both.
+                _ if page => MailTo::Both,
+                // An unsolicited done's answer is only counted.
+                _ => MailTo::Host,
+            }
+        };
+        match message {
+            Ok(MailboxToHost::SyncRefused(_) | MailboxToHost::DoneRefused(_)) => MailTo::Both,
+            Ok(MailboxToHost::Stored(_) | MailboxToHost::PutRefused(_)) => MailTo::Host,
+            Ok(MailboxToHost::SyncResult(page)) => {
+                by_ids(Some(&page.request_id), Some(&page.mailbox_id), true)
+            }
+            Ok(MailboxToHost::DoneResult(done)) => {
+                by_ids(Some(&done.request_id), Some(&done.mailbox_id), false)
+            }
+            // A page the reader refused: its ids as a lenient read finds
+            // them, if it can (else whose it was can't be told: both).
+            Err(_) => {
+                let value = serde_json::from_str::<Value>(bytes).ok();
+                let text = |key: &str| {
+                    value
+                        .as_ref()
+                        .and_then(|v| v.get(key))
+                        .and_then(Value::as_str)
+                };
+                by_ids(text("request_id"), text("mailbox_id"), true)
+            }
+        }
+    }
+
     /// A message the reader refused: counted, never its content.
     fn unread(&mut self, e: RelayError) {
         self.unread += 1;
@@ -417,8 +521,10 @@ impl Station {
     pub fn on_identity(&mut self, identity: super::sync::HostIdentity) {
         if self.feed.on_identity(identity) {
             self.fetch = self.fetch.next_generation();
-            // Every live mailbox call too (host-work-v1 §11.5 rule 8).
+            // Every live mailbox call too (host-work-v1 §11.5 rule 8), the
+            // native mailbox's included.
             self.mailbox.on_identity_moved();
+            self.native.on_identity_moved();
             self.puts.on_identity_moved();
         }
     }
@@ -435,6 +541,7 @@ impl Station {
         let socket_ends = link.kind != LinkKind::Local;
         self.feed.on_suspended(text, socket_ends);
         self.mailbox.on_suspended(socket_ends);
+        self.native.on_suspended(socket_ends);
         self.puts.on_suspended(socket_ends);
         if socket_ends {
             // The fetch in flight is carried nowhere; its pacing kept.
@@ -463,6 +570,7 @@ impl Station {
             "after_suspension": self.after_suspension,
             "feed": self.feed.dump(),
             "mailbox": self.senders.then(|| self.mailbox.dump()),
+            "native_mailbox": self.native_mail.then(|| self.native.dump()),
             "puts": self.senders.then(|| self.puts.dump()),
         })
     }
@@ -510,6 +618,7 @@ fn is_page(bytes: &str) -> bool {
 mod tests {
     use super::*;
     use crate::runtime::delegated::fetch::{HEADS_PACE_MS, STALL_PAUSE_MS};
+    use crate::runtime::delegated::mailbox::MailboxKind;
     use atem_client::control::{CallRefused, Heads, MembershipFetchResult, RefusalCode};
     use atem_client::encoding::Hash32;
 
@@ -762,13 +871,13 @@ mod tests {
 
     const NATIVE_MAILBOX: &str = "4c1b8a2e-7d3f-4e6a-9b5c-1d2e3f4a5b6c";
 
-    /// designs/offline-tasks.md §2.4 (§8 row 4): a host that announces
+    /// designs/offline-tasks.md §2.4, §3.2: a host that announces
     /// `host.native_mail` reads a `heads` carrying its native mailbox head
     /// (the Station sends it on such a connection) as `heads`, the head
-    /// itself not acted on yet (row 5's client); host senders' mailbox is
-    /// read as before beside it, and only with `host.senders`. Without
-    /// `host.native_mail` such a `heads` is refused, counted and dropped,
-    /// as on main.
+    /// announced to the native mailbox's client; host senders' mailbox is
+    /// read as before beside it, and only with `host.senders`, each head
+    /// for its own client. Without `host.native_mail` such a `heads` is
+    /// refused, counted and dropped, as on main.
     #[test]
     fn heads_carry_the_native_mailbox_head_only_with_native_mail() {
         let native = Some((NATIVE_MAILBOX, 3));
@@ -779,10 +888,17 @@ mod tests {
             s.receive(&heads_with_mailboxes(5, None, native), None, None),
             Inbound::Heads(..)
         ));
+        let announced = s.native.announced().unwrap();
+        assert_eq!(
+            (announced.mailbox_id.as_str(), announced.head),
+            (NATIVE_MAILBOX, 3)
+        );
+        assert_eq!(s.native.kind(), MailboxKind::Native);
         assert!(matches!(
             s.receive(&heads_with_mailbox(5, None), None, None),
             Inbound::Heads(..)
         ));
+        assert_eq!(s.native.announced(), None, "a heads naming none");
         assert_eq!(
             (s.dump()["heads"].clone(), s.dump()["unread"].clone()),
             (2.into(), 0.into())
@@ -814,6 +930,11 @@ mod tests {
         assert_eq!(
             (announced.mailbox_id.as_str(), announced.head),
             (MAILBOX, 12)
+        );
+        let announced = s.native.announced().unwrap();
+        assert_eq!(
+            (announced.mailbox_id.as_str(), announced.head),
+            (NATIVE_MAILBOX, 3)
         );
         assert_eq!(s.dump()["unread"], 0);
 
@@ -873,13 +994,15 @@ mod tests {
         assert_eq!(s.dump()["heads"], 1);
     }
 
-    /// host-work-v1 §11.5: with `host.senders` on, the mailbox messages go
-    /// to the mailbox client, read strictly; a `mailbox_sync_result` the
-    /// reader refuses is still a page (a Station fault, for the client);
-    /// any other the reader refuses is counted and dropped. Off (as on
-    /// main), every mailbox message is one the reader refuses.
+    /// host-work-v1 §11.5: while a mailbox of the host's own runs
+    /// (`host.senders`, or `host.native_mail` alone:
+    /// designs/offline-tasks.md §3.2), the mailbox messages go to its
+    /// client, read strictly; a `mailbox_sync_result` the reader refuses is
+    /// still a page (a Station fault, for the client); any other the reader
+    /// refuses is counted and dropped. With neither (as on main), every
+    /// mailbox message is one the reader refuses.
     #[test]
-    fn mailbox_messages_reach_the_client_only_with_host_senders() {
+    fn mailbox_messages_reach_their_client_only_with_a_mailbox() {
         use atem_client::host_mail::mailbox::{
             MailboxDoneResult, MailboxSyncResult, MailboxToHost,
         };
@@ -902,22 +1025,28 @@ mod tests {
         .to_string();
         let not_strict = wire.replacen(r#""head":0"#, r#""head":0.5"#, 1);
         let extra = done.replacen('{', r#"{"extra":1,"#, 1);
-        let mut s = Station::with_features(true, false);
-        up(&mut s, 1);
-        assert_eq!(
-            s.receive(&wire, None, None),
-            Inbound::Mailbox(Ok(MailboxToHost::SyncResult(page)))
-        );
-        assert!(matches!(
-            s.receive(&done, None, None),
-            Inbound::Mailbox(Ok(MailboxToHost::DoneResult(_)))
-        ));
-        assert_eq!(
-            s.receive(&not_strict, None, None),
-            Inbound::Mailbox(Err(RelayError::NotStrict))
-        );
-        assert_eq!(s.receive(&extra, None, None), Inbound::Nothing);
-        assert_eq!(s.dump()["unread"], 1);
+        // With host senders' alone, or the native mailbox's alone
+        // (`[delegated]`), each message is that client's.
+        for (senders, native_mail, to) in
+            [(true, false, MailTo::Host), (false, true, MailTo::Native)]
+        {
+            let mut s = Station::with_features(senders, native_mail);
+            up(&mut s, 1);
+            assert_eq!(
+                s.receive(&wire, None, None),
+                Inbound::Mailbox(to, Ok(MailboxToHost::SyncResult(page.clone())))
+            );
+            assert!(matches!(
+                s.receive(&done, None, None),
+                Inbound::Mailbox(t, Ok(MailboxToHost::DoneResult(_))) if t == to
+            ));
+            assert_eq!(
+                s.receive(&not_strict, None, None),
+                Inbound::Mailbox(to, Err(RelayError::NotStrict))
+            );
+            assert_eq!(s.receive(&extra, None, None), Inbound::Nothing);
+            assert_eq!(s.dump()["unread"], 1);
+        }
 
         let mut s = Station::new();
         up(&mut s, 1);
@@ -927,14 +1056,143 @@ mod tests {
         assert_eq!(s.dump()["unread"], 3);
     }
 
+    /// designs/offline-tasks.md §3.2 ([`MailTo`]): with both mailboxes on
+    /// one link, a page goes to the client that asked its `request_id`
+    /// (live or retired), else to the one whose mailbox its `mailbox_id`
+    /// names, else (and a refused page whose ids can't be read) to both;
+    /// a done's answer to the client that sent it; both refusals to both;
+    /// a put's answer to host senders'. Each client's sync is its own.
+    #[test]
+    fn both_mailboxes_route_each_message_to_its_client() {
+        use crate::runtime::delegated::mailbox::Observed;
+        use atem_client::host_mail::mailbox::{
+            MailboxCallRefused, MailboxDoneResult, MailboxRefusedCall, MailboxStored,
+            MailboxSyncResult, MailboxToHost,
+        };
+        let observed = |cursor: Option<(&str, u64)>| Observed {
+            identity: identity(1),
+            cursor: cursor.map(|(id, at)| (id.to_string(), at)),
+            inbox: 0,
+            owed: cursor.map(|_| vec![1]).unwrap_or_default(),
+            owed_count: u64::from(cursor.is_some()),
+            skipped: false,
+            skipped_inbox: false,
+            read_to: cursor.map_or(0, |(_, at)| at),
+            waiting_for_room: 0,
+            rewind_due: false,
+            skip_expires: None,
+            undecided: Default::default(),
+        };
+        let mut s = Station::with_features(true, true);
+        s.on_identity(identity(1));
+        up(&mut s, 1);
+        s.mailbox.observe(Some(observed(None)));
+        s.native.observe(Some(observed(None)));
+        s.mailbox.tick(10_000);
+        s.native.tick(10_000);
+        s.receive(
+            &heads_with_mailboxes(5, Some((MAILBOX, 2)), Some((NATIVE_MAILBOX, 3))),
+            None,
+            None,
+        );
+        // Each client asks its own mailbox, with its own id.
+        let host_sync = s.mailbox.take_outgoing().sync.remove(0);
+        let native_sync = s.native.take_outgoing().sync.remove(0);
+        assert_eq!(host_sync.mailbox_id, MAILBOX);
+        assert_eq!(native_sync.mailbox_id, NATIVE_MAILBOX);
+        assert_ne!(host_sync.request_id, native_sync.request_id);
+        let page = |call: &atem_client::host_mail::mailbox::MailboxSync, head| MailboxSyncResult {
+            request_id: call.request_id.clone(),
+            mailbox_id: call.mailbox_id.clone(),
+            after: 0,
+            head,
+            through: head,
+            objects: Vec::new(),
+        };
+        let wire = |p: &MailboxSyncResult| p.to_json().unwrap().to_string();
+        let to = |s: &mut Station, text: &str| match s.receive(text, None, None) {
+            Inbound::Mailbox(to, _) => to,
+            other => panic!("not a mailbox message: {other:?}"),
+        };
+        assert_eq!(to(&mut s, &wire(&page(&native_sync, 3))), MailTo::Native);
+        assert_eq!(to(&mut s, &wire(&page(&host_sync, 2))), MailTo::Host);
+        // An id neither asked: by its mailbox, else both.
+        let mut stranger = page(&native_sync, 3);
+        stranger.request_id = "b06daa5d-9f48-4512-8a98-c6d98b159d8e".into();
+        assert_eq!(to(&mut s, &wire(&stranger)), MailTo::Native);
+        stranger.mailbox_id = MAILBOX.into();
+        assert_eq!(to(&mut s, &wire(&stranger)), MailTo::Host);
+        stranger.mailbox_id = "0f0e0d0c-0b0a-4908-8706-050403020100".into();
+        assert_eq!(to(&mut s, &wire(&stranger)), MailTo::Both);
+        // A page the reader refuses: its ids read leniently, else both.
+        let refused_page = wire(&page(&native_sync, 3)).replacen(r#""head":3"#, r#""head":3.5"#, 1);
+        assert_eq!(to(&mut s, &refused_page), MailTo::Native);
+        assert_eq!(
+            to(
+                &mut s,
+                r#"{"type":"relay","op":"mailbox_sync_result","mailbox_id":"\ud800"}"#
+            ),
+            MailTo::Both
+        );
+        // A retired call's page is still its client's (drained there).
+        s.native.on_page(Ok(page(&native_sync, 3)));
+        assert!(s.native.asked_sync(&native_sync.request_id));
+        assert_eq!(to(&mut s, &wire(&page(&native_sync, 3))), MailTo::Native);
+        // Dones: each client's own, by `request_id`.
+        let mut s = Station::with_features(true, true);
+        s.on_identity(identity(1));
+        up(&mut s, 1);
+        s.mailbox.observe(Some(observed(Some((MAILBOX, 1)))));
+        s.native.observe(Some(observed(Some((NATIVE_MAILBOX, 1)))));
+        s.receive(
+            &heads_with_mailboxes(5, Some((MAILBOX, 1)), Some((NATIVE_MAILBOX, 1))),
+            None,
+            None,
+        );
+        let host_done = s.mailbox.take_outgoing().dones.remove(0);
+        let native_done = s.native.take_outgoing().dones.remove(0);
+        let answer = |d: &atem_client::host_mail::mailbox::MailboxDone| {
+            MailboxDoneResult {
+                request_id: d.request_id.clone(),
+                mailbox_id: d.mailbox_id.clone(),
+                position: d.position,
+            }
+            .to_json()
+            .unwrap()
+            .to_string()
+        };
+        assert_eq!(to(&mut s, &answer(&native_done)), MailTo::Native);
+        assert_eq!(to(&mut s, &answer(&host_done)), MailTo::Host);
+        // Refusals: both. A put's answer: host senders'.
+        for call in [MailboxRefusedCall::Sync, MailboxRefusedCall::Done] {
+            let refusal = MailboxCallRefused {
+                call,
+                code: atem_client::control::RefusalCode::Forbidden,
+            }
+            .to_json()
+            .unwrap()
+            .to_string();
+            assert_eq!(to(&mut s, &refusal), MailTo::Both);
+        }
+        let stored = MailboxStored {
+            request_id: "55aa5bab-e253-4b6c-a83f-c86e6b028aa1".into(),
+            id: "6f1c2a4e-3b7d-4e8a-9c01-2d5f7a9b3c4e".into(),
+        };
+        assert!(matches!(
+            s.receive(&stored.to_json().unwrap().to_string(), None, None),
+            Inbound::Mailbox(MailTo::Host, Ok(MailboxToHost::Stored(_)))
+        ));
+    }
+
     /// host-work-v1 §11.5 rule 8, "An identity change": the host's
     /// identity changing on the live link retires its mailbox calls too
     /// (the live sync's page is drained) and nothing more is synced on
-    /// that socket; a link on a new socket syncs again.
+    /// that socket; a link on a new socket syncs again. The native
+    /// mailbox's client the same (designs/offline-tasks.md §3.2).
     #[test]
     fn an_identity_change_retires_the_mailbox_calls() {
         use crate::runtime::delegated::mailbox::{Observed, PageCheck};
-        let mut s = Station::with_features(true, false);
+        let mut s = Station::with_features(true, true);
         s.on_identity(identity(1));
         up(&mut s, 1);
         let observed = |generation| Observed {
@@ -951,24 +1209,31 @@ mod tests {
             skip_expires: None,
             undecided: Default::default(),
         };
-        s.mailbox.observe(Some(observed(1)));
-        s.mailbox.tick(10_000);
-        s.receive(&heads_with_mailbox(5, Some((MAILBOX, 2))), None, None);
+        let heads = heads_with_mailboxes(5, Some((MAILBOX, 2)), Some((NATIVE_MAILBOX, 2)));
+        for c in [&mut s.mailbox, &mut s.native] {
+            c.observe(Some(observed(1)));
+            c.tick(10_000);
+        }
+        s.receive(&heads, None, None);
         let call = s.mailbox.take_outgoing().sync.remove(0);
+        let native_call = s.native.take_outgoing().sync.remove(0);
         s.on_identity(identity(2));
-        s.mailbox.observe(Some(observed(2)));
-        let page = atem_client::host_mail::mailbox::MailboxSyncResult {
-            request_id: call.request_id,
-            mailbox_id: call.mailbox_id,
-            after: 0,
-            head: 2,
-            through: 2,
-            objects: Vec::new(),
-        };
-        assert_eq!(s.mailbox.on_page(Ok(page)), PageCheck::Drained);
-        s.mailbox.tick(20_000);
-        s.receive(&heads_with_mailbox(5, Some((MAILBOX, 2))), None, None);
+        for (c, call) in [(&mut s.mailbox, call), (&mut s.native, native_call)] {
+            c.observe(Some(observed(2)));
+            let page = atem_client::host_mail::mailbox::MailboxSyncResult {
+                request_id: call.request_id,
+                mailbox_id: call.mailbox_id,
+                after: 0,
+                head: 2,
+                through: 2,
+                objects: Vec::new(),
+            };
+            assert_eq!(c.on_page(Ok(page)), PageCheck::Drained);
+            c.tick(20_000);
+        }
+        s.receive(&heads, None, None);
         assert!(s.mailbox.take_outgoing().sync.is_empty(), "that socket");
+        assert!(s.native.take_outgoing().sync.is_empty(), "that socket");
         s.sync_link(
             Some(2),
             2,
@@ -976,8 +1241,10 @@ mod tests {
             || Some("https://s.test".into()),
         );
         s.mailbox.tick(30_000);
-        s.receive(&heads_with_mailbox(5, Some((MAILBOX, 2))), None, None);
+        s.native.tick(30_000);
+        s.receive(&heads, None, None);
         assert_eq!(s.mailbox.take_outgoing().sync.len(), 1, "a new socket");
+        assert_eq!(s.native.take_outgoing().sync.len(), 1, "a new socket");
     }
 
     /// Without a device list nothing is fetched; a result is carried only

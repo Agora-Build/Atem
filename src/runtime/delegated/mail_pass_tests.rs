@@ -129,7 +129,7 @@ fn mb_receive(rig: &mut LocalRig, text: &str) {
         .unwrap()
         .receive(text, applied, None);
     match inbound {
-        Inbound::Mailbox(message) => rig.bridge.mail_inbound(message),
+        Inbound::Mailbox(to, message) => rig.bridge.mail_inbound(to, message),
         Inbound::Heads(..) => rig.bridge.mail_step(),
         other => panic!("not a mailbox message: {other:?}"),
     }

@@ -17,7 +17,7 @@
 use super::*;
 use crate::runtime::delegated::mailbox::PageCheck;
 use crate::runtime::delegated::mailbox_store::{self, Commit};
-use crate::runtime::delegated::station::Call;
+use crate::runtime::delegated::station::{Call, MailTo};
 use crate::runtime::delegated::sync::HostIdentity;
 use atem_client::control::RelayError;
 use atem_client::host_mail::mailbox::MailboxToHost;
@@ -117,8 +117,17 @@ impl HostBridge {
         }
     }
 
-    /// A mailbox message on the link, after it was read strictly.
-    pub(crate) fn mail_inbound(&mut self, message: Result<MailboxToHost, RelayError>) {
+    /// A mailbox message on the link, after it was read strictly, for the
+    /// client the Station link routed it to ([`MailTo`]): host senders'
+    /// mailbox's here; the native mailbox's isn't read yet.
+    pub(crate) fn mail_inbound(&mut self, to: MailTo, message: Result<MailboxToHost, RelayError>) {
+        if matches!(to, MailTo::Host | MailTo::Both) {
+            self.host_mail_inbound(message);
+        }
+    }
+
+    /// Host senders' mailbox's message.
+    fn host_mail_inbound(&mut self, message: Result<MailboxToHost, RelayError>) {
         self.mail_observe();
         let Some(station) = self.station.as_mut() else {
             return;

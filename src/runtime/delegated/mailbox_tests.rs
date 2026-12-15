@@ -704,3 +704,113 @@ fn a_sync_refusal_during_a_local_suspension_keeps_the_done_hold_owed() {
         "the hold ended with the Station serving the link"
     );
 }
+
+// ------------------------------------------------------ the native mailbox
+
+/// A native mailbox's client on link 1 (socket 1) at `now`, its store
+/// loaded with `cursor` under identity 1 (designs/offline-tasks.md §3.2).
+fn native_client(now: u64, cursor: Option<(&str, u64)>) -> MailboxClient {
+    let mut c = MailboxClient::native();
+    c.on_link(Some(&link(1, 1)));
+    c.tick(now);
+    c.observe(Some(observed(cursor)));
+    c
+}
+
+/// designs/offline-tasks.md §3.2: the native mailbox's client keeps every
+/// rule of host senders' as is (one live sync per link generation, a fresh
+/// id each, a page applied only as its answer and committed from the
+/// store's cursor, the dones only for what the store owes, at most 8 live,
+/// a reset read from 0 only once marked, a refusal's backoff); only its
+/// texts name it, and its inbox's senders are natives (`member:`).
+#[test]
+fn the_native_mailbox_client_keeps_every_rule() {
+    let mut c = native_client(10 * SEC, None);
+    assert_eq!(c.kind(), MailboxKind::Native);
+    assert_eq!(MailboxClient::default().kind(), MailboxKind::Host);
+    assert_eq!(
+        c.closed().as_deref(),
+        Some("the Station announced no native mailbox for this host")
+    );
+    c.on_heads(head(MAILBOX, 2));
+    let first = sent(&mut c).expect("asked at heads");
+    assert_eq!((first.mailbox_id.as_str(), first.after), (MAILBOX, 0));
+    assert!(c.asked_sync(&first.request_id));
+    assert!(c.names(MAILBOX) && !c.names(MAILBOX_2));
+    c.on_heads(head(MAILBOX, 2));
+    assert_eq!(sent(&mut c), None, "one live call");
+    commit(&mut c, page(&first, 2, 2));
+    assert!(c.asked_sync(&first.request_id), "retired, still kept");
+    assert!(c.open(), "{:?}", c.closed());
+    // Its dones: only what its store owes, at most 8 live.
+    owing(&mut c, (MAILBOX, 2), 1..=10);
+    let live = c.take_outgoing().dones;
+    assert_eq!(positions(&live), (1..=8).collect::<Vec<_>>());
+    assert!(c.asked_done(&live[0].request_id));
+    assert_eq!(
+        c.on_done_result(answer(&live[0])),
+        Some((MAILBOX.to_string(), 1))
+    );
+    // Its inbox's senders: natives, by device.
+    c.observe(Some(Observed {
+        inbox: 1,
+        undecided: BTreeSet::from(["dev-phone".to_string()]),
+        ..observed(Some((MAILBOX, 2)))
+    }));
+    assert_eq!(c.undecided(), BTreeSet::from(["dev-phone".to_string()]));
+    assert_eq!(
+        c.holding().as_deref(),
+        Some("1 mailbox object(s) wait for admission, holding the tasks of member:dev-phone only")
+    );
+    // A reset: nothing asked until it is marked, then read from 0.
+    c.on_heads(head(MAILBOX_2, 1));
+    assert_eq!(c.reset_due().as_deref(), Some(MAILBOX_2));
+    assert_eq!(c.take_outgoing(), Outgoing::default());
+    c.observe(Some(observed(Some((MAILBOX_2, 0)))));
+    c.reset_written();
+    let call = sent(&mut c).expect("read from 0");
+    assert_eq!((call.mailbox_id.as_str(), call.after), (MAILBOX_2, 0));
+    // A refusal: the live sync retired, nothing before a `heads` past the
+    // backoff; its own lines.
+    c.on_sync_refused();
+    c.on_done_refused();
+    c.on_heads(head(MAILBOX_2, 1));
+    assert_eq!(sent(&mut c), None, "the backoff");
+    let lines = c.take_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("mailbox_sync of its native mailbox (forbidden)")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("mailbox_done of its native mailbox (forbidden)")),
+        "{lines:?}"
+    );
+    c.tick(10 * SEC + 31 * SEC);
+    c.on_heads(head(MAILBOX_2, 1));
+    assert!(sent(&mut c).is_some(), "past the backoff");
+}
+
+/// A native page the client didn't ask for is its own fault, with its own
+/// text (the native mailbox's gate part, not host senders' gate).
+#[test]
+fn a_native_mailbox_fault_names_the_native_mailbox() {
+    let mut c = native_client(10 * SEC, Some((MAILBOX, 2)));
+    c.on_heads(head(MAILBOX, 3));
+    let call = sent(&mut c).unwrap();
+    let mut never = page(&call, 3, 3);
+    never.request_id = "b06daa5d-9f48-4512-8a98-c6d98b159d8e".into();
+    assert_eq!(c.on_page(Ok(never)), PageCheck::Fault("unsolicited"));
+    let (n, latest) = c.alerts();
+    assert_eq!(n, 1);
+    assert_eq!(
+        latest,
+        Some(
+            "Station sent a native mailbox page it shouldn't (unsolicited); the native mailbox's gate part stays closed and the page is asked again"
+        )
+    );
+    assert!(!c.open());
+}

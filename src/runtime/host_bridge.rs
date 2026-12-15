@@ -1686,8 +1686,9 @@ impl HostBridge {
             self.publish_feed_gates();
             match inbound {
                 StationInbound::Nothing => {}
-                // Host senders' mailbox (host-work-v1 §11.5).
-                StationInbound::Mailbox(message) => self.mail_inbound(message),
+                // The host's mailboxes (host-work-v1 §11.5;
+                // designs/offline-tasks.md §3.2), each message for its client.
+                StationInbound::Mailbox(to, message) => self.mail_inbound(to, message),
                 // The gates closed already (Decision 20); the
                 // acknowledgments' book holds what it owes (Task 36).
                 StationInbound::AckRefused => self.ack_refused(),
@@ -1795,8 +1796,15 @@ impl HostBridge {
                 match call {
                     StationCall::Fetch(_) => station.fetch.unsent(),
                     StationCall::Sync(sync) => station.feed.unsent(&sync.request_id),
-                    StationCall::MailboxSync(sync) => station.mailbox.unsent(&sync.request_id),
-                    StationCall::MailboxDone(done) => station.mailbox.done_unsent(&done.request_id),
+                    // Its client's (the other has no such call: a no-op).
+                    StationCall::MailboxSync(sync) => {
+                        station.mailbox.unsent(&sync.request_id);
+                        station.native.unsent(&sync.request_id);
+                    }
+                    StationCall::MailboxDone(done) => {
+                        station.mailbox.done_unsent(&done.request_id);
+                        station.native.done_unsent(&done.request_id);
+                    }
                     StationCall::MailboxPut(put) => station.puts.unsent(&put.request_id),
                 }
             }
