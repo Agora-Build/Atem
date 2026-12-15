@@ -456,11 +456,21 @@ fn an_identity_change_retires_the_native_mailbox_calls() {
         mb_tick(&mut rig, &mut host, 40_000);
         nm_heads(&mut rig, None, Some((NM_MAILBOX, 2)));
         assert_eq!(mb_out(&mut rig), (vec![], vec![]), "that socket");
-        // That socket's announcement is gone: the part isn't announced
-        // (natives' gate waits on the feed gate, which the identity change
-        // closed), and no status part.
-        assert_eq!(nm_part(&rig), delegated_mail_pass::NativePart::NotAnnounced);
-        assert_eq!(rig.bridge.mail_status(), None);
+        // That socket's announcement is gone: whether a native mailbox is
+        // announced isn't known on it, so the part is closed (the gate's
+        // ruling, row 5's re-review), and the status says why.
+        assert_eq!(
+            nm_part(&rig),
+            delegated_mail_pass::NativePart::Closed("this host's identity changed".into())
+        );
+        assert_eq!(
+            rig.bridge.mail_status().as_deref(),
+            Some("the native mailbox not checked (this host's identity changed)")
+        );
+        assert_eq!(
+            rig.bridge.start_view().gates.native_mail(),
+            crate::runtime::delegated::gate::NativeMail::Closed
+        );
     });
 }
 
@@ -573,10 +583,17 @@ fn the_status_counts_the_native_mailboxs_alerts() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = nm_host(&mut rig, root, &os);
-        // No native mailbox announced: no part (nothing waits on it).
+        // No `heads` yet on the routed link: not known, so closed, with why
+        // (designs/offline-tasks.md §3.7).
         let status = rig.bridge.feeds_status().unwrap();
-        assert!(!status.contains("native mailbox"), "{status}");
-        assert_eq!(nm_part(&rig), delegated_mail_pass::NativePart::NotAnnounced);
+        assert!(
+            status.contains("the native mailbox not checked (waiting for the Station's heads)"),
+            "{status}"
+        );
+        assert_eq!(
+            nm_part(&rig),
+            delegated_mail_pass::NativePart::Closed("waiting for the Station's heads".into())
+        );
         nm_heads(&mut rig, None, Some((NM_MAILBOX, 0)));
         let (syncs, _) = mb_out(&mut rig);
         mb_receive(&mut rig, &mb_page(&syncs[0], 0, &[]));
@@ -786,5 +803,175 @@ fn a_puts_answer_on_a_native_only_host_is_counted_unsolicited() {
         let station = rig.bridge.station.as_ref().unwrap();
         assert_eq!(station.puts.dump()["unsolicited"], 1);
         assert!(rig.bridge.mail_outgoing().is_empty());
+    });
+}
+
+/// designs/offline-tasks.md §3.7 in the bridge: the native mailbox's part
+/// and its inbox's senders reach the start view as the live link tells
+/// them, after each Station step: a routed link with no `heads` yet is not
+/// known (closed, `atem status` saying why); this host's announcement and
+/// the `heads` after it tell none at the second (nothing to wait for, no
+/// status part); a native mailbox announced and not read closes it; read,
+/// the phone's committed cancel holds the phone's starts only, until
+/// admission takes it.
+#[test]
+fn the_native_part_reaches_the_start_view_as_the_link_tells_it() {
+    use crate::runtime::delegated::gate::{GateWait, NativeMail};
+    use crate::runtime::delegated::station::{NATIVE_AWAITING, NATIVE_NO_HEADS};
+    use crate::session_protocol::r9::route::RouteContact;
+    use delegated_mail_pass::NativePart;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let host = nm_host(&mut rig, root, &os);
+        let viewed = |rig: &LocalRig| rig.bridge.start_view().gates.native_mail();
+        let native = |id: &str| crate::runtime::delegated::DelegatedSender::Native {
+            device_id: id.into(),
+        };
+        let wait =
+            |rig: &LocalRig, id: &str| rig.bridge.start_view().gates.wait_for(&native(id), None);
+        assert_eq!(nm_part(&rig), NativePart::Closed(NATIVE_NO_HEADS.into()));
+        assert_eq!(viewed(&rig), NativeMail::Closed);
+        assert_eq!(wait(&rig, "dev-phone"), Some(GateWait::Mailbox));
+        assert_eq!(
+            rig.bridge.mail_status().as_deref(),
+            Some("the native mailbox not checked (waiting for the Station's heads)")
+        );
+        // This host's announcement on the socket, then `heads` with none:
+        // the first may have crossed it, the second tells.
+        rig.bridge.station.as_mut().unwrap().on_route(RouteContact {
+            proved: true,
+            announced: 1,
+        });
+        nm_heads(&mut rig, None, None);
+        assert_eq!(nm_part(&rig), NativePart::Closed(NATIVE_AWAITING.into()));
+        assert_eq!(viewed(&rig), NativeMail::Closed);
+        nm_heads(&mut rig, None, None);
+        assert_eq!(nm_part(&rig), NativePart::NotAnnounced);
+        assert_eq!(viewed(&rig), NativeMail::NotAnnounced);
+        assert_eq!(wait(&rig, "dev-phone"), None);
+        assert_eq!(rig.bridge.mail_status(), None, "nothing waits on it");
+        // Announced, not read yet.
+        nm_heads(&mut rig, None, Some((NM_MAILBOX, 1)));
+        assert_eq!(viewed(&rig), NativeMail::Closed);
+        assert_eq!(
+            rig.bridge.mail_status().as_deref(),
+            Some("the native mailbox not checked (reading the mailbox (0 of 1))")
+        );
+        // Read: the phone's cancel waits for admission, holding the phone's
+        // starts only.
+        let (syncs, _) = mb_out(&mut rig);
+        let cancel = nm_cancel(&rig, &host);
+        mb_receive(&mut rig, &mb_page(&syncs[0], 1, &[cancel]));
+        assert_eq!(viewed(&rig), NativeMail::Open);
+        assert_eq!(wait(&rig, "dev-phone"), Some(GateWait::Mailbox));
+        assert_eq!(wait(&rig, "dev-tablet"), None);
+        // Admission takes it (an early stop): nothing holds the phone.
+        an_admit(&mut rig);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert_eq!(wait(&rig, "dev-phone"), None);
+    });
+}
+
+/// designs/offline-tasks.md §3.7 and the gate's ruling: rows committed
+/// earlier hold their own native whatever the link says (none announced
+/// included: `atem status` shows them), and the native mailbox's state not
+/// loaded holds every native (its rows can't be read).
+#[test]
+fn rows_hold_their_native_with_none_announced_and_an_unloaded_store_holds_all() {
+    use crate::runtime::delegated::gate::{GateWait, NativeMail};
+    use crate::session_protocol::r9::route::RouteContact;
+    use delegated_mail_pass::NativePart;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let host = nm_host(&mut rig, root, &os);
+        let native = crate::runtime::delegated::DelegatedSender::Native {
+            device_id: "dev-phone".into(),
+        };
+        rig.bridge.station.as_mut().unwrap().on_route(RouteContact {
+            proved: true,
+            announced: 1,
+        });
+        nm_heads(&mut rig, None, Some((NM_MAILBOX, 1)));
+        let (syncs, _) = mb_out(&mut rig);
+        let cancel = nm_cancel(&rig, &host);
+        mb_receive(&mut rig, &mb_page(&syncs[0], 1, &[cancel]));
+        // The Station stops announcing it (a fresh proof under way), then
+        // this host announces again and the `heads` tell none.
+        nm_heads(&mut rig, None, None);
+        assert!(nm_closed(&rig));
+        rig.bridge.station.as_mut().unwrap().on_route(RouteContact {
+            proved: true,
+            announced: 2,
+        });
+        nm_heads(&mut rig, None, None);
+        nm_heads(&mut rig, None, None);
+        assert_eq!(nm_part(&rig), NativePart::NotAnnounced);
+        assert_eq!(
+            rig.bridge.start_view().gates.wait_for(&native, None),
+            Some(GateWait::Mailbox),
+            "its committed row"
+        );
+        assert_eq!(
+            rig.bridge.mail_status().as_deref(),
+            Some(
+                "the native mailbox not announced; 1 mailbox object(s) wait for admission, \
+                holding the tasks of member:dev-phone only"
+            )
+        );
+        // The store not loaded for this identity: every native waits.
+        rig.bridge.station.as_mut().unwrap().native.observe(None);
+        rig.bridge.publish_native_gate();
+        assert_eq!(
+            nm_part(&rig),
+            NativePart::Closed("the mailbox state isn't loaded".into())
+        );
+        assert_eq!(
+            rig.bridge.start_view().gates.native_mail(),
+            NativeMail::Closed
+        );
+    });
+}
+
+/// The gate's ruling (row 5's re-review): while the Station's suspension
+/// of this host's service holds, whether a native mailbox is announced
+/// isn't known (a relay or routed socket's, until a new socket), whatever
+/// the link told before: the part is closed and `atem status` says why.
+#[test]
+fn a_suspension_leaves_the_native_part_closed_with_why() {
+    use crate::session_protocol::r9::route::RouteContact;
+    use delegated_mail_pass::NativePart;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let _host = nm_host(&mut rig, root, &os);
+        rig.bridge.station.as_mut().unwrap().on_route(RouteContact {
+            proved: true,
+            announced: 1,
+        });
+        nm_heads(&mut rig, None, None);
+        nm_heads(&mut rig, None, None);
+        assert_eq!(nm_part(&rig), NativePart::NotAnnounced);
+        assert!(
+            rig.bridge
+                .station
+                .as_mut()
+                .unwrap()
+                .on_suspended("service suspended: account disabled at Agora.Build")
+        );
+        rig.bridge.publish_feed_gates();
+        assert_eq!(
+            nm_part(&rig),
+            NativePart::Closed("the Station suspended this host's service".into())
+        );
+        assert_eq!(
+            rig.bridge.start_view().gates.native_mail(),
+            crate::runtime::delegated::gate::NativeMail::Closed
+        );
+        assert_eq!(
+            rig.bridge.mail_status().as_deref(),
+            Some("the native mailbox not checked (the Station suspended this host's service)")
+        );
     });
 }

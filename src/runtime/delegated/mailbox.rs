@@ -780,6 +780,16 @@ impl MailboxClient {
         }
     }
 
+    /// Why the gate's part is closed while the store isn't loaded for the
+    /// host's identity ([`MailboxClient::closed`]).
+    pub const UNLOADED: &'static str = "the mailbox state isn't loaded";
+
+    /// Whether the store is loaded for the host's identity (its rows, and
+    /// so [`MailboxClient::undecided`], read).
+    pub fn loaded(&self) -> bool {
+        self.observed.is_some()
+    }
+
     /// The gate's mailbox part (design II.5; the module docs).
     pub fn open(&self) -> bool {
         self.closed().is_none()
@@ -798,7 +808,7 @@ impl MailboxClient {
             return Some("the Station suspended this host's service".into());
         }
         let Some(observed) = &self.observed else {
-            return Some("the mailbox state isn't loaded".into());
+            return Some(Self::UNLOADED.into());
         };
         match self.resync {
             Some(Resync::Refused) => {

@@ -517,6 +517,12 @@ impl Station {
         NativeKnown::Unknown(NATIVE_AWAITING)
     }
 
+    /// Whether the link reads the host's native mailbox
+    /// (`host.native_mail`).
+    pub fn native_mail(&self) -> bool {
+        self.native_mail
+    }
+
     /// The link now (the feeds read its origin).
     pub fn link(&self) -> Option<&StationLink> {
         self.link.as_ref()

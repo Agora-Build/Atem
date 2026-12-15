@@ -867,6 +867,26 @@ fn conditions_2_to_5_withdraw_at_executing() {
             Box::new(|v| v.gates = Gates::default()),
             Event::GateClosed,
         ),
+        (
+            "the native mailbox's part closed (5, offline-tasks.md §3.7)",
+            Box::new(|v| {
+                v.gates.set_native_mail(
+                    crate::runtime::delegated::gate::NativeMail::Closed,
+                    BTreeSet::new(),
+                )
+            }),
+            Event::MailboxClosed,
+        ),
+        (
+            "the phone's own native inbox row (5, offline-tasks.md §3.7)",
+            Box::new(|v| {
+                v.gates.set_native_mail(
+                    crate::runtime::delegated::gate::NativeMail::Open,
+                    BTreeSet::from(["dev-phone".to_string()]),
+                )
+            }),
+            Event::MailboxClosed,
+        ),
     ];
     let mut rt = setup();
     let shared = Arc::new(Mutex::new(view(&log)));

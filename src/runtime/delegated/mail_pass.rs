@@ -10,9 +10,11 @@
 //! ([`mailbox_store::commit_in`]: host senders' objects decided by
 //! [`mailbox_store::DecideCx`], natives' by [`NativeCx`]), a reset marked
 //! durably before it is read, the clients' calls handed to the link at the
-//! end of the Station step, and host senders' gate part copied into the
-//! start view (the native mailbox's gate part and its inbox's senders are
-//! [`HostBridge::native_mail_gate`], for the gate).
+//! end of the Station step, and each mailbox's gate part copied into the
+//! start view: host senders' ([`HostBridge::publish_mail_gate`]) and the
+//! native mailbox's with its inbox's senders, natives' only
+//! ([`HostBridge::native_mail_gate`], [`HostBridge::publish_native_gate`];
+//! designs/offline-tasks.md §3.7).
 //!
 //! A mailbox reads and writes only while the store is this identity's (the
 //! control feeds loaded for the committed device list and the host's
@@ -24,7 +26,7 @@ use super::*;
 use crate::runtime::delegated::mailbox::{MailboxClient, MailboxKind, PageCheck};
 use crate::runtime::delegated::mailbox_store::{self, Commit, Judge};
 use crate::runtime::delegated::native_mail_store::{self, NativeCx};
-use crate::runtime::delegated::station::{Call, MailTo, Station};
+use crate::runtime::delegated::station::{Call, MailTo, NativeKnown, Station};
 use crate::runtime::delegated::sync::HostIdentity;
 use atem_client::control::RelayError;
 use atem_client::host_mail::mailbox::MailboxToHost;
@@ -178,7 +180,7 @@ impl HostBridge {
         }
     }
 
-    pub(super) fn mail_observe_of(&mut self, kind: MailboxKind) {
+    pub(crate) fn mail_observe_of(&mut self, kind: MailboxKind) {
         if !self.mailbox_runs(kind) || self.station.is_none() {
             return;
         }
@@ -454,7 +456,7 @@ impl HostBridge {
     }
 
     /// After every mailbox step: a reset found is marked durably before
-    /// it is read (rule 7), a rewind due is made, host senders' gate part
+    /// it is read (rule 7), a rewind due is made, each mailbox's gate part
     /// goes to the start view, and the mailboxes' alert lines to
     /// runtime.log.
     pub(crate) fn mail_step(&mut self) {
@@ -468,6 +470,7 @@ impl HostBridge {
         } else {
             self.mail_lines();
         }
+        self.publish_native_gate();
     }
 
     /// Both mailboxes' alert lines not written yet, to runtime.log.
@@ -739,27 +742,52 @@ impl HostBridge {
     }
 
     /// The native mailbox's inputs to natives' gate (designs/offline-
-    /// tasks.md §3.7, for §8 row 7): its part ([`NativePart`]: none
-    /// announced on the live link, so nothing waits on it and the caught-up
-    /// channel rule applies; else open or closed), and the natives
+    /// tasks.md §3.7): its part ([`NativePart`]) and the natives
     /// (`device_id`s) whose starts their own inbox rows hold, read from the
-    /// committed rows. None while `host.native_mail` is off or there is no
-    /// Station link.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// committed rows. The part follows what the live Station link tells
+    /// of the native mailbox's announcement ([`Station::native_known`]):
+    /// nothing to wait for with no Station on the link, or once the live
+    /// link's `heads`, read after this host's announcement on its socket,
+    /// tell none; the client's own gate part once one is announced;
+    /// closed for whatever isn't known yet, and while the native mailbox's
+    /// state isn't loaded (its rows can't be read: fail closed). None while
+    /// `host.native_mail` is off, or before the bridge has a Station link.
     pub(crate) fn native_mail_gate(&self) -> Option<NativeMailGate> {
         if !self.mailbox_runs(MailboxKind::Native) {
             return None;
         }
-        let client = &self.station.as_ref()?.native;
-        let part = match (client.announced(), client.closed()) {
-            (None, _) => NativePart::NotAnnounced,
-            (Some(_), None) => NativePart::Open,
-            (Some(_), Some(why)) => NativePart::Closed(why),
+        let station = self.station.as_ref()?;
+        if !station.native_mail() {
+            return None;
+        }
+        let client = &station.native;
+        let part = match station.native_known() {
+            NativeKnown::Announced => match client.closed() {
+                None => NativePart::Open,
+                Some(why) => NativePart::Closed(why),
+            },
+            NativeKnown::Unknown(why) => NativePart::Closed(why.into()),
+            _ if !client.loaded() => NativePart::Closed(MailboxClient::UNLOADED.into()),
+            NativeKnown::NoStation => NativePart::NoStation,
+            NativeKnown::NotAnnounced => NativePart::NotAnnounced,
         };
         Some(NativeMailGate {
             part,
             undecided: client.undecided(),
         })
+    }
+
+    /// The native mailbox's part and its inbox's senders into the start
+    /// view ([`HostBridge::native_mail_gate`]; off while `host.native_mail`
+    /// is): after each Station step, mailbox step and admission, before
+    /// anything of the pass is dispatched.
+    pub(crate) fn publish_native_gate(&mut self) {
+        use crate::runtime::delegated::gate::NativeMail;
+        let (part, undecided) = match self.native_mail_gate() {
+            None => (NativeMail::Off, std::collections::BTreeSet::new()),
+            Some(gate) => (gate.part.gate(), gate.undecided),
+        };
+        self.start_view().gates.set_native_mail(part, undecided);
     }
 
     /// `atem status`'s mailboxes' part, on the `Control feeds:` line: each
@@ -768,18 +796,36 @@ impl HostBridge {
     /// head, the inbox rows that wait and the mailbox's alerts.
     pub(crate) fn mail_status(&self) -> Option<String> {
         let station = self.station.as_ref()?;
-        // The native mailbox's part only once one is announced on the live
-        // link: with none, nothing waits on it (designs/offline-tasks.md
-        // §3.7).
-        let shown = |kind: MailboxKind| match kind {
-            MailboxKind::Host => true,
-            MailboxKind::Native => station.native.announced().is_some(),
-        };
-        let parts: Vec<String> = KINDS
-            .into_iter()
-            .filter(|&kind| self.mailbox_runs(kind) && shown(kind))
-            .map(|kind| mail_part(kind, station.client(kind)))
-            .collect();
+        let mut parts: Vec<String> = Vec::new();
+        if self.mailbox_runs(MailboxKind::Host) {
+            parts.push(mail_part(MailboxKind::Host, &station.mailbox));
+        }
+        // The native mailbox's part whenever it holds natives' tasks: closed
+        // (announced and not read to its head, or not known on the live
+        // link, with why), or its rows waiting; and once announced (read to
+        // its head). With none to wait for and no row, nothing
+        // (designs/offline-tasks.md §3.7).
+        if let Some(gate) = self.native_mail_gate() {
+            let client = &station.native;
+            let part = match gate.part {
+                NativePart::Open => Some(mail_part(MailboxKind::Native, client)),
+                NativePart::Closed(why) => Some(with_alerts(
+                    MailboxKind::Native,
+                    client,
+                    format!("the native mailbox not checked ({why})"),
+                )),
+                NativePart::NoStation | NativePart::NotAnnounced => {
+                    client.holding().map(|holding| {
+                        with_alerts(
+                            MailboxKind::Native,
+                            client,
+                            format!("the native mailbox not announced; {holding}"),
+                        )
+                    })
+                }
+            };
+            parts.extend(part);
+        }
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
@@ -806,24 +852,39 @@ impl HostBridge {
 }
 
 /// The native mailbox's part of natives' gate (designs/offline-tasks.md
-/// §3.7).
+/// §3.7), as the bridge reads it ([`HostBridge::native_mail_gate`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum NativePart {
-    /// No native mailbox announced on the live Station link (or not since
-    /// its last change): nothing waits on this part; the caught-up channel
-    /// opens a native's gate.
+    /// No Station on the link ([`NativeKnown::NoStation`]): nothing to
+    /// wait for; the caught-up channel opens a native's gate.
+    NoStation,
+    /// The live link's `heads`, read after this host's announcement on its
+    /// socket, tell no native mailbox ([`NativeKnown::NotAnnounced`]):
+    /// nothing to wait for; the caught-up channel opens a native's gate.
     NotAnnounced,
     /// Announced and read to its head, nothing waiting for room.
     Open,
-    /// Announced and closed: why, as `atem status` says it.
+    /// Every native waits, why, as `atem status` says it: announced and not
+    /// read to its head, not known on the live link
+    /// ([`NativeKnown::Unknown`]), or the native mailbox's state not loaded.
     Closed(String),
+}
+
+impl NativePart {
+    /// The part as the start view holds it.
+    pub(crate) fn gate(&self) -> crate::runtime::delegated::gate::NativeMail {
+        use crate::runtime::delegated::gate::NativeMail;
+        match self {
+            NativePart::NoStation | NativePart::NotAnnounced => NativeMail::NotAnnounced,
+            NativePart::Open => NativeMail::Open,
+            NativePart::Closed(_) => NativeMail::Closed,
+        }
+    }
 }
 
 /// The native mailbox's inputs to natives' gate
 /// ([`HostBridge::native_mail_gate`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct NativeMailGate {
     pub part: NativePart,
     /// The natives whose own inbox rows wait for admission.
@@ -832,14 +893,23 @@ pub(crate) struct NativeMailGate {
 
 /// One mailbox's part of `atem status`'s `Control feeds:` line.
 fn mail_part(kind: MailboxKind, client: &MailboxClient) -> String {
-    let (name, alerts) = match kind {
-        MailboxKind::Host => ("host senders' mailbox", "mailbox alert(s)"),
-        MailboxKind::Native => ("the native mailbox", "native mailbox alert(s)"),
+    let name = match kind {
+        MailboxKind::Host => "host senders' mailbox",
+        MailboxKind::Native => "the native mailbox",
     };
     let part = match (client.closed(), client.holding()) {
         (None, None) => format!("{name} read to its head"),
         (None, Some(holding)) => format!("{name} read to its head; {holding}"),
         (Some(why), _) => format!("{name} not checked ({why})"),
+    };
+    with_alerts(kind, client, part)
+}
+
+/// A mailbox's status `part` with its alerts in this run.
+fn with_alerts(kind: MailboxKind, client: &MailboxClient, part: String) -> String {
+    let alerts = match kind {
+        MailboxKind::Host => "mailbox alert(s)",
+        MailboxKind::Native => "native mailbox alert(s)",
     };
     match client.alerts() {
         (0, _) | (_, None) => part,

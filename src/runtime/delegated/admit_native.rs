@@ -308,8 +308,11 @@ impl HostBridge {
                     .insert(row.n, (tries, first));
             }
         }
+        // The natives the inbox holds as it now stands, before anything of
+        // this pass is dispatched (designs/offline-tasks.md §3.7).
         if decided {
             self.mail_observe_of(MailboxKind::Native);
+            self.publish_native_gate();
         }
     }
 

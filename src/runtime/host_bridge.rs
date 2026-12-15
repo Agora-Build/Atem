@@ -1612,6 +1612,9 @@ impl HostBridge {
         // announcements), for what the link tells of the native mailbox's
         // announcement (designs/offline-tasks.md §3.7).
         station.on_route(app.astation_client.route_contact());
+        // The native mailbox's rows as committed, before its gate part goes
+        // to the start view with the feed's (designs/offline-tasks.md §3.7).
+        self.mail_observe_of(crate::runtime::delegated::mailbox::MailboxKind::Native);
         // The gate follows the link and the time (60 s without `heads`)
         // at every pass, whatever the Station sends.
         self.feed_advance(host_work_bridge::sync_clocks());

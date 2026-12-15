@@ -1067,8 +1067,9 @@ impl HostBridge {
         self.end_attempt(&mut r, &attempt, end, next)
     }
 
-    /// The gate's feed part into the start view when it changed, and the
-    /// sync's alert lines into runtime.log.
+    /// The gate's feed part into the start view when it changed, the
+    /// native mailbox's part (natives' only), and the sync's alert lines
+    /// into runtime.log.
     pub(crate) fn publish_feed_gates(&mut self) {
         let Some(station) = self.station.as_mut() else {
             return;
@@ -1079,6 +1080,10 @@ impl HostBridge {
         if let Some((own, open)) = station.feed.take_gates() {
             self.start_view().gates.set_feeds(own, open);
         }
+        // Natives' gate reads the native mailbox's part beside it
+        // (designs/offline-tasks.md §3.7): what the link tells of its
+        // announcement moves with the link and its `heads`.
+        self.publish_native_gate();
     }
 
     /// The start's recovery (design I.6.2 step 7): every Station's gate

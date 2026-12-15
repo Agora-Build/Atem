@@ -166,7 +166,8 @@ impl Gates {
         self.native_undecided = undecided;
     }
 
-    /// The native mailbox's part as the view holds it now.
+    /// The native mailbox's part as the view holds it now (tests).
+    #[cfg(test)]
     pub fn native_mail(&self) -> NativeMail {
         self.native
     }

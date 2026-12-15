@@ -358,12 +358,65 @@ fn one_senders_tasks_keep_their_order() {
 // ── The phone's own r9 channel, through the bridge's engine ──
 
 /// The rig's link up for r9 as a routed relay link would be (no Astation
-/// session on it), so the bridge's engine admits channels.
+/// session on it), so the bridge's engine admits channels. Its Station
+/// tells no native mailbox ([`no_native_mailbox`]), as one that doesn't
+/// announce it does: natives' gate as before native mail (a native's
+/// caught-up channel opens it alone).
 fn r9_link_up(rig: &mut LocalRig) {
     rig.app.astation_routed = true;
     rig.app.astation_link_gen = 7;
     passes(rig, 1);
     assert_eq!(rig.bridge.r9_link, Some(7));
+    no_native_mailbox(rig);
+}
+
+/// The rig's Station link tells whether it announces this host's native
+/// mailbox (designs/offline-tasks.md §3.7), as a routed link's Station
+/// does: this host's announcement on the link's socket (its route proof's
+/// `ok`), then the Station's `heads` after it, twice (the first may have
+/// crossed the announcement), carrying `native` (`(mailbox_id, head)`), or
+/// none. Only the link's reader takes them (no feed is announced).
+fn station_tells_native(rig: &mut LocalRig, native: Option<(&str, u64)>) {
+    use crate::session_protocol::r9::route::RouteContact;
+    // No Station link without the control feeds.
+    if rig.bridge.station.is_none() {
+        return;
+    }
+    rig.app
+        .astation_client
+        .route_contact_for_test(RouteContact {
+            proved: true,
+            announced: 1,
+        });
+    passes(rig, 1);
+    let membership = rig.bridge.membership.as_ref().unwrap().head();
+    let heads = atem_client::control::HeadsWithMailbox {
+        heads: atem_client::control::Heads {
+            feeds: Vec::new(),
+            membership,
+        },
+        mailbox: None,
+        native_mailbox: native.map(|(id, head)| atem_client::control::MailboxHead {
+            mailbox_id: id.into(),
+            head,
+        }),
+    }
+    .to_json()
+    .unwrap()
+    .to_string();
+    for _ in 0..2 {
+        rig.bridge
+            .station
+            .as_mut()
+            .unwrap()
+            .receive(&heads, None, None);
+    }
+    passes(rig, 1);
+}
+
+/// [`station_tells_native`] with none.
+fn no_native_mailbox(rig: &mut LocalRig) {
+    station_tells_native(rig, None);
 }
 
 /// An envelope from the router (the relay) to the bridge's engine.
@@ -460,6 +513,115 @@ fn native_passes_the_gate_with_a_caught_up_channel() {
         let _again = channel(&mut rig, &log, "ph-2", "dev-phone");
         rig.until(|r| input(r).contains("CAUGHT_UP_SECOND")).await;
         complete(&mut rig, &second).await;
+    });
+}
+
+/// designs/offline-tasks.md §3.7 in the dispatch: with a native mailbox
+/// announced on the live link and not read to its head, the phone's
+/// caught-up channel no longer opens its gate alone: its channel-sent task
+/// waits `waiting for the Station's mailbox`, never attempted, and a local
+/// task passes it (it doesn't hold the session); once the native mailbox
+/// is read to its head, it runs.
+#[test]
+fn a_natives_channel_task_waits_for_the_stations_mailbox() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (phone, log) = delegated(&mut rig, root, &os, false);
+        r9_link_up(&mut rig);
+        station_tells_native(&mut rig, Some((NM_MAILBOX, 0)));
+        let _channel = channel(&mut rig, &log, "ph-1", "dev-phone");
+        let task = enqueue(&mut rig, &phone, "MAILBOX_WAITS");
+        rig.until(|r| {
+            let status = stored_record(r, &task).status;
+            status.state == WorkState::Blocked
+                && status.detail == details::WAITING_FOR_THE_STATIONS_MAILBOX
+        })
+        .await;
+        local_task_runs(&mut rig, "LOCAL_PAST_THE_MAILBOX").await;
+        assert!(attempts(&rig, &task).is_empty(), "never attempted");
+        assert!(!input(&rig).contains("MAILBOX_WAITS"));
+        // The native mailbox read to its head: it runs.
+        let (syncs, _) = mb_out(&mut rig);
+        mb_receive(&mut rig, &mb_page(&syncs[0], 0, &[]));
+        rig.until(|r| input(r).contains("MAILBOX_WAITS")).await;
+        complete(&mut rig, &task).await;
+    });
+}
+
+/// designs/offline-tasks.md §3.7: an attempt the start check withdraws for
+/// the native mailbox's part counts toward the attempt limit, as one for a
+/// closed gate does (design I.6.4); the task waits again, and runs once
+/// nothing holds it.
+#[test]
+fn a_withdrawal_for_the_stations_mailbox_is_counted() {
+    use crate::runtime::delegated::gate::NativeMail;
+    use crate::runtime::delegated::start::StartTask;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let task = enqueue(&mut rig, &phone, "WITHDRAWN_FOR_THE_MAILBOX");
+        rig.bridge.sync_host_work(&mut Cx {
+            client: &rig.app.astation_client,
+            sessions: &mut rig.sessions,
+        });
+        let att = rig.bridge.host_work_attachment().unwrap().to_string();
+        rig.bridge.take_reading();
+        rig.bridge.refresh_start_view();
+        let a = {
+            let store = rig.bridge.work.store.as_ref().unwrap();
+            let tx = store.immediate().unwrap();
+            let a = store.new_attempt(&tx, &task).unwrap();
+            tx.commit().unwrap();
+            a
+        };
+        // The native mailbox's part closes between the dispatch and the
+        // start.
+        rig.bridge
+            .start_view()
+            .gates
+            .set_native_mail(NativeMail::Closed, BTreeSet::new());
+        let record = stored_record(&rig, &task);
+        rig.bridge
+            .start_view()
+            .register(&a.attempt_id, StartTask::of(&record).unwrap());
+        let (binding, _) = rig
+            .bridge
+            .host
+            .binding_for_work(&att, &record.task.target)
+            .unwrap();
+        let data = json!({"v": 1, "op": "submit", "id": uuid::Uuid::new_v4().to_string(),
+            "binding": binding, "request_id": a.attempt_id, "kind": "prompt",
+            "payload": {"text": "x"}, "acquire": true});
+        let effects = rig.bridge.host.submit_host_work(
+            &att,
+            data,
+            crate::session_protocol::host::Provenance {
+                task_id: task.clone(),
+                sender: PHONE.into(),
+            },
+        );
+        rig.bridge.exec(
+            effects,
+            &mut Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            },
+        );
+        assert_eq!(
+            rig.bridge.start_view().refused(&a.attempt_id),
+            Some(Event::MailboxClosed)
+        );
+        // The next passes read the part again (no Station link: nothing to
+        // wait for): the withdrawal counted, the task runs.
+        rig.until(|r| input(r).contains("WITHDRAWN_FOR_THE_MAILBOX"))
+            .await;
+        assert_eq!(
+            attempts(&rig, &task)[0],
+            (a.attempt_id.clone(), Some("withdrawn".into()), true)
+        );
+        complete(&mut rig, &task).await;
     });
 }
 

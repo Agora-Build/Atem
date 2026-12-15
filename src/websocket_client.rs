@@ -2100,6 +2100,19 @@ impl AstationClient {
         !set(&self.route_ok) && !set(&self.route_proved)
     }
 
+    /// Tests: the route on the link's socket reads as `contact` (a relay
+    /// link's flags, as its reader would set them).
+    #[cfg(test)]
+    pub(crate) fn route_contact_for_test(
+        &mut self,
+        contact: crate::session_protocol::r9::route::RouteContact,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        self.route_proved = Some(Arc::new(AtomicBool::new(contact.proved)));
+        self.route_announced = Some(Arc::new(AtomicU64::new(contact.announced)));
+    }
+
     /// The route on the link's socket as the host's Station link reads it
     /// (designs/offline-tasks.md §3.7): whether a proof went on it and how
     /// many `host_features` announcements; a local link's from its own
