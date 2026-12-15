@@ -96,14 +96,18 @@ pub const DELEGATED_FEATURE: &str = "host.delegated";
 pub const INTERRUPT_ROLLBACK_FEATURE: &str = "host.interrupt_rollback";
 /// `alert_list`: the host's alerts. Planned: no host advertises it yet.
 pub const ALERTS_FEATURE: &str = "host.alerts";
-/// Host senders (`control_records`, `host_enc_key_get`: the ops that exist
-/// only for them). Planned: no host advertises it yet, so a client never
-/// sends them and a host refuses them ([`crate::session::r9::control_records_op`]).
+/// Host senders (`control_records`, the op that exists only for them; and
+/// `host_enc_key_get` and `host_enc_key_new`, which [`NATIVE_MAIL_FEATURE`]
+/// serves too). A client sends none of them to a host that doesn't list it
+/// (or, for the key ops, `host.native_mail`), and such a host refuses them
+/// ([`crate::session::r9::control_records_op`]).
 pub const SENDERS_FEATURE: &str = "host.senders";
 /// The host reads natives' sealed objects from its native mailbox
 /// (designs/offline-tasks.md §3.1, §7.1): listed in the welcome beside
-/// `host.delegated`, so a phone may seal to it while it is offline. No host
-/// lists it yet (§8 row 4).
+/// `host.delegated`, so a phone may seal to it while it is offline. It
+/// brings the host encryption key: `host_enc_key_get` and
+/// `host_enc_key_new` go to a host listing it
+/// ([`crate::session::r9::host_enc_key_allowed`]).
 pub const NATIVE_MAIL_FEATURE: &str = crate::host_features::HOST_NATIVE_MAIL;
 pub const MAX_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_CONTEXT_BYTES: usize = 128 * 1024;
