@@ -1158,9 +1158,13 @@ impl FakeStation {
                 head: mailbox.head,
             }
         });
-        let heads = HeadsWithMailbox { heads, mailbox }
-            .to_json()
-            .expect("heads within the builder's bounds");
+        let heads = HeadsWithMailbox {
+            heads,
+            mailbox,
+            native_mailbox: None,
+        }
+        .to_json()
+        .expect("heads within the builder's bounds");
         self.out.send(link, heads.to_string());
         self.last_heads = Some(Instant::now());
     }
@@ -1858,15 +1862,28 @@ impl FakeStation {
     /// (its link's verified association; an account's host), `bytes` as
     /// sent, read by the shared reader: the answer's bytes, as the Station
     /// sends them on that host's link (rules 1 and 3), or none for a put it
-    /// can't read (dropped, counted) and for a lost `mailbox_stored`.
+    /// can't read (dropped, counted) and for a lost `mailbox_stored`. A
+    /// native member's object on a host's link is answered `forbidden`, as
+    /// the reference mailbox answers it (a phone puts one over HTTPS,
+    /// designs/offline-tasks.md §2.2).
     pub fn put(&mut self, host_id: &str, host_trust_gen: u64, bytes: &[u8]) -> Option<String> {
         let Ok(MailboxToStation::Put(put)) = MailboxToStation::decode(bytes) else {
             self.puts_dropped += 1;
             return None;
         };
         let Ok((_, body)) = put.mail() else {
-            self.puts_dropped += 1;
-            return None;
+            // The reader took it, so it is a native's object.
+            let id = put.object_id().expect("the reader read the body");
+            return Some(
+                MailboxPutRefused {
+                    request_id: put.request_id.clone(),
+                    id,
+                    code: PutRefusal::Forbidden,
+                }
+                .to_json()
+                .expect("a put refusal")
+                .to_string(),
+            );
         };
         let refused = |code| {
             MailboxPutRefused {

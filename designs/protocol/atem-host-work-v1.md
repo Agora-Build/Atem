@@ -5323,6 +5323,9 @@ the work (a status, a refusal or a result). The ordinary host opts in with
 `host.senders` in its welcome while hosting is available, and announces it
 on the Station link after a verified route proof. See the
 [operator configuration](../agent-hosting.md#2-configuration-runtimetoml).
+A third object, a native member's **`atem-native-envelope`** (a phone's
+task or stop for a host that is offline), is specified in "Native
+envelopes" below.
 
 #### Host sender status
 
@@ -7331,6 +7334,245 @@ Astation requires, so a build without it couldn't pair.
   signed as it signs it, `tests/support/astation.rs` `Ceremony`: a full
   `atem pair verify` with and without the key entry, a record that can't be
   written aborting with no reveal, another account refused).
+
+#### Native envelopes (agreed with Astation 2026-12-14; `interrupt` by owner decision 2026-12-15)
+
+A **native member** (a phone or a Mac holding `control`) sends a host a
+task, or a stop of one, while the host is offline: a third signed, sealed
+object, **`atem-native-envelope`**, held by the host's native mailbox at
+the Station and admitted when the host reads it (design:
+[offline-tasks.md](../offline-tasks.md) §1; agreed with Astation, #120
+7689760742 items 1 to 3, with Atem's answer 7699548079). It has the shape
+and suite of the objects above and its own `type`, signing label and seal
+label, so no reader of a host's objects takes it (`open_envelope` and
+`accept_result` refuse it `wrong_kind`) and neither kind's sealed part
+opens as the other's.
+
+**Built** (offline-tasks.md §8 row 1): the object in the shared core,
+`atem_client::host_mail::native` (`NativeFields`, `NativeBody`,
+`NativePlain`, `seal_native_envelope`, `unseal_native_envelope`, which
+takes only a `VerifiedNative`, `open_native_envelope` → `NativeVerdict`,
+`native_standing`, `native_recipient`, `parse_native_object`), with
+vectors `fixtures/r9-vectors-native-envelope.json`, run by
+`crates/atem-client/tests/native_envelope.rs` and derived independently by
+`scripts/check-r9-vectors.py`; the native mailbox's wire (§8 row
+2, "The native mailbox" below); and the phone's builders in the bindings
+(§8 row 3: `native_mail_seal_task`, `native_mail_seal_stop`,
+`SigningPurpose::NativeMail`; atem-client-bindings.md, "A phone's native
+mail"). Not built yet: the host's native mailbox, admission and gate
+(offline-tasks.md §8 rows 4 to 8).
+
+```json
+{"body":{"type":"atem-native-envelope","v":1,"account_id":"acct-test-1","genesis_hash":"<hex>",
+  "sender":{"device_id":"dev-phone"},
+  "recipient":{"host_id":"host-b","host_trust_gen":1,"enc_kid":"<16 hex>"},
+  "id":"<UUID v4>","created_at":1793620800000,"expires_at":1793624400000,
+  "signed_at_head":{"seq":9,"hash":"<hex>"},"sealed_hash":"<hex>"},
+ "sig":"<b64u>","enc":"<b64u>","ct":"<b64u>"}
+```
+
+- **The body.** As above but `sender` is `{device_id}`, a native member
+  in the device list's id grammar, with no generation (device ids are
+  never reused and no entry changes a member's key). `recipient` is the
+  host's newest `add_host` generation and the `host_enc_key` the phone's
+  own verified list holds for it (`native_recipient`: else
+  `unknown_host`, `host_removed` or `no_host_enc_key`, and the phone
+  doesn't offer offline sending). `id` is a fresh UUID v4 per object,
+  never an id the plaintext names (a task's, its workflow's, a stop's, a
+  rollback's), minted by the phone's builder, never the app's: the Station
+  keys on `(device_id, id)`. R9.1 applies as above.
+- **The signature.** By the sender's `auth_key` as the device list pins it
+  (P-256: ECDSA over SHA-256, 64 raw bytes, low S; or Ed25519) over
+  `enc(["atem-native-envelope-v1", jcs(body)])`. The verifier takes the
+  key from its own list, never from the object. The phone's confirmation
+  is R9.6 rule 3's routine class (agreed, item 3).
+- **The seal.** As above, to the host's `host_enc_key`, with ten fields
+  under its own label:
+  `info = enc(["atem-native-envelope-seal-v1", account_id, genesis_hash,
+  sender.device_id, recipient.host_id, u64(recipient.host_trust_gen),
+  enc_kid, id, u64(created_at), u64(expires_at)])`.
+- **The plaintexts.** Strict I-JSON with no `null`, canonical, each at
+  most 240 KiB whatever its kind (a valid task stays far below: its
+  framed prompt is at most 32,768 bytes; only a `complete` with a large
+  snapshot can pass it, which the builder refuses and which waits for a
+  channel):
+
+  | Kind | Plaintext | Host-side meaning |
+  |---|---|---|
+  | `task` | `{"kind":"task","host":<HostTarget>,"route_id":"…","route_revision":n,"task":<WorkTask>}`, and optionally `"pad":"<spaces>"` | `work_enqueue`'s fields (§4), read with its readers, its task and workflow ids UUID v4s (else `plaintext_malformed`); no attachments in this version; `pad` read (spaces only, at most 4,096 bytes) and dropped |
+  | `cancel` | `{"kind":"cancel","task_id":"<UUID v4>"}` | `work_cancel` |
+  | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>"}` | `work_interrupt` (§11.2); for a task that has ended it does nothing |
+  | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>","rollback":{"task_id":"<UUID v4>"}}` | stop, then roll back: the host stops the turn, then queues a rollback task of `rollback.task_id` to the same session, behind the stopped turn (the agent does the undo); `rollback` is exactly that one field, a UUID v4 other than `task_id` |
+  | `complete` | `{"kind":"complete","task_id":"<UUID v4>","result":<memory or vault snapshot>}` | `work_complete` |
+
+  **Owner decision 2026-12-15, for Astation's agreement:** the agreed
+  design's `delete` kind (`work_delete`) is gone and `interrupt`
+  (`work_interrupt`) takes its place; the same day, `interrupt` gained
+  its optional `rollback`, which mirrors the channel's `work_interrupt
+  {task_id, rollback?: {task_id}}` (its feature and host semantics are
+  that op's). A `delete` plaintext is `plaintext_malformed`.
+
+  **A task's `pad`** (the review of rows 1 and 2, 2026-12-15; **Atem's
+  proposal, for Astation's agreement**: a wire change to the agreed
+  plaintext): the shared core's builder (`NativePlain::sealed_bytes`) pads
+  every `task` with the fewest spaces, at least one, that put its object,
+  as a put carries it (its compact JSON), over 4,096 bytes, and none when
+  it is over already; it never pads a stop. The receiver reads `pad` on a
+  task only (spaces, U+0020, only, at most 4,096 bytes: no free-form field
+  from a phone, the review of rows 1 to 3; else `plaintext_malformed`) and
+  drops it: no part of the task, its digest or
+  its record. The Station tells a task from a stop by size only, so every
+  task's object is over 4 KiB and natives' reserve (below) stays free for
+  stops.
+- **The receiver's checks** (`open_native_envelope`), in order:
+  1. `wrong_kind` (a host's `atem-envelope` or `atem-result`),
+     `malformed`, `pin_mismatch`;
+  2. `not_for_this_host`, `recipient_generation_not_current`,
+     `enc_key_not_accepted` (the receiver's key rules above, as for a
+     host's mail: `Recipient`, its `keys` and `generated`);
+  3. at a head this list holds: `unknown_sender` (no member entry names
+     the device), `not_a_native`, `removed_sender`, `sender_not_active`
+     (a `recovery_add` pending or cancelled), `signed_at_head_before_member`
+     (the entry that named it after `signed_at_head.seq`),
+     `signed_at_head_wrong_hash`;
+  4. `bad_signature` (the member's one `auth_key`), `sealed_hash_mismatch`;
+  5. `bad_times`, `lifetime_too_long`, `expired`, `created_too_far_ahead`
+     (authenticated from here: the copy claims `(device_id, id)`);
+  6. `open_failed`, `plaintext_null`, `plaintext_too_large` (a sealed
+     part whose `ct`, less its 16-byte tag, is over the bound is refused
+     before it is opened), `plaintext_malformed`, `plaintext_mismatch`
+     (the body's `id` equal to an id the plaintext names, its task's, its
+     workflow's, a stop's or a rollback's: an object id is fresh; a
+     task's `host` or `task.target` not the body's account and recipient,
+     or its `task.expires_at` not the body's `expires_at`),
+     `attachments_not_allowed`, `invalid_task` (a `WorkTask`
+     `work_enqueue` doesn't take).
+
+  Beyond this list's head an object is **pending** (`device_id`, the
+  claimed one), unless settled at any head: `not_a_native`,
+  `removed_sender` and a cancelled `recovery_add`'s `sender_not_active`,
+  after the body's times. When the list holds the
+  device's key, the copy is **verified before it waits**. A key this host
+  never made is `enc_key_not_accepted` there too. `control` is not a
+  check here: a demoted native's object opens, and admission judges it.
+- **The sender's standing** (`native_standing(list, device_id,
+  signed_seq)`, agreed, item 5): an active native holding `control` at
+  the committed head and at every head since `signed_at_head.seq` (no
+  `remove`, no `set_roles` without `control`, between them); else, in
+  order, `signed_at_head_ahead`, `unknown_sender`, `not_a_native`,
+  `removed_sender`, `sender_not_active`, `signed_at_head_before_member`,
+  `no_control` (not at the head), `control_lapsed` (a regained control
+  doesn't revive what was signed before it was lost).
+- **Claims and duplicates** (offline-tasks.md §1.9): only a copy whose
+  signature verified and whose sealed part `sealed_hash` names claims
+  `(device_id, id)`; the same `sealed_hash` again is a duplicate with the
+  first verdict, another `id_reused` evidence; a copy re-signed by another
+  member claims that member's id, never the sender's.
+
+**The native mailbox** (offline-tasks.md §2, agreed with Astation, #120
+7689760742, items 1 and 4; built in the shared core, §8 row 2:
+`host_mail::reference`, `host_mail::native`, `control::relay`,
+`host_features`; vectors in `fixtures/r9-vectors-mailbox-calls.json`):
+- **A second mailbox per receiving host**, its native mailbox, with its
+  own `mailbox_id`, positions, removal at done or expiry, quotas and
+  resets. Objects are routed by `type` only: an `atem-native-envelope` to
+  its recipient's native mailbox, an `atem-envelope` or `atem-result` to
+  its host mailbox; a host link putting an `atem-native-envelope` is
+  `forbidden`, and so is a phone putting anything else.
+- **The phone's put** is the `mailbox_put` frame on its HTTPS carrier
+  (`POST /api/remote/v1/logs/:genesis/native-mail`, Astation's), answered
+  with the same frames; `forbidden` is final for those bytes, and a put
+  the reader refuses has no frame (`too_large` is HTTP 413). The shared
+  reader reads a native's object in a put (`MailboxPut::native`).
+- **Who may put** (`native_put_check(list, bytes, now)`, in the crate the
+  Station links, on its own copy of the device list; the reference
+  mailbox runs the same `check_native_put`): the object names the
+  account, its sender is a current `native` member holding `control`
+  (`NativeSenders`), that member's key signed it and its `sealed_hash`
+  names its sealed part (intact), and its recipient is a current host at
+  the generation it names; else `forbidden`. Then `expired` as for a
+  host's put, and for a `created_at` more than 60 s after the Station's
+  clock, so no far-future object holds a quota (the review of rows 1 and
+  2, L2; Atem's reading, for Astation's agreement). A convenience for the
+  Station's own protection: the host judges everything again. A host
+  link's put of a native's object is answered `forbidden`, never dropped.
+- **The key** is `(device_id, id)` within the native mailbox, the
+  identity `object_hash`: the same bytes are `mailbox_stored`, charged
+  nothing; other bytes `id_reused`.
+- **Natives' quotas** (`Quotas::native`), apart from host senders': 64
+  objects or 16 MiB per sending native in every native mailbox, 256 or
+  64 MiB per native mailbox, 512 or 128 MiB per account's native
+  mailboxes. **Each keeps a reserve within the limit** (`native_room`):
+  `objects / 16` objects (rounded down) and that many × 4 KiB of its
+  bytes, which only an object of at most 4 KiB as received may take; a
+  larger object may use the limit less the reserve, a small one the whole
+  limit (4, 16 and 32 objects with the figures above). Astation's reserve
+  as its Station computes it; this arithmetic is confirmed against
+  Astation's code (`host_mailbox.rs:266-269` at `216a01c`, `exceeds`).
+  **Every task's object is over 4 KiB** (the builder's `pad`, above), and
+  a `cancel`'s or `interrupt`'s at most 4 KiB, so a full queue of tasks
+  never blocks a cancel or interrupt of them, nor a `complete` whose result
+  is small (one with a large result is over 4 KiB and gets no reserve),
+  whichever limit is full (vectors: the reserve scenarios
+  put real padded tasks, and `a_padded_task_is_large_and_a_stop_small_at_the_4_kib_line`
+  a stop of 4,096 and of 4,097 bytes). Host senders' reserve has the same
+  property: the Station tells their objects apart by size only too.
+- **`heads.native_mailbox`** `{mailbox_id, head}`, the calling host's own
+  native mailbox, only on a connection whose host announced
+  `host.native_mail` in `host_features` (beside `host.senders`, in the
+  same message); read where accepted (`Accept::native_mailbox`), refused
+  by every other reader as `mailbox` is (host senders' `decode_with`
+  never reads it: a `heads` carrying one is `unknown_field` there, never
+  read and dropped). One `mailbox_id` named for both mailboxes is
+  `malformed`. `mailbox_sync` and `mailbox_done` name either of the
+  receiving host's own two mailboxes by `mailbox_id`, from its own link
+  only.
+
+**Atem's readings, for Astation's agreement** (the agreed design leaves
+them open; each is in the shared core and its vectors; items 2, 5, 6 and
+7 follow Atem's security review of 2026-12-15):
+1. **The builder refuses what step 6 would** for the plaintext's own
+   content (a task not naming the body's host, target or expiry, one with
+   attachments, an invalid task, an object id equal to a task id it
+   names), not only the bound, and times no receiver takes
+   (`expires_at` not after `created_at`, or more than 24 h after it; the
+   body still reads them, so a receiver refuses them at step 5): the
+   phone has all of it, and an object it can't take back costs the owner
+   a task.
+2. **A step-6 refusal after a strict read carries what a closed record
+   needs only when the task doesn't contradict its body**
+   (`attachments_not_allowed`, `invalid_task`; never
+   `plaintext_mismatch`): `NativeClosed {task_id, workflow_id,
+   expires_at}`, the task's ids as read and the body's `expires_at`
+   (`closed` in the vectors), never the task that failed its checks (the
+   review of rows 1 and 2, L3), so the host makes offline-tasks.md §3.4's
+   closed record from it. A closed record's deadline is
+   the **body's** `expires_at`, and the host builds one only after its
+   dedup by task id and once `native_standing` holds (offline-tasks.md
+   §3.3, the standing before the deadline: a native without `control`
+   never gets a record). A task or workflow id that isn't a UUID v4 is
+   `plaintext_malformed`: no plaintext, no record.
+3. **A `recovery_add`'s member counts from its approval** in
+   `native_standing` (it held nothing while pending), while check 3's
+   `signed_at_head_before_member` uses the entry that named it, as the
+   design says: a task signed at the `recovery_add`'s head opens and is
+   refused at admission.
+4. **A native's stops name a UUID v4** (a cancel, interrupt or complete
+   of a host sender's selector task, a UUID v5, is `plaintext_malformed`),
+   as the design's table writes them.
+5. **The object id is never a task id**, enforced: the builder refuses
+   one equal to an id the plaintext names (its own, its workflow's, a
+   stop's, a rollback's), and the receiver refuses it
+   `plaintext_mismatch`; the phone's builder (`seal_native_for`, the
+   bindings' `native_mail_seal_task` and `native_mail_seal_stop`) mints
+   it, so no caller can choose it.
+6. **A recovery that takes effect by its wait ending** gets a position
+   local to each verifier (its head when its own 24 h ended), so
+   `native_standing` on the host may refuse a task an honest recovered
+   phone signed at an earlier head of its own list: fail-closed, never an
+   escalation (vectors: `wait_ended`).
+7. **A cancelled `recovery_add` is final:** `sender_not_active` at any
+   head, never pending.
 
 #### Readings waiting for Astation
 

@@ -96,6 +96,7 @@
 //!
 //! This module only judges. It never marks anything done, stores, counts
 //! pending objects or delivers a result.
+use crate::domain::SignLabel;
 use crate::encoding::{Hash32, hex_decode_array};
 use crate::error::Error;
 use crate::host_mail::{
@@ -121,8 +122,12 @@ pub const MAX_CREATED_AHEAD_MS: u64 = 60_000;
 pub mod reason {
     /// Check 1: not an envelope or a result, or a body that isn't exactly one.
     pub const MALFORMED: &str = "malformed";
-    /// An envelope given to [`accept_result`](super::accept_result), or a
-    /// result to [`open_envelope`](super::open_envelope).
+    /// Each object is read by its own reader only: an envelope given to
+    /// [`accept_result`](super::accept_result), a result to
+    /// [`open_envelope`](super::open_envelope), a native member's
+    /// `atem-native-envelope` to either, or a host's `atem-envelope` or
+    /// `atem-result` to
+    /// [`open_native_envelope`](crate::host_mail::native::open_native_envelope).
     pub const WRONG_KIND: &str = "wrong_kind";
     /// Check 1: `account_id` or `genesis_hash` isn't this list's.
     pub const PIN_MISMATCH: &str = "pin_mismatch";
@@ -697,7 +702,11 @@ enum Standing {
 }
 
 /// Step 5 on a body's times, with the clock `now_ms`.
-fn check_times(created_at: u64, expires_at: u64, now_ms: u64) -> Result<(), &'static str> {
+pub(super) fn check_times(
+    created_at: u64,
+    expires_at: u64,
+    now_ms: u64,
+) -> Result<(), &'static str> {
     if expires_at <= created_at {
         Err(BAD_TIMES)
     } else if expires_at - created_at > MAX_LIFETIME_MS {
@@ -739,7 +748,11 @@ fn admit(
         evidence: evidence_hash(obj),
     };
 
-    // 1. Strict parse and pin.
+    // 1. Strict parse and pin. A native member's object is another kind
+    // (`super::native`): never read as a host's.
+    if obj.label() == SignLabel::NativeEnvelope {
+        return refuse(WRONG_KIND);
+    }
     let Ok((found, body)) = MailBody::from_object(obj) else {
         return refuse(MALFORMED);
     };
@@ -751,16 +764,6 @@ fn admit(
     }
 
     // 2. The recipient: this host, its current generation, an accepted key.
-    if body.recipient.host_id != me.host_id {
-        return refuse(NOT_FOR_THIS_HOST);
-    }
-    if body.recipient.host_trust_gen != me.host_trust_gen {
-        return refuse(RECIPIENT_GENERATION);
-    }
-    // `from_object` checked `enc_kid` is 16 lowercase hex characters.
-    let Ok(kid) = hex_decode_array::<8>(&body.enc_kid) else {
-        return refuse(MALFORMED);
-    };
     let signed_at = body.signed_at_head;
     // A head beyond this list's can't be judged yet: entries this host lacks
     // may add the sender, re-add it at a newer generation, readmit it or bring
@@ -771,14 +774,13 @@ fn admit(
     // settles: at a head this list holds, it knows the list the sender
     // signed at.
     let head_ahead = signed_at.seq > list.head().seq;
-    let key = me.keys.iter().find(|(_, accepted)| *accepted == kid);
-    if key.is_none() && !head_ahead {
-        return refuse(ENC_KEY_NOT_ACCEPTED);
-    }
-    // Beyond this head, a kid this host never made can never become one it
-    // accepts (every `host_enc_key` entry for it carries its own `enc_sig`):
-    // refused where the object would otherwise wait (see `wait`).
-    let may_wait_for_key = key.is_some() || me.generated.contains(&kid);
+    let KeyChoice {
+        key,
+        may_wait: may_wait_for_key,
+    } = match recipient_key(me, &body.recipient, &body.enc_kid, head_ahead) {
+        Ok(choice) => choice,
+        Err(reason) => return refuse(reason),
+    };
 
     // 3. The sender. A result is only taken from the host the row went to.
     let sender = &body.sender;
@@ -786,27 +788,22 @@ fn admit(
         return refuse(NOT_THE_RECIPIENT);
     }
     let wait = |key: Option<&PublicKey>| {
-        if let Err(reason) = check_times(body.created_at, body.expires_at, now_ms) {
-            return refuse(reason);
-        }
         // A `(host_id, host_trust_gen)` this list holds has exactly one key
         // forever (generations only rise), so the copy can be verified now,
         // signed and intact: neither junk nor a variant of the sender's own
         // object can fill a known sender's waiting slots.
-        if let Some(key) = key
-            && let Err(reason) = verify_intact(obj, key)
-        {
-            return refuse(reason);
-        }
-        // Only now, after the checks that settle at any head, the times and
-        // a held pair's verification: an object never waits for a key this
-        // host never made.
-        if !may_wait_for_key {
-            return refuse(ENC_KEY_NOT_ACCEPTED);
-        }
-        Admission::Pending {
-            host_id: sender.host_id.clone(),
-            host_trust_gen: sender.host_trust_gen,
+        let verify = key.map(|key| move || verify_intact(obj, key).map(drop));
+        match may_wait(
+            (body.created_at, body.expires_at),
+            now_ms,
+            verify,
+            may_wait_for_key,
+        ) {
+            Err(reason) => refuse(reason),
+            Ok(()) => Admission::Pending {
+                host_id: sender.host_id.clone(),
+                host_trust_gen: sender.host_trust_gen,
+            },
         }
     };
     // The sender's newest `add_host`, current or removed: a removed host's
@@ -913,33 +910,103 @@ fn admit(
 /// `sealed_hash` names ([`VerifiedMail::verify`] checks both); the reason a
 /// copy fails, unauthenticated.
 fn verify_intact(obj: &SignedObject, key: &PublicKey) -> Result<VerifiedMail, &'static str> {
-    VerifiedMail::verify(obj, key).map_err(|error| match error {
+    VerifiedMail::verify(obj, key).map_err(intact_reason)
+}
+
+/// Why a copy failed step 4, unauthenticated: a sealed part its signed
+/// `sealed_hash` doesn't name (`OpenFailed` from the verified types) is
+/// `sealed_hash_mismatch`, anything else `bad_signature`.
+pub(super) fn intact_reason(error: Error) -> &'static str {
+    match error {
         Error::OpenFailed => SEALED_HASH_MISMATCH,
         _ => BAD_SIGNATURE,
+    }
+}
+
+/// Check 2 of every mailbox object, with this host as [`Recipient`]: the
+/// recipient is this host at its current generation (both final), and
+/// `enc_kid` names a key it accepts, else, beyond this head
+/// (`head_ahead`), the object may wait for a key it made.
+pub(super) struct KeyChoice<'a> {
+    /// The key the object is sealed to, with its kid, among the keys this
+    /// host accepts now.
+    pub key: Option<&'a (KeyId, [u8; 8])>,
+    /// Whether the object may wait for its key beyond this head: the key is
+    /// accepted now, or one this host made (every `host_enc_key` entry for
+    /// it carries its own `enc_sig`, so no other kid can ever become one it
+    /// accepts).
+    pub may_wait: bool,
+}
+
+/// Check 2 (see [`KeyChoice`]): a refusal is `not_for_this_host`,
+/// `recipient_generation_not_current`, or, at a head this list holds,
+/// `enc_key_not_accepted`.
+pub(super) fn recipient_key<'a>(
+    me: &'a Recipient,
+    recipient: &HostRef,
+    enc_kid: &str,
+    head_ahead: bool,
+) -> Result<KeyChoice<'a>, &'static str> {
+    if recipient.host_id != me.host_id {
+        return Err(NOT_FOR_THIS_HOST);
+    }
+    if recipient.host_trust_gen != me.host_trust_gen {
+        return Err(RECIPIENT_GENERATION);
+    }
+    // The body's parse checked `enc_kid` is 16 lowercase hex characters.
+    let Ok(kid) = hex_decode_array::<8>(enc_kid) else {
+        return Err(MALFORMED);
+    };
+    let key = me.keys.iter().find(|(_, accepted)| *accepted == kid);
+    if key.is_none() && !head_ahead {
+        return Err(ENC_KEY_NOT_ACCEPTED);
+    }
+    Ok(KeyChoice {
+        key,
+        may_wait: key.is_some() || me.generated.contains(&kid),
     })
 }
 
+/// What decides an object signed beyond this head: the body's `times`
+/// (step 5), then, when the list already holds the sender's one key,
+/// `verify` (the copy signed and intact: neither junk nor a variant of the
+/// sender's own object can fill a known sender's waiting slots), and only
+/// then the key: an object never waits for a key this host never made
+/// (`may_wait_for_key`). `Ok` is pending.
+pub(super) fn may_wait(
+    times: (u64, u64),
+    now_ms: u64,
+    verify: Option<impl FnOnce() -> Result<(), &'static str>>,
+    may_wait_for_key: bool,
+) -> Result<(), &'static str> {
+    check_times(times.0, times.1, now_ms)?;
+    if let Some(verify) = verify {
+        verify()?;
+    }
+    if !may_wait_for_key {
+        return Err(ENC_KEY_NOT_ACCEPTED);
+    }
+    Ok(())
+}
+
 /// Why step 6's open didn't give a plaintext.
-enum Failed {
+pub(super) enum Failed {
     /// The sender's doing: the object is refused.
     Refused(&'static str),
     /// Not the sender's: the key provider failed.
     Unavailable(Error),
 }
 
-/// Step 6 for a verified, intact object: the open and the plaintext's
-/// strict parse through `unseal` (`unseal_envelope` or `unseal_result`, the
-/// only way to open one).
-fn open_with<T>(
-    mail: &VerifiedMail,
+/// Step 6 for a verified, intact object (a [`VerifiedMail`] or a native
+/// one; each is made only with a sealed part its `sealed_hash` names): the
+/// open and the plaintext's strict parse through `unseal` (the only way to
+/// open one).
+pub(super) fn open_with<V, T>(
+    verified: &V,
     key: &(KeyId, [u8; 8]),
     provider: &dyn KeyProvider,
-    unseal: fn(&dyn KeyProvider, &KeyId, &VerifiedMail) -> Result<T, Error>,
+    unseal: fn(&dyn KeyProvider, &KeyId, &V) -> Result<T, Error>,
 ) -> Result<T, Failed> {
-    // A `VerifiedMail`'s sealed part is the one its `sealed_hash` names.
-    if mail.object().sealed().is_none() {
-        return Err(Failed::Refused(MALFORMED));
-    }
     // The key the caller named behind its kid must be that key.
     match provider.public_key(&key.0).and_then(|k| enc_kid_bytes(&k)) {
         Ok(ours) if ours == key.1 => {}
@@ -950,7 +1017,7 @@ fn open_with<T>(
         }
         Err(error) => return Err(Failed::Unavailable(error)),
     }
-    unseal(provider, &key.0, mail).map_err(|error| match error {
+    unseal(provider, &key.0, verified).map_err(|error| match error {
         // The seal doesn't open: the AEAD, or a low-order `enc`. A bad or
         // weak key is the provider's own, and decides nothing.
         Error::OpenFailed | Error::ZeroSharedSecret => Failed::Refused(OPEN_FAILED),
@@ -1477,6 +1544,29 @@ mod tests {
         assert_eq!(w.open(&seen, &me), refused(MALFORMED, &seen));
         let short = edited(&object, |v| v["body"]["id"] = json!("not-a-uuid"));
         assert_eq!(w.open(&short, &me), refused(MALFORMED, &short));
+        // A native member's object is another kind (designs/offline-tasks.md
+        // §1.1): never read as a host's, whatever its body holds, and a
+        // host's relabelled as a native's isn't one either.
+        let relabelled = edited(&object, |v| {
+            v["body"]["type"] = json!("atem-native-envelope")
+        });
+        assert_eq!(w.open(&relabelled, &me), refused(WRONG_KIND, &relabelled));
+        let outbox = ExpectedResult {
+            recipient: HostRef {
+                host_id: "host-a".into(),
+                host_trust_gen: 1,
+            },
+            message_id: ID.into(),
+            cancel_complete_ids: vec![],
+            task_ids: vec![],
+        };
+        assert_eq!(
+            accept_result(&relabelled, &w.m, &me, &outbox, &w.encs, NOW),
+            ResultVerdict::Refused {
+                reason: WRONG_KIND,
+                evidence: evidence_hash(&relabelled),
+            }
+        );
     }
 
     // ----------------------------------------------------------- check 2

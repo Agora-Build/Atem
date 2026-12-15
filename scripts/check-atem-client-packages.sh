@@ -6,7 +6,7 @@
 # §7): the SHA-256 sums, the source pin, the shared vectors listed in the sums
 # and unchanged (host-work requests, session descriptors and submits, prompt framing,
 # framing size, the host-result header's framing; r9 control, push-hint, delegated-wire,
-# host-envelope, Station-call, required-verifier, verifier-report,
+# host-envelope, native-envelope, Station-call, required-verifier, verifier-report,
 # signer-report and Station-binding vectors; the account Credentials vectors and
 # their device list; the acknowledgment fixtures),
 # no test-only or
@@ -47,6 +47,7 @@ SHIPPED_VECTORS=(
   r9-vectors-push-hint.json:r9-vectors-push-hint.json
   r9-vectors-delegated-wire.json:r9-vectors-delegated-wire.json
   r9-vectors-host-envelope.json:r9-vectors-host-envelope.json
+  r9-vectors-native-envelope.json:r9-vectors-native-envelope.json
   r9-vectors-station-calls.json:r9-vectors-station-calls.json
   r9-vectors-required-verifier.json:r9-vectors-required-verifier.json
   r9-vectors-verifier-report.json:r9-vectors-verifier-report.json
@@ -85,8 +86,10 @@ for crate in ("atem-client", "atem-client-ffi", "uniffi", "wasm-bindgen"):
 assert pin["toolchain"].get("rustc"), pin
 print("source pin:", pin["commit"], "dirty" if pin["tree_dirty"] else "clean")
 EOF
-# No test-only or host-role export ships.
-FORBIDDEN='SoftwareKeyStore|signSeen|sign_seen|admitCarrier|admit_carrier|AdmissionInfo|framingRenderForVectors|framing_render_for_vectors|sealEnvelope|seal_envelope|openEnvelope|open_envelope|sealResult|seal_result|acceptResult|accept_result|MailFieldsData|credSealWithNonce|cred_seal_with_nonce|credSealGrantWithIkm|cred_seal_grant_with_ikm'
+# No test-only or host-role export ships (a native envelope's known-answer
+# builder and the receiver's checks of one included: the phone's builders,
+# native_mail_seal_task and native_mail_seal_stop, do ship).
+FORBIDDEN='SoftwareKeyStore|signSeen|sign_seen|admitCarrier|admit_carrier|AdmissionInfo|framingRenderForVectors|framing_render_for_vectors|sealEnvelope|seal_envelope|openEnvelope|open_envelope|sealResult|seal_result|acceptResult|accept_result|MailFieldsData|credSealWithNonce|cred_seal_with_nonce|credSealGrantWithIkm|cred_seal_grant_with_ikm|sealNativeEnvelopeWithIkm|seal_native_envelope_with_ikm|openNativeEnvelope|open_native_envelope|NativeFieldsData|NativeVerdictInfo|NativeClosedData'
 
 WASM="$DIR/atem-client-${VERSION}-wasm.tar.gz"
 if [ -f "$WASM" ]; then
@@ -231,7 +234,7 @@ if [ -f "$ANDROID" ]; then
     [ "$ALIGNS" = 0x4000 ] || { echo "android $ABI: LOAD alignment '$ALIGNS', need 0x4000" >&2; exit 1; }
     SYMS=$("$READELF" --dyn-syms -W "$SO")
     [ -n "$SYMS" ] || { echo "android $ABI: no dynamic symbols read" >&2; exit 1; }
-    if grep -qiE 'sign_seen|admit_carrier|software_?key|framing_render_for_vectors|seal_envelope|open_envelope|seal_result|accept_result|mail_?fields_?data|cred_seal_with_nonce|cred_seal_grant_with_ikm' <<<"$SYMS"; then
+    if grep -qiE 'sign_seen|admit_carrier|software_?key|framing_render_for_vectors|seal_envelope|open_envelope|seal_result|accept_result|mail_?fields_?data|cred_seal_with_nonce|cred_seal_grant_with_ikm|seal_native_envelope_with_ikm|open_native_envelope|native_?fields_?data|native_?verdict_?info|native_?closed_?data' <<<"$SYMS"; then
       echo "android $ABI: a test-only or host-role symbol is exported" >&2
       exit 1
     fi

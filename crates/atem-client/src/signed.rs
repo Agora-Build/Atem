@@ -225,20 +225,24 @@ impl SignedObject {
             }),
             _ => return Err(Error::Malformed("enc and ct come together")),
         };
-        // Only a push hint and the two mailbox objects (an envelope and a
-        // result, delegated host-work II.4.2 and II.4.4) carry a sealed part.
-        // Whether a given hint must (an open one is sealed per recipient,
-        // §R9.9) is the hint layer's rule: the shared vectors refuse unsealed
-        // open hints for their times. A mailbox object always must, and
-        // `host_mail` refuses one without.
+        // Only a push hint and the mailbox objects (a host's envelope and
+        // result, delegated host-work II.4.2 and II.4.4, and a native
+        // member's envelope, designs/offline-tasks.md §1) carry a sealed
+        // part. Whether a given hint must (an open one is sealed per
+        // recipient, §R9.9) is the hint layer's rule: the shared vectors
+        // refuse unsealed open hints for their times. A mailbox object always
+        // must, and `host_mail` refuses one without.
         if sealed.is_some()
             && !matches!(
                 label,
-                SignLabel::PushHint | SignLabel::Envelope | SignLabel::Result
+                SignLabel::PushHint
+                    | SignLabel::Envelope
+                    | SignLabel::Result
+                    | SignLabel::NativeEnvelope
             )
         {
             return Err(Error::Malformed(
-                "only a push hint, an envelope or a result has enc and ct",
+                "only a push hint or a mailbox object has enc and ct",
             ));
         }
 

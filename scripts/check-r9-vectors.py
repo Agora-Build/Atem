@@ -18,10 +18,18 @@ signature, and its relay replies and `service_suspended` notices, read with
 readers written here from R9.7b and the delegated host-work design III.5,
 the device list and the receiver (II.4.2's checks 1
 to 6 and II.4.4's, written here from host-work-v1 §11.5), and
+`r9-vectors-native-envelope`, a native member's sealed object for a host's
+native mailbox (designs/offline-tasks.md §1, host-work-v1 §11.5 "Native
+envelopes"), whose every check's verdict, reason and device, every claim,
+every `native_standing` and every `native_recipient` it derives from the
+bytes and the replayed device list (P-256 and Ed25519 senders), and
 `r9-vectors-mailbox-calls`, whose refusal codes and scenario outcomes,
 answers and states it derives with readers and a model of the Station's
 mailbox written here from host-work-v1 §11.5 ("The mailbox calls"), not
-from the shared core's reference mailbox, and
+from the shared core's reference mailbox (natives' mailboxes too, from
+designs/offline-tasks.md §2: natives' puts, each forbidden cause, their
+quotas with the reserve within each limit, `heads.native_mailbox`, and the
+Station's put check on a replayed device list), and
 `r9-vectors-verifier-report`, whose every challenge reading, report code
 (in the agreed order) or verified fields, builder outcome and request
 finish it derives from that file's rules (session-v1 R9.2, Astation #101),
@@ -2949,7 +2957,10 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
             "sender": {"host_id": sid, "host_trust_gen": newest},
         }, None
 
-    # 1. Strict parse and pin.
+    # 1. Strict parse and pin. A native member's object is another kind
+    # (host-work-v1 §11.5 "Native envelopes"): never a host's.
+    if isinstance(body, dict) and body.get("type") == "atem-native-envelope":
+        return refused("wrong_kind")
     if not mail_well_formed(wire):
         return refused("malformed")
     if body["type"] != ("atem-envelope" if envelope else "atem-result"):
@@ -3243,6 +3254,712 @@ def check_host_envelope(file, data, report, context):
             ["005c9723-949b-57f6-bfb1-db9b896dcfed", "996a448a-cf99-5e86-aa67-7f9a582a7eaa"],
             "UUIDv5(NAMESPACE_OID, \"result:\" + task_id), the contract's examples",
         )
+
+
+# ------------------------------------------------ r9-vectors-native-envelope
+
+# A native member's sealed object for a host's native mailbox
+# (designs/offline-tasks.md §1, agreed with Astation, #120 7689760742;
+# host-work-v1 §11.5 "Native envelopes"): its labels, written from the spec.
+NATIVE_TYPE = "atem-native-envelope"
+NATIVE_SIGN_LABEL = "atem-native-envelope-v1"
+NATIVE_SEAL_LABEL = "atem-native-envelope-seal-v1"
+MAX_NATIVE_PLAINTEXT_BYTES = 240 * 1024  # §1.7: every plaintext, whatever the kind
+MAX_NATIVE_PAD_BYTES = 4096  # a task's pad (review of row 2, Atem's proposal)
+MAX_TASK_PROMPT_BYTES = 17 * 1024  # host-work-v1 §4
+MAX_FRAMED_PROMPT_BYTES = 32_768  # a task's framed prompt (session/framing)
+# The checker reads a task's framed size only within these: well inside the
+# bound whatever its framing adds (its lines' marks, the blocks' headers).
+FRAMED_SAFE_RAW_BYTES = 8 * 1024
+FRAMED_SAFE_LINES = 256
+
+
+class NotDerivable(Exception):
+    """A case this checker can't derive (a task near the framed bound)."""
+
+
+def native_seal_info(body):
+    """§1.4: ten fields, the sender a device (no generation)."""
+    r = body["recipient"]
+    return enc(
+        [
+            NATIVE_SEAL_LABEL,
+            body["account_id"],
+            unhex(body["genesis_hash"]),
+            body["sender"]["device_id"],
+            r["host_id"],
+            u64(r["host_trust_gen"]),
+            r["enc_kid"],
+            body["id"],
+            u64(body["created_at"]),
+            u64(body["expires_at"]),
+        ]
+    )
+
+
+def native_signing_input(body):
+    return enc([NATIVE_SIGN_LABEL, jcs(body)])
+
+
+def native_well_formed(wire):
+    """Check 1's strict reading (§1.2): exactly the body's fields in their
+    grammar, the sender {device_id} in the device list's id grammar, a sealed
+    part of the right shape, the body within 4,096 bytes."""
+    try:
+        if sorted(wire) != ["body", "ct", "enc", "sig"]:
+            return False
+        body = wire["body"]
+        if not isinstance(body, dict) or sorted(body) != MAIL_BODY_KEYS:
+            return False
+        if body["type"] != NATIVE_TYPE or type(body["v"]) is not int or body["v"] != 1:
+            return False
+        if not (isinstance(body["account_id"], str) and 1 <= len(body["account_id"].encode()) <= 128):
+            return False
+        for key in ("genesis_hash", "sealed_hash"):
+            if not (isinstance(body[key], str) and re.fullmatch(HEX64, body[key])):
+                return False
+        sender, r = body["sender"], body["recipient"]
+        if not (isinstance(sender, dict) and sorted(sender) == ["device_id"]):
+            return False
+        if not (isinstance(sender["device_id"], str) and re.fullmatch(MAIL_HOST_ID, sender["device_id"])):
+            return False
+        if not (isinstance(r, dict) and sorted(r) == ["enc_kid", "host_id", "host_trust_gen"]):
+            return False
+        if not (isinstance(r["host_id"], str) and re.fullmatch(MAIL_HOST_ID, r["host_id"]) and safe_int(r["host_trust_gen"], 1)):
+            return False
+        if not (isinstance(r["enc_kid"], str) and re.fullmatch(r"[0-9a-f]{16}", r["enc_kid"])):
+            return False
+        if not is_uuid(body["id"], 4) or not safe_int(body["created_at"]) or not safe_int(body["expires_at"]):
+            return False
+        head = body["signed_at_head"]
+        if not isinstance(head, dict) or sorted(head) != ["hash", "seq"] or not safe_int(head["seq"], 1):
+            return False
+        if not (isinstance(head["hash"], str) and re.fullmatch(HEX64, head["hash"])):
+            return False
+        if len(jcs(body).encode()) > MAX_BODY_BYTES:
+            return False
+        return len(b64u_decode(wire["enc"])) == 32 and len(b64u_decode(wire["ct"])) >= 16
+    except (ValueError, KeyError, TypeError, NotStrict):
+        return False
+
+
+def _text(v):
+    return isinstance(v, str)
+
+
+def work_task_shape_ok(t):
+    """A WorkTask as work_enqueue's reader takes its shape (host-work-v1
+    §4): exactly its fields (attachments only when there is one), each of
+    its type. What makes it one work_enqueue takes is work_task_valid's."""
+    if not isinstance(t, dict):
+        return False
+    base = ["context", "expires_at", "prompt", "target", "task_id", "workflow_id"]
+    if sorted(t) not in (sorted(base), sorted(base + ["attachments"])):
+        return False
+    target = t["target"]
+    if not (isinstance(target, dict) and sorted(target) == ["account_id", "atem_device_id", "host_trust_gen", "process_gen", "session_id"]):
+        return False
+    if not all(_text(target[k]) for k in ("account_id", "atem_device_id", "process_gen", "session_id")):
+        return False
+    if not (safe_int(target["host_trust_gen"]) and safe_int(t["expires_at"])):
+        return False
+    if not all(_text(t[k]) for k in ("task_id", "workflow_id", "prompt")):
+        return False
+    snapshot = lambda s: (
+        isinstance(s, dict)
+        and sorted(s) == ["digest", "id", "kind", "text", "version"]
+        and s["kind"] in ("memory", "vault", "result")
+        and all(_text(s[k]) for k in ("digest", "id", "text"))
+        and safe_int(s["version"])
+    )
+    if not (isinstance(t["context"], list) and all(snapshot(s) for s in t["context"])):
+        return False
+    if "attachments" in t:
+        a = t["attachments"]
+        attachment = lambda x: (
+            isinstance(x, dict)
+            and sorted(x) == ["attachment_id", "digest", "media_type", "size"]
+            and all(_text(x[k]) for k in ("attachment_id", "digest", "media_type"))
+            and safe_int(x["size"])
+        )
+        # An empty list isn't the canonical form (omitted).
+        return isinstance(a, list) and len(a) >= 1 and all(attachment(x) for x in a)
+    return True
+
+
+def _clean(text):
+    """No control character but newline and tab."""
+    return not any(unicodedata.category(c) == "Cc" and c not in "\n\t" for c in text)
+
+
+def work_task_valid(t):
+    """A WorkTask work_enqueue takes (host-work-v1 §4), its target already
+    the request's host: a prompt with something besides White_Space, UUID v4
+    task and workflow ids, a session id and a UUID v4 process generation,
+    a prompt of at most 17 KiB without NUL or another control character but
+    newline and tab, at most 8 snapshots each memory or vault as
+    work_complete takes them with a clean text, at most 4 attachments, and
+    a framed prompt within 32,768 bytes."""
+    target = t["target"]
+    prompt = t["prompt"]
+    if all(c in WHITE_SPACE for c in prompt):
+        return False
+    if not (is_uuid(t["task_id"], 4) and is_uuid(t["workflow_id"], 4)):
+        return False
+    if not (re.fullmatch(SESSION_ID, target["session_id"]) and is_uuid(target["process_gen"], 4)):
+        return False
+    if len(prompt.encode()) > MAX_TASK_PROMPT_BYTES or "\0" in prompt or not _clean(prompt):
+        return False
+    context = t["context"]
+    if len(context) > 8 or not all(task_snapshot_ok(s) and _clean(s["text"]) for s in context):
+        return False
+    if len(t.get("attachments", [])) > 4:
+        return False
+    raw = len(prompt.encode()) + sum(len(s["text"].encode()) for s in context)
+    if raw > MAX_FRAMED_PROMPT_BYTES:
+        return False
+    lines = prompt.count("\n") + sum(s["text"].count("\n") for s in context) + 1 + len(context)
+    if raw > FRAMED_SAFE_RAW_BYTES or lines > FRAMED_SAFE_LINES:
+        raise NotDerivable("a task near the framed bound: the framing vectors' checker decides it")
+    return True
+
+
+def native_plaintext(plain):
+    """§1.8 step 6's strict reading: (reason, value). At most 240 KiB, strict
+    I-JSON, no null, one of the four kinds with exactly its fields (an
+    interrupt's rollback exactly {task_id}, a UUID v4 other than the task's;
+    a complete's snapshot memory or vault; a task's optional pad, spaces
+    (U+0020) only, at most 4,096 bytes, read and dropped: reviews of rows 1
+    to 3, Atem's proposal), and nothing but its canonical form. `delete` is
+    no kind (owner decision 2026-12-15). The value has no pad."""
+    if len(plain) > MAX_NATIVE_PLAINTEXT_BYTES:
+        return "plaintext_too_large", None
+    try:
+        text = plain.decode("utf-8")
+        value = json.loads(text, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant)
+    except (ValueError, NotStrict):
+        return "plaintext_malformed", None
+    if has_null(value):
+        return "plaintext_null", None
+    if not isinstance(value, dict) or not isinstance(value.get("kind"), str):
+        return "plaintext_malformed", None
+    shape, k = sorted(value), value["kind"]
+    v4 = lambda key: is_uuid(value.get(key), 4)
+    pad = value.get("pad") if k == "task" else None
+    if k == "task":
+        ok = (
+            shape == sorted(["host", "kind", "route_id", "route_revision", "task"] + (["pad"] if "pad" in value else []))
+            and (pad is None or (isinstance(pad, str) and len(pad.encode()) <= MAX_NATIVE_PAD_BYTES and set(pad) <= {" "}))
+            and host_target_ok(value["host"])
+            and _text(value["route_id"])
+            and re.fullmatch(OPAQUE_ID, value["route_id"]) is not None
+            and safe_int(value["route_revision"], 1)
+            and work_task_shape_ok(value["task"])
+            # A task's ids are in the grammar (security review M1).
+            and is_uuid(value["task"]["task_id"], 4)
+            and is_uuid(value["task"]["workflow_id"], 4)
+        )
+    elif k == "cancel":
+        ok = shape == ["kind", "task_id"] and v4("task_id")
+    elif k == "interrupt" and "rollback" in value:
+        rollback = value["rollback"]
+        ok = (
+            shape == ["kind", "rollback", "task_id"]
+            and v4("task_id")
+            and isinstance(rollback, dict)
+            and sorted(rollback) == ["task_id"]
+            and is_uuid(rollback["task_id"], 4)
+            and rollback["task_id"] != value["task_id"]
+        )
+    elif k == "interrupt":
+        ok = shape == ["kind", "task_id"] and v4("task_id")
+    elif k == "complete":
+        ok = shape == ["kind", "result", "task_id"] and v4("task_id") and task_snapshot_ok(value["result"])
+    else:
+        ok = False
+    if not ok or jcs(value) != text:
+        return "plaintext_malformed", None
+    value.pop("pad", None)
+    return None, value
+
+
+def native_object_bytes(body, plaintext_len):
+    """A native object's size as a put carries it (its compact JSON): the
+    body (its sealed_hash 64 hex), a 64-byte sig, the 32-byte enc and the
+    ct of the plaintext and its 16-byte tag, base64url without padding."""
+    b64 = lambda n: (4 * n + 2) // 3
+    compact = len(json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode())
+    return len('{"body":,"sig":"","enc":"","ct":""}') + compact + b64(64) + b64(32) + b64(plaintext_len + 16)
+
+
+def native_says(value, body):
+    """§1.5, step 6 after the strict reading: the body's id is no id the
+    plaintext names (a task's own and its workflow's, a stop's, a
+    rollback's: an object id is fresh, security review M2 and the review of
+    row 2), a task's host and target are the body's
+    account and recipient and its expires_at the body's (else
+    plaintext_mismatch); no attachments (attachments_not_allowed); a
+    WorkTask work_enqueue takes (invalid_task). None when it passes."""
+    named = value["task"]["task_id"] if value["kind"] == "task" else value["task_id"]
+    rollback = value.get("rollback", {}).get("task_id")
+    workflow = value["task"]["workflow_id"] if value["kind"] == "task" else None
+    if body["id"] in (named, rollback, workflow):
+        return "plaintext_mismatch"
+    if value["kind"] != "task":
+        return None
+    host, task, r = value["host"], value["task"], body["recipient"]
+    ours = {"account_id": body["account_id"], "atem_device_id": r["host_id"], "host_trust_gen": r["host_trust_gen"]}
+    target = task["target"]
+    named = {k: target[k] for k in ("account_id", "atem_device_id", "host_trust_gen")}
+    if host != ours or named != host or task["expires_at"] != body["expires_at"]:
+        return "plaintext_mismatch"
+    if task.get("attachments"):
+        return "attachments_not_allowed"
+    if not work_task_valid(task):
+        return "invalid_task"
+    return None
+
+
+class NativeList:
+    """What a receiver's device list says about members and hosts, replayed
+    from its entries (log L and a chain): each member's kind, key, status
+    (active, removed, pending, cancelled), whether it holds control now, the
+    seq of the entry that named it and of where its roles took effect (a
+    recovery_add's at its approval), its native role changes; the hosts and
+    their current host_enc_key; each entry's hash."""
+
+    def __init__(self, account_id, genesis_hash, vectors, wait_ended=False):
+        self.account_id, self.genesis_hash = account_id, genesis_hash
+        self.members, self.recoveries, self.hosts, self.enc_keys, self.hashes = {}, {}, {}, {}, {}
+        self.head = 0
+        for vector in vectors:
+            body = vector["entry"]["body"]
+            seq, action = body["seq"], body["action"]
+            self.head = seq
+            self.hashes[seq] = vector["entry_hash"]
+            if action in ("genesis", "add", "recovery_add"):
+                m = body["member"]
+                native = m["kind"] == "native"
+                recovery = action == "recovery_add"
+                self.members[m["device_id"]] = {
+                    "native": native,
+                    "alg": m["auth_key"]["alg"],
+                    "pub": b64u_decode(m["auth_key"]["pub"]),
+                    "status": "pending" if recovery else "active",
+                    "control": native and "control" in m["roles"],
+                    "named": seq,
+                    "entered": None if recovery else seq,
+                    "entered_control": native and "control" in m["roles"],
+                    "changes": [],
+                }
+                if recovery:
+                    self.recoveries[vector["entry_hash"]] = m["device_id"]
+            elif action == "remove":
+                self.members[body["device_id"]]["status"] = "removed"
+            elif action == "set_roles" and "roles" in body:
+                m = self.members[body["device_id"]]
+                m["control"] = "control" in body["roles"]
+                m["changes"].append((seq, m["control"]))
+            elif action == "recovery_approve":
+                m = self.members[self.recoveries[body["target"]]]
+                m["status"], m["entered"] = "active", seq
+            elif action == "recovery_veto":
+                self.members[self.recoveries[body["target"]]]["status"] = "cancelled"
+            elif action == "add_host":
+                host = body["host"]
+                self.hosts[host["host_id"]] = {"gen": host["host_trust_gen"], "removed": False}
+                self.enc_keys.pop(host["host_id"], None)
+            elif action == "remove_host":
+                self.hosts[body["host_id"]]["removed"] = True
+                self.enc_keys.pop(body["host_id"], None)
+            elif action == "host_enc_key":
+                self.enc_keys[body["host_id"]] = (b64u_decode(body["enc_key"]["pub"]), body["host_trust_gen"])
+        if wait_ended:
+            # The host clock moved past every pending recovery's 24 h wait:
+            # each takes effect at this list's head (security review L2).
+            for m in self.members.values():
+                if m["status"] == "pending":
+                    m["status"], m["entered"] = "active", self.head
+
+
+def native_verdict(wire, lst, receiver, receiver_keys, generated, now):
+    """The receiver's verdict on a native envelope (§1.8, checks 1 to 6),
+    from the spec: (verdict, plaintext an open or a read refusal gives)."""
+    body = wire.get("body")
+
+    def refused(reason):
+        return {"verdict": "refused", "reason": reason, "evidence": mail_evidence(wire)}, None
+
+    def authenticated(reason, task=None):
+        v = {"verdict": "refused_authenticated", "object_id": body["id"], "reason": reason,
+             "device_id": body["sender"]["device_id"]}
+        if task is not None:
+            # What a closed record needs: the ids read and the body's
+            # expiry, never the task that failed (review of row 2, L3).
+            v["closed"] = {"task_id": task["task_id"], "workflow_id": task["workflow_id"], "expires_at": body["expires_at"]}
+        return v, None
+
+    # 1. A host's object is another kind; then the strict reading and pin.
+    if isinstance(body, dict) and body.get("type") in MAIL_LABELS:
+        return refused("wrong_kind")
+    if not native_well_formed(wire):
+        return refused("malformed")
+    if (body["account_id"], body["genesis_hash"]) != (lst.account_id, lst.genesis_hash):
+        return refused("pin_mismatch")
+    # 2. The recipient: this host, its generation, a key it accepts (beyond
+    # this head, one it made may come).
+    r = body["recipient"]
+    if r["host_id"] != receiver["host_id"]:
+        return refused("not_for_this_host")
+    if r["host_trust_gen"] != receiver["host_trust_gen"]:
+        return refused("recipient_generation_not_current")
+    head = body["signed_at_head"]
+    ahead = head["seq"] > lst.head
+    secret = receiver_keys.get(r["enc_kid"])
+    if secret is None and not ahead:
+        return refused("enc_key_not_accepted")
+    may_wait_for_key = secret is not None or r["enc_kid"] in generated
+    # 3. The sender: its one key when the list holds it (an add's or an
+    # approved recovery_add's); a service or a removed member settled at
+    # any head.
+    device = body["sender"]["device_id"]
+    m = lst.members.get(device)
+    settled = None
+    if m is not None and not m["native"]:
+        settled = "not_a_native"
+    elif m is not None and m["status"] == "removed":
+        settled = "removed_sender"
+    elif m is not None and m["status"] == "cancelled":
+        # A cancelled recovery_add is final (security review L3).
+        settled = "sender_not_active"
+    held = m if m is not None and m["entered"] is not None else None
+    sig = b64u_decode(wire["sig"])
+    signing_input = native_signing_input(body)
+    enc_bytes, ct = b64u_decode(wire["enc"]), b64u_decode(wire["ct"])
+    intact = sha256(enc([enc_bytes, ct])).hex() == body["sealed_hash"]
+    if ahead:
+        if settled:
+            return refused(mail_times(body, now) or settled)
+        reason = mail_times(body, now)
+        if reason:
+            return refused(reason)
+        if held is not None and not verify(held["alg"], held["pub"], sig, signing_input):
+            return refused("bad_signature")
+        if held is not None and not intact:
+            return refused("sealed_hash_mismatch")
+        if not may_wait_for_key:
+            return refused("enc_key_not_accepted")
+        return {"verdict": "pending", "device_id": device}, None
+    if m is None:
+        return refused("unknown_sender")
+    if settled:
+        return refused(settled)
+    if m["status"] != "active" or held is None:
+        return refused("sender_not_active")
+    if m["named"] > head["seq"]:
+        return refused("signed_at_head_before_member")
+    if lst.hashes.get(head["seq"]) != head["hash"]:
+        return refused("signed_at_head_wrong_hash")
+    # 4. The signature with the member's key, and the sealed part it names.
+    if not verify(m["alg"], m["pub"], sig, signing_input):
+        return refused("bad_signature")
+    if not intact:
+        return refused("sealed_hash_mismatch")
+    # 5. The times (authenticated from here on).
+    reason = mail_times(body, now)
+    if reason:
+        return authenticated(reason)
+    # 6. The open, the strict reading, then what the plaintext says. A
+    # sealed part whose plaintext would be over the bound (ct less its tag)
+    # isn't opened.
+    if len(ct) - 16 > MAX_NATIVE_PLAINTEXT_BYTES:
+        return authenticated("plaintext_too_large")
+    try:
+        plain = hpke_open(secret, enc_bytes, ct, native_seal_info(body))
+    except Exception:
+        return authenticated("open_failed")
+    reason, value = native_plaintext(plain)
+    if reason:
+        return authenticated(reason)
+    reason = native_says(value, body)
+    if reason:
+        # A plaintext that contradicts its body is kept by no one (M1).
+        return authenticated(reason, None if reason == "plaintext_mismatch" else value["task"])
+    # The plaintext read: a task's pad dropped.
+    return {"verdict": "open", "sender": "member:" + device}, jcs(value).encode()
+
+
+def native_standing_of(lst, device, signed_seq):
+    """§3.3 step 2: an active native holding control at the head and at every
+    head since signed_seq; a recovery_add's member from its approval."""
+    if signed_seq > lst.head:
+        return "signed_at_head_ahead"
+    m = lst.members.get(device)
+    if m is None:
+        return "unknown_sender"
+    if not m["native"]:
+        return "not_a_native"
+    if m["status"] == "removed":
+        return "removed_sender"
+    if m["status"] != "active" or m["entered"] is None:
+        return "sender_not_active"
+    if m["entered"] > signed_seq:
+        return "signed_at_head_before_member"
+    if not m["control"]:
+        return "no_control"
+    control = m["entered_control"]
+    for seq, holds in m["changes"]:
+        if seq <= signed_seq:
+            control = holds
+        elif not holds:
+            return "control_lapsed"
+    return "holds" if control else "control_lapsed"
+
+
+def native_recipient_of(lst, host_id, keys):
+    """§1.3: the host's newest generation and current host_enc_key."""
+    host = lst.hosts.get(host_id)
+    if host is None:
+        return {"reason": "unknown_host"}
+    if host["removed"]:
+        return {"reason": "host_removed"}
+    key = lst.enc_keys.get(host_id)
+    if key is None or key[1] != host["gen"]:
+        return {"reason": "no_host_enc_key"}
+    name = keys.name_of(key[0])
+    return {"host_id": host_id, "host_trust_gen": host["gen"], "enc_kid": enc_kid(key[0]),
+            "key": name[: -len("/enc")] if name and name.endswith("/enc") else name}
+
+
+def native_claim(expect, wire):
+    """§1.9: only a verified, intact copy claims (device_id, id), with its
+    sealed_hash."""
+    if expect["verdict"] == "open":
+        device = expect["sender"][len("member:"):]
+    elif expect["verdict"] == "refused_authenticated":
+        device = expect["device_id"]
+    else:
+        return None
+    return device, wire["body"]["id"], wire["body"]["sealed_hash"]
+
+
+def native_relation(first, then):
+    if first is None or then is None:
+        return "no_claim"
+    if first[:2] != then[:2]:
+        return "distinct"
+    return "duplicate" if first[2] == then[2] else "id_reused"
+
+
+NATIVE_REASONS = [
+    "wrong_kind", "malformed", "pin_mismatch",
+    "not_for_this_host", "recipient_generation_not_current", "enc_key_not_accepted",
+    "unknown_sender", "not_a_native", "removed_sender", "sender_not_active",
+    "signed_at_head_before_member", "signed_at_head_wrong_hash",
+    "bad_signature", "sealed_hash_mismatch",
+    "bad_times", "lifetime_too_long", "expired", "created_too_far_ahead",
+    "open_failed", "plaintext_null", "plaintext_too_large", "plaintext_malformed",
+    "plaintext_mismatch", "attachments_not_allowed", "invalid_task",
+]
+NATIVE_STANDING_REASONS = [
+    "signed_at_head_ahead", "unknown_sender", "not_a_native", "removed_sender",
+    "sender_not_active", "signed_at_head_before_member", "no_control", "control_lapsed",
+]
+
+
+def check_native_envelope(file, data, report, context):
+    """A native member's sealed object (designs/offline-tasks.md §1;
+    host-work-v1 §11.5 "Native envelopes"). The entries: chained on log L,
+    hashed, signed by dev-mac (a recovery_add by the genesis recovery key),
+    each enc_sig by the host. Each object: its body's jcs and size, the
+    signing input, the signature (by the key it names: P-256 low S or
+    Ed25519; by nobody over a body changed after signing), info from the
+    body's ten fields, sealed_hash, the open with the recipient key, the
+    plaintext and its bound, the seal again from ikmE to the same bytes, and
+    a builder's plaintext read strictly. Each check: the verdict and reason
+    (an authenticated refusal's device, and whether it read the plaintext)
+    derived from the bytes, the device list (L + chain) and the receiver,
+    written here from the spec, and the plaintext an open gives; a host's
+    reader (open_envelope) given a native's object. The claims, the
+    standings and the recipients, derived the same way."""
+    keys = context["keys"]
+    mlog = context["membership_log"]
+    log_l = mlog["log"]
+    account_id, genesis = data["account_id"], data["genesis_hash"]
+    entries = {v["label"]: v for v in data["entries"]}
+    objects = {v["label"]: v for v in data["objects"]}
+    dev_mac = b64u_decode(log_l[0]["entry"]["body"]["member"]["auth_key"]["pub"])
+    recovery_key = keys.public("recovery", "sign")
+    # The mailbox calls' put checks read their lists from these entries.
+    context["native_entries"] = entries
+
+    with report.case(file, "account") as case:
+        case.equal((account_id, genesis), (mlog["account_id"], mlog["genesis_hash"]), "log L's account and genesis")
+        case.check(len(entries) == len(data["entries"]) and len(objects) == len(data["objects"]), "labels used once")
+
+    def chain_of(labels):
+        return log_l + [entries[label] for label in labels]
+
+    for vector in data["entries"]:
+        with report.case(file, vector["label"]) as case:
+            body = vector["entry"]["body"]
+            before = chain_of(vector["chain"])
+            text = jcs(body)
+            case.equal(sha256(enc(["atem-membership-hash-v1", text])).hex(), vector["entry_hash"], "entry_hash")
+            case.equal((body["seq"], body["prev_hash"]), (len(before) + 1, before[-1]["entry_hash"]), "follows L + chain")
+            signing_input = enc(["atem-membership-entry-v1", text])
+            sig = b64u_decode(vector["entry"]["sig"])
+            if body["signer"] == "recovery":
+                case.equal(body["action"], "recovery_add", "the recovery key signs a recovery_add")
+                case.check(verify("ed25519", recovery_key, sig, signing_input), "ed25519 signature by the genesis recovery key")
+            else:
+                case.equal(body["signer"], "dev-mac", "signer")
+                case.check(verify("p256", dev_mac, sig, signing_input), "p256 signature by dev-mac")
+            if body["action"] in ("add", "recovery_add"):
+                m = body["member"]
+                name = m["device_id"]
+                case.equal(b64u_decode(m["auth_key"]["pub"]), keys.public(name, "auth"), f"{name}'s auth key")
+            if body["action"] == "host_enc_key":
+                hosts = MailList(account_id, genesis, before)
+                enc_pub = b64u_decode(body["enc_key"]["pub"])
+                gen, host_key = hosts.current[body["host_id"]]
+                case.equal(gen, body["host_trust_gen"], "the host's newest generation")
+                enc_input = enc(["atem-host-enc-key-v1", account_id, unhex(genesis), body["host_id"], u64(body["host_trust_gen"]), enc_pub])
+                case.check(verify("ed25519", host_key, b64u_decode(body["enc_sig"]), enc_input), "enc_sig by the host's key")
+
+    def key_of(name_part):
+        name, part = name_part.split("/")
+        return keys.keys[name][part].get("alg", "ed25519"), keys.public(name, part)
+
+    plaintexts = {}
+    for vector in data["objects"]:
+        label = vector["label"]
+        with report.case(file, label) as case:
+            wire = vector["object"]
+            body = wire["body"]
+            native = vector["kind"] == "native"
+            case.equal(body["type"], NATIVE_TYPE if native else "atem-envelope", "kind")
+            text = jcs(body)
+            case.equal(text, vector["jcs"], "jcs")
+            case.check(len(text.encode()) <= MAX_BODY_BYTES, "body within 4096 bytes")
+            signing_input = native_signing_input(body) if native else mail_signing_input(body)
+            case.equal(signing_input.hex(), vector["signing_input_hex"], "signing input")
+            size = len(mail_wire_bytes(wire))
+            case.check(size <= MAX_MAIL_OBJECT_BYTES, f"{size} bytes on the wire, within a 512 KiB mailbox call")
+            sig = b64u_decode(wire["sig"])
+            if "signed_with" in vector:
+                alg, public = key_of(vector["signed_with"])
+                case.check(verify(alg, public, sig, signing_input), f"{alg} signature by {vector['signed_with']}")
+            if "edited_from" in vector:
+                source = objects[vector["edited_from"]]
+                case.equal(wire["sig"], source["object"]["sig"], f"{source['label']}'s signature")
+                if body != source["object"]["body"]:
+                    alg, public = key_of(source["signed_with"])
+                    case.check(not verify(alg, public, sig, signing_input), "it signs another body")
+            if "sealed_from" in vector:
+                source = objects[vector["sealed_from"]]["object"]
+                case.equal((wire["enc"], wire["ct"]), (source["enc"], source["ct"]), f"{vector['sealed_from']}'s sealed part")
+            sealed = vector.get("sealed")
+            if sealed is None:
+                continue
+            to = sealed["to"]
+            case.equal(enc_kid(keys.public(to, "enc")), body["recipient"]["enc_kid"], f"enc_kid of {to}")
+            info = native_seal_info(body)
+            case.equal(info.hex(), sealed["info_hex"], "seal info from the body's ten fields")
+            enc_bytes, ct = b64u_decode(wire["enc"]), b64u_decode(wire["ct"])
+            sealed_hash = sha256(enc([enc_bytes, ct])).hex()
+            case.equal((sealed_hash, sealed_hash), (sealed["sealed_hash"], body["sealed_hash"]), "sealed_hash = SHA-256(enc([enc, ct]))")
+            ikm = sha256(enc(["atem-r9-test-ikm", sealed["ikm_label"]]))
+            case.equal(ikm.hex(), sealed["ikmE_hex"], "ikmE from its label")
+            plain = hpke_open(unhex(keys.keys[to]["enc"]["secret_hex"]), enc_bytes, ct, info)
+            if "plaintext" in sealed:
+                case.equal(plain.decode(), sealed["plaintext"], f"opens for {to}")
+            else:
+                case.equal((len(plain), sha256(plain).hex()), (sealed["plaintext_bytes"], sealed["plaintext_sha256"]), f"opens for {to}: its length and SHA-256")
+            case.equal(hpke_seal(keys.public(to, "enc"), info, plain, ikm), (enc_bytes, ct), "sealed again from ikmE: the same enc and ct")
+            plaintexts[label] = plain
+            at_bound = {"complete_max": 0, "complete_over": 1}
+            if label in at_bound:
+                case.equal(len(plain), MAX_NATIVE_PLAINTEXT_BYTES + at_bound[label], "the plaintext at the bound")
+            if vector["built"]:
+                reason, value = native_plaintext(plain)
+                case.equal((reason, value is not None and native_says(value, body)), (None, None), "a builder's plaintext: strict, canonical, what it says the body's")
+                if native and value is not None:
+                    # Review of row 2: a task's object over 4 KiB with the
+                    # fewest spaces of pad, at least one; a stop unpadded.
+                    raw = json.loads(plain)
+                    case.equal(native_object_bytes(body, len(plain)), size, "the object's size from its parts")
+                    if value["kind"] != "task":
+                        case.check("pad" not in raw, "a stop is never padded")
+                    elif "pad" in raw:
+                        pad = raw["pad"]
+                        case.check(pad != "" and set(pad) == {" "}, "a pad of spaces")
+                        raw["pad"] = pad[:-1]
+                        if raw["pad"] == "":
+                            del raw["pad"]
+                        less = native_object_bytes(body, len(jcs(raw).encode()))
+                        case.check(size > NATIVE_RESERVED_OBJECT_BYTES >= less, f"padded over 4 KiB with the fewest spaces: {size}, {less} with one fewer")
+                    else:
+                        case.check(size > NATIVE_RESERVED_OBJECT_BYTES, f"a task over 4 KiB unpadded: {size}")
+
+    for check in data["checks"]:
+        with report.case(file, f"check {check['label']}") as case:
+            receiver = check["receiver"]
+            receiver_keys = {enc_kid(keys.public(name, "enc")): unhex(keys.keys[name]["enc"]["secret_hex"]) for name in receiver["keys"]}
+            generated = {enc_kid(keys.public(name, "enc")) for name in receiver["generated"]}
+            wire = objects[check["object"]]["object"]
+            chain = chain_of(check["chain"])
+            if check["call"] == "open_native_envelope":
+                lst = NativeList(account_id, genesis, chain, check.get("wait_ended", False))
+                got, plain = native_verdict(wire, lst, receiver, receiver_keys, generated, check["now"])
+            else:
+                hosts = MailList(account_id, genesis, chain)
+                got, plain = mail_verdict(wire, check["call"], hosts, receiver_keys, generated, receiver, check["now"], None)
+            case.equal(got, check["expect"], f"{check['call']} on L + {len(check['chain'])}: {got['verdict']} {got.get('reason', '')}")
+            if plain is not None:
+                sealed_plain = json.loads(plaintexts[check["object"]])
+                sealed_plain.pop("pad", None)
+                case.equal(plain, jcs(sealed_plain).encode(), "the plaintext the object sealed, a task's pad dropped")
+
+    checks = {c["label"]: c for c in data["checks"]}
+    for claim in data["claims"]:
+        with report.case(file, f"claim {claim['label']}") as case:
+            first, then = checks[claim["first"]], checks[claim["then"]]
+            got = native_relation(
+                native_claim(first["expect"], objects[first["object"]]["object"]),
+                native_claim(then["expect"], objects[then["object"]]["object"]),
+            )
+            case.equal(got, claim["expect"], f"{claim['first']} then {claim['then']}")
+
+    for standing in data["standings"]:
+        with report.case(file, f"standing {standing['label']}") as case:
+            lst = NativeList(account_id, genesis, chain_of(standing["chain"]), standing.get("wait_ended", False))
+            got = native_standing_of(lst, standing["device_id"], standing["signed_seq"])
+            case.equal(got, standing["expect"], f"{standing['device_id']} signed at {standing['signed_seq']}")
+
+    for recipient in data["recipients"]:
+        with report.case(file, f"recipient {recipient['label']}") as case:
+            lst = NativeList(account_id, genesis, chain_of(recipient["chain"]))
+            case.equal(native_recipient_of(lst, recipient["host_id"], keys), recipient["expect"], recipient["host_id"])
+
+    with report.case(file, "coverage") as case:
+        reasons = {c["expect"].get("reason") for c in data["checks"]} - {None}
+        case.check(set(NATIVE_REASONS) <= reasons, f"every reason of the checks ({len(reasons)})", f"missing {sorted(set(NATIVE_REASONS) - reasons)}")
+        case.equal({c["expect"]["verdict"] for c in data["checks"]}, {"open", "pending", "refused", "refused_authenticated"}, "every verdict")
+        standings = {s["expect"] for s in data["standings"]}
+        case.equal(standings, set(NATIVE_STANDING_REASONS) | {"holds"}, "every standing")
+        recipients = {r["expect"].get("reason") for r in data["recipients"]} - {None}
+        case.equal(recipients, {"unknown_host", "host_removed", "no_host_enc_key"}, "every recipient refusal")
+        case.equal({c["expect"] for c in data["claims"]}, {"duplicate", "id_reused", "distinct", "no_claim"}, "every claim relation")
+        kinds = set()
+        for v in data["objects"]:
+            text = v.get("sealed", {}).get("plaintext")
+            if v["built"] and text is not None:
+                value = json.loads(text)
+                kinds.add(value["kind"] + ("+rollback" if "rollback" in value else ""))
+        case.equal(kinds, {"task", "cancel", "interrupt", "interrupt+rollback", "complete"}, "a built object of every kind")
+        algs = {key_of(objects[c["object"]]["signed_with"])[0] for c in data["checks"] if c["expect"]["verdict"] == "open"}
+        case.equal(algs, {"p256", "ed25519"}, "opens signed by a P-256 and an Ed25519 native")
 
 
 # ------------------------------------------------ r9-vectors-station-calls
@@ -3939,6 +4656,16 @@ MAILBOX_TO_HOST = [
 ]
 MAILBOX_PUT_CODES = ["quota", "id_reused", "expired", "forbidden"]
 MAILBOX_ID_LABEL = "atem-reference-mailbox-id-v1"
+# Natives' mailboxes (designs/offline-tasks.md §2): their own ids, quotas
+# and a reserve within each limit for objects of at most 4 KiB.
+NATIVE_MAILBOX_ID_LABEL = "atem-reference-native-mailbox-id-v1"
+NATIVE_RESERVED_OBJECT_BYTES = 4 * 1024
+NATIVE_RESERVE_DIVISOR = 16
+NATIVE_QUOTAS = {
+    "sender": {"objects": 64, "bytes": 16 * 1024 * 1024},
+    "receiver": {"objects": 256, "bytes": 64 * 1024 * 1024},
+    "account": {"objects": 512, "bytes": 128 * 1024 * 1024},
+}
 # A put's object, as received, is at most 512 KiB less a page's own fields
 # with every number at its largest (rules 4 and 9; Atem's reading): checked
 # against the file's max_served_object_bytes, computed here.
@@ -3946,9 +4673,10 @@ UUID_V4_EXAMPLE = "9d2f6c1e-3b4a-4c5d-8e6f-7a8b9c0d1e2f"  # any lowercase UUID v
 
 
 def mailbox_object_ok(obj):
-    """A put's object: check 1's reading of an envelope or a result (exact
-    fields, a sealed part of the right shape) and a base64url signature."""
-    if not mail_well_formed(obj):
+    """A put's object: check 1's reading of an envelope or a result, or of a
+    native's envelope (exact fields, a sealed part of the right shape), and
+    a base64url signature."""
+    if not (mail_well_formed(obj) or native_well_formed(obj)):
         return False
     try:
         b64u_decode(obj["sig"])
@@ -4111,9 +4839,11 @@ def read_mailbox(text, reader, served):
         return None, refused.code
 
 
-def read_heads_with(text, mailbox):
+def read_heads_with(text, mailbox, native=False):
     """§11.4's heads (256 KiB), with the calling host's mailbox head read
-    only when `mailbox` (rule 6): ({mailbox} or {}, None), or (None, code)."""
+    only when `mailbox` (rule 6) and its native mailbox head only when
+    `native` (designs/offline-tasks.md §2.4): ({mailbox?, native_mailbox?},
+    None), or (None, code)."""
     try:
         if len(text.encode("utf-8")) > RELAY_MAX_BYTES:
             raise Refused("too_large")
@@ -4123,14 +4853,17 @@ def read_heads_with(text, mailbox):
             raise Refused("not_strict")
         if not (isinstance(value, dict) and value.get("type") == "relay" and value.get("op") == "heads"):
             raise Refused("wrong_message")
-        _relay_exact(value, ["type", "op", "feeds", "membership"] + (["mailbox"] if mailbox else []))
-        _read_heads({k: v for k, v in value.items() if k != "mailbox"})
-        if "mailbox" not in value:
-            return {}, None
-        m = _relay_exact(value["mailbox"], ["mailbox_id", "head"])
-        _relay_uuid4(_relay_text(m, "mailbox_id"))
-        _relay_uint(m, "head")
-        return {"mailbox": m}, None
+        extra = (["mailbox"] if mailbox else []) + (["native_mailbox"] if native else [])
+        _relay_exact(value, ["type", "op", "feeds", "membership"] + extra)
+        _read_heads({k: v for k, v in value.items() if k not in ("mailbox", "native_mailbox")})
+        accepts = {}
+        for key in ("mailbox", "native_mailbox"):
+            if key in value:
+                m = _relay_exact(value[key], ["mailbox_id", "head"])
+                _relay_uuid4(_relay_text(m, "mailbox_id"))
+                _relay_uint(m, "head")
+                accepts[key] = m
+        return accepts, None
     except Refused as refused:
         return None, refused.code
 
@@ -4139,10 +4872,11 @@ def mailbox_fill(recipe):
     return recipe["prefix"] + recipe["fill"] * recipe["count"] + recipe["suffix"]
 
 
-def mailbox_id_of(seed, account_id, genesis, host_id, host_trust_gen, n):
+def mailbox_id_of(seed, account_id, genesis, host_id, host_trust_gen, n, label=MAILBOX_ID_LABEL):
     """The reference mailbox's minted id: the first 16 bytes of SHA-256 over
-    its fields, as a lowercase UUID v4."""
-    b = bytearray(sha256(enc([MAILBOX_ID_LABEL, seed, account_id, genesis, host_id, u64(host_trust_gen), u64(n)]))[:16])
+    its fields, as a lowercase UUID v4 (a native mailbox's under its own
+    label)."""
+    b = bytearray(sha256(enc([label, seed, account_id, genesis, host_id, u64(host_trust_gen), u64(n)]))[:16])
     b[6] = (b[6] & 0x0F) | 0x40
     b[8] = (b[8] & 0x3F) | 0x80
     h = b.hex()
@@ -4159,23 +4893,29 @@ class MailStation:
     positions; done and sync from a current host on its own mailbox only;
     expiry by the clock; resets."""
 
-    def __init__(self, data, scenario):
+    def __init__(self, data, scenario, keys):
         link = data["link"]
         self.account, self.genesis = link["account_id"], link["genesis_hash"]
         self.seed = unhex(data["seed_hex"])
         self.quotas = scenario["quotas"]
+        self.native_quotas = scenario.get("native_quotas", NATIVE_QUOTAS)
         self.hosts = {h["host_id"]: h["host_trust_gen"] for h in scenario["hosts"]}
+        self.keys = keys
+        self.natives = natives_of(keys, scenario.get("natives", []))
         self.max_served = data["max_served_object_bytes"]
         self.lifetime = data["max_lifetime_ms"]
         self.heads_base = relay_parse(data["heads_base"])
-        self.boxes = {}  # (host_id, gen) -> {"id", "head", "stored": {position: entry}}
+        # (kind, host_id, gen) -> {"id", "head", "stored": {position: entry}};
+        # kind "host" (host senders') or "native" (natives', §2.1).
+        self.boxes = {}
         self.minted = {}
         self.dropped = 0
 
     def mint(self, key):
         n = self.minted.get(key, 0)
         self.minted[key] = n + 1
-        return mailbox_id_of(self.seed, self.account, unhex(self.genesis), key[0], key[1], n)
+        label = NATIVE_MAILBOX_ID_LABEL if key[0] == "native" else MAILBOX_ID_LABEL
+        return mailbox_id_of(self.seed, self.account, unhex(self.genesis), key[1], key[2], n, label)
 
     def box(self, key):
         if key not in self.boxes:
@@ -4186,8 +4926,8 @@ class MailStation:
         for b in self.boxes.values():
             b["stored"] = {p: e for p, e in b["stored"].items() if e["expires_at"] > now}
 
-    def usage(self, keep):
-        entries = [e for k, b in self.boxes.items() for e in b["stored"].values() if keep(k, e)]
+    def usage(self, kind, keep):
+        entries = [e for k, b in self.boxes.items() if k[0] == kind for e in b["stored"].values() if keep(k, e)]
         return len(entries), sum(e["bytes"] for e in entries)
 
     def over(self, used, quota, size):
@@ -4202,10 +4942,16 @@ class MailStation:
         op = value["op"]
         if op == "mailbox_put":
             return self.put(caller, value, put_object_bytes(text), now)
-        key = (caller["host_id"], caller["host_trust_gen"])
-        own = self.boxes.get(key)
-        # Only a current host, and only its own mailbox (rule 1).
-        if own is None or own["id"] != value["mailbox_id"] or self.hosts.get(key[0]) != key[1]:
+        host = (caller["host_id"], caller["host_trust_gen"])
+        # Only a current host, and only one of its own two mailboxes (rule
+        # 1; designs/offline-tasks.md §2.4).
+        own = None
+        if self.hosts.get(host[0]) == host[1]:
+            for kind in ("host", "native"):
+                b = self.boxes.get((kind,) + host)
+                if b is not None and b["id"] == value["mailbox_id"]:
+                    own = b
+        if own is None:
             refusal = op + "_refused"
             return {"outcome": "refused", "op": refusal}, compact_ijson({"type": "relay", "op": refusal, "code": "forbidden"})
         if op == "mailbox_done":
@@ -4236,6 +4982,9 @@ class MailStation:
         def refuse(code):
             return {"outcome": "put_refused", "code": code}, answer("mailbox_put_refused", code=code)
 
+        # A native's object on a host link: never a host's (§2.1).
+        if body["type"] == NATIVE_TYPE:
+            return refuse("forbidden")
         sender, recipient = body["sender"], body["recipient"]
         if (
             self.hosts.get(caller["host_id"]) != caller["host_trust_gen"]
@@ -4247,41 +4996,80 @@ class MailStation:
         created, expires = body["created_at"], body["expires_at"]
         if now >= expires or expires <= created or expires - created > self.lifetime:
             return refuse("expired")
+        rkey = ("host", recipient["host_id"], recipient["host_trust_gen"])
+        quotas = self.quotas
+        return self.store(rkey, caller["host_id"], obj, size, quotas, refuse, answer, lambda q, n: q)
+
+    def store(self, rkey, sender, obj, size, quotas, refuse, answer, room):
+        """The key (sender, id) in the recipient's mailbox, the quotas (each
+        limit's `room` for an object of `size`), then stored."""
+        body = obj["body"]
         object_hash = mail_evidence(obj)
-        rkey = (recipient["host_id"], recipient["host_trust_gen"])
         held = self.boxes.get(rkey, {"stored": {}})["stored"]  # only a store mints a mailbox
         for position, e in held.items():
-            if (e["sender"], e["id"]) == (caller["host_id"], body["id"]):
+            if (e["sender"], e["id"]) == (sender, body["id"]):
                 if e["object_hash"] == object_hash:
                     return {"outcome": "already_stored", "position": position}, answer("mailbox_stored")
                 return refuse("id_reused")
+        kind = rkey[0]
         if (
-            self.over(self.usage(lambda k, e: e["sender"] == caller["host_id"]), self.quotas["sender"], size)
-            or self.over(self.usage(lambda k, e: k == rkey), self.quotas["receiver"], size)
-            or self.over(self.usage(lambda k, e: True), self.quotas["account"], size)
+            self.over(self.usage(kind, lambda k, e: e["sender"] == sender), room(quotas["sender"], size), size)
+            or self.over(self.usage(kind, lambda k, e: k == rkey), room(quotas["receiver"], size), size)
+            or self.over(self.usage(kind, lambda k, e: True), room(quotas["account"], size), size)
         ):
             return refuse("quota")
         box = self.box(rkey)
         box["head"] += 1
         box["stored"][box["head"]] = {
-            "position": box["head"], "sender": caller["host_id"], "id": body["id"],
-            "object_hash": object_hash, "bytes": size, "expires_at": expires, "object": obj,
+            "position": box["head"], "sender": sender, "id": body["id"],
+            "object_hash": object_hash, "bytes": size, "expires_at": body["expires_at"], "object": obj,
         }
         return {"outcome": "stored", "position": box["head"]}, answer("mailbox_stored")
 
-    def heads(self, caller, host_senders, now):
+    def native_put(self, text, now):
+        """A phone's put over its carrier (§2.2): the shared reader, then
+        native_put_refusal on the Station's natives and hosts, then the key
+        (device_id, id) in the recipient's native mailbox and natives'
+        quotas, each keeping its reserve."""
+        self.expire(now)
+        value, code = read_mailbox(text, "to_station", self.max_served)
+        if code is None and value["op"] != "mailbox_put":
+            code = "wrong_message"
+        if code:
+            self.dropped += 1
+            return {"outcome": "dropped", "why": code}, None
+        obj, rid = value["object"], value["request_id"]
+        body = obj["body"]
+
+        def answer(op, **more):
+            return compact_ijson(dict({"type": "relay", "op": op, "request_id": rid, "id": body["id"]}, **more))
+
+        def refuse(code):
+            return {"outcome": "put_refused", "code": code}, answer("mailbox_put_refused", code=code)
+
+        refusal = native_put_refusal(obj, (self.account, self.genesis), self.hosts, self.natives, now, self.lifetime)
+        if refusal:
+            return refuse(refusal)
+        r = body["recipient"]
+        rkey = ("native", r["host_id"], r["host_trust_gen"])
+        size = put_object_bytes(text)
+        return self.store(rkey, body["sender"]["device_id"], obj, size, self.native_quotas, refuse, answer, native_room)
+
+    def heads(self, caller, host_senders, now, native_mail=False):
         self.expire(now)
         message = dict(self.heads_base)
         outcome = {"outcome": "heads"}
-        if host_senders:
-            box = self.box((caller["host_id"], caller["host_trust_gen"]))
-            message["mailbox"] = outcome["mailbox"] = {"mailbox_id": box["id"], "head": box["head"]}
+        host = (caller["host_id"], caller["host_trust_gen"])
+        for kind, key, announced in (("host", "mailbox", host_senders), ("native", "native_mailbox", native_mail)):
+            if announced:
+                box = self.box((kind,) + host)
+                message[key] = outcome[key] = {"mailbox_id": box["id"], "head": box["head"]}
         return outcome, compact_ijson(message)
 
-    def reset(self, host_id, gen, how):
-        box = self.boxes[(host_id, gen)]
+    def reset(self, host_id, gen, how, kind="host"):
+        box = self.boxes[(kind, host_id, gen)]
         if how == "new_mailbox":
-            self.boxes[(host_id, gen)] = {"id": self.mint((host_id, gen)), "head": 0, "stored": {}}
+            self.boxes[(kind, host_id, gen)] = {"id": self.mint((kind, host_id, gen)), "head": 0, "stored": {}}
         else:
             back = how["head_back"]
             assert back < box["head"], "a head below the mailbox's"
@@ -4289,16 +5077,60 @@ class MailStation:
             box["head"] = back
 
     def state(self):
-        return {
-            "dropped": self.dropped,
-            "mailboxes": [
+        def listed(kind):
+            return [
                 {
-                    "host_id": k[0], "host_trust_gen": k[1], "mailbox_id": b["id"], "head": b["head"],
+                    "host_id": k[1], "host_trust_gen": k[2], "mailbox_id": b["id"], "head": b["head"],
                     "stored": [{f: e[f] for f in ("position", "sender", "id", "object_hash", "bytes", "expires_at")} for _, e in sorted(b["stored"].items())],
                 }
                 for k, b in sorted(self.boxes.items())
-            ],
-        }
+                if k[0] == kind
+            ]
+
+        state = {"dropped": self.dropped, "mailboxes": listed("host")}
+        if listed("native"):
+            state["native_mailboxes"] = listed("native")
+        return state
+
+
+def native_room(quota, size):
+    """The part of a natives' limit an object of `size` (as received) may
+    use (§2.3): all of it for one of at most 4 KiB; for a larger one, the
+    limit less its reserve, objects // 16 objects and that many x 4 KiB of
+    bytes."""
+    if size <= NATIVE_RESERVED_OBJECT_BYTES:
+        return quota
+    reserve = quota["objects"] // NATIVE_RESERVE_DIVISOR
+    return {"objects": quota["objects"] - reserve, "bytes": max(0, quota["bytes"] - reserve * NATIVE_RESERVED_OBJECT_BYTES)}
+
+
+def natives_of(keys, devices):
+    """The Station's natives holding control: each device's auth key."""
+    return {d: (keys.keys[d]["auth"]["alg"], keys.public(d, "auth")) for d in devices}
+
+
+def native_put_refusal(obj, account, hosts, natives, now, lifetime):
+    """§2.2's checks of a phone's put, written here: forbidden unless a
+    native's object of this account, from a native that may put whose key
+    signed it, intact, to a current host at that generation; then expired
+    (its times, or created more than 60 s ahead of the Station's clock).
+    None when it passes."""
+    body = obj["body"]
+    if body.get("type") != NATIVE_TYPE:
+        return "forbidden"
+    key = natives.get(body["sender"]["device_id"])
+    signed = key is not None and verify(key[0], key[1], b64u_decode(obj["sig"]), native_signing_input(body))
+    intact = sha256(enc([b64u_decode(obj["enc"]), b64u_decode(obj["ct"])])).hex() == body["sealed_hash"]
+    r = body["recipient"]
+    if (body["account_id"], body["genesis_hash"]) != account or not signed or not intact or hosts.get(r["host_id"]) != r["host_trust_gen"]:
+        return "forbidden"
+    created, expires = body["created_at"], body["expires_at"]
+    if now >= expires or expires <= created or expires - created > lifetime:
+        return "expired"
+    # Review of row 2, L2: no far-future object holds a quota.
+    if created > now + MAX_CREATED_AHEAD_MS:
+        return "expired"
+    return None
 
 
 def check_mailbox_calls(file, data, report, context):
@@ -4333,6 +5165,38 @@ def check_mailbox_calls(file, data, report, context):
             case.equal(v["object_hash"], mail_evidence(obj), "object_hash")
             case.equal(v["bytes"], len(compact_ijson(obj).encode()), "its compact JSON's length")
             hashes[v["label"]] = v["object_hash"]
+
+    native_hashes = {}
+    for v in data["native_objects"]:
+        with report.case(file, f"native object {v['label']}") as case:
+            obj = v["object"]
+            case.check(native_well_formed(obj), "a native's envelope (check 1)")
+            name, part = v["signed_with"].split("/")
+            alg = keys.keys[name][part]["alg"]
+            case.check(verify(alg, keys.public(name, part), b64u_decode(obj["sig"]), native_signing_input(obj["body"])), f"{alg} signature by {v['signed_with']}")
+            case.equal(v["object_hash"], mail_evidence(obj), "object_hash")
+            case.equal(v["bytes"], len(compact_ijson(obj).encode()), "its compact JSON's length")
+            native_hashes[v["label"]] = v["object_hash"]
+    with report.case(file, "natives' quotas and reserve") as case:
+        case.equal(data["native_quotas"], NATIVE_QUOTAS, "natives' starting figures (offline-tasks.md §2.3)")
+        case.equal(data["native_reserve"], {"reserved_object_bytes": NATIVE_RESERVED_OBJECT_BYTES, "divisor": NATIVE_RESERVE_DIVISOR}, "1/16, objects of at most 4 KiB")
+        case.equal(data["native_mailbox_id_label"], NATIVE_MAILBOX_ID_LABEL, "the native mailbox id's label")
+        sizes = {v["label"]: v["bytes"] for v in data["native_objects"]}
+        case.check(sizes["n1"] <= NATIVE_RESERVED_OBJECT_BYTES < sizes["big1"], f"a small object ({sizes['n1']}) and a large one ({sizes['big1']}) on either side of 4 KiB")
+        case.equal((sizes["stop_4096"], sizes["stop_4097"]), (4096, 4097), "the stops at the line")
+        # Review of row 2: what each carries, opened with its host's key: a
+        # task (every big one) padded over 4 KiB, a stop (a complete) not.
+        objects = {v["label"]: v["object"] for v in data["native_objects"]}
+        for label, v in objects.items():
+            if not (label.startswith("big") or label in ("n1", "stop_4096", "stop_4097")):
+                continue
+            body = v["body"]
+            to = "host-a-enc-1" if body["recipient"]["host_id"] == "host-a" else "host-b-enc-1"
+            plain = json.loads(hpke_open(unhex(keys.keys[to]["enc"]["secret_hex"]), b64u_decode(v["enc"]), b64u_decode(v["ct"]), native_seal_info(body)))
+            if label.startswith("big"):
+                case.check(plain["kind"] == "task" and set(plain.get("pad", "x")) == {" "} and sizes[label] > NATIVE_RESERVED_OBJECT_BYTES, f"{label}: a task padded over 4 KiB")
+            else:
+                case.check(plain["kind"] == "complete" and "pad" not in plain, f"{label}: a stop, unpadded")
 
     for v in data["object_hash"]:
         with report.case(file, f"object_hash {v['name']}") as case:
@@ -4390,7 +5254,7 @@ def check_mailbox_calls(file, data, report, context):
     for v in data["heads"]:
         with report.case(file, f"heads {v['name']}") as case:
             text = mailbox_fill(v["wire_fill"]) if "wire_fill" in v else v["wire"]
-            got, code = read_heads_with(text, v["reader"] == "mailbox")
+            got, code = read_heads_with(text, v["reader"] in ("mailbox", "both"), v["reader"] in ("native_mail", "both"))
             if "code" in v:
                 case.equal(code, v["code"], f"refused by the {v['reader']} reader")
             else:
@@ -4402,17 +5266,21 @@ def check_mailbox_calls(file, data, report, context):
     outcomes = set()
     for scenario in data["scenarios"]:
         with report.case(file, f"scenario {scenario['name']}") as case:
-            station = MailStation(data, scenario)
+            station = MailStation(data, scenario, keys)
             for n, event in enumerate(scenario["events"]):
                 kind = event["event"]
                 got = answer = None
                 if kind == "call":
                     text = event["call"] if "call" in event else mailbox_fill(event["call_fill"])
                     got, answer = station.call(event["caller"], text, event["at"])
+                elif kind == "native_put":
+                    got, answer = station.native_put(event["call"], event["at"])
+                elif kind == "natives":
+                    station.natives = natives_of(keys, event["natives"])
                 elif kind == "heads":
-                    got, answer = station.heads(event["caller"], event["host_senders"], event["at"])
+                    got, answer = station.heads(event["caller"], event["host_senders"], event["at"], event.get("native_mail", False))
                 elif kind == "reset":
-                    station.reset(event["host_id"], event["host_trust_gen"], event["reset"])
+                    station.reset(event["host_id"], event["host_trust_gen"], event["reset"], event.get("kind", "host"))
                 elif kind == "hosts":
                     station.hosts = {h["host_id"]: h["host_trust_gen"] for h in event["hosts"]}
                 elif kind == "tick":
@@ -4433,6 +5301,45 @@ def check_mailbox_calls(file, data, report, context):
             "refused mailbox_sync_refused", "refused mailbox_done_refused", "heads",
         }
         case.check(want <= outcomes, "every outcome", f"missing {sorted(want - outcomes)}")
+        kinds = {e["event"] for sc in data["scenarios"] for e in sc["events"]}
+        case.check({"native_put", "natives"} <= kinds, "natives' puts and the Station's natives moving")
+
+    # The Station's check of a phone's put on its own copy of the device
+    # list (offline-tasks.md §2.2), the list replayed from log L and
+    # r9-vectors-native-envelope's entries.
+    native_entries = context["native_entries"]
+    log_l = context["membership_log"]["log"]
+    account_id, genesis = data["link"]["account_id"], data["link"]["genesis_hash"]
+    checks = set()
+    for v in data["put_checks"]:
+        with report.case(file, f"put check {v['label']}") as case:
+            lst = NativeList(account_id, genesis, log_l + [native_entries[label] for label in v["chain"]])
+            natives = {
+                d: (m["alg"], m["pub"])
+                for d, m in lst.members.items()
+                if m["native"] and m["status"] == "active" and m["control"]
+            }
+            hosts = {h: x["gen"] for h, x in lst.hosts.items() if not x["removed"]}
+            value, code = read_mailbox(v["call"], "to_station", served)
+            if code is None and value["op"] != "mailbox_put":
+                code = "wrong_message"
+            if code:
+                got = {"verdict": "unread", "code": code}
+            else:
+                obj = value["object"]
+                refusal = native_put_refusal(obj, (account_id, genesis), hosts, natives, v["now"], MAX_LIFETIME_MS)
+                if refusal:
+                    got = {"verdict": "refused", "code": refusal}
+                else:
+                    body = obj["body"]
+                    got = {
+                        "verdict": "passed", "device_id": body["sender"]["device_id"], "id": body["id"],
+                        "recipient": {"host_id": body["recipient"]["host_id"], "host_trust_gen": body["recipient"]["host_trust_gen"]},
+                    }
+            case.equal(got, v["expect"], f"on L + {len(v['chain'])}: {got['verdict']} {got.get('code', '')}")
+            checks.add(f"{got['verdict']} {got.get('code', '')}".strip())
+    with report.case(file, "put checks coverage") as case:
+        case.check({"passed", "refused forbidden", "refused expired", "unread not_strict"} <= checks, f"{sorted(checks)}")
 
 
 # ------------------------------------------------- r9-vectors-host-route
@@ -4634,8 +5541,9 @@ def service_notice(text):
 
 def host_features(text):
     """A host's host_features announcement, exactly: the listed names this
-    reader knows (only host.senders is defined); raises Refused (too_large
-    over 1024 bytes as received, not_strict_json, malformed)."""
+    reader knows (host.senders and host.native_mail are defined, in that
+    order); raises Refused (too_large over 1024 bytes as received,
+    not_strict_json, malformed)."""
     o = relay_object(text, "host_features", HOST_FEATURES_MAX)
     names = o.get("features")
     if (
@@ -4646,7 +5554,7 @@ def host_features(text):
         or not all(isinstance(n, str) and re.fullmatch(r"[a-z0-9._-]{1,64}", n) for n in names)
     ):
         raise Refused("malformed")
-    return [n for n in ["host.senders"] if n in names]
+    return [n for n in ["host.senders", "host.native_mail"] if n in names]
 
 
 def check_route_replies(file, data, report):
@@ -8152,6 +9060,7 @@ CHECKERS = [
     ("r9-vectors-push-hint", check_push_hint),
     ("r9-vectors-delegated-wire", check_delegated_wire),
     ("r9-vectors-host-envelope", check_host_envelope),
+    ("r9-vectors-native-envelope", check_native_envelope),
     ("r9-vectors-station-calls", check_station_calls),
     ("r9-vectors-mailbox-calls", check_mailbox_calls),
     ("r9-vectors-verifier-report", check_verifier_report),

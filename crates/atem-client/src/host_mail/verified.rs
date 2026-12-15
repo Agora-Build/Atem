@@ -9,7 +9,9 @@
 //! [`unseal_result`](super::unseal_result) therefore take a [`VerifiedMail`],
 //! as [`push::Hint`](crate::push::Hint) makes opening before verification
 //! impossible for a push hint.
-use super::body::{MailBody, MailKind};
+use super::body::{MailBody, MailKind, names};
+use super::native::NativeBody;
+use crate::encoding::Hash32;
 use crate::error::{Error, Result};
 use crate::keys::{Alg, PublicKey};
 use crate::signed::SignedObject;
@@ -47,10 +49,7 @@ impl VerifiedMail {
         if sender_key.alg() != Alg::Ed25519 {
             return Err(Error::WrongAlg);
         }
-        object.verify(sender_key)?;
-        if !object.sealed().is_some_and(|sealed| body.names(sealed)) {
-            return Err(Error::OpenFailed);
-        }
+        signed_and_intact(object, sender_key, &body.sealed_hash)?;
         Ok(VerifiedMail {
             object: object.clone(),
             kind,
@@ -72,6 +71,69 @@ impl VerifiedMail {
     pub fn object(&self) -> &SignedObject {
         &self.object
     }
+}
+
+/// A native member's `atem-native-envelope` (designs/offline-tasks.md §1)
+/// whose `sig` verified with the sender's `auth_key` and whose sealed part
+/// is the one its signed `sealed_hash` names: the only thing
+/// [`unseal_native_envelope`](super::native::unseal_native_envelope)
+/// opens. As [`VerifiedMail`], [`verify`](Self::verify) is the only way to
+/// make one.
+///
+/// Which key to verify with is the receiver's decision, from its own device
+/// list (the member's one `auth_key`, [`crate::membership::Membership::keys_ever`],
+/// never one the object names); this type only proves the signature was
+/// checked with the key given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedNative {
+    object: SignedObject,
+    body: NativeBody,
+}
+
+impl VerifiedNative {
+    /// Reads `object` as a native envelope ([`NativeBody::from_object`]),
+    /// verifies its signature with `sender_key`, which must be P-256 or
+    /// Ed25519 (a native's `auth_key`, as its list pins it), then checks the
+    /// sealed part is the one the signed `sealed_hash` names. A signature by
+    /// another key or over a changed body is [`Error::BadSignature`]; a key
+    /// of another algorithm [`Error::WrongAlg`]; a sealed part the body
+    /// doesn't name [`Error::OpenFailed`].
+    pub fn verify(object: &SignedObject, sender_key: &PublicKey) -> Result<VerifiedNative> {
+        let body = NativeBody::from_object(object)?;
+        if !matches!(sender_key.alg(), Alg::P256 | Alg::Ed25519) {
+            return Err(Error::WrongAlg);
+        }
+        signed_and_intact(object, sender_key, &body.sealed_hash)?;
+        Ok(VerifiedNative {
+            object: object.clone(),
+            body,
+        })
+    }
+
+    /// The signed body, as the signature covers it.
+    pub fn body(&self) -> &NativeBody {
+        &self.body
+    }
+
+    /// The verified object, with its sealed part.
+    pub fn object(&self) -> &SignedObject {
+        &self.object
+    }
+}
+
+/// The check every verified mailbox object passes: its signature with
+/// `key` ([`Error::BadSignature`] otherwise), then its sealed part the one
+/// the signed `sealed_hash` names ([`Error::OpenFailed`] otherwise: the
+/// signature never covered another, so such a copy isn't the sender's).
+fn signed_and_intact(object: &SignedObject, key: &PublicKey, sealed_hash: &Hash32) -> Result<()> {
+    object.verify(key)?;
+    if !object
+        .sealed()
+        .is_some_and(|sealed| names(sealed_hash, sealed))
+    {
+        return Err(Error::OpenFailed);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -46,7 +46,7 @@ pub use record::{
 };
 pub use relay::{
     Accept, AckResult, CallRefused, ControlAck, ControlSync, ControlSyncResult, EntryRef,
-    FeedEntry, FeedHead, Heads, HeadsWithMailbox, MailboxHead, MembershipFetch,
+    FeedEntry, FeedHead, Heads, HeadsWithMailbox, MailboxHead, MailboxHeads, MembershipFetch,
     MembershipFetchResult, RefusalCode, RefusedCall, RelayError, SyncMismatch, ToHost, ToStation,
 };
 pub use resign::{COPY_CHECK_CODES, CopyFeed, CopyRefusal, ResignedCopy, check_resigned_copy};

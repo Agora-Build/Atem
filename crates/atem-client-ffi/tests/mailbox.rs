@@ -3,9 +3,13 @@
 //! builder use them: every golden read back to its fields by its
 //! direction's reader (a put's body field by field, each object as its
 //! exact text as received) and refused by the other's, every invalid text
-//! and bound with its code, `heads` with and without the host's mailbox,
-//! the known `object_hash` answers, and correlation: each answer of the
-//! scenarios against the call it answers, and the first field that differs.
+//! and bound with its code, `heads` with and without the host's mailbox
+//! and its native mailbox, the known `object_hash` answers (natives'
+//! objects too), every native's put of the scenarios read as one, and
+//! correlation: each answer of the scenarios against the call it answers,
+//! and the first field that differs. The vectors' `put_checks` are the
+//! Station's `native_put_check`, in the `atem-client` crate it links, not
+//! the bindings: its runner is the crate's (`tests/mailbox_calls.rs`).
 #![cfg(feature = "uniffi")]
 
 #[path = "../../atem-client/tests/support/mod.rs"]
@@ -16,9 +20,9 @@ use std::collections::BTreeSet;
 
 use atem_client_ffi::AtemError;
 use atem_client_ffi::mailbox::{
-    MailBodyData, MailObjectType, RelayMailboxToHost, RelayMailboxToStation, RelayMailboxVerdict,
-    RelayPutRefusal, mailbox_object_hash, relay_mailbox_answers, relay_mailbox_decode_to_host,
-    relay_mailbox_decode_to_station,
+    MailBodyData, MailObjectType, NativeBodyData, RelayMailboxToHost, RelayMailboxToStation,
+    RelayMailboxVerdict, RelayPutRefusal, mailbox_object_hash, relay_mailbox_answers,
+    relay_mailbox_decode_to_host, relay_mailbox_decode_to_station,
 };
 use atem_client_ffi::station::{
     relay_control_sync_refused, relay_decode_to_host, relay_decode_to_host_with,
@@ -89,6 +93,27 @@ fn body_json(b: &MailBodyData) -> Value {
     })
 }
 
+/// A native's body as the wire writes it, from the record.
+fn native_body_json(b: &NativeBodyData) -> Value {
+    json!({
+        "type": "atem-native-envelope",
+        "v": 1,
+        "account_id": b.account_id,
+        "genesis_hash": b.genesis_hash,
+        "sender": {"device_id": b.device_id},
+        "recipient": {
+            "host_id": b.recipient.host_id,
+            "host_trust_gen": b.recipient.host_trust_gen,
+            "enc_kid": b.enc_kid,
+        },
+        "id": b.id,
+        "created_at": b.created_at,
+        "expires_at": b.expires_at,
+        "signed_at_head": {"seq": b.signed_at_head.seq, "hash": b.signed_at_head.hash},
+        "sealed_hash": b.sealed_hash,
+    })
+}
+
 /// What a host's call reads as, in the file's `fields` form. A put's object
 /// is its exact text in `wire`, its hash `mailbox_object_hash`'s and its
 /// body the object's.
@@ -107,6 +132,21 @@ fn to_station(wire: &str) -> Result<Value, AtemError> {
             );
             let object = parsed(&object_json);
             assert_eq!(body_json(&body), object["body"]);
+            json!({"request_id": request_id, "object": object})
+        }
+        RelayMailboxToStation::NativeMailboxPut {
+            request_id,
+            object_json,
+            object_hash,
+            body,
+        } => {
+            assert!(wire.contains(&object_json), "the object's exact text");
+            assert_eq!(
+                mailbox_object_hash(object_json.clone()).unwrap(),
+                object_hash
+            );
+            let object = parsed(&object_json);
+            assert_eq!(native_body_json(&body), object["body"]);
             json!({"request_id": request_id, "object": object})
         }
         RelayMailboxToStation::MailboxSync {
@@ -277,27 +317,40 @@ fn invalid_texts_and_bounds_refused_with_their_codes() {
     }
 }
 
-/// `heads` with the host's mailbox (`relay_decode_to_host_with`): read with
-/// `mailbox: true`, its mailbox or none; read strictly, as
-/// `relay_decode_to_host` reads it.
+/// `heads` with the host's mailbox and its native mailbox
+/// (`relay_decode_to_host_with`): read with `mailbox`, `native_mailbox` or
+/// both, each mailbox or none; read strictly, as `relay_decode_to_host`
+/// reads it.
 #[test]
 fn heads_with_the_mailbox_through_the_bindings() {
     let file = load(FILE);
-    let mut announced = 0;
+    let (mut announced, mut native_announced) = (0, 0);
     for case in file["heads"].as_array().unwrap() {
         let name = s(&case["name"]);
         let wire = wire_of(case);
-        let mailbox = match s(&case["reader"]).as_str() {
-            "mailbox" => true,
-            "strict" => false,
+        let (mailbox, native_mailbox) = match s(&case["reader"]).as_str() {
+            "mailbox" => (true, false),
+            "strict" => (false, false),
+            "native_mail" => (false, true),
+            "both" => (true, true),
             other => panic!("no reader {other}"),
         };
-        let got = relay_decode_to_host_with(wire.clone(), RelayAccept { mailbox });
-        if !mailbox {
+        let got = relay_decode_to_host_with(
+            wire.clone(),
+            RelayAccept {
+                mailbox,
+                native_mailbox,
+            },
+        );
+        if !mailbox && !native_mailbox {
             // Strictly, exactly Part I's reader.
             match (&got, relay_decode_to_host(wire.clone())) {
                 (Ok(read), Ok(message)) => {
-                    assert_eq!((&read.message, &read.mailbox), (&message, &None), "{name}")
+                    assert_eq!(
+                        (&read.message, &read.mailbox, &read.native_mailbox),
+                        (&message, &None, &None),
+                        "{name}"
+                    )
                 }
                 (Err(a), Err(b)) => assert_eq!(a.code(), b.code(), "{name}"),
                 (a, b) => panic!("{name}: {a:?} {b:?}"),
@@ -308,22 +361,34 @@ fn heads_with_the_mailbox_through_the_bindings() {
             None => {
                 let read = got.unwrap();
                 assert!(matches!(read.message, RelayToHost::Heads { .. }), "{name}");
-                let want = case["accepts"].get("mailbox").map(|m| RelayMailboxHead {
-                    mailbox_id: s(&m["mailbox_id"]),
-                    head: m["head"].as_u64().unwrap(),
-                });
-                announced += usize::from(want.is_some());
-                assert_eq!(read.mailbox, want, "{name}");
+                let head = |key: &str| {
+                    case["accepts"].get(key).map(|m| RelayMailboxHead {
+                        mailbox_id: s(&m["mailbox_id"]),
+                        head: m["head"].as_u64().unwrap(),
+                    })
+                };
+                announced += usize::from(head("mailbox").is_some());
+                native_announced += usize::from(head("native_mailbox").is_some());
+                assert_eq!(read.mailbox, head("mailbox"), "{name}");
+                assert_eq!(read.native_mailbox, head("native_mailbox"), "{name}");
             }
         }
     }
     assert!(announced >= 2, "{announced} heads with a mailbox");
+    assert!(
+        native_announced >= 2,
+        "{native_announced} heads with a native mailbox"
+    );
     // A Station's other messages read as Part I's reader reads them, with
     // no mailbox.
     let refused = relay_control_sync_refused(RelayRefusalCode::Forbidden).unwrap();
-    let read = relay_decode_to_host_with(refused.clone(), RelayAccept { mailbox: true }).unwrap();
+    let both = RelayAccept {
+        mailbox: true,
+        native_mailbox: true,
+    };
+    let read = relay_decode_to_host_with(refused.clone(), both.clone()).unwrap();
     assert_eq!(read.message, relay_decode_to_host(refused).unwrap());
-    assert_eq!(read.mailbox, None);
+    assert_eq!((read.mailbox, read.native_mailbox), (None, None));
     // The mailbox calls are the mailbox readers'.
     let stored = s(&file["calls"]
         .as_array()
@@ -331,33 +396,46 @@ fn heads_with_the_mailbox_through_the_bindings() {
         .iter()
         .find(|c| c["op"] == "mailbox_stored")
         .unwrap()["wire"]);
-    let err = relay_decode_to_host_with(stored, RelayAccept { mailbox: true }).unwrap_err();
+    let err = relay_decode_to_host_with(stored, both).unwrap_err();
     assert_eq!(code(err), "wrong_message");
 }
 
 /// The scenarios' `heads`: a host with `host.senders` reads its mailbox,
-/// one without reads none.
+/// one with `host.native_mail` its native mailbox, one without reads none.
 #[test]
 fn scenario_heads_through_the_bindings() {
     let file = load(FILE);
-    let mut seen = 0;
+    let (mut seen, mut natives) = (0, 0);
     for sc in file["scenarios"].as_array().unwrap() {
         for event in sc["events"].as_array().unwrap() {
             if event["event"] != "heads" {
                 continue;
             }
-            let mailbox = event["host_senders"] == true;
-            let read = relay_decode_to_host_with(s(&event["answer"]), RelayAccept { mailbox })
+            let accept = RelayAccept {
+                mailbox: event["host_senders"] == true,
+                native_mailbox: event["native_mail"] == true,
+            };
+            let read = relay_decode_to_host_with(s(&event["answer"]), accept)
                 .unwrap_or_else(|e| panic!("{}: {e}", sc["name"]));
-            let want = event["expect"].get("mailbox").map(|m| RelayMailboxHead {
-                mailbox_id: s(&m["mailbox_id"]),
-                head: m["head"].as_u64().unwrap(),
-            });
-            assert_eq!(read.mailbox, want, "{}", sc["name"]);
+            let head = |key: &str| {
+                event["expect"].get(key).map(|m| RelayMailboxHead {
+                    mailbox_id: s(&m["mailbox_id"]),
+                    head: m["head"].as_u64().unwrap(),
+                })
+            };
+            assert_eq!(read.mailbox, head("mailbox"), "{}", sc["name"]);
+            assert_eq!(
+                read.native_mailbox,
+                head("native_mailbox"),
+                "{}",
+                sc["name"]
+            );
+            natives += usize::from(read.native_mailbox.is_some());
             seen += 1;
         }
     }
     assert!(seen >= 10, "{seen} heads");
+    assert!(natives >= 2, "{natives} heads with a native mailbox");
 }
 
 /// `object_hash`'s known answers through `mailbox_object_hash`, and the
@@ -373,7 +451,12 @@ fn object_hash_known_answers_through_the_bindings() {
             case["name"]
         );
     }
-    for v in file["objects"].as_array().unwrap() {
+    for v in file["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(file["native_objects"].as_array().unwrap())
+    {
         assert_eq!(
             mailbox_object_hash(v["object"].to_string()).unwrap(),
             s(&v["object_hash"]),
@@ -389,6 +472,53 @@ fn object_hash_known_answers_through_the_bindings() {
         code(mailbox_object_hash("[]".into()).unwrap_err()),
         "malformed"
     );
+}
+
+/// Every native's put of the scenarios (a phone's HTTPS put, offline-tasks
+/// §2.2) reads as one through the bindings: its body field by field, its
+/// object as its exact text, its `object_hash` the object's; the answers
+/// the scenarios give it answer it.
+#[test]
+fn natives_puts_through_the_bindings() {
+    let file = load(FILE);
+    let mut seen = 0;
+    for sc in file["scenarios"].as_array().unwrap() {
+        for event in sc["events"].as_array().unwrap() {
+            if event["event"] != "native_put" {
+                continue;
+            }
+            let Some(call) = event["call"].as_str() else {
+                continue;
+            };
+            let Ok(read) = relay_mailbox_decode_to_station(call.into()) else {
+                // A put the reader refuses: dropped, no frame.
+                assert_eq!(event["expect"]["outcome"], "dropped", "{}", sc["name"]);
+                continue;
+            };
+            let host_object = matches!(read, RelayMailboxToStation::MailboxPut { .. });
+            if host_object {
+                // A host's object on the phone's carrier: forbidden.
+                assert_eq!(event["expect"]["code"], "forbidden", "{}", sc["name"]);
+            } else {
+                let fields = to_station(call).unwrap();
+                assert_eq!(
+                    fields,
+                    json!({"request_id": parsed(call)["request_id"],
+                                          "object": parsed(call)["object"]})
+                );
+                seen += 1;
+            }
+            if let Some(answer) = event["answer"].as_str() {
+                assert_eq!(
+                    relay_mailbox_answers(call.into(), answer.into()).unwrap(),
+                    RelayMailboxVerdict::Answers,
+                    "{}",
+                    sc["name"]
+                );
+            }
+        }
+    }
+    assert!(seen >= 30, "{seen} natives' puts");
 }
 
 /// A JSON text with `field` set to `value`.

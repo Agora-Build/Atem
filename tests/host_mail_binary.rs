@@ -968,7 +968,9 @@ fn reauthenticate(rig: &Rig, n: u8) {
 /// once per key while stored (the same bytes again answered `stored`,
 /// other bytes `id_reused`), an answer lost and the put made again stored
 /// once; `forbidden` for an object that isn't the calling host's, or for a
-/// recipient that isn't a current host at that generation; `expired`;
+/// recipient that isn't a current host at that generation, or for a native
+/// member's object (a phone's, put over HTTPS, never on a host's link);
+/// `expired`;
 /// `quota` at the per-sender limit and while the switch is on; an object to
 /// another host stored in that host's mailbox. (Its pages and dones are
 /// the runtime tests' below; the key freed by a done too.)
@@ -1033,6 +1035,37 @@ fn the_fake_mailbox_follows_the_put_rules() {
     };
     let theirs = other_sender.cancel(&to, head);
     let answer = station_put(&theirs).unwrap();
+    assert!(answer.contains("\"forbidden\""), "{answer}");
+    // A native member's object on a host's link (a phone puts one over
+    // HTTPS, designs/offline-tasks.md §2.2): `forbidden`, as the reference
+    // mailbox answers it, never dropped unanswered.
+    let mail = sender.fields(&to, head);
+    let native = {
+        let mut keys = atem_client::SoftwareKeys::new();
+        keys.insert_ed25519(atem_client::KeyId::new("auth"), &secret("host mail phone"));
+        let fields = atem_client::host_mail::NativeFields {
+            account_id: mail.account_id.clone(),
+            genesis_hash: mail.genesis_hash,
+            device_id: "dev-phone".into(),
+            recipient: mail.recipient.clone(),
+            enc_kid: mail.enc_kid.clone(),
+            id: uuid::Uuid::new_v4().to_string(),
+            created_at: mail.created_at,
+            expires_at: mail.expires_at,
+            signed_at_head: mail.signed_at_head,
+        };
+        atem_client::host_mail::seal_native_envelope(
+            &keys,
+            &atem_client::KeyId::new("auth"),
+            &fields,
+            &atem_client::host_mail::NativePlain::Cancel {
+                task_id: uuid::Uuid::new_v4().to_string(),
+            },
+            &to.enc_pub,
+        )
+        .unwrap()
+    };
+    let answer = station_put(&native).unwrap();
     assert!(answer.contains("\"forbidden\""), "{answer}");
     let stranger = sender.cancel(&Receiver::other("host-unknown", 1, "unknown"), head);
     assert_eq!(

@@ -29,7 +29,13 @@
 //! - [`receive`]: the receiver's checks 1 to 6 of II.4.2 ([`open_envelope`])
 //!   and the sending host's check of a result, II.4.4 ([`accept_result`]):
 //!   they judge from the host's device list, identity, keys and clock, and
-//!   return a verdict (open, pending, refused, refused-authenticated).
+//!   return a verdict (open, pending, refused, refused-authenticated);
+//! - [`native`]: a third object, a native member's **`atem-native-envelope`**
+//!   (designs/offline-tasks.md §1): a phone's task, cancel, interrupt or
+//!   complete, signed by its device-list `auth_key` and sealed to a host for
+//!   its native mailbox, with the receiver's checks
+//!   ([`open_native_envelope`]), the sender's `control` history
+//!   ([`native_standing`]) and the phone's recipient ([`native_recipient`]).
 //!
 //! Signature: Ed25519 by the sender's `host_key` over `enc([label,
 //! jcs(body)])` with `atem-envelope-v1` or `atem-result-v1` (a different
@@ -63,6 +69,7 @@ use crate::signed::SignedObject;
 
 pub mod body;
 pub mod mailbox;
+pub mod native;
 pub mod receive;
 pub mod reference;
 pub mod seal;
@@ -74,6 +81,14 @@ pub use body::{
     EnvelopePlain, HostRef, MailBody, MailFields, MailKind, REFUSAL_CODES, ResultPlain,
 };
 pub use mailbox::object_hash;
+#[cfg(feature = "test-vectors")]
+pub use native::seal_native_envelope_with_ikm;
+pub use native::{
+    NativeBody, NativeClosed, NativeFields, NativePlain, NativePutCheck, NativeRecipient,
+    NativeRollback, NativeSend, NativeSenders, NativeVerdict, check_native_put, native_put_check,
+    native_recipient, native_seal_info, native_standing, open_native_envelope, parse_native_object,
+    seal_native_envelope, seal_native_for, unseal_native_envelope,
+};
 pub use receive::{
     AmongVerdict, EnvelopeVerdict, ExpectedResult, Recipient, ResultVerdict, accept_result,
     accept_result_among, evidence_hash, open_envelope,
@@ -84,7 +99,7 @@ pub use reference::{
 pub use seal::{seal_envelope, seal_info, seal_result, unseal_envelope, unseal_result};
 #[cfg(feature = "test-vectors")]
 pub use seal::{seal_envelope_with_ikm, seal_result_with_ikm};
-pub use verified::VerifiedMail;
+pub use verified::{VerifiedMail, VerifiedNative};
 
 /// The bound on what is sealed: 240 KiB, host-work-v1 §5's Message bound,
 /// which the shared core keeps as its one. It applies to a request's

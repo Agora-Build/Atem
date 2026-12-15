@@ -1831,6 +1831,234 @@ check("host mail: every result check's verdict (acceptResult)", () => {
   if (n < 20) throw new Error(`${n} checks`);
 });
 
+// ------------------------------------------------- a phone's native mail
+// r9-vectors-native-envelope (designs/offline-tasks.md §1, §7.3): the
+// entries extend log L, sealNativeEnvelopeWithIkm reproduces every built
+// object byte for byte (a task's pad included), every check's verdict
+// through openNativeEnvelope (host role) or a host's reader, openEnvelope,
+// the standings and recipients, and the phone's builders: the recipient,
+// pin and head from its own list, the id minted, a task over 4 KiB, signed
+// under NativeMail (routine), opened by the host as composed.
+const nat = load("r9-vectors-native-envelope");
+const natEntry = Object.fromEntries(nat.entries.map((e) => [e.label, e]));
+const natObject = Object.fromEntries(nat.objects.map((o) => [o.label, o]));
+const NAT_NOW = { wallMs: nat.now, monoMs: 1000, bootId: "boot-1" };
+const NAT_WAIT = 24 * 3600 * 1000 + 1;
+const NAT_B = ["N7_add_host_b", "N8_enc_b", "N9_add_desk"];
+const natList = (chain, waitEnded = false) => {
+  const log = m.MembershipLog.verify(ACCOUNT, GENESIS, L, NAT_NOW);
+  eq(log.extend(chain.map((label) => str(natEntry[label].entry)), NAT_NOW).stop, null, `chain ${chain}`);
+  if (waitEnded) log.advance({ wallMs: nat.now + NAT_WAIT, monoMs: 1000 + NAT_WAIT, bootId: "boot-1" });
+  return log;
+};
+// Every device key under <name>/auth, every host key and host encryption key
+// under its name.
+const natStore = () => {
+  const store = mailStore();
+  for (const [name, k] of Object.entries(keys)) {
+    if (k.auth?.alg === "p256") store.insertP256(`${name}/auth`, unhex(k.auth.secret_hex));
+    if (k.auth?.alg === "ed25519") store.insertEd25519(`${name}/auth`, unhex(k.auth.secret_hex));
+  }
+  return store;
+};
+// What a receiver reads: a task's pad dropped.
+const unpadded = (text) => {
+  const v = JSON.parse(text);
+  if (v.kind === "task") delete v.pad;
+  return m.canonicalJson(str(v));
+};
+const natVerdict = (got) => {
+  const { type, plainJson, deviceId, objectId, closed, ...rest } = got;
+  const v = { verdict: type, ...rest };
+  if (deviceId !== undefined) v.device_id = deviceId;
+  if (objectId !== undefined) v.object_id = objectId;
+  if (closed) v.closed = { task_id: closed.taskId, workflow_id: closed.workflowId, expires_at: closed.expiresAt };
+  return [v, plainJson];
+};
+const natMail = (label) => {
+  const b = natObject[label].object.body;
+  return { deviceId: b.sender.device_id, hostId: b.recipient.host_id, createdAt: b.created_at, expiresAt: b.expires_at };
+};
+const natStop = (text) => {
+  const v = JSON.parse(text);
+  if (v.kind === "cancel") return { type: "cancel", taskId: v.task_id };
+  if (v.kind === "interrupt") return v.rollback ? { type: "interrupt", taskId: v.task_id, rollbackTaskId: v.rollback.task_id } : { type: "interrupt", taskId: v.task_id };
+  return { type: "complete", taskId: v.task_id, resultJson: str(v.result) };
+};
+const toHostB = () => mailRecipient({ host_id: "host-b", host_trust_gen: 1, keys: ["host-b-enc-1"], generated: ["host-b-enc-1"] });
+check("native mail: the entries extend log L to their hashes", () => {
+  for (const e of nat.entries) {
+    const r = natList(e.chain).extend([str(e.entry)], NAT_NOW);
+    eq(r.stop, null, e.label);
+    eq(r.head.hash, e.entry_hash, e.label);
+  }
+});
+check("native mail: the builder reproduces every built object (a task's pad included)", () => {
+  const store = natStore();
+  let built = 0;
+  for (const o of nat.objects.filter((x) => x.kind === "native" && x.built && x.sealed.plaintext !== undefined)) {
+    const b = o.object.body;
+    const fields = {
+      accountId: b.account_id,
+      genesisHash: b.genesis_hash,
+      deviceId: b.sender.device_id,
+      recipient: { hostId: b.recipient.host_id, hostTrustGen: b.recipient.host_trust_gen },
+      encKid: b.recipient.enc_kid,
+      id: b.id,
+      createdAt: b.created_at,
+      expiresAt: b.expires_at,
+      signedAtHead: { seq: b.signed_at_head.seq, hash: b.signed_at_head.hash },
+    };
+    eq(m.sealNativeEnvelopeWithIkm(store, o.signed_with, fields, o.sealed.plaintext, encRaw(o.sealed.to), unhex(o.sealed.ikmE_hex)), m.canonicalJson(str(o.object)), o.label);
+    built++;
+  }
+  if (built < 10) throw new Error(`${built} built`);
+});
+check("native mail: every check's verdict (openNativeEnvelope; a host's reader, openEnvelope)", () => {
+  const store = natStore();
+  let n = 0;
+  for (const c of nat.checks) {
+    const object = str(natObject[c.object].object);
+    const log = natList(c.chain, c.wait_ended === true);
+    if (c.call === "open_native_envelope") {
+      const [v, plain] = natVerdict(m.openNativeEnvelope(object, log, mailRecipient(c.receiver), store, c.now));
+      same(v, c.expect, c.label);
+      const sealed = natObject[c.object].sealed;
+      if (plain !== undefined) {
+        if (sealed.plaintext !== undefined) eq(plain, unpadded(sealed.plaintext), c.label);
+        else eq([Buffer.byteLength(plain), createHash("sha256").update(plain).digest("hex")], [sealed.plaintext_bytes, sealed.plaintext_sha256], c.label);
+      }
+    } else {
+      const { type, ...rest } = m.openEnvelope(object, log, mailRecipient(c.receiver), store, c.now);
+      same({ verdict: type, ...rest }, c.expect, c.label);
+    }
+    n++;
+  }
+  if (n < 70) throw new Error(`${n} checks`);
+});
+check("native mail: standings and recipients (nativeMailStanding, nativeMailRecipient)", () => {
+  for (const c of nat.standings) eq(m.nativeMailStanding(natList(c.chain, c.wait_ended === true), c.device_id, c.signed_seq) ?? "holds", c.expect, c.label);
+  for (const c of nat.recipients) {
+    const got = m.nativeMailRecipient(natList(c.chain), c.host_id);
+    if (got.type === "recipient") {
+      eq(got.encKid, m.encKid(encRaw(c.expect.key)), c.label);
+      same({ host_id: got.host.hostId, host_trust_gen: got.host.hostTrustGen, enc_kid: got.encKid, key: c.expect.key }, c.expect, c.label);
+    } else same({ reason: got.reason }, c.expect, c.label);
+  }
+});
+check("native mail: the phone's builders seal what the host opens; what no host takes is refused", () => {
+  const store = natStore();
+  const b = () => natList(NAT_B);
+  const opened = (object) => m.openNativeEnvelope(object.objectJson, b(), toHostB(), store, nat.now);
+  const body = (object) => JSON.parse(object.objectJson).body;
+  const sameBody = (object, label) => {
+    const got = body(object);
+    const want = { ...natObject[label].object.body };
+    eq(got.id, object.id, label);
+    if (got.id === want.id) throw new Error(`${label}: the id is minted`);
+    for (const v of [got, want]) {
+      delete v.id;
+      delete v.sealed_hash;
+    }
+    same(got, want, label);
+  };
+  const t = JSON.parse(natObject.task.sealed.plaintext);
+  const task = m.nativeMailSealTask(store, "dev-phone/auth", b(), natMail("task"), t.route_id, t.route_revision, str(t.task));
+  sameBody(task, "task");
+  if (Buffer.byteLength(task.objectJson) <= 4096) throw new Error("a task over 4 KiB");
+  eq(opened(task), { type: "open", plainJson: unpadded(natObject.task.sealed.plaintext), sender: "member:dev-phone" });
+  for (const label of ["cancel", "interrupt", "interrupt_rollback", "complete"]) {
+    const text = natObject[label].sealed.plaintext;
+    const stop = m.nativeMailSealStop(store, "dev-phone/auth", b(), natMail(label), natStop(text));
+    sameBody(stop, label);
+    if (Buffer.byteLength(stop.objectJson) > 4096) throw new Error(`${label}: a stop at most 4 KiB`);
+    eq(opened(stop), { type: "open", plainJson: text, sender: "member:dev-phone" }, label);
+  }
+  // Ed25519 (dev-desk).
+  const d = JSON.parse(natObject.task_desk.sealed.plaintext);
+  const desk = m.nativeMailSealTask(store, "dev-desk/auth", b(), natMail("task_desk"), d.route_id, d.route_revision, str(d.task));
+  eq(opened(desk).sender, "member:dev-desk");
+  // Refused before anything is signed, naming why.
+  const cancel = natStop(natObject.cancel.sealed.plaintext);
+  const refused = (mail, key, why) => {
+    try {
+      m.nativeMailSealStop(store, key, b(), mail, cancel);
+    } catch (e) {
+      eq(e.code, "malformed", why);
+      if (!String(e.detail).endsWith(why)) throw new Error(`${why}: ${e.detail}`);
+      return;
+    }
+    throw new Error(`${why}: sealed`);
+  };
+  refused({ ...natMail("cancel"), hostId: "host-z" }, "dev-phone/auth", "unknown_host");
+  refused({ ...natMail("cancel"), hostId: "host-a" }, "dev-phone/auth", "no_host_enc_key");
+  refused({ ...natMail("cancel"), deviceId: "dev-ipad" }, "dev-ipad/auth", "removed_sender");
+  refused({ ...natMail("cancel"), deviceId: "svc-discord" }, "svc-discord/auth", "not_a_native");
+  refused(natMail("cancel"), "dev-desk/auth", "auth_key_mismatch");
+  refused({ ...natMail("cancel"), expiresAt: natMail("cancel").createdAt }, "dev-phone/auth", "times");
+  throwsCode(() => m.nativeMailSealStop(store, "dev-phone/auth", b(), natMail("cancel"), { type: "interrupt", taskId: cancel.taskId, rollbackTaskId: cancel.taskId }), "malformed");
+  throwsCode(() => m.nativeMailSealStop(store, "dev-phone/auth", b(), { ...natMail("cancel"), id: "x" }, cancel), "malformed");
+});
+
+// r9-vectors-mailbox-calls' natives' parts: heads with the native mailbox,
+// natives' objects' hash, and every native's put of the scenarios read as
+// one (relayMailboxDecodeToStation) and answered (relayMailboxAnswers); a
+// phone's put frame (relayMailboxPut). Its put_checks are the Station's
+// native_put_check, in the crate the Station links, not the bindings.
+const mcalls = load("r9-vectors-mailbox-calls");
+const fill = (c) => (c.wire_fill ? c.wire_fill.prefix + c.wire_fill.fill.repeat(c.wire_fill.count) + c.wire_fill.suffix : c.wire);
+check("native mailbox: heads with the native mailbox (relayDecodeToHostWith)", () => {
+  const readers = { strict: { mailbox: false }, mailbox: { mailbox: true }, native_mail: { mailbox: false, nativeMailbox: true }, both: { mailbox: true, nativeMailbox: true } };
+  const head = (h) => (h ? { mailboxId: h.mailbox_id, head: h.head } : null);
+  let natives = 0;
+  for (const c of mcalls.heads) {
+    const read = () => m.relayDecodeToHostWith(fill(c), readers[c.reader]);
+    if (c.code) {
+      throwsCode(read, c.code);
+      continue;
+    }
+    const got = read();
+    eq(got.message.type, "heads", c.name);
+    eq([got.mailbox, got.nativeMailbox], [head(c.accepts.mailbox), head(c.accepts.native_mailbox)], c.name);
+    natives += got.nativeMailbox ? 1 : 0;
+  }
+  if (natives < 2) throw new Error(`${natives} native heads`);
+  for (const sc of mcalls.scenarios) {
+    for (const e of sc.events.filter((x) => x.event === "heads" && x.native_mail === true)) {
+      const got = m.relayDecodeToHostWith(e.answer, { mailbox: e.host_senders === true, nativeMailbox: true });
+      eq(got.nativeMailbox, head(e.expect.native_mailbox), sc.name);
+    }
+  }
+});
+check("native mailbox: natives' objects and puts (mailboxObjectHash, relayMailboxDecodeToStation, relayMailboxPut)", () => {
+  for (const o of mcalls.native_objects) eq(m.mailboxObjectHash(str(o.object)), o.object_hash, o.label);
+  let n = 0;
+  for (const sc of mcalls.scenarios) {
+    for (const e of sc.events.filter((x) => x.event === "native_put" && x.call)) {
+      let read;
+      try {
+        read = m.relayMailboxDecodeToStation(e.call);
+      } catch (err) {
+        eq(e.expect.outcome, "dropped", sc.name);
+        continue;
+      }
+      if (read.type === "native_mailbox_put") {
+        const object = JSON.parse(e.call).object;
+        eq(read.objectHash, m.mailboxObjectHash(read.objectJson), sc.name);
+        eq([read.body.deviceId, read.body.id, read.body.sealedHash], [object.body.sender.device_id, object.body.id, object.body.sealed_hash], sc.name);
+        n++;
+      } else eq([read.type, e.expect.code], ["mailbox_put", "forbidden"], sc.name);
+      if (e.answer) eq(m.relayMailboxAnswers(e.call, e.answer), "answers", sc.name);
+    }
+  }
+  if (n < 30) throw new Error(`${n} natives' puts`);
+  const object = str(mcalls.native_objects[0].object);
+  const frame = m.relayMailboxPut("55aa5bab-e253-4b6c-a83f-c86e6b028aa1", object);
+  const read = m.relayMailboxDecodeToStation(frame);
+  eq([read.type, read.requestId, read.objectHash], ["native_mailbox_put", "55aa5bab-e253-4b6c-a83f-c86e6b028aa1", mcalls.native_objects[0].object_hash]);
+  throwsCode(() => m.relayMailboxPut("not-an-id", object), "malformed");
+});
+
 // ---------------------------------------------------------------- recovery
 const kit1 = () => m.RecoveryKit.read(unhex(rec.R_hex), rec.kit.account_id, rec.kit.genesis_hash, unhex(rec.kit.kit_tag_hex));
 check("kit 1: tag, recovery key, X25519 key", () => {

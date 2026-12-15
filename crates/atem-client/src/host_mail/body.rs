@@ -96,7 +96,7 @@ impl HostRef {
         host_principal(&self.host_id)
     }
 
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         // The device list's id grammar, as `host:<id>` is read.
         if !id_ok(&self.host_id) {
             return Err(Error::Malformed("host_id"));
@@ -107,7 +107,7 @@ impl HostRef {
         Ok(())
     }
 
-    fn to_map(&self) -> Map<String, Value> {
+    pub(super) fn to_map(&self) -> Map<String, Value> {
         let mut o = Map::new();
         o.insert("host_id".into(), json!(self.host_id));
         o.insert("host_trust_gen".into(), json!(self.host_trust_gen));
@@ -116,7 +116,7 @@ impl HostRef {
 
     /// A body's `sender` or `recipient` object: `host_id` and
     /// `host_trust_gen`, and exactly the `extra` fields besides.
-    fn read(host: &Map<String, Value>, extra: &[&str]) -> Result<Self> {
+    pub(super) fn read(host: &Map<String, Value>, extra: &[&str]) -> Result<Self> {
         let mut keys = vec!["host_id", "host_trust_gen"];
         keys.extend_from_slice(extra);
         exact(host, &keys)?;
@@ -154,23 +154,74 @@ impl MailFields {
     /// The grammar of every field (R9.1, II.4.2). The times' order, length
     /// and freshness are the receiver's checks, not the grammar's.
     pub fn check(&self) -> Result<()> {
-        if !(1..=128).contains(&self.account_id.len()) {
-            return Err(Error::Malformed("account_id"));
-        }
         self.sender.check()?;
-        self.recipient.check()?;
-        hex_decode_array::<8>(&self.enc_kid).map_err(|_| Error::Malformed("enc_kid"))?;
-        if !is_uuid_v4(&self.id) {
-            return Err(Error::Malformed("id"));
-        }
-        if self.created_at > MAX_SAFE_INTEGER || self.expires_at > MAX_SAFE_INTEGER {
-            return Err(Error::Malformed("time"));
-        }
-        if !(1..=MAX_SAFE_INTEGER).contains(&self.signed_at_head.seq) {
-            return Err(Error::Malformed("signed_at_head"));
-        }
-        Ok(())
+        check_common(&Common {
+            account_id: &self.account_id,
+            recipient: &self.recipient,
+            enc_kid: &self.enc_kid,
+            id: &self.id,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            signed_at_head: &self.signed_at_head,
+        })
     }
+}
+
+/// The fields every mailbox object's body has beside its sender (II.4.2):
+/// what [`check_common`] reads. An `atem-envelope` or `atem-result` names a
+/// host as its sender, an `atem-native-envelope` a native member
+/// ([`super::native`]); the rest is one grammar.
+pub(super) struct Common<'a> {
+    pub account_id: &'a str,
+    pub recipient: &'a HostRef,
+    pub enc_kid: &'a str,
+    pub id: &'a str,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub signed_at_head: &'a Head,
+}
+
+/// The grammar of [`Common`]'s fields (R9.1, II.4.2): `account_id` 1 to 128
+/// bytes, the recipient a host at a generation, `enc_kid` 16 lowercase hex
+/// characters, `id` a UUID v4, the times and `signed_at_head.seq` within
+/// 2^53 - 1 (the head's `seq` at least 1). The times' order, length and
+/// freshness are the receiver's checks, not the grammar's.
+pub(super) fn check_common(c: &Common) -> Result<()> {
+    if !(1..=128).contains(&c.account_id.len()) {
+        return Err(Error::Malformed("account_id"));
+    }
+    c.recipient.check()?;
+    hex_decode_array::<8>(c.enc_kid).map_err(|_| Error::Malformed("enc_kid"))?;
+    if !is_uuid_v4(c.id) {
+        return Err(Error::Malformed("id"));
+    }
+    if c.created_at > MAX_SAFE_INTEGER || c.expires_at > MAX_SAFE_INTEGER {
+        return Err(Error::Malformed("time"));
+    }
+    if !(1..=MAX_SAFE_INTEGER).contains(&c.signed_at_head.seq) {
+        return Err(Error::Malformed("signed_at_head"));
+    }
+    Ok(())
+}
+
+/// The sealed part beside a mailbox object's body, of the right shape: an
+/// encapsulated key (32 bytes) and a ciphertext at least a tag long (16)
+/// (II.4.2, step 1). Nothing is opened.
+pub(super) fn sealed_part(object: &SignedObject) -> Result<&SealedPart> {
+    let sealed = object
+        .sealed()
+        .ok_or(Error::Malformed("a mailbox object carries enc and ct"))?;
+    if sealed.enc.len() != 32 || sealed.ct.len() < 16 {
+        return Err(Error::Malformed("enc is 32 bytes and ct holds a tag"));
+    }
+    Ok(sealed)
+}
+
+/// Whether `sealed_hash` names `sealed`: `SHA-256(enc([enc, ct]))`, so a
+/// changed byte of either, or a byte moved from one to the other, doesn't
+/// match.
+pub(super) fn names(sealed_hash: &Hash32, sealed: &SealedPart) -> bool {
+    Hash32::of_enc(&[&sealed.enc, &sealed.ct]) == *sealed_hash
 }
 
 /// The signed body of an envelope or a result (`type` `atem-envelope` or
@@ -263,12 +314,7 @@ impl MailBody {
     pub fn from_object(object: &SignedObject) -> Result<(MailKind, MailBody)> {
         let kind = MailKind::of_label(object.label())
             .ok_or(Error::Malformed("not an envelope or a result"))?;
-        let sealed = object.sealed().ok_or(Error::Malformed(
-            "an envelope or a result carries enc and ct",
-        ))?;
-        if sealed.enc.len() != 32 || sealed.ct.len() < 16 {
-            return Err(Error::Malformed("enc is 32 bytes and ct holds a tag"));
-        }
+        sealed_part(object)?;
         let o = object.body().as_object().ok_or(Error::Malformed("body"))?;
         exact(o, &BODY_KEYS)?;
         let hash = |key: &'static str| {
@@ -300,11 +346,11 @@ impl MailBody {
     /// ct]))`, so a changed byte of either, or a byte moved from one to the
     /// other, doesn't match.
     pub fn names(&self, sealed: &SealedPart) -> bool {
-        Hash32::of_enc(&[&sealed.enc, &sealed.ct]) == self.sealed_hash
+        names(&self.sealed_hash, sealed)
     }
 }
 
-fn exact(o: &Map<String, Value>, keys: &[&str]) -> Result<()> {
+pub(super) fn exact(o: &Map<String, Value>, keys: &[&str]) -> Result<()> {
     if o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k)) {
         Ok(())
     } else {
@@ -312,13 +358,13 @@ fn exact(o: &Map<String, Value>, keys: &[&str]) -> Result<()> {
     }
 }
 
-fn str_of<'a>(o: &'a Map<String, Value>, key: &'static str) -> Result<&'a str> {
+pub(super) fn str_of<'a>(o: &'a Map<String, Value>, key: &'static str) -> Result<&'a str> {
     o.get(key)
         .and_then(Value::as_str)
         .ok_or(Error::Malformed(key))
 }
 
-fn u64_of(o: &Map<String, Value>, key: &'static str) -> Result<u64> {
+pub(super) fn u64_of(o: &Map<String, Value>, key: &'static str) -> Result<u64> {
     o.get(key)
         .and_then(Value::as_u64)
         .ok_or(Error::Malformed(key))
@@ -333,7 +379,7 @@ fn task_id_ok(id: &str) -> bool {
 /// What a sealed part decodes to: one JSON object (whose `kind` says which),
 /// read strictly: within `max` bytes, strict I-JSON, integers only and no
 /// `null` anywhere (R9.1; II.4.2 step 6).
-fn plain_object(bytes: &[u8], max: usize) -> Result<Map<String, Value>> {
+pub(super) fn plain_object(bytes: &[u8], max: usize) -> Result<Map<String, Value>> {
     if bytes.len() > max {
         return Err(Error::TooLarge);
     }
@@ -377,13 +423,13 @@ fn drop_nulls(value: &mut Value) -> Result<()> {
 }
 
 /// `jcs` of `value` without its `null` members, wiped when dropped.
-fn plain_bytes(mut value: Value) -> Result<Zeroizing<Vec<u8>>> {
+pub(super) fn plain_bytes(mut value: Value) -> Result<Zeroizing<Vec<u8>>> {
     drop_nulls(&mut value)?;
     Ok(Zeroizing::new(jcs(&value)?.into_bytes()))
 }
 
 /// Bytes are the plaintext's own canonical form, and nothing else.
-fn canonical_only(bytes: &[u8], expected: &[u8]) -> Result<()> {
+pub(super) fn canonical_only(bytes: &[u8], expected: &[u8]) -> Result<()> {
     if bytes == expected {
         Ok(())
     } else {
@@ -391,7 +437,7 @@ fn canonical_only(bytes: &[u8], expected: &[u8]) -> Result<()> {
     }
 }
 
-fn take<T: serde::de::DeserializeOwned>(
+pub(super) fn take<T: serde::de::DeserializeOwned>(
     o: &mut Map<String, Value>,
     key: &'static str,
 ) -> Result<T> {
@@ -400,7 +446,7 @@ fn take<T: serde::de::DeserializeOwned>(
         .ok_or(Error::Malformed(key))
 }
 
-fn value_of<T: serde::Serialize>(value: &T) -> Result<Value> {
+pub(super) fn value_of<T: serde::Serialize>(value: &T) -> Result<Value> {
     serde_json::to_value(value).map_err(|_| Error::Malformed("plaintext"))
 }
 

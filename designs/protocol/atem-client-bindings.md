@@ -1233,15 +1233,76 @@ strict readers of a host's `mailbox_put`, `mailbox_sync`, `mailbox_done`
 and of its Station's answers and refusals, each object as its exact text
 as received), `relay_mailbox_answers` (whether an answer answers a call:
 the same `request_id`, then the echoed object id, mailbox id, `after` or
-`position`), `mailbox_object_hash` (an object's identity in its mailbox),
-`relay_decode_to_host_with` (`heads` with the host's own mailbox,
-`RelayAccept{mailbox: true}`) and `relay_host_features` /
+`position`), `mailbox_object_hash` (an object's identity in its mailbox,
+a host's object or a native's), `relay_mailbox_put` (a put's frame for an
+object, a fresh `request_id` each put), `relay_decode_to_host_with`
+(`heads` with the host's own mailbox, `RelayAccept{mailbox: true}`, and
+its native mailbox, `RelayAccept{native_mailbox: true}`, defaulting to
+false: designs/offline-tasks.md §2.4) and `relay_host_features` /
 `relay_decode_host_features` (a host's announcement of `host.senders` on
 its connection): host-work-v1 §11.5's mailbox calls and rule 6's `heads`.
-An app (Astation) uses them in its `:8080` proxy, which forwards the
-original bytes and matches each answer to the call it forwarded; a
-Station builder too (§9 "Mailbox calls"). Production exports, in the
-default UniFFI build and in the `wasm`-only package.
+`relay_mailbox_decode_to_station` reads a native member's put too, as
+`RelayMailboxToStation::NativeMailboxPut{request_id, object_json,
+object_hash, body}`, `body` a `NativeBodyData` (the native's `device_id`
+in place of a sending host): a phone's put of its native envelope over
+HTTPS (offline-tasks.md §2.2). The Station's checks of such a put,
+`native_put_check`, are the `atem-client` crate's, which the Station
+links; no binding exports them. An app (Astation) uses these in its
+`:8080` proxy, which forwards the original bytes and matches each answer
+to the call it forwarded, and its phones to frame their puts and read the
+answers; a Station builder too (§9 "Mailbox calls"). Production exports,
+in the default UniFFI build and in the `wasm`-only package.
+
+### A phone's native mail (offline tasks; designs/offline-tasks.md §1, §7.3)
+
+A native member's sealed object for a host's native mailbox,
+`atem-native-envelope` (host-work-v1 §11.5 "Native envelopes"): a task, or
+a cancel, an interrupt (with an optional rollback) or a complete of one,
+that the Station holds while the host is offline. **Phone role, in the
+shipped packages** (UniFFI; WASM only with `software-keys`, for tests: a
+browser or a bot is never a native). Built from what the phone chooses and
+its own verified device list; the recipient, the pin and the head are the
+list's, the object's id the core's, never the app's.
+
+| call | effect |
+|---|---|
+| `native_mail_recipient(log, host_id)` | `NativeRecipientInfo`: `Recipient{host, enc_kid}` (the host's newest `add_host` generation, `host` a `MailHostData`, and the current `host_enc_key`'s id: where an object to it is sealed) or `NoRecipient{reason}` (`unknown_host`, `host_removed`, `no_host_enc_key`: it can't take offline tasks; say so). Offer offline sending only to a host this names and whose last welcome listed `host.native_mail` |
+| `native_mail_standing(log, device_id, signed_seq)` | `None` when the device is an active native holding `control` at the list's head and at every head since `signed_seq` (pass the head for an object about to be signed), else the reason (`signed_at_head_ahead`, `unknown_sender`, `not_a_native`, `removed_sender`, `sender_not_active`, `signed_at_head_before_member`, `no_control`, `control_lapsed`) |
+| `native_mail_seal_task(provider, auth_key_id, log, mail, route_id, route_revision, task_json)` | a task (`task_json`: `work_enqueue`'s `task`, `{task_id, workflow_id, target, expires_at, prompt, context}`, no attachments, read strictly) on route `route_id` at `route_revision`: `NativeMailObject{id, object_json}`, the object's id (a fresh UUID v4 the core minted) and its wire JSON (canonical). `mail` is `NativeMailData{device_id, host_id, created_at, expires_at}`; the task's `target` names the host at the generation `native_mail_recipient` gives and its `expires_at` is `mail.expires_at`. The plaintext is padded with spaces so the object is over 4 KiB (so the Station's reserve for objects of at most 4 KiB stays free for a cancel or an interrupt, and a complete whose result is small; Atem's proposal, for Astation's agreement). The provider signs with `auth_key_id` (this device's `auth_key`) under purpose `NativeMail`, once; keep the object and put it again byte for byte (a resend never seals again) |
+| `native_mail_seal_stop(provider, auth_key_id, log, mail, stop)` | the same for a stop of a task this phone sent: `NativeStopData` `Cancel{task_id}`, `Interrupt{task_id, rollback_task_id}` (with `rollback_task_id`, a fresh UUID v4 other than `task_id`, stop and roll back: owner decision 2026-12-15, for Astation's agreement) or `Complete{task_id, result_json}` (a `memory` or `vault` snapshot); never padded |
+
+Both builders refuse before anything is signed, `Invalid{malformed}` with
+the reason at the end of `detail`: a host `native_mail_recipient` names
+none for, a device whose standing fails at the head, a provider key other
+than the `auth_key` the list pins for the device (`auth_key_mismatch`),
+times no host takes (`times`: `expires_at` not after `created_at`, or
+more than 24 h after it), a plaintext the host would refuse
+(`plaintext_mismatch` for a task naming another host, generation or
+expiry; `attachments_not_allowed`; `invalid_task`; a stop's ids out of
+their grammar); and `too_large` over the bound. No binding lock is held
+while the provider signs. Put the object with `relay_mailbox_put` (the
+HTTPS body, offline-tasks.md §2.2) and read the answer with
+`relay_mailbox_decode_to_host` and `relay_mailbox_answers`.
+
+For the vectors only: `seal_native_envelope_with_ikm(provider, auth_key_id,
+fields, plain_json, recipient_enc, ikm_e)` (feature `test-vectors`;
+`fields` a `NativeFieldsData`) reproduces the objects of
+`r9-vectors-native-envelope` byte for byte, and `open_native_envelope(
+object_json, log, me, provider, now_ms)` (feature `host`, host role: the
+receiver's checks 1 to 6, `NativeVerdictInfo` `Open{plain_json, sender}`,
+`Pending{device_id}`, `Refused{reason, evidence}`,
+`RefusedAuthenticated{object_id, reason, device_id, closed}` with
+`closed` a `NativeClosedData{task_id, workflow_id, expires_at}` or none,
+`Unavailable{code, detail}`) runs its checks; neither ships. JS
+(`software-keys`): `nativeMailSealTask`, `nativeMailSealStop` (`mail`
+`{deviceId, hostId, createdAt, expiresAt}`, `stop` `{type: "cancel",
+taskId}`, `{type: "interrupt", taskId, rollbackTaskId?}` or `{type:
+"complete", taskId, resultJson}`), returning `{id, objectJson}`;
+`nativeMailRecipient`, `nativeMailStanding` (any build);
+`sealNativeEnvelopeWithIkm`, `openNativeEnvelope` (test builds). Adding
+`SigningPurpose.NativeMail` and `RelayMailboxToStation.NativeMailboxPut`
+is a source change for an exhaustive `switch`/`when` over them;
+`RelayAccept.native_mailbox` defaults to false (UniFFI), absent in JS.
 
 ### Mail between hosts (delegated host work; host role, used only by a host running host senders)
 
@@ -1409,6 +1470,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   | purpose | what is signed | confirmation (R9.6) |
   |---|---|---|
   | `Channel` | `sig_c` over the transcript (`body_json` none) | may reuse one owner confirmation ≤ 5 min; cleared on lock and background |
+  | `NativeMail` | a native envelope (`atem-native-envelope`, §2 "A phone's native mail"): a task or a stop of one for a host's native mailbox; `body_json` the envelope's body (the plaintext is sealed: show what the app composed) | R9.6 rule 3's routine class, as `Channel` (sending a task through the mailbox is the same act as over a channel): one owner confirmation reused ≤ 5 min, cleared on lock and background; in the foreground only, never in a notification extension; a resend is the same bytes and never signs (offline-tasks.md §1.3, agreed with Astation, #120 7689760742 item 3) |
   | `Genesis` | the account's first entry | fresh, bound to `body_json` |
   | `Enroll` | `add` | fresh |
   | `Remove` | `remove` | fresh |
@@ -1430,7 +1492,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   | `Credentials` | a manager's account Credentials statement (`atem-cred-row-v1`, `atem-cred-manifest-v1`, `atem-scope-directory-v1`, `atem-cred-grant-v1`, §2 "Account Credentials"), signed over its fields by a current manager's P-256 key; no `body_json` (show the request's `statement()` and what the app knows: the scope, the names, what changes; for a grant, the host and the scope); one confirmation may cover one write's statements | fresh, every time: never a cached approval |
 
   `fresh_confirmation` is true for every purpose but `Channel`,
-  `HostSigning`, `ServiceControl` and `VerifierReport`. A control record's purpose comes from
+  `NativeMail`, `HostSigning`, `ServiceControl` and `VerifierReport`. A control record's purpose comes from
   the signer its body names, never from the key asked. A fresh confirmation covers exactly `body_json` (show the
   account, head and seq, applicant keys, roles, scope, expiry); a changed
   body needs a new one; never in the background or a notification
@@ -1639,7 +1701,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (170 checks in JS, 172 in Kotlin and in Swift: the same 170
+- **Conformance** (177 checks in JS, 179 in Kotlin and in Swift: the same 177
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the five device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -1758,15 +1820,42 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-host-route`'s `host_features` through `relay_host_features`
   and `relay_decode_host_features`
   (`host_features_vectors_through_the_bindings`).
-- **Mailbox calls** (`tests/mailbox.rs`, Rust only: the conformance suites
-  run no relay vectors): every golden of `r9-vectors-mailbox-calls` read
+- **A phone's native mail** (`tests/native_mail.rs`, Rust; five
+  conformance checks per language, of the 177 and 179 above): every entry
+  of `r9-vectors-native-envelope` extends log L to its hash;
+  `seal_native_envelope_with_ikm` reproduces every built object byte for
+  byte (a task's pad included); every check's verdict through
+  `open_native_envelope` (and a host's reader, `open_envelope`, refusing a
+  native's object `wrong_kind`), with the plaintext an open gives (a task's
+  pad dropped); the standings and recipients through `native_mail_standing`
+  and `native_mail_recipient`; and the phone's builders: the body's
+  account, pin, head and recipient from the list, the id minted, a task over
+  4 KiB and a stop at most, opened by host-b as composed, P-256 and Ed25519,
+  each signature a routine `NativeMail` request (Kotlin `JdkKeys`, Swift
+  `CryptoKitKeys`, Rust and JS a software store), and what no host takes
+  refused before anything is signed. Rust also: a native's put framed by
+  `relay_mailbox_put` read back by `relay_mailbox_decode_to_station`, and
+  no binding lock held while the provider signs
+  (`tests/no_lock_during_signing.rs`).
+- **Natives' mailbox** (two conformance checks per language, of the 177
+  and 179 above): `r9-vectors-mailbox-calls`' `heads` read by each reader
+  (`native_mail` and `both` take the native mailbox) and the scenarios'
+  native heads, the natives' objects' `object_hash`, every native's put of
+  the scenarios read as one (or, a host's object on the phone's carrier,
+  `forbidden`; one the reader refuses, dropped) and answered, and a phone's
+  put frame. Its `put_checks` are the Station's `native_put_check`, the
+  crate's (`crates/atem-client/tests/mailbox_calls.rs`), not the bindings'.
+- **Mailbox calls** (`tests/mailbox.rs`, Rust; the conformance suites run
+  the natives' parts above): every golden of `r9-vectors-mailbox-calls` read
   back to its fields by its direction's reader (a put's body field by
   field, its `object_hash`, each object as its exact text in the message)
   and refused `wrong_message` by the other direction's and by Part I's
   readers; an object respaced kept as it came; every invalid text and
   bound with its code; its `heads` cases and the scenarios' through
-  `relay_decode_to_host_with` (strictly, exactly `relay_decode_to_host`);
-  the known `object_hash` answers; and every answer of the scenarios
+  `relay_decode_to_host_with` (strictly, exactly `relay_decode_to_host`;
+  the native mailbox where read); the known `object_hash` answers (the
+  natives' objects too); every native's put of the scenarios read as one;
+  and every answer of the scenarios
   against the call it answers through `relay_mailbox_answers`, each echoed
   field changed giving its verdict (the request id first), and an answer
   of another kind, a refusal, a text of the wrong direction or not JSON

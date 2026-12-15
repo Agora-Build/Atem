@@ -2193,6 +2193,270 @@ fun main(args: Array<String>) {
         check(n >= 20) { "$n checks" }
     }
 
+    // ------------------------------------------------- a phone's native mail
+    // r9-vectors-native-envelope (designs/offline-tasks.md §1, §7.3): the
+    // entries extend log L, sealNativeEnvelopeWithIkm reproduces every built
+    // object (a task's pad included), every check's verdict through
+    // openNativeEnvelope (host role) or a host's reader, the standings and
+    // recipients, and the phone's builders (the JDK's keys, as an Android
+    // app's Keystore): the recipient, pin and head from its own list, the id
+    // minted, a task over 4 KiB, signed under NativeMail (routine), opened by
+    // the host as composed; what no host takes refused before signing.
+    val nat = load("r9-vectors-native-envelope")
+    val natEntry = nat["entries"].arr().associateBy { it["label"].s() }
+    val natObject = nat["objects"].arr().associateBy { it["label"].s() }
+    val natNow = nat["now"].l().toULong()
+    val natClock = HostClock(natNow, 1000uL, "boot-1")
+    val natWait = 24uL * 3600uL * 1000uL + 1uL
+    val natB = listOf("N7_add_host_b", "N8_enc_b", "N9_add_desk")
+    fun natList(chain: List<String>, waitEnded: Boolean = false): MembershipLog {
+        val log = MembershipLog.verify(account, genesis, l, natClock)
+        eq(log.extend(chain.map { Json.write(natEntry.getValue(it)["entry"]) }, natClock).stop, null, "chain $chain")
+        if (waitEnded) log.advance(HostClock(natNow + natWait, 1000uL + natWait, "boot-1"))
+        return log
+    }
+    // Every device key under <name>/auth, every host key and host encryption
+    // key under its name.
+    fun natStore(): AppKeyProvider {
+        val store = SoftwareKeyStore()
+        for ((name, k) in keys.obj()) {
+            if (k !is Map<*, *>) continue
+            val parts = k.obj()
+            parts["host_key"]?.let { store.insertEd25519(name, unhex(it["secret_hex"].s())) }
+            if (name.startsWith("host-")) parts["enc"]?.let { store.insertX25519(name, unhex(it["secret_hex"].s())) }
+            parts["auth"]?.let {
+                when (it["alg"]) {
+                    "p256" -> store.insertP256("$name/auth", unhex(it["secret_hex"].s()))
+                    "ed25519" -> store.insertEd25519("$name/auth", unhex(it["secret_hex"].s()))
+                }
+            }
+        }
+        return store.provider()
+    }
+    // What a receiver reads: a task's pad dropped.
+    fun unpadded(text: String): String {
+        val v = Json.parse(text).obj().toMutableMap()
+        if (v["kind"] == "task") v.remove("pad")
+        return canonicalJson(Json.write(v))
+    }
+    fun natVerdict(got: NativeVerdictInfo): Pair<Map<String, Any?>, String?> = when (got) {
+        is NativeVerdictInfo.Open -> mapOf("verdict" to "open", "sender" to got.sender) to got.plainJson
+        is NativeVerdictInfo.Pending -> mapOf("verdict" to "pending", "device_id" to got.deviceId) to null
+        is NativeVerdictInfo.Refused -> mapOf("verdict" to "refused", "reason" to got.reason, "evidence" to got.evidence) to null
+        is NativeVerdictInfo.RefusedAuthenticated -> {
+            val v = mutableMapOf<String, Any?>("verdict" to "refused_authenticated", "object_id" to got.objectId, "reason" to got.reason, "device_id" to got.deviceId)
+            got.closed?.let { v["closed"] = mapOf("task_id" to it.taskId, "workflow_id" to it.workflowId, "expires_at" to it.expiresAt.toLong()) }
+            v to null
+        }
+        is NativeVerdictInfo.Unavailable -> mapOf("verdict" to "unavailable", "code" to got.code, "detail" to got.detail) to null
+    }
+    fun natMail(label: String): NativeMailData {
+        val b = natObject.getValue(label)["object"]["body"]
+        return NativeMailData(b["sender"]["device_id"].s(), b["recipient"]["host_id"].s(), b["created_at"].l().toULong(), b["expires_at"].l().toULong())
+    }
+    fun natStop(text: String): NativeStopData {
+        val v = Json.parse(text)
+        val taskId = v["task_id"].s()
+        return when (v["kind"].s()) {
+            "cancel" -> NativeStopData.Cancel(taskId)
+            "interrupt" -> NativeStopData.Interrupt(taskId, v.obj()["rollback"]?.let { it["task_id"].s() })
+            else -> NativeStopData.Complete(taskId, Json.write(v["result"]))
+        }
+    }
+    fun toHostB() = mailRecipient(mapOf("host_id" to "host-b", "host_trust_gen" to 1L, "keys" to listOf("host-b-enc-1"), "generated" to listOf("host-b-enc-1")))
+    check("native mail: the entries extend log L to their hashes") {
+        for (e in nat["entries"].arr()) {
+            val r = natList(e["chain"].arr().map { it.s() }).extend(listOf(Json.write(e["entry"])), natClock)
+            eq(r.stop, null, e["label"].s())
+            eq(r.head.hash, e["entry_hash"], e["label"].s())
+        }
+    }
+    check("native mail: the builder reproduces every built object (a task's pad included)") {
+        val store = natStore()
+        var built = 0
+        for (o in nat["objects"].arr().filter { it["kind"] == "native" && it["built"] == true && it["sealed"].obj().containsKey("plaintext") }) {
+            val b = o["object"]["body"]
+            val fields = NativeFieldsData(
+                b["account_id"].s(), b["genesis_hash"].s(), b["sender"]["device_id"].s(), mailHost(b["recipient"]),
+                b["recipient"]["enc_kid"].s(), b["id"].s(), b["created_at"].l().toULong(), b["expires_at"].l().toULong(),
+                LogHead(b["signed_at_head"]["seq"].l().toULong(), b["signed_at_head"]["hash"].s()))
+            val sealed = o["sealed"]
+            val made = sealNativeEnvelopeWithIkm(store, o["signed_with"].s(), fields, sealed["plaintext"].s(), encKey(sealed["to"].s()), unhex(sealed["ikmE_hex"].s()))
+            eq(made, canonicalJson(Json.write(o["object"])), o["label"].s())
+            built++
+        }
+        check(built >= 10) { "$built built" }
+    }
+    check("native mail: every check's verdict (openNativeEnvelope; a host's reader, openEnvelope)") {
+        val store = natStore()
+        var n = 0
+        for (c in nat["checks"].arr()) {
+            val label = c["label"].s()
+            val obj = natObject.getValue(c["object"].s())
+            val log = natList(c["chain"].arr().map { it.s() }, c.obj()["wait_ended"] == true)
+            val now = c["now"].l().toULong()
+            if (c["call"] == "open_native_envelope") {
+                val (verdict, plain) = natVerdict(openNativeEnvelope(Json.write(obj["object"]), log, mailRecipient(c["receiver"]), store, now))
+                eq(verdict, c["expect"].obj(), label)
+                if (plain != null) {
+                    val sealed = obj["sealed"]
+                    if (sealed.obj().containsKey("plaintext")) eq(plain, unpadded(sealed["plaintext"].s()), label)
+                    else eq(listOf(utf8(plain).size.toLong(), sha256(plain)), listOf(sealed["plaintext_bytes"], sealed["plaintext_sha256"]), label)
+                }
+            } else {
+                val (verdict, _) = envelopeVerdict(openEnvelope(Json.write(obj["object"]), log, mailRecipient(c["receiver"]), store, now))
+                eq(verdict, c["expect"].obj(), label)
+            }
+            n++
+        }
+        check(n >= 70) { "$n checks" }
+    }
+    check("native mail: standings and recipients (nativeMailStanding, nativeMailRecipient)") {
+        for (c in nat["standings"].arr()) {
+            val got = nativeMailStanding(natList(c["chain"].arr().map { it.s() }, c.obj()["wait_ended"] == true), c["device_id"].s(), c["signed_seq"].l().toULong())
+            eq(got ?: "holds", c["expect"], c["label"].s())
+        }
+        for (c in nat["recipients"].arr()) {
+            val got = when (val r = nativeMailRecipient(natList(c["chain"].arr().map { it.s() }), c["host_id"].s())) {
+                is NativeRecipientInfo.Recipient -> {
+                    val key = c["expect"]["key"].s()
+                    eq(r.encKid, encKid(encKey(key)), c["label"].s())
+                    mapOf("host_id" to r.host.hostId, "host_trust_gen" to r.host.hostTrustGen.toLong(), "enc_kid" to r.encKid, "key" to key)
+                }
+                is NativeRecipientInfo.NoRecipient -> mapOf("reason" to r.reason)
+            }
+            eq(got, c["expect"].obj(), c["label"].s())
+        }
+    }
+    check("native mail: the phone's builders seal what the host opens; what no host takes is refused") {
+        val host = natStore()
+        val phone = JdkKeys()
+        val dev = keys["dev-phone"]["auth"]
+        phone.addP256("dev-phone/auth", unhex(dev["secret_hex"].s()), unhex(dev["pub_hex"].s()))
+        val desk = keys["dev-desk"]["auth"]
+        phone.addEd25519("dev-desk/auth", unhex(desk["secret_hex"].s()), unhex(desk["pub_hex"].s()))
+        fun opened(o: NativeMailObject) = openNativeEnvelope(o.objectJson, natList(natB), toHostB(), host, natNow)
+        fun sameBody(o: NativeMailObject, label: String) {
+            val got = Json.parse(o.objectJson)["body"].obj().toMutableMap()
+            val want = natObject.getValue(label)["object"]["body"].obj().toMutableMap()
+            eq(got["id"], o.id, label)
+            check(got["id"] != want["id"]) { "$label: the id is minted" }
+            for (v in listOf(got, want)) { v.remove("id"); v.remove("sealed_hash") }
+            eq(got, want, label)
+        }
+        val t = Json.parse(natObject.getValue("task")["sealed"]["plaintext"].s())
+        val task = nativeMailSealTask(phone, "dev-phone/auth", natList(natB), natMail("task"), t["route_id"].s(), t["route_revision"].l().toULong(), Json.write(t["task"]))
+        sameBody(task, "task")
+        check(utf8(task.objectJson).size > 4096) { "a task over 4 KiB" }
+        eq(opened(task), NativeVerdictInfo.Open(unpadded(natObject.getValue("task")["sealed"]["plaintext"].s()), "member:dev-phone"))
+        for (label in listOf("cancel", "interrupt", "interrupt_rollback", "complete")) {
+            val text = natObject.getValue(label)["sealed"]["plaintext"].s()
+            val stop = nativeMailSealStop(phone, "dev-phone/auth", natList(natB), natMail(label), natStop(text))
+            sameBody(stop, label)
+            check(utf8(stop.objectJson).size <= 4096) { "$label: a stop at most 4 KiB" }
+            eq(opened(stop), NativeVerdictInfo.Open(text, "member:dev-phone"), label)
+        }
+        val d = Json.parse(natObject.getValue("task_desk")["sealed"]["plaintext"].s())
+        val deskTask = nativeMailSealTask(phone, "dev-desk/auth", natList(natB), natMail("task_desk"), d["route_id"].s(), d["route_revision"].l().toULong(), Json.write(d["task"]))
+        eq((opened(deskTask) as NativeVerdictInfo.Open).sender, "member:dev-desk")
+        // Every signature a routine NativeMail one, its body shown.
+        eq(phone.requests.size, 6)
+        for (r in phone.requests) {
+            eq(r.purpose, SigningPurpose.NATIVE_MAIL)
+            eq(r.freshConfirmation, false)
+            eq(r.label, "atem-native-envelope-v1")
+            eq(Json.parse(r.bodyJson!!)["type"], "atem-native-envelope")
+        }
+        // Refused before anything is signed, naming why.
+        val cancel = natStop(natObject.getValue("cancel")["sealed"]["plaintext"].s())
+        val m0 = natMail("cancel")
+        val store = natStore()
+        fun refused(mail: NativeMailData, key: String, why: String) {
+            try {
+                nativeMailSealStop(store, key, natList(natB), mail, cancel)
+            } catch (e: AtemException) {
+                eq(e.codeOf(), "malformed", why)
+                check(e.detailOf()!!.endsWith(why)) { "$why: ${e.detailOf()}" }
+                return
+            }
+            throw AssertionError("$why: sealed")
+        }
+        refused(m0.copy(hostId = "host-z"), "dev-phone/auth", "unknown_host")
+        refused(m0.copy(hostId = "host-a"), "dev-phone/auth", "no_host_enc_key")
+        refused(m0.copy(deviceId = "dev-ipad"), "dev-ipad/auth", "removed_sender")
+        refused(m0.copy(deviceId = "svc-discord"), "svc-discord/auth", "not_a_native")
+        refused(m0, "dev-desk/auth", "auth_key_mismatch")
+        refused(m0.copy(expiresAt = m0.createdAt), "dev-phone/auth", "times")
+        val id = (cancel as NativeStopData.Cancel).taskId
+        throwsCode("malformed") { nativeMailSealStop(store, "dev-phone/auth", natList(natB), m0, NativeStopData.Interrupt(id, id)) }
+    }
+
+    // r9-vectors-mailbox-calls' natives' parts: heads with the native
+    // mailbox, natives' objects' hash, every native's put of the scenarios
+    // read as one and answered, and a phone's put frame. Its put_checks are
+    // the Station's native_put_check, in the crate it links, not the
+    // bindings.
+    val mcalls = load("r9-vectors-mailbox-calls")
+    fun fill(c: Any?): String {
+        val f = c.obj()["wire_fill"] ?: return c["wire"].s()
+        return f["prefix"].s() + f["fill"].s().repeat(f["count"].l().toInt()) + f["suffix"].s()
+    }
+    fun mhead(h: Any?) = h?.let { RelayMailboxHead(it["mailbox_id"].s(), it["head"].l().toULong()) }
+    check("native mailbox: heads with the native mailbox (relayDecodeToHostWith)") {
+        val readers = mapOf("strict" to RelayAccept(false, false), "mailbox" to RelayAccept(true, false),
+            "native_mail" to RelayAccept(false, true), "both" to RelayAccept(true, true))
+        var natives = 0
+        for (c in mcalls["heads"].arr()) {
+            val accept = readers.getValue(c["reader"].s())
+            if (c.obj().containsKey("code")) {
+                throwsCode(c["code"].s()) { relayDecodeToHostWith(fill(c), accept) }
+                continue
+            }
+            val got = relayDecodeToHostWith(fill(c), accept)
+            eq(got.mailbox, mhead(c["accepts"].obj()["mailbox"]), c["name"].s())
+            eq(got.nativeMailbox, mhead(c["accepts"].obj()["native_mailbox"]), c["name"].s())
+            if (got.nativeMailbox != null) natives++
+        }
+        check(natives >= 2) { "$natives native heads" }
+        for (sc in mcalls["scenarios"].arr()) {
+            for (e in sc["events"].arr().filter { it["event"] == "heads" && it.obj()["native_mail"] == true }) {
+                val got = relayDecodeToHostWith(e["answer"].s(), RelayAccept(e.obj()["host_senders"] == true, true))
+                eq(got.nativeMailbox, mhead(e["expect"].obj()["native_mailbox"]), sc["name"].s())
+            }
+        }
+    }
+    check("native mailbox: natives' objects and puts (mailboxObjectHash, relayMailboxDecodeToStation, relayMailboxPut)") {
+        for (o in mcalls["native_objects"].arr()) eq(mailboxObjectHash(Json.write(o["object"])), o["object_hash"], o["label"].s())
+        var n = 0
+        for (sc in mcalls["scenarios"].arr()) {
+            for (e in sc["events"].arr().filter { it["event"] == "native_put" && it.obj().containsKey("call") }) {
+                val read = try {
+                    relayMailboxDecodeToStation(e["call"].s())
+                } catch (err: AtemException) {
+                    eq(e["expect"]["outcome"], "dropped", sc["name"].s())
+                    continue
+                }
+                when (read) {
+                    is RelayMailboxToStation.NativeMailboxPut -> {
+                        val b = Json.parse(e["call"].s())["object"]["body"]
+                        eq(read.objectHash, mailboxObjectHash(read.objectJson), sc["name"].s())
+                        eq(listOf(read.body.deviceId, read.body.id, read.body.sealedHash), listOf(b["sender"]["device_id"], b["id"], b["sealed_hash"]), sc["name"].s())
+                        n++
+                    }
+                    is RelayMailboxToStation.MailboxPut -> eq(e["expect"]["code"], "forbidden", sc["name"].s())
+                    else -> throw AssertionError("${sc["name"]}: not a put")
+                }
+                e.obj()["answer"]?.let { eq(relayMailboxAnswers(e["call"].s(), it.s()), RelayMailboxVerdict.ANSWERS, sc["name"].s()) }
+            }
+        }
+        check(n >= 30) { "$n natives' puts" }
+        val first = mcalls["native_objects"][0]
+        val frame = relayMailboxPut("55aa5bab-e253-4b6c-a83f-c86e6b028aa1", Json.write(first["object"]))
+        val read = relayMailboxDecodeToStation(frame) as RelayMailboxToStation.NativeMailboxPut
+        eq(listOf(read.requestId, read.objectHash), listOf("55aa5bab-e253-4b6c-a83f-c86e6b028aa1", first["object_hash"]))
+        throwsCode("malformed") { relayMailboxPut("not-an-id", Json.write(first["object"])) }
+    }
+
     // ------------------------------------------------------------ recovery
     fun kit1() = RecoveryKitHandle.read(unhex(rec["R_hex"].s()), rec["kit"]["account_id"].s(), rec["kit"]["genesis_hash"].s(), unhex(rec["kit"]["kit_tag_hex"].s()))
     check("kit 1: tag, recovery key, X25519 key") {

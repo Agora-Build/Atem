@@ -2685,22 +2685,35 @@ pub fn relay_decode_host_features(message: String) -> JsResult<Vec<String>> {
 }
 
 /// A Station's message to a host, read strictly with the fields `accept`
-/// turns on (`relay_decode_to_host_with`): `accept` is `{mailbox}` (a
-/// boolean: `true` on a connection whose host announced `host.senders`).
-/// Gives `{message, mailbox}`: `message` as `relayDecodeToHost` gives it,
-/// `mailbox` `{mailboxId, head}` beside a `heads` that announces one, else
+/// turns on (`relay_decode_to_host_with`): `accept` is `{mailbox,
+/// nativeMailbox?}` (booleans: `mailbox` `true` on a connection whose host
+/// announced `host.senders`, `nativeMailbox` `true` on one whose host
+/// announced `host.native_mail`; absent is `false`). Gives `{message,
+/// mailbox, nativeMailbox}`: `message` as `relayDecodeToHost` gives it, each
+/// mailbox `{mailboxId, head}` beside a `heads` that announces it, else
 /// `null`.
 #[wasm_bindgen(js_name = relayDecodeToHostWith)]
 pub fn relay_decode_to_host_with(message: String, accept: JsValue) -> JsResult<JsValue> {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct A {
         mailbox: bool,
+        #[serde(default)]
+        native_mailbox: bool,
     }
-    only_fields(&accept, &["mailbox"], "accept {mailbox}")?;
-    let a: A = serde_wasm_bindgen::from_value(accept).map_err(|_| bad("accept {mailbox}"))?;
+    only_fields(
+        &accept,
+        &["mailbox", "nativeMailbox"],
+        "accept {mailbox, nativeMailbox?}",
+    )?;
+    let a: A = serde_wasm_bindgen::from_value(accept)
+        .map_err(|_| bad("accept {mailbox, nativeMailbox?}"))?;
     ok(crate::station::relay_decode_to_host_with(
         message,
-        crate::types::RelayAccept { mailbox: a.mailbox },
+        crate::types::RelayAccept {
+            mailbox: a.mailbox,
+            native_mailbox: a.native_mailbox,
+        },
     ))
 }
 
@@ -2710,8 +2723,11 @@ pub fn relay_decode_to_host_with(message: String, accept: JsValue) -> JsResult<J
 /// received; `body` `{kind: "atem_envelope" | "atem_result", accountId,
 /// genesisHash, sender: {hostId, hostTrustGen}, recipient, encKid, id,
 /// createdAt, expiresAt, signedAtHead: {seq, hash}, sealedHash}`), `{type:
-/// "mailbox_sync", requestId, mailboxId, after}` or `{type: "mailbox_done",
-/// requestId, mailboxId, position}`.
+/// "native_mailbox_put", requestId, objectJson, objectHash, body}` (a
+/// native member's object; `body` `{accountId, genesisHash, deviceId,
+/// recipient, encKid, id, createdAt, expiresAt, signedAtHead, sealedHash}`),
+/// `{type: "mailbox_sync", requestId, mailboxId, after}` or `{type:
+/// "mailbox_done", requestId, mailboxId, position}`.
 #[wasm_bindgen(js_name = relayMailboxDecodeToStation)]
 pub fn relay_mailbox_decode_to_station(message: String) -> JsResult<JsValue> {
     ok(crate::mailbox::relay_mailbox_decode_to_station(message))
@@ -2741,10 +2757,158 @@ pub fn relay_mailbox_answers(call: String, answer: String) -> JsResult<JsValue> 
 }
 
 /// A mailbox object's `object_hash`, lowercase hex
-/// (`mailbox_object_hash`).
+/// (`mailbox_object_hash`): a host's object or a native's.
 #[wasm_bindgen(js_name = mailboxObjectHash)]
 pub fn mailbox_object_hash(object_json: String) -> JsResult<String> {
     err(crate::mailbox::mailbox_object_hash(object_json))
+}
+
+/// `mailbox_put{request_id, object}` (`relay_mailbox_put`): the frame of a
+/// put of `objectJson` (a host's object, or a native's for a host's native
+/// mailbox), with a fresh `requestId`.
+#[wasm_bindgen(js_name = relayMailboxPut)]
+pub fn relay_mailbox_put(request_id: String, object_json: String) -> JsResult<String> {
+    err(crate::mailbox::relay_mailbox_put(request_id, object_json))
+}
+
+// ----------------------------------------------------- a native's mail
+
+/// Whether `hostId` can take offline tasks from this list
+/// (`native_mail_recipient`): `{type: "recipient", host: {hostId,
+/// hostTrustGen}, encKid}` or `{type: "no_recipient", reason}`.
+#[wasm_bindgen(js_name = nativeMailRecipient)]
+pub fn native_mail_recipient(log: &MembershipLog, host_id: String) -> JsResult<JsValue> {
+    to_js(&crate::native_mail::recipient_of(&log.0, &host_id))
+}
+
+/// Whether `deviceId` may send native mail as this list stands
+/// (`native_mail_standing`): `undefined` when it may, else the reason.
+#[wasm_bindgen(js_name = nativeMailStanding)]
+pub fn native_mail_standing(
+    log: &MembershipLog,
+    device_id: String,
+    signed_seq: f64,
+) -> JsResult<Option<String>> {
+    Ok(crate::native_mail::standing_of(
+        &log.0,
+        &device_id,
+        ms(signed_seq)?,
+    ))
+}
+
+/// `{deviceId, hostId, createdAt, expiresAt}` (the object's id is minted
+/// by the core).
+#[cfg(feature = "software-keys")]
+fn native_mail(v: JsValue) -> JsResult<crate::native_mail::NativeMailData> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct M {
+        device_id: String,
+        host_id: String,
+        created_at: f64,
+        expires_at: f64,
+    }
+    const WHAT: &str = "mail {deviceId, hostId, createdAt, expiresAt}";
+    only_fields(&v, &["deviceId", "hostId", "createdAt", "expiresAt"], WHAT)?;
+    let m: M = serde_wasm_bindgen::from_value(v).map_err(|_| bad(WHAT))?;
+    Ok(crate::native_mail::NativeMailData {
+        device_id: m.device_id,
+        host_id: m.host_id,
+        created_at: ms(m.created_at)?,
+        expires_at: ms(m.expires_at)?,
+    })
+}
+
+/// `{type: "cancel", taskId}`, `{type: "interrupt", taskId,
+/// rollbackTaskId?}` or `{type: "complete", taskId, resultJson}`.
+#[cfg(feature = "software-keys")]
+fn native_stop(v: JsValue) -> JsResult<crate::native_mail::NativeStopData> {
+    use crate::native_mail::NativeStopData;
+    #[derive(Deserialize)]
+    #[serde(
+        tag = "type",
+        rename_all = "snake_case",
+        rename_all_fields = "camelCase",
+        deny_unknown_fields
+    )]
+    enum S {
+        Cancel {
+            task_id: String,
+        },
+        Interrupt {
+            task_id: String,
+            rollback_task_id: Option<String>,
+        },
+        Complete {
+            task_id: String,
+            result_json: String,
+        },
+    }
+    let s: S = serde_wasm_bindgen::from_value(v).map_err(|_| {
+        bad("stop {type: cancel | interrupt | complete, taskId, rollbackTaskId?, resultJson}")
+    })?;
+    Ok(match s {
+        S::Cancel { task_id } => NativeStopData::Cancel { task_id },
+        S::Interrupt {
+            task_id,
+            rollback_task_id,
+        } => NativeStopData::Interrupt {
+            task_id,
+            rollback_task_id,
+        },
+        S::Complete {
+            task_id,
+            result_json,
+        } => NativeStopData::Complete {
+            task_id,
+            result_json,
+        },
+    })
+}
+
+/// A task to `mail.hostId`, sealed and signed with the store's
+/// `authKeyId` (`native_mail_seal_task`; a native's key is never a
+/// software key: tests only): `{id, objectJson}`.
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = nativeMailSealTask)]
+pub fn native_mail_seal_task(
+    store: &SoftwareKeyStore,
+    auth_key_id: String,
+    log: &MembershipLog,
+    mail: JsValue,
+    route_id: String,
+    route_revision: f64,
+    task_json: String,
+) -> JsResult<JsValue> {
+    ok(crate::native_mail::seal_task_with(
+        &*store.0,
+        &auth_key_id,
+        &log.0,
+        &native_mail(mail)?,
+        &route_id,
+        ms(route_revision)?,
+        &task_json,
+    ))
+}
+
+/// A stop of a task this phone sent (`native_mail_seal_stop`): `{id,
+/// objectJson}`.
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = nativeMailSealStop)]
+pub fn native_mail_seal_stop(
+    store: &SoftwareKeyStore,
+    auth_key_id: String,
+    log: &MembershipLog,
+    mail: JsValue,
+    stop: JsValue,
+) -> JsResult<JsValue> {
+    ok(crate::native_mail::seal_stop_with(
+        &*store.0,
+        &auth_key_id,
+        &log.0,
+        &native_mail(mail)?,
+        &native_stop(stop)?,
+    ))
 }
 
 /// `membership_fetch{after}` (`relay_membership_fetch`).
@@ -4262,6 +4426,104 @@ pub fn open_envelope(
     now_ms: f64,
 ) -> JsResult<JsValue> {
     ok(crate::host_mail::open_envelope_with(
+        &object_json,
+        &log.0,
+        &mail_recipient(me)?,
+        &*store.0,
+        ms(now_ms)?,
+    ))
+}
+
+/// A native envelope's fields as JS passes them: `{accountId,
+/// genesisHash, deviceId, recipient: {hostId, hostTrustGen}, encKid, id,
+/// createdAt, expiresAt, signedAtHead: {seq, hash}}` (known-answer vectors
+/// only).
+#[cfg(all(feature = "software-keys", feature = "test-vectors"))]
+fn native_fields(v: JsValue) -> JsResult<crate::native_mail::NativeFieldsData> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct H {
+        host_id: String,
+        host_trust_gen: f64,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Head {
+        seq: f64,
+        hash: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct F {
+        account_id: String,
+        genesis_hash: String,
+        device_id: String,
+        recipient: H,
+        enc_kid: String,
+        id: String,
+        created_at: f64,
+        expires_at: f64,
+        signed_at_head: Head,
+    }
+    let f: F = serde_wasm_bindgen::from_value(v).map_err(|_| bad("native fields"))?;
+    Ok(crate::native_mail::NativeFieldsData {
+        account_id: f.account_id,
+        genesis_hash: f.genesis_hash,
+        device_id: f.device_id,
+        recipient: crate::mailbox::MailHostData {
+            host_id: f.recipient.host_id,
+            host_trust_gen: ms(f.recipient.host_trust_gen)?,
+        },
+        enc_kid: f.enc_kid,
+        id: f.id,
+        created_at: ms(f.created_at)?,
+        expires_at: ms(f.expires_at)?,
+        signed_at_head: crate::types::LogHead {
+            seq: ms(f.signed_at_head.seq)?,
+            hash: f.signed_at_head.hash,
+        },
+    })
+}
+
+/// A native envelope of the given fields with the ephemeral
+/// `DeriveKeyPair(ikmE)` (`seal_native_envelope_with_ikm`; known-answer
+/// vectors only).
+#[cfg(all(feature = "software-keys", feature = "test-vectors"))]
+#[wasm_bindgen(js_name = sealNativeEnvelopeWithIkm)]
+pub fn seal_native_envelope_with_ikm(
+    store: &SoftwareKeyStore,
+    auth_key_id: String,
+    fields: JsValue,
+    plain_json: String,
+    recipient_enc_raw: Vec<u8>,
+    ikm_e: Vec<u8>,
+) -> JsResult<String> {
+    err(crate::native_mail::seal_with_ikm_with(
+        &*store.0,
+        &auth_key_id,
+        &native_fields(fields)?,
+        &plain_json,
+        &key("x25519", recipient_enc_raw)?,
+        &ikm_e,
+    ))
+}
+
+/// Host role: the receiver's checks 1 to 6 of a native envelope
+/// (`open_native_envelope`): `{type: "open", plainJson, sender}`, `{type:
+/// "pending", deviceId}`, `{type: "refused", reason, evidence}`, `{type:
+/// "refused_authenticated", objectId, reason, deviceId, closed}` (`closed`
+/// `{taskId, workflowId, expiresAt}` or `null`) or `{type: "unavailable",
+/// code, detail}`.
+#[cfg(all(feature = "software-keys", feature = "host"))]
+#[wasm_bindgen(js_name = openNativeEnvelope)]
+pub fn open_native_envelope(
+    object_json: String,
+    log: &MembershipLog,
+    me: JsValue,
+    store: &SoftwareKeyStore,
+    now_ms: f64,
+) -> JsResult<JsValue> {
+    ok(crate::native_mail::open_native_envelope_with(
         &object_json,
         &log.0,
         &mail_recipient(me)?,

@@ -62,6 +62,19 @@ test drives a Kotlin phone and a Node/WASM browser against a test host over
 loopback TCP. Toolchains are passed in by environment (`KOTLINC`, `JNA_JAR`,
 `WASM_BINDGEN`, …; see the script).
 
+A phone's native mail (designs/offline-tasks.md §7.3) ships in the default
+build: `native_mail_seal_task` and `native_mail_seal_stop` build a task or a
+stop for a host's native mailbox from the phone's own verified list (the
+recipient, the pin and the head are the list's, the object's id the core's),
+signed under `SigningPurpose::NativeMail` (R9.6 rule 3's routine class);
+`native_mail_recipient` and `native_mail_standing` say whether a host can
+take offline tasks and whether this device may send them; `relay_mailbox_put`
+frames the put. The suites run `r9-vectors-native-envelope` (the builders,
+every verdict through the host-role `open_native_envelope`, the standings
+and recipients) and the natives' parts of `r9-vectors-mailbox-calls`; the
+known-answer builder `seal_native_envelope_with_ikm` and the receiver's
+checks never ship.
+
 The suites also render the host-result header's vectors
 (`framing-host-result-v1.json`: another host's reply, naming that host and
 no session) byte for byte through the vectors-only
