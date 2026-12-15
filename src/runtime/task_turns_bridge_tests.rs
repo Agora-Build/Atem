@@ -278,10 +278,78 @@ fn a_replaced_history_is_marked_again_and_a_drop_keeps_the_id() {
     });
 }
 
+/// Passes while the prompt `receipt` hasn't been pasted (the work pass
+/// dispatches it on its own cadence): what the phone's conversation got
+/// meanwhile. None reads the agent's answer to the paste: the loop ends
+/// with the pass that pasted.
+async fn until_pasted(
+    rig: &mut LocalRig,
+    ch: &mut atem_client::connect::Attached,
+    receipt: &str,
+) -> Vec<Value> {
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !rig.bridge.prompts.contains_key(receipt) {
+        assert!(Instant::now() < deadline, "the prompt pasted");
+        for s in rig.sessions.values_mut() {
+            s.pump();
+        }
+        rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+        seen.extend(chat_seen(rig, ch, "ph-1"));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    seen
+}
+
+/// Passes until the prompt `receipt`'s user message is retained, the work
+/// pass held (`held`: its next run an hour away) or run in every pass
+/// (`!held`: as on a host whose passes take over 100 ms): what the
+/// phone's conversation got meanwhile. A tick runs the work pass after it
+/// sends the chat's output, so one that ran in the pass the message
+/// arrived in has stored and marked it by the time this looks.
+async fn until_its_message(
+    rig: &mut LocalRig,
+    ch: &mut atem_client::connect::Attached,
+    receipt: &str,
+    held: bool,
+) -> Vec<Value> {
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while prompt_message(rig, receipt).is_none() {
+        assert!(Instant::now() < deadline, "the prompt's user message");
+        for s in rig.sessions.values_mut() {
+            s.pump();
+        }
+        rig.bridge.work.scheduled = match held {
+            true => Instant::now() + Duration::from_secs(3600),
+            false => Instant::now(),
+        };
+        rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
+        seen.extend(chat_seen(rig, ch, "ph-1"));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    seen
+}
+
+/// The phone's conversation got `user`'s message twice: first unmarked,
+/// then whole again with its task's mark, at a later sequence.
+fn sent_unmarked_then_marked(seen: &[Value], user: &str, task: &str) {
+    let sent = messages_of(seen, user);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0].get("task").is_none(), "{}", sent[0]);
+    assert_eq!(
+        sent[1]["task"],
+        json!({"task_id": task, "prompt": "COLLAB_TEST_PROMPT"})
+    );
+    assert!(sent[1]["sequence"].as_u64() > sent[0]["sequence"].as_u64());
+}
+
 /// §3.2: a prompt whose receipt wasn't noted (a v1 prompt dispatched
 /// after a broker restart, the noted receipts lost with it) goes out
 /// unmarked; once the work pass stores its user message, it is marked and
-/// goes again, whole, to the open conversations (here the phone's).
+/// goes again, whole, to the open conversations (here the phone's). The
+/// prompt pasted, its note is dropped and the work pass held until the
+/// message arrives, so it goes out, and stays, unmarked until the pass runs.
 #[test]
 fn a_task_turn_seen_unnoted_is_marked_once_stored_and_sent_again() {
     local_test(async |root| {
@@ -290,20 +358,14 @@ fn a_task_turn_seen_unnoted_is_marked_once_stored_and_sent_again() {
         let (_, log) = delegated(&mut rig, root, &os, true);
         let mut ch = phone_chat(&mut rig, &log, "ph-1");
         let (message, task, receipt) = local_task(&mut rig);
-        let mut seen = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while prompt_message(&rig, &receipt).is_none() {
-            assert!(Instant::now() < deadline, "the prompt's user message");
-            for s in rig.sessions.values_mut() {
-                s.pump();
-            }
-            rig.bridge.task_turns.forget();
-            rig.bridge.tick(&mut rig.app, &mut rig.sessions, false);
-            seen.extend(chat_seen(&mut rig, &mut ch, "ph-1"));
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let mut seen = until_pasted(&mut rig, &mut ch, &receipt).await;
+        // As a restart loses it: the prompt's receipt isn't noted.
+        rig.bridge.task_turns.forget();
+        seen.extend(until_its_message(&mut rig, &mut ch, &receipt, true).await);
         let user = prompt_message(&rig, &receipt).unwrap();
         assert_eq!(user.task, None, "unnoted, unmarked as it came");
+        // The work pass runs again: it stores the message and marks it.
+        rig.bridge.work.scheduled = Instant::now();
         rig.until(|r| mark_of(r, &user.message_id).is_some()).await;
         assert_eq!(mark_of(&rig, &user.message_id), Some(local_mark(&task)));
         assert_eq!(
@@ -311,14 +373,33 @@ fn a_task_turn_seen_unnoted_is_marked_once_stored_and_sent_again() {
             Some(&user.message_id)
         );
         seen.extend(chat_seen(&mut rig, &mut ch, "ph-1"));
-        let sent = messages_of(&seen, &user.message_id);
-        assert_eq!(sent.len(), 2, "{sent:?}");
-        assert!(sent[0].get("task").is_none(), "{}", sent[0]);
+        sent_unmarked_then_marked(&seen, &user.message_id, &task);
+    });
+}
+
+/// §3.2, on a slow host (the CI race of #258's test): the work pass runs
+/// in the very pass the unnoted prompt's message arrives in. The message
+/// still goes out unmarked first (the pass sends the chat's output before
+/// it runs the work pass), then whole again with its mark.
+#[test]
+fn a_task_turn_seen_unnoted_goes_unmarked_first_when_the_pass_runs_with_it() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (_, log) = delegated(&mut rig, root, &os, true);
+        let mut ch = phone_chat(&mut rig, &log, "ph-1");
+        let (message, task, receipt) = local_task(&mut rig);
+        let mut seen = until_pasted(&mut rig, &mut ch, &receipt).await;
+        rig.bridge.task_turns.forget();
+        seen.extend(until_its_message(&mut rig, &mut ch, &receipt, false).await);
+        let user = prompt_message(&rig, &receipt).unwrap();
+        assert_eq!(user.task, Some(local_mark(&task)), "marked in that pass");
         assert_eq!(
-            sent[1]["task"],
-            json!({"task_id": task, "prompt": "COLLAB_TEST_PROMPT"})
+            rig.work(&message).user_message_id.as_ref(),
+            Some(&user.message_id)
         );
-        assert!(sent[1]["sequence"].as_u64() > sent[0]["sequence"].as_u64());
+        seen.extend(chat_seen(&mut rig, &mut ch, "ph-1"));
+        sent_unmarked_then_marked(&seen, &user.message_id, &task);
     });
 }
 
