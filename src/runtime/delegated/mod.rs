@@ -36,7 +36,10 @@
 //! [`mailbox_store`]) and the admission of what it opens ([`admit`]); on
 //! the sending host the plan, the delivery rows and the puts
 //! ([`send_plan`], [`remote_send`], [`outbox`], [`puts`]); and the results
-//! back on both ([`results_back`]).
+//! back on both ([`results_back`]). Natives' sealed objects (designs/
+//! offline-tasks.md, behind `host.native_mail`): the native mailbox, a
+//! second client on the same Station link ([`mailbox`]) over its own tables
+//! ([`native_mail_store`]).
 pub mod acks;
 pub mod admit;
 pub mod alerts;
@@ -51,6 +54,7 @@ pub mod host_senders;
 pub mod intents;
 pub mod mailbox;
 pub mod mailbox_store;
+pub mod native_mail_store;
 pub mod outbox;
 pub mod puts;
 pub mod remote_send;

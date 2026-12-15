@@ -1370,7 +1370,7 @@ fn an_older_cursor_table_gets_its_new_columns() {
         .unwrap();
     prepare(&store).unwrap();
     let tx = store.immediate().unwrap();
-    set_cursor(&tx, &identity(1), MAILBOX, 4).unwrap();
+    set_cursor(&tx, Tables::of(MailboxKind::Host), &identity(1), MAILBOX, 4).unwrap();
     tx.commit().unwrap();
     let observed = read(&store, &identity(1)).unwrap();
     assert_eq!(observed.cursor, Some((MAILBOX.into(), 4)));
