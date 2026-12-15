@@ -55,14 +55,16 @@ pub mod verify;
 pub use floor::Floor;
 pub use grant::{SealedGrant, grant_info};
 pub use index::{IndexKeys, Scope};
-pub use read::{ManifestPin, ReadGrants, ReadInput, ReadOutcome, check_read};
+pub use read::{
+    ManifestPin, PinnedManifest, ReadGrants, ReadInput, ReadOutcome, VerifiedDirectory, check_read,
+};
 pub use sign::{CredStatementRequest, cred_statement_request, sign_cred_statement};
 pub use statements::{
     Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, Statement,
     StatementKind,
 };
 pub use value::{CredText, ct_hash};
-pub use verify::{Device, verify_statement};
+pub use verify::{Device, VerifiedGrant, verify_statement};
 
 /// Every counter (a directory's, a manifest's, a pin's manifest counter, a
 /// grant's `dir_counter`) is at most 2^62; above it the statement is
@@ -78,13 +80,20 @@ pub const MAX_ENTRIES: usize = 1024;
 /// grant, that the read ignores it ([`Refusal::grant_ignored`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefusalClass {
+    /// The reader's device list is frozen (a fork, §R9.4): it verifies and
+    /// signs nothing, as every other verifier of the core refuses on a
+    /// frozen list. Exit 5, `cred_unavailable` ("Commands": a pinned list
+    /// that is held, frozen or faulted fails closed).
+    ListFrozen,
     /// The parse (item 1 of "What a reader refuses"): exit 6.
     Malformed,
     /// The signer is absent from the reader's committed device list (the
     /// list may be behind): exit 1, `cred_unavailable`.
     SignerUnknown,
-    /// The signer is removed, pending or cancelled, a service, or holds no
-    /// `manage` at the committed head: exit 6.
+    /// The signer is removed, a service, a host (current or removed), the
+    /// recovery key, or holds no `manage` at the committed head; and, Atem's
+    /// reading, the subject of a `recovery_add` still pending or cancelled
+    /// (the list isn't behind, so it isn't `SignerUnknown`): exit 6.
     SignerNotManager,
     /// A current manager whose `auth_key` isn't P-256 (an Ed25519
     /// manager): exit 6.
@@ -117,6 +126,7 @@ impl RefusalClass {
     /// The stable code (the vectors' `class`).
     pub const fn code(self) -> &'static str {
         match self {
+            RefusalClass::ListFrozen => "list_frozen",
             RefusalClass::Malformed => "malformed",
             RefusalClass::SignerUnknown => "signer_unknown",
             RefusalClass::SignerNotManager => "signer_not_manager",
@@ -133,10 +143,12 @@ impl RefusalClass {
 
     /// `atem cred get`'s exit code for a read this refusal ends: 1 for an
     /// absent signer (it can clear without a change to the Credentials), 2
-    /// for a name not listed, 3 for no grant, 6 for every integrity
-    /// failure. A builder's or signer's own refusal ends no read: 1.
+    /// for a name not listed, 3 for no grant, 5 for a frozen list, 6 for
+    /// every integrity failure. A builder's or signer's own refusal ends no
+    /// read: 1.
     pub const fn exit(self) -> u8 {
         match self {
+            RefusalClass::ListFrozen => 5,
             RefusalClass::SignerUnknown => 1,
             RefusalClass::NotListed => 2,
             RefusalClass::NoGrant => 3,
@@ -152,7 +164,8 @@ impl RefusalClass {
     }
 
     /// Every class, in the order above.
-    pub const ALL: [RefusalClass; 11] = [
+    pub const ALL: [RefusalClass; 12] = [
+        RefusalClass::ListFrozen,
         RefusalClass::Malformed,
         RefusalClass::SignerUnknown,
         RefusalClass::SignerNotManager,
@@ -251,6 +264,7 @@ mod tests {
         }
         assert_eq!(RefusalClass::NoGrant.exit(), 3);
         assert_eq!(RefusalClass::NotListed.exit(), 2);
+        assert_eq!(RefusalClass::ListFrozen.exit(), 5);
         assert_eq!(COUNTER_MAX, 4_611_686_018_427_387_904);
     }
 }

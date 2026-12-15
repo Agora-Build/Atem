@@ -15,11 +15,12 @@
 use zeroize::Zeroizing;
 
 use super::statements::{Grant, GrantType, id_ok, kid_ok};
-use super::verify::Device;
+use super::verify::{Device, VerifiedGrant};
 use super::{CredResult, Refusal};
 use crate::domain::CRED_GRANT_INFO;
 use crate::encoding::{Hash32, enc};
 use crate::hpke::{self, Sealed};
+use crate::keys::Alg;
 use crate::provider::{KeyId, KeyProvider};
 
 /// A grant's HPKE `info`.
@@ -144,15 +145,19 @@ fn sealed_grant(sealed: Sealed) -> SealedGrant {
     }
 }
 
-/// The key of a verified grant (its statement verified first,
-/// [`super::verify::verify_grant`]) with the device's X25519 secret: the
-/// seal is the statement's (`sealed_hash`), then it opens under the
+/// The key of a grant verified for this device
+/// ([`super::verify::verify_grant`], the only maker of a [`VerifiedGrant`])
+/// with the device's X25519 secret: the secret is the verified device's key,
+/// the seal is the statement's (`sealed_hash`), then it opens under the
 /// statement's `info` to 32 bytes. `mismatch` otherwise (exit 6).
 pub fn open_grant_with_secret(
-    grant: &Grant,
+    grant: &VerifiedGrant,
     sealed: &SealedGrant,
     device_secret: &[u8; 32],
 ) -> CredResult<Zeroizing<[u8; 32]>> {
+    let public = hpke::public_of(device_secret)
+        .map_err(|_| Refusal::mismatch("the device secret isn't an X25519 key"))?;
+    check_device(grant, &public)?;
     check_sealed(grant, sealed)?;
     let plain = hpke::open_with_secret(
         device_secret,
@@ -166,13 +171,20 @@ pub fn open_grant_with_secret(
 }
 
 /// [`open_grant_with_secret`] through a [`KeyProvider`] holding the device
-/// key (`key`).
+/// key (`key`, an X25519 key whose public half is the verified device's).
 pub fn open_grant(
     provider: &dyn KeyProvider,
     key: &KeyId,
-    grant: &Grant,
+    grant: &VerifiedGrant,
     sealed: &SealedGrant,
 ) -> CredResult<Zeroizing<[u8; 32]>> {
+    let public = provider
+        .public_key(key)
+        .ok()
+        .filter(|k| k.alg() == Alg::X25519)
+        .and_then(|k| k.as_32().copied())
+        .ok_or_else(|| Refusal::mismatch("the device key isn't an X25519 key"))?;
+    check_device(grant, &public)?;
     check_sealed(grant, sealed)?;
     let plain = provider
         .hpke_open(
@@ -184,6 +196,16 @@ pub fn open_grant(
         )
         .map_err(|_| Refusal::mismatch("the grant doesn't open"))?;
     key_of(&plain)
+}
+
+/// The key opening is the device's the grant was verified for, and names.
+fn check_device(grant: &VerifiedGrant, public: &[u8; 32]) -> CredResult<()> {
+    if grant.device().device_pub != *public || grant.device_pub != *public {
+        return Err(Refusal::mismatch(
+            "the device key isn't the one the grant was verified for",
+        ));
+    }
+    Ok(())
 }
 
 fn check_sealed(grant: &Grant, sealed: &SealedGrant) -> CredResult<()> {
@@ -213,8 +235,8 @@ mod tests {
         }
     }
 
-    fn statement(g: &GrantFor, sealed: &SealedGrant) -> Grant {
-        Grant::new(Grant {
+    fn statement(g: &GrantFor, sealed: &SealedGrant) -> VerifiedGrant {
+        let grant = Grant::new(Grant {
             account: g.account.clone(),
             signer: "mgr-1".into(),
             grant_type: g.grant_type,
@@ -225,7 +247,8 @@ mod tests {
             dir_counter: 7,
             sealed_hash: sealed.sealed_hash(),
         })
-        .unwrap()
+        .unwrap();
+        VerifiedGrant::assume_verified(grant, g.device.clone())
     }
 
     #[test]
@@ -253,18 +276,41 @@ mod tests {
             "the sealed key isn't the grant's sealed_hash"
         );
         // The statement's info, not another scope's.
-        let moved = Grant {
-            scope_hmac: Some(Hash32([2; 32])),
-            ..st.clone()
-        };
+        let moved = VerifiedGrant::assume_verified(
+            Grant {
+                scope_hmac: Some(Hash32([2; 32])),
+                ..st.grant().clone()
+            },
+            st.device().clone(),
+        );
         assert_eq!(
             open_grant_with_secret(&moved, &sealed, &secret)
                 .unwrap_err()
                 .reason,
             "the grant doesn't open"
         );
-        // Another device's secret.
-        assert!(open_grant_with_secret(&st, &sealed, &[0x12; 32]).is_err());
+        // Another device's secret: refused before any open.
+        assert_eq!(
+            open_grant_with_secret(&st, &sealed, &[0x12; 32])
+                .unwrap_err()
+                .reason,
+            "the device key isn't the one the grant was verified for"
+        );
+        // Through a provider: the verified device's key only.
+        let mut keys = crate::SoftwareKeys::new();
+        keys.insert_x25519(KeyId::new("dev"), &secret);
+        keys.insert_x25519(KeyId::new("other"), &[0x12; 32]);
+        keys.insert_ed25519(KeyId::new("signing"), &[0x13; 32]);
+        assert_eq!(
+            *open_grant(&keys, &KeyId::new("dev"), &st, &sealed).unwrap(),
+            [0x14; 32]
+        );
+        for key in ["other", "signing", "missing"] {
+            assert!(
+                open_grant(&keys, &KeyId::new(key), &st, &sealed).is_err(),
+                "{key}"
+            );
+        }
     }
 
     #[test]

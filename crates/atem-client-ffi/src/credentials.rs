@@ -48,12 +48,13 @@ use atem_client::credentials::statements::{
     StatementKind,
 };
 use atem_client::credentials::value::{self, CredText, TextBinding};
-use atem_client::credentials::verify::{Context, Device};
+use atem_client::credentials::verify::{self, Context, Device};
 use atem_client::credentials::{
     IndexKeys, Refusal, RefusalClass, Scope, base_url, names, verify_statement,
 };
 use atem_client::encoding::Hash32;
 use atem_client::provider::KeyProvider;
+use zeroize::Zeroizing;
 
 use crate::error::{AtemError, Result};
 use crate::log::MembershipLog;
@@ -332,6 +333,13 @@ fn hash(text: &str, what: &str) -> Result<Hash32> {
     Hash32::from_hex(text).map_err(|_| malformed(&format!("{what} isn't 64 lowercase hex")))
 }
 
+/// A secret key argument: the caller's `Vec` is wiped when this returns,
+/// whatever it returns, and the key is held in a wiped array.
+fn secret32(bytes: Vec<u8>, what: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let bytes = Zeroizing::new(bytes);
+    Ok(Zeroizing::new(key32(&bytes, what)?))
+}
+
 fn key32(bytes: &[u8], what: &str) -> Result<[u8; 32]> {
     bytes
         .try_into()
@@ -543,17 +551,17 @@ fn device_of(d: &CredDevice) -> Result<Device> {
     })
 }
 
+/// A floor as the app stored it: a counter above 2^62 (or a hash at 0) is
+/// `Credential{malformed}`, never a floor.
 fn floor_of(f: &CredFloor) -> Result<Floor> {
-    Ok(Floor {
-        counter: f.counter,
-        hash: f.hash.as_deref().map(|h| hash(h, "hash")).transpose()?,
-    })
+    let hash = f.hash.as_deref().map(|h| hash(h, "hash")).transpose()?;
+    Ok(Floor::new(f.counter, hash)?)
 }
 
 fn floor_info(f: &Floor) -> CredFloor {
     CredFloor {
-        counter: f.counter,
-        hash: f.hash.map(|h| h.to_hex()),
+        counter: f.counter(),
+        hash: f.hash().map(|h| h.to_hex()),
     }
 }
 
@@ -578,7 +586,7 @@ pub fn cred_name_valid(name: String) -> bool {
 /// label is `Credential{malformed}`: a manager makes no scope for it).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn cred_scope_hmac(index_key: Vec<u8>, project_key: Option<String>) -> Result<String> {
-    let keys = IndexKeys::derive(&key32(&index_key, "an index key")?);
+    let keys = IndexKeys::derive(&*secret32(index_key, "an index key")?);
     let scope = match project_key {
         None => Scope::Global,
         Some(key) => Scope::project(&key)?,
@@ -591,7 +599,7 @@ pub fn cred_scope_hmac(index_key: Vec<u8>, project_key: Option<String>) -> Resul
 /// is `Credential{malformed}`.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn cred_name_hmac(index_key: Vec<u8>, scope_hmac: String, name: String) -> Result<String> {
-    let keys = IndexKeys::derive(&key32(&index_key, "an index key")?);
+    let keys = IndexKeys::derive(&*secret32(index_key, "an index key")?);
     Ok(keys
         .name_hmac(&hash(&scope_hmac, "scope_hmac")?, &name)?
         .to_hex())
@@ -617,7 +625,8 @@ pub fn cred_seal(
     binding: CredTextBinding,
     plaintext: String,
 ) -> Result<String> {
-    let key = zeroize::Zeroizing::new(key32(&scope_key, "a scope key")?);
+    let key = secret32(scope_key, "a scope key")?;
+    let plaintext = Zeroizing::new(plaintext);
     Ok(value::seal(
         kind.into(),
         &key,
@@ -643,7 +652,7 @@ pub fn cred_seal_with_nonce(
         .map_err(|_| malformed("a nonce is 24 bytes"))?;
     Ok(value::seal_with_nonce(
         kind.into(),
-        &key32(&scope_key, "a scope key")?,
+        &*secret32(scope_key, "a scope key")?,
         &binding_of(&binding)?,
         &plaintext,
         &nonce,
@@ -653,6 +662,11 @@ pub fn cred_seal_with_nonce(
 /// Opens a `c1.` text under the scope key: `Credential{malformed}` for a
 /// text that doesn't read, `Credential{mismatch}` for one naming another
 /// kid, not opening under the binding, or opening outside its rule.
+///
+/// **The plaintext crosses the boundary as a plain `String`**: the core
+/// wipes its own copy and the key argument, but what Swift, Kotlin or JS
+/// receive is a platform string no one can wipe. Open a value only where it
+/// is shown or used, and hold it no longer.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn cred_open(
     kind: CredTextKind,
@@ -660,7 +674,7 @@ pub fn cred_open(
     binding: CredTextBinding,
     text: String,
 ) -> Result<String> {
-    let key = zeroize::Zeroizing::new(key32(&scope_key, "a scope key")?);
+    let key = secret32(scope_key, "a scope key")?;
     let plain = value::open(kind.into(), &key, &binding_of(&binding)?, &text)?;
     Ok(plain.as_str().to_owned())
 }
@@ -719,6 +733,20 @@ pub fn verify_cred_statement(
     };
     let verified = verify_statement(&log.lock(), kind.into(), &statement, &signature, &context)?;
     Ok(statement_info(&verified))
+}
+
+/// A grant's parse, signer, signature and account **for any device**: the
+/// Station's check of the grants it stores for every host. Never a host's
+/// read, which `verify_cred_statement` does with the host's own `device`
+/// (a grant without one is refused there).
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn verify_cred_grant_any_device(
+    log: Arc<MembershipLog>,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+) -> Result<CredGrant> {
+    let grant = verify::verify_grant_any_device(&log.lock(), &statement, &signature)?;
+    Ok(grant_info_record(&grant))
 }
 
 /// `atem cred get`'s exit code for a refusal code (6 for every integrity
@@ -794,8 +822,8 @@ pub fn cred_seal_grant(
     scope_hmac: Option<String>,
     key: Vec<u8>,
 ) -> Result<CredSealedGrant> {
+    let key = secret32(key, "a granted key")?;
     let g = grant_for(account, grant_type, &device, kid, scope_hmac)?;
-    let key = zeroize::Zeroizing::new(key32(&key, "a granted key")?);
     Ok(sealed_info(grant::seal_grant(&g, &key)?))
 }
 
@@ -812,12 +840,10 @@ pub fn cred_seal_grant_with_ikm(
     key: Vec<u8>,
     ikm_e: Vec<u8>,
 ) -> Result<CredSealedGrant> {
+    let key = secret32(key, "a granted key")?;
+    let ikm_e = secret32(ikm_e, "ikm_e")?;
     let g = grant_for(account, grant_type, &device, kid, scope_hmac)?;
-    Ok(sealed_info(grant::seal_grant_with_ikm(
-        &g,
-        &key32(&key, "a granted key")?,
-        &key32(&ikm_e, "ikm_e")?,
-    )?))
+    Ok(sealed_info(grant::seal_grant_with_ikm(&g, &key, &ikm_e)?))
 }
 
 // --------------------------------------------------------- floors, reads
@@ -826,7 +852,7 @@ pub fn cred_seal_grant_with_ikm(
 /// cleared) when above, unchanged otherwise.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn cred_floor_after_grant(floor: CredFloor, dir_counter: u64) -> Result<CredFloor> {
-    Ok(floor_info(&floor_of(&floor)?.after_grant(dir_counter)))
+    Ok(floor_info(&floor_of(&floor)?.after_grant(dir_counter)?))
 }
 
 /// The floor after a verified directory at `counter` whose statement's
@@ -853,24 +879,40 @@ pub fn cred_check_directory(
 ) -> Result<CredCheckedDirectory> {
     let (next, d) = read::check_directory(&log.lock(), floor_of(&floor)?, &signed_of(&directory));
     Ok(CredCheckedDirectory {
-        directory: directory_info(&d?),
+        directory: directory_info(d?.directory()),
         floor: floor_info(&next),
     })
 }
 
+/// The directory checked again against the app's floor (the floor recorded
+/// after `cred_check_directory` accepted it: the same bytes at its counter
+/// pass), so a pin is only ever read from a verified directory.
+fn verified_directory(
+    log: &atem_client::membership::Membership,
+    floor: &CredFloor,
+    directory: &CredSigned,
+) -> Result<read::VerifiedDirectory> {
+    let (_, d) = read::check_directory(log, floor_of(floor)?, &signed_of(directory));
+    Ok(d?)
+}
+
 /// The manifest of `scope_hmac` verified against `log`, then against the
-/// pin of `directory_statement` (the directory this read verified, its
-/// exact bytes): `Pinned`, or `AbovePin` (fetch the directory once more).
+/// pin of `directory` (the `CredSigned` of the directory, verified again
+/// here against `log` and `floor`, the floor the app recorded when
+/// `cred_check_directory` accepted it): `Pinned`, or `AbovePin` (fetch the
+/// directory once more). Nothing is taken from unverified bytes.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn cred_check_manifest(
     log: Arc<MembershipLog>,
-    directory_statement: Vec<u8>,
+    floor: CredFloor,
+    directory: CredSigned,
     scope_hmac: String,
     manifest: CredSigned,
 ) -> Result<CredManifestPin> {
-    let directory = Directory::parse(&directory_statement)?;
+    let list = log.lock();
+    let directory = verified_directory(&list, &floor, &directory)?;
     let pin = read::check_manifest(
-        &log.lock(),
+        &list,
         &directory,
         &hash(&scope_hmac, "scope_hmac")?,
         &signed_of(&manifest),
@@ -886,20 +928,43 @@ pub fn cred_check_manifest(
 }
 
 /// The row of `name_hmac` verified against `log` with its value's `c1.`
-/// text, then against `manifest_statement` (the pinned manifest's exact
-/// bytes): its entry, its kid, and both `c1.` texts' kids and hashes.
+/// text, then against its manifest pinned by its directory: `directory` is
+/// verified again against `log` and `floor`, `manifest` against `log` and
+/// exactly the directory's pin of `scope_hmac` (above it, `mismatch`), and
+/// the row against the manifest's entry and kid and both `c1.` texts' kids
+/// and hashes. Nothing is taken from unverified bytes.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
+#[allow(clippy::too_many_arguments)]
 pub fn cred_check_row(
     log: Arc<MembershipLog>,
-    manifest_statement: Vec<u8>,
+    floor: CredFloor,
+    directory: CredSigned,
+    scope_hmac: String,
+    manifest: CredSigned,
     name_hmac: String,
     row: CredSigned,
     value_c1: String,
     name_c1: String,
 ) -> Result<CredRow> {
-    let manifest = Manifest::parse(&manifest_statement)?;
+    let list = log.lock();
+    let directory = verified_directory(&list, &floor, &directory)?;
+    let manifest = match read::check_manifest(
+        &list,
+        &directory,
+        &hash(&scope_hmac, "scope_hmac")?,
+        &signed_of(&manifest),
+    )? {
+        ManifestPin::Pinned(m) => m,
+        ManifestPin::AbovePin(_) => {
+            return Err(Refusal::new(
+                RefusalClass::Mismatch,
+                "the manifest counter isn't the directory's pin",
+            )
+            .into());
+        }
+    };
     let r = read::check_row(
-        &log.lock(),
+        &list,
         &manifest,
         &hash(&name_hmac, "name_hmac")?,
         &signed_of(&row),

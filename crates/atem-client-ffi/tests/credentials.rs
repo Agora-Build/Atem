@@ -595,9 +595,13 @@ fn a_managers_steps() {
             "directory counter 7 is below this host's floor 8".into()
         )
     );
+    // The directory is verified again inside, against the floor recorded
+    // when it was accepted: never raw bytes.
+    let floor = checked.floor.clone();
     let pin = cred_check_manifest(
         log.clone(),
-        unhex(&s(&read["directory"]["statement"])),
+        floor.clone(),
+        signed(&read["directory"]),
         s(&read["scope_hmac"]),
         signed(&read["manifest"]),
     )
@@ -606,6 +610,32 @@ fn a_managers_steps() {
         panic!("pinned");
     };
     assert_eq!(manifest.counter, 5);
+    // A directory whose signature doesn't verify gives no pin.
+    let mut forged = signed(&read["directory"]);
+    forged.signature[5] ^= 1;
+    let e = cred_check_manifest(
+        log.clone(),
+        floor.clone(),
+        forged.clone(),
+        s(&read["scope_hmac"]),
+        signed(&read["manifest"]),
+    )
+    .unwrap_err();
+    assert_eq!(cred_code(&e).0, "bad_signature");
+    // Nor one below the app's floor.
+    let higher = CredFloor {
+        counter: 8,
+        hash: None,
+    };
+    let e = cred_check_manifest(
+        log.clone(),
+        higher.clone(),
+        signed(&read["directory"]),
+        s(&read["scope_hmac"]),
+        signed(&read["manifest"]),
+    )
+    .unwrap_err();
+    assert_eq!(cred_code(&e).0, "mismatch");
     let above = v["reads"]
         .as_array()
         .unwrap()
@@ -615,7 +645,8 @@ fn a_managers_steps() {
     assert!(matches!(
         cred_check_manifest(
             log.clone(),
-            unhex(&s(&above["directory"]["statement"])),
+            floor.clone(),
+            signed(&above["directory"]),
             s(&above["scope_hmac"]),
             signed(&above["manifest"]),
         )
@@ -624,7 +655,10 @@ fn a_managers_steps() {
     ));
     let row = cred_check_row(
         log.clone(),
-        unhex(&s(&read["manifest"]["statement"])),
+        floor.clone(),
+        signed(&read["directory"]),
+        s(&read["scope_hmac"]),
+        signed(&read["manifest"]),
         s(&read["name_hmac"]),
         signed(&read["row"]),
         s(&read["value_c1"]),
@@ -632,6 +666,164 @@ fn a_managers_steps() {
     )
     .unwrap();
     assert_eq!(row.version, 3);
+    // The row's manifest is pinned by its verified directory: one above the
+    // pin is no row's manifest, and a forged directory none either.
+    let e = cred_check_row(
+        log.clone(),
+        floor.clone(),
+        signed(&above["directory"]),
+        s(&above["scope_hmac"]),
+        signed(&above["manifest"]),
+        s(&above["name_hmac"]),
+        signed(&above["row"]),
+        s(&above["value_c1"]),
+        s(&above["name_c1"]),
+    )
+    .unwrap_err();
+    assert_eq!(
+        cred_code(&e),
+        (
+            "mismatch".into(),
+            "the manifest counter isn't the directory's pin".into()
+        )
+    );
+    let e = cred_check_row(
+        log.clone(),
+        floor,
+        forged,
+        s(&read["scope_hmac"]),
+        signed(&read["manifest"]),
+        s(&read["name_hmac"]),
+        signed(&read["row"]),
+        s(&read["value_c1"]),
+        s(&read["name_c1"]),
+    )
+    .unwrap_err();
+    assert_eq!(cred_code(&e).0, "bad_signature");
+}
+
+/// A frozen (forked) list verifies and signs nothing (`list_frozen`, exit
+/// 5); a host or the recovery key is never a signer; a grant is verified
+/// only for a device, the Station's any-device check apart; no floor
+/// passes 2^62.
+#[test]
+fn the_reviews_refusals() {
+    let v = file();
+    let log = log();
+    let fork = list_file()["fork"].to_string();
+    let frozen = log.snapshot();
+    frozen
+        .extend(
+            vec![fork],
+            HostClock {
+                wall_ms: u(&list_file()["now"]["wall_ms"]),
+                mono_ms: u(&list_file()["now"]["mono_ms"]),
+                boot_id: s(&list_file()["now"]["boot_id"]),
+            },
+        )
+        .unwrap();
+    assert!(frozen.frozen().is_some());
+    let row = &v["rows"][2];
+    let statement = unhex(&s(&row["statement"]));
+    let signature = unhex(&s(&row["signature"]));
+    verify_cred_statement(
+        log.clone(),
+        CredStatementKind::Row,
+        statement.clone(),
+        signature.clone(),
+        None,
+        None,
+    )
+    .unwrap();
+    let e = verify_cred_statement(
+        frozen.clone(),
+        CredStatementKind::Row,
+        statement.clone(),
+        signature,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(cred_code(&e).0, "list_frozen");
+    assert_eq!(cred_refusal_exit("list_frozen".into()), Some(5));
+    let e = CredStatementRequest::new(
+        frozen,
+        CredStatementKind::Row,
+        statement.clone(),
+        "mgr-1".into(),
+        "mgr-1".into(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(cred_code(&e).0, "list_frozen");
+
+    let CredStatement::Row { row: fields } =
+        cred_statement_parse(CredStatementKind::Row, statement).unwrap()
+    else {
+        panic!("a row");
+    };
+    for signer in ["dev-1", "host-old", "recovery"] {
+        let bytes = cred_statement_encode(CredStatement::Row {
+            row: CredRow {
+                signer: signer.into(),
+                ..fields.clone()
+            },
+        })
+        .unwrap();
+        let e = verify_cred_statement(
+            log.clone(),
+            CredStatementKind::Row,
+            bytes,
+            vec![0; 64],
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(cred_code(&e).0, "signer_not_manager", "{signer}");
+    }
+
+    let g = &v["grants"][1];
+    let e = verify_cred_statement(
+        log.clone(),
+        CredStatementKind::Grant,
+        unhex(&s(&g["statement"])),
+        unhex(&s(&g["signature"])),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(cred_code(&e).0, "mismatch");
+    let any = verify_cred_grant_any_device(
+        log.clone(),
+        unhex(&s(&g["statement"])),
+        unhex(&s(&g["signature"])),
+    )
+    .unwrap();
+    assert_eq!(any.kid, s(&g["kid"]));
+
+    let top = CredFloor {
+        counter: u64::MAX,
+        hash: None,
+    };
+    assert_eq!(
+        cred_code(&cred_floor_after_grant(top.clone(), 1).unwrap_err()).0,
+        "malformed"
+    );
+    assert_eq!(
+        cred_code(
+            &cred_floor_after_grant(
+                CredFloor {
+                    counter: 0,
+                    hash: None
+                },
+                u64::MAX
+            )
+            .unwrap_err()
+        )
+        .0,
+        "malformed"
+    );
+    assert!(cred_check_directory(log, top, signed(&v["reads"][0]["directory"])).is_err());
 }
 
 #[test]

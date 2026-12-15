@@ -26,7 +26,9 @@ use atem_client::credentials::statements::{
     Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, StatementKind,
 };
 use atem_client::credentials::value::{CredText, TextBinding, open, seal_with_nonce};
-use atem_client::credentials::verify::{Context, Device, verify_statement};
+use atem_client::credentials::verify::{
+    Context, Device, verify_grant, verify_grant_any_device, verify_statement,
+};
 use atem_client::credentials::{
     IndexKeys, RefusalClass, Scope, base_url, cred_statement_request, ct_hash, grant_info, names,
     sign_cred_statement,
@@ -34,8 +36,8 @@ use atem_client::credentials::{
 use atem_client::encoding::{Hash32, hex};
 use atem_client::hpke;
 use atem_client::membership::{
-    Action, Entry, HostNow, Member, MemberKind, Membership, Role, ServiceScope, draft_on,
-    service_add, sign_entry,
+    Action, Entry, HostNow, HostRecord, Member, MemberKind, Membership, Role, ServiceScope,
+    draft_on, service_add, sign_entry,
 };
 use atem_client::project::{project_key_of_remote, remote_label};
 use atem_client::{KeyId, KeyProvider, SoftwareKeys};
@@ -111,6 +113,11 @@ fn list_keys(v: &Value) -> SoftwareKeys {
         keys.insert_x25519(KeyId::new(format!("{id}/enc")), &[0x61 + i as u8; 32]);
     }
     keys.insert_ed25519(KeyId::new("recovery"), &[0x5b; 32]);
+    keys.insert_ed25519(KeyId::new("dev-1/host"), &[0x5c; 32]);
+    keys.insert_ed25519(KeyId::new("host-old/host"), &[0x5d; 32]);
+    keys.insert_p256(KeyId::new("mgr-fork"), &[0x5e; 32])
+        .unwrap();
+    keys.insert_x25519(KeyId::new("mgr-fork/enc"), &[0x65; 32]);
     keys.insert_p256(
         KeyId::new(s(&v["inputs"]["absent_signer"]["device_id"])),
         &unhex32(s(&v["inputs"]["absent_signer"]["p256_secret"])),
@@ -130,8 +137,9 @@ fn native(keys: &SoftwareKeys, id: &str, roles: &[&str]) -> Member {
     }
 }
 
-/// `inputs.device_list` as a signed log: `(genesis_hash, entries as JSON)`.
-fn device_list_entries(v: &Value) -> (Hash32, Vec<Value>) {
+/// `inputs.device_list` as a signed log, with the reading host `dev-1` and
+/// a removed host `host-old`: `(genesis_hash, entries as JSON, a fork)`.
+fn device_list_entries(v: &Value) -> (Hash32, Vec<Value>, Value) {
     let keys = list_keys(v);
     let account = s(&v["inputs"]["account"]);
     let roles = |id: &str| -> Vec<&str> {
@@ -195,13 +203,44 @@ fn device_list_entries(v: &Value) -> (Hash32, Vec<Value>) {
             device_id: "mgr-old".into(),
         },
     );
-    (list.genesis_hash(), entries)
+    // The reading host itself, and a host added then removed: neither ever
+    // signs a credential statement.
+    for (id, key) in [("dev-1", "dev-1/host"), ("host-old", "host-old/host")] {
+        let host = HostRecord {
+            host_id: id.into(),
+            host_trust_gen: 1,
+            host_key: keys.public_key(&KeyId::new(key)).unwrap(),
+        };
+        append(&mut list, Action::AddHost { host });
+    }
+    append(
+        &mut list,
+        Action::RemoveHost {
+            host_id: "host-old".into(),
+        },
+    );
+    // A fork: another entry at the head's seq, signed by mgr-1 on the same
+    // parent. Not one of `entries`: carried to the list, it freezes it.
+    let parent = list.entry(list.head().seq - 1).unwrap();
+    let fork_body = draft_on(
+        account,
+        &list.genesis_hash(),
+        parent.seq + 1,
+        &parent.hash(),
+        "mgr-1",
+        T0 + 100,
+        &Action::Add {
+            member: native(&keys, "mgr-fork", &["control", "view"]),
+        },
+    );
+    let fork = sign_entry(&keys, &KeyId::new("mgr-1"), fork_body).unwrap();
+    (list.genesis_hash(), entries, fork.object().to_json())
 }
 
-const LIST_ABOUT: &str = "The committed device list of credentials-v1.json's inputs.device_list, signed, for the bindings' MembershipLog.verify(account_id, genesis_hash, entries, now): account acct-1; seq 1 genesis by mgr-1 (P-256, control/manage/view; recovery key Ed25519 of 32 x 5b), then signed by mgr-1: 2 add mgr-ed (an Ed25519 manager), 3 add viewer-1 (control/view), 4 add mgr-old (a P-256 manager), 5 add svc-1 (a P-256 service, hosts [dev-1], view, expiring an hour after it), 6 remove mgr-old. The natives' enc keys are X25519 of 32 x 61, 62, 63, 64 (mgr-1, mgr-ed, viewer-1, mgr-old). mgr-new is absent. Entry i is signed at 1800000000000 + i ms; verify at `now`. Written by atem-client's tests/credentials.rs (write_credentials_device_list, ignored), which checks this file is what it makes; the signer classes it gives are those of credentials-v1.json.";
+const LIST_ABOUT: &str = "The committed device list of credentials-v1.json's inputs.device_list, signed, for the bindings' MembershipLog.verify(account_id, genesis_hash, entries, now): account acct-1; seq 1 genesis by mgr-1 (P-256, control/manage/view; recovery key Ed25519 of 32 x 5b), then signed by mgr-1: 2 add mgr-ed (an Ed25519 manager), 3 add viewer-1 (control/view), 4 add mgr-old (a P-256 manager), 5 add svc-1 (a P-256 service, hosts [dev-1], view, expiring an hour after it), 6 remove mgr-old, 7 add_host dev-1 (the reading host, host_key Ed25519 of 32 x 5c), 8 add_host host-old (32 x 5d), 9 remove_host host-old. The natives' enc keys are X25519 of 32 x 61, 62, 63, 64 (mgr-1, mgr-ed, viewer-1, mgr-old). mgr-new is absent. Entry i is signed at 1800000000000 + i ms; verify at `now`. `fork` is not one of the entries: another seq 9 (an add of mgr-fork) signed by mgr-1 on seq 8 (mgr-fork: P-256 of 32 x 5e, enc X25519 of 32 x 65), which, carried to the list (MembershipLog.extend), freezes it: a frozen list verifies and signs no credential statement (list_frozen, exit 5). Written by atem-client's tests/credentials.rs (write_credentials_device_list, ignored), which checks this file is what it makes; the signer classes it gives are those of credentials-v1.json.";
 
 fn device_list_fixture(v: &Value) -> Value {
-    let (genesis_hash, entries) = device_list_entries(v);
+    let (genesis_hash, entries, fork) = device_list_entries(v);
     let now = list_now();
     json!({
         "schema": "atem-cred-device-list-v1",
@@ -210,6 +249,7 @@ fn device_list_fixture(v: &Value) -> Value {
         "genesis_hash": genesis_hash.to_hex(),
         "now": {"wall_ms": now.wall_ms, "mono_ms": now.mono_ms, "boot_id": now.boot_id},
         "entries": entries,
+        "fork": fork,
     })
 }
 
@@ -676,7 +716,10 @@ fn grants_reproduce_and_open() {
             verified,
             atem_client::credentials::Statement::Grant(grant.clone())
         );
-        let key = open_grant_with_secret(&grant, &sealed, &device_secret).unwrap();
+        let verified_grant =
+            verify_grant(&list, &dev, &grant.encode(), &unhex(s(&g["signature"]))).unwrap();
+        assert_eq!(verified_grant.grant(), &grant);
+        let key = open_grant_with_secret(&verified_grant, &sealed, &device_secret).unwrap();
         assert_eq!(hex(&*key), s(&g["key"]));
     }
 }
@@ -840,14 +883,15 @@ fn the_builder_refuses_a_signer_a_reader_refuses() {
 // ------------------------------------------------------ reads and floors
 
 fn floor_of(f: &Value) -> Floor {
-    Floor {
-        counter: u(&f["counter"]),
-        hash: f["hash"].as_str().map(|x| Hash32::from_hex(x).unwrap()),
-    }
+    Floor::new(
+        u(&f["counter"]),
+        f["hash"].as_str().map(|x| Hash32::from_hex(x).unwrap()),
+    )
+    .unwrap()
 }
 
 fn floor_json(f: &Floor) -> Value {
-    json!({"counter": f.counter, "hash": f.hash.map(|x| x.to_hex())})
+    json!({"counter": f.counter(), "hash": f.hash().map(|x| x.to_hex())})
 }
 
 #[test]
@@ -913,7 +957,7 @@ fn the_floor_sequence() {
     assert_eq!(steps.len(), 9);
     for step in steps {
         if let Some(dc) = step.get("grant_dir_counter") {
-            floor = floor.after_grant(u(dc));
+            floor = floor.after_grant(u(dc)).unwrap();
         } else {
             let got =
                 floor.accept_directory(u(&step["directory_counter"]), h(&step["directory_hash"]));
@@ -1055,7 +1099,7 @@ fn reads_beyond_the_vectors() {
         (r.code(), r.reason.as_str()),
         ("mismatch", "the manifest counter isn't the directory's pin")
     );
-    assert_eq!(out.floor.counter, 7);
+    assert_eq!(out.floor.counter(), 7);
 
     let fresh = case("a fresh host's first read");
     let other_name = index_keys(&v)
@@ -1154,8 +1198,16 @@ fn a_grant_opens_through_a_key_provider() {
         KeyId::new("device"),
         &unhex32(s(&v["inputs"]["device_x25519_secret"])),
     );
+    let list = device_list();
+    let dev = device(&v);
     for g in v["grants"].as_array().unwrap() {
-        let grant = Grant::parse(&unhex(s(&g["statement"]))).unwrap();
+        let grant = verify_grant(
+            &list,
+            &dev,
+            &unhex(s(&g["statement"])),
+            &unhex(s(&g["signature"])),
+        )
+        .unwrap();
         let sealed = atem_client::credentials::SealedGrant {
             encapped_key: unhex32(s(&g["encapped_key"])),
             ciphertext: unhex(s(&g["ciphertext"])),
@@ -1169,4 +1221,178 @@ fn a_grant_opens_through_a_key_provider() {
         .unwrap();
         assert_eq!(hex(&*key), s(&g["key"]));
     }
+}
+
+/// A frozen (forked) list verifies and signs nothing: every statement and
+/// the builder are refused `list_frozen` (exit 5) before the signer is
+/// judged, as every other verifier of the core refuses on a frozen list;
+/// only a malformed statement is refused first, by the parse.
+#[test]
+fn a_frozen_list_verifies_and_signs_nothing() {
+    let v = vectors();
+    let list = device_list();
+    let fork = Entry::parse_bytes(load(DEVICE_LIST)["fork"].to_string().as_bytes()).unwrap();
+    let eval = list.evaluate_objects(&[fork.object().clone()], &list_now());
+    let frozen = eval.next;
+    assert!(frozen.frozen().is_some(), "{:?}", eval.stop);
+    let dev = device(&v);
+    let cases = [
+        (StatementKind::Row, &v["rows"][2]),
+        (StatementKind::Manifest, &v["manifests"][1]),
+        (StatementKind::Directory, &v["directory"]),
+        (StatementKind::Grant, &v["grants"][0]),
+    ];
+    for (kind, c) in cases {
+        let statement = unhex(s(&c["statement"]));
+        let signature = unhex(s(&c["signature"]));
+        let context = Context {
+            device: Some(&dev),
+            value_c1: c.get("value_c1").map(s),
+        };
+        // The same statement verifies on the list before the fork.
+        verify_statement(&list, kind, &statement, &signature, &context).unwrap();
+        let r = verify_statement(&frozen, kind, &statement, &signature, &context).unwrap_err();
+        assert_eq!((r.code(), r.exit()), ("list_frozen", 5), "{kind:?}");
+        let r = cred_statement_request(&frozen, kind, &statement, "mgr-1").unwrap_err();
+        assert_eq!(r.code(), "list_frozen");
+    }
+    // The parse still comes first.
+    let malformed = v["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "wrong label")
+        .unwrap();
+    let r = verify_statement(
+        &frozen,
+        StatementKind::Row,
+        &unhex(s(&malformed["statement"])),
+        &unhex(s(&malformed["signature"])),
+        &Context::default(),
+    )
+    .unwrap_err();
+    assert_eq!(r.code(), "malformed");
+    // A whole read on the frozen list: its grants are ignored, its
+    // directory refused, exit 5.
+    let c = &v["reads"][0];
+    let grants: Vec<Signed> = v["grants"].as_array().unwrap()[..3]
+        .iter()
+        .map(signed)
+        .collect();
+    let out = check_read(
+        &frozen,
+        &ReadInput {
+            device: &dev,
+            floor: Floor::START,
+            grants: &grants,
+            directory: &signed(&c["directory"]),
+            refetch: None,
+            scope_hmac: h(&c["scope_hmac"]),
+            name_hmac: h(&c["name_hmac"]),
+            manifest: &signed(&c["manifest"]),
+            row: &signed(&c["row"]),
+            value_c1: s(&c["value_c1"]),
+            name_c1: s(&c["name_c1"]),
+        },
+    );
+    assert_eq!(out.exit(), 5);
+    assert_eq!(out.floor, Floor::START);
+}
+
+/// A host's id, a removed host's and the recovery key are in the list but
+/// never members: a statement naming one as its signer is
+/// `signer_not_manager` (exit 6), never `signer_unknown`.
+#[test]
+fn a_host_or_the_recovery_key_is_never_a_signer() {
+    let v = vectors();
+    let list = device_list();
+    let keys = list_keys(&v);
+    assert!(list.host("dev-1").is_some());
+    assert!(list.removed_host("host-old").is_some());
+    let row = Row::parse(&unhex(s(&v["rows"][2]["statement"]))).unwrap();
+    for signer in ["dev-1", "host-old", "recovery"] {
+        let statement = Row::new(Row {
+            signer: signer.into(),
+            ..row.clone()
+        })
+        .unwrap()
+        .encode();
+        // A signature by the host's own key changes nothing.
+        let key = if signer == "recovery" {
+            "recovery".to_owned()
+        } else {
+            format!("{signer}/host")
+        };
+        let sig = keys
+            .sign(
+                &KeyId::new(key),
+                &atem_client::SigningInput::fields(
+                    atem_client::SignLabel::CredRow,
+                    &atem_client::encoding::dec(&statement).unwrap()[1..],
+                ),
+            )
+            .unwrap();
+        let r = verify_statement(
+            &list,
+            StatementKind::Row,
+            &statement,
+            &sig,
+            &Context::default(),
+        )
+        .unwrap_err();
+        assert_eq!((r.code(), r.exit()), ("signer_not_manager", 6), "{signer}");
+        let r = cred_statement_request(&list, StatementKind::Row, &statement, signer).unwrap_err();
+        assert_eq!(r.code(), "signer_not_manager", "{signer}");
+    }
+}
+
+/// A grant is verified for this host's device only; the Station's check of
+/// the grants it stores for every host is its own, separately named entry,
+/// and nothing opens from it.
+#[test]
+fn a_grant_needs_its_device() {
+    let v = vectors();
+    let list = device_list();
+    let g = &v["grants"][2];
+    let statement = unhex(s(&g["statement"]));
+    let signature = unhex(s(&g["signature"]));
+    let r = verify_statement(
+        &list,
+        StatementKind::Grant,
+        &statement,
+        &signature,
+        &Context::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (r.code(), r.reason.as_str()),
+        (
+            "mismatch",
+            "a grant is verified for this host's own device_id and device_pub"
+        )
+    );
+    let any = verify_grant_any_device(&list, &statement, &signature).unwrap();
+    assert_eq!(any, Grant::parse(&statement).unwrap());
+    // Still the signer, signature and account.
+    let mut bad = signature.clone();
+    bad[10] ^= 1;
+    assert_eq!(
+        verify_grant_any_device(&list, &statement, &bad)
+            .unwrap_err()
+            .code(),
+        "bad_signature"
+    );
+    // Opened only from a grant verified for this device, with its key.
+    let dev = device(&v);
+    let verified = verify_grant(&list, &dev, &statement, &signature).unwrap();
+    assert_eq!(verified.device(), &dev);
+    let sealed = atem_client::credentials::SealedGrant {
+        encapped_key: unhex32(s(&g["encapped_key"])),
+        ciphertext: unhex(s(&g["ciphertext"])),
+    };
+    let other = open_grant_with_secret(&verified, &sealed, &[0x22; 32]).unwrap_err();
+    assert_eq!(
+        other.reason,
+        "the device key isn't the one the grant was verified for"
+    );
 }

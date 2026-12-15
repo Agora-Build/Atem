@@ -1146,7 +1146,8 @@ pub fn cred_statement_parse(kind: String, statement: Vec<u8>) -> JsResult<JsValu
 }
 
 /// A statement verified against `log` in the design's order; `device`
-/// `{deviceId, devicePub}` or null, `valueC1` the row's value text or null.
+/// `{deviceId, devicePub}` (required for a grant) or null, `valueC1` the
+/// row's value text or null.
 /// Throws `kind: "credential"` with the class as `code` and the reason as
 /// `detail`.
 #[wasm_bindgen(js_name = verifyCredStatement)]
@@ -1170,6 +1171,21 @@ pub fn verify_cred_statement(
         signature,
         device,
         value_c1,
+    ))
+}
+
+/// A grant's parse, signer, signature and account for any device: the
+/// Station's check of the grants it stores (never a host's read).
+#[wasm_bindgen(js_name = verifyCredGrantAnyDevice)]
+pub fn verify_cred_grant_any_device(
+    log: &MembershipLog,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+) -> JsResult<JsValue> {
+    ok_big(crate::credentials::verify_cred_grant_any_device(
+        log.0.clone(),
+        statement,
+        signature,
     ))
 }
 
@@ -1282,28 +1298,38 @@ pub fn cred_check_directory(
 }
 
 /// A manifest `{statement, signature}` verified, then against the pin of
-/// the directory's statement: `{type: "pinned" | "above_pin", manifest}`.
+/// the directory `{statement, signature}`, itself verified again against
+/// the log and `floor` (the floor recorded when `credCheckDirectory`
+/// accepted it): `{type: "pinned" | "above_pin", manifest}`.
 #[wasm_bindgen(js_name = credCheckManifest)]
 pub fn cred_check_manifest(
     log: &MembershipLog,
-    directory_statement: Vec<u8>,
+    floor: JsValue,
+    directory: JsValue,
     scope_hmac: String,
     manifest: JsValue,
 ) -> JsResult<JsValue> {
     ok_big(crate::credentials::cred_check_manifest(
         log.0.clone(),
-        directory_statement,
+        from_js(floor, "floor")?,
+        from_js(directory, "directory")?,
         scope_hmac,
         from_js(manifest, "manifest")?,
     ))
 }
 
 /// A row `{statement, signature}` verified with its value's text, then
-/// against the pinned manifest's statement and the display name's text.
+/// against its manifest pinned by its directory (both `{statement,
+/// signature}`, verified again here against the log and `floor`) and the
+/// display name's text.
 #[wasm_bindgen(js_name = credCheckRow)]
+#[allow(clippy::too_many_arguments)]
 pub fn cred_check_row(
     log: &MembershipLog,
-    manifest_statement: Vec<u8>,
+    floor: JsValue,
+    directory: JsValue,
+    scope_hmac: String,
+    manifest: JsValue,
     name_hmac: String,
     row: JsValue,
     value_c1: String,
@@ -1311,7 +1337,10 @@ pub fn cred_check_row(
 ) -> JsResult<JsValue> {
     ok_big(crate::credentials::cred_check_row(
         log.0.clone(),
-        manifest_statement,
+        from_js(floor, "floor")?,
+        from_js(directory, "directory")?,
+        scope_hmac,
+        from_js(manifest, "manifest")?,
         name_hmac,
         from_js(row, "row")?,
         value_c1,

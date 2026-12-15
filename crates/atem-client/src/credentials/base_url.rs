@@ -23,6 +23,12 @@
 //!   (Rust's `url` crate, browsers) classifies every host accepted here as
 //!   a domain, never as an IPv4 or IPv6 address, and the reader and the key
 //!   proxy agree on every host the label rules allow.
+//! - The path is RFC 3986 `pchar` and `/` only (no `\\`, which WHATWG reads
+//!   as `/`; `%` only before two hex digits), and the host is also run
+//!   through the WHATWG host parser itself (the `url` crate's), so an
+//!   `xn--` label must be what UTS 46 `domain_to_ascii` takes.
+//! - A single-label name, `localhost` included, is a DNS name: what guards
+//!   the credential is TLS to that name, as for any other.
 //! - Without it the upstream is [`DEFAULT_UPSTREAM`]; the proxy follows no
 //!   redirects.
 
@@ -67,18 +73,51 @@ fn ipv4_number(label: &str) -> bool {
 }
 
 /// A host a WHATWG URL parser classifies as a domain, within the label
-/// rules.
+/// rules: the label rules, the last label's "ends in a number" test, and
+/// the WHATWG host parser itself (the `url` crate's, the key proxy's), so
+/// an `xn--` label is valid only as UTS 46 `domain_to_ascii` takes it
+/// (`xn--a.com` is refused).
 pub fn dns_name_ok(host: &str) -> bool {
     if !(1..=253).contains(&host.len()) {
         return false;
     }
     let labels: Vec<&str> = host.split('.').collect();
-    labels.iter().all(|l| label_ok(l)) && !ipv4_number(labels[labels.len() - 1])
+    labels.iter().all(|l| label_ok(l))
+        && !ipv4_number(labels[labels.len() - 1])
+        && matches!(url::Host::parse(host), Ok(url::Host::Domain(_)))
+}
+
+/// RFC 3986 `pchar` (`unreserved`, `pct-encoded`, `sub-delims`, `:`, `@`)
+/// and `/`: a path after the authority. No `\` (which WHATWG reads as
+/// `/` in an `https` URL), no `%` but before two hex digits.
+fn path_ok(path: &str) -> bool {
+    let b = path.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                let hex = |j: usize| b.get(j).is_some_and(u8::is_ascii_hexdigit);
+                if !hex(i + 1) || !hex(i + 2) {
+                    return false;
+                }
+                i += 3;
+                continue;
+            }
+            c if c.is_ascii_alphanumeric() => {}
+            b'-' | b'.' | b'_' | b'~' => {}
+            b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' => {}
+            b':' | b'@' | b'/' => {}
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
 }
 
 /// `https://`, a DNS name, an optional `:port` (1–65535, no leading zero),
-/// an optional path; visible ASCII only, no `?` or `#`, at most 2,048
-/// bytes.
+/// an optional path of RFC 3986 `pchar` and `/`; visible ASCII only, no `?`
+/// or `#`, at most 2,048 bytes. A single-label name (`localhost` included)
+/// is a DNS name too: TLS to that name is the guard, never the name.
 pub fn base_url_ok(value: &str) -> bool {
     if !(1..=MAX_BASE_URL_BYTES).contains(&value.len()) || !visible_ascii(value) {
         return false;
@@ -89,7 +128,13 @@ pub fn base_url_ok(value: &str) -> bool {
     if value.contains(['?', '#']) {
         return false;
     }
-    let authority = rest.split('/').next().unwrap_or("");
+    let (authority, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    if !path_ok(path) {
+        return false;
+    }
     let (host, port) = match authority.split_once(':') {
         Some((host, port)) => (host, Some(port)),
         None => (authority, None),
@@ -134,6 +179,11 @@ mod tests {
             "https://gateway.example.com/",
             "https://a.0x7g",
             "https://1.a",
+            "https://localhost",
+            "https://localhost:8443/v1",
+            "https://xn--bcher-kva.ch/v1",
+            "https://XN--BCHER-KVA.ch",
+            "https://gateway.example.com/a%2Fb/~u-v_w.x!$&'()*+,;=:@/",
         ] {
             assert!(base_url_ok(ok), "{ok}");
         }
@@ -166,6 +216,24 @@ mod tests {
             "https://a-.b",
             "https://gate way.example.com",
             "",
+            // UTS 46: punycode that doesn't decode, or decodes to what
+            // domain_to_ascii refuses.
+            "https://xn--a.com",
+            "https://xn--.com",
+            "https://a.xn--zz",
+            // The path: pchar and / only.
+            "https://gateway.example.com/a\\b",
+            "https://gateway.example.com\\@evil.example/",
+            "https://gateway.example.com/%zz",
+            "https://gateway.example.com/%4",
+            "https://gateway.example.com/a%",
+            "https://gateway.example.com/a\"b",
+            "https://gateway.example.com/<x>",
+            "https://gateway.example.com/a^b",
+            "https://gateway.example.com/a`b",
+            "https://gateway.example.com/{x}",
+            "https://gateway.example.com/a|b",
+            "https://gateway.example.com/[x]",
         ] {
             assert!(!base_url_ok(bad), "{bad}");
         }
@@ -216,6 +284,11 @@ mod tests {
             "a.0xg",
             "a.08",
             "a.0x0x",
+            "xn--a.com",
+            "a.xn--zz",
+            "localhost",
+            "XN--BCHER-KVA.ch",
+            "ab--cd.example",
         ];
         for host in hosts {
             let labels_ok = host.split('.').all(label_ok);

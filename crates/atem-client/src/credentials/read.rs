@@ -26,9 +26,11 @@
 //!    that kid with `ct_hash` and `name_ct_hash` the SHA-256 of the texts
 //!    received.
 use super::floor::Floor;
-use super::statements::{Directory, DirectoryPin, Grant, GrantType, Manifest, Row};
+use super::statements::{Directory, DirectoryPin, GrantType, Manifest, Row};
 use super::value::{C1, ct_hash};
-use super::verify::{Device, verify_directory, verify_grant, verify_manifest, verify_row};
+use super::verify::{
+    Device, VerifiedGrant, verify_directory, verify_grant, verify_manifest, verify_row,
+};
 use super::{CredResult, Refusal, RefusalClass};
 use crate::encoding::Hash32;
 use crate::membership::Membership;
@@ -44,7 +46,7 @@ pub struct Signed {
 /// its refusal).
 #[derive(Debug, Clone, Default)]
 pub struct ReadGrants {
-    grants: Vec<Grant>,
+    grants: Vec<VerifiedGrant>,
     ignored: Vec<Refusal>,
 }
 
@@ -62,7 +64,7 @@ impl ReadGrants {
     }
 
     /// The accepted grants, in the order received.
-    pub fn grants(&self) -> &[Grant] {
+    pub fn grants(&self) -> &[VerifiedGrant] {
         &self.grants
     }
 
@@ -72,15 +74,15 @@ impl ReadGrants {
     }
 
     /// `floor` raised by every accepted grant's `dir_counter`.
-    pub fn raise(&self, floor: Floor) -> Floor {
+    pub fn raise(&self, floor: Floor) -> CredResult<Floor> {
         self.grants
             .iter()
-            .fold(floor, |f, g| f.after_grant(g.dir_counter))
+            .try_fold(floor, |f, g| f.after_grant(g.dir_counter))
     }
 
     /// This read's index grant for the directory's `index_kid`, or
     /// `no_grant` (exit 3: "this device has no credentials grant yet").
-    pub fn index_grant(&self, directory: &Directory) -> CredResult<&Grant> {
+    pub fn index_grant(&self, directory: &VerifiedDirectory) -> CredResult<&VerifiedGrant> {
         self.grants
             .iter()
             .find(|g| g.grant_type == GrantType::Index && g.kid == directory.index_kid)
@@ -94,7 +96,7 @@ impl ReadGrants {
 
     /// This read's grant of the scope `pin` names, at the kid it pins (an
     /// older kid's grant counts as none), or `no_grant` (exit 3).
-    pub fn scope_grant(&self, pin: &DirectoryPin) -> CredResult<&Grant> {
+    pub fn scope_grant(&self, pin: &DirectoryPin) -> CredResult<&VerifiedGrant> {
         self.grants
             .iter()
             .find(|g| {
@@ -111,19 +113,70 @@ impl ReadGrants {
     }
 }
 
+/// A directory verified against the list and accepted against a floor:
+/// only [`check_directory`] makes one, and only it pins manifests
+/// ([`check_manifest`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedDirectory {
+    directory: Directory,
+    hash: Hash32,
+}
+
+impl VerifiedDirectory {
+    pub fn directory(&self) -> &Directory {
+        &self.directory
+    }
+
+    /// SHA-256 of its statement (what the floor recorded).
+    pub fn hash(&self) -> Hash32 {
+        self.hash
+    }
+}
+
+impl std::ops::Deref for VerifiedDirectory {
+    type Target = Directory;
+
+    fn deref(&self) -> &Directory {
+        &self.directory
+    }
+}
+
+/// A manifest verified against the list and exactly its verified
+/// directory's pin (counter, hash, kid): only [`check_manifest`] makes one,
+/// and only it takes rows ([`check_row`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedManifest {
+    manifest: Manifest,
+}
+
+impl PinnedManifest {
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl std::ops::Deref for PinnedManifest {
+    type Target = Manifest;
+
+    fn deref(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
 /// The directory verified against `list`, then against `floor`: the floor
 /// after it (unchanged when refused) and the directory or the refusal.
 pub fn check_directory(
     list: &Membership,
     floor: Floor,
     directory: &Signed,
-) -> (Floor, CredResult<Directory>) {
+) -> (Floor, CredResult<VerifiedDirectory>) {
     let d = match verify_directory(list, &directory.statement, &directory.signature) {
         Ok(d) => d,
         Err(r) => return (floor, Err(r)),
     };
-    match floor.accept_directory(d.counter, Hash32::of(&directory.statement)) {
-        Ok(next) => (next, Ok(d)),
+    let hash = Hash32::of(&directory.statement);
+    match floor.accept_directory(d.counter, hash) {
+        Ok(next) => (next, Ok(VerifiedDirectory { directory: d, hash })),
         Err(r) => (floor, Err(r)),
     }
 }
@@ -132,7 +185,7 @@ pub fn check_directory(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestPin {
     /// Exactly the pin (counter, hash, kid).
-    Pinned(Manifest),
+    Pinned(PinnedManifest),
     /// Above the pin's counter: fetch the directory once more and check the
     /// manifest against the new pin; still not its pin, exit 6.
     AbovePin(Manifest),
@@ -142,7 +195,7 @@ pub enum ManifestPin {
 /// `directory`'s pin of that scope.
 pub fn check_manifest(
     list: &Membership,
-    directory: &Directory,
+    directory: &VerifiedDirectory,
     scope_hmac: &Hash32,
     manifest: &Signed,
 ) -> CredResult<ManifestPin> {
@@ -160,16 +213,12 @@ pub fn check_manifest(
     if m.counter > pin.manifest_counter {
         return Ok(ManifestPin::AbovePin(m));
     }
-    pinned(m, pin, &manifest.statement)
-}
-
-fn pinned(m: Manifest, pin: &DirectoryPin, bytes: &[u8]) -> CredResult<ManifestPin> {
     if m.counter != pin.manifest_counter {
         return Err(Refusal::mismatch(
             "the manifest counter isn't the directory's pin",
         ));
     }
-    if Hash32::of(bytes) != pin.manifest_hash {
+    if Hash32::of(&manifest.statement) != pin.manifest_hash {
         return Err(Refusal::mismatch(
             "the manifest's hash isn't the directory's pin",
         ));
@@ -179,15 +228,15 @@ fn pinned(m: Manifest, pin: &DirectoryPin, bytes: &[u8]) -> CredResult<ManifestP
             "the manifest's kid isn't the directory's pin",
         ));
     }
-    Ok(ManifestPin::Pinned(m))
+    Ok(ManifestPin::Pinned(PinnedManifest { manifest: m }))
 }
 
 /// The row of `name_hmac` verified against `list` with its value's `c1.`
-/// text, then against its (pinned) manifest's entry and kid, and its
+/// text, then against its pinned manifest's entry and kid, and its
 /// display name's `c1.` text.
 pub fn check_row(
     list: &Membership,
-    manifest: &Manifest,
+    manifest: &PinnedManifest,
     name_hmac: &Hash32,
     row: &Signed,
     value_c1: &str,
@@ -268,8 +317,11 @@ impl ReadOutcome {
 /// too, is `mismatch`.
 pub fn check_read(list: &Membership, input: &ReadInput<'_>) -> ReadOutcome {
     let grants = ReadGrants::verify(list, input.device, input.grants);
-    let mut floor = grants.raise(input.floor);
-    let result = read_steps(list, input, &grants, &mut floor);
+    let mut floor = input.floor;
+    let result = grants.raise(input.floor).and_then(|raised| {
+        floor = raised;
+        read_steps(list, input, &grants, &mut floor)
+    });
     ReadOutcome { result, floor }
 }
 

@@ -24,7 +24,8 @@
 //! counter is 1 to 2^62; a `version` is at least 1.
 //!
 //! The parse refuses, in the generator's order (each reason the vectors'
-//! words): a statement that isn't `enc` (`truncated`); an unexpected label;
+//! words): a statement over 256 KiB, before anything is decoded; a
+//! statement that isn't `enc` (`truncated`); an unexpected label;
 //! fewer fields than the fixed ones, or any field beyond them in a row or a
 //! grant; text that isn't UTF-8 or is empty, an id outside the id rule
 //! (`[A-Za-z0-9._:-]{1,128}`, the device list's), a kid that isn't 8
@@ -83,7 +84,7 @@ impl StatementKind {
     /// The kind of a statement, by its label (`None` for any other first
     /// field, or bytes that aren't `enc`).
     pub fn of_statement(statement: &[u8]) -> Option<StatementKind> {
-        let fields = dec(statement).ok()?;
+        let fields = statement_fields(statement).ok()?;
         let first = *fields.first()?;
         [
             StatementKind::Row,
@@ -277,8 +278,20 @@ pub fn kid_ok(kid: &str) -> bool {
     kid.len() == 8 && kid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn fields(statement: &[u8]) -> CredResult<Vec<&[u8]>> {
-    dec(statement).map_err(|_| Refusal::malformed("truncated"))
+/// A statement's largest size: a directory of 1,024 scopes is about 105
+/// KB, a manifest of 1,024 entries about 92 KB.
+pub const MAX_STATEMENT_BYTES: usize = 256 * 1024;
+
+/// A statement's fields, its size bounded before anything is decoded.
+fn statement_fields(statement: &[u8]) -> CredResult<Vec<&[u8]>> {
+    if statement.len() > MAX_STATEMENT_BYTES {
+        return Err(Refusal::malformed("a statement is at most 256 KiB"));
+    }
+    fields(statement)
+}
+
+fn fields(bytes: &[u8]) -> CredResult<Vec<&[u8]>> {
+    dec(bytes).map_err(|_| Refusal::malformed("truncated"))
 }
 
 fn label(fields: &[&[u8]], label: SignLabel) -> CredResult<()> {
@@ -380,7 +393,7 @@ impl Row {
     }
 
     pub fn parse(statement: &[u8]) -> CredResult<Row> {
-        let f = fields(statement)?;
+        let f = statement_fields(statement)?;
         label(&f, SignLabel::CredRow)?;
         if f.len() != 9 {
             return Err(Refusal::malformed(format!(
@@ -441,7 +454,7 @@ impl Manifest {
     }
 
     pub fn parse(statement: &[u8]) -> CredResult<Manifest> {
-        let f = fields(statement)?;
+        let f = statement_fields(statement)?;
         label(&f, SignLabel::CredManifest)?;
         if f.len() < 6 {
             return Err(Refusal::malformed("a manifest has at least 6 fields"));
@@ -532,7 +545,7 @@ impl Directory {
     }
 
     pub fn parse(statement: &[u8]) -> CredResult<Directory> {
-        let f = fields(statement)?;
+        let f = statement_fields(statement)?;
         label(&f, SignLabel::ScopeDirectory)?;
         if f.len() < 5 {
             return Err(Refusal::malformed("a directory has at least 5 fields"));
@@ -615,7 +628,7 @@ impl Grant {
     }
 
     pub fn parse(statement: &[u8]) -> CredResult<Grant> {
-        let f = fields(statement)?;
+        let f = statement_fields(statement)?;
         label(&f, SignLabel::CredGrant)?;
         if f.len() != 10 {
             return Err(Refusal::malformed(format!(
@@ -801,6 +814,67 @@ mod tests {
                 .reason,
             "a directory has at least 5 fields"
         );
+    }
+
+    /// A statement's size is bounded before its fields are decoded: a 16 MB
+    /// one allocates nothing for its fields.
+    #[test]
+    fn a_statement_is_at_most_256_kib() {
+        let mut big = enc(&[b"atem-cred-manifest-v1"]);
+        big.extend(enc(&[&vec![0u8; MAX_STATEMENT_BYTES]]));
+        for parse in [
+            |b: &[u8]| Row::parse(b).map(|_| ()),
+            |b: &[u8]| Manifest::parse(b).map(|_| ()),
+            |b: &[u8]| Directory::parse(b).map(|_| ()),
+            |b: &[u8]| Grant::parse(b).map(|_| ()),
+        ] {
+            assert_eq!(
+                parse(&big).unwrap_err().reason,
+                "a statement is at most 256 KiB"
+            );
+        }
+        assert_eq!(StatementKind::of_statement(&big), None);
+        // A full manifest and a full directory fit.
+        let full = Manifest::new(Manifest {
+            account: "a".repeat(128),
+            signer: "s".repeat(128),
+            scope_hmac: Hash32([1; 32]),
+            kid: "3c4d5e6f".into(),
+            counter: COUNTER_MAX,
+            entries: (0..MAX_ENTRIES as u32)
+                .map(|i| {
+                    let mut h = [0u8; 32];
+                    h[..4].copy_from_slice(&i.to_be_bytes());
+                    ManifestEntry {
+                        name_hmac: Hash32(h),
+                        version: u64::MAX,
+                        ct_hash: Hash32([2; 32]),
+                    }
+                })
+                .collect(),
+        })
+        .unwrap();
+        assert!(full.encode().len() < MAX_STATEMENT_BYTES / 2);
+        let dir = Directory::new(Directory {
+            account: "a".repeat(128),
+            signer: "s".repeat(128),
+            counter: COUNTER_MAX,
+            index_kid: "1d2e3f40".into(),
+            entries: (0..MAX_ENTRIES as u32)
+                .map(|i| {
+                    let mut h = [0u8; 32];
+                    h[..4].copy_from_slice(&i.to_be_bytes());
+                    DirectoryPin {
+                        scope_hmac: Hash32(h),
+                        manifest_counter: COUNTER_MAX,
+                        manifest_hash: Hash32([3; 32]),
+                        kid: "3c4d5e6f".into(),
+                    }
+                })
+                .collect(),
+        })
+        .unwrap();
+        assert!(dir.encode().len() < MAX_STATEMENT_BYTES / 2);
     }
 
     #[test]
