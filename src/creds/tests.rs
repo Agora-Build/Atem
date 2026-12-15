@@ -1294,13 +1294,18 @@ fn the_http_reader_bounds_a_body_and_follows_no_redirect() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let served = tokio::spawn(async move {
+            // `Connection: close` on each: the fake drops every socket
+            // after its answer. Without it the client pools the connection
+            // (the 302's empty body leaves it reusable) and can send the
+            // next request on it as the fake closes it with that request
+            // unread: a reset (seen on the macOS runner).
             let answers = [
-                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/elsewhere\r\nContent-Length: 0\r\n\r\n".to_string(),
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
                 format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     wire::MAX_RESPONSE_BYTES + 1
                 ),
-                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_string(),
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_string(),
             ];
             for (n, answer) in answers.iter().enumerate() {
                 let (mut socket, _) = listener.accept().await.unwrap();
